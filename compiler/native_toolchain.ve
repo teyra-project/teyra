@@ -1,0 +1,215 @@
+// Prepare and execute the external native toolchain for a checked LLVM module.
+// This layer never invokes another Veyra compiler or a shell. A later build
+// manager owns cache locking, publication and dev-host integration.
+import { Map } from "std/maps";
+import { TextBuilder, codeUnitAt, endsWith, includes, toLowerCase, toString } from "std/text";
+import { join } from "std/path";
+import { createDirectory, writeText, kind, FileKind } from "std/fs";
+import { run as runProcess } from "std/process";
+import { TypeStore } from "./semantic_types";
+import { NativeTypeCatalog } from "./llvm_types";
+import { FfiPlan, validateFfiPlan } from "./semantic_ffi";
+import { Target, validatedTarget } from "./target";
+import { runtimeSource } from "./runtime_sources";
+import { clone } from "std/memory";
+import { memoryProgram, memoryRuntime, memoryBridge, usesMemoryChecks } from "./memory_instrumentation";
+
+export struct NativeToolchainOptions {
+    clang: string; dsymutil: string; target: string | null; windowsGnu: bool;
+    release: bool; library: bool; dev: bool; publicName: string; memoryCheck: bool;
+}
+export struct NativeFile { path: string; text: string; }
+export struct NativeCommand { program: string; arguments: string[]; stage: string; }
+export struct NativeToolchainPlan {
+    private _directory: string; private _artifact: string; private _header: string | null;
+    private _files: NativeFile[]; private _commands: NativeCommand[];
+}
+export fn NativeToolchainPlan.artifact(self: &Self): string => self._artifact;
+export fn NativeToolchainPlan.header(self: &Self): string | null => self._header;
+fn fileName(value: &string): Result<bool, string> {
+    if value.length == 0 || value.length > 240 || value == "." || value == ".." { return Err( "invalid native artifact filename"); }
+    let index = 0;
+    while index < value.length {
+        const unit = codeUnitAt(value, index)?;
+        if unit == 0 || unit == 47 || unit == 92 || unit == 58 { return Err( "native artifact filename must be a single path component"); }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn target(options: &NativeToolchainOptions): Result<Target, string> => validatedTarget(options.target);
+// Rust build.rs classifies explicit triples by substring, not cfg OS. For the
+// host target, retain the target descriptor as the host-platform fallback.
+fn windowsTarget(value: &Target, triple: string | null): bool {
+    match triple { name: string => { return includes(name, "windows"); }, null => {
+        match value.os { name: string => { return name == "windows"; }, null => { return false; } }
+    } }
+}
+fn appleTarget(value: &Target, triple: string | null): bool {
+    match triple { name: string => { return includes(name, "apple"); }, null => {
+        match value.os { name: string => { return name == "macos" || name == "ios"; }, null => { return false; } }
+    } }
+}
+fn linuxTarget(value: &Target, triple: string | null): bool {
+    match triple { name: string => { return includes(name, "linux"); }, null => {
+        match value.os { name: string => { return name == "linux"; }, null => { return false; } }
+    } }
+}
+fn addTarget(arguments: &mut string[], options: &NativeToolchainOptions) {
+    match options.target { value: string => { arguments.push("--target=" + value); }, null => {} }
+}
+fn command(program: &string, arguments: &string[], stage: &string): NativeCommand =>
+    new NativeCommand { program: program, arguments: clone(arguments), stage: stage };
+fn publicNames(store: &TypeStore, records: &NativeTypeCatalog, plans: &FfiPlan[], lifecycle: bool): Result<string[], string> {
+    if plans.length > 65536 { return Err( "native export list exceeds its budget"); }
+    let names = Map<string, int>.make(); let output: string[] = []; let index = 0;
+    while index < plans.length {
+        const value = clone(plans[index]); validateFfiPlan(store, records, value)?;
+        if !value.imported {
+            if names.has(value.symbol) { return Err( "duplicate native export symbol"); }
+            names.set(value.symbol, 1); output.push(value.symbol);
+        }
+        index += 1;
+    }
+    if lifecycle { output.push("veyra_free"); output.push("veyra_shutdown"); } return Ok(output);
+}
+fn reservedFile(value: &string, windows: bool): bool {
+    let name = value; if windows { name = toLowerCase(value); }
+    return name == "program.ll" || name == "runtime.c" || name == "ffi.c" || name == "program.o" ||
+        name == "runtime.o" || name == "ffi.o" || name == "api.h" || name == "exports.txt" ||
+        name == "exports.map" || name == "exports.dynamic" || name == "exports.def" || name == "dev.def" || name == "program.dll.a" || name == "program.lib";
+}
+fn exportText(names: &string[], apple: bool): string {
+    let output = TextBuilder.make(); let index = 0;
+    if !apple { output.append("{ global: "); }
+    while index < names.length {
+        if apple { output.append("_"); output.append(names[index]); output.append("\n"); }
+        else { if index > 0 { output.append("; "); } output.append(names[index]); }
+        index += 1;
+    }
+    if !apple { output.append("; local: *; };\n"); }
+    return output.finish();
+}
+// The caller supplies the final checked IR, C bridge and C header. All
+// intermediate paths remain within a new build directory chosen by the caller.
+export fn planNativeToolchain(store: &TypeStore, records: &NativeTypeCatalog, options: &NativeToolchainOptions,
+    directory: &string, ir: &string, ffi: &string, header: &string, boundaries: &FfiPlan[]): Result<NativeToolchainPlan, string> {
+    if directory.length == 0 || options.clang.length == 0 || ir.length == 0 || ir.length > 268435456 || ffi.length > 67108864 {
+        return Err( "invalid native toolchain input");
+    }
+    if options.dev && (options.library || options.release) { return Err( "dev modules use their own debug build mode"); }
+    fileName(options.publicName)?;
+    const chosen = target(options)?;
+    const apple = appleTarget(chosen, options.target); const windows = windowsTarget(chosen, options.target);
+    const gnu = windows && options.windowsGnu;
+    if reservedFile(options.publicName, windows) { return Err( "native artifact filename conflicts with a build intermediate"); }
+    if options.library && windows && !endsWith(options.publicName, ".dll") { return Err( "Windows native libraries require a .dll filename"); }
+    if options.library && ffi.length == 0 { return Err( "native library lifecycle bridge is missing"); }
+    const source = join(directory, "program.ll")?; const runtime = join(directory, "runtime.c")?;
+    const object = join(directory, "program.o")?; const runtimeObject = join(directory, "runtime.o")?;
+    const ffiPath = join(directory, "ffi.c")?; const ffiObject = join(directory, "ffi.o")?;
+    const artifact = join(directory, options.publicName)?;
+    let program = ir;
+    let runtimeText = runtimeSource(ir);
+    let ffiText = ffi;
+    if options.memoryCheck {
+        if options.library || options.dev { return Err( "memory checks require a standalone program"); }
+        program = memoryProgram(ir, windows)?;
+        runtimeText = memoryRuntime(runtimeText)?;
+        ffiText = memoryBridge(ffi)?;
+    } else if usesMemoryChecks(ir) {
+        return Err( "allocation-check APIs require --memory-check");
+    }
+    let files = [new NativeFile { path: source, text: program }, new NativeFile { path: runtime, text: runtimeText }];
+    if ffi.length > 0 { files.push(new NativeFile { path: ffiPath, text: ffiText }); }
+    let headerPath: string | null = null;
+    if options.library { headerPath = join(directory, "api.h")?; match headerPath { path: string => { files.push(new NativeFile { path: path, text: header }); }, null => {} } }
+    let optimization = "-O0"; if options.release { optimization = "-O3"; }
+    const pic = options.library || options.dev; let commands: NativeCommand[] = [];
+    let llvmArgs: string[] = ["-x", "ir", "-c", optimization, "-g"];
+    if pic { llvmArgs.push("-fPIC"); } addTarget(llvmArgs, options);
+    llvmArgs.push(source); llvmArgs.push("-o"); llvmArgs.push(object);
+    commands.push(command(options.clang, llvmArgs, "LLVM IR compilation"));
+    let runtimeArgs: string[] = ["-std=c11", "-c", optimization, "-ffunction-sections", "-fdata-sections", "-g"];
+    if pic { runtimeArgs.push("-fPIC"); } if options.dev { runtimeArgs.push("-DVEYRA_DEV_MODULE=1"); }
+    addTarget(runtimeArgs, options); runtimeArgs.push(runtime); runtimeArgs.push("-o"); runtimeArgs.push(runtimeObject);
+    commands.push(command(options.clang, runtimeArgs, "runtime compilation"));
+    if ffi.length > 0 {
+        let ffiArgs: string[] = ["-std=c11", "-c", optimization, "-g", "-ffunction-sections", "-fdata-sections"];
+        if pic { ffiArgs.push("-fPIC"); } addTarget(ffiArgs, options);
+        ffiArgs.push(ffiPath); ffiArgs.push("-o"); ffiArgs.push(ffiObject);
+        commands.push(command(options.clang, ffiArgs, "C ABI bridge compilation"));
+    }
+    let link: string[] = ["-g"]; addTarget(link, options);
+    if pic { if apple { link.push("-dynamiclib"); } else { link.push("-shared"); } }
+    if options.dev && windows {
+        if gnu {
+            const definitions = join(directory, "dev.def")?; files.push(new NativeFile { path: definitions, text: "EXPORTS\nveyra_entry\n" }); link.push(definitions);
+        } else { link.push("-Xlinker"); link.push("/EXPORT:veyra_entry"); }
+    }
+    if apple { link.push("-Wl,-dead_strip"); }
+    else if windows && !gnu { link.push("-Xlinker"); link.push("/OPT:REF"); }
+    else { link.push("-Wl,--gc-sections"); }
+    if ffi.length > 0 { link.push(ffiObject); }
+    if options.library {
+        const names = publicNames(store, records, boundaries, true)?;
+        if windows {
+            if gnu { link.push("-Wl,--out-implib=" + join(directory, "program.dll.a")?); }
+            else { link.push("-Xlinker"); link.push("/IMPLIB:" + join(directory, "program.lib")?); }
+        } else if apple {
+            const exports = join(directory, "exports.txt")?; files.push(new NativeFile { path: exports, text: exportText(names, true) });
+            link.push("-Xlinker"); link.push("-exported_symbols_list"); link.push("-Xlinker"); link.push(exports);
+            link.push("-Xlinker"); link.push("-install_name"); link.push("-Xlinker"); link.push("@rpath/" + options.publicName);
+        } else {
+            const exports = join(directory, "exports.map")?; files.push(new NativeFile { path: exports, text: exportText(names, false) });
+            link.push("-Wl,--version-script=" + exports); link.push("-Xlinker"); link.push("-soname"); link.push("-Xlinker"); link.push(options.publicName);
+        }
+    }
+    // Native callbacks are public C roots in executables as well as libraries.
+    // Keep and publish only checked export-native names, never the runtime.
+    if !options.library && !options.dev {
+        const names = publicNames(store, records, boundaries, false)?;
+        if names.length > 0 {
+            if apple {
+                for (let i=0;i<names.length;i+=1) {
+                    link.push("-Xlinker");link.push("-exported_symbol");link.push("-Xlinker");link.push("_"+names[i]);
+                }
+            } else if windows {
+                if gnu {
+                    const definitions=join(directory,"exports.def")?;let content="EXPORTS\n";
+                    for(let i=0;i<names.length;i+=1){content+=names[i]+"\n";}
+                    files.push(new NativeFile{path:definitions,text:content});link.push(definitions);
+                } else {for(let i=0;i<names.length;i+=1){link.push("-Xlinker");link.push("/EXPORT:"+names[i]);}}
+            } else {
+                const dynamic=join(directory,"exports.dynamic")?;let content="{\n";
+                for(let i=0;i<names.length;i+=1){content+=names[i]+";\n";link.push("-Wl,--undefined="+names[i]);}
+                content+="};\n";files.push(new NativeFile{path:dynamic,text:content});link.push("-Wl,--dynamic-list="+dynamic);
+            }
+        }
+    }
+    link.push(object); link.push(runtimeObject); link.push("-o"); link.push(artifact);
+    if linuxTarget(chosen, options.target) { link.push("-ldl"); }
+    if windows { link.push("-lshell32"); link.push("-lbcrypt"); } else { link.push("-lm"); }
+    commands.push(command(options.clang, link, "native linking"));
+    if apple {
+        if options.dsymutil.length == 0 { return Err( "Apple native builds require dsymutil"); }
+        commands.push(command(options.dsymutil, [artifact, "-o", artifact + ".dSYM"], "debug symbol generation"));
+    }
+    return Ok(new NativeToolchainPlan { _directory: directory, _artifact: artifact, _header: headerPath, _files: files, _commands: commands });
+}
+// New-directory creation is exclusive. Failed builds keep their private
+// directory for diagnostics; the build manager may remove it after inspection.
+export fn executeNativeToolchain(plan: &NativeToolchainPlan): Result<string, string> {
+    if !createDirectory(plan._directory)? { return Err( "native build directory already exists: " + plan._directory); }
+    let index = 0;
+    while index < plan._files.length {
+        const file = clone(plan._files[index]); if !writeText(file.path, file.text)? { return Err( "cannot write native build input: " + file.path); } index += 1;
+    }
+    index = 0;
+    while index < plan._commands.length {
+        const item = clone(plan._commands[index]); let status = 0;
+        match runProcess(item.program, item.arguments) { Ok(value) => { status = value; }, Err(message) => { return Err( item.stage + ": " + message); } }
+        if status != 0 { return Err( item.stage + " failed with status " + toString(status) + " (build directory: " + plan._directory + ")"); }
+        index += 1;
+    }
+    match kind(plan._artifact)? { FileKind.File => { return Ok(plan._artifact); }, _ => { return Err( "native linker did not produce a regular artifact"); } }
+}

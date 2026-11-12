@@ -1,0 +1,160 @@
+// Direct and closure calls use checked signatures and evaluate each argument
+// before accepting the next one. Copy/move ownership transfers at the call.
+import { TextBuilder, toString } from "std/text";
+import { clone } from "std/memory";
+import { TypeStore, SemanticType, CallableType, CallableParameter } from "./semantic_types";
+import { NativeTypeCatalog, llvmType, llvmFunctionSymbol, llvmZero } from "./llvm_types";
+import { nativeResource } from "./llvm_ownership";
+import { LlvmBuilder, LlvmBinding, LlvmValue } from "./llvm_builder";
+import { LlvmLifetimes, CleanupKind, llvmLiteralView } from "./llvm_lifetimes";
+import { llvmFieldAddress } from "./llvm_data";
+
+export struct NativeCall {
+    private signature: CallableType; private target: string; private arguments: string[]; private next: int;
+    private transfers: LlvmValue[]; private temporaries: LlvmValue[]; private callable: LlvmValue | null; private finished: bool;
+}
+fn signature(store: &TypeStore, root: int): Result<CallableType, string> {
+    match store.getType(root)? { SemanticType.Function(value) => { return Ok(value); }, _ => { return Err( "checked call target has no callable type"); } }
+}
+fn make(store: &TypeStore, root: int, target: &string, environment: string | null, callable: LlvmValue | null): Result<NativeCall, string> {
+    const shape = signature(store, root)?; if shape.parameters.length > 1024 { return Err( "native call exceeds its parameter budget"); }
+    let arguments: string[] = [];
+    match environment { value: string => { arguments.push("ptr " + value); }, null => {} }
+    return Ok(new NativeCall { signature: shape, target: target, arguments: arguments, next: 0, transfers: [], temporaries: [], callable: callable, finished: false });
+}
+export fn beginDirectCall(store: &TypeStore, signatureType: int, functionName: &string): Result<NativeCall, string> {
+    return make(store, signatureType, "@" + llvmFunctionSymbol(functionName)?, null, null);
+}
+// Used for already-checked dynamically selected addresses or compiler runtime
+// adapters. The caller owns validation of the target and ABI.
+export fn beginResolvedCall(store: &TypeStore, signatureType: int, target: &string, environment: string | null): Result<NativeCall, string> {
+    if target.length == 0 || target.length > 8388608 { return Err( "invalid resolved native call target"); }
+    return make(store, signatureType, target, environment, null);
+}
+export fn beginClosureCall(builder: &mut LlvmBuilder, lifetime: &mut LlvmLifetimes, store: &TypeStore,
+    callable: &LlvmValue): Result<NativeCall, string> {
+    signature(store, callable.typeId)?; lifetime.track(builder, store, callable)?; const ty = llvmType(store, callable.typeId)?;
+    const code = builder.temp()?; const environment = builder.temp()?; const invalid = builder.temp()?;
+    builder.instruction(code + " = extractvalue " + ty + " " + callable.name + ", 0")?;
+    builder.instruction(environment + " = extractvalue " + ty + " " + callable.name + ", 1")?;
+    builder.instruction(invalid + " = icmp eq ptr " + code + ", null")?; builder.guard(invalid, 7)?;
+    return make(store, callable.typeId, code, environment, clone(callable));
+}
+fn next(self: &NativeCall): Result<CallableParameter, string> {
+    if self.finished || self.next >= self.signature.parameters.length { return Err( "native call has too many arguments"); }
+    return Ok(clone(self.signature.parameters[self.next]));
+}
+// For copy/move arguments the checker supplies an owned moved value when
+// needed. Read-mode temporaries remain live until the call has returned.
+export fn NativeCall.argumentValue(self: &mut Self, builder: &mut LlvmBuilder, lifetime: &mut LlvmLifetimes,
+    store: &TypeStore, input: &LlvmValue, transfer: bool): Result<bool, string> {
+    const parameter = next(self)?; if parameter.typeId != input.typeId { return Err( "native call argument differs from its checked parameter type"); }
+    if parameter.mode == 0 && transfer {
+        if nativeResource(store, input.typeId)? && !input.owned { return Err( "native call transfer argument does not own its resource"); }
+        lifetime.track(builder, store, input)?; self.arguments.push(llvmType(store, parameter.typeId)? + " " + input.name); self.transfers.push(clone(input));
+    } else if parameter.mode == 0 {
+        const owned = lifetime.own(builder, store, input)?; self.arguments.push(llvmType(store, parameter.typeId)? + " " + owned.name); self.transfers.push(owned);
+    } else if parameter.mode == 3 && llvmLiteralView(input) {
+        const owned = lifetime.own(builder, store, input)?; self.arguments.push(llvmType(store, parameter.typeId)? + " " + owned.name); self.transfers.push(owned);
+    } else if parameter.mode == 3 {
+        if nativeResource(store, input.typeId)? && !input.owned { return Err( "move argument does not own its resource"); }
+        lifetime.track(builder, store, input)?; self.arguments.push(llvmType(store, parameter.typeId)? + " " + input.name); self.transfers.push(clone(input));
+    } else if parameter.mode == 1 {
+        const snapshot = builder.slot(store, parameter.typeId, true)?; builder.store(store, snapshot, input)?;
+        self.arguments.push("ptr " + snapshot.address); self.temporaries.push(clone(input)); lifetime.track(builder, store, input)?;
+    } else if parameter.mode == 2 { return Err( "mutable argument requires checked addressable storage"); }
+    else { return Err( "invalid checked argument mode"); }
+    self.next += 1; return Ok(true);
+}
+export fn NativeCall.argumentAddress(self: &mut Self, store: &TypeStore, binding: &LlvmBinding): Result<bool, string> {
+    const parameter = next(self)?; if parameter.typeId != binding.typeId { return Err( "native borrowed argument differs from its checked parameter type"); }
+    if parameter.mode != 1 && parameter.mode != 2 { return Err( "owned argument cannot be passed as an address"); }
+    store.getType(binding.typeId)?; self.arguments.push("ptr " + binding.address); self.next += 1; return Ok(true);
+}
+export fn NativeCall.finish(self: &mut Self, builder: &mut LlvmBuilder, lifetime: &mut LlvmLifetimes,
+    store: &TypeStore): Result<LlvmValue, string> {
+    if self.finished || self.next != self.signature.parameters.length { return Err( "native call has missing or already consumed arguments"); }
+    self.finished = true; let index = 0;
+    while index < self.transfers.length { lifetime.transfer(builder, store, self.transfers[index])?; index += 1; }
+    let arguments = TextBuilder.make(); index = 0;
+    while index < self.arguments.length { if index > 0 { arguments.append(", "); } arguments.append(self.arguments[index]); index += 1; }
+    const resultType = self.signature.result; const ty = llvmType(store, resultType)?; const operands = arguments.finish(); let name = "";
+    if ty == "void" { builder.instruction("call void " + self.target + "(" + operands + ")")?; }
+    else { name = builder.temp()?; builder.instruction(name + " = call " + ty + " " + self.target + "(" + operands + ")")?; }
+    index = 0; while index < self.temporaries.length { lifetime.dispose(builder, store, self.temporaries[index])?; index += 1; }
+    match &self.callable { value: LlvmValue => { lifetime.dispose(builder, store, value)?; }, null => {} }
+    const result = new LlvmValue { name: name, typeId: resultType, owned: nativeResource(store, resultType)? };
+    lifetime.track(builder, store, result)?; return Ok(result);
+}
+// Move an addressable checked binding into a value and clear its old slot.
+export fn llvmMoveBinding(builder: &mut LlvmBuilder, lifetime: &mut LlvmLifetimes, store: &TypeStore,
+    binding: &LlvmBinding): Result<LlvmValue, string> {
+    let value = builder.load(store, binding)?; value.owned = nativeResource(store, binding.typeId)?;
+    const zero = new LlvmValue { name: llvmZero(store, binding.typeId)?, typeId: binding.typeId, owned: false }; builder.store(store, binding, zero)?;
+    lifetime.track(builder, store, value)?; return Ok(value);
+}
+// Bind a parameter at function entry. Read/mut parameters already are pointers;
+// copied or moved arguments arrive by value and are owned by the callee.
+export fn llvmBindParameter(builder: &mut LlvmBuilder, lifetime: &mut LlvmLifetimes, store: &TypeStore,
+    parameter: &CallableParameter, argumentName: &string): Result<LlvmBinding, string> {
+    if parameter.mode == 1 || parameter.mode == 2 { return Ok(new LlvmBinding { address: argumentName, typeId: parameter.typeId }); }
+    if parameter.mode != 0 && parameter.mode != 3 { return Err( "invalid native parameter mode"); }
+    const slot = builder.slot(store, parameter.typeId, false)?;
+    builder.store(store, slot, new LlvmValue { name: argumentName, typeId: parameter.typeId, owned: nativeResource(store, parameter.typeId)? })?;
+    if nativeResource(store, parameter.typeId)? { lifetime.addCleanup(store, slot, CleanupKind.Resource())?; }
+    return Ok(slot);
+}
+
+// A direct function value uses a small environment-taking adapter; closure
+// bodies already receive the environment pointer and use their own symbol.
+export fn llvmDirectAdapter(store: &TypeStore, signatureType: int, functionName: &string): Result<string, string> {
+    const shape = signature(store, signatureType)?; if shape.parameters.length > 1024 { return Err( "native adapter exceeds its parameter budget"); }
+    const name = llvmFunctionSymbol(functionName)?; const result = llvmType(store, shape.result)?;
+    let parameters = TextBuilder.make(); let index = 0;
+    while index < shape.parameters.length {
+        if index > 0 { parameters.append(", "); }
+        const parameter = &shape.parameters[index]; let ty = "ptr";
+        if parameter.mode == 0 || parameter.mode == 3 { ty = llvmType(store, parameter.typeId)?; }
+        else if parameter.mode != 1 && parameter.mode != 2 { return Err( "invalid native adapter parameter mode"); }
+        parameters.append(ty); parameters.append(" %a"); parameters.append(toString(index)); index += 1;
+    }
+    const operands = parameters.finish(); let extra = ""; if operands.length > 0 { extra = ", " + operands; }
+    let output = TextBuilder.make(); output.append("define internal "); output.append(result); output.append(" @"); output.append(name);
+    output.append("_callback(ptr %environment"); output.append(extra); output.append(") {\nentry:\n");
+    if result == "void" { output.append("  call void @"); output.append(name); output.append("("); output.append(operands); output.append(")\n  ret void\n}\n"); }
+    else {
+        output.append("  %result = call "); output.append(result); output.append(" @"); output.append(name); output.append("("); output.append(operands);
+        output.append(")\n  ret "); output.append(result); output.append(" %result\n}\n");
+    }
+    if output.length() > 16777216 { return Err( "native adapter exceeds its output budget"); } return Ok(output.finish());
+}
+export fn llvmFunctionValue(builder: &mut LlvmBuilder, lifetime: &mut LlvmLifetimes, store: &TypeStore,
+    typeId: int, functionName: &string, hasCaptureContext: bool, environment: LlvmValue | null): Result<LlvmValue, string> {
+    signature(store, typeId)?; let env = "null"; let captured: LlvmValue | null = null;
+    match environment {
+        item: LlvmValue => {
+            if !hasCaptureContext { return Err( "direct function adapter cannot have a capture environment"); }
+            match store.getType(item.typeId)? { SemanticType.Array(_) => {}, _ => { return Err( "closure environment must be an owned native array"); } }
+            const owned = lifetime.own(builder, store, item)?; env = owned.name; captured = owned;
+        }, null => {},
+    }
+    let name = llvmFunctionSymbol(functionName)?; if !hasCaptureContext { name = name + "_callback"; }
+    const ty = llvmType(store, typeId)?; const code = builder.temp()?; const result = builder.temp()?;
+    builder.instruction(code + " = insertvalue " + ty + " zeroinitializer, ptr @" + name + ", 0")?;
+    builder.instruction(result + " = insertvalue " + ty + " " + code + ", ptr " + env + ", 1")?;
+    match captured { value: LlvmValue => { lifetime.transfer(builder, store, value)?; }, null => {} }
+    const value = new LlvmValue { name: result, typeId: typeId, owned: true }; lifetime.track(builder, store, value)?; return Ok(value);
+}
+export fn llvmCaptureRecord(builder: &mut LlvmBuilder, store: &TypeStore, recordType: int, environment: &string): Result<LlvmBinding, string> {
+    match store.getType(recordType)? { SemanticType.Nominal(_) => {}, _ => { return Err( "closure capture layout must be a checked record"); } }
+    const address = builder.temp()?; builder.instruction(address + " = call ptr @vr_arr_at(ptr " + environment + ", i32 0)")?;
+    return Ok(new LlvmBinding { address: address, typeId: recordType });
+}
+export fn llvmCaptureBinding(builder: &mut LlvmBuilder, lifetime: &mut LlvmLifetimes, store: &TypeStore,
+    records: &NativeTypeCatalog, captureRecord: &LlvmBinding, name: &string, asynchronous: bool): Result<LlvmBinding, string> {
+    const captured = llvmFieldAddress(builder, store, records, captureRecord, name)?; if !asynchronous { return Ok(captured); }
+    const loaded = builder.load(store, captured)?; const owned = lifetime.own(builder, store, loaded)?; const slot = builder.slot(store, captured.typeId, false)?;
+    builder.store(store, slot, owned)?; lifetime.transfer(builder, store, owned)?;
+    if nativeResource(store, slot.typeId)? { lifetime.addCleanup(store, slot, CleanupKind.Resource())?; }
+    return Ok(slot);
+}

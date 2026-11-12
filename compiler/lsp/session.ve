@@ -1,0 +1,184 @@
+// One native editor session. Analysis is serialized; input batches and version
+// checks precede debounced diagnostics. No user program is compiled or run.
+import {LexExtension} from "../lexer_extension";
+import {ProjectMacroExtension} from "../project_driver";
+import {ModuleParseCache} from "../modules";
+import {Target,hostTarget,validatedTarget} from "../target";
+import {formatSourceWithExtension} from "../formatter";
+import {Span} from "../source";
+import {EditorIndex,moduleAt} from "./model";
+import {EditorAnalysis,EditorIssue,analyzeEditor,emptySpan} from "./check";
+import {hoverAt,definitionAt,completeAt,documentSymbols,workspaceSymbols,sourceUri} from "./query";
+import {TextMap,uriPath,position} from "./text";
+import {entry,field,text,stringValue,number,array,object,requiredText,requiredInt,response,failure,notification} from "./json";
+import {Json,integer} from "std/json";
+import {clone,replace} from "std/memory";
+import {canonicalize,exists} from "std/fs";
+import {parent,fileName,join} from "std/path";
+import {startsWith} from "std/text";
+import {monotonicNanos} from "std/time";
+
+export struct Document{path:string;uri:string;map:TextMap;version:int;dirty:bool=true;synchronized:bool=true;}
+export struct Session{
+    roots:string[]=[];projectRoot:string="";documents:Document[]=[];cache:ModuleParseCache;target:Target;
+    initialized:bool=false;ready:bool=false;shutdown:bool=false;exiting:bool=false;exitCode:int=1;
+    revision:int=0;activeRevision:int=-1;activePath:string="";analysis:EditorAnalysis|null=null;
+    outgoing:Json[]=[];diagnostics:bool=true;debounce:int=350;due:u64=0;
+}
+export fn Session.make():Self=>new Self{cache:ModuleParseCache.make(),target:hostTarget()};
+export fn drain(session:&mut Session):Json[]=>replace(session.outgoing,[]);
+fn log(session:&mut Session,message:&string){session.outgoing.push(notification("window/logMessage",Json.Object([entry("type",integer(2)),entry("message",Json.String(message))])));}
+fn docAt(session:&Session,path:&string):int{let i=0;while i<session.documents.length{if session.documents[i].path==path{return i;}i+=1;}return -1;}
+fn absolute(uri:&string):Result<string,string>{
+    const path=uriPath(uri)?;if exists(path)?{return canonicalize(path);}
+    match parent(path)?{folder:string=>{match fileName(path)?{name:string=>{return join(canonicalize(folder)?,name);},null=>{}}},null=>{}}return Err("document has no existing parent directory");
+}
+fn documentPath(params:&Json):Result<string,string>=>absolute(requiredText(field(params,"textDocument"),"uri")?);
+fn invalidate(session:&mut Session){session.revision+=1;session.due=monotonicNanos()+u64(session.debounce)*u64(1000000);let i=0;while i<session.documents.length{session.documents[i].dirty=true;i+=1;}}
+// @/ is rooted at the compiler entry directory, which can be below the
+// VS Code workspace. A configured directory wins; conventional entries are
+// discovered only among ancestors, never by recursively scanning a workspace.
+export fn projectRootFor(session:&Session,path:&string):Result<string,string>{
+    let directory="";match parent(path)?{value:string=>{directory=value;},null=>{return Err("document has no parent directory");}}
+    let boundary="";let i=0;while i<session.roots.length{const folder=session.roots[i];if (path==folder||startsWith(path,folder+"/")||startsWith(path,folder+"\\"))&&folder.length>boundary.length{boundary=folder;}i+=1;}
+    if session.projectRoot!=""{let base=directory;if boundary!=""{base=boundary;}return canonicalize(join(base,session.projectRoot)?);}
+    if boundary==""{return Ok(directory);}
+    let current=directory;let depth=0;const entries:string[]=["main.ve","lib.ve","main.macos.ve","main.windows.ve","main.linux.ve","main.ios.ve","main.android.ve","main.mobile.ve","main.desktop.ve"];
+    while depth<128&&current.length>=boundary.length{
+        i=0;while i<entries.length{const entry=join(current,entries[i])?;if session.cache.overlay(entry)!=null||exists(entry)?{return Ok(current);}i+=1;}
+        if current==boundary{break;}match parent(current)?{value:string=>{if value==current{break;}current=value;},null=>{break;}}depth+=1;
+    }return Ok(directory);
+}
+fn folders(session:&mut Session,params:&Json){
+    const values=array(field(params,"workspaceFolders"));let i=0;while i<values.length&&session.roots.length<64{match text(field(values[i],"uri")){uri:string=>{match absolute(uri){Ok(path)=>{session.roots.push(path);},Err(_)=>{}}},null=>{}}i+=1;}
+    if session.roots.length==0{match text(field(params,"rootUri")){uri:string=>{match absolute(uri){Ok(path)=>{session.roots.push(path);},Err(_)=>{}}},null=>{}}}
+}
+fn configure(session:&mut Session,settings:&Json):Result<bool,string>{
+    let projectRoot="";match text(field(settings,"projectRoot")){value:string=>{if value.length>32768{return Err("veyra.projectRoot is too long");}projectRoot=value;},null=>{}}
+    let target=hostTarget();match text(field(settings,"target")){value:string=>{
+        if value!="host"&&value!=""{if value=="macos"||value=="linux"||value=="windows"||value=="ios"||value=="android"{target.os=value;}else{target=validatedTarget(value)?;}}
+    },null=>{}}
+    let debounce=350;match number(field(settings,"debounceMs")){value:int=>{if value<0||value>5000{return Err("veyra.debounceMs must be between 0 and 5000");}debounce=value;},null=>{}}
+    let diagnostics=true;match field(settings,"diagnostics"){Json.Boolean(value)=>{diagnostics=value;},_=>{}}
+    session.projectRoot=projectRoot;session.target=target;session.debounce=debounce;session.diagnostics=diagnostics;invalidate(session);return Ok(true);
+}
+fn clearDiagnostics(session:&mut Session,uri:&string){session.outgoing.push(notification("textDocument/publishDiagnostics",Json.Object([entry("uri",Json.String(uri)),entry("diagnostics",Json.Array([]))])));}
+fn issueLocation(index:&EditorIndex,issue:&EditorIssue):Json{
+    const module=moduleAt(index,issue.file);if module<0{return Json.Null;}const uri=sourceUri(issue.file);if uri==""{return Json.Null;}
+    return Json.Object([entry("uri",Json.String(uri)),entry("range",index.files[module].map.range(issue.span))]);
+}
+fn publish(session:&mut Session,document:int){
+    if document<0||document>=session.documents.length{return;}const doc=&session.documents[document];let items:Json[]=[];
+    if session.diagnostics{match &session.analysis{analysis:EditorAnalysis=>{
+        let i=0;while i<analysis.issues.length&&items.length<64{const issue=&analysis.issues[i];let message=issue.message;let span=clone(issue.span);let related:Json[]=[];
+            if issue.file!=doc.path{span=emptySpan();message=issue.file+": "+message;const location=issueLocation(analysis.index,issue);match &location{Json.Null=>{},_=>{related.push(Json.Object([entry("location",clone(location)),entry("message",Json.String(issue.message))]));}}}
+            let n=0;while n<issue.related.length{const source=&issue.related[n];const module=moduleAt(analysis.index,source.file);if module>=0{related.push(Json.Object([entry("location",Json.Object([entry("uri",Json.String(sourceUri(source.file))),entry("range",analysis.index.files[module].map.range(source.span))])),entry("message",Json.String(source.message))]));}n+=1;}
+            items.push(Json.Object([entry("range",doc.map.range(span)),entry("severity",integer(1)),entry("source",Json.String("veyra")),entry("message",Json.String(message)),entry("relatedInformation",Json.Array(related))]));i+=1;
+        }
+    },null=>{}}}
+    session.outgoing.push(notification("textDocument/publishDiagnostics",Json.Object([entry("uri",Json.String(doc.uri)),entry("version",integer(doc.version)),entry("diagnostics",Json.Array(items))])));
+}
+export fn ensureAnalysis<Hook:LexExtension,Extension:ProjectMacroExtension>(session:&mut Session,document:int,hook:&mut Hook,extension:&mut Extension):Result<bool,string>{
+    if document<0||document>=session.documents.length{return Err("document is not open");}if !session.documents[document].synchronized{return Err("document is out of sync; send a full text change or reopen it");}
+    const path=session.documents[document].path;if session.activeRevision!=session.revision||session.activePath!=path{
+        const root=projectRootFor(session,path)?;const target=clone(session.target);session.analysis=null;
+        session.analysis=analyzeEditor(root,path,target,clone(hook),extension,session.cache);session.activeRevision=session.revision;session.activePath=path;
+    }
+    if session.documents[document].dirty{publish(session,document);session.documents[document].dirty=false;}return Ok(true);
+}
+export fn idle<Hook:LexExtension,Extension:ProjectMacroExtension>(session:&mut Session,hook:&mut Hook,extension:&mut Extension){
+    if !session.ready||session.shutdown||monotonicNanos()<session.due{return;}
+    let i=0;while i<session.documents.length{if session.documents[i].dirty&&session.documents[i].synchronized{match ensureAnalysis(session,i,hook,extension){Ok(_)=>{},Err(message)=>{log(session,message);session.documents[i].dirty=false;}}return;}i+=1;}
+}
+fn open(session:&mut Session,params:&Json):Result<bool,string>{
+    const value=field(params,"textDocument");const uri=requiredText(value,"uri")?;const path=absolute(uri)?;const version=requiredInt(value,"version")?;const contents=requiredText(value,"text")?;
+    const map=TextMap.make(contents)?;const existing=docAt(session,path);if existing<0&&session.documents.length>=128{return Err("LSP session supports at most 128 open documents");}
+    session.cache.setOverlay(path,contents)?;
+    const doc=new Document{path:path,uri:uri,map:map,version:version};if existing>=0{session.documents[existing]=doc;}else{session.documents.push(doc);}invalidate(session);return Ok(true);
+}
+fn applyChanges(doc:&Document,changes:&Json[]):Result<TextMap,string>{
+    if changes.length==0{return Err("contentChanges must not be empty");}if changes.length>1000{return Err("too many document changes");}
+    let map=clone(doc.map);let synchronized=doc.synchronized;let i=0;while i<changes.length{
+        const change=&changes[i];const contents=requiredText(change,"text")?;const range=field(change,"range");match &range{
+            Json.Null=>{map=TextMap.make(contents)?;synchronized=true;},
+            _=>{if !synchronized{return Err("incremental changes need a synchronized document");}const start=position(field(range,"start"))?;const end=position(field(range,"end"))?;
+                if start.line>end.line||(start.line==end.line&&start.character>end.character){return Err("document change range is reversed");}
+                const first=map.unitOffset(start);const last=map.unitOffset(end);match number(field(change,"rangeLength")){length:int=>{if length!=last-first{return Err("rangeLength does not match UTF-16 range");}},null=>{}}
+                if contents.length>2097152-(map.text.length-(last-first)){return Err("editor document exceeds 2 Mi UTF-16 units");}
+                const next=map.text.slice(0,first)+contents+map.text.slice(last,map.text.length);map=TextMap.make(next)?;
+            }
+        }if map.text.length>2097152{return Err("editor document exceeds 2 Mi UTF-16 units");}i+=1;
+    }return Ok(map);
+}
+fn change(session:&mut Session,params:&Json):Result<bool,string>{
+    const path=documentPath(params)?;const document=docAt(session,path);if document<0{return Err("didChange requires an open document");}
+    const version=requiredInt(field(params,"textDocument"),"version")?;if version<=session.documents[document].version{return Ok(false);}
+    const changes=array(field(params,"contentChanges"));match applyChanges(session.documents[document],changes){Ok(map)=>{
+        session.cache.setOverlay(path,map.text)?;session.documents[document].map=map;session.documents[document].version=version;session.documents[document].synchronized=true;invalidate(session);return Ok(true);
+    },Err(message)=>{session.documents[document].synchronized=false;session.activeRevision=-1;return Err(message);}}
+}
+fn close(session:&mut Session,params:&Json):Result<bool,string>{
+    const path=documentPath(params)?;const document=docAt(session,path);if document>=0{const uri=session.documents[document].uri;const removed=session.documents.splice(document,1);session.cache.removeOverlay(path);clearDiagnostics(session,uri);session.analysis=null;session.activeRevision=-1;invalidate(session);}return Ok(true);
+}
+fn capabilities():Json=>Json.Object([
+    entry("positionEncoding",Json.String("utf-16")),entry("textDocumentSync",Json.Object([entry("openClose",Json.Boolean(true)),entry("change",integer(2)),entry("save",Json.Boolean(true))])),
+    entry("hoverProvider",Json.Boolean(true)),entry("definitionProvider",Json.Boolean(true)),entry("completionProvider",Json.Object([entry("triggerCharacters",Json.Array([Json.String(".")])),entry("resolveProvider",Json.Boolean(false))])),
+    entry("documentSymbolProvider",Json.Boolean(true)),entry("workspaceSymbolProvider",Json.Boolean(true)),entry("documentFormattingProvider",Json.Boolean(true)),
+    entry("workspace",Json.Object([entry("workspaceFolders",Json.Object([entry("supported",Json.Boolean(true)),entry("changeNotifications",Json.Boolean(true))]))]))
+]);
+fn folderChanges(session:&mut Session,params:&Json){
+    const event=field(params,"event");const removed=array(field(event,"removed"));let i=0;while i<removed.length{match text(field(removed[i],"uri")){uri:string=>{match absolute(uri){Ok(path)=>{let n=session.roots.length-1;while n>=0{if session.roots[n]==path{const gone=session.roots.splice(n,1);}n-=1;}},Err(_)=>{}}},null=>{}}i+=1;}
+    const added=array(field(event,"added"));i=0;while i<added.length&&session.roots.length<64{match text(field(added[i],"uri")){uri:string=>{match absolute(uri){Ok(path)=>{session.roots.push(path);},Err(_)=>{}}},null=>{}}i+=1;}invalidate(session);
+}
+fn notify(session:&mut Session,method:&string,params:&Json):Result<bool,string>{
+    if method=="initialized"{session.ready=true;return Ok(true);}
+    if method=="textDocument/didOpen"{return open(session,params);}if method=="textDocument/didChange"{return change(session,params);}if method=="textDocument/didClose"{return close(session,params);}
+    if method=="textDocument/didSave"||method=="workspace/didChangeWatchedFiles"{invalidate(session);return Ok(true);}
+    if method=="workspace/didChangeWorkspaceFolders"{folderChanges(session,params);return Ok(true);}
+    if method=="workspace/didChangeConfiguration"{const settings=field(params,"settings");let value=field(settings,"veyra");if !object(value){value=clone(settings);}configure(session,value)?;if !session.diagnostics{let i=0;while i<session.documents.length{const uri=session.documents[i].uri;clearDiagnostics(session,uri);i+=1;}}return Ok(true);}
+    // Work is synchronous and finite. A cancellation already queued before a
+    // request is checked by the transport; running compiler work is not preempted.
+    return Ok(true);
+}
+fn request<Hook:LexExtension,Extension:ProjectMacroExtension>(session:&mut Session,method:&string,params:&Json,hook:&mut Hook,extension:&mut Extension):Result<Json,string>{
+    if method=="workspace/symbol"{match &session.analysis{analysis:EditorAnalysis=>{let query="";match text(field(params,"query")){value:string=>{query=value;},null=>{}}return Ok(workspaceSymbols(analysis.index,query));},null=>{return Ok(Json.Array([]));}}}
+    if method=="veyra/virtualDocument"{
+        const uri=requiredText(params,"uri")?;match &session.analysis{analysis:EditorAnalysis=>{let i=0;while i<analysis.index.files.length{const file=&analysis.index.files[i];if startsWith(file.path,"@")&&sourceUri(file.path)==uri{return Ok(Json.String(file.map.text));}i+=1;}},null=>{}}return Err("virtual source is not part of the active project");
+    }
+    const path=documentPath(params)?;const document=docAt(session,path);if document<0{return Err("document is not open");}
+    if method=="textDocument/formatting"{
+        const map=&session.documents[document].map;match formatSourceWithExtension(map.source,hook){Ok(contents)=>{if contents==map.text{return Ok(Json.Array([]));}const span=new Span{start:0,end:map.source.length(),line:1,column:1};return Ok(Json.Array([Json.Object([entry("range",map.range(span)),entry("newText",Json.String(contents))])]));},Err(_)=>{return Ok(Json.Array([]));}}
+    }
+    ensureAnalysis(session,document,hook,extension)?;
+    match &session.analysis{analysis:EditorAnalysis=>{
+        const module=moduleAt(analysis.index,path);if module<0{if method=="textDocument/completion"{return Ok(Json.Array([]));}return Ok(Json.Null);}
+        if method=="textDocument/documentSymbol"{return Ok(documentSymbols(analysis.index,module));}
+        const location=position(field(params,"position"))?;const offset=analysis.index.files[module].map.byteOffset(location);
+        if method=="textDocument/hover"{return Ok(hoverAt(analysis.index,module,offset));}if method=="textDocument/definition"{return Ok(definitionAt(analysis.index,module,offset));}if method=="textDocument/completion"{return Ok(completeAt(analysis.index,module,offset));}
+    },null=>{}}return Ok(Json.Null);
+}
+fn known(method:&string):bool=>method=="textDocument/hover"||method=="textDocument/definition"||method=="textDocument/completion"||method=="textDocument/documentSymbol"||method=="textDocument/formatting"||method=="workspace/symbol"||method=="veyra/virtualDocument";
+export fn dispatch<Hook:LexExtension,Extension:ProjectMacroExtension>(session:&mut Session,message:&Json,hook:&mut Hook,extension:&mut Extension){
+    let id=Json.Null;let hasId=false;match message.get("id"){value:Json=>{id=value;hasId=true;},null=>{}}
+    let validId=true;match &id{Json.Null=>{},Json.String(_)=>{},Json.Number(_)=>{},_=>{validId=false;}}
+    let method="";match text(field(message,"method")){value:string=>{method=value;},null=>{}}
+    if !object(message)||!validId||stringValue(field(message,"jsonrpc"))!="2.0"||method==""{
+        // Responses to our notifications are ignored, but invalid requests get
+        // a null-id Invalid Request error, as JSON-RPC requires.
+        if object(message)&&method==""&&hasId&&(message.get("result")!=null||message.get("error")!=null){return;}
+        session.outgoing.push(failure(Json.Null,-32600,"Invalid Request"));return;
+    }
+    const params=field(message,"params");
+    if method=="exit"&&!hasId{session.exiting=true;if session.shutdown{session.exitCode=0;}return;}
+    if method=="initialize"&&hasId{
+        if session.initialized{session.outgoing.push(failure(id,-32600,"server is already initialized"));return;}
+        match configure(session,field(params,"initializationOptions")){Ok(_)=>{},Err(error)=>{session.outgoing.push(failure(id,-32602,error));return;}}
+        folders(session,params);session.initialized=true;session.outgoing.push(response(id,Json.Object([entry("capabilities",capabilities()),entry("serverInfo",Json.Object([entry("name",Json.String("Veyra")),entry("version",Json.String("0.3.0"))]))])));return;
+    }
+    if !session.initialized{if hasId{session.outgoing.push(failure(id,-32002,"Server not initialized"));}return;}
+    if session.shutdown{if hasId{session.outgoing.push(failure(id,-32600,"server is shutting down"));}return;}
+    if method=="shutdown"&&hasId{session.shutdown=true;session.analysis=null;session.outgoing.push(response(id,Json.Null));return;}
+    if !hasId{match notify(session,method,params){Ok(_)=>{},Err(message)=>{log(session,message);}}return;}
+    if !known(method){session.outgoing.push(failure(id,-32601,"Method not found"));return;}
+    match request(session,method,params,hook,extension){Ok(result)=>{session.outgoing.push(response(id,result));},Err(message)=>{session.outgoing.push(failure(id,-32602,message));}}
+}

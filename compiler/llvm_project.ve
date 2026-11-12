@@ -1,0 +1,327 @@
+// Lower a fully checked project into LLVM and its C boundary sources. The
+// semantic driver supplies the reachable bodies and checked dynamic/FFI plans.
+import { Map } from "std/maps";
+import { toString } from "std/text";
+import { Span } from "./source";
+import { ModuleGraph } from "./modules";
+import { TypeStore, SemanticType } from "./semantic_types";
+import { SemanticWorld, SemanticWorldExtension } from "./semantic_world";
+import { CheckedFunctionBody } from "./semantic_function_body";
+import { FunctionBodyState } from "./semantic_body_state";
+import { CheckedLambda, CheckedFieldDefault } from "./semantic_project_checker";
+import { ResolvedProjectRoots } from "./project_seed";
+import { ReachableProject, reachableProject } from "./project_reachability";
+import { selectReachableDynamicProject } from "./project_dynamic_erasure";
+import { planProjectBoundaries } from "./project_ffi";
+import { DeclarationError } from "./semantic_declarations";
+import { checkedTypeRoots } from "./semantic_reference_presence";
+import { ReferenceProjectResult, ReferenceDiagnostic } from "./reference_project";
+import { prepareReferenceProject } from "./reference_project_prepare";
+import { NativeTypeCatalog } from "./llvm_types";
+import { prepareNativeTypes } from "./llvm_semantic_types";
+import { LlvmGlobals } from "./llvm_data";
+import { NativeDynamicPlan } from "./llvm_vtable_plan";
+import { NativeAsyncPlan, AsyncBodyPlan } from "./project_async_plan";
+import { AwaitLoweringPlan } from "./llvm_coroutines";
+import { ContextKind } from "./semantic_context_intrinsics";
+import { llvmDispatchAdapter } from "./llvm_dispatch";
+import { llvmUiAdapter } from "./llvm_ui";
+import { NativeDescriptors } from "./llvm_dynamic";
+import { NativeExpressionRuntimeHost, syntheticNativeRoots } from "./llvm_expression_host";
+import { NativeBodyOutput, emitNativeFunction } from "./llvm_statements";
+import { emitNativeDefault, emitNativeLambda } from "./llvm_synthetic_bodies";
+import { LlvmFunctionPlan, LlvmExternalFunction, LlvmModulePlan, llvmModule } from "./llvm_module";
+import { FfiPlan, validateFfiPlan } from "./semantic_ffi";
+import { llvmFfiBridge } from "./llvm_ffi";
+import { ffiHeader, ffiSource } from "./ffi_emit";
+import { clone } from "std/memory";
+
+export struct CheckedNativeOptions { source: string; entry: string | null; library: bool; dev: bool; }
+export struct CheckedNativeOutput { ir: string; ffi: string; header: string; records: NativeTypeCatalog; references: ReferenceProjectResult; }
+struct Roots { values: int[]; seen: Map<int, int>; }
+fn fallback(): Span => new Span { start: 0, end: 0, line: 1, column: 1 };
+fn appendRoots(roots: &mut Roots, store: &TypeStore, values: &int[]): Result<bool, string> {
+    let index = 0;
+    while index < values.length {
+        const value = values[index]; store.getType(value)?;
+        if !roots.seen.has(value) {
+            if roots.values.length >= 65536 { return Err( "native project exceeds its type root budget"); }
+            roots.seen.set(value, 1); roots.values.push(value);
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn usesUiRun(state: &FunctionBodyState): bool {
+    const calls = state.checked.runtimes(); let index = 0;
+    while index < calls.length { if calls[index].intrinsic.name == "uiRunPrimitive" { return true; } index += 1; } return false;
+}
+fn bodyRoots(store: &TypeStore, bodies: &CheckedFunctionBody[], roots: &mut Roots): Result<bool, string> {
+    let index = 0;
+    while index < bodies.length { appendRoots(roots, store, checkedTypeRoots(bodies[index].state, bodies[index].signature)?)?; index += 1; }
+    return Ok(true);
+}
+fn queryDescriptors(store: &TypeStore, state: &FunctionBodyState, descriptors: &mut Roots): Result<bool, string> {
+    const queries = state.checked.typeQueries(); let index = 0;
+    while index < queries.length {
+        match store.getType(queries[index].source)? {
+            SemanticType.Dynamic(_) => { appendRoots(descriptors, store, [queries[index].target])?; }, _ => {},
+        }
+        index += 1;
+    }
+    const tasks = state.checked.tasks(); index = 0;
+    while index < tasks.length {
+        if tasks[index].intrinsic.kind.callback() {
+            match store.getType(tasks[index].signature)? {
+                SemanticType.Function(shape) => {
+                    if shape.parameters.length == 0 { return Err( "task callback descriptor is missing"); }
+                    appendRoots(descriptors, store, [shape.parameters[shape.parameters.length - 1].typeId])?;
+                },
+                _ => { return Err( "task descriptor has no checked signature"); },
+            }
+        }
+        index += 1;
+    }
+    const contexts = state.checked.contexts(); index = 0;
+    while index < contexts.length {
+        match contexts[index].descriptor { value: int => { appendRoots(descriptors, store, [value])?; }, null => {} }
+        if contexts[index].intrinsic.kind == ContextKind.InitDefault {
+            match store.getType(contexts[index].signature)? { SemanticType.Function(shape) => {
+                if shape.parameters.length != 3 { return Err( "context cleanup descriptor is missing"); }
+                appendRoots(descriptors, store, [shape.parameters[2].typeId])?;
+            }, _ => { return Err( "context cleanup has no checked signature"); } }
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn contextAdapters(store: &TypeStore, records: &NativeTypeCatalog, state: &FunctionBodyState,
+    seen: &mut Map<int, int>, output: &mut string[]): Result<bool, string> {
+    const contexts = state.checked.contexts(); let index = 0;
+    while index < contexts.length {
+        const fact = clone(contexts[index]);
+        if fact.intrinsic.kind == ContextKind.Dispatch {
+            match fact.descriptor { work: int => { if !seen.has(work) {
+                match store.getType(fact.signature)? { SemanticType.Function(shape) => {
+                    if shape.parameters.length != 1 || shape.parameters[0].typeId != work { return Err( "dispatch signature differs from its work descriptor"); }
+                    if output.length >= 65536 { return Err( "too many native context adapters"); }
+                    output.push(llvmDispatchAdapter(store, records, work, shape.result)?); seen.set(work, 1);
+                }, _ => { return Err( "dispatch has no checked signature"); } }
+            } }, null => { return Err( "dispatch work descriptor is missing"); } }
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn adapters(output: &mut string[], seen: &mut Map<string, int>, names: &string[]): Result<bool, string> {
+    let index = 0;
+    while index < names.length {
+        if !seen.has(names[index]) {
+            if output.length >= 65536 { return Err( "native project exceeds its adapter budget"); }
+            seen.set(names[index], 1); output.push(names[index]);
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn addBody(output: &mut LlvmFunctionPlan[], adaptersOut: &mut string[], seen: &mut Map<string, int>, support: &mut string[],
+    result: &NativeBodyOutput): Result<bool, string> {
+    if output.length >= 65536 { return Err( "native project exceeds its function budget"); }
+    output.push(clone(result.function)); adapters(adaptersOut, seen, result.adapters)?;
+    let index = 0; while index < result.support.length {
+        if support.length >= 65536 { return Err( "native project exceeds its support-body budget"); }
+        support.push(result.support[index]); index += 1;
+    }
+    return Ok(true);
+}
+fn bodyIndex(bodies: &CheckedFunctionBody[]): Result<Map<string, int>, string> {
+    let result = Map<string, int>.make(); let index = 0;
+    while index < bodies.length {
+        if bodies[index].name.length == 0 || result.has(bodies[index].name) { return Err( "duplicate checked native function"); }
+        result.set(bodies[index].name, index); index += 1;
+    }
+    return Ok(result);
+}
+fn validateBoundaries(store: &TypeStore, records: &NativeTypeCatalog, bodies: &CheckedFunctionBody[],
+    boundaries: &FfiPlan[]): Result<LlvmExternalFunction[], string> {
+    const index = bodyIndex(bodies)?; let imports = Map<string, int>.make(); let exports = Map<string, int>.make();
+    let external: LlvmExternalFunction[] = []; let position = 0;
+    while position < boundaries.length {
+        const plan = clone(boundaries[position]); if plan.index != position { return Err( "C boundary indices must be contiguous"); }
+        validateFfiPlan(store, records, plan)?; let body = -1;
+        match index.get(plan.function) { value: int => { body = value; }, null => { return Err( "C boundary has no checked function"); } }
+        if bodies[body].signature != plan.signature || bodies[body].foreign != plan.imported { return Err( "C boundary differs from its checked function"); }
+        if plan.imported {
+            if imports.has(plan.function) { return Err( "duplicate foreign function boundary"); }
+            imports.set(plan.function, 1); external.push(new LlvmExternalFunction { name: plan.function, signature: plan.signature });
+        } else {
+            if exports.has(plan.symbol) { return Err( "duplicate native export symbol"); } exports.set(plan.symbol, 1);
+        }
+        position += 1;
+    }
+    position = 0;
+    while position < bodies.length { if bodies[position].foreign && !imports.has(bodies[position].name) { return Err( "checked foreign function has no C boundary"); } position += 1; }
+    return Ok(external);
+}
+// This implementation is private: callers must first validate the exact
+// checked project. The whole-project path below retains that proof while
+// selecting a subset of the same immutable checked bodies.
+fn lowerCheckedNativeProjectValidated<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    graph: &ModuleGraph, bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[],
+    dynamic: &NativeDynamicPlan, asynchronous: &NativeAsyncPlan, descriptorRoots: &int[], boundaries: &FfiPlan[], options: &CheckedNativeOptions,
+    referenceResult: &ReferenceProjectResult): Result<CheckedNativeOutput, string> {
+    if !dynamic.isSealed() || !referenceResult.validated || options.source.length == 0 || options.library && options.entry != null || options.dev && options.library {
+        return Err( "invalid checked native project options or reference proof");
+    }
+    let roots = new Roots { values: [], seen: Map<int, int>.make() }; bodyRoots(store, bodies, roots)?;
+    let requiredDescriptors = new Roots { values: [], seen: Map<int, int>.make() };
+    appendRoots(requiredDescriptors, store, descriptorRoots)?; let item = 0;
+    while item < bodies.length { queryDescriptors(store, bodies[item].state, requiredDescriptors)?; item += 1; }
+    item = 0; while item < lambdas.length { queryDescriptors(store, lambdas[item].state, requiredDescriptors)?; item += 1; }
+    item = 0; while item < defaults.length { queryDescriptors(store, defaults[item].state, requiredDescriptors)?; item += 1; }
+    const synthetic = syntheticNativeRoots(store, defaults, lambdas)?; appendRoots(roots, store, synthetic)?;
+    const dynamicRoots = dynamic.nativeRoots(store)?; appendRoots(roots, store, dynamicRoots)?;
+    const asyncRoots = asynchronous.typeRoots()?; appendRoots(roots, store, asyncRoots)?; appendRoots(roots, store, requiredDescriptors.values)?;
+    let index = 0; while index < boundaries.length { appendRoots(roots, store, [boundaries[index].signature])?; index += 1; }
+    // Descriptor callbacks are represented by arrays of their payload type.
+    index = 0;
+    while index < requiredDescriptors.values.length {
+        const array = store.internType(SemanticType.Array(requiredDescriptors.values[index]))?; appendRoots(roots, store, [array])?; index += 1;
+    }
+    const records = prepareNativeTypes(store, world, roots.values, fallback())?; const external = validateBoundaries(store, records, bodies, boundaries)?;
+    let globals = LlvmGlobals.make(); let host = NativeExpressionRuntimeHost<External>.make(defaults, lambdas, dynamic, asynchronous);
+    let functions: LlvmFunctionPlan[] = []; let adapterNames: string[] = []; let adapterIndex = Map<string, int>.make(); let support: string[] = [];
+    let ui = false; index = 0; while index < bodies.length { if usesUiRun(bodies[index].state) { ui = true; } index += 1; }
+    index = 0; while index < lambdas.length { if usesUiRun(lambdas[index].state) { ui = true; } index += 1; }
+    index = 0; while index < defaults.length { if usesUiRun(defaults[index].state) { ui = true; } index += 1; }
+    if ui { support.push(llvmUiAdapter()); }
+    let dispatchIndex = Map<int, int>.make(); index = 0;
+    while index < bodies.length { contextAdapters(store, records, bodies[index].state, dispatchIndex, support)?; index += 1; }
+    index = 0; while index < lambdas.length { contextAdapters(store, records, lambdas[index].state, dispatchIndex, support)?; index += 1; }
+    index = 0; while index < defaults.length { contextAdapters(store, records, defaults[index].state, dispatchIndex, support)?; index += 1; }
+    index = 0;
+    while index < bodies.length {
+        const body = clone(bodies[index]);
+        if !body.foreign {
+            if body.module < 0 || body.module >= graph.modules.length || body.item < 0 || body.item >= graph.modules[body.module].syntax.items.length {
+                return Err( "checked native function has an invalid syntax owner");
+            }
+            const tree = clone(graph.modules[body.module].syntax); const source = clone(graph.modules[body.module].source); const span = clone(tree.items[body.item].span);
+            let output = emitNativeFunction(host, globals, store, world, records, body, source, tree, span, referenceResult.approves(body.name))?;
+            output.function.debugPath = graph.modules[body.module].path; addBody(functions, adapterNames, adapterIndex, support, output)?;
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < defaults.length {
+        const value = clone(defaults[index]); if value.module < 0 || value.module >= graph.modules.length { return Err( "invalid native field default module"); }
+        const tree = clone(graph.modules[value.module].syntax); if value.expression < 0 || value.expression >= tree.expressions.length { return Err( "invalid native field default syntax"); }
+        let output = emitNativeDefault(host, globals, store, world, records, value, graph.modules[value.module].source, tree,
+            tree.expressions[value.expression].span, referenceResult.approves(value.name))?;
+        output.function.debugPath = graph.modules[value.module].path; addBody(functions, adapterNames, adapterIndex, support, output)?; index += 1;
+    }
+    index = 0;
+    while index < lambdas.length {
+        const value = clone(lambdas[index]); if value.module < 0 || value.module >= graph.modules.length { return Err( "invalid native closure module"); }
+        const tree = clone(graph.modules[value.module].syntax); let span = fallback();
+        match value.expression { root: int => { if root < 0 || root >= tree.expressions.length { return Err( "invalid native closure syntax"); } span = clone(tree.expressions[root].span); },
+            null => { match value.statement { root: int => { if root < 0 || root >= tree.statements.length { return Err( "invalid native defer syntax"); } span = clone(tree.statements[root].span); },
+                null => { return Err( "native closure has no syntax owner"); } } } }
+        let output = emitNativeLambda(host, globals, store, world, records, value, graph.modules[value.module].source, tree, span, referenceResult.approves(value.name))?;
+        output.function.debugPath = graph.modules[value.module].path; addBody(functions, adapterNames, adapterIndex, support, output)?; index += 1;
+    }
+    index = 0;
+    while index < boundaries.length { support.push(llvmFfiBridge(store, records, boundaries[index])?); index += 1; }
+    const cSource = ffiSource(store, records, boundaries, options.library)?; let header = "";
+    if options.library { header = ffiHeader(store, records, boundaries)?; }
+    let descriptors = NativeDescriptors.make(); index = 0;
+    while index < requiredDescriptors.values.length { descriptors.add(store, requiredDescriptors.values[index])?; index += 1; }
+    let asyncEntry: AwaitLoweringPlan | null = null;
+    match options.entry { name: string => { match asynchronous.find(name) { value: AsyncBodyPlan => { asyncEntry = clone(value.root); }, null => {} } }, null => {} }
+    const plan = new LlvmModulePlan { source: options.source, functions: functions, externals: external, adapters: adapterNames,
+        entry: options.entry, library: options.library, dev: options.dev, nativeExports: cSource.length > 0,
+        asyncEntry: asyncEntry, extraRoots: asyncRoots, supportGlobals: [], supportBodies: support };
+    const ir = llvmModule(store, records, dynamic, descriptors, globals, plan)?;
+    return Ok(new CheckedNativeOutput { ir: ir, ffi: cSource, header: header, records: records, references: clone(referenceResult) });
+}
+
+// Full-project checking is complete before this point. Reachable dynamic
+// witnesses can themselves introduce calls and erasures, so grow the selected
+// bodies and their checked tables together to a bounded fixed point.
+struct ReachableNativePlans { project: ReachableProject; dynamic: NativeDynamicPlan; asynchronous: NativeAsyncPlan; }
+fn reachableNativePlans<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    graph: &ModuleGraph, roots: &ResolvedProjectRoots, bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[],
+    defaults: &CheckedFieldDefault[], checked: &NativeDynamicPlan, asynchronous: &NativeAsyncPlan): Result<ReachableNativePlans, string> {
+    let dynamic = NativeDynamicPlan.make(); dynamic.seal()?;
+    let project = reachableProject(roots, bodies, lambdas, defaults, dynamic, asynchronous)?;
+    let work = 0;
+    while true {
+        work += bodies.length + lambdas.length + defaults.length + 1;
+        if work > 16777216 { return Err( "reachable native planning exceeds its work budget"); }
+        dynamic = selectReachableDynamicProject(store, world, graph, checked, project.functions, project.lambdas, project.defaults)?;
+        const next = reachableProject(roots, bodies, lambdas, defaults, dynamic, asynchronous)?;
+        if next.functions.length < project.functions.length || next.lambdas.length < project.lambdas.length || next.defaults.length < project.defaults.length {
+            return Err( "reachable native planning lost a checked body");
+        }
+        if next.functions.length == project.functions.length && next.lambdas.length == project.lambdas.length && next.defaults.length == project.defaults.length {
+            let selectedAsync = NativeAsyncPlan.make(); let index = 0;
+            while index < next.functions.length {
+                match asynchronous.find(next.functions[index].name) { value: AsyncBodyPlan => { selectedAsync.add(value)?; }, null => {} }
+                index += 1;
+            }
+            index = 0;
+            while index < next.lambdas.length {
+                match asynchronous.find(next.lambdas[index].name) { value: AsyncBodyPlan => { selectedAsync.add(value)?; }, null => {} }
+                index += 1;
+            }
+            return Ok(new ReachableNativePlans { project: next, dynamic: dynamic, asynchronous: selectedAsync });
+        }
+        project = next;
+    }
+}
+
+// Public lower-level entry points still perform their own reference check.
+// No caller can supply a detached or fabricated reference proof here.
+export fn lowerCheckedNativeProject<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    graph: &ModuleGraph, bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[],
+    dynamic: &NativeDynamicPlan, asynchronous: &NativeAsyncPlan, descriptorRoots: &int[], boundaries: &FfiPlan[], options: &CheckedNativeOptions): Result<CheckedNativeOutput, string> {
+    if !dynamic.isSealed() || options.source.length == 0 || options.library && options.entry != null || options.dev && options.library {
+        return Err( "invalid checked native project options");
+    }
+    const references = prepareReferenceProject(store, world, graph, bodies, lambdas, defaults, dynamic)?;
+    if !references.validated {
+        if references.errors.length == 0 { return Err( "reference analysis did not produce a checked project"); }
+        const issue = references.errors[0]; return Err( issue.function + ":" + toString(issue.span.line) + ":" + toString(issue.span.column) + ": " + issue.message);
+    }
+    return lowerCheckedNativeProjectValidated(store, world, graph, bodies, lambdas, defaults, dynamic, asynchronous,
+        descriptorRoots, boundaries, options, references);
+}
+
+export struct WholeProjectReferenceFailure { issue: ReferenceDiagnostic | null; }
+export struct CheckedWholeProjectOutput { native: CheckedNativeOutput; boundaries: FfiPlan[]; }
+fn declarationMessage(graph: &ModuleGraph, error: &DeclarationError): string {
+    let file = "<project>";
+    if error.module >= 0 && error.module < graph.modules.length { file = graph.modules[error.module].path; }
+    return file + ":" + toString(error.span.line) + ":" + toString(error.span.column) + ": " + error.message;
+}
+// Analyze every checked body before reachability. The validated result never
+// escapes to a caller-supplied lowering function: this module immediately uses
+// it for a subset of the same bodies and the selected checked dynamic plan.
+export fn lowerCheckedWholeProject<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    graph: &ModuleGraph, bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[],
+    roots: &ResolvedProjectRoots, dynamic: &NativeDynamicPlan, asynchronous: &NativeAsyncPlan, descriptorRoots: &int[],
+    options: &CheckedNativeOptions, failure: &mut WholeProjectReferenceFailure): Result<CheckedWholeProjectOutput, string> {
+    failure.issue = null;
+    const references = prepareReferenceProject(store, world, graph, bodies, lambdas, defaults, dynamic)?;
+    if !references.validated {
+        if references.errors.length == 0 { return Err( "reference analysis did not produce a checked project"); }
+        const issue = clone(references.errors[0]); failure.issue = clone(issue);
+        return Err( issue.function + ":" + toString(issue.span.line) + ":" + toString(issue.span.column) + ": " + issue.message);
+    }
+    const selected = reachableNativePlans(store, world, graph, roots, bodies, lambdas, defaults, dynamic, asynchronous)?;
+    const reachable = clone(selected.project); let boundaries: FfiPlan[] = [];
+    match planProjectBoundaries(graph, reachable.functions) { Ok(value) => { boundaries = value; }, Err(error) => { return Err( declarationMessage(graph, error)); } }
+    const native = lowerCheckedNativeProjectValidated(store, world, graph, reachable.functions, reachable.lambdas, reachable.defaults,
+        selected.dynamic, selected.asynchronous, descriptorRoots, boundaries, options, references)?;
+    return Ok(new CheckedWholeProjectOutput { native: native, boundaries: boundaries });
+}

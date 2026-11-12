@@ -1,0 +1,622 @@
+import {validateNativeSdk,nativeSdkSource} from "./native_sdk_sources";
+// Experimental source graph loader. Standard imports are recorded without
+// resolving their exported symbols. It is not yet the compiler's resolver.
+import { Source, Span } from "./source";
+import { parseModuleWithExtension,parseEditorModuleWithExtension } from "./parser";
+import { PlainLexExtension } from "./lexer";
+import { LexExtension } from "./lexer_extension";
+import { ModuleTree, ModuleItemKind } from "./ast";
+import { selectTarget } from "./cfg";
+import { lowerGlobals } from "./global_lowering";
+import { Target, hostTarget } from "./target";
+import { platformModuleCandidates, platformModuleVariants } from "./platform_modules";
+import { FileKind, kind, canonicalize, readBytes, readDirectory } from "std/fs";
+import { isFullyQualified, join, parent, fileName, extension } from "std/path";
+import { startsWith, slice, toString, utf8 } from "std/text";
+import { embeddedStandardPaths } from "./standard_sources";
+import {compilationStandardSource} from "./standard_source_input";
+import { Map } from "std/maps";
+import { replace, clone } from "std/memory";
+import { TestFunction, TestEntryText, collectTests, testEntrySource } from "./test_entry";
+
+export struct ModuleError { file: string; message: string; span: Span | null; }
+export struct LoadedModule { path: string; source: Source; syntax: ModuleTree; }
+export struct ModuleEdge { from: int; target: int | null; path: string; standard: bool; span: Span; specifier: string = ""; }
+export struct ModuleGraph { modules: LoadedModule[]; edges: ModuleEdge[]; absentSources: string[] = []; }
+
+// A cache belongs to one long-lived compiler session with a fixed lexer
+// configuration. Trees are stored before target selection, node identities,
+// macro expansion and checking, and are copied on every reuse. Exact source
+// bytes decide hits, so timestamp changes and same-size edits are visible.
+struct CachedModule { bytes: u8[]; syntax: ModuleTree; }
+export struct ModuleParseCache {
+    private _editor:bool=false; private _issues:ModuleError[]=[]; private _editorGlobals:Map<string,Span[]>=Map<string,Span[]>.make();
+    private _overlays:Map<string,string>=Map<string,string>.make(); private _overlayUnits:int=0;
+    private _enabled: bool; private _project: Map<string, CachedModule>; private _standard: Map<string, CachedModule>; private _bytes: int;
+}
+export fn ModuleParseCache.make(): Self => new Self { _enabled: true, _project: Map<string, CachedModule>.make(),
+    _standard: Map<string, CachedModule>.make(), _bytes: 0 };
+export fn ModuleParseCache.disabled(): Self => new Self { _enabled: false, _project: Map<string, CachedModule>.make(),
+    _standard: Map<string, CachedModule>.make(), _bytes: 0 };
+export fn ModuleParseCache.editor(self:&mut Self){self._editor=true;}
+export fn ModuleParseCache.clearEditorIssues(self:&mut Self){self._issues=[];self._editorGlobals.clear();}
+export fn ModuleParseCache.globalNames(self:&Self,path:&string):Span[]{match self._editorGlobals.get(path){values:Span[]=>{return values;},null=>{return [];}}}
+export fn ModuleParseCache.editorIssues(self:&Self):ModuleError[]=>clone(self._issues);
+// Unsaved editor buffers are session-local inputs, never files or build outputs.
+export fn ModuleParseCache.setOverlay(self:&mut Self,path:&string,text:&string):Result<bool,string>{
+    if !isFullyQualified(path)?{return Err("source overlay requires an absolute path");}
+    if text.length>2097152{return Err("editor document exceeds 2 Mi UTF-16 units");}
+    let previous=0;match self._overlays.get(path){value:string=>{previous=value.length;},null=>{}}
+    if !self._overlays.has(path)&&self._overlays.size()>=128{return Err("editor session exceeds128 open documents");}
+    if text.length>8388608-(self._overlayUnits-previous){return Err("editor session exceeds8 Mi UTF-16 units");}
+    self._overlays.set(path,text);self._overlayUnits=self._overlayUnits-previous+text.length;return Ok(true);
+}
+export fn ModuleParseCache.removeOverlay(self:&mut Self,path:&string){
+    match self._overlays.remove(path){value:string=>{self._overlayUnits-=value.length;},null=>{}}
+}
+export fn ModuleParseCache.overlay(self:&Self,path:&string):string|null=>self._overlays.get(path);
+// New unsaved files still require a real, exact-case containing directory.
+fn overlayPath(raw:&string,found:&mut Map<string,int>,cache:&ModuleParseCache):Result<string|null,string>{
+    if cache._overlays.size()==0{return Ok(null);}
+    let directory="";match parent(raw)?{value:string=>{directory=checkedPath(value,true,found)?;},null=>{return Ok(null);}}
+    let name="";match fileName(raw)?{value:string=>{name=value;},null=>{return Ok(null);}}
+    if name=="."||name==".."{return Ok(null);}const candidate=join(directory,name)?;
+    if cache._overlays.has(candidate){return Ok(candidate);}return Ok(null);
+}
+fn checkedSourcePath(raw:&string,found:&mut Map<string,int>,cache:&ModuleParseCache):Result<string,string>{
+    if kind(raw)?!=null{return checkedPath(raw,false,found);}
+    match overlayPath(raw,found,cache)?{value:string=>{return Ok(value);},null=>{return Err("filesystem path does not exist");}}
+}
+fn sourceMatches(source: &Source, bytes: &u8[]): bool {
+    if source.length() != bytes.length { return false; } let index = 0;
+    while index < bytes.length { if source.byteAt(index) != int(bytes[index]) { return false; } index += 1; }
+    return true;
+}
+// Keep already admitted files rather than thrashing when the graph is larger
+// than the cache. Unreachable files are evicted only after a successful load.
+fn retainCachedProject(cache: &mut ModuleParseCache, graph: &ModuleGraph) {
+    if !cache._enabled { return; }
+    let wanted = Map<string, int>.make(); let index = 0;
+    while index < graph.modules.length { wanted.set(graph.modules[index].path, 1); index += 1; }
+    const keys = cache._project.keys(); index = 0;
+    while index < keys.length {
+        const path = keys[index]; if !wanted.has(path) {
+            match cache._project.get(path) { entry: CachedModule => { cache._bytes -= entry.bytes.length; }, null => {} }
+            cache._project.delete(path);
+        }
+        index += 1;
+    }
+}
+
+// Optional packages may provide source declarations under explicit import
+// names. Their contents and identity are supplied by the extension, not by
+// the lexer or core module resolver.
+export interface VirtualModuleProvider {
+    virtualSource(self: &Self, name: &string): string | null;
+}
+export struct NoVirtualModules {}
+export fn NoVirtualModules.virtualSource(self: &Self, name: &string): string | null => null;
+
+fn problem(file: &string, message: &string, span: Span | null): ModuleError =>
+    new ModuleError { file: file, message: message, span: span };
+fn contains(names: &string[], wanted: &string): bool {
+    let i = 0; while i < names.length { if names[i] == wanted { return true; } i += 1; } return false;
+}
+
+// Check each raw ancestor before resolving '..' and symbolic links, preserving
+// the actual filesystem's traversal semantics and exact-case import contract.
+// Like the bootstrap loader, this does not prevent concurrent replacement, so
+// one graph load remembers the raw ancestors it has already found.
+fn checkedPath(raw: &string, directory: bool, found: &mut Map<string, int>): Result<string, string> {
+    if !isFullyQualified(raw)? { return Err( "path must be fully qualified"); }
+    let paths: string[] = []; let current = raw; let searching = true;
+    while searching {
+        if paths.length >= 256 { return Err( "path exceeds the supported component limit"); }
+        paths.push(current);
+        match parent(current)? {
+            null => { searching = false; },
+            next: string => { if next == current { searching = false; } else { current = next; } },
+        }
+    }
+    let i = paths.length - 1;
+    while i >= 0 {
+        const path = paths[i];
+        if !found.has(path) {
+            match fileName(path)? {
+                null => {},
+                name: string => {
+                    if name != "." && name != ".." {
+                        match parent(path)? {
+                            null => {},
+                            folder: string => {
+                                let entries = readDirectory(folder)?;
+                                if !contains(entries, name) { return Err( "filesystem path does not match an existing name with exact case"); }
+                            },
+                        }
+                    }
+                },
+            }
+            found.set(path, 1);
+        }
+        i -= 1;
+    }
+    const resolved = canonicalize(raw)?;
+    match kind(resolved)? {
+        null => { return Err( "filesystem path does not exist"); },
+        FileKind.Other => { return Err( "expected a regular source file or directory"); },
+        FileKind.File => { if directory { return Err( "expected a directory"); } },
+        FileKind.Directory => { if !directory { return Err( "expected a source file"); } },
+    }
+    return Ok(resolved);
+}
+fn resolve(root: &string, source: &string, path: &string, target: &Target, found: &mut Map<string, int>, absent: &mut string[], absentSet: &mut Map<string,int>,cache:&ModuleParseCache): Result<string, string> {
+    let resolved = "";
+    if startsWith(path, "@/") { resolved = join(root, slice(path, 2, path.length))?; }
+    else if startsWith(path, "./") || startsWith(path, "../") {
+        match parent(source)? {
+            null => { return Err( "source file has no parent directory"); },
+            folder: string => { resolved = join(folder, path)?; },
+        }
+    } else { return Err( "package imports are not implemented; use a relative .ve module"); }
+    const candidates = platformModuleCandidates(resolved,target)?;
+    if target.os == null && candidates.length == 1 {
+        const variants = platformModuleVariants(resolved)?; let index = 0;
+        while index + 1 < variants.length {
+            if kind(variants[index])? != null { return Err( "platform-specific import requires a known target operating system; use --target or an explicit .ve path"); }
+            rememberAbsent(variants[index],absent,absentSet)?; index += 1;
+        }
+    }
+    let index = 0;
+    while index < candidates.length {
+        const candidate = candidates[index];
+        if kind(candidate)? != null { return checkedPath(candidate,false,found); }
+        match overlayPath(candidate,found,cache)?{value:string=>{return Ok(value);},null=>{}}
+        rememberAbsent(candidate,absent,absentSet)?; index += 1;
+    }
+    return Err( "filesystem path does not exist; module candidates: " + joinedCandidates(candidates));
+}
+fn joinedCandidates(values:&string[]):string{
+    let result="";let index=0;while index<values.length{if index>0{result+=", ";}result+=values[index];index+=1;}return result;
+}
+fn rememberAbsent(path:&string,paths:&mut string[],seen:&mut Map<string,int>):Result<bool,string>{
+    if seen.has(path){return Ok(false);}if paths.length>=65536{return Err( "module resolution exceeds 65536 absent source candidates");}
+    seen.set(path,1);paths.push(path);return Ok(true);
+}
+fn readSource(path: &string,cache:&ModuleParseCache): Result<Source, ModuleError> {
+    match cache._overlays.get(path){value:string=>{let data:u8[]=[];match utf8(value){Ok(bytes)=>{data=bytes;},Err(message)=>{return Err(problem(path,message,null));}}
+        match Source.fromBytes(data){Ok(source)=>{return Ok(source);},Err(error)=>{return Err(problem(path,error.message,null));}}
+    },null=>{}}
+    let bytes: u8[] = [];
+    match readBytes(path) { Ok(value) => { bytes = value; }, Err(error) => { return Err( problem(path, error, null)); } }
+    match Source.fromBytes(bytes) {
+        Ok(value) => { return Ok(value); },
+        Err(error) => { return Err( problem(path, "invalid UTF-8 source at byte " + toString(error.offset), null)); },
+    }
+}
+fn parseSyntax<Hook: LexExtension>(path: &string, source: &Source, hook: &mut Hook, cache: &mut ModuleParseCache): Result<ModuleTree, ModuleError> {
+    const standard = startsWith(path, "@embedded:"); let found: CachedModule | null = null;
+    if cache._enabled {
+        if standard { found = cache._standard.get(path); } else { found = cache._project.get(path); }
+        match found { entry: CachedModule => {
+            if sourceMatches(source, entry.bytes) { return Ok(clone(entry.syntax)); }
+            if standard { cache._standard.delete(path); }
+            else { cache._bytes -= entry.bytes.length; cache._project.delete(path); }
+        }, null => {} }
+    }
+    if cache._editor&&!startsWith(path,"@"){
+        match parseEditorModuleWithExtension(source,hook){Ok(parsed)=>{
+            let i=0;while i<parsed.errors.length{cache._issues.push(problem(path,parsed.errors[i].message,clone(parsed.errors[i].span)));i+=1;}
+            if parsed.errors.length==0&&cache._enabled&&source.length()<=131072&&cache._project.size()<64&&source.length()<=524288-cache._bytes{cache._project.set(path,new CachedModule{bytes:source.bytes(),syntax:clone(parsed.tree)});cache._bytes+=source.length();}
+            return Ok(clone(parsed.tree));
+        },Err(issue)=>{return Err(problem(path,issue.message,clone(issue.span)));}}
+    }
+    match parseModuleWithExtension(source, hook) {
+        Ok(value) => {
+            if cache._enabled {
+                if standard { cache._standard.set(path, new CachedModule { bytes: source.bytes(), syntax: clone(value) }); }
+                else if source.length() <= 131072 && cache._project.size() < 64 && source.length() <= 524288 - cache._bytes {
+                    cache._project.set(path, new CachedModule { bytes: source.bytes(), syntax: clone(value) }); cache._bytes += source.length();
+                }
+            }
+            return Ok(value);
+        }, Err(error) => { return Err( problem(path, error.message, clone(error.span))); },
+    }
+}
+fn readSyntax<Hook: LexExtension>(path: &string, source: &mut Source, target: &Target, hook: &mut Hook,
+    cache: &mut ModuleParseCache): Result<ModuleTree, ModuleError> {
+    const issueCount=cache._issues.length;
+    let syntax = parseSyntax(path, source, hook, cache)?;
+    match selectTarget(syntax, target) {
+        Ok(_) => {}, Err(error) => { return Err( problem(path, error.message, clone(error.span))); },
+    }
+    if cache._editor{let names:Span[]=[];let i=0;while i<syntax.items.length{match &syntax.items[i].kind{ModuleItemKind.Function(value)=>{if value.globalAccess==1||value.globalAccess==2{names.push(clone(value.name));}},_=>{}}i+=1;}cache._editorGlobals.set(path,names);}
+    if cache._issues.length>issueCount{return Ok(syntax);}
+    match lowerGlobals(path, source, syntax, target, hook) {
+        Ok(_) => { return Ok(syntax); }, Err(error) => { return Err( problem(path, error.message, clone(error.span))); }
+    }
+}
+
+// Imports are visited depth-first in source order, with one owned module per
+// normalized path. Every edge preserves its original declaration span.
+export fn loadModuleGraphWithSources<Hook: LexExtension, Provider: VirtualModuleProvider>(projectRoot: &string,
+    entry: &string, target: &Target, hook: &mut Hook, provider: &Provider): Result<ModuleGraph, ModuleError> {
+    let cache = ModuleParseCache.disabled(); return loadModuleGraphCachedWithSources(projectRoot, entry, target, hook, provider, cache);
+}
+export fn loadModuleGraphCachedWithSources<Hook: LexExtension, Provider: VirtualModuleProvider>(projectRoot: &string,
+    entry: &string, target: &Target, hook: &mut Hook, provider: &Provider, cache: &mut ModuleParseCache): Result<ModuleGraph, ModuleError> {
+    let root = ""; let found = Map<string, int>.make();
+    match checkedPath(projectRoot, true, found) { Ok(value) => { root = value; }, Err(error) => { return Err( problem(projectRoot, error, null)); } }
+    let rawEntry = "";
+    match join(root, entry) { Ok(value) => { rawEntry = value; }, Err(error) => { return Err( problem(entry, error, null)); } }
+    let first = "";
+    match checkedSourcePath(rawEntry, found, cache) { Ok(value) => { first = value; }, Err(error) => { return Err( problem(rawEntry, error, null)); } }
+    let pending: string[] = [first]; let modules: LoadedModule[] = []; let edges: ModuleEdge[] = [];
+    let absent: string[] = []; let absentSet = Map<string,int>.make();
+    let ids = Map<string, int>.make();
+    while pending.length > 0 {
+        let path = "";
+        match pending.pop() { null => { panic("pending module disappeared"); }, value: string => { path = value; } }
+        if ids.has(path) { continue; }
+        if modules.length >= 1024 { return Err( problem(path, "module graph exceeds 1024 source files", null)); }
+        let source: Source | null = null;
+        if startsWith(path,"@native:"){
+            const name=slice(path,8,path.length);let os="";match &target.os{value:string=>{os=value;},null=>{return Err(problem(path,"native SDK imports require a target OS",null));}}
+            let contents="";match nativeSdkSource(name,os){Ok(value)=>{contents=value;},Err(message)=>{return Err(problem(path,message,null));}}
+            let bytes:u8[]=[];match utf8(contents){Ok(value)=>{bytes=value;},Err(message)=>{return Err(problem(path,message,null));}}
+            match Source.fromBytes(bytes){Ok(value)=>{source=value;},Err(_)=>{return Err(problem(path,"native SDK source is not UTF-8",null));}}
+        } else if startsWith(path, "@extension:") {
+            const name = slice(path, 11, path.length); let contents: string | null = provider.virtualSource(name);
+            match contents { text: string => {
+                let bytes: u8[] = []; match utf8(text) { Ok(value) => { bytes = value; }, Err(message) => { return Err( problem(path, message, null)); } }
+                match Source.fromBytes(bytes) { Ok(value) => { source = value; }, Err(_) => { return Err( problem(path, "extension module is not UTF-8", null)); } }
+            }, null => { return Err( problem(path, "extension module source is unavailable", null)); } }
+        } else { source = readSource(path,cache)?; }
+        let syntax: ModuleTree | null = null;
+        match &mut source { value: Source => { syntax = readSyntax(path, value, target, hook, cache)?; }, null => { return Err( problem(path, "module source is missing", null)); } }
+        match source { sourceValue: Source => { match syntax { syntaxValue: ModuleTree => {
+        let source = sourceValue; let syntax = syntaxValue;
+        const index = modules.length; ids.set(path, index); let dependencies: string[] = []; let i = 0;
+        while i < syntax.items.length {
+            const span: &Span = syntax.items[i].span;
+            match &syntax.items[i].kind {
+                ModuleItemKind.Import(imported) => {
+                    match clone(imported.path) {
+                        null => {},
+                        name: string => {
+                            if edges.length >= 65536 { return Err( problem(path, "module graph exceeds 65536 import declarations", clone<Span>(span))); }
+                            if startsWith(name, "std/") {
+                                edges.push(new ModuleEdge { from: index, target: null, path: name, standard: true, span: clone<Span>(span) });
+                            } else {
+                                let resolved = "";
+                                if startsWith(name,"native/"){
+                                    let os="";match &target.os{value:string=>{os=value;},null=>{return Err(problem(path,"native SDK imports require a target OS",clone<Span>(span)));}}
+                                    match validateNativeSdk(name,os,startsWith(path,"@native:")){Ok(_)=>{},Err(message)=>{return Err(problem(path,message,clone<Span>(span)));}}
+                                    resolved="@native:"+name;
+                                }else{match provider.virtualSource(name) {
+                                    contents: string => { resolved = "@extension:" + name; },
+                                    null => {
+                                        if startsWith(path, "@extension:")||startsWith(path,"@native:") { return Err( problem(path, "bundled modules must import a named SDK, extension or standard module", clone<Span>(span))); }
+                                        match resolve(root, path, name, target, found, absent, absentSet,cache) { Ok(value) => { resolved = value; }, Err(error) => { return Err( problem(path, error, clone<Span>(span))); } }
+                                    },
+                                }
+                                }
+                                edges.push(new ModuleEdge { from: index, target: null, path: resolved, standard: false, span: clone<Span>(span), specifier: name });
+                                dependencies.push(resolved);
+                            }
+                        },
+                    }
+                },
+                _ => {},
+            }
+            i += 1;
+        }
+        modules.pushMove(new LoadedModule { path: path, source: source, syntax: syntax });
+        i = dependencies.length - 1;
+        while i >= 0 { pending.push(dependencies[i]); i -= 1; }
+        }, null => { return Err( problem(path, "module syntax is missing", null)); } } }, null => { return Err( problem(path, "module source is missing", null)); } }
+    }
+    let i = 0;
+    while i < edges.length {
+        if !edges[i].standard {
+            match ids.get(edges[i].path) {
+                null => { panic("loaded module is absent from the graph"); },
+                index: int => { edges[i].target = index; },
+            }
+        }
+        i += 1;
+    }
+    return Ok(new ModuleGraph { modules: modules, edges: edges, absentSources: absent });
+}
+
+export fn loadModuleGraphWithExtension<Hook: LexExtension>(projectRoot: &string, entry: &string,
+    target: &Target, hook: &mut Hook): Result<ModuleGraph, ModuleError> {
+    const provider = new NoVirtualModules {}; return loadModuleGraphWithSources(projectRoot, entry, target, hook, provider);
+}
+
+export fn loadModuleGraphForTarget(projectRoot: &string, entry: &string, target: &Target): Result<ModuleGraph, ModuleError> {
+    let hook = new PlainLexExtension {};
+    return loadModuleGraphWithExtension(projectRoot, entry, target, hook);
+}
+
+export fn loadModuleGraph(projectRoot: &string, entry: &string): Result<ModuleGraph, ModuleError> {
+    let target = hostTarget();
+    return loadModuleGraphForTarget(projectRoot, entry, target);
+}
+
+// Add all standard Veyra source modules before macro expansion and semantic
+// declaration collection. Standard intrinsic-only modules remain references
+// resolved by the native primitive catalog. Work is staged before mutating the
+// graph so an invalid embedded source cannot leave a partially appended graph.
+export fn appendStandardModules<Hook: LexExtension>(graph: &mut ModuleGraph, target: &Target, hook: &mut Hook): Result<bool, ModuleError> {
+    let cache = ModuleParseCache.disabled(); return appendStandardModulesCached(graph, target, hook, cache);
+}
+export fn appendStandardModulesCached<Hook: LexExtension>(graph: &mut ModuleGraph, target: &Target, hook: &mut Hook,
+    cache: &mut ModuleParseCache): Result<bool, ModuleError> {
+    const paths = embeddedStandardPaths();
+    if graph.modules.length > 1024 - paths.length { return Err( problem("<standard>", "module graph exceeds 1024 source files", null)); }
+    let names = Map<string, int>.make(); let index = 0;
+    while index < graph.modules.length { names.set(graph.modules[index].path, index); index += 1; }
+    let modules: LoadedModule[] = []; let edges: ModuleEdge[] = []; index = 0;
+    while index < paths.length {
+        const path = "@embedded:" + paths[index]; if names.has(path) { return Err( problem(path, "standard module is already present", null)); }
+        let text = "";
+        match compilationStandardSource(paths[index]) { Ok(value) => { text = value; }, Err(message) => { return Err( problem(path,message,null)); } }
+        let bytes: u8[] = []; match utf8(text) { Ok(value) => { bytes = value; }, Err(message) => { return Err( problem(path, message, null)); } }
+        let source: Source | null = null;
+        match Source.fromBytes(bytes) { Ok(value) => { source = value; }, Err(_) => { return Err( problem(path, "embedded standard source is not UTF-8", null)); } }
+        match source {
+            null => { return Err( problem(path, "embedded standard source is missing", null)); },
+            value: Source => {
+                const syntax = readSyntax(path, value, target, hook, cache)?; let item = 0;
+                while item < syntax.items.length {
+                    const span: &Span = syntax.items[item].span;
+                    match &syntax.items[item].kind {
+                        ModuleItemKind.Import(imported) => {
+                            match clone(imported.path) {
+                                name: string => {
+                                    if !startsWith(name,"std/")&&!startsWith(name,"native/"){return Err(problem(path,"embedded standard import must name a standard or native SDK module",clone<Span>(span)));}
+                                    if graph.edges.length + edges.length >= 65536 { return Err( problem(path, "module graph exceeds 65536 import declarations", clone<Span>(span))); }
+                                    if startsWith(name,"native/"){
+                                        let os="";match &target.os{value:string=>{os=value;},null=>{return Err(problem(path,"native SDK imports require a target OS",clone<Span>(span)));}}
+                                        match validateNativeSdk(name,os,true){Ok(_)=>{},Err(message)=>{return Err(problem(path,message,clone<Span>(span)));}}
+                                        edges.push(new ModuleEdge{from:graph.modules.length+modules.length,target:null,path:"@native:"+name,standard:false,span:clone<Span>(span),specifier:name});
+                                    }else{edges.push(new ModuleEdge { from: graph.modules.length + modules.length, target: null, path: name, standard: true, span: clone<Span>(span) });}
+                                },
+                                null => { return Err( problem(path, "embedded standard import is missing its module", clone<Span>(span))); },
+                            }
+                        }, _ => {},
+                    }
+                    item += 1;
+                }
+                names.set(path, graph.modules.length + modules.length);
+                modules.pushMove(new LoadedModule { path: path, source: value, syntax: syntax });
+            },
+        }
+        index += 1;
+    }
+    modules.reverse();
+    while modules.length > 0 { match modules.pop() { item: LoadedModule => { graph.modules.pushMove(item); }, null => { panic("staged module disappeared"); } } }
+    index = 0; while index < edges.length { graph.edges.push(clone(edges[index])); index += 1; }
+    return Ok(true);
+}
+fn isDeferredStandard(path: &string): bool => path == "std/ui" || startsWith(path,"std/ui/") || path == "std/reactivity" || path == "std/globals" || path == "std/router" || path == "std/query" || path == "std/forms" || path == "std/storage" || startsWith(path,"std/storage/") || path == "std/security";
+// All standard modules are parsed and their import edges recorded first. This
+// then removes optional application modules that are unreachable from a
+// project/extension import or another retained standard module.
+fn pruneUnusedDeferredStandards(graph: &mut ModuleGraph): Result<bool, ModuleError> {
+    let needed = Map<string, int>.make(); let index = 0;
+    while index < graph.edges.length {
+        const edge: &ModuleEdge = &graph.edges[index];
+        if edge.from < 0 || edge.from >= graph.modules.length { return Err( problem("<standard>", "module graph contains an invalid import source", clone(edge.span))); }
+        if edge.standard && isDeferredStandard(edge.path) {
+            const sourcePath = graph.modules[edge.from].path;
+            let retainedSource = !startsWith(sourcePath, "@embedded:");
+            if !retainedSource {
+                const standardSource = slice(sourcePath, 10, sourcePath.length);
+                retainedSource = !isDeferredStandard(standardSource);
+            }
+            if retainedSource { needed.set(edge.path, 1); }
+        }
+        index += 1;
+    }
+    let changed = true;
+    while changed {
+        changed = false; index = 0;
+        while index < graph.edges.length {
+            const edge: &ModuleEdge = &graph.edges[index];
+            if edge.from < 0 || edge.from >= graph.modules.length { return Err( problem("<standard>", "module graph contains an invalid import source", clone(edge.span))); }
+            const sourcePath = graph.modules[edge.from].path;
+            if edge.standard && startsWith(sourcePath, "@embedded:") {
+                const standardSource = slice(sourcePath, 10, sourcePath.length);
+                if isDeferredStandard(standardSource) && needed.has(standardSource) && isDeferredStandard(edge.path) && !needed.has(edge.path) {
+                    needed.set(edge.path, 1); changed = true;
+                }
+            }
+            index += 1;
+        }
+    }
+    let remap: int[] = []; let next = 0; index = 0;
+    while index < graph.modules.length {
+        const path = graph.modules[index].path; let keep = true;
+        if startsWith(path, "@embedded:") {
+            const standardPath = slice(path, 10, path.length);
+            if isDeferredStandard(standardPath) && !needed.has(standardPath) { keep = false; }
+        }
+        if keep { remap.push(next); next += 1; }
+        else { remap.push(-1); }
+        index += 1;
+    }
+    let edges: ModuleEdge[] = []; index = 0;
+    while index < graph.edges.length {
+        const edge: &ModuleEdge = &graph.edges[index]; const from = remap[edge.from];
+        if from >= 0 {
+            let target: int | null = null;
+            match clone(edge.target) {
+                old: int => {
+                    if old < 0 || old >= remap.length { return Err( problem("<standard>", "module graph contains an invalid import target", clone(edge.span))); }
+                    if remap[old] < 0 { return Err( problem("<standard>", "retained import points to a removed module", clone(edge.span))); }
+                    target = remap[old];
+                },
+                null => {},
+            }
+            edges.push(new ModuleEdge { from: from, target: target, path: edge.path, standard: edge.standard, span: clone(edge.span), specifier: edge.specifier });
+        }
+        index += 1;
+    }
+    index = graph.modules.length;
+    while index > 0 {
+        index -= 1;
+        if remap[index] < 0 { graph.modules.splice(index, 1); }
+    }
+    replace(graph.edges, edges);
+    return Ok(true);
+}
+export fn loadFullModuleGraphWithSources<Hook: LexExtension, Provider: VirtualModuleProvider>(projectRoot: &string, entry: &string,
+    target: &Target, hook: &mut Hook, provider: &Provider): Result<ModuleGraph, ModuleError> {
+    let cache = ModuleParseCache.disabled(); return loadFullModuleGraphCachedWithSources(projectRoot, entry, target, hook, provider, cache);
+}
+export fn loadFullModuleGraphCachedWithSources<Hook: LexExtension, Provider: VirtualModuleProvider>(projectRoot: &string, entry: &string,
+    target: &Target, hook: &mut Hook, provider: &Provider, cache: &mut ModuleParseCache): Result<ModuleGraph, ModuleError> {
+    let graph = loadModuleGraphCachedWithSources(projectRoot, entry, target, hook, provider, cache)?;
+    appendStandardModulesCached(graph, target, hook, cache)?;appendReachableNativeModules(graph,target,hook,cache)?;pruneUnusedDeferredStandards(graph)?;
+    retainCachedProject(cache, graph); return Ok(graph);
+}
+// veyra test: module 0 gains the generated test entry before standard modules
+// are appended, so the entry's own std imports load like any other import.
+// Without `always` the entry is added only when the module declares tests.
+// `fileLength` receives the length of the file's own text.
+export fn loadFullTestModuleGraphCachedWithSources<Hook: LexExtension, Provider: VirtualModuleProvider>(projectRoot: &string, entry: &string,
+    target: &Target, hook: &mut Hook, provider: &Provider, cache: &mut ModuleParseCache, always: bool, fileLength: &mut int): Result<ModuleGraph, ModuleError> {
+    let graph = loadModuleGraphCachedWithSources(projectRoot, entry, target, hook, provider, cache)?;
+    fileLength = graph.modules[0].source.fileBytes().length;
+    appendTestEntry(graph, target, hook, always)?;
+    appendStandardModulesCached(graph, target, hook, cache)?;appendReachableNativeModules(graph,target,hook,cache)?;pruneUnusedDeferredStandards(graph)?;
+    retainCachedProject(cache, graph); return Ok(graph);
+}
+// The entry text follows the file's own contents, so existing spans stay valid.
+// The module is parsed again without the cache: its bytes differ from the file.
+fn appendTestEntry<Hook: LexExtension>(graph: &mut ModuleGraph, target: &Target, hook: &mut Hook, always: bool): Result<bool, ModuleError> {
+    if graph.modules.length == 0 { return Err( problem("<project>", "test entry module is missing", null)); }
+    const path = clone(graph.modules[0].path); let tests: TestFunction[] = [];
+    match collectTests(graph.modules[0].source, graph.modules[0].syntax) {
+        Ok(value) => { tests = value; }, Err(error) => { return Err( problem(path, error.message, clone(error.span))); },
+    }
+    if !always && tests.length == 0 { return Ok(false); }
+    let bytes = graph.modules[0].source.fileBytes(); const original = bytes.length; const generated = testEntrySource(tests);
+    match utf8("\n" + generated.text) { Ok(value) => { bytes.pushAll(value); }, Err(message) => { return Err( problem(path, message, null)); } }
+    match Source.fromBytes(bytes) {
+        Ok(value) => {
+            let none = ModuleParseCache.disabled(); let syntax = readSyntax(path, value, target, hook, none)?;
+            // Each test is named by its internal identifier in the generated comment.
+            let names: Span[] = []; let index = 0;
+            while index < tests.length {
+                const start = original + 1 + generated.names[index];
+                match value.span(start, start + tests[index].name.length) { Ok(span) => { names.push(span); }, Err(error) => { return Err( problem(path, error.message, null)); } }
+                index += 1;
+            }
+            let named = 0; index = 0;
+            while index < syntax.items.length {
+                if syntax.items[index].span.start < original {
+                    match &mut syntax.items[index].kind {
+                        ModuleItemKind.Function(function) => {
+                            if function.test != null {
+                                if named >= names.length { return Err( problem(path, "test declarations changed while adding the test entry", null)); }
+                                function.name = clone(names[named]); named += 1;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                index += 1;
+            }
+            if named != names.length { return Err( problem(path, "test declarations changed while adding the test entry", null)); }
+            index = 0;
+            while index < syntax.items.length {
+                if syntax.items[index].span.start >= original {
+                    match &syntax.items[index].kind {
+                        ModuleItemKind.Import(imported) => {
+                            match clone(imported.path) {
+                                name: string => { graph.edges.push(new ModuleEdge { from: 0, target: null, path: name, standard: true, span: clone(syntax.items[index].span) }); },
+                                null => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                index += 1;
+            }
+            graph.modules[0].source = value; graph.modules[0].syntax = syntax; return Ok(true);
+        },
+        Err(_) => { return Err( problem(path, "generated test entry is not UTF-8", null)); },
+    }
+}
+export fn loadFullModuleGraphWithExtension<Hook: LexExtension>(projectRoot: &string, entry: &string,
+    target: &Target, hook: &mut Hook): Result<ModuleGraph, ModuleError> {
+    let graph = loadModuleGraphWithExtension(projectRoot, entry, target, hook)?;
+    appendStandardModules(graph,target,hook)?;let cache=ModuleParseCache.disabled();appendReachableNativeModules(graph,target,hook,cache)?;pruneUnusedDeferredStandards(graph)?; return Ok(graph);
+}
+export fn loadFullModuleGraphForTarget(projectRoot: &string, entry: &string, target: &Target): Result<ModuleGraph, ModuleError> {
+    let hook = new PlainLexExtension {}; return loadFullModuleGraphWithExtension(projectRoot, entry, target, hook);
+}
+
+// Editor-only recovery of the root after an unresolved import. Uses exactly the
+// same source/target/global lowering as the graph loader, without following edges.
+export fn loadEditorRoot<Hook:LexExtension>(entry:&string,target:&Target,hook:&mut Hook,cache:&mut ModuleParseCache):Result<ModuleGraph,ModuleError>{
+    let found=Map<string,int>.make();let path="";match checkedSourcePath(entry,found,cache){Ok(value)=>{path=value;},Err(message)=>{return Err(problem(entry,message,null));}}
+    let source=readSource(path,cache)?;let syntax=readSyntax(path,source,target,hook,cache)?;
+    return Ok(new ModuleGraph{modules:[new LoadedModule{path:path,source:source,syntax:syntax}],edges:[]});
+}
+
+// Name test bodies using the same generated entry as veyra test, but never
+// execute it. This runs only after the editor retained the raw source index.
+export fn prepareEditorTests<Hook:LexExtension>(graph:&mut ModuleGraph,target:&Target,hook:&mut Hook,cache:&mut ModuleParseCache):Result<bool,ModuleError>{
+    // The generated entry imports only std/process and std/testing, already retained in a full graph.
+    return appendTestEntry(graph,target,hook,false);
+}
+
+// Follow SDK imports only from reachable modules. Deferred UI modules that are
+// merely parsed must not load their platform libraries into unrelated programs.
+fn appendReachableNativeModules<Hook:LexExtension>(graph:&mut ModuleGraph,target:&Target,hook:&mut Hook,cache:&mut ModuleParseCache):Result<bool,ModuleError>{
+ let names=Map<string,int>.make();let needed=Map<int,int>.make();let pending:int[]=[];let i=0;
+ while i<graph.modules.length{const path=graph.modules[i].path;names.set(path,i);if !startsWith(path,"@embedded:")||!isDeferredStandard(slice(path,10,path.length)){needed.set(i,1);pending.push(i);}i+=1;}
+ while pending.length>0{
+  let from=-1;match pending.pop(){value:int=>{from=value;},null=>{panic("bundled import worklist disappeared");}}
+  let edgeIndex=0;
+  while edgeIndex<graph.edges.length{
+   if graph.edges[edgeIndex].from==from{
+    const span=clone(graph.edges[edgeIndex].span);const path=graph.edges[edgeIndex].path;let selected:int|null=null;
+    if graph.edges[edgeIndex].standard{selected=names.get("@embedded:"+path);}
+    else if startsWith(path,"@native:"){
+     selected=names.get(path);
+     if selected==null{
+      if graph.modules.length>=1024{return Err(problem(path,"module graph exceeds1024 source files",span));}
+      const package=slice(path,8,path.length);let os="";match &target.os{value:string=>{os=value;},null=>{return Err(problem(path,"native SDK imports require a target OS",span));}}
+      let text="";match nativeSdkSource(package,os){Ok(value)=>{text=value;},Err(message)=>{return Err(problem(path,message,span));}}
+      let bytes:u8[]=[];match utf8(text){Ok(value)=>{bytes=value;},Err(message)=>{return Err(problem(path,message,span));}}
+      let parsed:Source|null=null;match Source.fromBytes(bytes){Ok(value)=>{parsed=value;},Err(_)=>{return Err(problem(path,"native SDK source is not UTF-8",span));}}
+      match parsed{source:Source=>{
+       const syntax=readSyntax(path,source,target,hook,cache)?;const index=graph.modules.length;let item=0;
+       while item<syntax.items.length{
+        match &syntax.items[item].kind{ModuleItemKind.Import(imported)=>{
+         const location=clone(syntax.items[item].span);match &imported.path{value:string=>{
+          if graph.edges.length>=65536{return Err(problem(path,"module graph exceeds65536 import declarations",location));}
+          if startsWith(value,"std/"){graph.edges.push(new ModuleEdge{from:index,target:null,path:clone(value),standard:true,span:location});}
+          else if startsWith(value,"native/"){
+           match validateNativeSdk(value,os,true){Ok(_)=>{},Err(message)=>{return Err(problem(path,message,location));}}
+           graph.edges.push(new ModuleEdge{from:index,target:null,path:"@native:"+value,standard:false,span:location,specifier:clone(value)});
+          }else{return Err(problem(path,"bundled modules must import a named SDK or standard module",location));}
+         },null=>{return Err(problem(path,"native SDK import is missing its module",location));}}
+        },_=>{}}item+=1;
+       }
+       names.set(path,index);selected=index;graph.modules.pushMove(new LoadedModule{path:path,source:source,syntax:syntax});
+      },null=>{return Err(problem(path,"native SDK source is missing",span));}}
+     }
+     graph.edges[edgeIndex].target=selected;
+    }else{selected=graph.edges[edgeIndex].target;}
+    match selected{index:int=>{if !needed.has(index){needed.set(index,1);pending.push(index);}},null=>{}}
+   }
+   edgeIndex+=1;
+  }
+ }
+ return Ok(true);
+}

@@ -1,0 +1,571 @@
+// HTTP/1.1 client over TCP, written in Veyra. Socket calls go to the platform
+// C library through native imports. Reads and writes never block
+// (MSG_DONTWAIT): a socket that is not ready parks its task on a short timer
+// and retries, because the scheduler has no descriptor wait. Connecting and
+// host name resolution block the calling thread; connect is bounded by a
+// timeout. Plain HTTP only, and every request uses its own connection.
+import {Pointer, fromAddress, utf8 as packedUtf8, bytes as packedBytes, free, readBytes} from "std/ffi";
+import {sleep, Future} from "std/tasks";
+import {clone, replace} from "std/memory";
+import {loadI32, loadU64} from "std/raw";
+import {fromUtf8, fromUtf8Lossy, utf8, toLowerCase, trim, indexOf, slice, split, startsWith, codeUnitAt, toString, TextBuilder} from "std/text";
+
+import native fn _allocate(size:u64):Pointer from "c" as "malloc";
+
+// Private packed buffers are created here and released once after use.
+fn _pack(bytes:&u8[]):u64=>packedBytes(bytes).address();
+fn _free(address:u64){unsafe free(unsafe fromAddress(address));}
+
+export struct Header {name:string;value:string;}
+export struct Request {method:string;url:string;headers:Header[];body:string;}
+export struct Response {status:int;headers:Header[];body:string;}
+// One server-sent event; `event` is "message" when the server names none.
+export struct ServerEvent {event:string;data:string;id:string;}
+
+export fn Request.make(method:&string,url:&string):Self=>new Self{method:method,url:url,headers:[],body:""};
+export fn Request.get(url:&string):Self=>Request.make("GET",url);
+export fn Request.json(method:&string,url:&string,body:&string):Self{
+    let request=Request.make(method,url);
+    request.headers.push(new Header{name:"Content-Type",value:"application/json"});
+    request.body=body;return request;
+}
+export fn Request.withHeader(self:&move Self,name:&string,value:&string):Self{
+    let request=self;request.headers.push(new Header{name:name,value:value});return request;
+}
+// Header names compare case-insensitively; the first match wins.
+export fn Response.header(self:&Self,name:&string):string|null{
+    const wanted=toLowerCase(name);let i=0;
+    while i<self.headers.length{if toLowerCase(self.headers[i].name)==wanted{return self.headers[i].value;}i+=1;}
+    return null;
+}
+export fn Response.ok(self:&Self):bool=>self.status>=200&&self.status<300;
+
+// Sends the request and reads the whole response. The body must be UTF-8.
+export fn fetch(request:&Request):Future<Result<Response,string>>=>_fetch(clone(request));
+// Calls `onEvent` for every event of a text/event-stream response. The result
+// completes when the server ends the stream; cancel the future to close it.
+export fn eventStream(request:&Request,onEvent:fn(&ServerEvent):void):Future<Result<null,string>>=>_events(clone(request),onEvent);
+
+fn _unit(text:&string,at:int):int{match codeUnitAt(text,at){Ok(value)=>{return value;},Err(_)=>{return -1;}}}
+fn _digit(unit:int):bool=>unit>=48&&unit<=57;
+fn _hex(unit:int):int{
+    if _digit(unit){return unit-48;}if unit>=97&&unit<=102{return unit-87;}if unit>=65&&unit<=70{return unit-55;}return -1;
+}
+// RFC 9110 token characters, used for methods and header names.
+fn _token(text:&string):bool{
+    if text.length==0{return false;}let i=0;
+    while i<text.length{
+        const unit=_unit(text,i);
+        const letter=(unit>=65&&unit<=90)||(unit>=97&&unit<=122);
+        const mark=unit==33||(unit>=35&&unit<=39)||unit==42||unit==43||unit==45||unit==46||(unit>=94&&unit<=96)||unit==124||unit==126;
+        if !letter&&!_digit(unit)&&!mark{return false;}
+        i+=1;
+    }
+    return true;
+}
+fn _fieldValue(text:&string):bool{
+    let i=0;while i<text.length{const unit=_unit(text,i);if (unit<32&&unit!=9)||unit==127{return false;}i+=1;}return true;
+}
+
+struct _Target {host:string;port:int;path:string;authority:string;}
+fn _port(text:&string):Result<int,string>{
+    if text.length==0||text.length>5{return Err("invalid port in URL");}
+    let value=0;let i=0;
+    while i<text.length{const unit=_unit(text,i);if !_digit(unit){return Err("invalid port in URL");}value=value*10+unit-48;i+=1;}
+    if value<1||value>65535{return Err("invalid port in URL");}
+    return Ok(value);
+}
+fn _target(url:&string):Result<_Target,string>{
+    if !startsWith(url,"http://"){return Err("only http:// URLs are supported");}
+    let rest=slice(url,7,url.length);
+    const fragment=indexOf(rest,"#",0);if fragment>=0{rest=slice(rest,0,fragment);}
+    let end=rest.length;let i=0;
+    while i<rest.length{const unit=_unit(rest,i);if unit==47||unit==63{end=i;break;}i+=1;}
+    const authority=slice(rest,0,end);let path=slice(rest,end,rest.length);
+    if path.length==0||_unit(path,0)==63{path="/"+path;}
+    i=0;while i<path.length{const unit=_unit(path,i);if unit<=32||unit==127{return Err("URL path contains spaces or control characters");}i+=1;}
+    if indexOf(authority,"@",0)>=0{return Err("URLs with user information are not supported");}
+    let host=authority;let port=80;
+    if authority.length>0&&_unit(authority,0)==91{
+        const close=indexOf(authority,"]",0);if close<0{return Err("invalid IPv6 address in URL");}
+        host=slice(authority,1,close);
+        if close+1<authority.length{
+            if _unit(authority,close+1)!=58{return Err("invalid URL authority");}
+            port=_port(slice(authority,close+2,authority.length))?;
+        }
+    } else {
+        const colon=indexOf(authority,":",0);
+        if colon>=0{host=slice(authority,0,colon);port=_port(slice(authority,colon+1,authority.length))?;}
+    }
+    if host.length==0{return Err("URL has no host");}
+    return Ok(new _Target{host:host,port:port,path:path,authority:authority});
+}
+
+fn _ipv4(host:&string):u8[]|null{
+    let parts:u8[]=[];let value=-1;let i=0;
+    while i<=host.length{
+        if i==host.length||_unit(host,i)==46{
+            if value<0||parts.length==4{return null;}
+            parts.push(u8(value));value=-1;
+        } else {
+            const unit=_unit(host,i);if !_digit(unit){return null;}
+            if value<0{value=0;}value=value*10+unit-48;if value>255{return null;}
+        }
+        i+=1;
+    }
+    if parts.length!=4{return null;}
+    return parts;
+}
+fn _groups(text:&string,into:&mut int[]):bool{
+    if text.length==0{return true;}
+    const parts=split(text,":");let i=0;
+    while i<parts.length{
+        const part=&parts[i];if part.length==0||part.length>4{return false;}
+        let value=0;let j=0;
+        while j<part.length{const digit=_hex(_unit(part,j));if digit<0{return false;}value=value*16+digit;j+=1;}
+        into.push(value);i+=1;
+    }
+    return true;
+}
+// Hexadecimal groups with at most one "::"; zone and embedded IPv4 forms are not accepted.
+fn _ipv6(host:&string):u8[]|null{
+    let head:int[]=[];let tail:int[]=[];
+    const double=indexOf(host,"::",0);
+    if double>=0{
+        if indexOf(host,"::",double+1)>=0{return null;}
+        if !_groups(slice(host,0,double),head)||!_groups(slice(host,double+2,host.length),tail){return null;}
+        if head.length+tail.length>7{return null;}
+    } else {
+        if !_groups(host,head)||head.length!=8{return null;}
+    }
+    let bytes:u8[]=[];let i=0;
+    while i<head.length{bytes.push(u8(head[i]/256));bytes.push(u8(head[i]%256));i+=1;}
+    i=head.length+tail.length;while i<8{bytes.push(0);bytes.push(0);i+=1;}
+    i=0;while i<tail.length{bytes.push(u8(tail[i]/256));bytes.push(u8(tail[i]%256));i+=1;}
+    return bytes;
+}
+fn _hostName(host:&string):bool{
+    if host.length>253{return false;}let i=0;
+    while i<host.length{
+        const unit=_unit(host,i);
+        if !_digit(unit)&&!(unit>=65&&unit<=90)&&!(unit>=97&&unit<=122)&&unit!=45&&unit!=46{return false;}
+        i+=1;
+    }
+    return true;
+}
+// A socket address in the platform's sockaddr layout.
+struct _Address {family:int;bytes:u8[];}
+fn _addresses(host:&string,port:int):Result<_Address[],string>{
+    let list:_Address[]=[];
+    if toLowerCase(host)=="localhost"{
+        list.push(_inet4([127,0,0,1],port));
+        list.push(_inet6([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],port));
+        return Ok(list);
+    }
+    match _ipv4(host){bytes:u8[]=>{list.push(_inet4(bytes,port));return Ok(list);},null=>{}}
+    match _ipv6(host){bytes:u8[]=>{list.push(_inet6(bytes,port));return Ok(list);},null=>{}}
+    if !_hostName(host){return Err("invalid host name: "+host);}
+    return unsafe _resolveName(host,port);
+}
+fn _connectTo(target:&_Target):Result<int,string>{
+    const addresses=_addresses(target.host,target.port)?;
+    let i=0;
+    while i<addresses.length{const socket=unsafe _openAddress(addresses[i]);if socket>=0{return Ok(socket);}i+=1;}
+    return Err("cannot connect to "+target.authority);
+}
+fn _retry(code:int):bool=>code==_wouldBlock()||code==4;
+
+@cfg(os == "windows") {
+    fn _unsupported():string=>"std/net is not implemented on Windows yet";
+    fn _inet4(address:&u8[],port:int):_Address=>new _Address{family:2,bytes:[]};
+    fn _inet6(address:&u8[],port:int):_Address=>new _Address{family:23,bytes:[]};
+    fn _wouldBlock():int=>-1;
+    unsafe fn _resolveName(host:&string,port:int):Result<_Address[],string>=>Err(_unsupported());
+    unsafe fn _openAddress(address:&_Address):int=>-1;
+    unsafe fn _sendSome(socket:int,address:u64,length:int):Result<int,string>=>Err(_unsupported());
+    unsafe fn _receiveSome(socket:int,buffer:u64,capacity:int,into:&mut u8[]):Result<int,string>=>Err(_unsupported());
+    fn _closeSocket(socket:int){}
+} else {
+    import native fn _socket(domain:int,kind:int,protocol:int):int from "c" as "socket";
+    import native fn _connect(socket:int,address:Pointer,length:u32):int from "c" as "connect";
+    import native fn _send(socket:int,data:Pointer,length:u64,flags:int):i64 from "c" as "send";
+    import native fn _recv(socket:int,data:Pointer,length:u64,flags:int):i64 from "c" as "recv";
+    import native fn _close(socket:int):int from "c" as "close";
+    import native fn _setOption(socket:int,level:int,name:int,value:&int,length:u32):int from "c" as "setsockopt";
+    import native fn _resolve(node:Pointer,service:Pointer,hints:Pointer,result:&mut u64):int from "c" as "getaddrinfo";
+    import native fn _releaseResolved(list:Pointer):void from "c" as "freeaddrinfo";
+    unsafe fn _errno():int=>loadI32(_errorAddress());
+    unsafe fn _openAddress(address:&_Address):int{
+        const socket=_socket(address.family,1,6);
+        if socket<0{return -1;}
+        _configure(socket);
+        const native=_pack(address.bytes);
+        const status=_connect(socket,fromAddress(native),u32(address.bytes.length));
+        _free(native);
+        if status!=0{_close(socket);return -1;}
+        return socket;
+    }
+    // Sends what the socket accepts now: the byte count, or 0 when it would block.
+    unsafe fn _sendSome(socket:int,address:u64,length:int):Result<int,string>{
+        const sent=_send(socket,fromAddress(address),u64(length),_sendFlags());
+        if sent>=0{return Ok(int(sent));}
+        if _retry(_errno()){return Ok(0);}
+        return Err("cannot send the request");
+    }
+    // Appends what the socket holds now: the byte count, 0 when it would block,
+    // or -1 at the end of the stream.
+    unsafe fn _receiveSome(socket:int,buffer:u64,capacity:int,into:&mut u8[]):Result<int,string>{
+        const count=_recv(socket,fromAddress(buffer),u64(capacity),_receiveFlags());
+        if count>0{const bytes=readBytes(fromAddress(buffer),int(count))?;into.pushAll(bytes);return Ok(int(count));}
+        if count==0{return Ok(-1);}
+        if _retry(_errno()){return Ok(0);}
+        return Err("connection failed while receiving");
+    }
+    fn _closeSocket(socket:int){if socket>=0{const status=unsafe _close(socket);}}
+    // getaddrinfo blocks the calling thread; every returned address is tried in order.
+    unsafe fn _resolveName(host:&string,port:int):Result<_Address[],string>{
+        let hints:u8[]=[];let i=0;while i<48{if i==8{hints.push(1);}else{hints.push(0);}i+=1;}
+        let node=packedUtf8(host)?;let service=packedUtf8(toString(port))?;
+        const hintsAddress=_pack(hints);
+        let first:u64=0;
+        const status=_resolve(fromAddress(node.address()),fromAddress(service.address()),fromAddress(hintsAddress),first);
+        _free(hintsAddress);free(node);free(service);
+        if status!=0{return Err("cannot resolve host "+host);}
+        let list:_Address[]=[];let at=first;let count=0;
+        while at!=0&&count<64{
+            const family=loadI32(fromAddress(at+4));
+            const length=loadI32(fromAddress(at+16));
+            const address=loadU64(fromAddress(at+_addressOffset()));
+            if (family==2||family==_inet6Family())&&address!=0&&length>0&&length<=128{
+                match readBytes(fromAddress(address),length){Ok(bytes)=>{list.push(new _Address{family:family,bytes:bytes});},Err(_)=>{}}
+            }
+            at=loadU64(fromAddress(at+40));count+=1;
+        }
+        _releaseResolved(fromAddress(first));
+        if list.length==0{return Err("cannot resolve host "+host);}
+        return Ok(list);
+    }
+    @cfg(os == "macos" || os == "ios") {
+        import native fn _errorAddress():Pointer from "c" as "__error";
+        fn _wouldBlock():int=>35;
+        fn _sendFlags():int=>128;
+        fn _receiveFlags():int=>128;
+        fn _inet6Family():int=>30;
+        fn _addressOffset():u64=>32;
+        fn _inet4(address:&u8[],port:int):_Address{
+            let bytes:u8[]=[16,2,u8(port/256),u8(port%256)];bytes.pushAll(address);
+            let i=0;while i<8{bytes.push(0);i+=1;}
+            return new _Address{family:2,bytes:bytes};
+        }
+        fn _inet6(address:&u8[],port:int):_Address{
+            let bytes:u8[]=[28,30,u8(port/256),u8(port%256),0,0,0,0];bytes.pushAll(address);
+            let i=0;while i<4{bytes.push(0);i+=1;}
+            return new _Address{family:30,bytes:bytes};
+        }
+        // SO_NOSIGPIPE, TCP_NODELAY and a 10 s TCP_CONNECTIONTIMEOUT.
+        unsafe fn _configure(socket:int){
+            let one=1;let seconds=10;
+            const pipe=_setOption(socket,65535,4130,one,4);
+            const delay=_setOption(socket,6,1,one,4);
+            const timeout=_setOption(socket,6,32,seconds,4);
+            // Resolve the errno symbols before a failed call needs them.
+            const ready=_errno();
+        }
+    } else {
+        @cfg(os == "android") {
+            import native fn _errorAddress():Pointer from "c" as "__errno";
+            fn _addressOffset():u64=>32;
+        } else {
+            import native fn _errorAddress():Pointer from "c" as "__errno_location";
+            fn _addressOffset():u64=>24;
+        }
+        import native fn _setOptionBytes(socket:int,level:int,name:int,value:Pointer,length:u32):int from "c" as "setsockopt";
+        fn _wouldBlock():int=>11;
+        // MSG_DONTWAIT, plus MSG_NOSIGNAL for sends.
+        fn _sendFlags():int=>16448;
+        fn _receiveFlags():int=>64;
+        fn _inet6Family():int=>10;
+        fn _inet4(address:&u8[],port:int):_Address{
+            let bytes:u8[]=[2,0,u8(port/256),u8(port%256)];bytes.pushAll(address);
+            let i=0;while i<8{bytes.push(0);i+=1;}
+            return new _Address{family:2,bytes:bytes};
+        }
+        fn _inet6(address:&u8[],port:int):_Address{
+            let bytes:u8[]=[10,0,u8(port/256),u8(port%256),0,0,0,0];bytes.pushAll(address);
+            let i=0;while i<4{bytes.push(0);i+=1;}
+            return new _Address{family:10,bytes:bytes};
+        }
+        // TCP_NODELAY; SO_SNDTIMEO of 10 s also bounds connect.
+        unsafe fn _configure(socket:int){
+            let one=1;const delay=_setOption(socket,6,1,one,4);
+            let timeout:u8[]=[10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+            const native=_pack(timeout);
+            const status=_setOptionBytes(socket,1,21,fromAddress(native),16);
+            _free(native);
+            const ready=_errno();
+        }
+    }
+}
+
+fn _payload(request:&Request,target:&_Target):Result<u8[],string>{
+    if !_token(request.method){return Err("invalid HTTP method");}
+    const body=utf8(request.body)?;
+    let head=TextBuilder.make();
+    head.append(request.method);head.append(" ");head.append(target.path);
+    head.append(" HTTP/1.1\r\nHost: ");head.append(target.authority);head.append("\r\nConnection: close\r\n");
+    if body.length>0||request.method=="POST"||request.method=="PUT"||request.method=="PATCH"{
+        head.append("Content-Length: ");head.append(toString(body.length));head.append("\r\n");
+    }
+    let i=0;
+    while i<request.headers.length{
+        const header=&request.headers[i];
+        if !_token(header.name)||!_fieldValue(header.value){return Err("invalid HTTP header "+header.name);}
+        const lower=toLowerCase(header.name);
+        if lower=="host"||lower=="connection"||lower=="content-length"||lower=="transfer-encoding"{return Err("std/net sets the "+header.name+" header itself");}
+        head.append(header.name);head.append(": ");head.append(header.value);head.append("\r\n");
+        i+=1;
+    }
+    head.append("\r\n");
+    let payload=utf8(head.finish())?;payload.pushAll(body);
+    return Ok(payload);
+}
+
+// Incremental HTTP/1.1 response framing. Stages: 0 head, 1 Content-Length
+// body, 2 chunk size, 3 chunk data, 4 chunk end, 5 trailers, 6 body until
+// the connection closes, 7 complete.
+struct _Parser {input:u8[];start:int;stage:int;remaining:int;status:int;headers:Header[];body:u8[];noBody:bool;}
+fn _Parser.make(noBody:bool):Self=>new Self{input:[],start:0,stage:0,remaining:0,status:0,headers:[],body:[],noBody:noBody};
+fn _Parser._line(self:&Self,from:int):int{
+    let i=from;while i+1<self.input.length{if self.input[i]==13&&self.input[i+1]==10{return i;}i+=1;}return -1;
+}
+fn _statusCode(line:&string):int{
+    if line.length<12||!startsWith(line,"HTTP/1.")||(_unit(line,7)!=48&&_unit(line,7)!=49)||_unit(line,8)!=32{return -1;}
+    let code=0;let i=9;while i<12{const unit=_unit(line,i);if !_digit(unit){return -1;}code=code*10+unit-48;i+=1;}
+    if line.length>12&&_unit(line,12)!=32{return -1;}
+    if code<100{return -1;}
+    return code;
+}
+fn _contentLength(value:&string):int{
+    if value.length==0||value.length>10{return -1;}
+    let result=0;let i=0;
+    while i<value.length{const unit=_unit(value,i);if !_digit(unit){return -1;}if result>214748363{return -1;}result=result*10+unit-48;i+=1;}
+    return result;
+}
+fn _chunkSize(input:&u8[],start:int,end:int):int{
+    let value=0;let digits=0;let i=start;
+    while i<end{const digit=_hex(int(input[i]));if digit<0{break;}if digits==7{return -1;}value=value*16+digit;digits+=1;i+=1;}
+    if digits==0{return -1;}
+    if i<end{const unit=int(input[i]);if unit!=59&&unit!=32&&unit!=9{return -1;}}
+    return value;
+}
+// Parses one head; informational (1xx) heads are skipped. Ok(false) needs more input.
+fn _Parser._head(self:&mut Self):Result<bool,string>{
+    let at=self.start;let end=-1;
+    while end<0{
+        const line=self._line(at);
+        if line<0{if self.input.length-self.start>65536{return Err("HTTP response head is too large");}return Ok(false);}
+        if line==at{end=line;}else{at=line+2;}
+    }
+    const text=fromUtf8Lossy(self.input.slice(self.start,end-2));
+    self.start=end+2;
+    const lines=split(text,"\r\n");
+    const code=_statusCode(lines[0]);
+    if code<0{return Err("invalid HTTP status line");}
+    if code<200{if code==101{return Err("unexpected HTTP protocol switch");}return Ok(true);}
+    let headers:Header[]=[];let length=-1;let chunked=false;let i=1;
+    while i<lines.length{
+        const line=&lines[i];const colon=indexOf(line,":",0);
+        if colon<=0{return Err("invalid HTTP header line");}
+        const name=slice(line,0,colon);if !_token(name){return Err("invalid HTTP header name");}
+        const value=trim(slice(line,colon+1,line.length));const lower=toLowerCase(name);
+        if lower=="content-length"{
+            const parsed=_contentLength(value);if parsed<0{return Err("invalid Content-Length");}
+            if length>=0&&parsed!=length{return Err("conflicting Content-Length headers");}
+            length=parsed;
+        } else if lower=="transfer-encoding"{
+            if toLowerCase(value)!="chunked"{return Err("unsupported Transfer-Encoding: "+value);}
+            chunked=true;
+        }
+        headers.push(new Header{name:name,value:value});i+=1;
+    }
+    if chunked&&length>=0{return Err("response has both Content-Length and Transfer-Encoding");}
+    self.status=code;self.headers=headers;
+    if self.noBody||code==204||code==304{self.stage=7;}
+    else if chunked{self.stage=2;}
+    else if length==0{self.stage=7;}
+    else if length>0{self.stage=1;self.remaining=length;}
+    else{self.stage=6;}
+    return Ok(true);
+}
+fn _Parser._take(self:&mut Self,count:int){
+    const part=self.input.slice(self.start,self.start+count);self.body.pushAll(part);self.start+=count;
+}
+// Consumes buffered input into `body`. Ok(true) once the response is complete.
+fn _Parser.feed(self:&mut Self):Result<bool,string>{
+    while self.stage!=7{
+        if self.stage==0{const parsed=self._head()?;if !parsed{return Ok(false);}continue;}
+        const available=self.input.length-self.start;
+        if self.stage==1||self.stage==3{
+            if available==0{return Ok(false);}
+            let count=available;if count>self.remaining{count=self.remaining;}
+            self._take(count);self.remaining-=count;
+            if self.remaining==0{if self.stage==1{self.stage=7;}else{self.stage=4;}}
+            continue;
+        }
+        if self.stage==6{if available==0{return Ok(false);}self._take(available);continue;}
+        if self.stage==4{
+            if available<2{return Ok(false);}
+            if self.input[self.start]!=13||self.input[self.start+1]!=10{return Err("invalid chunked response");}
+            self.start+=2;self.stage=2;continue;
+        }
+        const line=self._line(self.start);
+        if line<0{if available>4096{return Err("invalid chunked response");}return Ok(false);}
+        if self.stage==5{const blank=line==self.start;self.start=line+2;if blank{self.stage=7;}continue;}
+        const size=_chunkSize(self.input,self.start,line);
+        if size<0{return Err("invalid chunk size");}
+        self.start=line+2;
+        if size==0{self.stage=5;}else{self.stage=3;self.remaining=size;}
+    }
+    return Ok(true);
+}
+// The end of the stream completes a body delimited by the connection close.
+fn _Parser.closed(self:&mut Self):Result<null,string>{
+    if self.stage==6{self.stage=7;}
+    if self.stage!=7{return Err("connection closed before the response was complete");}
+    return Ok(null);
+}
+fn _Parser.compact(self:&mut Self){
+    if self.start>0{const rest=self.input.slice(self.start,self.input.length);self.input=rest;self.start=0;}
+}
+
+// Decodes the complete UTF-8 prefix of `bytes` into `text` and keeps an
+// unfinished trailing sequence for the next call.
+fn _decode(bytes:&mut u8[],text:&mut TextBuilder):Result<null,string>{
+    let end=bytes.length;let back=0;
+    while back<3&&back<bytes.length{
+        const unit=int(bytes[bytes.length-1-back]);
+        if unit<128{break;}
+        if unit>=192{
+            let width=2;if unit>=240{width=4;}else if unit>=224{width=3;}
+            if back+1<width{end=bytes.length-1-back;}
+            break;
+        }
+        back+=1;
+    }
+    if end==0{return Ok(null);}
+    if end==bytes.length{const decoded=fromUtf8(bytes)?;text.append(decoded);bytes.clear();return Ok(null);}
+    const decoded=fromUtf8(bytes.slice(0,end))?;text.append(decoded);
+    const rest=bytes.slice(end,bytes.length);bytes.clear();bytes.pushAll(rest);
+    return Ok(null);
+}
+fn _delay(value:int):int{if value>=32{return 50;}return value*2;}
+fn _buffer():Result<u64,string>{
+    const pointer=unsafe _allocate(65536);
+    if pointer.isNull(){return Err("cannot allocate a network buffer");}
+    return Ok(pointer.address());
+}
+async fn _sendAll(socket:int,payload:u8[]):Result<null,string>{
+    const native=_pack(payload);
+    defer _free(native);
+    let sent=0;let delay=1;
+    while sent<payload.length{
+        const result=unsafe _sendSome(socket,native+u64(sent),payload.length-sent);
+        const count=result?;
+        if count>0{sent+=count;delay=1;}else{await sleep(delay);delay=_delay(delay);}
+    }
+    return Ok(null);
+}
+async fn _fetch(request:Request):Result<Response,string>{
+    const target=_target(request.url)?;
+    const payload=_payload(request,target)?;
+    const socket=_connectTo(target)?;
+    defer _closeSocket(socket);
+    const buffer=_buffer()?;
+    defer _free(buffer);
+    const sent=await _sendAll(socket,payload);
+    sent?;
+    let parser=_Parser.make(request.method=="HEAD");let text=TextBuilder.make();let delay=1;
+    while true{
+        const received=unsafe _receiveSome(socket,buffer,65536,parser.input);
+        const count=received?;
+        if count<0{parser.closed()?;}
+        const done=parser.feed()?;
+        _decode(parser.body,text)?;
+        if text.length()>33554432{return Err("response body is too large");}
+        parser.compact();
+        if done{break;}
+        if count==0{await sleep(delay);delay=_delay(delay);}else{delay=1;}
+    }
+    if parser.body.length>0{return Err("response body is not valid UTF-8");}
+    return Ok(new Response{status:parser.status,headers:replace(parser.headers,[]),body:text.finish()});
+}
+
+struct _Events {data:TextBuilder;hasData:bool;event:string;id:string;}
+fn _Events.make():Self=>new Self{data:TextBuilder.make(),hasData:false,event:"",id:""};
+fn _Events.line(self:&mut Self,line:&string,onEvent:&fn(&ServerEvent):void){
+    if line.length==0{
+        if self.hasData{
+            let name=self.event;if name.length==0{name="message";}
+            onEvent(new ServerEvent{event:name,data:self.data.build(),id:self.id});
+        }
+        self.data.clear();self.hasData=false;self.event="";
+        return;
+    }
+    if _unit(line,0)==58{return;}
+    const colon=indexOf(line,":",0);
+    let field=line;let value="";
+    if colon>=0{
+        field=slice(line,0,colon);value=slice(line,colon+1,line.length);
+        if value.length>0&&_unit(value,0)==32{value=slice(value,1,value.length);}
+    }
+    if field=="data"{if self.hasData{self.data.append("\n");}self.data.append(value);self.hasData=true;}
+    else if field=="event"{self.event=value;}
+    else if field=="id"{self.id=value;}
+}
+// Handles every complete line of `bytes` and keeps an unfinished line.
+fn _Events.feed(self:&mut Self,bytes:&mut u8[],onEvent:&fn(&ServerEvent):void):Result<null,string>{
+    let start=0;let i=0;
+    while i<bytes.length{
+        if bytes[i]==10{
+            let end=i;if end>start&&bytes[end-1]==13{end-=1;}
+            const line=fromUtf8(bytes.slice(start,end))?;
+            self.line(line,onEvent);start=i+1;
+        }
+        i+=1;
+    }
+    if start>0{const rest=bytes.slice(start,bytes.length);bytes.clear();bytes.pushAll(rest);}
+    if bytes.length>1048576{return Err("event stream line is too long");}
+    return Ok(null);
+}
+async fn _events(request:Request,onEvent:fn(&ServerEvent):void):Result<null,string>{
+    const target=_target(request.url)?;
+    let stream=request;
+    stream.headers.push(new Header{name:"Accept",value:"text/event-stream"});
+    stream.headers.push(new Header{name:"Cache-Control",value:"no-cache"});
+    const payload=_payload(stream,target)?;
+    const socket=_connectTo(target)?;
+    defer _closeSocket(socket);
+    const buffer=_buffer()?;
+    defer _free(buffer);
+    const sent=await _sendAll(socket,payload);
+    sent?;
+    let parser=_Parser.make(false);let events=_Events.make();let delay=1;let checked=false;
+    while true{
+        const received=unsafe _receiveSome(socket,buffer,65536,parser.input);
+        const count=received?;
+        if count<0{parser.closed()?;}
+        const done=parser.feed()?;
+        if !checked&&parser.status!=0{
+            checked=true;
+            if parser.status!=200{return Err("event stream request failed with HTTP "+toString(parser.status));}
+            let kind="";
+            let i=0;while i<parser.headers.length{if toLowerCase(parser.headers[i].name)=="content-type"{kind=toLowerCase(parser.headers[i].value);}i+=1;}
+            if !startsWith(kind,"text/event-stream"){return Err("response is not an event stream");}
+        }
+        events.feed(parser.body,onEvent)?;
+        parser.compact();
+        if done{return Ok(null);}
+        if count==0{await sleep(delay);delay=_delay(delay);}else{delay=1;}
+    }
+    return Ok(null);
+}

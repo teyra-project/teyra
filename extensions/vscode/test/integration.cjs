@@ -1,0 +1,130 @@
+'use strict';
+// Runs inside a real, isolated VS Code extension host against the native server.
+const vscode = require('vscode');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(action, predicate, description, timeout = 90000) {
+  const deadline = Date.now() + timeout;
+  let last;
+  while (Date.now() < deadline) {
+    last = await action();
+    if (predicate(last)) return last;
+    await delay(300);
+  }
+  throw new Error(`Timeout: ${description}; last=${JSON.stringify(last)}`);
+}
+function hoverText(hovers) { return (hovers || []).flatMap(hover => hover.contents.map(content => typeof content === 'string' ? content : content.value || '')).join('\n'); }
+async function replace(document, contents) {
+  const edit = new vscode.WorkspaceEdit();
+  edit.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), contents);
+  assert.equal(await vscode.workspace.applyEdit(edit), true);
+}
+exports.run = async function () {
+  const root = process.env.VEYRA_VSCODE_TEST_ROOT;
+  assert.ok(root, 'isolated fixture root is provided');
+  const report = [];
+  const extension = vscode.extensions.getExtension('veyra-local.veyra-language');
+  assert.ok(extension, 'development extension is registered');
+  const api = await extension.activate();
+  assert.ok(api.getClient(), 'native language client started');
+  const uri = vscode.Uri.file(path.join(root, 'main.ve'));
+  const document = await vscode.workspace.openTextDocument(uri);
+  await vscode.window.showTextDocument(document);
+  assert.equal(document.languageId, 'veyra');
+  const original = await fs.readFile(uri.fsPath, 'utf8');
+  const configuration = vscode.workspace.getConfiguration('veyra');
+  const definitions = () => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(document.getText().indexOf('value();')));
+  await configuration.update('target', 'macos', vscode.ConfigurationTarget.Workspace);
+  await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.macos.ve')), 'macOS definition');
+  report.push('VS Code definition selects .macos.ve');
+  const hoverPosition = document.positionAt(document.getText().lastIndexOf('saved'));
+  const hovers = await until(() => vscode.commands.executeCommand('vscode.executeHoverProvider', uri, hoverPosition), values => hoverText(values).includes('int'), 'inferred hover type');
+  assert.ok(hoverText(hovers).includes('int'));
+  report.push('compiler-inferred hover type');
+  await configuration.update('target', 'windows', vscode.ConfigurationTarget.Workspace);
+  await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.windows.ve')), 'Windows definition');
+  report.push('target change invalidates platform resolution');
+  const dependency = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, 'value.windows.ve')));
+  const dependencyDisk = await fs.readFile(dependency.uri.fsPath, 'utf8');
+  await replace(dependency, 'export fn value():int=>"wrong";');
+  await until(async () => { await definitions(); return vscode.languages.getDiagnostics(uri); }, values => values.length > 0, 'unsaved dependent error');
+  assert.equal(await fs.readFile(dependency.uri.fsPath, 'utf8'), dependencyDisk);
+  report.push('unsaved dependency diagnostics without disk writes');
+  await replace(dependency, 'export fn value():int=>9;');
+  await until(async () => { await definitions(); return vscode.languages.getDiagnostics(uri); }, values => values.length === 0, 'diagnostics clear after fix');
+  const unicode = 'fn main():int{const emoji="😀";return "bad";}\r\n';
+  await replace(document, unicode);
+  const diagnostics = await until(() => Promise.resolve(vscode.languages.getDiagnostics(uri)), values => values.some(value => !value.message.includes('value.windows')), 'Unicode error');
+  const diagnostic = diagnostics.find(value => !value.message.includes('value.windows'));
+  assert.equal(diagnostic.range.start.line, 0);
+  assert.equal(diagnostic.range.start.character, unicode.indexOf('return'), `UTF-16 diagnostic: ${diagnostic.message}`);
+  report.push('UTF-16 diagnostic after emoji and CRLF');
+  const incomplete = 'fn main(){const text="hi";text.\n';
+  await replace(document, incomplete);
+  const completion = await until(() => vscode.commands.executeCommand('vscode.executeCompletionItemProvider', uri, document.positionAt(incomplete.indexOf('text.') + 5), '.'), value => value?.items?.some(item => (typeof item.label === 'string' ? item.label : item.label.label) === 'length'), 'incomplete member completion');
+  assert.ok(completion.items.length > 0);
+  report.push('completion in an unfinished statement');
+  await replace(document, 'import {trim} from "std/text";fn main():int{const text=trim(" hi ");return 0;}');
+  const stdDefinitions = await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(document.getText().lastIndexOf('trim'))), values => values?.some(value => (value.uri || value.targetUri).scheme === 'veyra-stdlib'), 'standard definition');
+  const stdUri = stdDefinitions.map(value => value.uri || value.targetUri).find(value => value.scheme === 'veyra-stdlib');
+  const standard = await vscode.workspace.openTextDocument(stdUri);
+  assert.ok(standard.getText().includes('fn trim'));
+  report.push('read-only standard source provider');
+  await replace(document, 'struct Box{value:int;}fn Box.render(self:&Self):int=>self.value;fn main():int=><Box value={1}/>;');
+  await until(async () => { await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', uri); return vscode.languages.getDiagnostics(uri); }, values => values.length === 0, 'JSX check');
+  report.push('native JSX without macro imports or wrapper in .ve');
+  const tagDefinitions = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(document.getText().lastIndexOf('<Box') + 1));
+  assert.ok(tagDefinitions.length > 0);
+  report.push('native JSX tag definition');
+  await replace(document, 'struct Box{value:int;}fn Box.render(self:&Self):int=>self.value;fn main(){const saved=1;return <Box value=');
+  const partial = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider', uri, document.positionAt(document.getText().length));
+  assert.ok(partial.items.some(item => (typeof item.label === 'string' ? item.label : item.label.label) === 'saved'));
+  report.push('unfinished native JSX retains lexical completion');
+  await configuration.update('target', 'macos', vscode.ConfigurationTarget.Workspace);
+  const sdk = 'import {NSProcessInfo} from "native/macos/Foundation";fn probe():Result<string,string>{const info=NSProcessInfo.processInfo()?;return info.processName();}fn main():int=>0;';
+  await replace(document, sdk);
+  const sdkDefinitions = await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(sdk.lastIndexOf('processName'))), values => values?.some(value => (value.uri || value.targetUri).scheme === 'veyra-sdk'), 'native SDK definition');
+  const sdkUri = sdkDefinitions.map(value => value.uri || value.targetUri).find(value => value.scheme === 'veyra-sdk');
+  const sdkDocument = await vscode.workspace.openTextDocument(sdkUri);
+  assert.ok(sdkDocument.getText().includes('fn NSProcessInfo.processName'));
+  report.push('native SDK definitions open the bundled read-only declaration');
+  const sdkCompletion = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider', uri, document.positionAt(sdk.lastIndexOf('info.') + 5), '.');
+  assert.ok(sdkCompletion.items.some(item => (typeof item.label === 'string' ? item.label : item.label.label) === 'processorCount'));
+  assert.ok(!sdkCompletion.items.some(item => (typeof item.label === 'string' ? item.label : item.label.label) === '_handle'));
+  report.push('native SDK member completion respects private fields');
+  await until(() => vscode.commands.executeCommand('vscode.executeHoverProvider', uri, document.positionAt(sdk.lastIndexOf('processName'))), values => hoverText(values).includes('Result') && hoverText(values).includes('string'), 'native SDK hover');
+  report.push('native SDK hover retains the actual Result signature');
+  await configuration.update('target', 'windows', vscode.ConfigurationTarget.Workspace);
+  await until(async () => { await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', uri); return vscode.languages.getDiagnostics(uri); }, values => values.some(value => value.message.includes('unavailable for target windows')), 'native SDK target rejection');
+  await configuration.update('target', 'macos', vscode.ConfigurationTarget.Workspace);
+  await until(async () => { await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', uri); return vscode.languages.getDiagnostics(uri); }, values => values.length === 0, 'native SDK target recovery');
+  report.push('native SDK diagnostics reject and recover across target changes');
+  await replace(document, 'fn main():int{const answer=42;return answer;}');
+  const symbols = await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', uri);
+  assert.ok(symbols.some(value => value.name === 'main'));
+  const edits = await vscode.commands.executeCommand('vscode.executeFormatDocumentProvider', uri, {tabSize: 4, insertSpaces: true});
+  assert.ok(edits.length > 0);
+  assert.equal(await fs.readFile(uri.fsPath, 'utf8'), original);
+  report.push('document symbols and token-preserving formatting without saving');
+  await fs.mkdir(path.join(root, 'src', 'model'), {recursive: true});
+  await fs.writeFile(path.join(root, 'src', 'main.ve'), 'import {value} from "@/model/value";fn main():int=>value();');
+  await fs.writeFile(path.join(root, 'src', 'model', 'value.ve'), 'export fn value():int=>7;');
+  const nested = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, 'src', 'main.ve')));
+  await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', nested.uri, nested.positionAt(nested.getText().lastIndexOf('value'))), values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith(path.join('src','model','value.ve'))), 'nested entry alias root');
+  report.push('nested src/main.ve defines the same @/ root as the compiler');
+  await vscode.commands.executeCommand('veyra.restartServer');
+  const restarted = api.getClient();
+  assert.ok(restarted);
+  await until(() => vscode.commands.executeCommand('vscode.executeHoverProvider', uri, document.positionAt(document.getText().lastIndexOf('answer'))), values => hoverText(values).includes('int'), 'hover after restart');
+  report.push('client restart resynchronizes unsaved buffers');
+  // Revert only isolated fixture documents, avoiding unsaved-close dialogs.
+  for (const changed of [document, dependency]) {
+    await vscode.window.showTextDocument(changed);
+    await vscode.commands.executeCommand('workbench.action.files.revert');
+  }
+  await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+  await extension.exports.getClient().stop();
+  await fs.writeFile(process.env.VEYRA_VSCODE_TEST_REPORT, JSON.stringify({passed: true, tests: report}, null, 2) + '\n');
+};

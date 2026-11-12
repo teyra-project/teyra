@@ -1,0 +1,64 @@
+"""Compare indexed array callback behavior with Node on dense integer arrays."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--compiler', required=True)
+args = parser.parse_args()
+compiler = str(Path(args.compiler).resolve())
+arrays = [[], [1], [1, 2, 3], [3, 3, -1, 3], [0, -4, 5, 6, -7],
+          list(range(12)), [7, -2, 0, -2, 7, 4, 3]]
+array_literal = '[' + ','.join('[' + ','.join(map(str, row)) + ']' for row in arrays) + ']'
+veyra = '''import {print} from "std/io";
+fn emit(values:&int[]){print(values.length);let i=0;while i<values.length{print(values[i]);i+=1;}}
+fn main(){
+const arrays:int[][]=''' + array_literal + ''';
+let k=0;while k<arrays.length{const a=arrays[k];
+emit(a.map((value,index)=>value*2+index));
+emit(a.filter((value,index)=>index%2==0));
+print(a.reduce((sum,value,index)=>sum+value+index,0));
+print(a.reduceRight((sum,value,index)=>{print(index);return sum+value;},0));
+a.forEach((value,index)=>{print(index);});
+print(a.some((value,index)=>value==3&&index>0));
+print(a.every((value,index)=>value>=-5&&index>=0));
+print(match a.find((value,index)=>value<0&&index>0){item:int=>item,null=>-999999});
+print(a.findIndex((value,index)=>value<0&&index>0));
+print(match a.findLast((value,index)=>value<0&&index>0){item:int=>item,null=>-999999});
+print(a.findLastIndex((value,index)=>value<0&&index>0));
+emit(a.flatMap((value,index)=>[value,index]));
+k+=1;}
+}
+'''
+node = '''const arrays = ''' + json.dumps(arrays) + ''';
+function emit(values){console.log(values.length);for(const value of values)console.log(value);}
+for(const a of arrays){
+emit(a.map((value,index)=>value*2+index));
+emit(a.filter((value,index)=>index%2===0));
+console.log(a.reduce((sum,value,index)=>sum+value+index,0));
+console.log(a.reduceRight((sum,value,index)=>{console.log(index);return sum+value;},0));
+a.forEach((value,index)=>console.log(index));
+console.log(a.some((value,index)=>value===3&&index>0));
+console.log(a.every((value,index)=>value>=-5&&index>=0));
+console.log(a.find((value,index)=>value<0&&index>0)??-999999);
+console.log(a.findIndex((value,index)=>value<0&&index>0));
+console.log(a.findLast((value,index)=>value<0&&index>0)??-999999);
+console.log(a.findLastIndex((value,index)=>value<0&&index>0));
+emit(a.flatMap((value,index)=>[value,index]));
+}
+'''
+with tempfile.TemporaryDirectory(prefix='veyra-array-index-') as directory:
+    root = Path(directory)
+    (root/'main.ve').write_text(veyra)
+    expected = subprocess.run(['node', '-e', node], cwd=root, check=True, capture_output=True, timeout=120).stdout.replace(b'\r\n',b'\n')
+    result = subprocess.run([compiler, 'run', 'main.ve', '--release'], cwd=root, capture_output=True, timeout=240)
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode(errors='replace'))
+    actual = result.stdout.replace(b'\r\n',b'\n')
+    if actual != expected:
+        a,b=actual.splitlines(),expected.splitlines()
+        index=next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),min(len(a),len(b)))
+        raise RuntimeError(f'difference at line {index+1}: {a[index:index+3]} vs {b[index:index+3]}')
+    print(f'VEYRA_ARRAY_INDEX_NODE_DIFFERENTIAL_OK {len(actual.splitlines())} output lines')

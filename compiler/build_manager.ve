@@ -1,0 +1,394 @@
+import { optionalStringEquals } from "./optional_values";
+// Native builds are staged in exclusively created directories. Publication uses
+// a temporary in the destination directory followed by an atomic replacement.
+import { canonicalize, kind, FileKind, createDirectory, readBytes, readText, readDirectory, writeBytes, writeText, removeFile, removeDirectory } from "std/fs";
+import { join, parent, fileName, extension, nativeStyle, PathStyle } from "std/path";
+import { run as runProcess } from "std/process";
+import { toString, slice, startsWith, endsWith, toLowerCase, includes } from "std/text";
+import { Invocation } from "./cli_args";
+import { ProjectCompilation, ProjectSourceSnapshot } from "./project_driver";
+import { NativeProjectOutput } from "./project_native";
+import { NativeToolchainOptions, NativeToolchainPlan, planNativeToolchain, executeNativeToolchain } from "./native_toolchain";
+import { Target, validatedTarget } from "./target";
+import { environment, replaceFile, publishNewFile } from "./platform_io";
+import { UiBundle, selectUiBundle, verifyUiSource, equalUiFiles } from "./ui_bundle";
+import {selectMmkvBundle,verifyMmkvSource} from "./mmkv_bundle";
+import { BuildLock, cacheAvailable, acquireBuildLock, releaseBuildLock, captureToolOutput } from "./host_cache";
+import { CachedBuild, buildRecipe, findCachedBuild, completeCachedBuild } from "./build_cache";
+import { clone } from "std/memory";
+
+export struct BuiltProject { path: string; header: string | null; directory: string; cached: bool; retained: bool; lock: BuildLock | null; }
+fn directory(path: &string, depth: int): Result<bool, string> {
+    if path.length == 0 || depth > 256 { return Err( "invalid output directory"); }
+    match kind(path)? { FileKind.Directory => { return Ok(true); }, FileKind.File => { return Err( "output directory is a file: " + path); },
+        FileKind.Other => { return Err( "output directory is not a regular directory: " + path); }, null => {} }
+    match parent(path)? { value: string => { if value != path && value.length > 0 { directory(value, depth + 1)?; } }, null => {} }
+    createDirectory(path)?; return Ok(true);
+}
+fn folder(path: &string): Result<string, string> {
+    match parent(path)? { value: string => { if value.length > 0 { return Ok(value); } }, null => {} } return Ok(".");
+}
+fn filename(path: &string): Result<string, string> {
+    match fileName(path)? { value: string => { if value.length > 0 && value != "." && value != ".." { return Ok(value); } }, null => {} }
+    return Err( "output must name a file");
+}
+fn within(path: &string, root: &string): Result<bool, string> {
+    let value = path; let depth = 0;
+    while true {
+        if value == root { return Ok(true); }
+        match parent(value)? { next: string => { if next == value { return Ok(false); } value = next; }, null => { return Ok(false); } }
+        depth += 1; if depth > 256 { return Err( "output path exceeds its component limit"); }
+    }
+}
+fn snapshotUnchanged(sources: &ProjectSourceSnapshot[]): Result<bool, string> {
+    let index = 0;
+    while index < sources.length {
+        const source = clone(sources[index]);
+        if source.absent {
+            if kind(source.path)? != null { return Err( "module selection changed while compiling: " + source.path); }
+            index += 1; continue;
+        }
+        const now = readBytes(source.path)?;
+        if now.length != source.bytes.length { return Err( "source changed while compiling: " + source.path); }
+        let byte = 0; while byte < now.length {
+            if now[byte] != source.bytes[byte] { return Err( "source changed while compiling: " + source.path); } byte += 1;
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+// Resolve the parent first, so alternate path spellings cannot designate a
+// loaded source or an artifact inside the managed build directory.
+fn resolvedDestination(path: &string, root: &string, sources: &ProjectSourceSnapshot[], internalDirectory:string|null): Result<string, string> {
+    const name = filename(path)?; const parentPath = folder(path)?; directory(parentPath, 0)?;
+    const canonicalParent = canonicalize(parentPath)?; const output = join(canonicalParent, name)?;
+    match kind(output)? { FileKind.File => {}, null => {}, _ => { return Err( "output must be a regular file: " + output); } }
+    const managed = join(join(root, ".veyra")?, "build")?;
+    match &internalDirectory { allowed:string => { if canonicalParent!=canonicalize(allowed)? { return Err( "internal dependency must stay beside its build artifact"); } }, null => { if within(output, managed)? { return Err( "output cannot enter the managed build directory"); } } }
+    let index = 0; while index < sources.length { if sources[index].path == output { return Err( "output would replace a source file: " + output); } index += 1; }
+    return Ok(output);
+}
+export fn destination(path:&string,root:&string,sources:&ProjectSourceSnapshot[]):Result<string,string>=>resolvedDestination(path,root,sources,null);
+fn uniqueDirectory(parentPath: &string, prefix: &string): Result<string, string> {
+    let index = 0;
+    while index < 1048576 {
+        const path = join(parentPath, prefix + toString(index))?;
+        match kind(path)? { null => { if createDirectory(path)? { return Ok(path); } }, _ => {} }
+        index += 1;
+    }
+    return Err( "cannot reserve a private build directory");
+}
+export fn reserveDevDirectory(source: &string): Result<string, string> {
+    const entry = canonicalize(source)?; const root = canonicalize(folder(entry)?)?;
+    const cache = join(join(root, ".veyra")?, "build")?; directory(cache, 0)?;
+    return uniqueDirectory(cache, ".dev-session-");
+}
+// Only call this on a directory created by this build manager. Symlinks are
+// removed as entries and are never traversed.
+fn removeTree(path: &string, depth: int): Result<bool, string> {
+    if depth > 256 { return Err( "temporary build directory nesting exceeds its limit"); }
+    match kind(path)? {
+        null => { return Ok(true); },
+        FileKind.Directory => {
+            const items = readDirectory(path)?; let index = 0;
+            while index < items.length { removeTree(join(path, items[index])?, depth + 1)?; index += 1; }
+            removeDirectory(path)?;
+        },
+        _ => { removeFile(path)?; },
+    }
+    return Ok(true);
+}
+export fn releaseBuild(value: &BuiltProject): Result<bool, string> {
+    let failure: string | null = null;
+    if !value.retained { match removeTree(value.directory, 0) { Ok(_) => {}, Err(message) => { failure = message; } } }
+    match clone(value.lock) { lock: BuildLock => { match releaseBuildLock(lock) {
+        Ok(_) => {}, Err(message) => { if failure == null { failure = message; } },
+    } }, null => {} }
+    match failure { message: string => { return Err( message); }, null => { return Ok(true); } }
+}
+export fn releaseDevDirectory(path: &string): Result<bool, string> => removeTree(path, 0);
+fn cleanup(dir: &string, path: &string) {
+    match kind(path) { Ok(__veyra_result_payload_3) => { match __veyra_result_payload_3 { FileKind.File => { match removeFile(path) { Ok(_) => {}, Err(_) => {} } }, _ => {} } }, Err(_) => {} }
+    match removeDirectory(dir) { Ok(_) => {}, Err(_) => {} }
+}
+fn copy(source: &string, target: &string): Result<bool, string> {
+    if nativeStyle() == PathStyle.Windows {
+        const bytes = readBytes(source)?; writeBytes(target, bytes)?; return Ok(true);
+    }
+    const status = runProcess("cp", [source, target])?;
+    if status != 0 { return Err( "cannot copy native artifact (status " + toString(status) + ")"); } return Ok(true);
+}
+export fn publishText(path: &string, text: &string, sources: &ProjectSourceSnapshot[]): Result<bool, string> {
+    snapshotUnchanged(sources)?; const dir = uniqueDirectory(folder(path)?, ".veyra-output-")?; const temp = join(dir, "value")?;
+    let failure: string | null = null;
+    match writeText(temp, text) {
+        Ok(_) => { match snapshotUnchanged(sources) { Ok(_) => { match replaceFile(temp, path) { Ok(_) => {}, Err(message) => { failure = message; } } }, Err(message) => { failure = message; } } },
+        Err(message) => { failure = message; },
+    }
+    cleanup(dir, temp); match failure { message: string => { return Err( message); }, null => { return Ok(true); } }
+}
+// Formatting deliberately replaces its own input, after confirming that the
+// source still matches the bytes that were formatted. Copying it into the
+// private slot preserves executable and read/write mode on POSIX systems.
+export fn publishFormatted(path: &string, text: &string, snapshot: &ProjectSourceSnapshot): Result<bool, string> {
+    let sources = [clone(snapshot)]; snapshotUnchanged(sources)?;
+    match kind(path)? { FileKind.File => {}, _ => { return Err( "formatter requires a regular file"); } }
+    const dir = uniqueDirectory(folder(path)?, ".veyra-format-")?; const temp = join(dir, "value")?; let failure: string | null = null;
+    match copy(path, temp) {
+        Ok(_) => { match writeText(temp, text) {
+            Ok(_) => { match snapshotUnchanged(sources) { Ok(_) => { match replaceFile(temp, path) { Ok(_) => {}, Err(message) => { failure = message; } } }, Err(message) => { failure = message; } } },
+            Err(message) => { failure = message; },
+        } }, Err(message) => { failure = message; },
+    }
+    cleanup(dir, temp); match failure { message: string => { return Err( message); }, null => { return Ok(true); } }
+}
+fn publishFile(source: &string, target: &string, sources: &ProjectSourceSnapshot[]): Result<bool, string> {
+    snapshotUnchanged(sources)?; const dir = uniqueDirectory(folder(target)?, ".veyra-output-")?; const temp = join(dir, "value")?;
+    let failure: string | null = null;
+    match copy(source, temp) {
+        Ok(_) => { match snapshotUnchanged(sources) { Ok(_) => { match replaceFile(temp, target) { Ok(_) => {}, Err(message) => { failure = message; } } }, Err(message) => { failure = message; } } },
+        Err(message) => { failure = message; },
+    }
+    cleanup(dir, temp); match failure { message: string => { return Err( message); }, null => { return Ok(true); } }
+}
+// dSYM bundles are staged beside the output. A marker limits replacement to
+// bundles previously published for that exact path; unrelated trees survive.
+fn symbolMarker(output: &string): string => "VEYRA-DEBUG-BUNDLE-1\n" + output + "\n";
+fn checkSymbolDestination(output: &string, sources: &ProjectSourceSnapshot[]): Result<bool, string> {
+    const target = output + ".dSYM"; let index = 0;
+    while index < sources.length { if within(sources[index].path, target)? { return Err( "debug bundle would replace a source file"); } index += 1; }
+    match kind(target)? {
+        null => { return Ok(true); }, FileKind.Directory => {
+            const marker = join(target, ".veyra-debug-bundle")?;
+            match kind(marker)? { FileKind.File => {}, _ => { return Err( "refusing to replace an unmanaged debug bundle: " + target); } }
+            if readText(marker)? != symbolMarker(output) { return Err( "refusing to replace an unmanaged debug bundle: " + target); } return Ok(true);
+        }, _ => { return Err( "debug bundle destination is not a regular directory: " + target); },
+    }
+}
+fn copySymbolTree(source: &string, destination: &string, depth: int, remaining: &mut int): Result<bool, string> {
+    if depth > 128 || remaining <= 0 { return Err( "debug bundle exceeds its traversal budget"); } remaining -= 1;
+    match kind(source)? { FileKind.Directory => {}, _ => { return Err( "native debug bundle is not a directory"); } }
+    match kind(destination)? { null => { if !createDirectory(destination)? { return Err( "cannot create staged debug bundle"); } },
+        FileKind.Directory => {}, _ => { return Err( "debug bundle path conflicts with a file"); } }
+    const entries = readDirectory(source)?; let index = 0;
+    while index < entries.length {
+        const from = join(source, entries[index])?; const to = join(destination, entries[index])?;
+        match kind(from)? {
+            FileKind.Directory => { copySymbolTree(from, to, depth + 1, remaining)?; },
+            FileKind.File => {
+                if remaining <= 0 { return Err( "debug bundle exceeds its traversal budget"); } remaining -= 1;
+                match kind(to)? { null => {}, FileKind.File => {}, _ => { return Err( "debug bundle file conflicts with an existing entry"); } }
+                copy(from, to)?;
+            }, _ => { return Err( "debug bundle contains a symbolic link or special file"); },
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn publishSymbols(source: &string, output: &string, sources: &ProjectSourceSnapshot[]): Result<bool, string> {
+    checkSymbolDestination(output, sources)?; const target = output + ".dSYM";
+    const dir = uniqueDirectory(folder(output)?, ".veyra-symbols-")?; const staged = join(dir, "bundle")?; const previous = join(dir, "previous")?;
+    let remaining = 1048576; let old = false; let committed = false; let failure: string | null = null;
+    match kind(target)? { FileKind.Directory => { old = true; }, null => {}, _ => { return Err( "debug bundle destination changed"); } }
+    if old { match copySymbolTree(target, staged, 0, remaining) { Ok(_) => {}, Err(message) => { failure = message; } } }
+    if failure == null { match copySymbolTree(source, staged, 0, remaining) { Ok(_) => {}, Err(message) => { failure = message; } } }
+    if failure == null { match writeText(join(staged, ".veyra-debug-bundle")?, symbolMarker(output)) { Ok(_) => {}, Err(message) => { failure = message; } } }
+    if failure == null { match snapshotUnchanged(sources) { Ok(_) => {}, Err(message) => { failure = message; } } }
+    if failure == null { match checkSymbolDestination(output, sources) { Ok(_) => {}, Err(message) => { failure = message; } } }
+    if failure == null && old { match replaceFile(target, previous) { Ok(_) => {}, Err(message) => { failure = message; } } }
+    if failure == null {
+        match replaceFile(staged, target) { Ok(_) => { committed = true; }, Err(message) => {
+            failure = message; if old { match replaceFile(previous, target) { Ok(_) => {}, Err(_) => {} } }
+        } }
+    }
+    // Preserve a previous bundle for recovery if rollback itself failed.
+    if committed { match kind(previous) { Ok(__veyra_result_payload_2) => { match __veyra_result_payload_2 { FileKind.Directory => { match removeTree(previous, 0) { Ok(_) => {}, Err(_) => {} } }, _ => {} } }, _ => {} } }
+    match kind(staged) { Ok(__veyra_result_payload_1) => { match __veyra_result_payload_1 { FileKind.Directory => { match removeTree(staged, 0) { Ok(_) => {}, Err(_) => {} } }, _ => {} } }, _ => {} }
+    match removeDirectory(dir) { Ok(_) => {}, Err(_) => {} }
+    match failure { message: string => { return Err( message); }, null => { return Ok(true); } }
+}
+// UI libraries can be shared by other executables. Publish with no-replace
+// semantics and never overwrite a different user-provided service.
+fn verifyLibrary(source:&string,target:&Target,cross:bool,mmkv:bool,simulator:bool):Result<bool,string>{if mmkv{return verifyMmkvSource(source,target,simulator);}return verifyUiSource(source,target,cross);}
+fn publishLibrary(value: &UiBundle, root: &string, sources: &ProjectSourceSnapshot[], target: &Target, cross: bool, mmkv:bool,simulator:bool,internalDirectory:string|null): Result<bool, string> {
+    const output = resolvedDestination(value.destination, root, sources,internalDirectory)?;
+    match kind(output)? {
+        FileKind.File => { if equalUiFiles(value.source, output)? { verifyLibrary(output, target, cross,mmkv,simulator)?; return Ok(true); }
+            return Err( "refusing to replace different native library: " + output); },
+        null => {}, _ => { return Err( "refusing to replace existing native library: " + output); },
+    }
+    const dir = uniqueDirectory(folder(output)?, ".veyra-library-")?; const temp = join(dir, "service")?; let failure: string | null = null;
+    match copy(value.source, temp) { Ok(_) => {
+        match verifyLibrary(temp, target, cross,mmkv,simulator) { Ok(_) => {
+            match snapshotUnchanged(sources) { Ok(_) => {
+                match publishNewFile(temp, output) { Ok(created) => { if !created {
+                    match kind(output) { Ok(__veyra_result_payload_4) => { match __veyra_result_payload_4 { FileKind.File => { match equalUiFiles(temp, output) { Ok(same) => { if !same { failure = "refusing to replace different UI service: " + output; } }, Err(message) => { failure = message; } } }, _ => { failure = "cannot publish native library: " + output; } } }, _ => { failure = "cannot publish UI service: " + output; } }
+                } }, Err(message) => { failure = message; } }
+            }, Err(message) => { failure = message; } }
+        }, Err(message) => { failure = message; } }
+    }, Err(message) => { failure = message; } }
+    cleanup(dir, temp); match failure { message: string => { return Err( message); }, null => { return Ok(true); } }
+}
+fn replaceExtension(path: &string, next: &string): Result<string, string> {
+    const name = filename(path)?; let base = name;
+    match extension(name)? { ending: string => { base = slice(name, 0, name.length - ending.length); }, null => {} }
+    return join(folder(path)?, base + "." + next);
+}
+fn checkGeneratedHeader(path: &string): Result<bool, string> {
+    match kind(path)? {
+        null => { return Ok(true); }, FileKind.File => {
+            match readText(path) { Ok(text) => { if startsWith(text, "/* Generated by Veyra.") { return Ok(true); } }, Err(_) => {} }
+            return Err( "refusing to overwrite a nongenerated C header: " + path);
+        }, _ => { return Err( "C header destination is not a regular file: " + path); },
+    }
+}
+fn hostWindowsGnu(cache: &string, clang: &string): Result<bool, string> {
+    const control = uniqueDirectory(cache, ".cache-control-")?; const output = join(control, "target")?;
+    let target: string | null = null; let failure: string | null = null;
+    match captureToolOutput(clang, ["-dumpmachine"], output) { Ok(value) => { target = toLowerCase(value); }, Err(message) => { failure = message; } }
+    cleanup(control, output); match failure { message: string => { return Err( message); }, null => {} }
+    match target { value: string => { return Ok(includes(value, "gnu") || includes(value, "mingw")); }, null => { return Err( "native compiler target is missing"); } }
+}
+fn selectedTarget(invocation: &Invocation): Result<Target, string> => validatedTarget(invocation.target);
+// Match bootstrap artifact classification: explicit triples use their spelling,
+// while an omitted target uses the host target captured by target.os.
+fn targetWindows(target: &Target, triple: string | null): bool {
+    match triple { value: string => { return includes(value, "windows"); }, null => {
+        match target.os { value: string => { return value == "windows"; }, null => { return false; } }
+    } }
+}
+fn targetApple(target: &Target, triple: string | null): bool {
+    match triple { value: string => { return includes(value, "apple"); }, null => {
+        match target.os { value: string => { return value == "macos" || value == "ios"; }, null => { return false; } }
+    } }
+}
+fn suffix(target: &Target, triple: string | null, library: bool, dev: bool): string {
+    const windows = targetWindows(target, triple); const apple = targetApple(target, triple);
+    if library || dev { if windows { return ".dll"; } if apple { return ".dylib"; } return ".so"; }
+    if windows { return ".exe"; } return "";
+}
+fn outputName(source: &string, target: &Target, triple: string | null, library: bool, dev: bool): Result<string, string> {
+    const name = filename(source)?; if !endsWith(name, ".ve") || name.length <= 3 { return Err( "entry source must have a name before .ve"); }
+    return Ok(slice(name, 0, name.length - 3) + suffix(target, triple, library, dev));
+}
+fn setting(name: &string, fallback: &string): Result<string, string> {
+    match environment(name)? { value: string => { if value.length > 0 { return Ok(value); } }, null => {} } return Ok(fallback);
+}
+// Prune only completed directories bearing our recipe marker, under the
+// project lock. Unknown entries and unfinished directories are left alone.
+fn trimCache(cache: &string, keep: &string): Result<bool, string> {
+    const names = readDirectory(cache)?; let completed: string[] = []; let index = 0;
+    while index < names.length {
+        const name = names[index];
+        if startsWith(name, ".entry-") {
+            const candidate = join(cache, name)?; const recipe = join(candidate, "recipe")?;
+            match kind(candidate)? { FileKind.Directory => { match kind(recipe)? { FileKind.File => {
+                match readText(recipe) { Ok(value) => { if startsWith(value, "VEYRA-BUILD-RECIPE-1\n") { completed.push(candidate); } }, Err(_) => {} }
+            }, _ => {} } }, _ => {} }
+        }
+        index += 1;
+    }
+    let remaining = completed.length; index = 0;
+    while remaining > 6 && index < completed.length {
+        if completed[index] != keep { removeTree(completed[index], 0)?; remaining -= 1; } index += 1;
+    }
+    return Ok(true);
+}
+fn appleSimulator(invocation:&Invocation):bool{match invocation.target{value:string=>{return includes(value,"simulator");},null=>{return false;}}}
+fn usesMmkv(native:&NativeProjectOutput):bool{let i=0;while i<native.boundaries.length{if native.boundaries[i].imported&&native.boundaries[i].symbol=="mmkv_with_id"{return true;}i+=1;}return false;}
+fn buildLocked(compilation: &ProjectCompilation, invocation: &Invocation, entry: &string, root: &string,
+    cache: &string, dev: bool, lock: BuildLock | null): Result<BuiltProject, string> {
+    let output: NativeProjectOutput | null = clone(compilation.native);
+    const target = selectedTarget(invocation)?; let name = outputName(entry, target, invocation.target, invocation.library, dev)?;
+    let selected: string | null = null; let headerTarget: string | null = null;
+    if !dev {
+        let requested = "";
+        match invocation.output { value: string => { requested = value; name = filename(value)?; }, null => { requested = join(join(root, "dist")?, name)?; } }
+        selected = destination(requested, root, compilation.sources)?;
+        if invocation.library {
+            match selected { value: string => {
+                headerTarget = destination(replaceExtension(value, "h")?, root, compilation.sources)?;
+                match headerTarget { header: string => { if header == value { return Err( "native library and C header destinations conflict"); } checkGeneratedHeader(header)?; }, null => {} }
+            }, null => {} }
+        }
+    }
+    let windowsGnu = false; const windows = targetWindows(target, invocation.target);
+    const clang = setting("VEYRA_CLANG", "clang")?;
+    match invocation.target { value: string => { const lower = toLowerCase(value); windowsGnu = windows && (includes(lower, "gnu") || includes(lower, "mingw")); },
+        null => { if windows { windowsGnu = hostWindowsGnu(cache, clang)?; } } }
+    const options = new NativeToolchainOptions { clang: clang, dsymutil: setting("VEYRA_DSYMUTIL", "dsymutil")?,
+        target: invocation.target, windowsGnu: windowsGnu, release: invocation.release, library: invocation.library, dev: dev,
+        publicName: name, memoryCheck: invocation.memoryCheck };
+    const apple = targetApple(target, invocation.target);
+    match output { native: NativeProjectOutput => {
+        let mmkv:UiBundle|null=null;if usesMmkv(native){match selected{path:string=>{mmkv=selectMmkvBundle(path,target,appleSimulator(invocation))?;},null=>{}}}
+        snapshotUnchanged(compilation.sources)?; let recipe: string | null = null; let cached: CachedBuild | null = null;
+        if lock != null {
+            const control = uniqueDirectory(cache, ".cache-control-")?; const versionPath = join(control, "version")?;
+            let failure: string | null = null;
+            match buildRecipe(options, native, versionPath, apple, windows) { Ok(value) => { recipe = value; }, Err(message) => { failure = message; } }
+            cleanup(control, versionPath); match failure { message: string => { return Err( message); }, null => {} }
+            match recipe { value: string => { cached = findCachedBuild(cache, value, name, invocation.library, apple, windows, windowsGnu)?; }, null => { return Err( "native build recipe is missing"); } }
+        }
+        let item: CachedBuild | null = cached; let reused = true; let retained = lock != null;
+        if item == null {
+            reused = false; let prefix = ".tmp-"; if retained { prefix = ".entry-"; }
+            const reservation = uniqueDirectory(cache, prefix)?; const work = join(reservation, "native")?;
+            let plan: NativeToolchainPlan | null = null;
+            match planNativeToolchain(compilation.store, native.native.records, options, work, native.native.ir, native.native.ffi,
+                native.native.header, native.boundaries) {
+                Ok(value) => { plan = value; }, Err(message) => { match removeTree(reservation, 0) { Ok(_) => {}, Err(_) => {} } return Err( message); },
+            }
+            match plan { planned: NativeToolchainPlan => {
+                let artifact = "";
+                match executeNativeToolchain(planned) { Ok(value) => { artifact = value; }, Err(message) => {
+                    // Keep failed native files for diagnosis, as in the bootstrap compiler.
+                    return Err( message);
+                } }
+                snapshotUnchanged(compilation.sources)?;
+                if retained { match recipe { value: string => { completeCachedBuild(reservation, value)?; }, null => { return Err( "native build recipe is missing"); } } }
+                item = new CachedBuild { directory: reservation, artifact: artifact, header: planned.header() };
+            }, null => { return Err( "native toolchain plan is missing"); } }
+        }
+        match item { build: CachedBuild => {
+            if retained { trimCache(cache, build.directory)?; }
+            if dev { if usesMmkv(native){const dependency=selectMmkvBundle(build.artifact,target,appleSimulator(invocation))?;publishLibrary(dependency,root,compilation.sources,target,invocation.target!=null,true,appleSimulator(invocation),folder(build.artifact)?)?;} return Ok(new BuiltProject { path: build.artifact, header: null, directory: build.directory, cached: reused, retained: retained, lock: lock }); }
+            match selected { path: string => {
+                if apple { checkSymbolDestination(path, compilation.sources)?; }
+                if !invocation.library && includes(native.native.ir, "call void @vr_ui_runtime_run(") {
+                    match selectUiBundle(path, target, invocation.target != null)? { bundle: UiBundle => {
+                        publishLibrary(bundle, root, compilation.sources, target, invocation.target != null,false,false,null)?;
+                    }, null => {} }
+                }
+                match &mmkv{bundle:UiBundle=>{publishLibrary(bundle,root,compilation.sources,target,invocation.target!=null,true,appleSimulator(invocation),null)?;},null=>{}}
+                let header: string | null = null;
+                match build.header { input: string => { match headerTarget { targetHeader: string => {
+                    checkGeneratedHeader(targetHeader)?; publishFile(input, targetHeader, compilation.sources)?; header = targetHeader;
+                }, null => { return Err( "native header destination is missing"); } } }, null => {} }
+                if invocation.library && windows {
+                    let importName = "program.lib"; let requested = replaceExtension(path, "lib")?;
+                    if windowsGnu { importName = "program.dll.a"; requested = path + ".a"; }
+                    const importSource = join(join(build.directory, "native")?, importName)?;
+                    match kind(importSource)? { FileKind.File => {
+                        const outputLibrary = destination(requested, root, compilation.sources)?;
+                        if outputLibrary == path || optionalStringEquals(header, outputLibrary) { return Err( "native import library conflicts with another output"); }
+                        publishFile(importSource, outputLibrary, compilation.sources)?;
+                    }, _ => { return Err( "native linker did not produce an import library"); } }
+                }
+                publishFile(build.artifact, path, compilation.sources)?;
+                if apple { publishSymbols(build.artifact + ".dSYM", path, compilation.sources)?; }
+                return Ok(new BuiltProject { path: path, header: header, directory: build.directory, cached: reused, retained: retained, lock: lock });
+            }, null => { return Err( "native output path is missing"); } }
+        }, null => { return Err( "native artifact is missing"); } }
+    }, null => { return Err( "checked project has no native output"); } }
+}
+export fn buildProject(compilation: &ProjectCompilation, invocation: &Invocation, source: &string, dev: bool): Result<BuiltProject, string> {
+    const entry = canonicalize(source)?; const root = canonicalize(folder(entry)?)?;
+    const cache = join(join(root, ".veyra")?, "build")?; directory(cache, 0)?; let lock: BuildLock | null = null;
+    if cacheAvailable() { lock = acquireBuildLock(join(cache, "lock")?)?; }
+    const outcome = buildLocked(compilation, invocation, entry, root, cache, dev, clone(lock));
+    match outcome {
+        Ok(value) => { return Ok(value); },
+        Err(message) => { match lock { value: BuildLock => { match releaseBuildLock(value) { Ok(_) => {}, Err(_) => {} } }, null => {} } return Err( message); },
+    }
+}

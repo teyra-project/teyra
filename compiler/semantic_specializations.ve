@@ -1,0 +1,316 @@
+// Function-specialization registry and bounded work queue. A body checker
+// requests a concrete instance and completes it only after checking the body.
+import { Map } from "std/maps";
+import { clone, share, readWith } from "std/memory";
+import { TextBuilder, toString } from "std/text";
+import { Span } from "./source";
+import { TypeStore, SemanticType, SemanticKind, CallableType, CallableParameter, CallablePredicate, NamedType, NamedKind } from "./semantic_types";
+import { FunctionDraft, DeclarationDrafts } from "./semantic_declarations";
+import { LoweredParameters } from "./semantic_syntax_environment";
+import { SemanticWorld, SemanticWorldExtension } from "./semantic_world";
+import { inferTypeParametersWithBudget, containsInferencePattern } from "./semantic_unify";
+import { inferBoundParameters } from "./semantic_bounds";
+import { asyncResultHint, asyncCallableResult } from "./semantic_async_types";
+import { canonicalStandardName } from "./semantic_type_names";
+import { hasUnresolvedInferenceHole, hasStructuralContract, explainStructuralFailure } from "./semantic_conformance";
+import { substituteType, substituteKind } from "./semantic_substitute";
+import { checkSubstitutionBudget } from "./semantic_substitution_budget";
+import { substituteContextualType } from "./semantic_context";
+import { checkGenericArgument, GenericArgumentResult } from "./semantic_kinds";
+import { genericArgumentDiagnostic } from "./semantic_constructors";
+import { acceptsType } from "./semantic_relations";
+
+export enum SpecializationState { Queued, Checking, Checked, Failed }
+export struct FunctionInstance {
+    slot: int; declaration: int; name: string; signature: int; bindings: Map<string, int>; arguments: int[];
+    span: Span; state: SpecializationState; inferredResult: bool; logicalResult: int; asynchronous: bool;
+}
+export struct SpecializationRequest {
+    declaration: int; explicit: int[]; initialBindings: Map<string, int>; arguments: int[];
+    expectedResult: int | null; module: string | null; span: Span; syntaxCost: int;
+}
+// A retry mark records positions instead of copying the registry. While any
+// mark is active, each in-place change of an entry first records the entry's
+// previous value; entries added after a mark are dropped on rewind. Releasing
+// the last mark starts a new generation, so an outdated mark cannot rewind.
+export struct SpecializationMark { depth: int; generation: int; entries: int; journal: int; next: int; active: int[]; syntax: int; }
+struct SpecializationUndo { slot: int; previous: FunctionInstance; }
+export struct FunctionSpecializations {
+    // Function declarations never change after construction. Checkpoints may
+    // share this private catalog without sharing any mutable specialization.
+    private _templates: Shared<FunctionDraft[]>; private _paths: Shared<string[]>; private _entries: FunctionInstance[]; private _keys: Map<string, int>;
+    private _counts: Map<int, int>; private _next: int; private _active: int[]; private _syntax: int;
+    private _entryKeys: string[]; private _journal: SpecializationUndo[]; private _marks: int; private _generation: int;
+}
+// `paths` gives the defining module of each declaration's module index.
+export fn FunctionSpecializations.make(modules: &DeclarationDrafts[], paths: &string[]): Self {
+    let templates: FunctionDraft[] = []; let module = 0;
+    while module < modules.length { let index = 0; while index < modules[module].functions.length { templates.push(clone(modules[module].functions[index])); index += 1; } module += 1; }
+    return new Self { _templates: share(templates), _paths: share(clone(paths)), _entries: [], _keys: Map<string, int>.make(), _counts: Map<int, int>.make(),
+        _next: 0, _active: [], _syntax: 268435456, _entryKeys: [], _journal: [], _marks: 0, _generation: 0 };
+}
+fn remember(self: &mut FunctionSpecializations, index: int) {
+    if self._marks > 0 { const previous = clone(self._entries[index]); self._journal.push(new SpecializationUndo { slot: index, previous: previous }); }
+}
+fn settleMarks(self: &mut FunctionSpecializations, depth: int) {
+    self._marks = depth; if depth == 0 { self._journal.clear(); self._generation += 1; }
+}
+export fn FunctionSpecializations.mark(self: &mut Self): SpecializationMark {
+    const result = new SpecializationMark { depth: self._marks, generation: self._generation, entries: self._entries.length, journal: self._journal.length,
+        next: self._next, active: clone(self._active), syntax: self._syntax };
+    self._marks += 1; return result;
+}
+export fn FunctionSpecializations.release(self: &mut Self, mark: &SpecializationMark) {
+    if mark.generation == self._generation && mark.depth < self._marks { settleMarks(self, mark.depth); }
+}
+export fn FunctionSpecializations.rewind(self: &mut Self, mark: &SpecializationMark): Result<bool, string> {
+    if mark.generation != self._generation || mark.depth > self._marks || mark.journal > self._journal.length || mark.entries > self._entries.length {
+        return Err( "stale function specialization retry mark");
+    }
+    while self._journal.length > mark.journal {
+        match self._journal.pop() {
+            undo: SpecializationUndo => { if undo.slot < 0 || undo.slot >= self._entries.length { return Err( "invalid function specialization journal"); } self._entries[undo.slot] = clone(undo.previous); },
+            null => { return Err( "invalid function specialization journal"); },
+        }
+    }
+    while self._entries.length > mark.entries {
+        const slot = self._entries.length - 1; const key = self._entryKeys[slot]; const declaration = self._entries[slot].declaration;
+        self._keys.delete(key);
+        match self._counts.get(declaration) { value: int => { if value <= 1 { self._counts.delete(declaration); } else { self._counts.set(declaration, value - 1); } }, null => {} }
+        self._entries.pop(); self._entryKeys.pop();
+    }
+    self._next = mark.next; self._active = clone(mark.active); self._syntax = mark.syntax; settleMarks(self, mark.depth); return Ok(true);
+}
+fn templateFromCatalog(templates: &FunctionDraft[], declaration: &int): Result<FunctionDraft, string> {
+    if declaration < 0 || declaration >= templates.length { return Err( "unknown function declaration"); } return Ok(clone(templates[declaration]));
+}
+export fn FunctionSpecializations.template(self: &Self, declaration: int): Result<FunctionDraft, string> =>
+    readWith(self._templates, declaration, templateFromCatalog);
+fn pathFromCatalog(paths: &string[], module: &int): Result<string, string> {
+    if module < 0 || module >= paths.length { return Err( "unknown function declaration module"); } return Ok(paths[module]);
+}
+export fn FunctionSpecializations.instance(self: &Self, index: int): Result<FunctionInstance, string> {
+    if index < 0 || index >= self._entries.length { return Err( "unknown function specialization"); } return Ok(clone(self._entries[index]));
+}
+export fn FunctionSpecializations.count(self: &Self): int => self._entries.length;
+fn typeSubstitution(store: &mut TypeStore, root: int, bindings: &Map<string, int>): Result<int, string> {
+    let empty: NamedType[] = []; checkSubstitutionBudget(store, root, empty, bindings)?; return substituteType(store, root, bindings);
+}
+fn nameValue(values: &NamedType[], name: &string): int | null {
+    let index = 0; while index < values.length { if values[index].name == name { return values[index].value; } index += 1; } return null;
+}
+fn nameKind(values: &NamedKind[], name: &string): int | null {
+    let index = 0; while index < values.length { if values[index].name == name { return values[index].value; } index += 1; } return null;
+}
+fn copyInitial(initial: &Map<string, int>): Result<Map<string, int>, string> {
+    if initial.size() > 4096 { return Err( "too many initial generic bindings"); } let result = Map<string, int>.make(); const names = initial.keys(); let i = 0;
+    while i < names.length { match initial.get(names[i]) { value: int => { result.set(names[i], value); }, null => { return Err( "invalid initial generic binding"); } } i += 1; }
+    return Ok(result);
+}
+fn applyDefaults<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    parameters: &LoweredParameters, bindings: &mut Map<string, int>, module: string | null, span: &Span): Result<bool, string> {
+    let index = 0; while index < parameters.parameters.length {
+        const name = parameters.parameters[index]; if !bindings.has(name) {
+            match nameValue(parameters.defaults, name) {
+                root: int => { const value = typeSubstitution(store, root, bindings)?; bindings.set(name, world.normalize(store, value, module, span)?); }, null => {},
+            }
+        } index += 1;
+    } return Ok(true);
+}
+export fn checkSpecializationParameters<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    parameters: &LoweredParameters, bindings: &mut Map<string, int>, module: string | null, span: &Span): Result<bool, string> {
+    let index = 0; while index < parameters.parameters.length {
+        const name = parameters.parameters[index]; let value = -1;
+        match bindings.get(name) { found: int => { value = found; }, null => { return Err( "could not infer type parameter '" + name + "'; provide explicit type arguments or a result context"); } }
+        if hasUnresolvedInferenceHole(store, value)? { return Err( "generic parameter '" + name + "' is not concrete"); }
+        let kind = store.internKind(SemanticKind.Type())?; match nameKind(parameters.kinds, name) { found: int => { kind = found; }, null => {} }
+        kind = substituteKind(store, kind, bindings)?;
+        // A const value type may itself be a dependent type function or alias.
+        // Check the argument against the normalized concrete storage type.
+        kind = world.normalizeKind(store, kind, module, span)?;
+        match store.getKind(kind)? { SemanticKind.Constructor(_) => {
+            // An inferred nominal constructor is first spelled by its declaration name.
+            match world.normalize(store, value, module, span) { Ok(found) => { value = found; }, Err(_) => {} }
+            value = world.normalizeConstructor(store, value, module, span)?; bindings.set(name, value);
+        }, _ => {} }
+        match checkGenericArgument(store, kind, value, false)? {
+            GenericArgumentResult.Accepted => {},
+            failure: GenericArgumentResult => { return Err( genericArgumentDiagnostic(store, name, failure, value)); },
+        }
+        index += 1;
+    }
+    index = 0; while index < parameters.requirements.length {
+        const bound = clone(parameters.requirements[index]); let value = -1;
+        match bindings.get(bound.name) { found: int => { value = found; }, null => { return Err( "generic constraint names an unknown parameter"); } }
+        const raw = typeSubstitution(store, bound.value, bindings)?; const requirement = world.normalize(store, raw, module, span)?;
+        if !acceptsType(store, requirement, value)? && !world.conforms(store, requirement, value, module)? {
+            match explainStructuralFailure(store, world, requirement, value, module) {
+                Ok(reason) => { match reason { message: string => { return Err( "generic argument '" + bound.name + "' does not satisfy its constraint: " + message); }, null => {} } },
+                Err(_) => {},
+            }
+            return Err( "generic argument '" + bound.name + "' does not satisfy its constraint");
+        } index += 1;
+    } return Ok(true);
+}
+fn appendKey(output: &mut TextBuilder, value: int): Result<bool, string> {
+    if value < 0 { return Err( "invalid specialization type identity"); } const text = toString(value);
+    if text.length > 8388608 - output.length() - 1 { return Err( "specialization identity exceeds its budget"); }
+    output.append(text); output.append(":"); return Ok(true);
+}
+fn signatureKey(declaration: int, names: &string[], bindings: &Map<string, int>, actual: &int[]): Result<string, string> {
+    let result = TextBuilder.make(); appendKey(result, declaration)?; appendKey(result, names.length)?; let i = 0;
+    while i < names.length { match bindings.get(names[i]) { value: int => { appendKey(result, value)?; }, null => { return Err( "generic binding missing from specialization"); } } i += 1; }
+    appendKey(result, actual.length)?; i = 0; while i < actual.length { appendKey(result, actual[i])?; i += 1; } return Ok(result.finish());
+}
+// A declared structural contract is checked with the private authority of
+// the function's defining module, as the bootstrap compiler does.
+fn completeSignature<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    draft: &FunctionDraft, request: &SpecializationRequest, bindings: &Map<string, int>, definition: &string): Result<int, string> {
+    let parameters: CallableParameter[] = []; let index = 0;
+    while index < draft.parameters.length {
+        const item = clone(draft.parameters[index]); const raw = typeSubstitution(store, item.typeId, bindings)?;
+        // The contextual replacement chooses the native representation, but
+        // it must not erase the declared structural contract before checking.
+        let contract = raw;
+        match world.normalize(store, raw, request.module, request.span) { Ok(value) => { contract = value; }, Err(_) => {} }
+        // A written `auto` alias argument is one inference identity at every
+        // use in the alias body, as in the bootstrap's alias equalities.
+        if hasUnresolvedInferenceHole(store, contract)? {
+            const fresh = world.freshInference(store, raw)?;
+            match world.normalize(store, fresh, request.module, request.span) {
+                Ok(pattern) => {
+                    let found = Map<string, int>.make(); let work = 4194304;
+                    inferTypeParametersWithBudget(store, world, pattern, request.arguments[index], found, work)?;
+                    const bound = typeSubstitution(store, pattern, found)?;
+                    if !store.hasInferenceVariables(bound)? { contract = bound; }
+                }, Err(_) => {},
+            }
+        }
+        if hasStructuralContract(store, contract)? && !acceptsType(store, contract, request.arguments[index])? &&
+           !world.conforms(store, contract, request.arguments[index], definition)? {
+            return Err( "argument does not satisfy its declared structural contract");
+        }
+        const inferred = substituteContextualType(store, world, contract, request.arguments[index])?; const concrete = world.normalizeStorage(store, inferred, request.module, request.span)?;
+        if hasUnresolvedInferenceHole(store, concrete)? { return Err( "function parameter type remains unresolved"); }
+        if !acceptsType(store, concrete, request.arguments[index])? && !world.conforms(store, concrete, request.arguments[index], request.module)? {
+            return Err( "argument does not satisfy its specialized parameter type");
+        }
+        parameters.push(new CallableParameter { mode: item.mode, typeId: concrete }); index += 1;
+    }
+    const rawResult = typeSubstitution(store, draft.result, bindings)?; const result = world.normalizeStorage(store, rawResult, request.module, request.span)?;
+    let predicate: CallablePredicate | null = null;
+    match clone(draft.predicate) { item: CallablePredicate => {
+        const raw = typeSubstitution(store, item.target, bindings)?; const target = world.normalizeStorage(store, raw, request.module, request.span)?;
+        predicate = new CallablePredicate { parameter: item.parameter, target: target, exactly: item.exactly };
+    }, null => {} }
+    return store.internType(SemanticType.Function(new CallableType { parameters: parameters, result: result, predicate: predicate }));
+}
+// Candidate selection occurs before this call. owner bindings may be supplied
+// by method lookup; function type arguments are inferred from arguments/context.
+export fn FunctionSpecializations.ensure<External: SemanticWorldExtension>(self: &mut Self, store: &mut TypeStore,
+    world: &mut SemanticWorld<External>, request: &SpecializationRequest): Result<int, string> {
+    const draft = self.template(request.declaration)?;
+    if request.arguments.length != draft.parameters.length { return Err( "incorrect number of function arguments"); }
+    if request.explicit.length > draft.generics.parameters.length { return Err( "too many explicit function type arguments"); }
+    if request.syntaxCost < 0 || request.syntaxCost > 268434432 { return Err( "invalid function syntax cost"); }
+    let bindings = copyInitial(request.initialBindings)?; let index = 0;
+    while index < request.explicit.length { const value = request.explicit[index]; store.getType(value)?;
+        if !hasUnresolvedInferenceHole(store, value)? { bindings.set(draft.generics.parameters[index], value); } index += 1; }
+    let work = 4194304; index = 0;
+    while index < request.arguments.length { store.getType(request.arguments[index])?;
+        inferTypeParametersWithBudget(store, world, draft.parameters[index].typeId, request.arguments[index], bindings, work)?; index += 1; }
+    let expected = request.expectedResult; if draft.asynchronous { expected = asyncResultHint(store, expected)?; }
+    match expected { value: int => { inferTypeParametersWithBudget(store, world, draft.result, value, bindings, work)?; }, null => {} }
+    let bounds: NamedType[] = []; index = 0;
+    while index < draft.ownerGenerics.requirements.length { bounds.push(clone(draft.ownerGenerics.requirements[index])); index += 1; }
+    index = 0; while index < draft.generics.requirements.length { bounds.push(clone(draft.generics.requirements[index])); index += 1; }
+    inferBoundParameters(store, world, bounds, request.module, bindings)?;
+    applyDefaults(store, world, draft.ownerGenerics, bindings, request.module, request.span)?;
+    applyDefaults(store, world, draft.generics, bindings, request.module, request.span)?;
+    checkSpecializationParameters(store, world, draft.ownerGenerics, bindings, request.module, request.span)?;
+    checkSpecializationParameters(store, world, draft.generics, bindings, request.module, request.span)?;
+    let names: string[] = []; index = 0;
+    while index < draft.ownerGenerics.parameters.length { names.push(draft.ownerGenerics.parameters[index]); index += 1; }
+    index = 0; while index < draft.generics.parameters.length { names.push(draft.generics.parameters[index]); index += 1; }
+    const key = signatureKey(request.declaration, names, bindings, request.arguments)?;
+    match self._keys.get(key) {
+        found: int => {
+            const existing = clone(self._entries[found]); match clone(existing.state) {
+                SpecializationState.Failed => { return Err( "function specialization previously failed"); },
+                SpecializationState.Checking => { if existing.inferredResult { return Err( "recursive function needs an explicit return type"); } }, _ => {},
+            }
+            return Ok(found);
+        }, null => {},
+    }
+    let count = 0; match self._counts.get(request.declaration) { value: int => { count = value; }, null => {} }
+    if count >= 1024 { return Err( "too many function specializations (limit 1024)"); }
+    if self._entries.length >= 32768 { return Err( "program exceeds 32768 functions and closures"); }
+    if request.syntaxCost + 1024 > self._syntax { return Err( "function specialization exceeds program syntax budget"); }
+    const definition = readWith(self._paths, draft.module, pathFromCatalog)?;
+    let signature = completeSignature(store, world, draft, request, bindings, definition)?; let inferred = false; let logical = -1;
+    match store.getType(signature)? { SemanticType.Function(value) => {
+        logical = value.result; inferred = containsInferencePattern(store, logical)?;
+        if draft.asynchronous && !inferred {
+            const external = asyncCallableResult(store, world, logical, request.module, request.span)?;
+            signature = store.internType(SemanticType.Function(new CallableType { parameters: clone(value.parameters), result: external, predicate: clone(value.predicate) }))?;
+        }
+    }, _ => { return Err( "invalid specialized function signature"); } }
+    const name = draft.name + "@specialization:" + key; const slot = self._entries.length;
+    self._entries.push(new FunctionInstance { slot: slot, declaration: request.declaration, name: name, signature: signature, bindings: bindings,
+        arguments: clone(request.arguments), span: clone(request.span), state: SpecializationState.Queued(), inferredResult: inferred,
+        logicalResult: logical, asynchronous: draft.asynchronous });
+    self._entryKeys.push(key); self._keys.set(key, slot); self._counts.set(request.declaration, count + 1); self._syntax -= request.syntaxCost + 1024; return Ok(slot);
+}
+export fn FunctionSpecializations.next(self: &mut Self): int | null {
+    while self._next < self._entries.length { const index = self._next; self._next += 1;
+        match clone(self._entries[index].state) { SpecializationState.Queued => { return index; }, _ => {} } }
+    return null;
+}
+export fn FunctionSpecializations.begin(self: &mut Self, index: int): Result<FunctionInstance, string> {
+    const entry = self.instance(index)?; match clone(entry.state) { SpecializationState.Queued => {}, _ => { return Err( "function body is not queued"); } }
+    if self._active.length >= 32 && entry.inferredResult { return Err( "return-type inference dependency depth exceeds the supported limit of 32"); }
+    remember(self, index); self._entries[index].state = SpecializationState.Checking(); self._active.push(index); return Ok(clone(self._entries[index]));
+}
+// A predicate is accepted only after the function's checked returns have
+// established it. Untyped functions may also acquire a proved predicate.
+export fn FunctionSpecializations.finishWithTypes(self: &mut Self, store: &mut TypeStore, index: int,
+    logical: int, external: int, predicate: CallablePredicate | null): Result<FunctionInstance, string> {
+    const entry = self.instance(index)?; match clone(entry.state) { SpecializationState.Checking => {}, _ => { return Err( "function body was not being checked"); } }
+    if self._active.length == 0 || self._active[self._active.length - 1] != index { return Err( "function checking stack is out of order"); }
+    if hasUnresolvedInferenceHole(store, logical)? || hasUnresolvedInferenceHole(store, external)? { return Err( "function result type remains unresolved"); }
+    if !entry.inferredResult && entry.logicalResult != logical { return Err( "checked result differs from the declared function result"); }
+    if !entry.asynchronous && logical != external { return Err( "synchronous function has mismatched result types"); }
+    if entry.asynchronous {
+        if predicate != null { return Err( "async functions cannot be type guards"); }
+        let payload = logical; match store.getType(logical)? { SemanticType.Void => { payload = store.internType(SemanticType.Null())?; }, _ => {} }
+        match store.getType(external)? {
+            SemanticType.Nominal(value) => { if value.origin != canonicalStandardName("std/tasks", "Future") || value.arguments.length != 1 || value.arguments[0] != payload {
+                return Err( "async function has a mismatched Future result"); } },
+            _ => { return Err( "async function result must be a concrete Future"); },
+        }
+    }
+    remember(self, index);
+    match store.getType(entry.signature)? { SemanticType.Function(signature) => {
+        match clone(signature.predicate) { required: CallablePredicate => {
+            match clone(predicate) { proof: CallablePredicate => {
+                if required.parameter != proof.parameter || required.target != proof.target || required.exactly != proof.exactly { return Err( "checked predicate does not match its declaration"); }
+            }, null => { return Err( "explicit predicate was not proved"); } }
+        }, null => {} }
+        self._entries[index].signature = store.internType(SemanticType.Function(new CallableType {
+            parameters: clone(signature.parameters), result: external, predicate: predicate }))?;
+    }, _ => { return Err( "invalid specialized function signature"); } }
+    self._active.pop(); self._entries[index].logicalResult = logical; self._entries[index].inferredResult = false;
+    self._entries[index].state = SpecializationState.Checked(); return Ok(clone(self._entries[index]));
+}
+export fn FunctionSpecializations.finishWithPredicate(self: &mut Self, store: &mut TypeStore, index: int,
+    result: int, predicate: CallablePredicate | null): Result<FunctionInstance, string> {
+    return self.finishWithTypes(store, index, result, result, predicate);
+}
+export fn FunctionSpecializations.finish(self: &mut Self, store: &mut TypeStore, index: int, result: int): Result<FunctionInstance, string> {
+    return self.finishWithTypes(store, index, result, result, null);
+}
+export fn FunctionSpecializations.fail(self: &mut Self, index: int): Result<bool, string> {
+    const entry = self.instance(index)?; match clone(entry.state) { SpecializationState.Checking => {}, _ => { return Err( "function body was not being checked"); } }
+    if self._active.length == 0 || self._active[self._active.length - 1] != index { return Err( "function checking stack is out of order"); }
+    remember(self, index); self._active.pop(); self._entries[index].state = SpecializationState.Failed(); return Ok(true);
+}

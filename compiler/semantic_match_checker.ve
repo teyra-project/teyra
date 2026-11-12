@@ -1,0 +1,556 @@
+// Pattern analysis and flow for statement and expression matches. Pattern
+// resolution is provided by the project checker so imports and macro hygiene
+// use the same declaration identities as constructors.
+import { fromUtf8, toString } from "std/text";
+import { Source, Span } from "./source";
+import { ModuleGraph } from "./modules";
+import { ModuleTree, ExprKind, Pattern, PatternKind, MatchExpression, MatchStatement } from "./ast";
+import { MacroScopeCatalog } from "./macro_scope";
+import { MacroRegion, MacroRegionKind } from "./macro_scope_api";
+import { GeneratedBindingKind, GeneratedPatternOwner } from "./macro_generated_bindings";
+import { TypeStore, SemanticType, NominalKind } from "./semantic_types";
+import { SemanticWorld, SemanticWorldExtension } from "./semantic_world";
+import { FunctionBodyState } from "./semantic_body_state";
+import { ExpressionResolver, checkExpression, enumWiden } from "./semantic_expressions";
+import { StatementResolver, checkBlock } from "./semantic_statements";
+import { CheckedPlace, PlaceStepKind, CheckedPattern, CheckedPatternKind, CheckedMatch, CheckedVariant } from "./semantic_expression_facts";
+import { checkDefaultValueTransfer } from "./semantic_value_transfer";
+import { MatchCoverage, CoverageKind, CoverageSelection, previousInteger } from "./semantic_match_coverage";
+import { ConstValue, ConstInteger } from "./const_eval";
+import { matchConstant } from "./semantic_match_constants";
+import { FlowEnv } from "./semantic_flow";
+import { recordCheckedTypeTest, applyDiscriminantArm, DiscriminantKey } from "./semantic_discriminants";
+import { acceptsType, containsNative } from "./semantic_relations";
+import { structuralConformance } from "./semantic_conformance";
+import { containsInferencePattern } from "./semantic_unify";
+import { isNumeric, integerLiteralType } from "./semantic_numbers";
+import { Diagnostic, diagnostic } from "./diagnostics";
+import { clone } from "std/memory";
+
+export struct MatchVariantInfo { origin: string; concreteOwner: int | null; }
+export struct MatchPayload { typeId: int; tag: int; }
+export interface MatchResolver<External: SemanticWorldExtension> {
+    patternVariant(self: &mut Self, state: &FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>,
+        graph: &ModuleGraph, scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, ownerKind: GeneratedPatternOwner,
+        owner: int, arm: int, path: &Span[], arguments: &int[], scope: int, scalar: bool, span: &Span): Result<MatchVariantInfo, Diagnostic>;
+    patternPayload(self: &mut Self, store: &mut TypeStore, world: &mut SemanticWorld<External>,
+        variant: int, name: &string, span: &Span): Result<MatchPayload, Diagnostic>;
+    patternConstant(self: &mut Self, store: &mut TypeStore, world: &mut SemanticWorld<External>,
+        root: int, name: &string, span: &Span): Result<ConstValue, Diagnostic>;
+}
+struct PatternPlan { checked: CheckedPattern; bindingName: Span | null; bindingType: int | null; }
+fn fail(message: &string, span: &Span): Diagnostic => diagnostic(message, span);
+fn integer(result: Result<int, string>, span: &Span): Result<int, Diagnostic> {
+    match result { Ok(value) => { return Ok(value); }, Err(message) => { return Err( fail(message, span)); } }
+}
+fn boolResult(result: Result<bool, string>, span: &Span): Result<bool, Diagnostic> {
+    match result { Ok(value) => { return Ok(value); }, Err(message) => { return Err( fail(message, span)); } }
+}
+fn selection(result: Result<CoverageSelection, string>, span: &Span): Result<CoverageSelection, Diagnostic> {
+    match result { Ok(value) => { return Ok(value); }, Err(message) => { return Err( fail(message, span)); } }
+}
+fn snapshot(state: &FunctionBodyState, span: &Span): Result<FlowEnv, Diagnostic> {
+    match state.environment.snapshot() { Ok(value) => { return Ok(value); }, Err(message) => { return Err( fail(message, span)); } }
+}
+fn typeOf(store: &TypeStore, root: int, span: &Span): Result<SemanticType, Diagnostic> {
+    match store.getType(root) { Ok(value) => { return Ok(value); }, Err(message) => { return Err( fail(message, span)); } }
+}
+fn validateTarget<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    target: int, module: string | null, span: &Span): Result<bool, Diagnostic> {
+    match world.validateField(store, target, module) {
+        Ok(valid) => { if !valid { return Err( fail("invalid match pattern type", span)); } return Ok(true); },
+        Err(message) => { return Err( fail(message, span)); },
+    }
+}
+fn compatible<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>, expected: int, actual: int,
+    module: string | null, span: &Span, label: &string): Result<bool, Diagnostic> {
+    if boolResult(acceptsType(store, expected, actual), span)? || boolResult(structuralConformance(store, world, expected, actual, module), span)? { return Ok(true); }
+    return Err( fail(label + " has an incompatible type", span));
+}
+fn name(source: &Source, span: &Span): Result<string, Diagnostic> {
+    if span.start < 0 || span.end < span.start || span.end > source.length() || span.end - span.start > 65536 { return Err( fail("invalid match name", span)); }
+    let bytes: u8[] = []; let index = span.start; while index < span.end { bytes.push(u8(source.byteAt(index))); index += 1; }
+    match fromUtf8(bytes) { Ok(value) => { return Ok(value); }, Err(_) => { return Err( fail("match name is not valid UTF-8", span)); } }
+}
+// Restore an original complete enum alternative when a remaining branch
+// contains one of its variants, just as the bootstrap flow checker does.
+fn outputType(store: &mut TypeStore, input: &int[], matched: int, span: &Span): Result<int, Diagnostic> {
+    if input.length == 0 { return Err( fail("match pattern covers no type", span)); }
+    let originals: int[] = []; match typeOf(store, matched, span)? { SemanticType.Union(values) => { originals = values; }, _ => {} }
+    let output: int[] = []; let index = 0;
+    while index < input.length {
+        let selected = input[index];
+        match typeOf(store, selected, span)? { SemanticType.Nominal(choice) => { match clone(choice.kind) { NominalKind.Enumeration => {
+            if choice.variant != null { let member = 0; while member < originals.length {
+                match typeOf(store, originals[member], span)? { SemanticType.Nominal(base) => { match clone(base.kind) { NominalKind.Enumeration => {
+                    if base.variant == null && boolResult(containsNative(store, originals[member], selected), span)? { selected = originals[member]; break; }
+                }, _ => {} } }, _ => {} } member += 1;
+            } }
+        }, _ => {} } }, _ => {} }
+        output.push(selected); index += 1;
+    }
+    if output.length == 1 { return Ok(output[0]); } return integer(store.internType(SemanticType.Union(output)), span);
+}
+fn region(scopes: &MacroScopeCatalog, module: int, kind: MacroRegionKind, owner: int, arm: int, parent: int, span: &Span): Result<int, Diagnostic> {
+    match scopes.existingRegion(module, new MacroRegion { kind: kind, owner: owner, arm: arm }, parent) {
+        Ok(value) => { return Ok(value); }, Err(message) => { return Err( fail(message, span)); },
+    }
+}
+fn patternKey<External: SemanticWorldExtension, Host: ExpressionResolver<External>>(host: &mut Host, state: &mut FunctionBodyState,
+    store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph, scopes: &MacroScopeCatalog, source: &Source,
+    tree: &ModuleTree, root: int, scope: int, matched: int, contextualVariant: bool, module: string | null, span: &Span, depth: int): Result<CheckedVariant | null, Diagnostic> {
+    if root < 0 || root >= tree.expressions.length { return Err( fail("invalid match key", span)); }
+    // An enum singleton is still compared against its complete enum. The
+    // coverage planner separately rejects variants absent from the input.
+    const expected = enumWiden(store, world, matched, module, span)?;
+    const actual = checkExpression(host, state, store, world, graph, scopes, source, tree, root, scope, expected, module, depth + 1)?;
+    const keySpan = clone(tree.expressions[root].span);
+    compatible(store, world, expected, actual, module, keySpan, "match key")?;
+    // A qualified unit variant in an enum or union match is a tag pattern,
+    // even if the parser initially read it as an ordinary member expression.
+    // This also permits it when other variants carry non-comparable payloads.
+    let tagged = false;
+    if contextualVariant { match typeOf(store, matched, keySpan)? {
+        SemanticType.Union(_) => { tagged = true; },
+        SemanticType.Nominal(item) => { match clone(item.kind) { NominalKind.Enumeration => { tagged = true; }, _ => {} } }, _ => {},
+    } }
+    if tagged && !state.coercions.projections().has(tree.expressions[root].id) {
+        match state.checked.findVariant(tree.expressions[root].id) { item: CheckedVariant => {
+            if item.payload == null { return Ok(item); }
+        }, null => {} }
+    }
+    let comparable = false;
+    match typeOf(store, actual, keySpan)? {
+        SemanticType.Int => { comparable = true; }, SemanticType.Integer(_) => { comparable = true; },
+        SemanticType.Float32 => { comparable = true; }, SemanticType.Float64 => { comparable = true; },
+        SemanticType.Boolean => { comparable = true; }, SemanticType.Text => { comparable = true; },
+        SemanticType.Auto => { comparable = true; },
+        SemanticType.Nominal(item) => { match clone(item.kind) { NominalKind.Enumeration => {
+            let fields = world.nativeStorageFields(store, actual, keySpan);
+            match fields { Ok(schema) => {
+                comparable = true; let index = 0;
+                while index < schema.fields.length {
+                    match typeOf(store, schema.fields[index].value, keySpan)? { SemanticType.Void => {}, _ => { comparable = false; } }
+                    index += 1;
+                }
+            }, Err(message) => { return Err( fail(message, keySpan)); } }
+        }, _ => {} } },
+        _ => {},
+    }
+    if !comparable { return Err( fail("value patterns require scalar values or an enum without payloads", keySpan)); }
+    return Ok(null);
+}
+fn scalarType(store: &TypeStore, root: int, span: &Span): Result<bool, Diagnostic> {
+    match typeOf(store, root, span)? {
+        SemanticType.Int => { return Ok(true); }, SemanticType.Integer(_) => { return Ok(true); },
+        SemanticType.Float32 => { return Ok(true); }, SemanticType.Float64 => { return Ok(true); },
+        SemanticType.Boolean => { return Ok(true); }, SemanticType.Text => { return Ok(true); }, _ => { return Ok(false); },
+    }
+}
+fn constantCoverage(store: &TypeStore, coverage: &mut MatchCoverage, matched: int,
+    constant: ConstValue | null, span: &Span): Result<CoverageSelection | null, Diagnostic> {
+    match constant {
+        known: ConstValue => { match known {
+            ConstValue.Integer(number) => { boolResult(coverage.integerInterval(number, number), span)?; },
+            ConstValue.Text(text) => { boolResult(coverage.valueKey("string:" + text), span)?; },
+            ConstValue.Boolean(flag) => {
+                let text = "false"; if flag { text = "true"; }
+                match typeOf(store, matched, span)? { SemanticType.Boolean => { return Ok(selection(coverage.selectTag(CoverageKind.Boolean(), text), span)?); },
+                    _ => { boolResult(coverage.valueKey("boolean:" + text), span)?; } }
+            },
+        } },
+        null => { boolResult(coverage.valueKey(null), span)?; },
+    }
+    return Ok(null);
+}
+fn literalType(store: &mut TypeStore, value: &ConstValue, expected: int, span: &Span): Result<int, Diagnostic> {
+    match clone(value) {
+        ConstValue.Integer(item) => { return integer(integerLiteralType(store, item.magnitude, item.negative, expected), span); },
+        ConstValue.Boolean(_) => { return integer(store.internType(SemanticType.Boolean()), span); },
+        ConstValue.Text(_) => { return integer(store.internType(SemanticType.Text()), span); },
+    }
+}
+fn preparePattern<External: SemanticWorldExtension, Host: ExpressionResolver<External> & StatementResolver<External> & MatchResolver<External>>(
+    host: &mut Host, state: &mut FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph,
+    scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, coverage: &mut MatchCoverage, pattern: &Pattern, matched: int,
+    ownerKind: GeneratedPatternOwner, owner: int, arm: int, scope: int, module: string | null, depth: int): Result<PatternPlan, Diagnostic> {
+    if pattern.id == u64(0) { return Err( fail("match pattern has no identity", pattern.span)); }
+    let kind = CheckedPatternKind.Wildcard(); let selected: CoverageSelection | null = null; let bindingName: Span | null = null;
+    let bindingType: int | null = null; let key: u64 | null = null; let end: u64 | null = null; let tag: int | null = null;
+    let generatedConstant: ConstValue | null = null; let typeTest: int | null = null;
+    match &pattern.kind {
+        PatternKind.Wildcard => { selected = selection(coverage.selectRemaining(), pattern.span)?; },
+        PatternKind.Binding(value) => {
+            kind = CheckedPatternKind.Type(); const choices = selection(coverage.selectRemaining(), pattern.span)?; selected = clone(choices);
+            bindingName = clone(value); bindingType = matched; typeTest = matched;
+            match typeOf(store, matched, pattern.span)? { SemanticType.Union(_) => { bindingType = outputType(store, choices.members, matched, pattern.span)?; }, _ => {} }
+        },
+        PatternKind.Null => {
+            kind = CheckedPatternKind.Type(); const target = integer(store.internType(SemanticType.Null()), pattern.span)?;
+            selected = selection(coverage.selectType(store, target), pattern.span)?;
+        },
+        PatternKind.Typed(value) => {
+            kind = CheckedPatternKind.Type(); const target = host.lowerBodyType(store, world, graph, value.typeRoot, value.syntax)?; typeTest = target;
+            validateTarget(store, world, target, module, value.syntax)?;
+            match typeOf(store, matched, pattern.span)? { SemanticType.Result(_) => {
+                if target != matched { return Err( fail("pattern type is not an alternative of the matched Result", pattern.span)); }
+            }, SemanticType.Union(_) => {
+                if !boolResult(containsNative(store, matched, target), pattern.span)? { return Err( fail("pattern type is not an alternative of the matched union", pattern.span)); }
+            }, _ => {} }
+            const choices = selection(coverage.selectType(store, target), pattern.span)?; selected = clone(choices);
+            if !value.anonymous { bindingName = clone(value.name); }
+            match typeOf(store, matched, pattern.span)? { SemanticType.Union(_) => { bindingType = outputType(store, choices.members, matched, pattern.span)?; },
+                _ => { if target == matched { bindingType = matched; } else { bindingType = outputType(store, choices.members, matched, pattern.span)?; } } }
+        },
+        PatternKind.Success(value) => {
+            kind = CheckedPatternKind.Success(); const choices = selection(coverage.selectTag(CoverageKind.Success(), "Ok"), pattern.span)?;
+            selected = clone(choices); bindingName = clone(value); bindingType = choices.members[0]; tag = choices.tag;
+        },
+        PatternKind.Failure(value) => {
+            kind = CheckedPatternKind.Failure(); const choices = selection(coverage.selectTag(CoverageKind.Failure(), "Err"), pattern.span)?;
+            selected = clone(choices); bindingName = clone(value); bindingType = choices.members[0]; tag = choices.tag;
+        },
+        PatternKind.Variant(value) => {
+            if value.path.length < 2 { return Err( fail("enum pattern requires an owner and variant", pattern.span)); }
+            const variantName = state.syntax.pattern(source, clone(ownerKind), owner, arm, value.path.length - 1, value.path[value.path.length - 1], scope);
+            let spelling = ""; match variantName { Ok(item) => { spelling = item.text; }, Err(message) => { return Err( fail(message, pattern.span)); } }
+            const scalar = value.binding == null && scalarType(store, matched, pattern.span)?;
+            const origin = host.patternVariant(state, store, world, graph, scopes, source, tree, ownerKind, owner, arm, value.path, value.typeArguments, scope, scalar, pattern.span)?;
+            if scalar {
+                let enumRoot = -1; match origin.concreteOwner { value: int => { enumRoot = value; }, null => { return Err( fail("scalar enum pattern owner is missing", pattern.span)); } }
+                const constant = host.patternConstant(store, world, enumRoot, spelling, pattern.span)?;
+                const actual = literalType(store, constant, matched, pattern.span)?;
+                compatible(store, world, matched, actual, module, pattern.span, "match key")?;
+                generatedConstant = clone(constant); kind = CheckedPatternKind.Value();
+                selected = constantCoverage(store, coverage, matched, constant, pattern.span)?;
+            } else {
+                const choices = selection(coverage.selectVariant(store, origin.origin, spelling, origin.concreteOwner), pattern.span)?; selected = clone(choices);
+                const payload = host.patternPayload(store, world, choices.members[0], spelling, pattern.span)?; tag = payload.tag;
+                let unit = false; match typeOf(store, payload.typeId, pattern.span)? { SemanticType.Void => { unit = true; }, _ => {} }
+                if unit && value.binding != null { return Err( fail("unit variant has no payload binding", pattern.span)); }
+                if !unit && value.binding == null { return Err( fail("variant needs a payload binding or '_'", pattern.span)); }
+                bindingName = clone(value.binding); if !unit { bindingType = payload.typeId; } kind = CheckedPatternKind.Variant();
+            }
+        },
+        PatternKind.Value(value) => {
+            const contextual = patternKey(host, state, store, world, graph, scopes, source, tree, value, scope, matched, true, module, pattern.span, depth + 1)?;
+            match contextual {
+                variant: CheckedVariant => {
+                    match typeOf(store, variant.typeId, pattern.span)? { SemanticType.Nominal(enumType) => {
+                        const choices = selection(coverage.selectVariant(store, enumType.origin, variant.name, variant.typeId), pattern.span)?;
+                        selected = choices; tag = variant.tag; kind = CheckedPatternKind.Variant();
+                    }, _ => { return Err( fail("resolved enum pattern is not nominal", pattern.span)); } }
+                },
+                null => {
+                    kind = CheckedPatternKind.Value(); key = tree.expressions[value].id;
+                    let constant: ConstValue | null = null;
+                    match matchConstant(store, world, state, source, tree, value) { Ok(found) => { constant = found; }, Err(_) => {} }
+                    selected = constantCoverage(store, coverage, matched, constant, pattern.span)?;
+                },
+            }
+        },
+        PatternKind.Range(value) => {
+            kind = CheckedPatternKind.Range(); if !boolResult(isNumeric(store, matched), pattern.span)? { return Err( fail("numeric range pattern requires a numeric value", pattern.span)); }
+            patternKey(host, state, store, world, graph, scopes, source, tree, value.start, scope, matched, false, module, pattern.span, depth + 1)?;
+            patternKey(host, state, store, world, graph, scopes, source, tree, value.end, scope, matched, false, module, pattern.span, depth + 1)?;
+            key = tree.expressions[value.start].id; end = tree.expressions[value.end].id;
+            let low: ConstInteger | null = null; let upper: ConstInteger | null = null;
+            match matchConstant(store, world, state, source, tree, value.start) { Ok(found) => { match found { item: ConstValue => {
+                match item { ConstValue.Integer(number) => { low = number; }, _ => {} }
+            }, null => {} } }, Err(_) => {} }
+            match matchConstant(store, world, state, source, tree, value.end) { Ok(found) => { match found { item: ConstValue => {
+                match item { ConstValue.Integer(number) => { upper = number; }, _ => {} }
+            }, null => {} } }, Err(_) => {} }
+            match low { first: ConstInteger => { match upper { last: ConstInteger => {
+                match previousInteger(last) { previous: ConstInteger => { boolResult(coverage.integerInterval(first, previous), pattern.span)?; },
+                    null => { return Err( fail("empty or reversed numeric range pattern", pattern.span)); } }
+            }, null => { boolResult(coverage.valueKey(null), pattern.span)?; } } }, null => { boolResult(coverage.valueKey(null), pattern.span)?; } }
+        },
+    }
+    let members: int[] = []; match selected { item: CoverageSelection => { members = clone(item.members); if tag == null { tag = item.tag; } }, null => {} }
+    return Ok(new PatternPlan { checked: new CheckedPattern { pattern: pattern.id, span: clone(pattern.span), kind: kind, members: members, tag: tag,
+        key: key, end: end, constant: generatedConstant, typeTest: typeTest, binding: null, bindingType: null, bindingName: null, bindingSpan: null }, bindingName: bindingName, bindingType: bindingType });
+}
+
+struct InputArm { pattern: Pattern; expression: int | null; statements: int[]; span: Span; }
+// The bootstrap compiler normalizes this shape for both source `is` and an
+// equivalent explicit read-only match. It remains a two-arm syntax tree so
+// macro metadata and the native/reference plans keep stable identities.
+fn typeTestTarget(tree: &ModuleTree, mode: int, arms: &InputArm[]): int | null {
+    if mode != 1 || arms.length != 2 { return null; }
+    let target: int | null = null;
+    match clone(arms[0].pattern.kind) { PatternKind.Typed(value) => { if value.anonymous { target = value.typeRoot; } }, _ => {} }
+    if target == null { return null; }
+    match clone(arms[1].pattern.kind) { PatternKind.Wildcard => {}, _ => { return null; } }
+    match arms[0].expression { root: int => {
+        if root < 0 || root >= tree.expressions.length { return null; }
+        match clone(tree.expressions[root].kind) { ExprKind.Boolean(value) => { if !value { return null; } }, _ => { return null; } }
+    }, null => { return null; } }
+    match arms[1].expression { root: int => {
+        if root < 0 || root >= tree.expressions.length { return null; }
+        match clone(tree.expressions[root].kind) { ExprKind.Boolean(value) => { if value { return null; } }, _ => { return null; } }
+    }, null => { return null; } }
+    return target;
+}
+fn typeTestPlans<External: SemanticWorldExtension, Host: ExpressionResolver<External> & StatementResolver<External> & MatchResolver<External>>(
+    host: &mut Host, state: &mut FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph,
+    scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, expression: int, value: int, matched: int,
+    arms: &InputArm[], scope: int, targetRoot: int, module: string | null, span: &Span): Result<PatternPlan[], Diagnostic> {
+    let syntax = clone(arms[0].pattern.span);
+    match clone(arms[0].pattern.kind) { PatternKind.Typed(item) => { syntax = clone(item.syntax); }, _ => { return Err( fail("invalid type test pattern", span)); } }
+    const target = host.lowerBodyType(store, world, graph, targetRoot, syntax)?;
+    validateTarget(store, world, target, module, syntax)?;
+    match typeOf(store, matched, span)? { SemanticType.Dynamic(_) => {
+        if target != matched { return Err( fail("native type-test flow does not yet borrow dyn payloads; use std/types isType or tryCast", span)); }
+    }, _ => {} }
+    let domain: int[] = []; match world.flowDomain(store, matched) { Ok(value) => { domain = value; }, Err(message) => { return Err( fail(message, span)); } }
+    if domain.length > 4096 { return Err( fail("type test exceeds its alternative budget", span)); }
+    let yes: int[] = []; let no: int[] = []; let index = 0;
+    while index < domain.length {
+        if boolResult(containsNative(store, target, domain[index]), span)? { yes.push(domain[index]); }
+        else { no.push(domain[index]); } index += 1;
+    }
+    const identity = tree.expressions[expression].id;
+    if yes.length == 0 { boolResult(state.conditions.recordConstant(identity, false), span)?; }
+    else if no.length == 0 { boolResult(state.conditions.recordConstant(identity, true), span)?; }
+
+    match recordCheckedTypeTest(store, world, graph, scopes, source, tree, state.syntax, state.conditions, state.bindings, state.environment,
+        identity, value, scope, target, yes) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } }
+    let plans: PatternPlan[] = []; index = 0;
+    while index < arms.length {
+        const pattern = clone(arms[index].pattern); if pattern.id == u64(0) { return Err( fail("type test pattern has no identity", pattern.span)); }
+        let kind = CheckedPatternKind.Wildcard(); let members = clone(no); let selectedType: int | null = null;
+        if index == 0 { kind = CheckedPatternKind.Type(); members = clone(yes); selectedType = target; }
+        plans.push(new PatternPlan { checked: new CheckedPattern { pattern: pattern.id, span: clone(pattern.span), kind: kind, members: members,
+            tag: null, key: null, end: null, constant: null, typeTest: selectedType, binding: null, bindingType: null,
+            bindingName: null, bindingSpan: null }, bindingName: null, bindingType: null }); index += 1;
+    }
+    return Ok(plans);
+}
+fn borrowMatch(state: &mut FunctionBodyState, scrutinee: u64, mode: int, span: &Span): Result<int, Diagnostic> {
+    const mark = state.loans.mark(); if mode == 0 { return Ok(mark); }
+    if mode < 0 || mode > 2 { return Err( fail("invalid match borrow mode", span)); }
+    if state.coercions.projections().has(scrutinee) {
+        if mode == 2 { return Err( fail("enum value projections are read-only", span)); }
+        return Ok(mark);
+    }
+    match state.checked.place(scrutinee) {
+        null => { if mode == 2 { return Err( fail("mutable match requires a mutable stored variable, field or array element", span)); } },
+        place: CheckedPlace => {
+            if mode == 2 && !place.mutable {
+                return Err( fail("mutable match requires a mutable stored variable, field or array element; storage is const or borrowed for reading", span));
+            }
+            let field: string | null = null;
+            if place.steps.length > 0 { match clone(place.steps[0].kind) { PlaceStepKind.Field => { field = place.steps[0].field; }, _ => {} } }
+            match state.loans.acquire(place.binding, mode == 2, field) {
+                Ok(value) => { if value.conflict { return Err( fail("match borrow conflicts with an existing borrow", span)); } }, Err(message) => { return Err( fail(message, span)); },
+            }
+            if mode == 2 && place.steps.length == 0 {
+                // A mutable view of one native alternative can change its
+                // payload but cannot replace the containing union's tag.
+                match state.environment.binding(place.binding) {
+                    Ok(binding) => { if place.typeId == binding.storage {
+                        match state.environment.resetRefinement(state.ids, place.binding) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } }
+                    } },
+                    Err(message) => { return Err( fail(message, span)); },
+                }
+            }
+        },
+    }
+    state.referencesRequired = true; return Ok(mark);
+}
+fn bind(state: &mut FunctionBodyState, store: &TypeStore, source: &Source, ownerKind: GeneratedPatternOwner,
+    owner: int, arm: int, mode: int, matched: int, plan: &mut PatternPlan, span: &Span): Result<bool, Diagnostic> {
+    match clone(plan.bindingName) {
+        null => { return Ok(false); },
+        binding: Span => {
+            let kind = GeneratedBindingKind.ExpressionPattern();
+            match ownerKind { GeneratedPatternOwner.Statement => { kind = GeneratedBindingKind.StatementPattern(); }, _ => {} }
+            const scope = state.scope(span)?; let spelling = "";
+            match state.syntax.binding(source, clone(kind), owner, arm, binding, scope) { Ok(value) => { spelling = value.text; }, Err(message) => { return Err( fail(message, span)); } }
+            if spelling == "_" { return Ok(false); }
+            match plan.bindingType {
+                null => { return Err( fail("match binding has no checked type", span)); },
+                typeId: int => {
+                    if plan.checked.kind == CheckedPatternKind.Type {
+                        if mode != 0 && typeId != matched { match typeOf(store, typeId, span)? { SemanticType.Union(_) => {
+                            return Err( fail("borrowed pattern must name a single native alternative or the complete input type", span));
+                        }, _ => {} } }
+                        match typeOf(store, matched, span)? { SemanticType.Nominal(ownerType) => { match clone(ownerType.kind) { NominalKind.Enumeration => {
+                            if typeId != matched && plan.checked.members.length > 1 { return Err( fail("a multi-variant enum subset cannot bind original storage", span)); }
+                        }, _ => {} } }, _ => {} }
+                    }
+                    const id = state.declare(store, source, kind, owner, arm, binding, typeId, mode != 1, mode != 0)?;
+                    plan.checked.binding = id; plan.checked.bindingType = typeId; plan.checked.bindingName = spelling; plan.checked.bindingSpan = binding; return Ok(true);
+                },
+            }
+        },
+    }
+}
+fn matchInput<External: SemanticWorldExtension, Host: ExpressionResolver<External> & StatementResolver<External> & MatchResolver<External>>(
+    host: &mut Host, state: &mut FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph,
+    scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, value: int, mode: int, arms: &InputArm[],
+    ownerKind: GeneratedPatternOwner, owner: int, scope: int, module: string | null, span: &Span, depth: int): Result<PatternPlan[], Diagnostic> {
+    if value < 0 || value >= tree.expressions.length || arms.length == 0 || arms.length > 4096 || depth > 128 { return Err( fail("invalid or oversized match", span)); }
+    let matched = checkExpression(host, state, store, world, graph, scopes, source, tree, value, scope, null, module, depth + 1)?;
+    match clone(ownerKind) { GeneratedPatternOwner.Expression => { match typeTestTarget(tree, mode, arms) { root: int => {
+        return typeTestPlans(host, state, store, world, graph, scopes, source, tree, owner, value, matched, arms, scope, root, module, span);
+    }, null => {} } }, _ => {} }
+    let variant = false; let keys = false; let scalarContext = false; let index = 0;
+    while index < arms.length {
+        match clone(arms[index].pattern.kind) {
+            PatternKind.Variant(_) => { variant = true; },
+            PatternKind.Value(key) => {
+                keys = true; match host.hint(state, store, source, tree, key, scope)? { hint: int => {
+                    match typeOf(store, hint, arms[index].span)? {
+                        SemanticType.Int => { scalarContext = true; }, SemanticType.Integer(_) => { scalarContext = true; },
+                        SemanticType.Float32 => { scalarContext = true; }, SemanticType.Float64 => { scalarContext = true; },
+                        SemanticType.Boolean => { scalarContext = true; }, SemanticType.Text => { scalarContext = true; }, _ => {},
+                    }
+                }, null => {} }
+            },
+            PatternKind.Range(_) => { keys = true; scalarContext = true; }, _ => {},
+        }
+        index += 1;
+    }
+    if scalarContext {
+        const identity = tree.expressions[value].id; let projected = matched;
+        match state.coercions.projectEnum(store, world, identity, matched) { Ok(found) => { projected = found; }, Err(message) => { return Err( fail(message, span)); } }
+        if projected != matched {
+            if mode == 2 { return Err( fail("enum value projections are read-only and cannot be matched with &mut", span)); }
+            match state.checked.retarget(store, identity, matched, projected) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } }
+            matched = projected;
+        }
+    }
+    // Unit variants become scalar keys in a scalar match, even when they
+    // were parsed as explicit variant patterns with empty parentheses.
+    if variant && scalarType(store, matched, span)? { keys = true; }
+    const complete = enumWiden(store, world, matched, module, span)?;
+    let coverage: MatchCoverage | null = null; match MatchCoverage.make(store, world, matched, variant || keys, keys, complete) {
+        Ok(value) => { coverage = value; }, Err(message) => { return Err( fail(message, span)); },
+    }
+    match coverage { initial: MatchCoverage => {
+        let current = initial; let plans: PatternPlan[] = []; index = 0;
+        while index < arms.length {
+            plans.push(preparePattern(host, state, store, world, graph, scopes, source, tree, current, arms[index].pattern,
+                matched, clone(ownerKind), owner, index, scope, module, depth + 1)?); index += 1;
+        }
+        boolResult(current.finish(), span)?; return Ok(plans);
+    }, null => { return Err( fail("match coverage is missing", span)); } }
+}
+// Only static unit-variant keys may correlate the input with its source path,
+// as in the bootstrap checker: a range or runtime key is evaluated later.
+fn staticEnumKeys(state: &FunctionBodyState, tree: &ModuleTree, arms: &InputArm[]): bool {
+    let index = 0;
+    while index < arms.length {
+        match clone(arms[index].pattern.kind) {
+            PatternKind.Range(_) => { return false; },
+            PatternKind.Value(key) => {
+                if key < 0 || key >= tree.expressions.length { return false; }
+                match state.checked.findVariant(tree.expressions[key].id) {
+                    item: CheckedVariant => { if item.payload != null { return false; } }, null => { return false; },
+                }
+            },
+            _ => {},
+        }
+        index += 1;
+    }
+    return true;
+}
+// Null selectors keep the alternatives that earlier arms did not select.
+// Null, Result and scalar key arms do not narrow the input's source.
+struct ArmSelection { narrow: bool; selectors: int[] | null; }
+fn armSelection(pattern: &Pattern, plan: &PatternPlan): ArmSelection {
+    let variant = plan.checked.kind == CheckedPatternKind.Variant;
+    match &pattern.kind {
+        PatternKind.Wildcard => { return new ArmSelection { narrow: true, selectors: null }; },
+        PatternKind.Binding(_) => { return new ArmSelection { narrow: true, selectors: null }; },
+        PatternKind.Typed(_) => { variant = true; }, PatternKind.Variant(_) => {}, PatternKind.Value(_) => {},
+        _ => { variant = false; },
+    }
+    if !variant { return new ArmSelection { narrow: false, selectors: null }; }
+    return new ArmSelection { narrow: true, selectors: clone(plan.checked.members) };
+}
+// Both forms check the scrutinee once, then independently check each arm and
+// join only paths that can continue. Expressions must produce one compatible
+// non-void result, matching the bootstrap checker.
+fn checkMatch<External: SemanticWorldExtension, Host: ExpressionResolver<External> & StatementResolver<External> & MatchResolver<External>>(
+    host: &mut Host, state: &mut FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph,
+    scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, value: int, mode: int, arms: &InputArm[],
+    expression: int | null, statement: int | null, scope: int, moduleIndex: int, module: string | null, expected: int | null,
+    reachable: bool, span: &Span, depth: int): Result<int | null, Diagnostic> {
+    let owner = -1; let ownerKind = GeneratedPatternOwner.Expression(); let regionKind = MacroRegionKind.ExpressionArm();
+    match expression { root: int => { owner = root; }, null => { match statement { root: int => { owner = root; }, null => { return Err( fail("match owner is missing", span)); } }
+        ownerKind = GeneratedPatternOwner.Statement(); regionKind = MacroRegionKind.StatementArm(); } }
+    const mark = state.loans.mark();
+    let plans = matchInput(host, state, store, world, graph, scopes, source, tree, value, mode, arms, clone(ownerKind), owner, scope, module, span, depth + 1)?;
+    const scrutinee = tree.expressions[value].id; const matched = state.checked.expressionType(scrutinee);
+    let matchedType = -1; match matched { Ok(item) => { matchedType = item.result; }, Err(message) => { return Err( fail(message, span)); } }
+    if mode == 0 { checkDefaultValueTransfer(state, store, tree, value, matchedType, false, tree.expressions[value].span)?; }
+    borrowMatch(state, scrutinee, mode, span)?;
+    let base = snapshot(state, span)?; let branches: FlowEnv[] = []; let checked: CheckedPattern[] = [];
+    let result: int | null = expected;
+    match result { value: int => { if boolResult(containsInferencePattern(store, value), span)? { result = null; } }, null => {} }
+    let allTerminate = true; let index = 0;
+    const discriminants = staticEnumKeys(state, tree, arms); let previous: DiscriminantKey[] = [];
+    while index < arms.length {
+        state.environment = clone(base);
+        // A pattern narrows its own binding. As in the bootstrap checker,
+        // matching a local value does not itself refine that original local;
+        // a discriminant field path refines the record that contains it.
+        const childScope = region(scopes, moduleIndex, clone(regionKind), owner, index, scope, arms[index].span)?;
+        state.enter(childScope, arms[index].span)?;
+        if discriminants {
+            const choice = armSelection(arms[index].pattern, plans[index]);
+            if choice.narrow {
+                match applyDiscriminantArm(store, world, graph, scopes, source, tree, state.syntax, state.bindings, state.environment,
+                    value, scope, clone(choice.selectors), previous) { Ok(_) => {}, Err(message) => { return Err( fail(message, arms[index].span)); } }
+            }
+        }
+        bind(state, store, source, clone(ownerKind), owner, index, mode, matchedType, plans[index], arms[index].span)?;
+        let terminated = false;
+        match arms[index].expression {
+            root: int => {
+                const actual = checkExpression(host, state, store, world, graph, scopes, source, tree, root, childScope, result, module, depth + 1)?;
+                match typeOf(store, actual, tree.expressions[root].span)? { SemanticType.Void => { return Err( fail("match expression arm cannot be void", tree.expressions[root].span)); }, _ => {} }
+                match result { target: int => { compatible(store, world, target, actual, module, tree.expressions[root].span, "match arm")?; }, null => { result = actual; } }
+                checkDefaultValueTransfer(state, store, tree, root, actual, false, tree.expressions[root].span)?;
+            },
+            null => { terminated = checkBlock(host, state, store, world, graph, scopes, source, tree, arms[index].statements,
+                childScope, moduleIndex, module, reachable, depth + 1)?; },
+        }
+        state.leave(arms[index].span)?; checked.push(clone(plans[index].checked));
+        if !terminated { allTerminate = false; branches.push(snapshot(state, span)?); }
+        index += 1;
+    }
+    if branches.length == 0 { branches.push(clone(base)); }
+    match base.join(state.ids, store, branches) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } } state.environment = base;
+    match state.loans.restore(mark) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } }
+    let expressionId: u64 | null = null; match expression { root: int => { expressionId = tree.expressions[root].id; }, null => {} }
+    match state.checked.recordMatch(store, new CheckedMatch { expression: expressionId, statement: statement, scrutinee: scrutinee,
+        typeId: matchedType, borrow: mode, arms: checked, result: result }) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } }
+    match statement { value: int => { if allTerminate { return Ok(value); } return Ok(null); }, null => { return Ok(result); } }
+}
+export fn checkMatchExpression<External: SemanticWorldExtension, Host: ExpressionResolver<External> & StatementResolver<External> & MatchResolver<External>>(
+    host: &mut Host, state: &mut FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph,
+    scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, expression: int, value: &MatchExpression, scope: int,
+    moduleIndex: int, module: string | null, expected: int | null, depth: int): Result<int, Diagnostic> {
+    let arms: InputArm[] = []; let index = 0;
+    while index < value.arms.length { arms.push(new InputArm { pattern: clone(value.arms[index].pattern), expression: value.arms[index].value, statements: [], span: clone(value.arms[index].pattern.span) }); index += 1; }
+    match checkMatch(host, state, store, world, graph, scopes, source, tree, value.value, value.borrow, arms, expression, null,
+        scope, moduleIndex, module, expected, true, tree.expressions[expression].span, depth + 1)? {
+        result: int => { return Ok(result); }, null => { return Err( fail("match expression has no result", tree.expressions[expression].span)); },
+    }
+}
+export fn checkMatchStatement<External: SemanticWorldExtension, Host: ExpressionResolver<External> & StatementResolver<External> & MatchResolver<External>>(
+    host: &mut Host, state: &mut FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph,
+    scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, statement: int, value: &MatchStatement, scope: int,
+    moduleIndex: int, module: string | null, reachable: bool, depth: int): Result<bool, Diagnostic> {
+    let arms: InputArm[] = []; let index = 0;
+    while index < value.arms.length { arms.push(new InputArm { pattern: clone(value.arms[index].pattern), expression: null,
+        statements: clone(value.arms[index].body), span: clone(value.arms[index].span) }); index += 1; }
+    match checkMatch(host, state, store, world, graph, scopes, source, tree, value.value, value.borrow, arms, null, statement,
+        scope, moduleIndex, module, null, reachable, tree.statements[statement].span, depth + 1)? {
+        result: int => { return Ok(true); }, null => { return Ok(false); },
+    }
+}

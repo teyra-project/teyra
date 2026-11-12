@@ -1,0 +1,484 @@
+// Lower checked expression evaluation to reference graph operations. Unhandled
+// ownership contracts are errors, never silently modeled as effect-free.
+import { fromUtf8, toString } from "std/text";
+import { clone, read } from "std/memory";
+import { Source, Span } from "./source";
+import { ConstValue } from "./const_eval";
+import { ModuleTree, ExprKind, MatchExpression } from "./ast";
+import { TypeStore, SemanticType, CallableType } from "./semantic_types";
+import { SemanticWorld, SemanticWorldExtension } from "./semantic_world";
+import { FunctionBodyState } from "./semantic_body_state";
+import { CheckedCall, CheckedAggregate, CheckedVariant, CheckedBorrow, CheckedFunctionValue, CheckedMatch, CheckedPattern, CheckedPatternKind, CallDispatch } from "./semantic_expression_facts";
+import { CheckedLambda, CheckedFieldDefault } from "./semantic_project_checker";
+import { referenceTypeContents } from "./reference_type_scan";
+import { ReferenceNodeIndex } from "./reference_node_index";
+import { ReferenceBuilder, ReferenceValue } from "./reference_builder_state";
+import { ReferenceOperation, ReferenceCopy, ReferenceBorrow, ReferenceReservation, ReferenceReadThrough,
+    ReferenceCall, ReferenceArgument, ReferenceRoot, ReferenceBase, ReferencePlace, ReferencePart, ReferenceOrigin, ReferenceWrite } from "./reference_graph";
+import { NativeDynamicPlan } from "./llvm_vtable_plan";
+import { ReferenceStorageContract, referenceStorageContract } from "./reference_storage_intrinsics";
+import { scalarOperatorSnapshot } from "./semantic_operator_snapshot";
+
+export struct ReferenceExpressionContext {
+    state: &FunctionBodyState;
+    source: &Source; tree: &ModuleTree; nodes: Shared<ReferenceNodeIndex>;
+    lambdas: &CheckedLambda[]; defaults: &CheckedFieldDefault[]; dynamic: &NativeDynamicPlan;
+}
+export struct ReferenceMatchFlow { private input: ReferenceValue; private next: int; private tails: int[]; private borrow: int; private arm: int; private open: bool; }
+fn spelling(source: &Source, span: &Span): Result<string, string> {
+    if span.start < 0 || span.end < span.start || span.end > source.length() || span.end - span.start > 128 { return Err( "invalid checked operator span"); }
+    let bytes: u8[] = []; let index = span.start; while index < span.end { bytes.push(u8(source.byteAt(index))); index += 1; }
+    return fromUtf8(bytes);
+}
+fn contents<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, typeId: int, span: &Span): Result<bool, string> {
+    return Ok(referenceTypeContents<External>(store, world, typeId, span)?.any);
+}
+fn nodeIndexGet(index: &ReferenceNodeIndex, identity: u64): Result<int, string> => index.get(identity);
+fn expressionSlot(context: &ReferenceExpressionContext, identity: u64): Result<int, string> => read(context.nodes, value => nodeIndexGet(value, identity));
+fn rawCarries<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, root: int): Result<bool, string> {
+    const node = clone(context.tree.expressions[root]); const fact = context.state.checked.expressionType(node.id)?;
+    return contents(context, store, world, fact.original, node.span);
+}
+fn carries<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, root: int): Result<bool, string> {
+    const node = clone(context.tree.expressions[root]);
+    if context.state.checked.borrow(node.id) != null && context.state.checked.referenceTarget(node.id) == null { return Ok(true); }
+    let typeId = context.state.checked.expressionType(node.id)?.original;
+    match context.state.checked.referenceTarget(node.id) { target: int => { typeId = target; }, null => {} }
+    return contents(context, store, world, typeId, node.span);
+}
+fn evaluate<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    identity: u64, access: bool, depth: int): Result<ReferenceValue, string> {
+    const root = expressionSlot(context, identity)?; return referenceExpression(context, store, world, builder, root, access, depth + 1);
+}
+fn signature(store: &TypeStore, root: int): Result<CallableType, string> {
+    match store.getType(root)? { SemanticType.Function(value) => { return Ok(value); }, _ => { return Err( "checked reference call has no callable signature"); } }
+}
+fn call<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    value: &CheckedCall, span: &Span, operator: bool, depth: int): Result<ReferenceValue, string> {
+    if depth > 128 { return Err( "reference call exceeds its depth budget"); }
+    const shape = signature(store, value.signature)?;
+    if shape.parameters.length != value.arguments.length { return Err( "reference call argument count changed"); }
+    let named: string | null = null; let closed = false; let dynamic = false;
+    match clone(value.dispatch) {
+        CallDispatch.Direct => { if value.function.length == 0 { return Err( "reference call has no checked target"); } named = value.function; },
+        CallDispatch.Closure => {
+            match value.receiver { identity: u64 => { evaluate(context, store, world, builder, identity, true, depth + 1)?; }, null => { return Err( "closure call has no checked callee"); } }
+            closed = true;
+        },
+        CallDispatch.Foreign => { closed = true; }, CallDispatch.Intrinsic => { closed = true; },
+        CallDispatch.Dynamic => { dynamic = true; },
+    }
+    const storage = referenceStorageContract(context.state.checked, value)?;
+    let storageResult = false; match clone(storage) { contract: ReferenceStorageContract => { storageResult = contract.returnsStored; }, null => {} }
+    if closed && !storageResult && contents(context, store, world, shape.result, span)? { return Err( "native or indirect reference results need a verified lifetime contract"); }
+    let arguments: ReferenceArgument[] = []; let reservations: int[] = []; let reservationSpans: Span[] = []; let index = 0;
+    while index < value.arguments.length {
+        const root = expressionSlot(context, value.arguments[index])?; const argumentSpan = clone(context.tree.expressions[root].span);
+        const actual = referenceExpression(context, store, world, builder, root, true, depth + 1)?; const parameter = clone(shape.parameters[index]);
+        if closed && storage == null && carries(context, store, world, root)? { return Err( "native or indirect reference storage needs a verified escape contract"); }
+        let loan: int | null = null; let snapshot = false;
+        if operator { snapshot = scalarOperatorSnapshot<External>(store, world, parameter, shape.result, argumentSpan)?; }
+        if !snapshot && (parameter.mode == 1 || parameter.mode == 2) {
+            match clone(actual.place) {
+                place: ReferencePlace => {
+                    const slot = builder.slot()?;
+                    if parameter.mode == 2 && index + 1 < value.arguments.length {
+                        builder.emit(ReferenceOperation.Reserve(new ReferenceReservation { destination: slot, source: place }), argumentSpan)?;
+                        reservations.push(slot); reservationSpans.push(clone(argumentSpan));
+                    } else { builder.emit(ReferenceOperation.Borrow(new ReferenceBorrow { destination: slot, source: place, mutable: parameter.mode == 2 }), argumentSpan)?; }
+                    loan = slot;
+                },
+                null => { if parameter.mode == 2 { return Err( "mutable reference argument needs checked stored data"); } },
+            }
+        }
+        const info = referenceTypeContents<External>(store, world, parameter.typeId, argumentSpan)?;
+        const transfers = context.state.checked.valueTransfer(value.arguments[index]);
+        arguments.push(new ReferenceArgument { value: actual.slot, loan: loan, exclusive: parameter.mode != 1 && info.exclusive,
+            place: clone(actual.place), invalidates: parameter.mode == 2 || parameter.mode == 3 || transfers }); index += 1;
+    }
+    index = 0; while index < reservations.length { builder.emit(ReferenceOperation.Activate(reservations[index]), reservationSpans[index])?; index += 1; }
+    const destination = builder.slot()?; let returns: ReferenceOrigin[] = []; let writes: ReferenceWrite[] = [];
+    match storage { contract: ReferenceStorageContract => {
+        if contract.returnsStored { returns.push(new ReferenceOrigin { root: ReferenceRoot.Reachable(0), path: [], mutable: false, chain: [] }); }
+        match contract.insertion { inserted: int => {
+            let path: ReferencePart[] = []; if contract.arrayElement { path.push(ReferencePart.Index(null)); }
+            const target = new ReferenceOrigin { root: ReferenceRoot.Input(0), path: path, mutable: false, chain: [] };
+            const source = new ReferenceOrigin { root: ReferenceRoot.Reachable(inserted), path: [], mutable: false, chain: [] };
+            writes.push(new ReferenceWrite { target: target, values: [source] });
+        }, null => {} }
+    }, null => {} }
+    if dynamic {
+        if shape.parameters.length == 0 || value.function.length == 0 { return Err( "dynamic reference call has no request or receiver"); }
+        let contract = -1;
+        match store.getType(shape.parameters[0].typeId)? { SemanticType.Dynamic(found) => { contract = found; },
+            _ => { return Err( "dynamic reference call receiver has the wrong type"); } }
+        const request = context.dynamic.request(contract, value.function)?;
+        if request.signature != value.signature { return Err( "dynamic reference call signature changed"); }
+        const implementations = context.dynamic.implementationsFor(contract);
+        if implementations.length == 0 {
+            // A checked but unreachable function may mention a dynamic method
+            // for which this closed project constructs no implementation. It
+            // still needs argument-loan checking; it cannot provide a summary
+            // for reference-bearing inputs or outputs without a witness.
+            if contents(context, store, world, shape.result, span)? { return Err( "dynamic reference result needs a checked implementation"); }
+            index = 0; while index < value.arguments.length {
+                const root = expressionSlot(context, value.arguments[index])?;
+                if carries(context, store, world, root)? || contents(context, store, world, shape.parameters[index].typeId, span)? {
+                    return Err( "dynamic reference argument needs a checked implementation");
+                }
+                index += 1;
+            }
+            builder.emit(ReferenceOperation.Call(new ReferenceCall { destination: destination, function: null,
+                closed: true, arguments: arguments, returns: [], writes: [] }), span)?;
+            return Ok(new ReferenceValue { slot: destination, place: null });
+        }
+        const branch = builder.emit(ReferenceOperation.Nop(), span)?; let tails: int[] = []; index = 0;
+        while index < implementations.length {
+            const witness = context.dynamic.witness(implementations[index], value.function)?; builder.tails = [branch];
+            builder.emit(ReferenceOperation.Call(new ReferenceCall { destination: destination, function: witness.target,
+                closed: false, arguments: clone(arguments), returns: [], writes: [] }), span)?;
+            let tail = 0; while tail < builder.tails.length { tails.push(builder.tails[tail]); tail += 1; } index += 1;
+        }
+        builder.tails = tails;
+    } else {
+        builder.emit(ReferenceOperation.Call(new ReferenceCall { destination: destination, function: named,
+            closed: closed, arguments: arguments, returns: returns, writes: writes }), span)?;
+    }
+    return Ok(new ReferenceValue { slot: destination, place: null });
+}
+// Exposed for compound assignment, whose selected operator belongs to the
+// statement and must not be attached to its target expression.
+export fn referenceCall<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    value: &CheckedCall, span: &Span, depth: int): Result<ReferenceValue, string> => call(context, store, world, builder, value, span, true, depth + 1);
+
+fn capture<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    function: &CheckedFunctionValue, span: &Span): Result<ReferenceValue, string> {
+    if function.closure {
+        let selected: CheckedLambda | null = null; let index = 0;
+        while index < context.lambdas.length { if context.lambdas[index].slot == function.specialization { selected = clone(context.lambdas[index]); break; } index += 1; }
+        match selected {
+            null => { return Err( "checked closure capture plan is missing"); },
+            lambda: CheckedLambda => {
+                if lambda.name != function.function || lambda.captures.length != function.captures.length { return Err( "checked closure capture plan changed"); }
+                index = 0;
+                while index < lambda.captures.length {
+                    const value = clone(lambda.captures[index]); if value.binding != function.captures[index] { return Err( "checked closure capture identity changed"); }
+                    if contents(context, store, world, value.typeId, span)? { return Err( "capturing a reference needs a verified closure lifetime contract"); }
+                    const binding = builder.binding(value.binding)?; builder.emit(ReferenceOperation.Read(clone(binding.place)), span)?; index += 1;
+                }
+            },
+        }
+    }
+    return builder.empty(span);
+}
+export fn referenceDeferredCapture<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    function: &string, signature: int, closure: int, captures: &int[], span: &Span): Result<ReferenceValue, string> {
+    return capture(context, store, world, builder, new CheckedFunctionValue { expression: u64(1), function: function, signature: signature,
+        specialization: closure, closure: true, captures: clone(captures) }, span);
+}
+fn aggregate<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    value: &CheckedAggregate, span: &Span, depth: int): Result<ReferenceValue, string> {
+    let sources: int[] = []; let index = 0;
+    while index < value.fields.length {
+        const field = clone(value.fields[index]); let output: ReferenceValue | null = null;
+        match field.defaultFunction {
+            name: string => {
+                let selected: CheckedFieldDefault | null = null; let item = 0;
+                while item < context.defaults.length { if context.defaults[item].name == name { selected = clone(context.defaults[item]); break; } item += 1; }
+                match selected {
+                    found: CheckedFieldDefault => {
+                        const plan = new CheckedCall { expression: value.expression, dispatch: CallDispatch.Direct(), function: name, signature: found.signature,
+                            specialization: null, arguments: [], receiver: null }; output = call(context, store, world, builder, plan, span, false, depth + 1)?;
+                    }, null => { return Err( "checked default field contract is missing"); },
+                }
+            },
+            null => {
+                const child = expressionSlot(context, field.expression)?;
+                const evaluated = referenceExpression(context, store, world, builder, child, true, depth + 1)?;
+                output = clone(evaluated);
+                if context.state.checked.valueTransfer(field.expression) {
+                    match clone(evaluated.place) {
+                        source: ReferencePlace => { builder.emit(ReferenceOperation.Invalidate(source), context.tree.expressions[child].span)?; },
+                        null => {},
+                    }
+                }
+            },
+        }
+        match output { result: ReferenceValue => { sources.push(result.slot); }, null => { return Err( "checked aggregate field has no reference value"); } }
+        index += 1;
+    }
+    return builder.combine(sources, span);
+}
+fn variant<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    value: &CheckedVariant, span: &Span, depth: int): Result<ReferenceValue, string> {
+    match value.payload {
+        root: u64 => {
+            const item = evaluate(context, store, world, builder, root, true, depth + 1)?;
+            if context.state.checked.valueTransfer(root) {
+                match clone(item.place) { source: ReferencePlace => { builder.emit(ReferenceOperation.Invalidate(source), span)?; }, null => {} }
+            }
+            return builder.copy(item.slot, span);
+        },
+        null => { return builder.empty(span); },
+    }
+}
+fn indexed<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    root: int, baseRoot: int, indexRoot: int, access: bool, depth: int): Result<ReferenceValue, string> {
+    const span = clone(context.tree.expressions[root].span); const base = referenceExpression(context, store, world, builder, baseRoot, false, depth + 1)?;
+    let lease: int | null = null;
+    match clone(base.place) { place: ReferencePlace => {
+        const slot = builder.slot()?; builder.emit(ReferenceOperation.Borrow(new ReferenceBorrow { destination: slot, source: place, mutable: false }), span)?; lease = slot;
+    }, null => {} }
+    referenceExpression(context, store, world, builder, indexRoot, true, depth + 1)?;
+    match lease { slot: int => { builder.emit(ReferenceOperation.Read(new ReferencePlace { base: ReferenceBase.Dereference(slot), path: [] }), span)?; }, null => {} }
+    let value: ReferenceValue | null = null;
+    if rawCarries(context, store, world, root)? { value = builder.copy(base.slot, span)?; } else { value = builder.empty(span)?; }
+    match value { result: ReferenceValue => {
+        let output = result;
+        match clone(base.place) { place: ReferencePlace => {
+            let path = place; const checked = context.state.checked.index(context.tree.expressions[root].id)?;
+            match checked.tupleIndex {
+                field: int => { path.path.push(ReferencePart.Field(toString(field))); },
+                null => {
+                    let known: u128 | null = null;
+                    match &context.tree.expressions[indexRoot].kind {
+                        ExprKind.Integer(number) => { known = number; },
+                        ExprKind.Name(_) => { match context.state.bindings.get(context.tree.expressions[indexRoot].id) {
+                            binding: int => { match context.state.constantValues.get(binding) {
+                                item: ConstValue => { match item { ConstValue.Integer(number) => { if !number.negative { known = number.magnitude; } }, _ => {} } },
+                                null => {},
+                            } }, null => {},
+                        } },
+                        _ => {},
+                    }
+                    path.path.push(ReferencePart.Index(known));
+                },
+            }
+            output.place = clone(path);
+            if access { builder.emit(ReferenceOperation.Read(path), span)?; }
+        }, null => {} }
+        return Ok(output);
+    }, null => { return Err( "checked index value is missing"); } }
+}
+export fn beginReferenceMatch<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    fact: &CheckedMatch, span: &Span, depth: int): Result<ReferenceMatchFlow, string> {
+    let input = evaluate(context, store, world, builder, fact.scrutinee, true, depth + 1)?;
+    if context.state.coercions.projections().has(fact.scrutinee) || context.state.coercions.coercions().has(fact.scrutinee) ||
+       context.state.dynamicConversions.has(fact.scrutinee) { input.place = null; }
+    if context.state.checked.valueTransfer(fact.scrutinee) {
+        match clone(input.place) {
+            source: ReferencePlace => { builder.emit(ReferenceOperation.Invalidate(source), span)?; },
+            null => {},
+        }
+    }
+    const branch = builder.emit(ReferenceOperation.Nop(), span)?;
+    return Ok(new ReferenceMatchFlow { input: input, next: branch, tails: [], borrow: fact.borrow, arm: 0, open: false });
+}
+fn patternPayload<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, pattern: &CheckedPattern): Result<string | null, string> {
+    match clone(pattern.kind) {
+        CheckedPatternKind.Success => { return Ok("Ok"); }, CheckedPatternKind.Failure => { return Ok("Err"); },
+        CheckedPatternKind.Variant => {
+            if pattern.members.length != 1 { return Err( "checked variant pattern has no unique specialization"); }
+            match store.getType(pattern.members[0])? { SemanticType.Nominal(value) => {
+                match value.variant { name: string => { return Ok(name); }, null => {} }
+            }, _ => {} }
+            return Err( "checked variant pattern has no payload identity");
+        },
+        _ => { return Ok(null); },
+    }
+}
+export fn ReferenceMatchFlow.openArm<External: SemanticWorldExtension>(self: &mut Self, context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    builder: &mut ReferenceBuilder, pattern: &CheckedPattern, span: &Span, index: int, depth: int): Result<bool, string> {
+    if self.open || index != self.arm { return Err( "invalid reference match arm order"); }
+    builder.tails = [self.next];
+    match pattern.key { value: u64 => { evaluate(context, store, world, builder, value, true, depth + 1)?; }, null => {} }
+    match pattern.end { value: u64 => { evaluate(context, store, world, builder, value, true, depth + 1)?; }, null => {} }
+    self.next = builder.emit(ReferenceOperation.Nop(), span)?; builder.enter()?;
+    match pattern.binding {
+        binding: int => {
+            const slot = builder.slot()?; builder.emit(ReferenceOperation.Copy(new ReferenceCopy { destination: slot, source: self.input.slot }), span)?;
+            let place = new ReferencePlace { base: ReferenceBase.Storage(ReferenceRoot.Local(slot)), path: [] };
+            if self.borrow != 0 {
+                match clone(self.input.place) { source: ReferencePlace => { place = source; }, null => {
+                    place = new ReferencePlace { base: ReferenceBase.Storage(ReferenceRoot.Local(self.input.slot)), path: [] };
+                } }
+            }
+            match patternPayload(context, store, world, pattern)? { name: string => { place.path.push(ReferencePart.Payload(name)); }, null => {} }
+            builder.bind(binding, slot, place)?;
+        }, null => {},
+    }
+    self.open = true; return Ok(true);
+}
+export fn ReferenceMatchFlow.closeArm(self: &mut Self, builder: &mut ReferenceBuilder, span: &Span): Result<bool, string> {
+    if !self.open { return Err( "reference match arm is not open"); }
+    builder.leave(span)?; let index = 0; while index < builder.tails.length { self.tails.push(builder.tails[index]); index += 1; }
+    self.open = false; self.arm += 1; return Ok(true);
+}
+export fn ReferenceMatchFlow.finish(self: &mut Self, builder: &mut ReferenceBuilder, count: int, span: &Span): Result<bool, string> {
+    if self.open || self.arm != count { return Err( "reference match arms are unfinished"); }
+    builder.tails = clone(self.tails); if builder.tails.length > 0 { builder.emit(ReferenceOperation.EndStorage(self.input.slot), span)?; } return Ok(true);
+}
+fn matchExpression<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    root: int, syntax: &MatchExpression, depth: int): Result<ReferenceValue, string> {
+    const node = clone(context.tree.expressions[root]); const fact = context.state.checked.matchFact(node.id, null)?;
+    if fact.arms.length != syntax.arms.length || fact.borrow != syntax.borrow || context.tree.expressions[syntax.value].id != fact.scrutinee {
+        return Err( "checked match expression changed during reference analysis");
+    }
+    let pending = beginReferenceMatch(context, store, world, builder, fact, node.span, depth + 1)?; const destination = builder.slot()?; let index = 0;
+    while index < syntax.arms.length {
+        const arm = clone(syntax.arms[index]); if arm.pattern.id != fact.arms[index].pattern { return Err( "checked match pattern changed"); }
+        pending.openArm(context, store, world, builder, fact.arms[index], arm.pattern.span, index, depth + 1)?;
+        const output = referenceExpression(context, store, world, builder, arm.value, true, depth + 1)?;
+        if context.state.checked.valueTransfer(context.tree.expressions[arm.value].id) {
+            match clone(output.place) { source: ReferencePlace => { builder.emit(ReferenceOperation.Invalidate(source), context.tree.expressions[arm.value].span)?; }, null => {} }
+        }
+        builder.emit(ReferenceOperation.Copy(new ReferenceCopy { destination: destination, source: output.slot }), arm.pattern.span)?;
+        pending.closeArm(builder, arm.pattern.span)?; index += 1;
+    }
+    pending.finish(builder, syntax.arms.length, node.span)?;
+    if builder.tails.length == 0 { return Err( "match expression has no continuing reference path"); }
+    return Ok(new ReferenceValue { slot: destination, place: null });
+}
+fn raw<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    root: int, access: bool, depth: int): Result<ReferenceValue, string> {
+    const node = clone(context.tree.expressions[root]);
+    let operator = false;
+    match &node.kind { ExprKind.Unary(_) => { operator = true; }, ExprKind.Binary(_) => { operator = true; }, _ => {} }
+    match context.state.checked.findCall(node.id) { value: CheckedCall => { return call(context, store, world, builder, value, node.span, operator, depth + 1); }, null => {} }
+    match context.state.checked.findFunctionValue(node.id) { value: CheckedFunctionValue => { return capture(context, store, world, builder, value, node.span); }, null => {} }
+    match context.state.checked.findVariant(node.id) { value: CheckedVariant => { return variant(context, store, world, builder, value, node.span, depth + 1); }, null => {} }
+    match context.state.checked.findAggregate(node.id) { value: CheckedAggregate => { return aggregate(context, store, world, builder, value, node.span, depth + 1); }, null => {} }
+    match &node.kind {
+        ExprKind.Integer(_) => { return builder.empty(node.span); }, ExprKind.Float(_) => { return builder.empty(node.span); },
+        ExprKind.String(_) => { return builder.empty(node.span); }, ExprKind.Boolean(_) => { return builder.empty(node.span); }, ExprKind.Null => { return builder.empty(node.span); },
+        ExprKind.Name(_) => {
+            match context.state.bindings.get(node.id) {
+                binding: int => {
+                    const found = builder.binding(binding)?;
+                    if access {
+                        builder.emit(ReferenceOperation.Read(clone(found.place)), node.span)?;
+                        let output = builder.copy(found.slot, node.span)?; output.place = clone(found.place); return Ok(output);
+                    }
+                    // A place-only name (assignment target, borrow operand, or
+                    // projection base) needs its binding slot and location, not
+                    // a read/copy of the old value. In particular, copying a
+                    // direct assignment target keeps its previous loan live
+                    // across evaluation of the RHS.
+                    return Ok(new ReferenceValue { slot: found.slot, place: clone(found.place) });
+                }, null => { return builder.empty(node.span); },
+            }
+        },
+        ExprKind.Member(value) => {
+            const field = context.state.checked.field(node.id)?;
+            const base = referenceExpression(context, store, world, builder, value.value, false, depth + 1)?; let output: ReferenceValue | null = null;
+            if rawCarries(context, store, world, root)? { output = builder.copy(base.slot, node.span)?; } else { output = builder.empty(node.span)?; }
+            match output { result: ReferenceValue => {
+                let item = result; match clone(base.place) { place: ReferencePlace => {
+                    let selected = place;
+                    // Unknown union variants and dynamic fields conservatively
+                    // overlap the entire owner, including through upcasts.
+                    if !field.dynamic && field.alternatives.length == 0 { selected.path.push(ReferencePart.Field(field.name)); }
+                    item.place = clone(selected);
+                    if access { builder.emit(ReferenceOperation.Read(selected), node.span)?; }
+                }, null => {} } return Ok(item);
+            }, null => { return Err( "checked field value is missing"); } }
+        },
+        ExprKind.Index(value) => { return indexed(context, store, world, builder, root, value.value, value.index, access, depth + 1); },
+        ExprKind.Unary(value) => {
+            const operation = spelling(context.source, value.operator)?;
+            if operation == "&" || operation == "&mut" { return referenceExpression(context, store, world, builder, value.operand, false, depth + 1); }
+            if operation == "unsafe" { return referenceExpression(context, store, world, builder, value.operand, access, depth + 1); }
+            if operation == "await" {
+                if carries(context, store, world, root)? || carries(context, store, world, value.operand)? { return Err( "awaited reference results need a verified task lifetime contract"); }
+                referenceExpression(context, store, world, builder, value.operand, true, depth + 1)?; builder.emit(ReferenceOperation.Suspend(), node.span)?; return builder.empty(node.span);
+            }
+            referenceExpression(context, store, world, builder, value.operand, true, depth + 1)?; return builder.empty(node.span);
+        },
+        ExprKind.Try(value) => {
+            const input = referenceExpression(context, store, world, builder, value, true, depth + 1)?;
+            const inputNode = clone(context.tree.expressions[value]);
+            const inputType = context.state.checked.expressionType(inputNode.id)?.original;
+            let successSlot = input.slot; let failureSlot = input.slot;
+            match store.getType(inputType)? {
+                SemanticType.Result(parts) => {
+                    // Preserve exact payload provenance when the other Result
+                    // branch is provably reference-free. If both payload types
+                    // may contain references, retain the full input origins.
+                    if !contents(context, store, world, parts.first, inputNode.span)? {
+                        successSlot = builder.empty(node.span)?.slot;
+                    }
+                    if !contents(context, store, world, parts.second, inputNode.span)? {
+                        failureSlot = builder.empty(node.span)?.slot;
+                    }
+                },
+                _ => { return Err( "checked try input is not a Result"); },
+            }
+            const branch = builder.emit(ReferenceOperation.Nop(), node.span)?;
+            builder.emit(ReferenceOperation.Return(failureSlot), node.span)?;
+            builder.tails = [branch]; return builder.copy(successSlot, node.span);
+        },
+        ExprKind.Binary(value) => {
+            referenceExpression(context, store, world, builder, value.left, true, depth + 1)?; const operation = spelling(context.source, value.operator)?;
+            if operation == "&&" || operation == "||" {
+                const branch = builder.emit(ReferenceOperation.Nop(), node.span)?; referenceExpression(context, store, world, builder, value.right, true, depth + 1)?; builder.tails.push(branch);
+            } else { referenceExpression(context, store, world, builder, value.right, true, depth + 1)?; }
+            return builder.empty(node.span);
+        },
+        ExprKind.Array(values) => {
+            let slots: int[] = []; let index = 0;
+            while index < values.length {
+                const item = referenceExpression(context, store, world, builder, values[index], true, depth + 1)?;
+                if context.state.checked.valueTransfer(context.tree.expressions[values[index]].id) {
+                    match clone(item.place) { source: ReferencePlace => { builder.emit(ReferenceOperation.Invalidate(source), context.tree.expressions[values[index]].span)?; }, null => {} }
+                }
+                slots.push(item.slot); index += 1;
+            }
+            return builder.combine(slots, node.span);
+        },
+        ExprKind.Result(value) => {
+            const item = referenceExpression(context, store, world, builder, value.value, true, depth + 1)?;
+            if context.state.checked.valueTransfer(context.tree.expressions[value.value].id) {
+                match clone(item.place) { source: ReferencePlace => { builder.emit(ReferenceOperation.Invalidate(source), context.tree.expressions[value.value].span)?; }, null => {} }
+            }
+            return builder.copy(item.slot, node.span);
+        },
+        ExprKind.Match(value) => { return matchExpression(context, store, world, builder, root, value, depth + 1); },
+        _ => { return Err( "unchecked or unsupported expression reached reference graph construction"); },
+    }
+}
+export fn referenceExpression<External: SemanticWorldExtension>(context: &mut ReferenceExpressionContext, store: &mut TypeStore, world: &mut SemanticWorld<External>, builder: &mut ReferenceBuilder,
+    root: int, access: bool, depth: int): Result<ReferenceValue, string> {
+    if depth > 128 || root < 0 || root >= context.tree.expressions.length { return Err( "invalid or excessively nested reference expression"); }
+    const node = clone(context.tree.expressions[root]);
+    if context.state.dynamicConversions.has(node.id) {
+        let upcast = false;
+        match context.state.dynamicSources.get(node.id) { source: int => {
+            match store.getType(source)? { SemanticType.Dynamic(_) => { upcast = true; }, _ => {} }
+        }, null => { return Err( "dynamic conversion has no source type"); } }
+        // Upcasting preserves the payload and its already tracked origins.
+        if !upcast && rawCarries(context, store, world, root)? { return Err( "erasing a reference needs a verified dynamic lifetime contract"); }
+    }
+    const borrow = context.state.checked.borrow(node.id); let result = raw(context, store, world, builder, root, access && borrow == null, depth + 1)?;
+    match borrow { value: CheckedBorrow => {
+        let place: ReferencePlace | null = clone(result.place);
+        if value.reborrow { place = new ReferencePlace { base: ReferenceBase.Dereference(result.slot), path: [] }; }
+        match place {
+            source: ReferencePlace => {
+                const destination = builder.slot()?; builder.emit(ReferenceOperation.Borrow(new ReferenceBorrow { destination: destination, source: source, mutable: value.mutable }), node.span)?;
+                result = new ReferenceValue { slot: destination, place: null };
+            }, null => { return Err( "a reference needs a stored source owner"); },
+        }
+    }, null => {} }
+    match context.state.checked.referenceTarget(node.id) {
+        target: int => {
+            const reference = result.slot; const destination = builder.slot()?; const nested = contents(context, store, world, target, node.span)?;
+            builder.emit(ReferenceOperation.ReadThrough(new ReferenceReadThrough { destination: destination, reference: reference,
+                carriesReferences: nested, access: access }), node.span)?;
+            result = new ReferenceValue { slot: destination, place: new ReferencePlace { base: ReferenceBase.Dereference(reference), path: [] } };
+        }, null => {},
+    }
+    if context.state.coercions.projection(node.id) != null {
+        result = new ReferenceValue { slot: result.slot, place: null };
+    }
+    return Ok(result);
+}

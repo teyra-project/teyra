@@ -1,0 +1,424 @@
+// Experimental, bounded evaluation of source-level constant syntax. The
+// result is null when resolving an unknown name or type operation must be
+// deferred to the future semantic type checker. No source expression is run.
+import { Source, Span } from "./source";
+import { Token, TokenKind } from "./token";
+import { tokenize, tokenizeWithExtension, PlainLexExtension } from "./lexer";
+import { LexExtension } from "./lexer_extension";
+import { isBuiltinType } from "./builtin_types";
+import { TypeTree, TypeNode, ModuleTree, TypeKind, ConstNode, ConstKind } from "./ast";
+import { codeUnitAt, fromUtf8 } from "std/text";
+import { share, readWith, clone } from "std/memory";
+import { Map } from "std/maps";
+import { isType } from "std/types";
+
+export struct ConstInteger { negative: bool; magnitude: u128; }
+export enum ConstValue { Integer(ConstInteger), Boolean(bool), Text(string) }
+export struct ConstBinding { name: string; value: ConstValue; }
+export struct ConstError { message: string; span: Span; }
+// Opaque handle for successful tokenization. Keeping Shared private prevents
+// clients from calling std.memory.write on a stream reused by other evaluators.
+export struct ConstTokenCache { private _tokens: Shared<Token[]>; }
+export struct ConstEvaluator {
+    private _source: &Source; private _types: &TypeNode[]; private _constants: &ConstNode[]; private _tokens: Shared<Token[]>;
+    private _bindings: &ConstBinding[]; private _localBindings: ConstBinding[]; private _remaining: int;
+}
+// A resumable evaluator state owns the pieces that can change or outlive one
+// expression check. Source and syntax are rebound for each short-lived use.
+export struct ConstEvaluatorSnapshot {
+    private _tokens: Shared<Token[]>; private _bindings: ConstBinding[]; private _localBindings: ConstBinding[]; private _remaining: int;
+}
+export fn ConstEvaluator.snapshot(self: &Self): ConstEvaluatorSnapshot =>
+    new ConstEvaluatorSnapshot { _tokens: clone(self._tokens), _bindings: clone<ConstBinding[]>(self._bindings),
+        _localBindings: clone(self._localBindings), _remaining: self._remaining };
+export fn ConstEvaluator.fromSnapshot(source: &Source, types: &TypeNode[], constants: &ConstNode[],
+    snapshot: &ConstEvaluatorSnapshot): Self => new Self { _source: source, _types: types, _constants: constants,
+        _tokens: clone(snapshot._tokens), _bindings: snapshot._bindings, _localBindings: clone(snapshot._localBindings), _remaining: snapshot._remaining };
+// Restore the evaluation state without replacing the evaluator's borrowed inputs.
+export fn ConstEvaluator.restore(self: &mut Self, snapshot: &ConstEvaluatorSnapshot): void {
+    self._localBindings = clone(snapshot._localBindings); self._remaining = snapshot._remaining;
+}
+
+fn fail(span: &Span, message: &string): ConstError { return new ConstError { message: message, span: clone(span) }; }
+fn noSpan(): Span { return new Span { start: 0, end: 0, line: 1, column: 1 }; }
+fn equalAscii(source: &Source, span: &Span, text: &string): bool {
+    if span.start < 0 || span.end < span.start || span.end > source.length() || span.end - span.start != text.length { return false; }
+    let i = 0;
+    while i < text.length {
+        match codeUnitAt(text, i) {
+            Ok(unit) => { if source.byteAt(span.start + i) != unit { return false; } },
+            Err(_) => { return false; },
+        }
+        i += 1;
+    }
+    return true;
+}
+fn spelling(source: &Source, span: &Span): Result<string, ConstError> {
+    if span.start < 0 || span.end < span.start || span.end > source.length() { return Err( fail(span, "invalid constant source span")); }
+    if span.end - span.start > 65536 { return Err( fail(span, "compile-time name exceeds the supported size budget")); }
+    let bytes: u8[] = []; let at = span.start;
+    while at < span.end { bytes.push(u8(source.byteAt(at))); at += 1; }
+    match fromUtf8(bytes) { Ok(value) => { return Ok(value); }, Err(_) => { return Err( fail(span, "constant source span is not valid UTF-8")); } }
+}
+fn number(negative: bool, magnitude: u128): ConstValue {
+    return ConstValue.Integer(new ConstInteger { negative: negative && magnitude != u128(0), magnitude: magnitude });
+}
+fn spend(self: &mut ConstEvaluator, depth: int, span: &Span): Result<bool, ConstError> {
+    if depth > 64 || self._remaining <= 0 { return Err( fail(span, "compile-time expression exceeds depth or work budget")); }
+    self._remaining = self._remaining - 1; return Ok(true);
+}
+struct TokenKey { start: int; end: int; }
+fn findLiteralToken(tokens: &Token[], key: &TokenKey): Token | null {
+    let low = 0; let high = tokens.length;
+    while low < high {
+        const mid = low + (high - low) / 2;
+        if tokens[mid].span.start < key.start { low = mid + 1; } else { high = mid; }
+    }
+    if low >= tokens.length || tokens[low].span.start != key.start || tokens[low].span.end != key.end { return null; }
+    return clone(tokens[low]);
+}
+fn literal(self: &ConstEvaluator, span: &Span): Result<ConstValue, ConstError> {
+    const key = new TokenKey { start: span.start, end: span.end };
+    match readWith(self._tokens, key, findLiteralToken) {
+        token: Token => {
+            match &token.kind {
+                TokenKind.Integer(value) => { return Ok(number(false, value)); },
+                TokenKind.String(value) => {
+                    if value.length > 65536 { return Err( fail(span, "compile-time string exceeds the supported size budget")); }
+                    return Ok(ConstValue.Text(clone(value)));
+                },
+                TokenKind.Identifier => {
+                    if equalAscii(self._source, span, "true") { return Ok(ConstValue.Boolean(true)); }
+                    if equalAscii(self._source, span, "false") { return Ok(ConstValue.Boolean(false)); }
+                    return Err( fail(span, "compile-time value expected"));
+                },
+                _ => { return Err( fail(span, "compile-time value expected")); },
+            }
+        },
+        null => { return Err( fail(span, "constant literal does not match a source token")); },
+    }
+}
+
+fn lookup(self: &mut ConstEvaluator, span: &Span): Result<ConstValue | null, ConstError> {
+    // Built-in type names cannot be constant parameters, even if a caller
+    // supplies a forged binding with the same spelling.
+    if isBuiltinType(self._source, span) { return Ok(null); }
+    const name = spelling(self._source, span)?; let index = self._localBindings.length - 1;
+    while index >= 0 {
+        spend(self, 0, span)?;
+        if self._localBindings[index].name == name {
+            match &self._localBindings[index].value {
+                ConstValue.Integer(item) => { return Ok(number(item.negative, item.magnitude)); },
+                ConstValue.Text(text) => { if text.length > 65536 { return Err( fail(span, "compile-time string exceeds the supported size budget")); } },
+                _ => {},
+            }
+            return Ok(clone(self._localBindings[index].value));
+        }
+        index -= 1;
+    }
+    index = self._bindings.length - 1;
+    while index >= 0 {
+        spend(self, 0, span)?;
+        if self._bindings[index].name == name {
+            match &self._bindings[index].value {
+                ConstValue.Integer(item) => { return Ok(number(item.negative, item.magnitude)); },
+                ConstValue.Text(text) => { if text.length > 65536 { return Err( fail(span, "compile-time string exceeds the supported size budget")); } },
+                _ => {},
+            }
+            return Ok(clone(self._bindings[index].value));
+        }
+        index -= 1;
+    }
+    return Ok(null);
+}
+
+// Reuse the token stream for all evaluations of one parsed type tree. The
+// caller owns the source, tree and bindings; their lifetimes are inferred.
+export fn ConstEvaluator.fromParts(source: &Source, types: &TypeNode[], constants: &ConstNode[], bindings: &ConstBinding[]): Result<Self, ConstError> {
+    let tokens: Token[] = [];
+    match tokenize(source) {
+        Ok(value) => { tokens = value; },
+        Err(error) => { return Err( new ConstError { message: error.message, span: clone(error.span) }); },
+    }
+    return Ok(new Self { _source: source, _types: types, _constants: constants, _tokens: share(tokens), _bindings: bindings, _localBindings: [], _remaining: 4096 });
+}
+// Re-lexing an expanded module must use the same configured syntax extension
+// as its parser. With the effect-free plain lexer the stream depends only on
+// the source, so declaration lowering, kind preparation and body checking
+// share one successful stream per module index of one immutable expanded
+// graph; a cached stream for a source of another length is an error. Any
+// other extension lexes again for every request. Retained tokens and source
+// units are bounded; beyond the bound the fresh stream is returned without
+// insertion.
+export struct ModuleTokenStreams { private _streams: Map<int, ModuleTokenStream>; private _tokens: int; private _units: int; }
+struct ModuleTokenStream { units: int; tokens: ConstTokenCache; }
+export fn ModuleTokenStreams.make(): Self => new Self { _streams: Map<int, ModuleTokenStream>.make(), _tokens: 0, _units: 0 };
+// A free function taking the source first lets an owner lend its streams
+// together with other fields, such as the graph that holds the source.
+export fn moduleTokens<Hook: LexExtension>(module: int, source: &Source, streams: &mut ModuleTokenStreams, hook: &mut Hook): Result<ConstTokenCache, ConstError> {
+    const plain = isType<PlainLexExtension>(hook);
+    if plain {
+        match streams._streams.get(module) {
+            cached: ModuleTokenStream => {
+                if cached.units != source.length() {
+                    return Err( new ConstError { message: "module token stream does not match its source", span: new Span { start: 0, end: 0, line: 1, column: 1 } });
+                }
+                return Ok(clone(cached.tokens));
+            },
+            null => {},
+        }
+    }
+    let tokens: Token[] = [];
+    match tokenizeWithExtension(source, hook) {
+        Ok(value) => { tokens = value; },
+        Err(error) => { return Err( new ConstError { message: error.message, span: clone(error.span) }); },
+    }
+    const count = tokens.length; const units = source.length(); const stream = new ConstTokenCache { _tokens: share(tokens) };
+    if plain && streams._streams.size() < 4096 && count <= 2097152 - streams._tokens && units <= 1048576 && units <= 33554432 - streams._units {
+        streams._streams.set(module, new ModuleTokenStream { units: units, tokens: clone(stream) }); streams._tokens += count; streams._units += units;
+    }
+    return Ok(stream);
+}
+export fn ConstEvaluator.fromCachedParts(source: &Source, types: &TypeNode[], constants: &ConstNode[],
+    bindings: &ConstBinding[], tokens: ConstTokenCache): Self => new Self { _source: source, _types: types,
+        _constants: constants, _tokens: clone(tokens._tokens), _bindings: bindings, _localBindings: [], _remaining: 4096 };
+export fn ConstEvaluator.make(source: &Source, tree: &TypeTree, bindings: &ConstBinding[]): Result<Self, ConstError> {
+    return ConstEvaluator.fromParts(source, tree.nodes, tree.constants, bindings);
+}
+export fn ConstEvaluator.forModule(source: &Source, module: &ModuleTree, bindings: &ConstBinding[]): Result<Self, ConstError> {
+    return ConstEvaluator.fromParts(source, module.types, module.constants, bindings);
+}
+export fn ConstEvaluator.forModuleTokens(source: &Source, module: &ModuleTree, bindings: &ConstBinding[], tokens: ConstTokenCache): Self =>
+    ConstEvaluator.fromCachedParts(source, module.types, module.constants, bindings, tokens);
+
+fn comparisonOperator(self: &ConstEvaluator, op: &Span): bool {
+    return equalAscii(self._source, op, "==") || equalAscii(self._source, op, "!=") ||
+        equalAscii(self._source, op, "<") || equalAscii(self._source, op, "<=") ||
+        equalAscii(self._source, op, ">") || equalAscii(self._source, op, ">=");
+}
+fn compare(self: &ConstEvaluator, op: &Span, order: int): bool {
+    if equalAscii(self._source, op, "==") { return order == 0; }
+    if equalAscii(self._source, op, "!=") { return order != 0; }
+    if equalAscii(self._source, op, "<") { return order < 0; }
+    if equalAscii(self._source, op, "<=") { return order <= 0; }
+    if equalAscii(self._source, op, ">") { return order > 0; }
+    return order >= 0;
+}
+fn orderIntegers(a: &ConstInteger, b: &ConstInteger): int {
+    if a.negative != b.negative { if a.negative { return -1; } return 1; }
+    if a.magnitude == b.magnitude { return 0; }
+    if a.negative { if a.magnitude > b.magnitude { return -1; } return 1; }
+    if a.magnitude < b.magnitude { return -1; } return 1;
+}
+fn addIntegers(span: &Span, a: &ConstInteger, b: &ConstInteger): Result<ConstValue, ConstError> {
+    const maximum: u128 = 340282366920938463463374607431768211455;
+    if a.negative == b.negative {
+        if a.magnitude > maximum - b.magnitude { return Err( fail(span, "integer overflow in compile-time expression")); }
+        return Ok(number(a.negative, a.magnitude + b.magnitude));
+    }
+    if a.magnitude >= b.magnitude { return Ok(number(a.negative, a.magnitude - b.magnitude)); }
+    return Ok(number(b.negative, b.magnitude - a.magnitude));
+}
+fn integers(self: &ConstEvaluator, op: &Span, span: &Span, a: &ConstInteger, b: &ConstInteger): Result<ConstValue, ConstError> {
+    if comparisonOperator(self, op) { return Ok(ConstValue.Boolean(compare(self, op, orderIntegers(a, b)))); }
+    if equalAscii(self._source, op, "+") { return addIntegers(span, a, b); }
+    if equalAscii(self._source, op, "-") {
+        const inverted = new ConstInteger { negative: !b.negative && b.magnitude != u128(0), magnitude: b.magnitude };
+        return addIntegers(span, a, inverted);
+    }
+    if equalAscii(self._source, op, "*") {
+        const maximum: u128 = 340282366920938463463374607431768211455;
+        if b.magnitude != u128(0) && a.magnitude > maximum / b.magnitude { return Err( fail(span, "integer overflow in compile-time expression")); }
+        return Ok(number(a.negative != b.negative, a.magnitude * b.magnitude));
+    }
+    if equalAscii(self._source, op, "/") || equalAscii(self._source, op, "%") {
+        if b.magnitude == u128(0) { return Err( fail(span, "division by zero in compile-time expression")); }
+        if equalAscii(self._source, op, "/") { return Ok(number(a.negative != b.negative, a.magnitude / b.magnitude)); }
+        return Ok(number(a.negative, a.magnitude % b.magnitude));
+    }
+    return Err( fail(span, "unsupported compile-time integer operator"));
+}
+fn booleans(self: &ConstEvaluator, op: &Span, span: &Span, a: bool, b: bool): Result<ConstValue, ConstError> {
+    if equalAscii(self._source, op, "&&") { return Ok(ConstValue.Boolean(a && b)); }
+    if equalAscii(self._source, op, "||") { return Ok(ConstValue.Boolean(a || b)); }
+    if equalAscii(self._source, op, "==") { return Ok(ConstValue.Boolean(a == b)); }
+    if equalAscii(self._source, op, "!=") { return Ok(ConstValue.Boolean(a != b)); }
+    return Err( fail(span, "unsupported compile-time boolean operator"));
+}
+fn texts(self: &ConstEvaluator, op: &Span, span: &Span, a: &string, b: &string): Result<ConstValue, ConstError> {
+    if equalAscii(self._source, op, "+") {
+        if a.length > 65536 - b.length { return Err( fail(span, "compile-time string exceeds the supported size budget")); }
+        return Ok(ConstValue.Text(a + b));
+    }
+    if comparisonOperator(self, op) {
+        let order = 0; if a < b { order = -1; } else if a > b { order = 1; }
+        return Ok(ConstValue.Boolean(compare(self, op, order)));
+    }
+    return Err( fail(span, "unsupported compile-time string operator"));
+}
+fn binary(self: &ConstEvaluator, op: &Span, span: &Span, left: &ConstValue, right: &ConstValue): Result<ConstValue, ConstError> {
+    match &left {
+        ConstValue.Integer(a) => {
+            match &right { ConstValue.Integer(b) => { return integers(self, op, span, a, b); }, _ => {} }
+        },
+        ConstValue.Boolean(a) => {
+            match &right { ConstValue.Boolean(b) => { return booleans(self, op, span, a, b); }, _ => {} }
+        },
+        ConstValue.Text(a) => {
+            match &right { ConstValue.Text(b) => { return texts(self, op, span, a, b); }, _ => {} }
+        },
+    }
+    return Err( fail(span, "compile-time operands have incompatible types"));
+}
+
+fn unary(self: &mut ConstEvaluator, op: &Span, span: &Span, operand: int, depth: int): Result<ConstValue | null, ConstError> {
+    const evaluated = evaluateConstant(self, operand, depth + 1)?;
+    match evaluated {
+        null => { return Ok(null); },
+        value: ConstValue => {
+            match &value {
+                ConstValue.Integer(item) => {
+                    if equalAscii(self._source, op, "+") { return Ok(number(item.negative, item.magnitude)); }
+                    if equalAscii(self._source, op, "-") { return Ok(number(!item.negative, item.magnitude)); }
+                },
+                ConstValue.Boolean(item) => {
+                    if equalAscii(self._source, op, "!") { return Ok(ConstValue.Boolean(!item)); }
+                },
+                _ => {},
+            }
+        },
+    }
+    return Err( fail(span, "invalid operand for compile-time unary operator"));
+}
+fn evaluateBinary(self: &mut ConstEvaluator, operator: &Span, leftRoot: int, rightRoot: int, span: &Span, depth: int): Result<ConstValue | null, ConstError> {
+    const left = evaluateConstant(self, leftRoot, depth + 1)?;
+    if equalAscii(self._source, operator, "&&") || equalAscii(self._source, operator, "||") {
+        match &left {
+            null => { return Ok(null); },
+            value: ConstValue => {
+                match &value {
+                    ConstValue.Boolean(item) => {
+                        if equalAscii(self._source, operator, "&&") && !item { return Ok(ConstValue.Boolean(false)); }
+                        if equalAscii(self._source, operator, "||") && item { return Ok(ConstValue.Boolean(true)); }
+                    },
+                    _ => {},
+                }
+            },
+        }
+    }
+    const right = evaluateConstant(self, rightRoot, depth + 1)?;
+    match left {
+        null => { return Ok(null); },
+        a: ConstValue => {
+            match right {
+                null => { return Ok(null); },
+                b: ConstValue => { return Ok(binary(self, operator, span, a, b)?); },
+            }
+        },
+    }
+}
+fn choose(self: &mut ConstEvaluator, condition: &ConstValue | null, positive: int, negative: int, span: &Span, depth: int): Result<ConstValue | null, ConstError> {
+    match &condition {
+        null => { return Ok(null); },
+        value: ConstValue => {
+            match &value {
+                ConstValue.Boolean(item) => { if item { return evaluateType(self, positive, depth + 1); } return evaluateType(self, negative, depth + 1); },
+                _ => { return Err( fail(span, "compile-time conditional requires a boolean condition")); },
+            }
+        },
+    }
+}
+fn evaluateConstant(self: &mut ConstEvaluator, index: int, depth: int): Result<ConstValue | null, ConstError> {
+    if index < 0 || index >= self._constants.length { return Err( fail(noSpan(), "invalid compile-time expression index")); }
+    // Extract only the operands needed below. Recursive evaluation mutates the
+    // work budget, so keep no borrow into the immutable AST across that call.
+    const span = clone(self._constants[index].span);
+    let kind = 0; let first = -1; let second = -1; let third = -1;
+    let valueSpan = noSpan(); let operator = noSpan();
+    match &self._constants[index].kind {
+        ConstKind.Name(value) => { kind = 1; valueSpan = clone(value); },
+        ConstKind.Literal(value) => { kind = 2; valueSpan = clone(value); },
+        ConstKind.Unary(value) => { kind = 3; operator = clone(value.operator); first = value.operand; },
+        ConstKind.Binary(value) => { kind = 4; operator = clone(value.operator); first = value.left; second = value.right; },
+        ConstKind.Group(value) => { kind = 5; first = value; },
+        ConstKind.EmbeddedType(value) => { kind = 6; first = value; },
+        ConstKind.Conditional(value) => { kind = 7; first = value.condition; second = value.positive; third = value.negative; },
+    }
+    spend(self, depth, span)?;
+    if kind == 1 { return lookup(self, valueSpan); }
+    if kind == 2 { return Ok(literal(self, valueSpan)?); }
+    if kind == 3 { return unary(self, operator, span, first, depth); }
+    if kind == 4 { return evaluateBinary(self, operator, first, second, span, depth); }
+    if kind == 5 { return evaluateConstant(self, first, depth + 1); }
+    if kind == 6 { return evaluateType(self, first, depth + 1); }
+    if kind == 7 {
+        const condition = evaluateConstant(self, first, depth + 1)?;
+        return choose(self, condition, second, third, span, depth);
+    }
+    return Err( fail(span, "invalid compile-time expression kind"));
+}
+fn evaluateType(self: &mut ConstEvaluator, index: int, depth: int): Result<ConstValue | null, ConstError> {
+    if index < 0 || index >= self._types.length { return Err( fail(noSpan(), "invalid compile-time type index")); }
+    const span = clone(self._types[index].span); spend(self, depth, span)?;
+    let kind = 0; let inner = -1; let conditionRoot = -1; let positive = -1; let negative = -1;
+    match &self._types[index].kind {
+        TypeKind.Literal(_) => { kind = 1; },
+        TypeKind.Named(_) => { kind = 2; },
+        TypeKind.Constant(value) => { kind = 3; inner = value; },
+        TypeKind.Group(value) => { kind = 4; inner = value; },
+        TypeKind.Conditional(value) => { kind = 5; conditionRoot = value.condition; positive = value.positive; negative = value.negative; },
+        _ => {},
+    }
+    if kind == 1 { return Ok(literal(self, span)?); }
+    if kind == 2 { return lookup(self, span); }
+    if kind == 3 { return evaluateConstant(self, inner, depth + 1); }
+    if kind == 4 { return evaluateType(self, inner, depth + 1); }
+    if kind == 5 {
+        const condition = evaluateType(self, conditionRoot, depth + 1)?;
+        return choose(self, condition, positive, negative, span, depth);
+    }
+    // Type-level operations, constructors and opaque syntax need the future
+    // resolver/checker. Never turn an unresolved type into a guessed value.
+    return Ok(null);
+}
+
+export fn ConstEvaluator.evaluate(self: &mut Self, root: int): Result<ConstValue | null, ConstError> {
+    self._remaining = 4096; return evaluateConstant(self, root, 0);
+}
+// Temporarily overlay enum members or another lexical constant scope without
+// retokenizing the source. Restore the previous overlay even on an error.
+export fn ConstEvaluator.evaluateWithBindings(self: &mut Self, root: int, bindings: &ConstBinding[]): Result<ConstValue | null, ConstError> {
+    const previous = clone(self._localBindings); self._localBindings = clone(bindings);
+    const result = self.evaluate(root); self._localBindings = previous; return result;
+}
+export fn ConstEvaluator.evaluateType(self: &mut Self, root: int): Result<ConstValue | null, ConstError> {
+    self._remaining = 4096; return evaluateType(self, root, 0);
+}
+export fn ConstEvaluator.arrayLength(self: &mut Self, root: int): Result<int | null, ConstError> {
+    if root < 0 || root >= self._types.length { return Err( fail(noSpan(), "invalid array type index")); }
+    const span = clone(self._types[root].span); let length: int | null = null; let isArray = false;
+    match &self._types[root].kind {
+        TypeKind.Array(value) => { isArray = true; length = value.sizeRoot; },
+        _ => {},
+    }
+    if !isArray { return Err( fail(span, "fixed array length is not specified")); }
+    match length {
+        root: int => {
+            const result = self.evaluate(root)?;
+            match result {
+                null => { return Ok(null); },
+                value: ConstValue => {
+                    match &value {
+                        ConstValue.Integer(item) => {
+                            if item.negative { return Err( fail(span, "fixed array length must be a nonnegative integer")); }
+                            if item.magnitude > u128(2147483647) { return Err( fail(span, "fixed array length exceeds int range")); }
+                            return Ok(int(item.magnitude));
+                        },
+                        _ => { return Err( fail(span, "fixed array length must be an integer compile-time value")); },
+                    }
+                },
+            }
+        },
+        null => { return Err( fail(span, "fixed array length is not specified")); },
+    }
+}

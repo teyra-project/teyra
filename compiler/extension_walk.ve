@@ -1,0 +1,327 @@
+// Walk reachable source expressions in lexical order and dispatch optional
+// syntax extensions. Ordinary expression and item macros remain the job of
+// the main macro expander; this pass reports the first such call to its driver.
+import { Map } from "std/maps";
+import { Span } from "./source";
+import { ModuleGraph } from "./modules";
+import { ModuleItemKind, ExprKind, StmtKind, Pattern, PatternKind } from "./ast";
+import { ExtensionRegistry } from "./extension_registry";
+import { MacroRegionKind, MacroRegion } from "./macro_scope_api";
+import { MacroBindingResolver, SyntaxExtensionHost, ExpansionIds, ModuleMacroState, ExtensionFailure, tryExpandExtension } from "./extension_expansion";
+import { MacroSourceMap } from "./macro_source_map";
+import { resumeDeferredExtension } from "./macro_extension_resume";
+import { GeneratedBindingReceiver } from "./macro_generated_bindings";
+import { MaterializedSyntax } from "./syntax_materialize";
+import { ExtensionFragmentOutput } from "./extension_expansion";
+import { DeferredTemplateContext } from "./macro_deferred";
+import { clone } from "std/memory";
+
+// A region is identified by its owning item, expression, or statement index;
+// arm distinguishes match arms. Implementations must return a stable scope
+// registered with both the resolver and the extension host. Caller fragments
+// restore their captured scope before entering any nested region.
+export interface MacroScopeProvider {
+    region(self: &mut Self, graph: &ModuleGraph, module: int, region: &MacroRegion, parent: int): Result<int, string>;
+}
+export enum PendingMacroKind { Expression, Item }
+export struct PendingMacro { kind: PendingMacroKind; reference: int; scope: int; level: int; depth: int; span: Span; }
+export struct ModuleExpansionProgress { expanded: int; pending: PendingMacro | null; }
+
+enum WorkKind { Item(int), Expression(int), Statement(int) }
+struct Work { kind: WorkKind; scope: int; depth: int; level: int; }
+fn fallback(): Span => new Span { start: 0, end: 0, line: 1, column: 1 };
+fn problem(file: &string, message: &string, span: &Span): ExtensionFailure =>
+    new ExtensionFailure { file: file, message: message, span: clone(span), definitionFile: null, definitionSpan: null };
+fn registerBindings<Host: GeneratedBindingReceiver>(host: &mut Host, graph: &ModuleGraph, state: &ModuleMacroState,
+    registered: &mut int, span: &Span): Result<bool, ExtensionFailure> {
+    const values = state.generatedBindings();
+    if registered < 0 || registered > values.length { return Err( problem("<project>", "generated binding history changed", span)); }
+    while registered < values.length {
+        const binding = clone(values[registered]);
+        match host.registerGeneratedBinding(graph, binding) {
+            Ok(_) => {}, Err(message) => { return Err( problem(graph.modules[binding.module].path, message, span)); },
+        }
+        registered += 1;
+    }
+    return Ok(true);
+}
+fn add(work: &mut Work[], kind: &move WorkKind, scope: int, depth: int, level: int): bool {
+    if work.length >= 4194304 { return false; }
+    work.pushMove(new Work { kind: kind, scope: scope, depth: depth, level: level }); return true;
+}
+fn expressions(work: &mut Work[], values: &int[], scope: int, depth: int, level: int): bool {
+    if values.length > 4194304 - work.length { return false; }
+    let index = values.length - 1;
+    while index >= 0 { add(work, WorkKind.Expression(values[index]), scope, depth, level); index -= 1; } return true;
+}
+fn statements(work: &mut Work[], values: &int[], scope: int, depth: int, level: int): bool {
+    if values.length > 4194304 - work.length { return false; }
+    let index = values.length - 1;
+    while index >= 0 { add(work, WorkKind.Statement(values[index]), scope, depth, level); index -= 1; } return true;
+}
+fn pattern(work: &mut Work[], value: &Pattern, scope: int, depth: int, level: int): bool {
+    match &value.kind {
+        PatternKind.Value(expression) => { return add(work, WorkKind.Expression(expression), scope, depth, level); },
+        PatternKind.Range(range) => {
+            if work.length > 4194302 { return false; }
+            add(work, WorkKind.Expression(range.end), scope, depth, level);
+            add(work, WorkKind.Expression(range.start), scope, depth, level); return true;
+        },
+        _ => { return true; },
+    }
+}
+fn scope<Provider: MacroScopeProvider, Resolver: MacroBindingResolver, Host: SyntaxExtensionHost>(provider: &mut Provider,
+    resolver: &mut Resolver, host: &mut Host, graph: &ModuleGraph, module: int, parent: int,
+    kind: MacroRegionKind, owner: int, arm: int, span: &Span): Result<int, ExtensionFailure> {
+    const value = new MacroRegion { kind: kind, owner: owner, arm: arm };
+    match provider.region(graph, module, value, parent) {
+        Err(message) => { return Err( problem(graph.modules[module].path, message, span)); },
+        Ok(result) => {
+            if result < 0 { return Err( problem(graph.modules[module].path, "invalid macro lexical scope", span)); }
+            match resolver.registerMacroScope(module, result) {
+                Err(message) => { return Err( problem(graph.modules[module].path, message, span)); }, Ok(_) => {},
+            }
+            match host.registerSyntaxScope(graph, module, result, parent, value) {
+                Err(message) => { return Err( problem(graph.modules[module].path, message, span)); }, Ok(_) => {},
+            }
+            return Ok(result);
+        },
+    }
+}
+
+// The caller must first select conditional declarations and expand item macros
+// enough to construct name bindings. A returned pending call is not visited or
+// expanded by this pass. After the ordinary expander replaces it, the caller
+// records pending.level + 1 with state.noteLevel and restarts this pass with
+// the same module state and expansion identities. Like the existing expander, changes made before an error are retained.
+export fn expandModuleExtensions<Resolver: MacroBindingResolver, Host: SyntaxExtensionHost & GeneratedBindingReceiver, Provider: MacroScopeProvider>(
+    graph: &mut ModuleGraph, registry: &ExtensionRegistry, resolver: &mut Resolver, host: &mut Host,
+    scopes: &mut Provider, sources: &mut MacroSourceMap, module: int, moduleScope: int, ids: &mut ExpansionIds, state: &mut ModuleMacroState, registered: &mut int
+): Result<ModuleExpansionProgress, ExtensionFailure> {
+    if module < 0 || module >= graph.modules.length { return Err( problem("<project>", "invalid extension module", fallback())); }
+    const file = graph.modules[module].path;
+    if moduleScope < 0 { return Err( problem(file, "invalid module lexical scope", fallback())); }
+    if !state.belongsTo(module) || !registry.isSealed() { return Err( problem(file, "invalid macro state or unsealed extension registry", fallback())); }
+    let pending: Work[] = []; let index = graph.modules[module].syntax.items.length - 1;
+    if index >= 4194304 { return Err( problem(file, "macro traversal exceeds its work budget", fallback())); }
+    while index >= 0 { add(pending, WorkKind.Item(index), moduleScope, 0, 0); index -= 1; }
+    let seenExpressions = Map<int, int>.make(); let seenStatements = Map<int, int>.make();
+    let expanded = 0; let steps = 0;
+    while pending.length > 0 {
+        const current = clone(pending[pending.length - 1]); pending.pop(); steps += 1;
+        if steps > 4194304 { return Err( problem(file, "macro traversal exceeds its work budget", fallback())); }
+        if current.depth > 128 { return Err( problem(file, "macro traversal exceeds expression depth 128", fallback())); }
+        const depth = current.depth + 1; let ok = true; let level = current.level;
+        match clone(current.kind) {
+            WorkKind.Item(itemIndex) => {
+                if itemIndex < 0 || itemIndex >= graph.modules[module].syntax.items.length { return Err( problem(file, "invalid module item reference", fallback())); }
+                const item = clone(graph.modules[module].syntax.items[itemIndex]);
+                match &item.kind {
+                    ModuleItemKind.Function(function) => {
+                        const inner = scope(scopes, resolver, host, graph, module, current.scope, MacroRegionKind.Function(), itemIndex, 0, item.span)?;
+                        ok = statements(pending, function.body, inner, depth, level);
+                        match function.expressionBody {
+                            body: int => { ok = add(pending, WorkKind.Expression(body), inner, depth, level) && ok; }, null => {},
+                        }
+                    },
+                    ModuleItemKind.Structure(record) => {
+                        let field = record.fields.length - 1;
+                        while field >= 0 {
+                            match record.fields[field].defaultValue {
+                                value: int => { ok = add(pending, WorkKind.Expression(value), current.scope, depth, level) && ok; }, null => {},
+                            }
+                            field -= 1;
+                        }
+                    },
+                    ModuleItemKind.MacroCall(call) => {
+                        if call < 0 || call >= graph.modules[module].syntax.expressions.length { return Err( problem(file, "invalid item macro reference", item.span)); }
+                        match state.noteLevel(call, level) {
+                            Ok(value) => { level = value; }, Err(message) => { return Err( problem(file, message, item.span)); },
+                        }
+                        return Ok(new ModuleExpansionProgress { expanded: expanded, pending: new PendingMacro {
+                            kind: PendingMacroKind.Item(), reference: call, scope: current.scope, level: level, depth: current.depth, span: clone(item.span) } });
+                    },
+                    _ => {},
+                }
+            },
+            WorkKind.Expression(expression) => {
+                if expression < 0 || expression >= graph.modules[module].syntax.expressions.length { return Err( problem(file, "invalid expression reference", fallback())); }
+                let lexicalScope = current.scope;
+                match state.fragmentScope(expression) {
+                    Err(message) => { return Err( problem(file, message, graph.modules[module].syntax.expressions[expression].span)); },
+                    Ok(found) => { match found { value: int => { lexicalScope = value; }, null => {} } },
+                }
+                const node = clone(graph.modules[module].syntax.expressions[expression]);
+                match state.noteExpressionScope(expression, lexicalScope) {
+                    Ok(_) => {}, Err(message) => { return Err( problem(file, message, node.span)); },
+                }
+                match state.noteLevel(expression, level) {
+                    Err(message) => { return Err( problem(file, message, node.span)); }, Ok(value) => { level = value; },
+                }
+                match &node.kind {
+                    ExprKind.MacroCall(_) => {
+                        let changed = false;
+                        match tryExpandExtension(graph, registry, resolver, host, module, expression, lexicalScope, level, ids, state) {
+                            Err(error) => { return Err( error); }, Ok(value) => { changed = value; },
+                        }
+                        if changed {
+                            resumeDeferredExtension(graph, sources, state, module, expression)?;
+                            registerBindings(host, graph, state, registered, node.span)?;
+                            expanded += 1;
+                            match state.noteLevel(expression, level + 1) {
+                                Err(message) => { return Err( problem(file, message, node.span)); }, Ok(_) => {},
+                            }
+                            ok = add(pending, WorkKind.Expression(expression), lexicalScope, current.depth, level + 1);
+                        } else {
+                            return Ok(new ModuleExpansionProgress { expanded: expanded, pending: new PendingMacro {
+                                kind: PendingMacroKind.Expression(), reference: expression, scope: lexicalScope, level: level, depth: current.depth, span: clone(node.span) } });
+                        }
+                    },
+                    ExprKind.ExtensionFragment(fragment) => {
+                        match state.reserveExtensionFragment(fragment.input, level) {
+                            Ok(_) => {}, Err(diagnostic) => { return Err( problem(file, diagnostic.message, diagnostic.span)); },
+                        }
+                        let expansion: u64 = 0;
+                        match ids.take() { Ok(value) => { expansion = value; }, Err(message) => { return Err( problem(file, message, node.span)); } }
+                        let materialized: ExtensionFragmentOutput | null = null;
+                        const template = state.deferredTemplate(expression);
+                        match host.expandFragment(fragment.adapter, graph.modules[module].source, fragment.input, lexicalScope,
+                            expansion, graph, module, clone(template), state.names(), state.fragments()) {
+                            Ok(value) => { materialized = value; }, Err(error) => { return Err( problem(file, error.message, error.span)); },
+                        }
+                        match materialized {
+                            null => { return Err( problem(file, "syntax extension returned no fragment expression", node.span)); },
+                            output: ExtensionFragmentOutput => {
+                                match output.syntax.validateContext(lexicalScope, output.definitionScope, expansion) {
+                                    Err(error) => { return Err( problem(file, error.message, error.span)); },
+                                    Ok(_) => {},
+                                }
+                                match template {
+                                    context: DeferredTemplateContext => {
+                                        match state.installDeferredExtensionFragment(graph, module, expression, output.syntax, context, lexicalScope, node.span) {
+                                            Ok(_) => {}, Err(error) => { return Err( problem(file, error.message, error.span)); },
+                                        }
+                                    },
+                                    null => {
+                                        match state.installExtensionFragment(graph, module, expression, output.syntax, node.span) {
+                                            Ok(_) => {}, Err(error) => { return Err( problem(file, error.message, error.span)); },
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                        resumeDeferredExtension(graph, sources, state, module, expression)?;
+                        expanded += 1;
+                        match state.noteLevel(expression, level + 1) { Ok(_) => {}, Err(message) => { return Err( problem(file, message, node.span)); } }
+                        ok = add(pending, WorkKind.Expression(expression), lexicalScope, current.depth, level + 1);
+                    },
+                    _ => {
+                        if seenExpressions.has(expression) { return Err( problem(file, "shared or cyclic expression during macro traversal", node.span)); }
+                        seenExpressions.set(expression, 1);
+                        match &node.kind {
+                            ExprKind.Integer(_) => {}, ExprKind.Float(_) => {}, ExprKind.String(_) => {}, ExprKind.Boolean(_) => {}, ExprKind.Null => {}, ExprKind.Name(_) => {},
+                            ExprKind.ExtensionFragment(_) => { panic("extension fragment bypassed its materialization branch"); },
+                            ExprKind.Unary(inner) => { ok = add(pending, WorkKind.Expression(inner.operand), lexicalScope, depth, level); },
+                            ExprKind.Binary(inner) => {
+                                ok = add(pending, WorkKind.Expression(inner.right), lexicalScope, depth, level) && ok;
+                                ok = add(pending, WorkKind.Expression(inner.left), lexicalScope, depth, level) && ok;
+                            },
+                            ExprKind.Generic(inner) => { ok = add(pending, WorkKind.Expression(inner.base), lexicalScope, depth, level); },
+                            ExprKind.Call(inner) => {
+                                ok = expressions(pending, inner.arguments, lexicalScope, depth, level);
+                                ok = add(pending, WorkKind.Expression(inner.callee), lexicalScope, depth, level) && ok;
+                            },
+                            ExprKind.Index(inner) => {
+                                ok = add(pending, WorkKind.Expression(inner.index), lexicalScope, depth, level) && ok;
+                                ok = add(pending, WorkKind.Expression(inner.value), lexicalScope, depth, level) && ok;
+                            },
+                            ExprKind.Member(inner) => { ok = add(pending, WorkKind.Expression(inner.value), lexicalScope, depth, level); },
+                            ExprKind.Array(values) => { ok = expressions(pending, values, lexicalScope, depth, level); },
+                            ExprKind.Tuple(values) => { ok = expressions(pending, values, lexicalScope, depth, level); },
+                            ExprKind.Record(record) => {
+                                let field = record.fields.length - 1;
+                                while field >= 0 { ok = add(pending, WorkKind.Expression(record.fields[field].value), lexicalScope, depth, level) && ok; field -= 1; }
+                            },
+                            ExprKind.Try(inner) => { ok = add(pending, WorkKind.Expression(inner), lexicalScope, depth, level); },
+                            ExprKind.Result(inner) => { ok = add(pending, WorkKind.Expression(inner.value), lexicalScope, depth, level); },
+                            ExprKind.Lambda(lambda) => {
+                                const inner = scope(scopes, resolver, host, graph, module, lexicalScope, MacroRegionKind.Lambda(), expression, 0, node.span)?;
+                                ok = statements(pending, lambda.body, inner, depth, level);
+                                match lambda.expressionBody { body: int => { ok = add(pending, WorkKind.Expression(body), inner, depth, level) && ok; }, null => {} }
+                            },
+                            ExprKind.Match(value) => {
+                                let arm = value.arms.length - 1;
+                                while arm >= 0 {
+                                    const inner = scope(scopes, resolver, host, graph, module, lexicalScope, MacroRegionKind.ExpressionArm(), expression, arm, node.span)?;
+                                    ok = add(pending, WorkKind.Expression(value.arms[arm].value), inner, depth, level) && ok;
+                                    ok = pattern(pending, value.arms[arm].pattern, lexicalScope, depth, level) && ok; arm -= 1;
+                                }
+                                ok = add(pending, WorkKind.Expression(value.value), lexicalScope, depth, level) && ok;
+                            },
+                            ExprKind.MacroCall(_) => { panic("macro changed during traversal"); },
+                            ExprKind.TypeFragment(_) => { return Err( problem(file, "unexpanded type fragment", node.span)); },
+                            ExprKind.IdentifierFragment(_) => { return Err( problem(file, "unexpanded identifier fragment", node.span)); },
+                            ExprKind.SpreadFragment(_) => { return Err( problem(file, "unexpanded spread fragment", node.span)); },
+                        }
+                    },
+                }
+            },
+            WorkKind.Statement(statement) => {
+                if statement < 0 || statement >= graph.modules[module].syntax.statements.length { return Err( problem(file, "invalid statement reference", fallback())); }
+                const node = clone(graph.modules[module].syntax.statements[statement]);
+                if seenStatements.has(statement) { return Err( problem(file, "shared or cyclic statement during macro traversal", node.span)); }
+                seenStatements.set(statement, 1);
+                match &node.kind {
+                    StmtKind.Declare(inner) => { ok = add(pending, WorkKind.Expression(inner.value), current.scope, depth, level); },
+                    StmtKind.Assign(inner) => {
+                        ok = add(pending, WorkKind.Expression(inner.value), current.scope, depth, level) && ok;
+                        ok = add(pending, WorkKind.Expression(inner.target), current.scope, depth, level) && ok;
+                    },
+                    StmtKind.Expression(inner) => { ok = add(pending, WorkKind.Expression(inner), current.scope, depth, level); },
+                    StmtKind.Return(inner) => { match inner { value: int => { ok = add(pending, WorkKind.Expression(value), current.scope, depth, level); }, null => {} } },
+                    StmtKind.Break => {}, StmtKind.Continue => {},
+                    StmtKind.If(inner) => {
+                        const thenScope = scope(scopes, resolver, host, graph, module, current.scope, MacroRegionKind.Then(), statement, 0, node.span)?;
+                        const elseScope = scope(scopes, resolver, host, graph, module, current.scope, MacroRegionKind.Else(), statement, 0, node.span)?;
+                        ok = statements(pending, inner.elseBody, elseScope, depth, level);
+                        ok = statements(pending, inner.thenBody, thenScope, depth, level) && ok;
+                        ok = add(pending, WorkKind.Expression(inner.condition), current.scope, depth, level) && ok;
+                    },
+                    StmtKind.While(inner) => {
+                        const bodyScope = scope(scopes, resolver, host, graph, module, current.scope, MacroRegionKind.WhileBody(), statement, 0, node.span)?;
+                        ok = statements(pending, inner.body, bodyScope, depth, level);
+                        ok = add(pending, WorkKind.Expression(inner.condition), current.scope, depth, level) && ok;
+                    },
+                    StmtKind.For(inner) => {
+                        const loopScope = scope(scopes, resolver, host, graph, module, current.scope, MacroRegionKind.ForLoop(), statement, 0, node.span)?;
+                        const bodyScope = scope(scopes, resolver, host, graph, module, loopScope, MacroRegionKind.ForBody(), statement, 0, node.span)?;
+                        match inner.step { value: int => { ok = add(pending, WorkKind.Statement(value), loopScope, depth, level) && ok; }, null => {} }
+                        ok = statements(pending, inner.body, bodyScope, depth, level) && ok;
+                        match inner.condition { value: int => { ok = add(pending, WorkKind.Expression(value), loopScope, depth, level) && ok; }, null => {} }
+                        match inner.initializer { value: int => { ok = add(pending, WorkKind.Statement(value), loopScope, depth, level) && ok; }, null => {} }
+                    },
+                    StmtKind.Deferred(inner) => {
+                        const bodyScope = scope(scopes, resolver, host, graph, module, current.scope, MacroRegionKind.DeferredBody(), statement, 0, node.span)?;
+                        ok = statements(pending, inner.body, bodyScope, depth, level);
+                        match inner.call { value: int => { ok = add(pending, WorkKind.Expression(value), bodyScope, depth, level) && ok; }, null => {} }
+                    },
+                    StmtKind.Match(inner) => {
+                        let arm = inner.arms.length - 1;
+                        while arm >= 0 {
+                            const armScope = scope(scopes, resolver, host, graph, module, current.scope, MacroRegionKind.StatementArm(), statement, arm, node.span)?;
+                            ok = statements(pending, inner.arms[arm].body, armScope, depth, level) && ok;
+                            ok = pattern(pending, inner.arms[arm].pattern, current.scope, depth, level) && ok; arm -= 1;
+                        }
+                        ok = add(pending, WorkKind.Expression(inner.value), current.scope, depth, level) && ok;
+                    },
+                    StmtKind.Block(inner) => {
+                        const bodyScope = scope(scopes, resolver, host, graph, module, current.scope, MacroRegionKind.Block(), statement, 0, node.span)?;
+                        ok = statements(pending, inner, bodyScope, depth, level);
+                    },
+                }
+            },
+        }
+        if !ok { return Err( problem(file, "macro traversal exceeds its work budget", fallback())); }
+    }
+    return Ok(new ModuleExpansionProgress { expanded: expanded, pending: null });
+}

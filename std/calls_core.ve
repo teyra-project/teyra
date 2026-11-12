@@ -1,0 +1,269 @@
+// Application-level call model. Platform and media adapters exchange typed
+// events/commands; this module does not pretend to perform those operations.
+import {Owner,Scope,Store,Event,store,event,scoped,getOwner} from "std/reactivity";
+import {clone} from "std/memory";
+
+const _MAX_ACTIVE_CALLS:int=64;
+const _MAX_RECORDS:int=320;
+const _MAX_SEEN_EVENTS:int=256;
+const _MAX_QUEUED_COMMANDS:int=1024;
+const _DEDUP_WINDOW_MS:u64=120000;
+const _TOMBSTONE_WINDOW_MS:u64=120000;
+
+export enum CallDirection {Incoming,Outgoing}
+export enum CallStatus {Ringing,Connecting,Active,Held,Ended,Declined,Expired,Failed}
+export enum CallEventSource {Signaling,System,Media,Timer}
+export enum CallEventKind {IncomingInvite,OutgoingStart,Answer,Decline,End,Hold,Resume,Mute,Unmute,MediaConnected,MediaFailed,RemoteEnded,InviteExpired}
+export enum CallCommandKind {ReportIncoming,StartSignaling,AnswerSignal,DeclineSignal,HangupSignal,CloseMedia,ReportConnected,ReportEnded,ReportFailed,SetMuted(bool),SetHeld(bool)}
+
+export struct CallEvent {
+    eventId:string;
+    callId:string;
+    source:CallEventSource;
+    kind:CallEventKind;
+    expiresAtMs:u64;
+}
+export struct CallRecord {
+    id:string;
+    direction:CallDirection;
+    status:CallStatus;
+    muted:bool;
+    createdAtMs:u64;
+    invitationExpiresAtMs:u64;
+    failure:string|null;
+}
+export struct CallCommand {
+    callId:string;
+    causeEventId:string;
+    batchIndex:int;
+    kind:CallCommandKind;
+}
+export struct CallBook {
+    calls:CallRecord[];
+    closed:bool;
+    private _seen:_SeenCallEvent[];
+}
+struct _SeenCallEvent {id:string;acceptedAtMs:u64;}
+struct _DeliveryQueue {pending:CallCommand[];cursor:int;draining:bool;}
+
+export struct CallController {
+    private _book:Store<CallBook>;
+    private _commands:Event<CallCommand>;
+    private _delivery:Store<_DeliveryQueue>;
+}
+
+fn _emptyBook():CallBook=>new CallBook{calls:[],closed:false,_seen:[]};
+fn _terminal(status:CallStatus):bool=>status==CallStatus.Ended||status==CallStatus.Declined||status==CallStatus.Expired||status==CallStatus.Failed;
+fn _findCall(book:&CallBook,id:&string):int{
+    let i=0;while i<book.calls.length{if book.calls[i].id==id{return i;}i+=1;}return -1;
+}
+fn _activeCalls(book:&CallBook):int{
+    let count=0;let i=0;while i<book.calls.length{if !_terminal(book.calls[i].status){count+=1;}i+=1;}return count;
+}
+fn _seenEvent(book:&CallBook,id:&string,now:u64):bool{
+    let i=0;while i<book._seen.length{
+        if book._seen[i].id==id&&now>=book._seen[i].acceptedAtMs&&now-book._seen[i].acceptedAtMs<=_DEDUP_WINDOW_MS{return true;}
+        i+=1;
+    }return false;
+}
+fn _prune(book:&mut CallBook,now:u64):bool{
+    let changed=false;let i=0;
+    while i<book._seen.length{
+        const seen=clone(book._seen[i]);
+        if now>=seen.acceptedAtMs&&now-seen.acceptedAtMs>_DEDUP_WINDOW_MS{book._seen.splice(i,1);changed=true;}else{i+=1;}
+    }
+    i=0;
+    while i<book.calls.length{
+        const call=clone(book.calls[i]);
+        if _terminal(call.status)&&now>=call.invitationExpiresAtMs&&now-call.invitationExpiresAtMs>_TOMBSTONE_WINDOW_MS{book.calls.splice(i,1);changed=true;}else{i+=1;}
+    }
+    return changed;
+}
+fn _expectedSource(kind:CallEventKind):CallEventSource{
+    match kind{
+        CallEventKind.IncomingInvite=>{return CallEventSource.Signaling;},
+        CallEventKind.OutgoingStart=>{return CallEventSource.Signaling;},
+        CallEventKind.Answer=>{return CallEventSource.System;},
+        CallEventKind.Decline=>{return CallEventSource.System;},
+        CallEventKind.End=>{return CallEventSource.System;},
+        CallEventKind.Hold=>{return CallEventSource.System;},
+        CallEventKind.Resume=>{return CallEventSource.System;},
+        CallEventKind.Mute=>{return CallEventSource.System;},
+        CallEventKind.Unmute=>{return CallEventSource.System;},
+        CallEventKind.MediaConnected=>{return CallEventSource.Media;},
+        CallEventKind.MediaFailed=>{return CallEventSource.Media;},
+        CallEventKind.RemoteEnded=>{return CallEventSource.Signaling;},
+        CallEventKind.InviteExpired=>{return CallEventSource.Timer;},
+    }
+}
+fn _pushCommand(commands:&mut CallCommand[],event:&CallEvent,kind:CallCommandKind,index:&mut int):Result<null,string>{
+    if commands.length>=_MAX_QUEUED_COMMANDS{return Err("call command queue is full");}
+    commands.push(new CallCommand{callId:event.callId,causeEventId:event.eventId,batchIndex:index,kind:kind});
+    index+=1;return Ok(null);
+}
+
+fn _validIdentity(event:&CallEvent):bool=>event.eventId.length>0&&event.callId.length>0;
+fn _endLocal(book:&mut CallBook,event:&CallEvent,callIndex:int,terminal:CallStatus,commands:&mut CallCommand[]):Result<null,string>{
+    book.calls[callIndex].status=terminal;
+    if terminal==CallStatus.Failed{book.calls[callIndex].failure="media setup failed";}
+    let batch=0;
+    _pushCommand(commands,event,CallCommandKind.CloseMedia,batch)?;
+    if terminal!=CallStatus.Ended||event.kind!=CallEventKind.RemoteEnded{_pushCommand(commands,event,CallCommandKind.HangupSignal,batch)?;}
+    if terminal==CallStatus.Failed{_pushCommand(commands,event,CallCommandKind.ReportFailed,batch)?;}
+    else{_pushCommand(commands,event,CallCommandKind.ReportEnded,batch)?;}
+    return Ok(null);
+}
+fn _applyToBook(book:&mut CallBook,event:&CallEvent,now:u64,commands:&mut CallCommand[]):Result<null,string>{
+    if !_validIdentity(event){return Err("call event requires a stable event ID and call ID");}
+    if event.source!=_expectedSource(event.kind){return Err("call event source does not match its kind");}
+    if book.closed{return Err("call controller is closed");}
+    _prune(book,now);
+    if _seenEvent(book,event.eventId,now){return Ok(null);}
+    if book._seen.length>=_MAX_SEEN_EVENTS{return Err("call event dedup window is full");}
+    let callIndex=_findCall(book,event.callId);
+    let batch=0;
+    match event.kind{
+        CallEventKind.IncomingInvite=>{
+            if event.expiresAtMs<=now{return Err("incoming invite is already expired");}
+            if callIndex<0{
+                if _activeCalls(book)>=_MAX_ACTIVE_CALLS{return Err("too many active calls");}
+                if book.calls.length>=_MAX_RECORDS{return Err("call tombstone limit reached");}
+                book.calls.push(new CallRecord{id:event.callId,direction:CallDirection.Incoming,status:CallStatus.Ringing,muted:false,createdAtMs:now,invitationExpiresAtMs:event.expiresAtMs,failure:null});
+                _pushCommand(commands,event,CallCommandKind.ReportIncoming,batch)?;
+            }
+        },
+        CallEventKind.OutgoingStart=>{
+            if event.expiresAtMs<=now{return Err("outgoing call request is expired");}
+            if callIndex<0{
+                if _activeCalls(book)>=_MAX_ACTIVE_CALLS{return Err("too many active calls");}
+                if book.calls.length>=_MAX_RECORDS{return Err("call tombstone limit reached");}
+                book.calls.push(new CallRecord{id:event.callId,direction:CallDirection.Outgoing,status:CallStatus.Connecting,muted:false,createdAtMs:now,invitationExpiresAtMs:event.expiresAtMs,failure:null});
+                _pushCommand(commands,event,CallCommandKind.StartSignaling,batch)?;
+            }
+        },
+        CallEventKind.Answer=>{
+            if callIndex>=0&&!_terminal(book.calls[callIndex].status){
+                if book.calls[callIndex].direction!=CallDirection.Incoming{return Err("only an incoming call can be answered");}
+                if book.calls[callIndex].status==CallStatus.Ringing{
+                    book.calls[callIndex].status=CallStatus.Connecting;
+                    _pushCommand(commands,event,CallCommandKind.AnswerSignal,batch)?;
+                }
+            }
+        },
+        CallEventKind.Decline=>{
+            if callIndex>=0&&!_terminal(book.calls[callIndex].status){
+                if book.calls[callIndex].direction!=CallDirection.Incoming{return Err("only an incoming call can be declined");}
+                if book.calls[callIndex].status==CallStatus.Ringing{
+                    book.calls[callIndex].status=CallStatus.Declined;
+                    _pushCommand(commands,event,CallCommandKind.DeclineSignal,batch)?;
+                    _pushCommand(commands,event,CallCommandKind.ReportEnded,batch)?;
+                }
+            }
+        },
+        CallEventKind.End=>{if callIndex>=0&&!_terminal(book.calls[callIndex].status){_endLocal(book,event,callIndex,CallStatus.Ended,commands)?;}},
+        CallEventKind.Hold=>{
+            if callIndex>=0&&!_terminal(book.calls[callIndex].status){
+                if book.calls[callIndex].status==CallStatus.Active{book.calls[callIndex].status=CallStatus.Held;_pushCommand(commands,event,CallCommandKind.SetHeld(true),batch)?;}
+                else if book.calls[callIndex].status!=CallStatus.Held{return Err("only an active call can be held");}
+            }
+        },
+        CallEventKind.Resume=>{
+            if callIndex>=0&&!_terminal(book.calls[callIndex].status){
+                if book.calls[callIndex].status==CallStatus.Held{book.calls[callIndex].status=CallStatus.Active;_pushCommand(commands,event,CallCommandKind.SetHeld(false),batch)?;}
+                else if book.calls[callIndex].status!=CallStatus.Active{return Err("only a held call can be resumed");}
+            }
+        },
+        CallEventKind.Mute=>{
+            if callIndex>=0&&!_terminal(book.calls[callIndex].status)&&!book.calls[callIndex].muted{book.calls[callIndex].muted=true;_pushCommand(commands,event,CallCommandKind.SetMuted(true),batch)?;}
+        },
+        CallEventKind.Unmute=>{
+            if callIndex>=0&&!_terminal(book.calls[callIndex].status)&&book.calls[callIndex].muted{book.calls[callIndex].muted=false;_pushCommand(commands,event,CallCommandKind.SetMuted(false),batch)?;}
+        },
+        CallEventKind.MediaConnected=>{
+            if callIndex>=0&&!_terminal(book.calls[callIndex].status){
+                if book.calls[callIndex].status==CallStatus.Connecting||book.calls[callIndex].status==CallStatus.Ringing{
+                    book.calls[callIndex].status=CallStatus.Active;_pushCommand(commands,event,CallCommandKind.ReportConnected,batch)?;
+                }
+            }
+        },
+        CallEventKind.MediaFailed=>{if callIndex>=0&&!_terminal(book.calls[callIndex].status){_endLocal(book,event,callIndex,CallStatus.Failed,commands)?;}},
+        CallEventKind.RemoteEnded=>{if callIndex>=0&&!_terminal(book.calls[callIndex].status){_endLocal(book,event,callIndex,CallStatus.Ended,commands)?;}},
+        CallEventKind.InviteExpired=>{
+            if callIndex>=0&&!_terminal(book.calls[callIndex].status){
+                if now<book.calls[callIndex].invitationExpiresAtMs{return Err("invite expiry arrived before its deadline");}
+                if book.calls[callIndex].direction==CallDirection.Incoming&&book.calls[callIndex].status==CallStatus.Ringing{
+                    book.calls[callIndex].status=CallStatus.Expired;
+                    _pushCommand(commands,event,CallCommandKind.DeclineSignal,batch)?;
+                    _pushCommand(commands,event,CallCommandKind.ReportEnded,batch)?;
+                }
+            }
+        },
+    }
+    book._seen.push(new _SeenCallEvent{id:event.eventId,acceptedAtMs:now});
+    return Ok(null);
+}
+
+fn _deliveryEnqueue(queue:&Store<_DeliveryQueue>,commands:&CallCommand[]):Result<null,string>{
+    let state=queue.get();
+    if state.pending.length-state.cursor+commands.length>_MAX_QUEUED_COMMANDS{return Err("call command queue is full");}
+    let i=0;while i<commands.length{state.pending.push(clone(commands[i]));i+=1;}
+    return queue.setMove(state);
+}
+fn _deliveryDrain(queue:&Store<_DeliveryQueue>,events:&Event<CallCommand>):Result<null,string>{
+    let state=queue.get();if state.draining{return Ok(null);}state.draining=true;queue.setMove(state)?;
+    let firstError:string|null=null;
+    while true{
+        let state=queue.get();
+        let command:CallCommand|null=null;
+        if state.cursor>=state.pending.length{state.pending=[];state.cursor=0;state.draining=false;queue.setMove(state)?;}
+        else{command=clone(state.pending[state.cursor]);state.cursor+=1;queue.setMove(state)?;}
+        match command{
+            value:CallCommand=>{match events.emitResult(value){Ok(_) => {},Err(error) => {if firstError==null{firstError=error;}}}},
+            null=>{return match firstError{error:string=>Err(error),null=>Ok(null)};},
+        }
+    }
+}
+fn _shutdown(state:&Store<CallBook>,events:&Event<CallCommand>,queue:&Store<_DeliveryQueue>):Result<null,string>{
+    let book=state.get();if book.closed{return Ok(null);}
+    book.closed=true;let commands:CallCommand[]=[];let i=0;
+    while i<book.calls.length{
+        if !_terminal(book.calls[i].status){
+            const event=new CallEvent{eventId:"owner-close:"+book.calls[i].id,callId:book.calls[i].id,source:CallEventSource.Timer,kind:CallEventKind.InviteExpired,expiresAtMs:0};
+            let terminalCommands=0;book.calls[i].status=CallStatus.Ended;
+            _pushCommand(commands,event,CallCommandKind.CloseMedia,terminalCommands)?;
+            _pushCommand(commands,event,CallCommandKind.HangupSignal,terminalCommands)?;
+            _pushCommand(commands,event,CallCommandKind.ReportEnded,terminalCommands)?;
+        }
+        i+=1;
+    }
+    _deliveryEnqueue(queue,commands)?;
+    state.setMove(book)?;
+    return _deliveryDrain(queue,events);
+}
+
+export fn CallController.create(scope:&Scope):Result<Self,string>{
+    if scope.disposed(){return Err("cannot create a call controller in a disposed scope");}
+    return scoped(scope,()=>{
+        let state=store(_emptyBook());let commands=event<CallCommand>();let delivery=store(new _DeliveryQueue{pending:[],cursor:0,draining:false});
+        const cleanupState=clone(state);const cleanupCommands=clone(commands);const cleanupDelivery=clone(delivery);const ownerScope=clone(scope);
+        match getOwner(){
+            owner:Owner=>{const remove=owner.onCleanupResult(()=>scoped(ownerScope,()=>_shutdown(cleanupState,cleanupCommands,cleanupDelivery)))?;},
+            null=>{return Err("call controller requires an active reactive owner");},
+        }
+        return Ok(new Self{_book:state,_commands:commands,_delivery:delivery});
+    });
+}
+export fn CallController.snapshot(self:&Self):CallBook=>self._book.get();
+export fn CallController.subscribe(self:&Self,body:fn(&CallBook,&Scope):void):fn():void=>self._book.subscribe(body);
+export fn CallController.commands(self:&Self):Event<CallCommand>=>clone(self._commands);
+export fn CallController.apply(self:&Self,event:&CallEvent,nowMs:u64):Result<null,string>{
+    let book=self._book.get();let commands:CallCommand[]=[];
+    _applyToBook(book,event,nowMs,commands)?;
+    _deliveryEnqueue(self._delivery,commands)?;
+    self._book.setMove(book)?;
+    return _deliveryDrain(self._delivery,self._commands);
+}
+export fn CallController.expire(self:&Self,callId:&string,eventId:&string,nowMs:u64):Result<null,string>{
+    return self.apply(new CallEvent{eventId:eventId,callId:callId,source:CallEventSource.Timer,kind:CallEventKind.InviteExpired,expiresAtMs:0},nowMs);
+}
+export fn CallController.close(self:&Self):Result<null,string>=>_shutdown(self._book,self._commands,self._delivery);

@@ -1,0 +1,176 @@
+// Bounded gRPC message framing over the single-owner HTTP/2 bidi pump.
+import {clone,share,read,write} from "std/memory";
+import {Future} from "std/tasks";
+import {utf8} from "std/text";
+import {H2BidiStream} from "std/tcp_server";
+import {H2RequestHead,H2RequestData,H2ResponseHeader} from "std/http2/session";
+
+const _BIDI_HEADER_BYTES:int=5;
+const _BIDI_MAX_PAYLOAD:int=65530;
+const _BIDI_MAX_MESSAGES:int=64;
+const _BIDI_MAX_ENCODED:int=4194304;
+
+export struct GrpcBidiStreamLimits {
+    maxMessages:int=64;
+    maxMessageBytes:int=65530;
+    maxEncodedBytes:int=4194304;
+}
+struct _GrpcBidiStreamState {
+    transport:H2BidiStream;
+    limits:GrpcBidiStreamLimits;
+    currentData:H2RequestData|null;
+    currentOffset:int;
+    envelope:u8[];
+    expectedBytes:int|null;
+    requestMessages:int;
+    requestBytes:int;
+    responseMessages:int;
+    responseBytes:int;
+    endSeen:bool;
+    requestComplete:bool;
+    responseStarted:bool;
+    responseComplete:bool;
+    busy:bool;
+}
+export struct GrpcBidiStream {private _state:Shared<_GrpcBidiStreamState>;}
+
+fn _sameBidiBytes(left:&u8[],right:&u8[]):bool{if left.length!=right.length{return false;}let i=0;while i<left.length{if left[i]!=right[i]{return false;}i+=1;}return true;}
+fn _asciiBidi(text:&string):u8[]{match utf8(text){Ok(bytes)=>{return bytes;},Err(_)=>{return [];}}}
+export fn validateGrpcBidiRequestHead(head:&H2RequestHead,expectedPath:&u8[]):Result<null,string>{
+    const post=_asciiBidi("POST");const scheme=_asciiBidi("http");
+    if !_sameBidiBytes(&head.method,&post)||!_sameBidiBytes(&head.scheme,&scheme)||!_sameBidiBytes(&head.path,expectedPath)||head.authority.length==0{return Err("gRPC bidi request authority, method, scheme, or path is invalid");}
+    if head.headers.length>64{return Err("gRPC bidi metadata exceeds the 64-field limit");}
+    let contentTypeCount=0;let teCount=0;let encodingCount=0;let contentTypeOk=false;let teOk=false;let totalBytes=0;let i=0;
+    const contentTypeName=_asciiBidi("content-type");const grpcContentType=_asciiBidi("application/grpc");const teName=_asciiBidi("te");const trailersValue=_asciiBidi("trailers");const encodingName=_asciiBidi("grpc-encoding");const identityValue=_asciiBidi("identity");const contentEncodingName=_asciiBidi("content-encoding");const grpcStatusName=_asciiBidi("grpc-status");
+    while i<head.headers.length{
+        const field=clone(head.headers[i]);totalBytes+=field.name.length+field.value.length;if totalBytes>8192{return Err("gRPC bidi metadata exceeds the 8 KiB limit");}
+        if _sameBidiBytes(&field.name,&contentTypeName){contentTypeCount+=1;contentTypeOk=_sameBidiBytes(&field.value,&grpcContentType);}
+        else if _sameBidiBytes(&field.name,&teName){teCount+=1;teOk=_sameBidiBytes(&field.value,&trailersValue);}
+        else if _sameBidiBytes(&field.name,&encodingName){encodingCount+=1;if !_sameBidiBytes(&field.value,&identityValue){return Err("compressed gRPC bidi messages are unsupported");}}
+        else if _sameBidiBytes(&field.name,&contentEncodingName){return Err("HTTP content encoding is unsupported for gRPC bidi calls");}
+        else if _sameBidiBytes(&field.name,&grpcStatusName){return Err("grpc-status is invalid in request metadata");}
+        i+=1;
+    }
+    if contentTypeCount!=1||!contentTypeOk||teCount!=1||!teOk||encodingCount>1{return Err("gRPC bidi request requires application/grpc and te: trailers");}
+    return Ok(null);
+}
+fn _validBidiStatusTrailers(trailers:&H2ResponseHeader[]):bool{
+    if trailers.length>64{return false;}let found=false;let i=0;let totalBytes=0;const statusName=_asciiBidi("grpc-status");
+    while i<trailers.length{
+        totalBytes+=trailers[i].name.length+trailers[i].value.length;if totalBytes>8192{return false;}
+        if _sameBidiBytes(&trailers[i].name,&statusName){
+            if found{return false;}found=true;const value=clone(trailers[i].value);
+            if value.length==0||value.length>2||(value.length>1&&value[0]==u8(48)){return false;}
+            let code=0;let j=0;while j<value.length{if value[j]<u8(48)||value[j]>u8(57){return false;}code=code*10+int(value[j])-48;j+=1;}
+            if code>16{return false;}
+        }
+        i+=1;
+    }
+    return found;
+}
+export fn validateGrpcBidiStatusTrailers(trailers:&H2ResponseHeader[]):Result<null,string>{if !_validBidiStatusTrailers(trailers){return Err("gRPC bidi terminal trailers require exactly one valid grpc-status");}return Ok(null);}
+
+export fn defaultGrpcBidiStreamLimits():GrpcBidiStreamLimits=>new GrpcBidiStreamLimits{};
+fn _validBidiLimits(limits:&GrpcBidiStreamLimits):bool=>limits.maxMessages>=0&&limits.maxMessages<=_BIDI_MAX_MESSAGES&&limits.maxMessageBytes>=0&&limits.maxMessageBytes<=_BIDI_MAX_PAYLOAD&&limits.maxEncodedBytes>=0&&limits.maxEncodedBytes<=_BIDI_MAX_ENCODED;
+export fn validateGrpcBidiStreamLimits(limits:&GrpcBidiStreamLimits):Result<null,string>{if !_validBidiLimits(limits){return Err("gRPC bidi limits are outside supported bounds");}return Ok(null);}
+export fn newGrpcBidiStream(transport:H2BidiStream,limits:&GrpcBidiStreamLimits):Result<GrpcBidiStream,string>{
+    validateGrpcBidiStreamLimits(limits)?;
+    return Ok(new GrpcBidiStream{_state:share(new _GrpcBidiStreamState{transport:transport,limits:clone(limits),currentData:null,currentOffset:0,envelope:[],expectedBytes:null,requestMessages:0,requestBytes:0,responseMessages:0,responseBytes:0,endSeen:false,requestComplete:false,responseStarted:false,responseComplete:false,busy:false})});
+}
+fn _bidiEnvelopeLength(header:&u8[]):Result<int,string>{
+    if header.length!=_BIDI_HEADER_BYTES{return Err("gRPC bidi envelope prefix is truncated");}
+    if header[0]!=u8(0){if header[0]==u8(1){return Err("compressed gRPC bidi messages are unsupported");}return Err("invalid gRPC bidi compression flag");}
+    const size=u64(header[1])*u64(16777216)+u64(header[2])*u64(65536)+u64(header[3])*u64(256)+u64(header[4]);
+    if size>u64(_BIDI_MAX_PAYLOAD){return Err("gRPC bidi message exceeds the hard payload bound");}
+    return Ok(_BIDI_HEADER_BYTES+int(size));
+}
+async fn _ackBidiFrame(state:Shared<_GrpcBidiStreamState>):Result<null,string>{
+    const data=read(state,state=>clone(state.currentData));
+    match &data{
+        event:H2RequestData=>{
+            if read(state,state=>state.currentOffset)!=event.bytes.length{return Err("cannot grant HTTP/2 receive credit for a partially consumed frame");}
+            const transport=read(state,state=>clone(state.transport));(await transport.acknowledgeRequestData(event.token))?;
+            write(state,state=>{state.currentData=null;state.currentOffset=0;});return Ok(null);
+        },
+        null=>{return Ok(null);}
+    }
+}
+async fn _nextBidiRequestEnvelope(state:Shared<_GrpcBidiStreamState>):Result<u8[]|null,string>{
+    const entered=write(state,state=>{if state.busy{return 1;}if state.requestComplete{return 2;}state.busy=true;return 0;});
+    if entered==1{return Err("concurrent gRPC bidi operations are unsupported");}if entered==2{return Ok(null);}
+    defer{write(state,state=>{state.busy=false;});}
+    while true{
+        const current=read(state,state=>clone(state.currentData));
+        match &current{
+            data:H2RequestData=>{
+                let offset=read(state,state=>state.currentOffset);
+                while offset<data.bytes.length{
+                    if read(state,state=>state.requestBytes)>=read(state,state=>state.limits.maxEncodedBytes){return Err("gRPC bidi request encoded-byte budget exceeded");}
+                    const byte=data.bytes[offset];write(state,state=>{state.envelope.push(byte);state.currentOffset+=1;state.requestBytes+=1;});
+                    const length=read(state,state=>state.envelope.length);
+                    if length==_BIDI_HEADER_BYTES{const header=read(state,state=>clone(state.envelope));const expected=_bidiEnvelopeLength(&header)?;if expected-_BIDI_HEADER_BYTES>read(state,state=>state.limits.maxMessageBytes){return Err("gRPC bidi request message exceeds configured payload bound");}write(state,state=>{state.expectedBytes=expected;});}
+                    const expectedValue=read(state,state=>state.expectedBytes);
+                    match &expectedValue{
+                        expected:int=>{
+                            if length==expected{
+                                if read(state,state=>state.requestMessages)>=read(state,state=>state.limits.maxMessages){return Err("gRPC bidi request message-count budget exceeded");}
+                                const envelope=write(state,state=>{state.requestMessages+=1;const value=clone(state.envelope);state.envelope=[];state.expectedBytes=null;return value;});
+                                if read(state,state=>state.currentOffset)==data.bytes.length{if data.endStream{write(state,state=>{state.endSeen=true;});}(await _ackBidiFrame(clone(state)))?;}
+                                return Ok(envelope);
+                            }
+                        },
+                        null=>{}
+                    }
+                    offset+=1;
+                }
+                if data.endStream{write(state,state=>{state.endSeen=true;});}
+                (await _ackBidiFrame(clone(state)))?;
+            },
+            null=>{
+                if read(state,state=>state.endSeen){
+                    if read(state,state=>state.envelope.length)!=0{return Err("gRPC bidi request half-close truncates an envelope");}
+                    write(state,state=>{state.requestComplete=true;});return Ok(null);
+                }
+                const transport=read(state,state=>clone(state.transport));const next=(await transport.nextRequestData())?;
+                match &next{data:H2RequestData=>{write(state,state=>{state.currentData=clone(data);state.currentOffset=0;});},null=>{write(state,state=>{state.endSeen=true;});}}
+            }
+        }
+    }
+}
+async fn _sendBidiResponseEnvelope(state:Shared<_GrpcBidiStreamState>,envelope:u8[]):Result<bool,string>{
+    if envelope.length<_BIDI_HEADER_BYTES{return Err("gRPC bidi response envelope is truncated");}
+    const prefix:u8[]=[envelope[0],envelope[1],envelope[2],envelope[3],envelope[4]];
+    const declared=_bidiEnvelopeLength(&prefix)?;if declared!=envelope.length{return Err("gRPC bidi response envelope length mismatch");}
+    const payload=declared-_BIDI_HEADER_BYTES;
+    const entered=write(state,state=>{if state.busy{return 1;}if !state.responseStarted{return 2;}if state.responseComplete{return 3;}if payload>state.limits.maxMessageBytes{return 4;}if state.responseMessages>=state.limits.maxMessages{return 5;}if envelope.length>state.limits.maxEncodedBytes-state.responseBytes{return 6;}state.busy=true;state.responseMessages+=1;state.responseBytes+=envelope.length;return 0;});
+    if entered==1{return Err("concurrent gRPC bidi operations are unsupported");}if entered==2{return Err("start the gRPC bidi response before sending a message");}if entered==3{return Err("gRPC bidi response has already half-closed");}if entered==4{return Err("gRPC bidi response message exceeds configured payload bound");}if entered==5{return Err("gRPC bidi response message-count budget exceeded");}if entered==6{return Err("gRPC bidi response encoded-byte budget exceeded");}
+    defer{write(state,state=>{state.busy=false;});}
+    const transport=read(state,state=>clone(state.transport));return await transport.sendResponseData(envelope);
+}
+export fn GrpcBidiStream.nextRequestEnvelope(self:&Self):Future<Result<u8[]|null,string>>=>_nextBidiRequestEnvelope(clone(self._state));
+fn _validBidiResponseHeaders(headers:&H2ResponseHeader[]):bool{
+    if headers.length>64{return false;}let total=0;let i=0;let encodingCount=0;const contentType=_asciiBidi("content-type");const contentLength=_asciiBidi("content-length");const statusName=_asciiBidi("grpc-status");const encodingName=_asciiBidi("grpc-encoding");const identity=_asciiBidi("identity");
+    while i<headers.length{total+=headers[i].name.length+headers[i].value.length;if total>8192{return false;}if _sameBidiBytes(&headers[i].name,&contentType)||_sameBidiBytes(&headers[i].name,&contentLength)||_sameBidiBytes(&headers[i].name,&statusName){return false;}if _sameBidiBytes(&headers[i].name,&encodingName){encodingCount+=1;if encodingCount>1||!_sameBidiBytes(&headers[i].value,&identity){return false;}}i+=1;}return true;
+}
+export fn validateGrpcBidiResponseHeaders(headers:&H2ResponseHeader[]):Result<null,string>{if !_validBidiResponseHeaders(&headers){return Err("gRPC bidi initial metadata is invalid or exceeds its limit");}return Ok(null);}
+async fn _startGrpcBidiResponse(state:Shared<_GrpcBidiStreamState>,headers:H2ResponseHeader[]):Result<null,string>{
+    validateGrpcBidiResponseHeaders(&headers)?;
+    const entered=write(state,state=>{if state.busy{return 1;}if state.responseStarted{return 2;}state.busy=true;return 0;});
+    if entered==1{return Err("concurrent gRPC bidi operations are unsupported");}if entered==2{return Err("gRPC bidi response headers were already sent");}
+    defer{write(state,state=>{state.busy=false;});}
+    const transport=read(state,state=>clone(state.transport));const contentType=_asciiBidi("application/grpc");
+    (await transport.startResponse(200,&contentType,&headers))?;write(state,state=>{state.responseStarted=true;});return Ok(null);
+}
+export fn GrpcBidiStream.startResponse(self:&Self,headers:&H2ResponseHeader[]):Future<Result<null,string>>=>_startGrpcBidiResponse(clone(self._state),clone(headers));
+export fn GrpcBidiStream.sendResponseEnvelope(self:&Self,envelope:u8[]):Future<Result<bool,string>>=>_sendBidiResponseEnvelope(clone(self._state),clone(envelope));
+export fn GrpcBidiStream.isRequestHalfClosed(self:&Self):bool=>read(self._state,state=>state.requestComplete);
+export fn GrpcBidiStream.isCancelled(self:&Self):bool=>read(self._state,state=>state.transport.isCancelled());
+async fn _finishGrpcBidiResponse(state:Shared<_GrpcBidiStreamState>,trailers:H2ResponseHeader[]):Result<bool,string>{
+    validateGrpcBidiStatusTrailers(&trailers)?;
+    const entered=write(state,state=>{if state.busy{return 1;}if !state.responseStarted{return 2;}if state.responseComplete{return 3;}if !state.requestComplete{return 4;}state.busy=true;return 0;});
+    if entered==1{return Err("concurrent gRPC bidi operations are unsupported");}if entered==2{return Err("start the gRPC bidi response before terminal trailers");}if entered==3{return Err("gRPC bidi response is already complete");}if entered==4{return Err("gRPC bidi response requires clean request half-close");}
+    defer{write(state,state=>{state.busy=false;});}
+    const transport=read(state,state=>clone(state.transport));const finished=(await transport.finishResponse(&trailers))?;
+    if finished{write(state,state=>{state.responseComplete=true;});}return Ok(finished);
+}
+export fn GrpcBidiStream.finishResponse(self:&Self,trailers:&H2ResponseHeader[]):Future<Result<bool,string>>=>_finishGrpcBidiResponse(clone(self._state),clone(trailers));

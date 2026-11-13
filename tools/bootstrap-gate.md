@@ -31,3 +31,5 @@ byte equality before writing the successful fixed-point receipt.
 The gate is trusted local tooling, not a sandbox. The integrity checks detect
 persistent source-file additions, removals, renames, and content changes; the
 gate contract still forbids transient or metadata-only modifications.
+
+The snapshot includes Veyra sources under the complete `native/` tree, so UI/backend gates receive the same immutable AppKit sources as compiler and SDK inputs. These backend files are covered by the before/after input manifest; platform execution is verified by the relevant native gate. Global `tests/` fixtures are separate inputs and must be copied to gate scratch with an explicit content hash.

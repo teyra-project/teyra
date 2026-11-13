@@ -1,0 +1,104 @@
+// Bounded per-key TakeLatest request lanes. This is not a result cache.
+import {Scope,EffectContext} from "std/reactivity";
+import {Future,Poll,Step,Task,CancellationSource,CancellationToken,deferred,spawnStepMove} from "std/tasks";
+import {Map} from "std/maps";
+import {clone,share,read,write} from "std/memory";
+
+struct _Lane<D,E>{id:u64;cancellation:CancellationSource;source:Future<Result<D,E>>|null;}
+struct _State<D,E>{active:Map<string,_Lane<D,E>>;nextId:u64;closed:bool;}
+struct _Admission<D,E>{accepted:bool;id:u64;previous:_Lane<D,E>|null;error:string|null;}
+fn _cancelledFuture<T>():Future<T>{const pending=deferred<T>();pending.cancel();return pending.future();}
+export struct LatestPerKey<P,D,E>{
+    private _handler:fn(P,EffectContext):Future<Result<D,E>>;
+    private _key:fn(&P):string;
+    private _scope:Scope;
+    private _state:Shared<_State<D,E>>;
+    private _capacity:int;
+}
+fn _cancelLane<D,E>(lane:&_Lane<D,E>):void{lane.cancellation.cancel();match &lane.source{source:Future<Result<D,E>>=>{source.cancel();},null=>{}}lane.cancellation.complete();}
+fn _removeLane<D,E>(state:Shared<_State<D,E>>,key:string,id:u64):void{
+    write(state,state=>{match state.active.get(&key){lane:_Lane<D,E>=>{if lane.id==id{state.active.remove(&key);}},null=>{}}});
+}
+fn _ownsLane<D,E>(state:Shared<_State<D,E>>,key:string,id:u64,cancellation:&CancellationSource,scope:&Scope):bool{
+    if scope.disposed()||cancellation.token().isCancelled(){return false;}
+    const current=read(state,state=>{if state.closed{return false;}match state.active.get(&key){lane:_Lane<D,E>=>{return lane.id==id;},null=>{return false;}}});
+    return current;
+}
+fn _takeLane<D,E>(state:Shared<_State<D,E>>,key:string,id:u64):bool{
+    const taken=write(state,state=>{if state.closed{return false;}match state.active.get(&key){lane:_Lane<D,E>=>{if lane.id==id{state.active.remove(&key);return true;}return false;},null=>{return false;}}});
+    return taken;
+}
+fn _watchLane<D,E>(state:Shared<_State<D,E>>,key:string,lane:_Lane<D,E>):Step{
+    if lane.cancellation.token().isCancelled(){match &lane.source{source:Future<Result<D,E>>=>{source.cancel();},null=>{}}lane.cancellation.complete();_removeLane(clone(state),clone(key),lane.id);return Step.Ready;}
+    match &lane.source{
+        source:Future<Result<D,E>>=>match source.poll(){
+            Poll.Pending=>{return Step.Pending;},
+            Poll.Ready(_)=>{lane.cancellation.complete();_removeLane(clone(state),clone(key),lane.id);return Step.Ready;},
+            Poll.Cancelled=>{lane.cancellation.cancel();lane.cancellation.complete();_removeLane(clone(state),clone(key),lane.id);return Step.Ready;}
+        },
+        null=>{return Step.Pending;}
+    }
+}
+fn _close<D,E>(state:Shared<_State<D,E>>):void{
+    const lanes=write(clone(state),state=>{state.closed=true;const lanes=state.active.values();state.active.clear();return lanes;});
+    let i=0;while i<lanes.length{const lane=clone(lanes[i]);_cancelLane<D,E>(&lane);i+=1;}
+}
+export fn latestPerKey<P,D,E>(handler:fn(P,EffectContext):Future<Result<D,E>>,key:fn(&P):string,scope:Scope,maxActiveKeys:int):LatestPerKey<P,D,E>{
+    if maxActiveKeys<1||maxActiveKeys>65536{panic("per-key query lane capacity must be between 1 and 65536");}
+    const state=share(new _State<D,E>{active:Map<string,_Lane<D,E>>.make(),nextId:u64(0),closed:false});const cleanup=clone(state);
+    scope.onCleanup(()=>{_close(clone(cleanup));});
+    return new LatestPerKey<P,D,E>{_handler:handler,_key:key,_scope:scope,_state:state,_capacity:maxActiveKeys};
+}
+export fn LatestPerKey<P,D,E>.call(self:&Self,params:P,context:EffectContext):Result<Future<Result<D,E>>,string>{
+    if !context.scope.same(self._scope){return Ok(clone(self._handler)(clone(params),context));}
+    if self._scope.disposed(){return Err("per-key query lane scope is disposed");}
+    const key=self._key(params);const state=clone(self._state);const cancellation=CancellationSource.from(context.signal);
+    const admitted=write(clone(state),state=>{
+        if state.closed{return new _Admission<D,E>{accepted:false,id:u64(0),previous:null,error:"per-key query lanes are closed"};}
+        if state.nextId==18446744073709551615{return new _Admission<D,E>{accepted:false,id:u64(0),previous:null,error:"per-key query lane id limit exceeded"};}
+        const previous=state.active.remove(&key);
+        if previous==null&&state.active.size()>=self._capacity{return new _Admission<D,E>{accepted:false,id:u64(0),previous:null,error:"per-key query lane capacity exceeded"};}
+        state.nextId+=u64(1);const id=state.nextId;
+        state.active.set(clone(key),new _Lane<D,E>{id:id,cancellation:clone(cancellation),source:null});
+        return new _Admission<D,E>{accepted:true,id:id,previous:previous,error:null};
+    });
+    if !admitted.accepted{cancellation.complete();return Err(match admitted.error{message:string=>message,null=>"per-key query lane admission failed"});}
+    match &admitted.previous{lane:_Lane<D,E>=>{_cancelLane(lane);},null=>{}}
+    // Canceling the previous lane wakes its tasks. A callback can re-enter and
+    // replace this reservation before user handler code is invoked.
+    if !_ownsLane(clone(state),clone(key),admitted.id,&cancellation,&self._scope){
+        _removeLane(clone(state),clone(key),admitted.id);cancellation.cancel();cancellation.complete();return Ok(_cancelledFuture<Result<D,E>>());
+    }
+    const laneContext=new EffectContext{signal:cancellation.token(),scope:clone(context.scope)};
+    const source=clone(self._handler)(clone(params),laneContext);
+    match source.poll(){
+        Poll.Ready(_)=>{
+            if _takeLane(clone(state),clone(key),admitted.id){cancellation.complete();return Ok(source);}
+            cancellation.cancel();cancellation.complete();return Ok(_cancelledFuture<Result<D,E>>());
+        },
+        Poll.Cancelled=>{_removeLane(clone(state),clone(key),admitted.id);cancellation.cancel();cancellation.complete();return Ok(source);},
+        Poll.Pending=>{}
+    }
+    const lane=new _Lane<D,E>{id:admitted.id,cancellation:clone(cancellation),source:clone(source)};
+    const stored=write(clone(state),state=>{
+        if state.closed||cancellation.token().isCancelled(){return false;}
+        match state.active.get(&key){
+            current:_Lane<D,E>=>{if current.id!=admitted.id{return false;}state.active.set(clone(key),clone(lane));return true;},
+            null=>{return false;}
+        }
+    });
+    if !stored{_cancelLane<D,E>(&lane);return Ok(source);}
+    const watcher=spawnStepMove(()=>_watchLane(clone(state),clone(key),clone(lane)));
+    cancellation.token().registerWake(&watcher);
+    match source.task(){task:Task=>{task.onFinish(()=>{watcher.wake();});},null=>{}}
+    return Ok(source);
+}
+export fn LatestPerKey<P,D,E>.cancel(self:&Self,params:&P):bool{
+    const key=self._key(params);const lane=write(self._state,state=>state.active.remove(&key));
+    match lane{value:_Lane<D,E>=>{_cancelLane<D,E>(&value);return true;},null=>{return false;}}
+}
+export fn LatestPerKey<P,D,E>.cancelAll(self:&Self):void{
+    const lanes=write(self._state,state=>{const lanes=state.active.values();state.active.clear();return lanes;});
+    let i=0;while i<lanes.length{const lane=clone(lanes[i]);_cancelLane<D,E>(&lane);i+=1;}
+}
+export fn LatestPerKey<P,D,E>.activeKeys(self:&Self):int=>read(self._state,state=>state.active.size());

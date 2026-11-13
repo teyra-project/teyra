@@ -29,7 +29,7 @@ import {
     HttpRequest, RequestParser
 }
 from "std/http1_request";
-import {H2SessionLimits,H2Request,H2Response,H2ResponseHeader,H2StreamDataChunk,H2ServerSession,newH2ServerSession,serverH2Preface,feedH2ServerSession,respondH2ServerSession,finishH2ServerSession,beginH2ServerStreamResponse,availableH2ServerStreamDataBytes,writeH2ServerStreamData,finishH2ServerStreamResponse} from "std/http2/session";
+import {H2SessionLimits,H2Request,H2RequestHead,H2RequestData,H2ClientStreamEvent,H2Response,H2ResponseHeader,H2StreamDataChunk,H2ServerSession,newH2ServerSession,newH2ClientStreamSession,serverH2Preface,feedH2ServerSession,feedH2ClientStreamSession,acknowledgeH2ClientStreamData,respondH2ServerSession,finishH2ServerSession,beginH2ServerStreamResponse,availableH2ServerStreamDataBytes,writeH2ServerStreamData,finishH2ServerStreamResponse} from "std/http2/session";
 import native fn _socket(domain: int, kind: int, protocol: int): int from "c" as "socket";
 import native fn _bind(fd: int, address: Pointer, length: u32): int from "c" as "bind";
 import native fn _listen(fd: int, backlog: int): int from "c" as "listen";
@@ -74,7 +74,22 @@ struct _H2ResponseStreamState {
     started:bool;
     ended:bool;
 }
+struct _H2RequestDataStreamState {
+    loop:IoLoop;
+    fd:int;
+    session:Shared<H2ServerSession>;
+    maxFrameBytes:int;
+    events:H2ClientStreamEvent[];
+    headDelivered:bool;
+    endSeen:bool;
+    ended:bool;
+    cancelled:bool;
+    busy:bool;
+    outstandingToken:int;
+    endToken:int;
+}
 export struct H2ResponseStream {private _state:Shared<_H2ResponseStreamState>;}
+export struct H2RequestDataStream {private _state:Shared<_H2RequestDataStreamState>;}
 export struct TcpListener {
     private _state: Shared<_ListenerState>;
 }
@@ -610,6 +625,79 @@ async fn _readH2Request(loop:IoLoop,fd:int,session:Shared<H2ServerSession>,maxFr
         return Err("HTTP/2 recv failed");
     }
 }
+struct _H2ClientStreamSnapshot {loop:IoLoop;fd:int;session:Shared<H2ServerSession>;maxFrameBytes:int;}
+struct _ShiftedH2ClientStreamEvent {hasEvent:bool;event:H2ClientStreamEvent;}
+fn _h2ClientStreamSnapshot(state:&Shared<_H2RequestDataStreamState>):_H2ClientStreamSnapshot=>read(state,state=>new _H2ClientStreamSnapshot{loop:clone(state.loop),fd:state.fd,session:clone(state.session),maxFrameBytes:state.maxFrameBytes});
+fn _shiftH2ClientStreamEvent(state:Shared<_H2RequestDataStreamState>):_ShiftedH2ClientStreamEvent=>write(state,state=>{if state.events.length==0{return new _ShiftedH2ClientStreamEvent{hasEvent:false,event:H2ClientStreamEvent.Reset(u32(0))};}const event=clone(state.events[0]);state.events.splice(0,1);return new _ShiftedH2ClientStreamEvent{hasEvent:true,event:event};});
+async fn _sendH2ClientStreamControl(state:Shared<_H2RequestDataStreamState>,frames:u8[][]):Result<null,string>{
+    const snapshot=_h2ClientStreamSnapshot(&state);let i=0;
+    while i<frames.length{const wire=clone(frames[i]);const packed=packedBytes(&wire);const address=packed.address();defer{_freeAddress(address);}(await _sendAll(clone(&snapshot.loop),snapshot.fd,address,wire.length))?;i+=1;}
+    return Ok(null);
+}
+async fn _fillH2ClientStreamEvents(state:Shared<_H2RequestDataStreamState>,wait:bool):Result<bool,string>{
+    const snapshot=_h2ClientStreamSnapshot(&state);const maxChunk=snapshot.maxFrameBytes+9;const buffer=unsafe allocate(u64(maxChunk));const address=buffer.address();defer{_releaseAddress(address);}
+    while true{
+        const count=unsafe _recv(snapshot.fd,unsafe fromAddress(address),u64(maxChunk),_MSG_DONTWAIT);
+        if count>0{
+            const bytes=unsafe readBytes(unsafe fromAddress(address),int(count))?;
+            const batch=write(snapshot.session,session=>feedH2ClientStreamSession(session,&bytes))?;
+            (await _sendH2ClientStreamControl(clone(state),clone(batch.outbound)))?;
+            let sawReset=false;let i=0;while i<batch.events.length{match &batch.events[i]{H2ClientStreamEvent.Reset(_)=>{sawReset=true;},_=>{}}i+=1;}
+            if sawReset||batch.closed{write(state,state=>{state.cancelled=true;state.events=[];});return Err("HTTP/2 peer cancelled or closed the client stream");}
+            write(state,state=>{state.events.pushAll(clone(batch.events));});return Ok(true);
+        }
+        if count==0{write(state,state=>{state.cancelled=true;});return Err("HTTP/2 peer closed before client-stream half-close");}
+        const error=_errnoValue();if error==_EINTR{continue;}
+        if error==_EAGAIN{if !wait{return Ok(false);}(await _waitReady(clone(&snapshot.loop),snapshot.fd,false,true))?;continue;}
+        return Err("HTTP/2 client-stream receive failed");
+    }
+}
+async fn _readH2ClientStreamHead(state:Shared<_H2RequestDataStreamState>):Result<H2RequestHead,string>{
+    while true{
+        const shifted=_shiftH2ClientStreamEvent(clone(state));
+        if shifted.hasEvent{
+            match &shifted.event{
+                H2ClientStreamEvent.RequestHead(head)=>{
+                    const accepted=write(state,state=>{if state.headDelivered{return false;}state.headDelivered=true;if head.endStream{state.endSeen=true;state.ended=true;}return true;});
+                    if !accepted{return Err("HTTP/2 client stream delivered duplicate request headers");}return Ok(clone(head));
+                },
+                H2ClientStreamEvent.Reset(_)=>{write(state,state=>{state.cancelled=true;});return Err("HTTP/2 peer cancelled the client stream");},
+                _=>{return Err("HTTP/2 client stream delivered DATA before its request head");}
+            }
+        }
+        (await _fillH2ClientStreamEvents(clone(state),true))?;
+    }
+}
+async fn _nextH2ClientStreamData(state:Shared<_H2RequestDataStreamState>):Result<H2RequestData|null,string>{
+    const entered=write(state,state=>{if state.busy{return 1;}if state.cancelled{return 2;}if state.outstandingToken!=0{return 3;}if state.ended{return 4;}state.busy=true;return 0;});
+    if entered==1{return Err("concurrent HTTP/2 client-stream reads are unsupported");}
+    if entered==2{return Err("HTTP/2 client stream was cancelled");}
+    if entered==3{return Err("acknowledge the current HTTP/2 DATA event before reading again");}
+    if entered==4{return Ok(null);}
+    defer{write(state,state=>{state.busy=false;});}
+    while true{
+        const shifted=_shiftH2ClientStreamEvent(clone(state));
+        if shifted.hasEvent{
+            match &shifted.event{
+                H2ClientStreamEvent.RequestData(data)=>{
+                    write(state,state=>{if data.endStream{state.endSeen=true;state.endToken=data.token;}state.outstandingToken=data.token;});return Ok(clone(data));
+                },
+                H2ClientStreamEvent.Reset(_)=>{write(state,state=>{state.cancelled=true;state.events=[];});return Err("HTTP/2 peer cancelled the client stream");},
+                _=>{return Err("HTTP/2 client stream delivered an unexpected request-head event");}
+            }
+        }
+        if read(state,state=>state.endSeen){write(state,state=>{state.ended=true;});return Ok(null);}
+        (await _fillH2ClientStreamEvents(clone(state),true))?;
+    }
+}
+async fn _ackH2ClientStreamData(state:Shared<_H2RequestDataStreamState>,token:int):Result<null,string>{
+    const current=read(state,state=>state.outstandingToken);if token<=0||token!=current{return Err("HTTP/2 client-stream DATA credit token is stale or unknown");}
+    const snapshot=_h2ClientStreamSnapshot(&state);const frames=write(snapshot.session,session=>acknowledgeH2ClientStreamData(session,token))?;
+    (await _sendH2ClientStreamControl(clone(state),frames))?;write(state,state=>{state.outstandingToken=0;if token==state.endToken{state.ended=true;}});return Ok(null);
+}
+export fn H2RequestDataStream.nextData(self:&Self):Future<Result<H2RequestData|null,string>>=>_nextH2ClientStreamData(clone(self._state));
+export fn H2RequestDataStream.acknowledge(self:&Self,token:int):Future<Result<null,string>>=>_ackH2ClientStreamData(clone(self._state),token);
+export fn H2RequestDataStream.isHalfClosed(self:&Self):bool=>read(self._state,state=>state.ended);
 struct _H2StreamPumpSnapshot {loop:IoLoop;fd:int;session:Shared<H2ServerSession>;maxFrameBytes:int;}
 fn _h2StreamPumpSnapshot(state:&Shared<_H2ResponseStreamState>):_H2StreamPumpSnapshot=>read(state,state=>new _H2StreamPumpSnapshot{loop:clone(state.loop),fd:state.fd,session:clone(state.session),maxFrameBytes:state.maxFrameBytes});
 async fn _pumpH2StreamControl(state:Shared<_H2ResponseStreamState>,wait:bool):Result<bool,string>{
@@ -702,6 +790,11 @@ export fn TcpListener.serveH2OneWith(self:&Self,loop:&IoLoop,limits:&H2SessionLi
 export fn TcpListener.serveH2StreamWith(self:&Self,loop:&IoLoop,limits:&H2SessionLimits,status:int,contentType:&u8[],headers:&H2ResponseHeader[],handler:fn(H2Request,H2ResponseStream):Future<Result<H2ResponseHeader[],string>>):Future<Result<H2Request,string>>{
     return _serveH2StreamWith(clone(self._state),clone(loop),clone(limits),status,clone(contentType),clone(headers),handler);
 }
+// Serve one cleartext H2 client stream. The handler consumes DATA events and
+// must observe the clean half-close before returning its single response.
+export fn TcpListener.serveH2ClientStreamWith(self:&Self,loop:&IoLoop,limits:&H2SessionLimits,handler:fn(H2RequestHead,H2RequestDataStream):Future<Result<H2Response,string>>):Future<Result<H2RequestHead,string>>{
+    return _serveH2ClientStreamWith(clone(self._state),clone(loop),clone(limits),handler);
+}
 async fn _serveH2OneWith(state:Shared<_ListenerState>,loop:IoLoop,limits:H2SessionLimits,handler:fn(&H2Request):Result<H2Response,string>):Result<H2Request,string>{
     const fd=write(state,state=>{if state.closed||state.active{return -1;}state.active=true;return state.fd;});
     if fd<0{return Err("TCP listener is closed or already serving a connection");}
@@ -736,6 +829,25 @@ async fn _serveH2StreamWith(state:Shared<_ListenerState>,loop:IoLoop,limits:H2Se
     const completed=(await stream.finish(&trailers))?;
     if !completed{return Ok(request);}
     return Ok(request);
+}
+async fn _serveH2ClientStreamWith(state:Shared<_ListenerState>,loop:IoLoop,limits:H2SessionLimits,handler:fn(H2RequestHead,H2RequestDataStream):Future<Result<H2Response,string>>):Result<H2RequestHead,string>{
+    const fd=write(state,state=>{if state.closed||state.active{return -1;}state.active=true;return state.fd;});
+    if fd<0{return Err("TCP listener is closed or already serving a connection");}
+    defer{_closeListenerState(clone(&state));}
+    const clientState=share(new _OwnedFd{fd:-1});defer{_closeOwnedFd(clone(&clientState));}
+    const client=(await _acceptOne(clone(&loop),fd,clone(&clientState)))?;
+    const session=share(newH2ClientStreamSession(&limits)?);
+    const initial=serverH2Preface(&limits)?;const packed=packedBytes(&initial);const address=packed.address();defer{_freeAddress(address);}
+    (await _sendAll(clone(&loop),client,address,initial.length))?;
+    const stream=new H2RequestDataStream{_state:share(new _H2RequestDataStreamState{loop:clone(loop),fd:client,session:clone(session),maxFrameBytes:limits.maxFrameBytes,events:[],headDelivered:false,endSeen:false,ended:false,cancelled:false,busy:false,outstandingToken:0,endToken:0})};
+    const requestHead=(await _readH2ClientStreamHead(clone(stream._state)))?;
+    const response=(await handler(clone(requestHead),clone(stream)))?;
+    if stream.isHalfClosed()==false{return Err("HTTP/2 client-stream handler returned before clean half-close");}
+    let wire=write(session,current=>respondH2ServerSession(current,&response))?;
+    const goAway=write(session,current=>finishH2ServerSession(current))?;wire.pushAll(goAway);
+    const responsePacked=packedBytes(&wire);const responseAddress=responsePacked.address();defer{_freeAddress(responseAddress);}
+    (await _sendAll(clone(&loop),client,responseAddress,wire.length))?;
+    return Ok(requestHead);
 }
 async fn _serveOne(state: Shared<_ListenerState>, loop: IoLoop, status: int, body: u8[]): Result<HttpRequest, string>{
     const fd = write(state, state => {

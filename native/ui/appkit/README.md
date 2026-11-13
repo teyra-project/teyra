@@ -2,11 +2,10 @@
 
 Сервис реализует оконный ABI 5 для `std/ui`. AppKit открывает окно, принимает события и предоставляет доступность и буфер обмена. CoreGraphics рисует геометрию, CoreText формирует строки и считает позиции текста. Оконный цикл работает на главном потоке и вызывает планировщик приложения через существующий ABI.
 
-Готовые JSX-драйвер и библиотека для macOS ARM64 лежат в `bin`. Из корня проекта:
+Компилятор и оконная библиотека для macOS ARM64 находятся в `bin`. JSX поддерживается в обычных `.ve`; пользователю не нужен отдельный файл макроса. Из корня проекта:
 
 ```sh
-VEYRA_JSX_MACRO=examples/contour/jsx.ve \
-  bin/veyra-jsx build examples/contour/main.ve -o /tmp/veyra-contour/app
+bin/veyra build examples/contour/main.ve -o /tmp/veyra-contour/app
 /tmp/veyra-contour/app /path/to/project http://127.0.0.1:4310
 ```
 
@@ -15,19 +14,23 @@ VEYRA_JSX_MACRO=examples/contour/jsx.ve \
 Чтобы пересобрать комплект из исходников, создайте новый каталог и выполните из корня проекта:
 
 ```sh
+bin/veyra run tools/bootstrap.ve -- --work /tmp/veyra-selfhost
 mkdir -p /tmp/veyra-appkit
-bin/veyra-jsx build compiler/main.ve --release -o /tmp/veyra-appkit/veyra
-/tmp/veyra-appkit/veyra build extensions/jsx/compiler.ve --release -o /tmp/veyra-appkit/veyra-jsx
-/tmp/veyra-appkit/veyra build native/ui/appkit/service.ve --lib --release \
+/tmp/veyra-selfhost/generation-2 build native/ui/appkit/service.ve --lib --release \
   -o /tmp/veyra-appkit/libveyra_ui_native.dylib
 ```
 
-Оконные проверки запускаются по одной. Например, проба «Контура» создаёт временный Git-проект и проверяет правку и сохранение файла в настоящем окне:
+Публичный lifecycle `mountWithBounds` проверяется Veyra-сервисом ABI 5: он посылает события рисования и активации, проверяет смену обработчиков после успешного кадра и их очистку при ошибке. Для такого прогона дисплей не требуется:
 
 ```sh
-VEYRA_UI_TEST_COMPILER="$PWD/bin/veyra-jsx" \
-VEYRA_UI_TEST_LIBRARY="$PWD/bin/libveyra_ui_native.dylib" \
-  python3 native/ui/tests/veyra_contour_probe.py
+mkdir -p /tmp/veyra-ui-test
+bin/veyra build tests/data/ui_mount_lifecycle_service.ve --lib \
+  -o /tmp/veyra-ui-test/libmount_lifecycle.dylib
+VEYRA_UI_LIBRARY=/tmp/veyra-ui-test/libmount_lifecycle.dylib \
+  bin/veyra test tests/layout/public_mount_lifecycle.ve \
+    tests/layout/appkit_bounds_hit_test.ve --jobs 1 --memory-check
 ```
+
+Геометрия решателя, обход дерева, границы рисования и hit testing проверяются отдельно в `tests/layout`. Прогон настоящего окна и системной кадровой частоты требует активного дисплея; headless-проверки не подтверждают эти свойства. Старые Python/Objective-C пробы в `native/ui/tests` сохранены как исторические источники сценариев.
 
 AppKit может удерживать объекты доступности после закрытия окна. Зарегистрированные реализации Objective-C остаются в памяти процесса, а данные окна и указатели на callback приложения доступны только во время синхронного `vr_ui_run`. Элементы доступности сохраняют идентичность по ключам между кадрами. Все координаты окна и событий остаются в логических пикселях, а геометрия доступности преобразуется AppKit в экранные координаты.

@@ -75,6 +75,7 @@ run_logged check-grpc-client-runner "$VEYRA_BIN" check tests/fixtures/grpcurl/cl
 # only to loopback; run this script serially and never parallelize fixed ports.
 run_logged test-openapi "$VEYRA_BIN" test tests/server_openapi_test.ve --jobs 1 --memory-check --timeout 120
 run_logged test-pagination "$VEYRA_BIN" test tests/server_pagination_test.ve --jobs 1 --memory-check --timeout 120
+run_logged test-json-response-limit "$VEYRA_BIN" test tests/server_json_response_limit_test.ve --jobs 1 --memory-check --timeout 120
 run_logged run-http1-framing "$VEYRA_BIN" run tests/fixtures/server/http1_request_framing.ve --memory-check
 if ! grep -Fq 'bounded HTTP/1.1 request framing ok' "$ARTIFACT_DIR/run-http1-framing.log"; then
     printf '1\n' > "$ARTIFACT_DIR/run-http1-framing-marker.exit"

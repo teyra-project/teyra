@@ -321,3 +321,126 @@ export fn compileCheckedDelete(catalog:&CheckedOrmCatalog,target:&CheckedEntityS
     let where="";match _appendWritePredicates(catalog,entityIndex,predicates,dialect,limits,parameters){Ok(value)=>{where=value;},Err(error)=>{return Err(error);}}
     sql+=where;return _finishCheckedMutation(catalog,entityIndex,CheckedOrmMutationKind.Delete,sql,parameters,limits);
 }
+
+// Batch planning consumes each input key at most once per bounded IN query;
+// source metadata retains the caller's original order for downstream grouping.
+export enum CheckedOrmBatchDirection { ManyToOne, OneToMany }
+export struct CheckedOrmBatchProjection { field:string; }
+export struct CheckedOrmBatchSource { sourceIndex:int; queryIndex:int|null; keyIndex:int|null; }
+export struct CheckedOrmBatchQuery { query:CompiledQuery; entityIdentity:string; groupingColumnIndex:int; resultColumns:CheckedOrmResultColumn[]; sourceIndices:int[]; }
+export struct CheckedOrmBatchLoadPlan { relationIdentity:string; direction:CheckedOrmBatchDirection; sourceCount:int; sources:CheckedOrmBatchSource[]; queries:CheckedOrmBatchQuery[]; }
+
+const _MAX_BATCH_SOURCE_KEYS=4096;
+const _MAX_BATCH_QUERY_KEYS=64;
+const _MAX_BATCH_KEY_PAYLOAD_BYTES=16777216;
+
+struct _BatchRelationTarget { direction:CheckedOrmBatchDirection; entityIdentity:string; keyField:string; }
+
+fn _batchRelationTarget(catalog:&CheckedOrmCatalog,identity:&string):Result<_BatchRelationTarget,DbError>{
+    let relationIndex=-1;let i=0;while i<catalog._plannerCatalog.relations.length{if catalog._plannerCatalog.relations[i].identity==identity{relationIndex=i;break;}i+=1;}
+    if relationIndex<0{return Err(_writeError("batch relation is not present in checked ORM catalog"));}
+    match &catalog._plannerCatalog.relations[relationIndex].relation{
+        OrmRelation.ManyToOne(relation)=>{return Ok(new _BatchRelationTarget{direction:CheckedOrmBatchDirection.ManyToOne,entityIdentity:relation.parentEntity,keyField:relation.parentKey});}
+        OrmRelation.OneToMany(relation)=>{return Ok(new _BatchRelationTarget{direction:CheckedOrmBatchDirection.OneToMany,entityIdentity:relation.childEntity,keyField:relation.childForeignKey});}
+        _=>{return Err(_writeError("batch planner supports only checked many-to-one and one-to-many relations"));}
+    }
+}
+
+fn _batchEntityIndex(catalog:&CheckedOrmCatalog,identity:&string):int{let i=0;while i<catalog._plannerCatalog.entities.length{if catalog._plannerCatalog.entities[i].identity==identity{return i;}i+=1;}return -1;}
+
+fn _batchKeyPayloadBytes(value:&SqlValue):int{
+    match &value{
+        SqlValue.Text(text)=>{if text.length>_MAX_BATCH_KEY_PAYLOAD_BYTES/4{return _MAX_BATCH_KEY_PAYLOAD_BYTES+1;}return text.length*4;}
+        SqlValue.Bytes(bytes)=>{return bytes.length;}
+        SqlValue.Null=>{return 0;}
+        SqlValue.Bool(_)=>{return 1;}
+        SqlValue.I64(_)=>{return 8;}
+        SqlValue.U64(_)=>{return 8;}
+        SqlValue.F64(_)=>{return 8;}
+    }
+}
+
+fn _batchProjectionFields(catalog:&CheckedOrmCatalog,entityIndex:int,keyField:&string,columns:&CheckedOrmBatchProjection[],limits:&QueryLimits):Result<int[],DbError>{
+    if columns.length>limits.maxColumns||columns.length>_MAX_WRITE_ASSIGNMENTS{return Err(_writeError("batch projection count exceeds configured bound"));}
+    let indexes:int[]=[];let keyIndex=-1;let i=0;
+    while i<columns.length{
+        let fieldIndex=-1;match _checkedWriteField(catalog,entityIndex,&columns[i].field){Ok(value)=>{fieldIndex=value;},Err(error)=>{return Err(error);}}
+        let j=0;while j<i{if columns[j].field==columns[i].field{return Err(_writeError("batch projection contains a duplicate field"));}j+=1;}
+        if columns[i].field==keyField{keyIndex=i;}
+        indexes.push(fieldIndex);i+=1;
+    }
+    if keyIndex<0{
+        if indexes.length>=limits.maxColumns||indexes.length>=_MAX_WRITE_ASSIGNMENTS{return Err(_writeError("batch grouping key does not fit the projection bound"));}
+        let keyFieldIndex=-1;match _checkedWriteField(catalog,entityIndex,keyField){Ok(value)=>{keyFieldIndex=value;},Err(error)=>{return Err(error);}}
+        indexes.push(keyFieldIndex);keyIndex=indexes.length-1;
+    }
+    return Ok(indexes);
+}
+
+fn _batchQuery(catalog:&CheckedOrmCatalog,entityIndex:int,keyFieldIndex:int,direction:CheckedOrmBatchDirection,indexes:int[],sourceIndices:int[],sourceKeys:SqlValue[],dialect:SqlDialect,limits:&QueryLimits):Result<CheckedOrmBatchQuery,DbError>{
+    if sourceKeys.length==0||sourceKeys.length!=sourceIndices.length||sourceKeys.length>_MAX_BATCH_QUERY_KEYS||sourceKeys.length>limits.maxParameters{return Err(_writeError("batch query key count is outside its configured bound"));}
+    if limits.maxPredicates<1{return Err(_writeError("query limits do not permit the batch key predicate"));}
+    const entity=&catalog._plannerCatalog.entities[entityIndex];let table="";match _quoteWriteIdentifier(&entity.table,limits){Ok(value)=>{table=value;},Err(error)=>{return Err(error);}}
+    let sql="SELECT ";let resultColumns:CheckedOrmResultColumn[]=[];let i=0;let groupingColumnIndex=-1;
+    while i<indexes.length{
+        const field=&entity.fields[indexes[i]];let column="";match _quoteWriteIdentifier(&field.column,limits){Ok(value)=>{column=value;},Err(error)=>{return Err(error);}}
+        if i>0{sql+=", ";}sql+=column;
+        if indexes[i]==keyFieldIndex{groupingColumnIndex=i;}
+        let mapped:OrmResultColumn=new OrmResultColumn{index:i,entityIdentity:entity.identity,fieldName:field.name,column:field.column,typeId:field.typeId,nullable:field.nullable};
+        const checked=match _checkedResultColumn(catalog,&mapped){Ok(value)=>{value},Err(error)=>{return Err(error);}};
+        resultColumns.push(checked);i+=1;
+    }
+    if groupingColumnIndex<0{return Err(_writeError("batch grouping key is missing from its result projection"));}
+    const keyField=&entity.fields[keyFieldIndex];let keyColumn="";match _quoteWriteIdentifier(&keyField.column,limits){Ok(value)=>{keyColumn=value;},Err(error)=>{return Err(error);}}
+    sql+=" FROM "+table+" WHERE "+keyColumn+" IN (";
+    let parameters:SqlParameter[]=[];i=0;while i<sourceKeys.length{
+        if i>0{sql+=", ";}
+        const position=parameters.length;parameters.push(new SqlParameter{position:position,name:null,value:clone(sourceKeys[i])});sql+=_writePlaceholder(dialect,position);i+=1;
+    }
+    sql+=") ORDER BY "+keyColumn+" ASC";
+    if direction==CheckedOrmBatchDirection.OneToMany{
+        let primaryIndex=-1;i=0;while i<entity.fields.length{if entity.fields[i].primaryKey{primaryIndex=i;break;}i+=1;}
+        if primaryIndex<0{return Err(_writeError("one-to-many batch target requires a checked primary key for stable row order"));}
+        if primaryIndex!=keyFieldIndex{let primaryColumn="";match _quoteWriteIdentifier(&entity.fields[primaryIndex].column,limits){Ok(value)=>{primaryColumn=value;},Err(error)=>{return Err(error);}}sql+=", "+primaryColumn+" ASC";}
+    }
+    if sql.length>limits.maxSqlUnits||sql.length>_MAX_WRITE_SQL{return Err(_writeError("compiled batch SQL exceeds the configured bound"));}
+    match validateParameters(&parameters){Ok(_)=>{},Err(_)=>{return Err(_writeError("compiled batch parameter positions are invalid"));}}
+    return Ok(new CheckedOrmBatchQuery{query:new CompiledQuery{sql:sql,parameters:parameters},entityIdentity:entity.identity,groupingColumnIndex:groupingColumnIndex,resultColumns:resultColumns,sourceIndices:clone(sourceIndices)});
+}
+
+export fn planCheckedRelationBatch(catalog:&CheckedOrmCatalog,relationIdentity:&string,sourceKeys:&SqlValue[],columns:&CheckedOrmBatchProjection[],dialect:SqlDialect,limits:&QueryLimits):Result<CheckedOrmBatchLoadPlan,DbError>{
+    if !_validWriteLimits(limits){return Err(_writeError("query limits are invalid or exceed batch planner hard ceilings"));}
+    if sourceKeys.length>_MAX_BATCH_SOURCE_KEYS{return Err(_writeError("batch source key count exceeds its hard bound"));}
+    const target=match _batchRelationTarget(catalog,relationIdentity){Ok(value)=>{value},Err(error)=>{return Err(error);}};
+    const entityIndex=_batchEntityIndex(catalog,&target.entityIdentity);if entityIndex<0{return Err(_writeError("checked relation target entity is absent from catalog"));}
+    const keyFieldIndex=match _checkedWriteField(catalog,entityIndex,&target.keyField){Ok(value)=>{value},Err(error)=>{return Err(error);}};
+    const indexes=match _batchProjectionFields(catalog,entityIndex,&target.keyField,columns,limits){Ok(value)=>{value},Err(error)=>{return Err(error);}};
+    let capacity=_MAX_BATCH_QUERY_KEYS;if limits.maxParameters<capacity{capacity=limits.maxParameters;}
+    let sources:CheckedOrmBatchSource[]=[];let queries:CheckedOrmBatchQuery[]=[];let pendingIndices:int[]=[];let pendingKeys:SqlValue[]=[];let i=0;let payloadBytes=0;
+    while i<sourceKeys.length{
+        const keyBytes=_batchKeyPayloadBytes(&sourceKeys[i]);
+        if keyBytes>_MAX_BATCH_KEY_PAYLOAD_BYTES-payloadBytes{return Err(_writeError("batch source key payload exceeds its 16777216-byte hard bound"));}
+        payloadBytes+=keyBytes;
+        let isNull=false;match &sourceKeys[i]{SqlValue.Null=>{isNull=true;}_=>{}}
+        if isNull{
+            if target.direction==CheckedOrmBatchDirection.OneToMany{return Err(_writeError("one-to-many source parent keys cannot be NULL"));}
+            sources.push(new CheckedOrmBatchSource{sourceIndex:i,queryIndex:null,keyIndex:null});
+        }else{
+            if capacity==0{return Err(_writeError("query parameter limit does not allow batch keys"));}
+            sources.push(new CheckedOrmBatchSource{sourceIndex:i,queryIndex:null,keyIndex:null});
+            pendingIndices.push(i);pendingKeys.push(clone(sourceKeys[i]));
+            if pendingKeys.length==capacity{
+                const batch=match _batchQuery(catalog,entityIndex,keyFieldIndex,target.direction,clone(indexes),clone(pendingIndices),clone(pendingKeys),dialect,limits){Ok(value)=>{value},Err(error)=>{return Err(error);}};
+                const queryIndex=queries.length;let k=0;while k<pendingIndices.length{sources[pendingIndices[k]].queryIndex=queryIndex;sources[pendingIndices[k]].keyIndex=k;k+=1;}
+                queries.push(batch);pendingIndices=[];pendingKeys=[];
+            }
+        }
+        i+=1;
+    }
+    if pendingKeys.length>0{
+        const batch=match _batchQuery(catalog,entityIndex,keyFieldIndex,target.direction,clone(indexes),clone(pendingIndices),clone(pendingKeys),dialect,limits){Ok(value)=>{value},Err(error)=>{return Err(error);}};
+        const queryIndex=queries.length;let k=0;while k<pendingIndices.length{sources[pendingIndices[k]].queryIndex=queryIndex;sources[pendingIndices[k]].keyIndex=k;k+=1;}
+        queries.push(batch);
+    }
+    return Ok(new CheckedOrmBatchLoadPlan{relationIdentity:relationIdentity,direction:target.direction,sourceCount:sourceKeys.length,sources:sources,queries:queries});
+}

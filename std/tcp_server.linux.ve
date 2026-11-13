@@ -1,0 +1,279 @@
+// Linux arm64 HTTPS listener. The TLS profile is HTTP/1 only and uses
+// OpenSSL 3 directly through its C ABI; see docs/net/openssl-server-contract.md.
+import { Pointer, fromAddress, nullPointer, utf8 as cString, bytes as packedBytes, free, readBytes } from "std/ffi";
+import { allocate, release, offset, loadU8, storeU8, loadU32, storeU32, loadI32 } from "std/raw";
+import { share, read, write, clone } from "std/memory";
+import { utf8 as encodeUtf8 } from "std/text";
+import { Future } from "std/tasks";
+import { monotonicNanos } from "std/time";
+import { IoLoop, IoWaitHandle, IoEvents, IoStatus, IoLoopError } from "./io_loop";
+import { HttpRequest, RequestParser } from "./http1_request";
+
+import native fn _socket(domain: int, kind: int, protocol: int): int from "c" as "socket";
+import native fn _bind(fd: int, address: Pointer, length: u32): int from "c" as "bind";
+import native fn _listen(fd: int, backlog: int): int from "c" as "listen";
+import native fn _accept(fd: int, address: Pointer, length: Pointer): int from "c" as "accept";
+import native fn _getSockName(fd: int, address: Pointer, length: Pointer): int from "c" as "getsockname";
+import native fn _inetPton(family: int, address: Pointer, output: Pointer): int from "c" as "inet_pton";
+import native fn _fcntl(fd: int, command: int, arg: int): int from "c" as "fcntl";
+import native fn _recv(fd: int, buffer: Pointer, length: u64, flags: int): i64 from "c" as "recv";
+import native fn _close(fd: int): int from "c" as "close";
+import native fn _errno(): Pointer from "c" as "__errno_location";
+
+import native fn _tlsServerMethod(): Pointer from "libssl.so.3" as "TLS_server_method";
+import native fn _tlsCtxNew(method: Pointer): Pointer from "libssl.so.3" as "SSL_CTX_new";
+import native fn _tlsCtxFree(context: Pointer): void from "libssl.so.3" as "SSL_CTX_free";
+import native fn _tlsCtxControl(context: Pointer, command: int, value: i64, data: Pointer): i64 from "libssl.so.3" as "SSL_CTX_ctrl";
+import native fn _tlsCtxOptions(context: Pointer, options: u64): u64 from "libssl.so.3" as "SSL_CTX_set_options";
+import native fn _tlsCtxCertificate(context: Pointer, path: Pointer): int from "libssl.so.3" as "SSL_CTX_use_certificate_chain_file";
+import native fn _tlsCtxPrivateKey(context: Pointer, path: Pointer, fileType: int): int from "libssl.so.3" as "SSL_CTX_use_PrivateKey_file";
+import native fn _tlsCtxCheckKey(context: Pointer): int from "libssl.so.3" as "SSL_CTX_check_private_key";
+import native fn _tlsNew(context: Pointer): Pointer from "libssl.so.3" as "SSL_new";
+import native fn _tlsFree(session: Pointer): void from "libssl.so.3" as "SSL_free";
+import native fn _tlsSetFd(session: Pointer, fd: int): int from "libssl.so.3" as "SSL_set_fd";
+import native fn _tlsAccept(session: Pointer): int from "libssl.so.3" as "SSL_accept";
+import native fn _tlsRead(session: Pointer, buffer: Pointer, capacity: u64, received: &mut u64): int from "libssl.so.3" as "SSL_read_ex";
+import native fn _tlsWrite(session: Pointer, buffer: Pointer, length: u64, written: &mut u64): int from "libssl.so.3" as "SSL_write_ex";
+import native fn _tlsGetError(session: Pointer, result: int): int from "libssl.so.3" as "SSL_get_error";
+import native fn _tlsShutdown(session: Pointer): int from "libssl.so.3" as "SSL_shutdown";
+import native fn _tlsClearErrors(): void from "libcrypto.so.3" as "ERR_clear_error";
+
+const _AF_INET = 2;
+const _SOCK_STREAM = 1;
+const _O_NONBLOCK = 2048;
+const _F_GETFL = 3;
+const _F_SETFL = 4;
+const _F_GETFD = 1;
+const _F_SETFD = 2;
+const _FD_CLOEXEC = 1;
+const _EINTR = 4;
+const _EAGAIN = 11;
+const _MSG_DONTWAIT = 64;
+const _TLS_CTRL_SET_MIN_PROTO_VERSION = 123;
+const _TLS1_2_VERSION = 771;
+const _TLS_OP_NO_COMPRESSION: u64 = 131072;
+const _SSL_FILETYPE_PEM = 1;
+const _SSL_ERROR_WANT_READ = 2;
+const _SSL_ERROR_WANT_WRITE = 3;
+const _SSL_ERROR_ZERO_RETURN = 6;
+const _MAX_BODY = 33554432;
+const _READ_CHUNK = 16384;
+const _BACKLOG = 16;
+
+struct _ListenerState { fd: int; port: int; closed: bool; active: bool; context: u64; }
+struct _OwnedFd { fd: int; }
+struct _ConnectionState { fd: int; session: u64; }
+struct _ConnectionRequest { request: HttpRequest; connection: Shared<_ConnectionState>; }
+export struct TcpListener { private _state: Shared<_ListenerState>; }
+export struct HttpResponse { status: int; body: u8[]; }
+
+fn _errnoValue(): int => unsafe loadI32(unsafe _errno());
+fn _freeAddress(address: u64) { unsafe free(unsafe fromAddress(address)); }
+fn _releaseAddress(address: u64) { unsafe release(unsafe fromAddress(address)); }
+fn _writeU8(pointer: &Pointer, index: int, value: int) { unsafe storeU8(unsafe offset(pointer, i64(index)), u8(value)); }
+fn _decimal(value: int): string {
+    if value == 0 { return "0"; }
+    let n = value; let result = "";
+    while n > 0 { result = "0123456789".slice(n % 10, n % 10 + 1) + result; n = n / 10; }
+    return result;
+}
+fn _setFdFlags(fd: int): Result<null, string> {
+    let flags = 0;
+    while true { flags = unsafe _fcntl(fd, _F_GETFL, 0); if flags >= 0 { break; } if _errnoValue() != _EINTR { return Err("fcntl(F_GETFL) failed"); } }
+    while unsafe _fcntl(fd, _F_SETFL, flags | _O_NONBLOCK) < 0 { if _errnoValue() != _EINTR { return Err("fcntl(O_NONBLOCK) failed"); } }
+    while true { flags = unsafe _fcntl(fd, _F_GETFD, 0); if flags >= 0 { break; } if _errnoValue() != _EINTR { return Err("fcntl(F_GETFD) failed"); } }
+    while unsafe _fcntl(fd, _F_SETFD, flags | _FD_CLOEXEC) < 0 { if _errnoValue() != _EINTR { return Err("fcntl(FD_CLOEXEC) failed"); } }
+    return Ok(null);
+}
+fn _checkReady(events: &IoEvents, writable: bool, hangup: bool): Result<null, string> {
+    if events.status == IoStatus.Closed { return Err("I/O loop closed during TLS operation"); }
+    if events.status == IoStatus.TimedOut { return Err("TLS operation timed out"); }
+    if events.error || events.invalid { return Err("TLS socket readiness failed"); }
+    if writable && events.writable { return Ok(null); }
+    if !writable && (events.readable || (hangup && events.hangup)) { return Ok(null); }
+    return Err("TLS readiness completed without requested event");
+}
+fn _remainingMillis(deadline:u64):int {
+    const now=monotonicNanos();
+    if now>=deadline { return 0; }
+    const remaining=deadline-now;
+    let millis=remaining/u64(1000000);
+    if remaining%u64(1000000)!=u64(0) { millis += u64(1); }
+    if millis>u64(2147483647) { return 2147483647; }
+    return int(millis);
+}
+async fn _wait(loop: IoLoop, fd: int, writable: bool, deadline:u64): Result<null, string> {
+    const timeout=_remainingMillis(deadline);
+    if timeout<=0 { return Err("TLS operation timed out"); }
+    let registration: Result<IoWaitHandle, IoLoopError> = Err(IoLoopError.Unsupported);
+    if writable { registration = loop.waitWritable(fd, timeout); } else { registration = loop.waitReadable(fd, timeout); }
+    match registration {
+        Err(_) => { return Err("cannot register TLS socket readiness"); },
+        Ok(handle) => { defer { handle.cancel(); } const events = await handle.future(); return _checkReady(&events, writable, true); }
+    }
+}
+async fn _tlsOperationWait(loop: IoLoop, fd: int, session: u64, status: int, deadline:u64): Result<null, string> {
+    const error = unsafe _tlsGetError(unsafe fromAddress(session), status);
+    if error == _SSL_ERROR_WANT_READ { return await _wait(clone(&loop), fd, false, deadline); }
+    if error == _SSL_ERROR_WANT_WRITE { return await _wait(clone(&loop), fd, true, deadline); }
+    if error == _SSL_ERROR_ZERO_RETURN { return Err("peer sent TLS close_notify before HTTP response completed"); }
+    return Err("OpenSSL TLS operation failed");
+}
+fn _createContext(certificatePath: &string, privateKeyPath: &string): Result<u64, string> {
+    const cert = cString(certificatePath)?; const certAddress = cert.address();
+    defer { _freeAddress(certAddress); }
+    const key = cString(privateKeyPath)?; const keyAddress = key.address();
+    defer { _freeAddress(keyAddress); }
+    const method = unsafe _tlsServerMethod();
+    if method.isNull() { return Err("OpenSSL TLS server method unavailable"); }
+    const context = unsafe _tlsCtxNew(method);
+    if context.isNull() { return Err("cannot create OpenSSL server context"); }
+    const contextAddress = context.address();
+    let keep = false;
+    defer { if !keep { unsafe _tlsCtxFree(unsafe fromAddress(contextAddress)); } }
+    if unsafe _tlsCtxControl(unsafe fromAddress(contextAddress), _TLS_CTRL_SET_MIN_PROTO_VERSION, i64(_TLS1_2_VERSION), unsafe nullPointer()) != 1 { return Err("cannot require TLS 1.2 or newer"); }
+    unsafe _tlsCtxOptions(unsafe fromAddress(contextAddress), _TLS_OP_NO_COMPRESSION);
+    if unsafe _tlsCtxCertificate(unsafe fromAddress(contextAddress), unsafe fromAddress(certAddress)) != 1 { return Err("cannot load TLS certificate chain"); }
+    if unsafe _tlsCtxPrivateKey(unsafe fromAddress(contextAddress), unsafe fromAddress(keyAddress), _SSL_FILETYPE_PEM) != 1 { return Err("cannot load TLS private key"); }
+    if unsafe _tlsCtxCheckKey(unsafe fromAddress(contextAddress)) != 1 { return Err("TLS private key does not match certificate"); }
+    keep = true;
+    return Ok(contextAddress);
+}
+fn _closeOwnedFd(owner: Shared<_OwnedFd>) {
+    const fd = write(owner, state => { const value = state.fd; state.fd = -1; return value; });
+    if fd >= 0 { unsafe _close(fd); }
+}
+fn _closeListener(state: Shared<_ListenerState>):bool {
+    const snapshot = write(state, state => { if state.closed { return new _ListenerClose { fd: -1, context: 0 }; } state.closed = true; state.active = false; const fd = state.fd; state.fd = -1; const context = state.context; state.context = 0; return new _ListenerClose { fd: fd, context: context }; });
+    if snapshot.fd >= 0 { unsafe _close(snapshot.fd); }
+    if snapshot.context != 0 { unsafe _tlsCtxFree(unsafe fromAddress(snapshot.context)); }
+    return snapshot.fd>=0 || snapshot.context!=0;
+}
+struct _ListenerClose { fd: int; context: u64; }
+
+// Certificate/key/context checks complete before any socket is opened.
+export fn TcpListener.bindTlsIpv4(address: &string, port: int, certificatePath: &string, privateKeyPath: &string): Result<Self, string> {
+    if port < 0 || port > 65535 { return Err("TCP port is outside 0..65535"); }
+    const context = _createContext(certificatePath, privateKeyPath)?;
+    let keepContext = false;
+    defer { if !keepContext { unsafe _tlsCtxFree(unsafe fromAddress(context)); } }
+    const text = cString(address)?; const textAddress = text.address();
+    defer { _freeAddress(textAddress); }
+    const sockaddr = unsafe allocate(16); const sockaddrAddress = sockaddr.address();
+    defer { _releaseAddress(sockaddrAddress); }
+    const length = unsafe allocate(4); const lengthAddress = length.address();
+    defer { _releaseAddress(lengthAddress); }
+    let i=0; while i<16 { _writeU8(&sockaddr, i, 0); i += 1; }
+    _writeU8(&sockaddr, 0, _AF_INET); _writeU8(&sockaddr, 1, 0); _writeU8(&sockaddr, 2, port / 256); _writeU8(&sockaddr, 3, port % 256);
+    if unsafe _inetPton(_AF_INET, unsafe fromAddress(textAddress), unsafe offset(unsafe fromAddress(sockaddrAddress), 4)) != 1 { return Err("invalid IPv4 address literal"); }
+    const fd = unsafe _socket(_AF_INET, _SOCK_STREAM, 0);
+    if fd < 0 { return Err("cannot create TCP socket"); }
+    let keepFd = false; defer { if !keepFd { unsafe _close(fd); } }
+    _setFdFlags(fd)?;
+    if unsafe _bind(fd, unsafe fromAddress(sockaddrAddress), 16) < 0 { return Err("cannot bind TCP socket (errno " + _decimal(_errnoValue()) + ")"); }
+    if unsafe _listen(fd, _BACKLOG) < 0 { return Err("cannot listen on TCP socket"); }
+    unsafe storeU32(unsafe fromAddress(lengthAddress), u32(16));
+    if unsafe _getSockName(fd, unsafe fromAddress(sockaddrAddress), unsafe fromAddress(lengthAddress)) < 0 { return Err("getsockname failed for TCP listener"); }
+    const boundPort = int(unsafe loadU8(unsafe offset(unsafe fromAddress(sockaddrAddress), 2))) * 256 + int(unsafe loadU8(unsafe offset(unsafe fromAddress(sockaddrAddress), 3)));
+    keepFd = true; keepContext = true;
+    return Ok(new TcpListener { _state: share(new _ListenerState { fd: fd, port: boundPort, closed: false, active: false, context: context }) });
+}
+export fn TcpListener.localPort(self: &Self): int => read(self._state, state => state.port);
+export fn TcpListener.close(self: &Self): bool {
+    const snapshot=write(self._state, state => {
+        if state.closed || state.active { return new _ListenerClose { fd:-1, context:0 }; }
+        state.closed=true; const fd=state.fd; state.fd=-1; const context=state.context; state.context=0;
+        return new _ListenerClose { fd:fd, context:context };
+    });
+    if snapshot.fd>=0 { unsafe _close(snapshot.fd); }
+    if snapshot.context!=0 { unsafe _tlsCtxFree(unsafe fromAddress(snapshot.context)); }
+    return snapshot.fd>=0 || snapshot.context!=0;
+}
+
+async fn _acceptTls(state: Shared<_ListenerState>, loop: IoLoop): Result<_ConnectionRequest, string> {
+    const setup = write(state, state => { if state.closed || state.active { return new _AcceptSetup { fd: -1, context: 0 }; } state.active=true; return new _AcceptSetup { fd: state.fd, context: state.context }; });
+    if setup.fd < 0 { return Err("TLS listener is closed or already serving a connection"); }
+    defer { _closeListener(clone(&state)); }
+    let clientFd = -1;
+    let sessionAddress:u64 = 0;
+    let transferred = false;
+    defer {
+        if !transferred {
+            if sessionAddress != 0 { unsafe _tlsClearErrors(); unsafe _tlsShutdown(unsafe fromAddress(sessionAddress)); unsafe _tlsFree(unsafe fromAddress(sessionAddress)); }
+            if clientFd >= 0 { unsafe _close(clientFd); }
+        }
+    }
+    const acceptDeadline=monotonicNanos()+u64(30000000000);
+    while clientFd < 0 {
+        (await _wait(clone(&loop), setup.fd, false, acceptDeadline))?;
+        clientFd = unsafe _accept(setup.fd, unsafe nullPointer(), unsafe nullPointer());
+        if clientFd < 0 { const error = _errnoValue(); if error == _EINTR || error == _EAGAIN { continue; } return Err("accept failed"); }
+    }
+    _setFdFlags(clientFd)?;
+    const session = unsafe _tlsNew(unsafe fromAddress(setup.context));
+    if session.isNull() { return Err("cannot create OpenSSL TLS session"); }
+    sessionAddress = session.address();
+    if unsafe _tlsSetFd(unsafe fromAddress(sessionAddress), clientFd) != 1 { return Err("cannot attach TLS session to accepted socket"); }
+    const handshakeDeadline=monotonicNanos()+u64(30000000000);
+    while true {
+        unsafe _tlsClearErrors(); const status = unsafe _tlsAccept(unsafe fromAddress(sessionAddress));
+        if status == 1 { break; }
+        (await _tlsOperationWait(clone(&loop), clientFd, sessionAddress, status, handshakeDeadline))?;
+    }
+    let parser = RequestParser.default();
+    const buffer = unsafe allocate(u64(_READ_CHUNK)); const bufferAddress = buffer.address();
+    defer { _releaseAddress(bufferAddress); }
+    const requestDeadline=monotonicNanos()+u64(30000000000);
+    while true {
+        match parser.next() { Ok(request) => { match request { value: HttpRequest => { const connection = share(new _ConnectionState { fd: clientFd, session: sessionAddress }); transferred = true; return Ok(new _ConnectionRequest { request: value, connection: connection }); }, null => {} } }, Err(message) => { return Err(message); } }
+        let received: u64 = 0; unsafe _tlsClearErrors();
+        const status = unsafe _tlsRead(unsafe fromAddress(sessionAddress), unsafe fromAddress(bufferAddress), u64(_READ_CHUNK), received);
+        if status == 1 && received > 0 { const bytes = unsafe readBytes(unsafe fromAddress(bufferAddress), int(received))?; parser.feed(&bytes)?; continue; }
+        const error = unsafe _tlsGetError(unsafe fromAddress(sessionAddress), status);
+        if error == _SSL_ERROR_ZERO_RETURN { parser.finish()?; return Err("peer closed TLS before sending a complete HTTP request"); }
+        (await _tlsOperationWait(clone(&loop), clientFd, sessionAddress, status, requestDeadline))?;
+    }
+}
+struct _AcceptSetup { fd: int; context: u64; }
+fn _closeConnection(connection:Shared<_ConnectionState>) {
+    const resources = write(connection, state => { const fd=state.fd; const session=state.session; state.fd=-1; state.session=0; return new _ConnectionResources { fd:fd, session:session }; });
+    if resources.session != 0 { unsafe _tlsClearErrors(); unsafe _tlsShutdown(unsafe fromAddress(resources.session)); unsafe _tlsFree(unsafe fromAddress(resources.session)); }
+    if resources.fd >= 0 { unsafe _close(resources.fd); }
+}
+struct _ConnectionResources { fd:int; session:u64; }
+
+async fn _writeTlsResponse(loop: IoLoop, fd: int, session: u64, response: HttpResponse): Result<null, string> {
+    if response.status < 200 || response.status > 599 { return Err("HTTP response status must be in 200..599"); }
+    if response.body.length > _MAX_BODY { return Err("HTTP response body exceeds 32 MiB"); }
+    const head = "HTTP/1.1 " + _decimal(response.status) + " Response\r\nContent-Length: " + _decimal(response.body.length) + "\r\nConnection: close\r\n\r\n";
+    const headBytes = encodeUtf8(&head)?;
+    let headPacked = packedBytes(&headBytes); let headAddress = headPacked.address(); defer { _freeAddress(headAddress); }
+    let bodyPacked = packedBytes(&response.body); let bodyAddress = bodyPacked.address(); defer { _freeAddress(bodyAddress); }
+    const buffers = [new _TlsWriteBuffer { address: headAddress, length: headBytes.length }, new _TlsWriteBuffer { address: bodyAddress, length: response.body.length }];
+    const writeDeadline=monotonicNanos()+u64(30000000000);
+    let i=0;
+    while i<buffers.length {
+        let sent=0;
+        while sent<buffers[i].length {
+            let written:u64=0; unsafe _tlsClearErrors();
+            const status=unsafe _tlsWrite(unsafe fromAddress(session), unsafe offset(unsafe fromAddress(buffers[i].address), i64(sent)), u64(buffers[i].length-sent), written);
+            if status==1 && written>0 { sent += int(written); continue; }
+            (await _tlsOperationWait(clone(&loop), fd, session, status, writeDeadline))?;
+        }
+        i += 1;
+    }
+    return Ok(null);
+}
+struct _TlsWriteBuffer { address:u64; length:int; }
+
+// The caller drives the returned Future with IoLoop.driveFuture().
+export fn TcpListener.serveOneWith(self:&Self, loop:&IoLoop, handler:fn(&HttpRequest):Result<HttpResponse,string>): Future<Result<HttpRequest,string>> => _serveOneWith(clone(self._state), clone(loop), handler);
+async fn _serveOneWith(state:Shared<_ListenerState>, loop:IoLoop, handler:fn(&HttpRequest):Result<HttpResponse,string>):Result<HttpRequest,string> {
+    const accepted = (await _acceptTls(clone(&state), clone(&loop)))?;
+    defer { _closeConnection(clone(&accepted.connection)); }
+    const response = handler(&accepted.request)?;
+    const fd=read(accepted.connection, value=>value.fd);
+    const session=read(accepted.connection, value=>value.session);
+    (await _writeTlsResponse(clone(&loop), fd, session, response))?;
+    return Ok(clone(accepted.request));
+}

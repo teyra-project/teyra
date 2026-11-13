@@ -2,6 +2,7 @@
 const vscode = require('vscode');
 const {LanguageClient, TransportKind, State} = require('vscode-languageclient/node');
 const {resolveServer} = require('./server.cjs');
+const {createWatchers, disposeWatchers} = require('./watchers.cjs');
 let client;
 let output;
 let status;
@@ -27,19 +28,19 @@ async function start(context) {
   if (client) { const previous = client; client = undefined; await previous.stop(); }
   const command = await resolveServer({extensionPath: context.extensionPath, configured: configuredExecutable()});
   output.appendLine(`Starting native Veyra language server: ${command}`);
-  const watcher = vscode.workspace.createFileSystemWatcher('**/*.ve');
+  const watchers = createWatchers(vscode.workspace, vscode.RelativePattern);
   const next = new LanguageClient('veyra', 'Veyra', {command, transport: TransportKind.stdio}, {
     documentSelector: [{scheme: 'file', language: 'veyra'}],
     initializationOptions: options(),
-    synchronize: {configurationSection: 'veyra', fileEvents: watcher},
+    synchronize: {configurationSection: 'veyra', fileEvents: watchers},
     outputChannel: output,
     markdown: {isTrusted: false, supportHtml: false}
   });
   client = next;
   try { await next.start(); }
-  catch (error) { watcher.dispose(); if (client === next) client = undefined; throw error; }
+  catch (error) { disposeWatchers(watchers); if (client === next) client = undefined; throw error; }
   // A stopped/restarted client owns no outstanding file watcher.
-  next.onDidChangeState(event => { if (event.newState === State.Stopped) watcher.dispose(); });
+  next.onDidChangeState(event => { if (event.newState === State.Stopped) disposeWatchers(watchers); });
 }
 function enqueueStart(context) {
   lifecycle = lifecycle.catch(() => {}).then(() => start(context));

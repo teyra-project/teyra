@@ -1,0 +1,121 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ $# -ne 3 ]]; then
+  echo "usage: $0 <accepted-veyra-executable> <task-root> <fresh-output-root>" >&2
+  exit 64
+fi
+
+veyra_bin="$1"
+task_root="$2"
+out_root="$3"
+archive="/private/tmp/thorvg-v1.1.2.tar.gz"
+source_tree="/private/tmp/thorvg-src-1.1.2"
+local_library="/private/tmp/thorvg-build-1.1.2/src/libthorvg-1.1.dylib"
+expected_archive="cd466f4abf2522a6dcdc1a69a75d04a214b7163c89731fb8481eceaa6cb73842"
+expected_library="e2ed31bdf7fd88168ec9fb99e8584a0fcc9fc538da56a4858ea3ae7334041bd6"
+
+if [[ ! -x "$veyra_bin" || ! -d "$task_root/std" || ! -f "$archive" || ! -d "$source_tree" || ! -f "$local_library" ]]; then
+  echo "missing accepted compiler, task std source, pinned archive, source tree, or local library" >&2
+  exit 66
+fi
+if [[ -e "$out_root" ]]; then
+  echo "output path must be fresh: $out_root" >&2
+  exit 73
+fi
+
+mkdir -p "$out_root/no-network/curl-bin" "$out_root/archive-source" "$out_root/package/lib" "$out_root/package/include/thorvg-1" "$out_root/package/licenses" "$out_root/package/tests" "$out_root/package/fixtures"
+cat > "$out_root/no-network/curl-bin/curl" <<'GUARD'
+#!/bin/sh
+echo "network access blocked by ThorVG package gate" >&2
+exit 97
+GUARD
+chmod 755 "$out_root/no-network/curl-bin/curl"
+export PATH="$out_root/no-network/curl-bin:/opt/local/bin:/usr/bin:/bin"
+
+archive_hash="$(/usr/bin/shasum -a 256 "$archive" | /usr/bin/awk '{print $1}')"
+library_hash="$(/usr/bin/shasum -a 256 "$local_library" | /usr/bin/awk '{print $1}')"
+compiler_hash="$(/usr/bin/shasum -a 256 "$veyra_bin" | /usr/bin/awk '{print $1}')"
+if [[ "$archive_hash" != "$expected_archive" || "$library_hash" != "$expected_library" ]]; then
+  echo "pinned local archive or dylib hash mismatch" >&2
+  exit 65
+fi
+
+/usr/bin/tar -xzf "$archive" -C "$out_root/archive-source"
+archive_source="$out_root/archive-source/thorvg-1.1.2"
+if [[ ! -f "$archive_source/LICENSE" || ! -f "$archive_source/src/bindings/capi/thorvg_capi.h" || ! -f "$archive_source/inc/thorvg.h" ]]; then
+  echo "source archive lacks expected release files" >&2
+  exit 65
+fi
+/usr/bin/diff -qr "$source_tree" "$archive_source" > "$out_root/source-tree-diff.txt"
+
+/bin/cp "$local_library" "$out_root/package/lib/libthorvg-1.1.dylib"
+/bin/cp "$archive_source/src/bindings/capi/thorvg_capi.h" "$out_root/package/include/thorvg-1/thorvg_capi.h"
+/bin/cp "$archive_source/inc/thorvg.h" "$out_root/package/include/thorvg-1/thorvg.h"
+/bin/cp "$archive_source/LICENSE" "$out_root/package/licenses/LICENSE"
+
+library_id="$(/usr/bin/otool -D "$out_root/package/lib/libthorvg-1.1.dylib" | /usr/bin/tail -n 1)"
+if [[ "$library_id" != "@rpath/libthorvg-1.1.dylib" ]]; then
+  echo "unexpected install name: $library_id" >&2
+  exit 65
+fi
+/usr/bin/otool -L "$out_root/package/lib/libthorvg-1.1.dylib" > "$out_root/package-dependencies.txt"
+if /usr/bin/awk 'NR > 1 { if ($1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// && $1 !~ /^@rpath\/libthorvg-1\.1\.dylib$/) bad=1 } END { exit !bad }' "$out_root/package-dependencies.txt"; then
+  echo "package has non-system or unexpected dynamic dependencies" >&2
+  exit 65
+fi
+
+# This test overlay changes only the ThorVG library identifier to a relative
+# staged path and the two newly collected module imports to task-local paths.
+# Production source and shared catalogs are untouched.
+/bin/cp "$task_root/std/media_svg.ve" "$out_root/package/tests/media_svg.ve"
+/bin/cp "$task_root/std/media_lottie.ve" "$out_root/package/tests/media_lottie.ve"
+/bin/cp "$task_root/std/media_svg_test.ve" "$out_root/package/tests/svg_test.ve"
+/bin/cp "$task_root/std/media_lottie_test.ve" "$out_root/package/tests/lottie_test.ve"
+/usr/bin/perl -pi -e 's/from "thorvg"/from "\.\/lib\/libthorvg-1.1.dylib"/g' "$out_root/package/tests/media_svg.ve" "$out_root/package/tests/media_lottie.ve"
+/usr/bin/perl -pi -e 's/from "std\/media\/svg"/from "\.\/media_svg"/g' "$out_root/package/tests/svg_test.ve"
+/usr/bin/perl -pi -e 's/from "std\/media\/lottie"/from "\.\/media_lottie"/g' "$out_root/package/tests/lottie_test.ve"
+/bin/cp "$task_root/fixtures/lottie-two-color-layers.json" "$out_root/package/fixtures/lottie-two-color-layers.json"
+
+if [[ "${DYLD_LIBRARY_PATH+x}" == x || "${DYLD_FRAMEWORK_PATH+x}" == x || "${DYLD_FALLBACK_LIBRARY_PATH+x}" == x ]]; then
+  echo "dynamic loader override variables must be unset before gate execution" >&2
+  exit 65
+fi
+
+receipt="$out_root/receipt.txt"
+{
+  echo "source_archive=$archive"
+  echo "source_archive_sha256=$archive_hash"
+  echo "compiler=$veyra_bin"
+  echo "compiler_sha256=$compiler_hash"
+  echo "compiler_version_output=$($veyra_bin --version 2>&1 | /usr/bin/tr '\n' ' ')"
+  echo "clang_version_output=$(/usr/bin/clang --version 2>&1 | /usr/bin/head -n 1)"
+  echo "ninja_version=$(/opt/local/bin/ninja --version)"
+  echo "source_archive_extraction=byte-identical to $source_tree (diff -qr exit 0)"
+  echo "source_pin=ThorVG v1.1.2 tag b004a77"
+  echo "source_license=MIT; package/licenses/LICENSE"
+  echo "license_sha256=$(/usr/bin/shasum -a 256 "$out_root/package/licenses/LICENSE" | /usr/bin/awk '{print $1}')"
+  echo "c_api_header_sha256=$(/usr/bin/shasum -a 256 "$out_root/package/include/thorvg-1/thorvg_capi.h" | /usr/bin/awk '{print $1}')"
+  echo "cpp_header_sha256=$(/usr/bin/shasum -a 256 "$out_root/package/include/thorvg-1/thorvg.h" | /usr/bin/awk '{print $1}')"
+  echo "library_sha256=$library_hash"
+  echo "library_install_name=$library_id"
+  echo "feature_profile=cpu,shared,capi,threads,svg,lottie; generated Meson profile at /private/tmp/thorvg-build-1.1.2"
+  echo "build_reproducibility=not established by this gate; Meson executable is absent, dylib is an existing local build input"
+  echo "relocation=package tree copied to a fresh directory and loaded via relative dlopen path; DYLD_* overrides unset"
+  echo "test_command=$veyra_bin test $out_root/relocated/tests/svg_test.ve $out_root/relocated/tests/lottie_test.ve --jobs 1 --memory-check"
+} > "$receipt"
+
+# Re-copy the complete package to a different path so the test cannot rely on
+# the initial packaging location. Run from the relocated package root because
+# dlopen resolves the task-local relative library path against process cwd.
+/bin/cp -R "$out_root/package" "$out_root/relocated"
+cd "$out_root/relocated"
+unset DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_FALLBACK_LIBRARY_PATH
+export VEYRA_STD_SOURCE_DIR="$task_root/std"
+"$veyra_bin" test "$out_root/relocated/tests/svg_test.ve" "$out_root/relocated/tests/lottie_test.ve" --jobs 1 --memory-check 2>&1 | /usr/bin/tee "$out_root/runtime.log"
+
+echo "runtime_result=passed" >> "$receipt"
+echo "runtime_log_sha256=$(/usr/bin/shasum -a 256 "$out_root/runtime.log" | /usr/bin/awk '{print $1}')" >> "$receipt"
+echo "package_tree_sha256_list_begin" >> "$receipt"
+(/usr/bin/find "$out_root/relocated" -type f -print | /usr/bin/sort | while IFS= read -r file; do /usr/bin/shasum -a 256 "$file"; done) >> "$receipt"
+echo "package_tree_sha256_list_end" >> "$receipt"

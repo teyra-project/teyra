@@ -47,9 +47,9 @@ export CXX=/usr/bin/clang++
 source_root="$build_root/source/thorvg-1.1.2"
 build_dir="$build_root/build"
 install_root="$build_root/install"
-/usr/bin/mkdir -p "$build_dir"
+/bin/mkdir -p "$build_dir"
 PYTHONPATH="$toolchain" "$python" -m mesonbuild.mesonmain setup "$build_dir" "$source_root" \
-  --prefix="$install_root" \
+  --prefix=/usr/local \
   --buildtype=release \
   --default-library=shared \
   -Dengines=cpu \
@@ -64,9 +64,8 @@ PYTHONPATH="$toolchain" "$python" -m mesonbuild.mesonmain setup "$build_dir" "$s
   -Dfile=false \
   -Dextra=
 /opt/local/bin/ninja -C "$build_dir" -j 1
-PYTHONPATH="$toolchain" "$python" -m mesonbuild.mesonmain install -C "$build_dir"
 
-library="$install_root/lib/libthorvg-1.1.dylib"
+library="$build_dir/src/libthorvg-1.1.dylib"
 if [[ ! -f "$library" ]]; then
   echo "expected installed ThorVG dylib was not produced" >&2
   exit 65
@@ -93,7 +92,7 @@ fi
   echo "meson_setup=--buildtype=release --default-library=shared -Dengines=cpu -Dpartial=true -Dloaders=svg,lottie -Dthreads=true -Dsimd=false -Dbindings=capi -Dtools= -Dtests=false -Dstatic=false -Dfile=false -Dextra="
   echo "network=blocked using task-local curl guard in PATH"
   echo "build_command=/opt/local/bin/ninja -C $build_dir -j 1"
-  echo "install_command=python -m mesonbuild.mesonmain install -C $build_dir"
+  echo "install_step=omitted to preserve @rpath install name; gate stages build-tree dylib plus archived headers/license"
   echo "built_library=$library"
   echo "built_library_sha256=$(/usr/bin/shasum -a 256 "$library" | /usr/bin/awk '{print $1}')"
   echo "built_library_install_name=$(/usr/bin/otool -D "$library" | /usr/bin/tail -n 1)"

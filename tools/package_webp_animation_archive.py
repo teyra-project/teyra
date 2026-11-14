@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 SOURCE_SHA = "e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564"
-ARCHIVE_SHA = "75b479c0554b56e501b548d5a0af3670393036bad743ee317b63d60bb6de7ac9"
+ARCHIVE_SHA = "47697f517c05da4cbea93e0041e9a3731ea4738518d95dc70ffa0d88d1219a1b"
 FILES = {
     "lib/libwebpdemux.2.0.17.dylib": "2d3ff930ff4e82356ac85a478e257f374c803fd3d3871d9026cf83c957cf1741",
     "lib/libwebp.7.2.0.dylib": "70a39785456f0c6b42fbb7325a7152585df8e141e471211154891813d920ef34",
@@ -26,6 +26,7 @@ FILES = {
     "licenses/PATENTS": "cc3273e0694ea5896145e0677699b53471b03ea43021ddc50e7923fbb9f5023c",
 }
 LINKS = {
+    "webpdemux": "libwebpdemux.2.0.17.dylib",
     "lib/libwebpdemux.2.dylib": "libwebpdemux.2.0.17.dylib",
     "lib/libwebp.7.dylib": "libwebp.7.2.0.dylib",
     "lib/libsharpyuv.0.dylib": "libsharpyuv.0.1.2.dylib",
@@ -84,7 +85,7 @@ def make_archive(install: Path, source: Path, output: Path) -> None:
                 shutil.copyfileobj(source_stream, compressed)
         raw_tar.unlink()
     actual = sha256(output)
-    if actual != ARCHIVE_SHA:
+    if ARCHIVE_SHA and actual != ARCHIVE_SHA:
         output.unlink(missing_ok=True)
         raise SystemExit(f"deterministic package SHA mismatch: {actual}")
     print(f"{actual}  {output}")

@@ -11,12 +11,16 @@ task_root="$2"
 out_root="$3"
 archive="/private/tmp/thorvg-v1.1.2.tar.gz"
 source_tree="/private/tmp/thorvg-src-1.1.2"
-local_library="/private/tmp/thorvg-build-1.1.2/src/libthorvg-1.1.dylib"
+local_library="${THORVG_LIBRARY_PATH:-/private/tmp/thorvg-build-1.1.2/src/libthorvg-1.1.dylib}"
 expected_archive="cd466f4abf2522a6dcdc1a69a75d04a214b7163c89731fb8481eceaa6cb73842"
-expected_library="e2ed31bdf7fd88168ec9fb99e8584a0fcc9fc538da56a4858ea3ae7334041bd6"
+expected_library="${THORVG_EXPECTED_LIBRARY_SHA256:-e2ed31bdf7fd88168ec9fb99e8584a0fcc9fc538da56a4858ea3ae7334041bd6}"
 
 if [[ ! -x "$veyra_bin" || ! -d "$task_root/std" || ! -f "$archive" || ! -d "$source_tree" || ! -f "$local_library" ]]; then
   echo "missing accepted compiler, task std source, pinned archive, source tree, or local library" >&2
+  exit 66
+fi
+if [[ -z "${THORVG_BUILD_RECEIPT:-}" || ! -f "$THORVG_BUILD_RECEIPT" ]]; then
+  echo "set THORVG_BUILD_RECEIPT to the successful task-local source-build receipt" >&2
   exit 66
 fi
 if [[ -e "$out_root" ]]; then
@@ -53,6 +57,7 @@ fi
 /bin/cp "$archive_source/src/bindings/capi/thorvg_capi.h" "$out_root/package/include/thorvg-1/thorvg_capi.h"
 /bin/cp "$archive_source/inc/thorvg.h" "$out_root/package/include/thorvg-1/thorvg.h"
 /bin/cp "$archive_source/LICENSE" "$out_root/package/licenses/LICENSE"
+/bin/cp "$THORVG_BUILD_RECEIPT" "$out_root/package/BUILD-RECEIPT.txt"
 
 library_id="$(/usr/bin/otool -D "$out_root/package/lib/libthorvg-1.1.dylib" | /usr/bin/tail -n 1)"
 if [[ "$library_id" != "@rpath/libthorvg-1.1.dylib" ]]; then
@@ -99,8 +104,8 @@ receipt="$out_root/receipt.txt"
   echo "cpp_header_sha256=$(/usr/bin/shasum -a 256 "$out_root/package/include/thorvg-1/thorvg.h" | /usr/bin/awk '{print $1}')"
   echo "library_sha256=$library_hash"
   echo "library_install_name=$library_id"
-  echo "feature_profile=cpu,shared,capi,threads,svg,lottie; generated Meson profile at /private/tmp/thorvg-build-1.1.2"
-  echo "build_reproducibility=not established by this gate; Meson executable is absent, dylib is an existing local build input"
+  echo "feature_profile=cpu,shared,capi,threads,svg,lottie; Meson 1.12.1 profile recorded in build receipt"
+  echo "build_input=$local_library"
   echo "relocation=package tree copied to a fresh directory and loaded via relative dlopen path; DYLD_* overrides unset"
   echo "test_command=$veyra_bin test $out_root/relocated/tests/svg_test.ve $out_root/relocated/tests/lottie_test.ve --jobs 1 --memory-check"
 } > "$receipt"

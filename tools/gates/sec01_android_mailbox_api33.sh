@@ -157,12 +157,13 @@ bounded_command "$tmp/launch.log" "$adb" -s "$device" shell am start -W -n "$pac
 # Capture startup immediately: the callback lookup can fail during onCreate,
 # long before the polling loop reaches its missing-callback branch.
 "$adb" -s "$device" logcat -d -t 1000 > "$tmp/startup-logcat.txt" 2>&1 || true
-rg -n -i 'VeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|AndroidRuntime|biometric callback' \
+rg -n -i 'VeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|No implementation found|AndroidRuntime|biometric callback' \
   "$tmp/startup-logcat.txt" > "$tmp/startup-jni-diagnostic-log.txt" || true
 
 for expected in \
   'jniScope active sdk=33' \
   'SEC01_MAILBOX_ATTACHED API21+' \
+  'SEC01 callback native methods registered on generated callback class' \
   'SEC01_CALLBACK_JNI_OK nonterminal failure callback reached Veyra' \
   'SEC01 owner delivered nonterminal callback' \
   'strong biometric capability='; do
@@ -177,7 +178,7 @@ for expected in \
     # the complete device log whenever the callback gate fails so Java-side
     # lookup/verification errors are not lost to the focused app-tag polling.
     "$adb" -s "$device" logcat -d -t 1000 > "$tmp/full-logcat.txt" 2>&1 || true
-    rg -n -i 'VeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|AndroidRuntime|biometric callback' \
+    rg -n -i 'VeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|No implementation found|AndroidRuntime|biometric callback' \
       "$tmp/full-logcat.txt" > "$tmp/final-jni-diagnostic-log.txt" || true
     cat "$tmp/startup-jni-diagnostic-log.txt" "$tmp/final-jni-diagnostic-log.txt" \
       > "$tmp/jni-diagnostic-log.txt"

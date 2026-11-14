@@ -22,9 +22,10 @@ async function replace(document, contents) {
   assert.equal(await vscode.workspace.applyEdit(edit), true);
 }
 exports.run = async function () {
+  const report = [];
+  try {
   const root = process.env.VEYRA_VSCODE_TEST_ROOT;
   assert.ok(root, 'isolated fixture root is provided');
-  const report = [];
   const extension = vscode.extensions.getExtension('veyra-local.veyra-language');
   assert.ok(extension, 'development extension is registered');
   const api = await extension.activate();
@@ -108,6 +109,39 @@ exports.run = async function () {
   assert.ok(edits.length > 0);
   assert.equal(await fs.readFile(uri.fsPath, 'utf8'), original);
   report.push('document symbols and token-preserving formatting without saving');
+  const editorFeatures = 'struct Widget{label:string;} fn consume(widget:Widget,count:int):int=>count; fn main(){const item=new Widget{label:"x"};const result=consume(item,2);return result;}';
+  await replace(document, editorFeatures);
+  const signaturePosition = document.positionAt(editorFeatures.indexOf('consume(item,') + 'consume(item,'.length);
+  const signatures = await vscode.commands.executeCommand('vscode.executeSignatureHelpProvider', uri, signaturePosition, ',');
+  assert.ok(signatures?.signatures?.some(value => value.label.includes('fn consume')));
+  assert.equal(signatures.activeParameter, 1);
+  report.push('checked signature help and active parameter through VS Code');
+  const hints = await vscode.commands.executeCommand('vscode.executeInlayHintProvider', uri, new vscode.Range(document.positionAt(0), document.positionAt(editorFeatures.length)));
+  const hintLabels = (hints || []).map(hint => typeof hint.label === 'string' ? hint.label : hint.label.map(part => part.value).join(''));
+  assert.ok(hintLabels.includes(': Widget'));
+  assert.ok(hintLabels.includes(': int'));
+  report.push('checked inferred-type inlay hints through VS Code');
+  const itemUse = document.positionAt(editorFeatures.indexOf('consume(item,') + 'consume('.length);
+  const highlights = await vscode.commands.executeCommand('vscode.executeDocumentHighlights', uri, itemUse);
+  assert.ok(highlights.length >= 2);
+  const references = await vscode.commands.executeCommand('vscode.executeReferenceProvider', uri, itemUse, {includeDeclaration: true});
+  assert.ok(references.length >= 2);
+  report.push('checked symbol highlights and references through VS Code');
+  const rename = await vscode.commands.executeCommand('vscode.executeDocumentRenameProvider', uri, itemUse, 'renamedItem');
+  assert.ok(rename.entries().some(([editUri, values]) => editUri.toString() === uri.toString() && values.length >= 2));
+  assert.equal(await fs.readFile(uri.fsPath, 'utf8'), original);
+  report.push('checked identity-based rename edits without applying them');
+  // Workspace symbols are checked against a real workspace source here; the
+  // protocol suite separately covers open-document overlay symbols.
+  assert.equal(await document.save(), true);
+  assert.equal(await fs.readFile(uri.fsPath, 'utf8'), editorFeatures);
+  const workspaceSymbols = await vscode.commands.executeCommand('vscode.executeWorkspaceSymbolProvider', 'consume');
+  assert.ok(workspaceSymbols.some(value => value.name === 'consume'));
+  report.push('checked workspace symbol provider through VS Code');
+  const rangeEdits = await vscode.commands.executeCommand('vscode.executeFormatRangeProvider', uri, new vscode.Range(new vscode.Position(0, 0), document.positionAt(editorFeatures.length)), {tabSize: 4, insertSpaces: true});
+  assert.ok(rangeEdits.length > 0);
+  assert.equal(await fs.readFile(uri.fsPath, 'utf8'), editorFeatures);
+  report.push('range formatting through VS Code without saving');
   await fs.mkdir(path.join(root, 'src', 'model'), {recursive: true});
   await fs.writeFile(path.join(root, 'src', 'main.ve'), 'import {value} from "@/model/value";fn main():int=>value();');
   await fs.writeFile(path.join(root, 'src', 'model', 'value.ve'), 'export fn value():int=>7;');
@@ -127,4 +161,12 @@ exports.run = async function () {
   await vscode.commands.executeCommand('workbench.action.closeAllEditors');
   await extension.exports.getClient().stop();
   await fs.writeFile(process.env.VEYRA_VSCODE_TEST_REPORT, JSON.stringify({passed: true, tests: report}, null, 2) + '\n');
+  } catch (error) {
+    const reportPath = process.env.VEYRA_VSCODE_TEST_REPORT;
+    if (reportPath) {
+      await fs.writeFile(reportPath, JSON.stringify({passed: false, tests: report, error: String(error?.stack || error)}, null, 2) + '\n').catch(() => {});
+    }
+    console.error(error?.stack || error);
+    throw error;
+  }
 };

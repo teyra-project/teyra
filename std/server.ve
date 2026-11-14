@@ -1,0 +1,1053 @@
+// Typed, bounded HTTP route helpers. The socket/IoLoop implementation stays in
+// std/tcp_server; this module supplies routing, middleware, CRUD adaptation,
+// schema-backed JSON validation, and deterministic OpenAPI output.
+import {
+    Json, JsonEntry, parse as parseJson, stringify as stringifyJson, integer as jsonInteger
+}
+from "std/json";
+import {
+    SchemaError, SchemaErrorKind, parse as parseSchema
+}
+from "std/schema";
+import {
+    HttpRequest
+}
+from "std/http1_request";
+import {
+    HttpResponse, HttpResponseHeader, TcpListener
+}
+from "std/tcp_server";
+import {
+    IoLoop
+}
+from "std/io_loop";
+import {
+    Future
+}
+from "std/tasks";
+import {
+    fromUtf8, utf8 as encodeUtf8, startsWith
+}
+from "std/text";
+import {
+    Map
+}
+from "std/maps";
+import {
+    clone
+}
+from "std/memory";
+const _MAX_ROUTES = 256;
+const _MAX_MIDDLEWARE = 32;
+const _MAX_BODY = 1048576;
+const _MAX_OPENAPI_UNITS = 1048576;
+const _MAX_JSON_RESPONSE_UNITS = 1048576;
+const _MAX_MODELS = 128;
+const _MAX_FIELDS = 64;
+const _MAX_OPERATIONS = 512;
+const _MAX_QUERY_CHARS = 1024;
+const _DEFAULT_PAGE_LIMIT = 20;
+const _MAX_PAGE_LIMIT = 100;
+const _MAX_PAGE_OFFSET = 2147483647;
+export type HttpHandler = fn(&HttpRequest): Result<HttpResponse, string>;
+export type HttpMiddleware = fn(&HttpRequest): Result<HttpResponse | null, string>;
+export enum OpenApiScalar {
+    String, Integer, Number, Boolean
+}
+export struct OpenApiField {
+    name: string;
+    kind: OpenApiScalar;
+    required: bool = true;
+    nullable: bool = false;
+}
+export struct OpenApiModel {
+    name: string;
+    fields: OpenApiField[];
+}
+export struct OpenApiOperation {
+    method: string;
+    path: string;
+    operationId: string;
+    summary: string;
+    requestModel: string | null = null;
+    responseModel: string | null = null;
+    responseIsArray: bool = false;
+    successStatus: int = 200;
+    queryParameters: OpenApiQueryParameter[] = [];
+}
+export struct OpenApiQueryParameter {
+    name: string;
+    required: bool = false;
+    minimum: int | null = null;
+    maximum: int | null = null;
+    defaultValue: int | null = null;
+}
+export struct PageQuery {
+    limit: int;
+    offset: int;
+}
+export fn parsePageQuery(target:&string): Result<PageQuery, string>{
+    const marker = target.indexOf("?");
+    if marker<0 {
+        return Ok(new PageQuery {
+            limit: _DEFAULT_PAGE_LIMIT, offset: 0
+        });
+    }
+    const query = target.slice(marker + 1, target.length);
+    if query.length == 0 {
+        return Err("query string is empty");
+    }
+    if query.length>_MAX_QUERY_CHARS {
+        return Err("query string exceeds 1024 code units");
+    }
+    const pairs = query.split("&");
+    if pairs.length>2 {
+        return Err("query string has more than two parameters");
+    }
+    let limit = _DEFAULT_PAGE_LIMIT;
+    let offset = 0;
+    let sawLimit = false;
+    let sawOffset = false;
+    let i = 0;
+    while i<pairs.length {
+        const pair =&pairs[i];
+        const equals = pair.indexOf("=");
+        if equals <= 0 || equals == pair.length - 1 || pair.indexOf("=", equals + 1)>=0 {
+            return Err("query parameter must be a single nonempty name=value pair");
+        }
+        const name = pair.slice(0, equals);
+        const value = pair.slice(equals + 1, pair.length);
+        if name != "limit" && name != "offset" {
+            return Err("unknown query parameter: " + name);
+        }
+        if name == "limit" {
+            if sawLimit {
+                return Err("duplicate query parameter: limit");
+            }
+            sawLimit = true;
+            match _parseQueryDecimal(&value, _MAX_PAGE_LIMIT, false) {
+                Ok(parsed) => {
+                    limit = parsed;
+                }, Err(_) => {
+                    return Err("limit must be a canonical decimal in 1..100");
+                }
+            }
+        } else {
+            if sawOffset {
+                return Err("duplicate query parameter: offset");
+            }
+            sawOffset = true;
+            match _parseQueryDecimal(&value, _MAX_PAGE_OFFSET, true) {
+                Ok(parsed) => {
+                    offset = parsed;
+                }, Err(_) => {
+                    return Err("offset must be a canonical decimal in 0..2147483647");
+                }
+            }
+        }
+        i += 1;
+    }
+    return Ok(new PageQuery {
+        limit: limit, offset: offset
+    });
+}
+fn _parseQueryDecimal(value:&string, maximum: int, allowZero: bool): Result<int, string>{
+    if value.length == 0 || value.length>10 {
+        return Err("invalid decimal length");
+    }
+    if value.length>1 && value.codeUnitAt(0)? == 48 {
+        return Err("leading zero is not canonical");
+    }
+    let parsed = 0;
+    let i = 0;
+    while i<value.length {
+        const unit = value.codeUnitAt(i)?;
+        if unit<48 || unit>57 {
+            return Err("query value is not ASCII decimal");
+        }
+        const digit = unit - 48;
+        if parsed>(maximum - digit) / 10 {
+            return Err("query value overflows its maximum");
+        }
+        parsed = parsed * 10 + digit;
+        i += 1;
+    }
+    if parsed>maximum || (!allowZero && parsed == 0) {
+        return Err("query value is outside its permitted range");
+    }
+    return Ok(parsed);
+}
+export struct OpenApiDocument {
+    title: string;
+    version: string;
+    models: OpenApiModel[];
+    operations: OpenApiOperation[];
+}
+struct _Route {
+    method: string;
+    path: string;
+    prefix: bool;
+    handler: HttpHandler;
+}
+export struct Router {
+    private _routes: _Route[];
+    private _middleware: HttpMiddleware[];
+}
+fn _entry(key: string, value: Json): JsonEntry => new JsonEntry {
+    key: key, value: value
+};
+fn _object(entries: JsonEntry[]): Json => Json.Object(entries);
+fn _array(values: Json[]): Json => Json.Array(values);
+fn _string(value: string): Json => Json.String(value);
+fn _integerText(value: int): string {
+    const number = jsonInteger(value);
+    match stringifyJson(&number) {
+        Ok(text) => {
+            return text;
+        }, Err(_) => {
+            return "0";
+        }
+    }
+}
+fn _schemaError(kind: SchemaErrorKind, message: string): SchemaError => new SchemaError {
+    kind: kind, path: "", message: message, offset: null
+};
+fn _encode(value: string): u8[] {
+    match encodeUtf8(&value) {
+        Ok(bytes) => {
+            return bytes;
+        }, Err(_) => {
+            return[];
+        }
+    }
+}
+fn _jsonOutputEstimate(value:&Json, depth:int, count:&mut int): Result<int,string> {
+    if depth>128{return Err("JSON nesting exceeds 128");}
+    if count>=1000000{return Err("JSON exceeds 1000000 values");}
+    count+=1;
+    match &value {
+        Json.Null=>{return Ok(4);},
+        Json.Boolean(flag)=>{if flag{return Ok(4);}return Ok(5);},
+        Json.Number(raw)=>{if raw.length>_MAX_JSON_RESPONSE_UNITS{return Err("JSON response exceeds 1 MiB");}return Ok(raw.length);},
+        Json.String(text)=>{if text.length>(_MAX_JSON_RESPONSE_UNITS-2)/6{return Err("JSON response exceeds 1 MiB");}return Ok(2+text.length*6);},
+        Json.Array(items)=>{
+            let total=2;let i=0;
+            while i<items.length {
+                if i>0{total+=1;}
+                const itemSize=_jsonOutputEstimate(items[i],depth+1,count)?;
+                if itemSize>_MAX_JSON_RESPONSE_UNITS-total{return Err("JSON response exceeds 1 MiB");}
+                total+=itemSize;i+=1;
+            }
+            return Ok(total);
+        },
+        Json.Object(entries)=>{
+            let total=2;let i=0;
+            while i<entries.length {
+                if i>0{total+=1;}
+                if entries[i].key.length>(_MAX_JSON_RESPONSE_UNITS-2)/6{return Err("JSON response exceeds 1 MiB");}
+                const keySize=2+entries[i].key.length*6;
+                if keySize>_MAX_JSON_RESPONSE_UNITS-total-1{return Err("JSON response exceeds 1 MiB");}
+                total+=keySize+1;
+                const itemSize=_jsonOutputEstimate(entries[i].value,depth+1,count)?;
+                if itemSize>_MAX_JSON_RESPONSE_UNITS-total{return Err("JSON response exceeds 1 MiB");}
+                total+=itemSize;i+=1;
+            }
+            return Ok(total);
+        },
+    }
+}
+fn _jsonResponse(status: int, value:&Json): HttpResponse {
+    let nodeCount=0;
+    match _jsonOutputEstimate(value,0,nodeCount) {
+        Err(_) => {
+            return new HttpResponse { status: 500, body: _encode("{\"error\":\"JSON response exceeds 1 MiB\"}"), headers: [new HttpResponseHeader {
+                name: "Content-Type", value: "application/json; charset=utf-8"
+            }] };
+        }, _ => {}
+    }
+    match stringifyJson(value) {
+        Ok(text) => {
+            return new HttpResponse {
+                status: status, body: _encode(text), headers: [new HttpResponseHeader {
+                    name: "Content-Type", value: "application/json; charset=utf-8"
+                }]
+            };
+        }, Err(_) => {
+            return new HttpResponse {
+                status: 500, body: _encode("{\"error\":\"JSON response encoding failed\"}"), headers: [new HttpResponseHeader {
+                    name: "Content-Type", value: "application/json; charset=utf-8"
+                }]
+            };
+        }
+    }
+}
+fn _errorResponse(status: int, kind: string, message: string, path: string): HttpResponse {
+    const value = Json.Object([_entry("error", _string(kind)), _entry("message", _string(message)), _entry("path", _string(path))]);
+    return _jsonResponse(status,&value);
+}
+fn _internalError(message: string): HttpResponse => _errorResponse(500, "InternalError", message, "");
+fn _statusForSchema(kind: SchemaErrorKind): int {
+    match kind {
+        SchemaErrorKind.LimitExceeded => {
+            return 413;
+        }, _ => {
+            return 400;
+        }
+    }
+}
+fn _schemaResponse(error:&SchemaError): HttpResponse {
+    let kind = "TypeMismatch";
+    match clone(error.kind) {
+        SchemaErrorKind.InvalidJson => {
+            kind = "InvalidJson";
+        }, SchemaErrorKind.TypeMismatch => {
+            kind = "TypeMismatch";
+        }, SchemaErrorKind.MissingField => {
+            kind = "MissingField";
+        }, SchemaErrorKind.UnknownField => {
+            kind = "UnknownField";
+        }, SchemaErrorKind.DuplicateField => {
+            kind = "DuplicateField";
+        }, SchemaErrorKind.LimitExceeded => {
+            kind = "LimitExceeded";
+        }
+    }
+    return _errorResponse(_statusForSchema(error.kind), kind, error.message, error.path);
+}
+
+// Typed request-body validation. Parsing is compiler-specialized from T;
+// callers do not implement codecs for ordinary records.
+export fn decodeJsonBody<T>(request:&HttpRequest, maxBytes: int): Result<T, SchemaError>{
+    if maxBytes<0 || maxBytes>_MAX_BODY || request.body.length>maxBytes {
+        return Err(_schemaError(SchemaErrorKind.LimitExceeded, "request JSON body exceeds its configured byte limit"));
+    }
+    match fromUtf8(&request.body) {
+        Ok(text) => {
+            return parseSchema<T>(&text);
+        }, Err(message) => {
+            return Err(_schemaError(SchemaErrorKind.InvalidJson, "request body is not valid UTF-8: " + message));
+        }
+    }
+}
+
+// Middleware constructors are ordinary functions and can be installed in
+// order. JSON validation is deliberately bounded and runs before handlers.
+export fn bodyLimitMiddleware(maxBytes: int): HttpMiddleware {
+    if maxBytes<0 || maxBytes>_MAX_BODY {
+        panic("body limit must be between zero and 1 MiB");
+    }
+    return request => {
+        if request.body.length>maxBytes {
+            return Ok(_errorResponse(413, "LimitExceeded", "request body exceeds its configured byte limit", ""));
+        }
+        return Ok(null);
+    };
+}
+export fn jsonSyntaxMiddleware(maxBytes: int): HttpMiddleware {
+    if maxBytes<0 || maxBytes>_MAX_BODY {
+        panic("JSON body limit must be between zero and 1 MiB");
+    }
+    return request => {
+        if request.body.length == 0 {
+            return Ok(null);
+        }
+        if request.body.length>maxBytes {
+            return Ok(_errorResponse(413, "LimitExceeded", "request JSON body exceeds its configured byte limit", ""));
+        }
+        match fromUtf8(&request.body) {
+            Ok(text) => {
+                match parseJson(&text) {
+                    Ok(_) => {
+                        return Ok(null);
+                    }, Err(message) => {
+                        return Ok(_errorResponse(400, "InvalidJson", message, ""));
+                    }
+                }
+            }, Err(message) => {
+                return Ok(_errorResponse(400, "InvalidJson", "request body is not valid UTF-8: " + message, ""));
+            }
+        }
+    };
+}
+export fn typedJsonMiddleware<T>(path: string, maxBytes: int): HttpMiddleware {
+    if path.length == 0 || !startsWith(&path, "/") || maxBytes<0 || maxBytes>_MAX_BODY {
+        panic("invalid typed JSON middleware path or body limit");
+    }
+    return request => {
+        if request.method != "POST" && request.method != "PUT" && request.method != "PATCH" {
+            return Ok(null);
+        }
+        if request.target != path {
+            return Ok(null);
+        }
+        match decodeJsonBody<T>(request, maxBytes) {
+            Ok(_) => {
+                return Ok(null);
+            }, Err(error) => {
+                return Ok(_schemaResponse(&error));
+            }
+        }
+    };
+}
+export fn Router.make(): Self => new Self {
+    _routes: [], _middleware: []
+};
+export fn Router.use(self:&mut Self, middleware: HttpMiddleware): Result<null, string>{
+    if self._middleware.length>=_MAX_MIDDLEWARE {
+        return Err("router middleware limit exceeded");
+    }
+    self._middleware.push(middleware);
+    return Ok(null);
+}
+fn _validPath(path:&string): bool {
+    if path.length == 0 || path.length>2048 ||!startsWith(path, "/") || path.indexOf("?")>=0 || path.indexOf("#")>=0 {
+        return false;
+    }
+    let i = 0;
+    while i<path.length {
+        match path.codeUnitAt(i) {
+            Ok(unit) => {
+                if unit<32 || unit == 92 {
+                    return false;
+                }
+                if unit == 123 {
+                    const close = path.indexOf("}", i + 1);
+                    if close <= i + 1 {
+                        return false;
+                    }
+                    const name = path.slice(i + 1, close);
+                    if !_identifier(&name) {
+                        return false;
+                    }
+                    i = close;
+                } else if unit == 125 {
+                    return false;
+                }
+            }, Err(_) => {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+export fn Router.add(self:&mut Self, method: string, path: string, handler: HttpHandler): Result<null, string>{
+    if self._routes.length>=_MAX_ROUTES {
+        return Err("router route limit exceeded");
+    }
+    if (method != "GET" && method != "POST" && method != "PUT" && method != "PATCH" && method != "DELETE" && method != "OPTIONS" && method != "HEAD") || !_validPath(&path) {
+        return Err("route requires a supported uppercase method and absolute path");
+    }
+    let i = 0;
+    while i<self._routes.length {
+        if self._routes[i].method == method && self._routes[i].path == path {
+            return Err("duplicate method and path route");
+        }
+        i += 1;
+    }
+    self._routes.push(new _Route {
+        method: method, path: path, prefix: false, handler: handler
+    });
+    return Ok(null);
+}
+fn _addPrefix(self:&mut Router, method: string, path: string, handler: HttpHandler): Result<null, string>{
+    if self._routes.length>=_MAX_ROUTES {
+        return Err("router route limit exceeded");
+    }
+    if !_validPath(&path) {
+        return Err("route prefix must be an absolute safe path");
+    }
+    let i = 0;
+    while i<self._routes.length {
+        if self._routes[i].method == method && self._routes[i].path == path && self._routes[i].prefix {
+            return Err("duplicate method and prefix route");
+        }
+        i += 1;
+    }
+    self._routes.push(new _Route {
+        method: method, path: path, prefix: true, handler: handler
+    });
+    return Ok(null);
+}
+fn _targetPath(target:&string): string {
+    const query = target.indexOf("?");
+    if query<0 {
+        return target;
+    }
+    return target.slice(0, query);
+}
+fn _matches(route:&_Route, request:&HttpRequest): bool {
+    if route.method != "*" && route.method != request.method {
+        return false;
+    }
+    const path = _targetPath(&request.target);
+    if !route.prefix {
+        return path == route.path;
+    }
+    const prefix = route.path + "/";
+    return path == route.path || startsWith(&path,&prefix);
+}
+export fn Router.dispatch(self:&Self, request:&HttpRequest): HttpResponse {
+    let i = 0;
+    while i<self._middleware.length {
+        match self._middleware[i](request) {
+            Ok(response) => {
+                match response {
+                    value: HttpResponse => {
+                        return clone(value);
+                    }, null => {}
+                }
+            }, Err(message) => {
+                return _internalError(message);
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i<self._routes.length {
+        const route =&self._routes[i];
+        if _matches(route, request) {
+            match route.handler(request) {
+                Ok(response) => {
+                    return response;
+                }, Err(message) => {
+                    return _internalError(message);
+                }
+            }
+        }
+        i += 1;
+    }
+    return _errorResponse(404, "NotFound", "no route matches this request", "");
+}
+export fn Router.serveOne(self:&Self, listener:&TcpListener, loop:&IoLoop): Future<Result<HttpRequest, string>>{
+    const router = clone(self);
+    return listener.serveOneWith(loop, request => Ok(router.dispatch(request)));
+}
+export struct CrudOps<T, Input>{
+    decode: fn(&string): Result<Input, SchemaError>;
+    list: fn(int, int): Result<T[], string>;
+    read: fn(int): Result<T | null, string>;
+    create: fn(Input): Result<T, string>;
+    update: fn(int, Input): Result<T | null, string>;
+    delete: fn(int): Result<bool, string>;
+    encode: fn(&T): Result<Json, string>;
+}
+export struct CrudResource<T, Input>{
+    path: string;
+    maxBodyBytes: int;
+    inputModel: OpenApiModel;
+    outputModel: OpenApiModel;
+    private _ops: CrudOps<T, Input>;
+}
+export fn CrudResource<T, Input>.make(path: string, maxBodyBytes: int, inputModel: OpenApiModel, outputModel: OpenApiModel, ops: CrudOps<T, Input>): Result<Self, string>{
+    if !_validPath(&path) {
+        return Err("CRUD path must be absolute, safe, and at most 2048 code units");
+    }
+    if maxBodyBytes<0 || maxBodyBytes>_MAX_BODY {
+        return Err("CRUD body limit must be between zero and 1 MiB");
+    }
+    if !_validModel(&inputModel) || !_validModel(&outputModel) {
+        return Err("CRUD model has invalid, duplicate, or over-limit fields");
+    }
+    if inputModel.name == outputModel.name {
+        return Err("CRUD input and output models need distinct names");
+    }
+    return Ok(new Self {
+        path: path, maxBodyBytes: maxBodyBytes, inputModel: inputModel, outputModel: outputModel, _ops: ops
+    });
+}
+fn _body<T, Input>(resource:&CrudResource<T, Input>, request:&HttpRequest): Result<Input, HttpResponse>{
+    if request.body.length>resource.maxBodyBytes {
+        return Err(_errorResponse(413, "LimitExceeded", "request JSON body exceeds its configured byte limit", ""));
+    }
+    match fromUtf8(&request.body) {
+        Ok(text) => {
+            match resource._ops.decode(&text) {
+                Ok(value) => {
+                    return Ok(value);
+                }, Err(error) => {
+                    return Err(_schemaResponse(&error));
+                }
+            }
+        }, Err(message) => {
+            return Err(_errorResponse(400, "InvalidJson", "request body is not valid UTF-8: " + message, ""));
+        }
+    }
+}
+fn _encoded<T, Input>(resource:&CrudResource<T, Input>, value:&T): Result<Json, HttpResponse>{
+    match resource._ops.encode(value) {
+        Ok(json) => {
+            return Ok(json);
+        }, Err(message) => {
+            return Err(_internalError(message));
+        }
+    }
+}
+fn _jsonArray<T, Input>(resource:&CrudResource<T, Input>, values:&T[]): Result<Json, HttpResponse>{
+    if values.length>4096 {
+        return Err(_errorResponse(413, "LimitExceeded", "CRUD list exceeds 4096 records", ""));
+    }
+    let result: Json[] = [];
+    let i = 0;
+    while i<values.length {
+        result.push(_encoded(resource,&values[i])?);
+        i += 1;
+    }
+    return Ok(Json.Array(result));
+}
+fn _itemId(path:&string, base:&string): int {
+    if path.length <= base.length + 1 ||!startsWith(path, base) || path.slice(base.length, base.length + 1) != "/" {
+        return - 1;
+    }
+    const raw = path.slice(base.length + 1, path.length);
+    if raw.length>10 {
+        return - 1;
+    }
+    let value = 0;
+    let i = 0;
+    while i<raw.length {
+        match raw.codeUnitAt(i) {
+            Ok(unit) => {
+                if unit<48 || unit>57 {
+                    return - 1;
+                }
+                value = value * 10 + (unit - 48);
+            }, Err(_) => {
+                return - 1;
+            }
+        }
+        if value>2147483647 {
+            return - 1;
+        }
+        i += 1;
+    }
+    if value <= 0 {
+        return - 1;
+    }
+    return value;
+}
+fn _itemResponse<T, Input>(resource:&CrudResource<T, Input>, status: int, value:&T): HttpResponse {
+    match _encoded(resource, value) {
+        Ok(json) => {
+            return _jsonResponse(status,&json);
+        }, Err(response) => {
+            return response;
+        }
+    }
+}
+export fn CrudResource<T, Input>.handle(self:&Self, request:&HttpRequest): Result<HttpResponse, string>{
+    const path = _targetPath(&request.target);
+    if path == self.path {
+        if request.method == "GET" {
+            const page = match parsePageQuery(&request.target) {
+                Ok(value) => value, Err(message) => {
+                    return Ok(_errorResponse(400, "InvalidQuery", message, ""));
+                }
+            };
+            match self._ops.list(page.limit, page.offset) {
+                Ok(values) => {
+                    match _jsonArray(self,&values) {
+                        Ok(json) => {
+                            return Ok(_jsonResponse(200,&json));
+                        }, Err(response) => {
+                            return Ok(response);
+                        }
+                    }
+                }, Err(message) => {
+                    return Ok(_internalError(message));
+                }
+            }
+        }
+        if request.method == "POST" {
+            let input = match _body(self, request) {
+                Ok(value) => value, Err(response) => {
+                    return Ok(response);
+                }
+            };
+            match self._ops.create(input) {
+                Ok(value) => {
+                    return Ok(_itemResponse(self, 201,&value));
+                }, Err(message) => {
+                    return Ok(_internalError(message));
+                }
+            }
+        }
+        return Ok(_errorResponse(405, "MethodNotAllowed", "method is not supported for this CRUD collection", ""));
+    }
+    const id = _itemId(&path,&self.path);
+    if id<0 {
+        return Ok(_errorResponse(404, "NotFound", "CRUD item path is invalid", ""));
+    }
+    if request.method == "GET" {
+        match self._ops.read(id) {
+            Ok(value) => {
+                match value {
+                    item: T => {
+                        return Ok(_itemResponse(self, 200,&item));
+                    }, null => {
+                        return Ok(_errorResponse(404, "NotFound", "CRUD item was not found", ""));
+                    }
+                }
+            }, Err(message) => {
+                return Ok(_internalError(message));
+            }
+        }
+    }
+    if request.method == "PUT" {
+        let input = match _body(self, request) {
+            Ok(value) => value, Err(response) => {
+                return Ok(response);
+            }
+        };
+        match self._ops.update(id, input) {
+            Ok(value) => {
+                match value {
+                    item: T => {
+                        return Ok(_itemResponse(self, 200,&item));
+                    }, null => {
+                        return Ok(_errorResponse(404, "NotFound", "CRUD item was not found", ""));
+                    }
+                }
+            }, Err(message) => {
+                return Ok(_internalError(message));
+            }
+        }
+    }
+    if request.method == "DELETE" {
+        match self._ops.delete(id) {
+            Ok(deleted) => {
+                if deleted {
+                    return Ok(new HttpResponse {
+                        status: 204, body: []
+                    });
+                }
+                return Ok(_errorResponse(404, "NotFound", "CRUD item was not found", ""));
+            }, Err(message) => {
+                return Ok(_internalError(message));
+            }
+        }
+    }
+    return Ok(_errorResponse(405, "MethodNotAllowed", "method is not supported for this CRUD item", ""));
+}
+export fn Router.mountCrud<T, Input>(self:&mut Self, resource: CrudResource<T, Input>): Result<null, string>{
+    const routePath = resource.path;
+    return _addPrefix(self, "*", routePath, request => resource.handle(request));
+}
+fn _identifier(value:&string): bool {
+    if value.length == 0 || value.length>128 {
+        return false;
+    }
+    let i = 0;
+    while i<value.length {
+        match value.codeUnitAt(i) {
+            Ok(unit) => {
+                const alpha = (unit>=65 && unit <= 90) || (unit>=97 && unit <= 122);
+                const digit = unit>=48 && unit <= 57;
+                if i == 0 &&!alpha && unit != 95 {
+                    return false;
+                }
+                if i>0 &&!alpha &&!digit && unit != 95 {
+                    return false;
+                }
+            }, Err(_) => {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+fn _validModel(model:&OpenApiModel): bool {
+    if !_identifier(&model.name) || model.fields.length>_MAX_FIELDS {
+        return false;
+    }
+    let i = 0;
+    while i<model.fields.length {
+        if !_identifier(&model.fields[i].name) {
+            return false;
+        }
+        let j = 0;
+        while j<i {
+            if model.fields[j].name == model.fields[i].name {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+export fn CrudResource<T, Input>.openApiDocument(self:&Self, title: string, version: string): OpenApiDocument {
+    return new OpenApiDocument {
+        title: title, version: version, models: [clone(self.inputModel), clone(self.outputModel)], operations: [new OpenApiOperation {
+            method: "get", path: self.path, operationId: "list" + self.outputModel.name, summary: "List " + self.outputModel.name, responseModel: self.outputModel.name, responseIsArray: true, queryParameters: [new OpenApiQueryParameter {
+                name: "limit", minimum: 1, maximum: _MAX_PAGE_LIMIT, defaultValue: _DEFAULT_PAGE_LIMIT
+            }, new OpenApiQueryParameter {
+                name: "offset", minimum: 0, maximum: _MAX_PAGE_OFFSET, defaultValue: 0
+            }]
+        }, new OpenApiOperation {
+            method: "post", path: self.path, operationId: "create" + self.outputModel.name, summary: "Create " + self.outputModel.name, requestModel: self.inputModel.name, responseModel: self.outputModel.name, successStatus: 201
+        }, new OpenApiOperation {
+            method: "get", path: self.path + "/{id}", operationId: "read" + self.outputModel.name, summary: "Read " + self.outputModel.name, responseModel: self.outputModel.name
+        }, new OpenApiOperation {
+            method: "put", path: self.path + "/{id}", operationId: "replace" + self.outputModel.name, summary: "Replace " + self.outputModel.name, requestModel: self.inputModel.name, responseModel: self.outputModel.name
+        }, new OpenApiOperation {
+            method: "delete", path: self.path + "/{id}", operationId: "delete" + self.outputModel.name, summary: "Delete " + self.outputModel.name
+        }]
+    };
+}
+fn _scalarName(kind: OpenApiScalar): string {
+    match kind {
+        OpenApiScalar.String => {
+            return "string";
+        }, OpenApiScalar.Integer => {
+            return "integer";
+        }, OpenApiScalar.Number => {
+            return "number";
+        }, OpenApiScalar.Boolean => {
+            return "boolean";
+        }
+    }
+}
+fn _modelSchema(model:&OpenApiModel): Json {
+    let properties: JsonEntry[] = [];
+    let required: Json[] = [];
+    let i = 0;
+    while i<model.fields.length {
+        const field =&model.fields[i];
+        let fieldType: Json = _string(_scalarName(field.kind));
+        if field.nullable {
+            fieldType = Json.Array([_string(_scalarName(field.kind)), _string("null")]);
+        }
+        let attrs: JsonEntry[] = [_entry("type", fieldType)];
+        properties.push(_entry(field.name, Json.Object(attrs)));
+        if field.required {
+            required.push(_string(field.name));
+        }
+        i += 1;
+    }
+    return Json.Object([_entry("type", _string("object")), _entry("properties", Json.Object(properties)), _entry("required", Json.Array(required)), _entry("additionalProperties", Json.Boolean(false))]);
+}
+fn _operationJson(operation:&OpenApiOperation, models:&OpenApiModel[]): Result<Json, string>{
+    if !_identifier(&operation.operationId) {
+        return Err("OpenAPI operationId must be a valid Veyra identifier");
+    }
+    if !_validPath(&operation.path) {
+        return Err("OpenAPI path must be absolute, safe, and at most 2048 code units");
+    }
+    if operation.method != "get" && operation.method != "post" && operation.method != "put" && operation.method != "patch" && operation.method != "delete" {
+        return Err("unsupported OpenAPI HTTP method");
+    }
+    if operation.successStatus<200 || operation.successStatus>599 {
+        return Err("OpenAPI success status must be in 200..599");
+    }
+    if operation.queryParameters.length>16 {
+        return Err("OpenAPI operation exceeds 16 query parameters");
+    }
+    let parameterIndex = 0;
+    while parameterIndex<operation.queryParameters.length {
+        const parameter =&operation.queryParameters[parameterIndex];
+        if !_identifier(&parameter.name) {
+            return Err("OpenAPI query parameter name must be a valid Veyra identifier");
+        }
+        let prior = 0;
+        while prior<parameterIndex {
+            if operation.queryParameters[prior].name == parameter.name {
+                return Err("duplicate OpenAPI query parameter name");
+            }
+            prior += 1;
+        }
+        match parameter.minimum {
+            minimum: int => {
+                match parameter.maximum {
+                    maximum: int => {
+                        if minimum>maximum {
+                            return Err("OpenAPI query parameter minimum exceeds maximum");
+                        }
+                    }, null => {}
+                }
+            }, null => {}
+        }
+        match parameter.defaultValue {
+            value: int => {
+                match parameter.minimum {
+                    minimum: int => {
+                        if value<minimum {
+                            return Err("OpenAPI query parameter default is below minimum");
+                        }
+                    }, null => {}
+                }
+                match parameter.maximum {
+                    maximum: int => {
+                        if value>maximum {
+                            return Err("OpenAPI query parameter default exceeds maximum");
+                        }
+                    }, null => {}
+                }
+            }, null => {}
+        }
+        parameterIndex += 1;
+    }
+    let responses: JsonEntry[] = [];
+    let success: Json = Json.Object([_entry("description", _string("Successful response"))]);
+    match operation.responseModel {
+        name: string => {
+            if !_findModel(models,&name) {
+                return Err("OpenAPI response model is not declared: " + name);
+            }
+            let schema = Json.Object([_entry("$ref", _string("#/components/schemas/" + name))]);
+            if operation.responseIsArray {
+                schema = Json.Object([_entry("type", _string("array")), _entry("items", schema)]);
+            }
+            success = Json.Object([_entry("description", _string("Successful response")), _entry("content", Json.Object([_entry("application/json", Json.Object([_entry("schema", schema)]))]))]);
+        }, null => {}
+    }
+    responses.push(_entry(_integerText(operation.successStatus), success));
+    responses.push(_entry("400", Json.Object([_entry("description", _string("Invalid JSON, query, or schema validation failed"))])));
+    responses.push(_entry("404", Json.Object([_entry("description", _string("Route or resource not found"))])));
+    responses.push(_entry("405", Json.Object([_entry("description", _string("Method is not allowed for this route"))])));
+    responses.push(_entry("413", Json.Object([_entry("description", _string("Request body exceeds its configured limit"))])));
+    responses.push(_entry("500", Json.Object([_entry("description", _string("Handler failure"))])));
+    let fields: JsonEntry[] = [_entry("operationId", _string(operation.operationId)), _entry("summary", _string(operation.summary))];
+    match operation.requestModel {
+        name: string => {
+            if !_findModel(models,&name) {
+                return Err("OpenAPI request model is not declared: " + name);
+            }
+            fields.push(_entry("requestBody", Json.Object([_entry("required", Json.Boolean(true)), _entry("content", Json.Object([_entry("application/json", Json.Object([_entry("schema", Json.Object([_entry("$ref", _string("#/components/schemas/" + name))]))]))]))])));
+        }, null => {}
+    }
+    let parameters: Json[] = [];
+    if operation.path.indexOf("{id}")>=0 {
+        const idParameter = Json.Object([_entry("name", _string("id")), _entry("in", _string("path")), _entry("required", Json.Boolean(true)), _entry("schema", Json.Object([_entry("type", _string("integer")), _entry("minimum", Json.Number("1"))]))]);
+        parameters.push(idParameter);
+    }
+    let queryIndex = 0;
+    while queryIndex<operation.queryParameters.length {
+        const parameter =&operation.queryParameters[queryIndex];
+        let schemaEntries: JsonEntry[] = [_entry("type", _string("integer"))];
+        match parameter.minimum {
+            minimum: int => {
+                schemaEntries.push(_entry("minimum", Json.Number(_integerText(minimum))));
+            }, null => {}
+        }
+        match parameter.maximum {
+            maximum: int => {
+                schemaEntries.push(_entry("maximum", Json.Number(_integerText(maximum))));
+            }, null => {}
+        }
+        match parameter.defaultValue {
+            value: int => {
+                schemaEntries.push(_entry("default", Json.Number(_integerText(value))));
+            }, null => {}
+        }
+        parameters.push(Json.Object([_entry("name", _string(parameter.name)), _entry("in", _string("query")), _entry("required", Json.Boolean(parameter.required)), _entry("schema", Json.Object(schemaEntries))]));
+        queryIndex += 1;
+    }
+    if parameters.length>0 {
+        fields.push(_entry("parameters", Json.Array(parameters)));
+    }
+    fields.push(_entry("responses", Json.Object(responses)));
+    return Ok(Json.Object(fields));
+}
+fn _findModel(models:&OpenApiModel[], name:&string): bool {
+    let i = 0;
+    while i<models.length {
+        if models[i].name == name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+export fn generateOpenApi(document:&OpenApiDocument): Result<string, string>{
+    if document.title.length == 0 || document.version.length == 0 {
+        return Err("OpenAPI title and version must be nonempty");
+    }
+    if document.models.length>_MAX_MODELS || document.operations.length>_MAX_OPERATIONS {
+        return Err("OpenAPI document exceeds model or operation limit");
+    }
+    let schemas: JsonEntry[] = [];
+    let i = 0;
+    while i<document.models.length {
+        const model =&document.models[i];
+        if !_identifier(&model.name) {
+            return Err("OpenAPI model name must be a valid Veyra identifier");
+        }
+        if model.fields.length>_MAX_FIELDS {
+            return Err("OpenAPI model exceeds 64 fields");
+        }
+        let prior = 0;
+        while prior<i {
+            if document.models[prior].name == model.name {
+                return Err("duplicate OpenAPI model name");
+            }
+            prior += 1;
+        }
+        let j = 0;
+        while j<model.fields.length {
+            if !_identifier(&model.fields[j].name) {
+                return Err("OpenAPI field name must be a valid Veyra identifier");
+            }
+            let k = 0;
+            while k<j {
+                if model.fields[k].name == model.fields[j].name {
+                    return Err("duplicate OpenAPI field name");
+                }
+                k += 1;
+            }
+            j += 1;
+        }
+        schemas.push(_entry(model.name, _modelSchema(model)));
+        i += 1;
+    }
+    let paths = Map<string, Json>.make();
+    i = 0;
+    while i<document.operations.length {
+        const operation =&document.operations[i];
+        let prior = 0;
+        while prior<i {
+            if document.operations[prior].operationId == operation.operationId {
+                return Err("duplicate OpenAPI operationId");
+            }
+            if document.operations[prior].path == operation.path && document.operations[prior].method == operation.method {
+                return Err("duplicate OpenAPI path and method");
+            }
+            prior += 1;
+        }
+        const encoded = _operationJson(operation,&document.models)?;
+        match paths.get(&operation.path) {
+            existing: Json => {
+                match &existing {
+                    Json.Object(entries) => {
+                        let next = clone(entries);
+                        next.push(_entry(operation.method, encoded));
+                        paths.set(operation.path, Json.Object(next));
+                    }, _ => {
+                        return Err("internal OpenAPI path assembly failure");
+                    }
+                }
+            }, null => {
+                paths.set(operation.path, Json.Object([_entry(operation.method, encoded)]));
+            }
+        }
+        i += 1;
+    }
+    let pathEntries: JsonEntry[] = [];
+    let keys = paths.keys();
+    i = 0;
+    while i<keys.length {
+        match paths.get(&keys[i]) {
+            value: Json => {
+                pathEntries.push(_entry(keys[i], value));
+            }, null => {}
+        }
+        i += 1;
+    }
+    let root = Json.Object([_entry("openapi", _string("3.1.0")), _entry("info", Json.Object([_entry("title", _string(document.title)), _entry("version", _string(document.version))])), _entry("paths", Json.Object(pathEntries)), _entry("components", Json.Object([_entry("schemas", Json.Object(schemas))]))]);
+    const output = stringifyJson(&root)?;
+    if output.length>_MAX_OPENAPI_UNITS {
+        return Err("generated OpenAPI document exceeds 1 MiB");
+    }
+    return Ok(output);
+}

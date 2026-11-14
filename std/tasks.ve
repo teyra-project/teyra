@@ -2,6 +2,8 @@
 import { clone, share, read, write, readWith, writeWith, writeWithMove, downgrade, upgrade, replace, sameWeak } from "std/memory";
 import {Map} from "std/maps";
 import {Context} from "std/context";
+import {SleepDeadlineRegistry} from "std/tasks/internal/sleep_registry";
+import {BoundedAdmission, BoundedAdmissionDecision} from "std/tasks/internal/bounded_admission";
 export struct Task { private _id:u64; }
 export enum Step {Pending,Ready,Yield}
 fn _step(body:&fn():Step):int=>match(body()){Step.Pending=>0,Step.Ready=>1,Step.Yield=>2};
@@ -183,19 +185,67 @@ fn _sleepPoll(state:&Shared<_FutureState<null>>,deadline:u64):int {
     if !taskDeadlinePrimitive(deadline){return 0;}
     _complete(state,null);return 1;
 }
+
+// The native scheduler already tracks these deadlines for async execution.
+// This Veyra-owned mirror lets explicit drivers such as IoLoop include the
+// same std/tasks.sleep deadlines in their blocking wait. Entries contain no
+// task/future handles, so the task finish hook is the sole owner of removal.
+struct _SleepRegistryContext {registry:Shared<SleepDeadlineRegistry>;}
+fn _sleepRegistry():Shared<SleepDeadlineRegistry> {
+    const channel=Context<_SleepRegistryContext>.typed();
+    match channel.get() {
+        context:_SleepRegistryContext=>{return clone(context.registry);},
+        null=>{}
+    }
+    const registry=share(SleepDeadlineRegistry.make());
+    channel.initDefault(new _SleepRegistryContext{registry:clone(registry)},()=>{});
+    return match channel.get() {
+        context:_SleepRegistryContext=>clone(context.registry),
+        null=>panic("sleep deadline registry cannot initialize during runtime shutdown")
+    };
+}
+fn _registerSleep(registry:&Shared<SleepDeadlineRegistry>,taskId:u64,deadline:u64):void {
+    writeWith(registry,new _SleepBinding{taskId:taskId,deadline:deadline},(state,entry)=>state.insert(entry.taskId,entry.deadline));
+}
+fn _removeSleep(registry:&Weak<SleepDeadlineRegistry>,taskId:u64):void {
+    match upgrade(registry) {
+        state:Shared<SleepDeadlineRegistry>=>{
+            writeWith(state,taskId,(state,id)=>state.remove(id));
+        },null=>{}
+    }
+}
+struct _SleepBinding {taskId:u64;deadline:u64;}
+fn _sleepMinimum(state:&SleepDeadlineRegistry):u64|null=>state.minimum();
+export fn nextSleepDeadline():u64|null {
+    match Context<_SleepRegistryContext>.typed().get() {
+        context:_SleepRegistryContext=>{return read(context.registry,_sleepMinimum);},
+        null=>{return null;}
+    }
+}
 export fn sleep(milliseconds:int):Future<null> {
     if milliseconds<0{panic("sleep duration must be nonnegative");}
     let deadline=timeMonotonicPrimitive()+u64(milliseconds)*1000000;
     let state=_futureState<null>();let poll=()=>_sleepPoll(state,deadline);
-    let task=new Task{_id:taskSpawnStepPrimitive(poll)};_attach(state,task);return new Future{_state:state};
+    const registry=_sleepRegistry();
+    let task=new Task{_id:taskSpawnStepPrimitive(poll)};_attach(state,clone(task));
+    if task.pending(){
+        _registerSleep(registry,task.id(),deadline);
+        const weak=downgrade(registry);const id=task.id();
+        task.onFinishMove(()=>_removeSleep(weak,id));
+    } else {
+        _cancelFuture(state);
+    }
+    return new Future{_state:state};
 }
 
 // Membership is entered by a native spawn hook in the parent's execution context.
 export struct TaskGroup {private _state:Shared<_TaskGroupState>;}
+export enum TaskGroupSpawnError {InvalidLimit,NotBounded,AtCapacity,Closed,NotGroupMember}
 struct _TaskGroupState {
     members:Map<u64,u64>|null;
     joining:bool;
     closed:bool;
+    admission:BoundedAdmission;
     done:Deferred<null>;
 }
 struct _GroupBinding {id:u64;registration:u64;}
@@ -236,12 +286,83 @@ fn _groupSpawn(id:u64):void {
 }
 export fn TaskGroup.make():Self {
     taskObservePrimitive(_groupSpawn);
-    return new Self{_state:share(new _TaskGroupState{members:null,joining:false,closed:false,done:deferred<null>()})};
+    return new Self{_state:share(new _TaskGroupState{members:null,joining:false,closed:false,admission:BoundedAdmission.unbounded(),done:deferred<null>()})};
+}
+export fn TaskGroup.makeBounded(maxActive:int):Result<Self,TaskGroupSpawnError> {
+    const admission=match BoundedAdmission.bounded(maxActive) {
+        Ok(value)=>value,
+        Err(_)=>{return Err(TaskGroupSpawnError.InvalidLimit);}
+    };
+    taskObservePrimitive(_groupSpawn);
+    return Ok(new Self{_state:share(new _TaskGroupState{members:null,joining:false,closed:false,admission:admission,done:deferred<null>()})});
 }
 export fn TaskGroup.run<R>(self:&Self,body:&fn():R):R=>_groupChannel().with(new _TaskGroupContext{group:clone(self)},body);
 export fn TaskGroup.detached<R>(body:&fn():R):R=>_groupChannel().without(body);
 export fn TaskGroup.pending(self:&Self):int=>read(self._state,state=>match &state.members{members:Map<u64,u64>=>members.size(),null=>0});
+export fn TaskGroup.activeBounded(self:&Self):int=>read(self._state,state=>state.admission.active());
 export fn TaskGroup.isClosed(self:&Self):bool=>read(self._state,state=>state.closed);
+struct _GroupAdmission {parent:u64;}
+fn _reserveGroupOperation(state:&Shared<_TaskGroupState>):Result<null,TaskGroupSpawnError> {
+    const parent=taskCurrentPrimitive();
+    return writeWith(state,new _GroupAdmission{parent:parent},(state,admission)=>{
+        if state.closed{return Err(TaskGroupSpawnError.Closed);}
+        if state.joining {
+            const member=match &state.members {members:Map<u64,u64>=>members.has(admission.parent),null=>false};
+            if !member{return Err(TaskGroupSpawnError.Closed);}
+        }
+        match state.admission.reserve() {
+            BoundedAdmissionDecision.Accepted=>{},
+            BoundedAdmissionDecision.AtCapacity=>{return Err(TaskGroupSpawnError.AtCapacity);},
+            BoundedAdmissionDecision.Unbounded=>{return Err(TaskGroupSpawnError.NotBounded);}
+        }
+        return Ok(null);
+    });
+}
+fn _releaseGroupOperation(weak:&Weak<_TaskGroupState>):void {
+    match upgrade(weak) {
+        state:Shared<_TaskGroupState>=>{write(state,value=>value.admission.release());},
+        null=>{}
+    }
+}
+fn _groupContains(state:&Shared<_TaskGroupState>,id:u64):bool=>readWith(state,id,(state,id)=>match &state.members{members:Map<u64,u64>=>members.has(id),null=>false});
+// The async frame owns its handles across suspension. Borrowed async
+// parameters are unsupported, so callers pass explicit shared-handle clones.
+async fn _boundedJoin<T>(operation:Future<T>,children:TaskGroup):T {
+    defer children.cancel();
+    let result=await operation;
+    await children.join();
+    return result;
+}
+export fn TaskGroup.trySpawn<T>(self:&Self,body:fn(TaskGroup):Future<T>):Result<Future<T>,TaskGroupSpawnError> {
+    _reserveGroupOperation(self._state)?;
+    const children=TaskGroup.make();
+    const operation=_groupBody(children,body);
+    match operation.task() {
+        task:Task=>{
+            if task.pending() && !_groupContains(children._state,task.id()){
+                children.cancel();_releaseGroupOperation(downgrade(self._state));return Err(TaskGroupSpawnError.NotGroupMember);
+            }
+        },
+        null=>{}
+    }
+    const joined=self.run(()=>_boundedJoin(clone(operation),clone(children)));
+    match joined.task() {
+        task:Task=>{
+            if !task.pending() || !_groupContains(self._state,task.id()){
+                children.cancel();_releaseGroupOperation(downgrade(self._state));return Err(TaskGroupSpawnError.Closed);
+            }
+            const weak=downgrade(self._state);
+            // The coroutine body may be destroyed at its initial suspend
+            // before its defer runs. Tie child cleanup to the wrapper task's
+            // native finish hook as well, so pre-poll cancellation cannot
+            // orphan already-created child tasks.
+            const childCleanup=clone(children);
+            task.onFinishMove(()=>{childCleanup.cancel();_releaseGroupOperation(weak);});
+            return Ok(joined);
+        },
+        null=>{_releaseGroupOperation(downgrade(self._state));return Ok(joined);}
+    }
+}
 export fn TaskGroup.join(self:&Self):Future<null> {
     let complete=write(self._state,state=>{
         if state.closed{return false;}state.joining=true;

@@ -11,7 +11,8 @@ adb="$sdk/platform-tools/adb"
 emulator="$sdk/emulator/emulator"
 build_tools="$sdk/build-tools/36.0.0"
 android_jar="$sdk/platforms/android-30/android.jar"
-javac="$(command -v javac)"
+java_home="/Library/Java/JavaVirtualMachines/jdk-25.jdk/Contents/Home"
+javac="$java_home/bin/javac"
 d8="$build_tools/d8"
 avd="Pixel_8_Pro_API_TiramisuPrivacySandbox"
 device="emulator-5554"
@@ -75,6 +76,7 @@ PS4='+${BASH_SOURCE}:${LINENO}: '
 set -x
 
 cd "$task_root"
+export JAVA_HOME="$java_home"
 "$compiler" run tools/generate_native_sdk.ve -o "$tmp/generate-native-sdk" -- --check .
 "$compiler" run compiler/tests/sec01_android_host_source_check.ve -o "$tmp/host-build-runner" -- \
   21 build "$clang" "$tmp/native-build"

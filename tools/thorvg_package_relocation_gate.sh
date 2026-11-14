@@ -64,6 +64,18 @@ if [[ "$library_id" != "@rpath/libthorvg-1.1.dylib" ]]; then
   echo "unexpected install name: $library_id" >&2
   exit 65
 fi
+library_archs="$(/usr/bin/lipo -archs "$out_root/package/lib/libthorvg-1.1.dylib")"
+if [[ "$library_archs" != "arm64" ]]; then
+  echo "unexpected library architecture: $library_archs" >&2
+  exit 65
+fi
+/usr/bin/nm -gU "$out_root/package/lib/libthorvg-1.1.dylib" > "$out_root/package-symbols.txt"
+for symbol in _tvg_engine_init _tvg_engine_version _tvg_swcanvas_create _tvg_picture_load_data _tvg_animation_set_frame _tvg_lottie_animation_new; do
+  if ! /usr/bin/grep -q " $symbol$" "$out_root/package-symbols.txt"; then
+    echo "required public C API symbol is missing: $symbol" >&2
+    exit 65
+  fi
+done
 /usr/bin/otool -L "$out_root/package/lib/libthorvg-1.1.dylib" > "$out_root/package-dependencies.txt"
 if /usr/bin/awk 'NR > 1 { if ($1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// && $1 !~ /^@rpath\/libthorvg-1\.1\.dylib$/) bad=1 } END { exit !bad }' "$out_root/package-dependencies.txt"; then
   echo "package has non-system or unexpected dynamic dependencies" >&2
@@ -103,11 +115,18 @@ receipt="$out_root/receipt.txt"
   echo "c_api_header_sha256=$(/usr/bin/shasum -a 256 "$out_root/package/include/thorvg-1/thorvg_capi.h" | /usr/bin/awk '{print $1}')"
   echo "cpp_header_sha256=$(/usr/bin/shasum -a 256 "$out_root/package/include/thorvg-1/thorvg.h" | /usr/bin/awk '{print $1}')"
   echo "library_sha256=$library_hash"
+  echo "library_archs=$library_archs"
   echo "library_install_name=$library_id"
   echo "feature_profile=cpu,shared,capi,threads,svg,lottie; Meson 1.12.1 profile recorded in build receipt"
   echo "build_input=$local_library"
   echo "relocation=package tree copied to a fresh directory and loaded via module-relative dlopen path; DYLD_* overrides unset"
   echo "test_command=$veyra_bin test $out_root/relocated/tests/svg_test.ve $out_root/relocated/tests/lottie_test.ve --jobs 1 --memory-check"
+  echo "gate_source_commit=$(/usr/bin/git -C "$task_root" rev-parse HEAD)"
+  echo "build_script_sha256=$(/usr/bin/shasum -a 256 "$task_root/tools/build_thorvg_1_1_2.sh" | /usr/bin/awk '{print $1}')"
+  echo "package_gate_script_sha256=$(/usr/bin/shasum -a 256 "$task_root/tools/thorvg_package_relocation_gate.sh" | /usr/bin/awk '{print $1}')"
+  echo "svg_module_sha256=$(/usr/bin/shasum -a 256 "$task_root/std/media_svg.ve" | /usr/bin/awk '{print $1}')"
+  echo "lottie_module_sha256=$(/usr/bin/shasum -a 256 "$task_root/std/media_lottie.ve" | /usr/bin/awk '{print $1}')"
+  echo "lottie_fixture_sha256=$(/usr/bin/shasum -a 256 "$task_root/fixtures/lottie-two-color-layers.json" | /usr/bin/awk '{print $1}')"
 } > "$receipt"
 
 # Re-copy the complete package to a different path so the test cannot rely on
@@ -121,6 +140,8 @@ export VEYRA_STD_SOURCE_DIR="$task_root/std"
 
 echo "runtime_result=passed" >> "$receipt"
 echo "runtime_log_sha256=$(/usr/bin/shasum -a 256 "$out_root/runtime.log" | /usr/bin/awk '{print $1}')" >> "$receipt"
+/bin/rm -rf "$out_root/package/tests" "$out_root/package/fixtures" "$out_root/relocated/tests" "$out_root/relocated/fixtures"
+echo "test_harness=removed after proof; final package contains only dylib, public headers, MIT license, and build receipt" >> "$receipt"
 echo "package_tree_sha256_list_begin" >> "$receipt"
 (/usr/bin/find "$out_root/relocated" -type f -print | /usr/bin/sort | while IFS= read -r file; do /usr/bin/shasum -a 256 "$file"; done) >> "$receipt"
 echo "package_tree_sha256_list_end" >> "$receipt"

@@ -1,6 +1,6 @@
 # Оконный сервис Veyra для macOS
 
-Сервис реализует оконный ABI 5 для `std/ui`. AppKit открывает окно, принимает события и предоставляет доступность и буфер обмена. CoreGraphics рисует геометрию, CoreText формирует строки и считает позиции текста. Оконный цикл работает на главном потоке и вызывает планировщик приложения через существующий ABI.
+Сервис сохраняет оконный ABI 5 для `std/ui`. Additive API 6 exposes the typed AppKit checkbox primitive without changing the required ABI 5 entry points; older applications continue to use ABI 5. Applications using core `Checkbox` require both `vr_ui_api6_version` and `vr_ui_checkbox`. AppKit opens the window, receives events, and provides accessibility and clipboard access. CoreGraphics draws geometry, CoreText shapes and measures text. The event loop runs on the main thread and invokes the application scheduler through the existing ABI.
 
 Компилятор и оконная библиотека для macOS ARM64 находятся в `bin`. JSX поддерживается в обычных `.ve`; пользователю не нужен отдельный файл макроса. Из корня проекта:
 

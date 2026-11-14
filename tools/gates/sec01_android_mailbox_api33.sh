@@ -154,6 +154,11 @@ bounded_command "$tmp/old-package-uninstall.log" "$adb" -s "$device" uninstall "
 bounded_command "$tmp/logcat-clear.log" "$adb" -s "$device" logcat -c
 bounded_command "$tmp/install.log" "$adb" -s "$device" install "$tmp/sec01-mailbox.apk"
 bounded_command "$tmp/launch.log" "$adb" -s "$device" shell am start -W -n "$package/android.app.NativeActivity"
+# Capture startup immediately: the callback lookup can fail during onCreate,
+# long before the polling loop reaches its missing-callback branch.
+"$adb" -s "$device" logcat -d -t 1000 > "$tmp/startup-logcat.txt" 2>&1 || true
+rg -n -i 'VeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|AndroidRuntime|biometric callback' \
+  "$tmp/startup-logcat.txt" > "$tmp/startup-jni-diagnostic-log.txt" || true
 
 for expected in \
   'jniScope active sdk=33' \
@@ -173,7 +178,9 @@ for expected in \
     # lookup/verification errors are not lost to the focused app-tag polling.
     "$adb" -s "$device" logcat -d -t 1000 > "$tmp/full-logcat.txt" 2>&1 || true
     rg -n -i 'VeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|AndroidRuntime|biometric callback' \
-      "$tmp/full-logcat.txt" > "$tmp/jni-diagnostic-log.txt" || true
+      "$tmp/full-logcat.txt" > "$tmp/final-jni-diagnostic-log.txt" || true
+    cat "$tmp/startup-jni-diagnostic-log.txt" "$tmp/final-jni-diagnostic-log.txt" \
+      > "$tmp/jni-diagnostic-log.txt"
     tail -100 "$tmp/runtime.log"
     tail -120 "$tmp/jni-diagnostic-log.txt" || true
     echo "missing expected callback host evidence: $expected"

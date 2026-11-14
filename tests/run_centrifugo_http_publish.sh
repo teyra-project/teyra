@@ -59,7 +59,8 @@ api_key="$(openssl rand -hex 32)"
 cat > "$tmp/centrifugo.json" <<JSON
 {
   "http_api": {"key": "$api_key"},
-  "http_server": {"address": "127.0.0.1", "port": "$port"}
+  "http_server": {"address": "127.0.0.1", "port": "$port"},
+  "channel": {"namespaces": [{"name": "db08"}]}
 }
 JSON
 chmod 600 "$tmp/centrifugo.json"

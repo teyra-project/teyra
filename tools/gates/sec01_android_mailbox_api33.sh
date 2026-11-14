@@ -168,7 +168,14 @@ for expected in \
     sleep 1
   done
   if [[ "$matched" != "1" ]]; then
+    # ExceptionDescribe writes VM diagnostics outside the app's log tag. Keep
+    # the complete device log whenever the callback gate fails so Java-side
+    # lookup/verification errors are not lost to the focused app-tag polling.
+    "$adb" -s "$device" logcat -d -t 1000 > "$tmp/full-logcat.txt" 2>&1 || true
+    rg -n -i 'VeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|AndroidRuntime|biometric callback' \
+      "$tmp/full-logcat.txt" > "$tmp/jni-diagnostic-log.txt" || true
     tail -100 "$tmp/runtime.log"
+    tail -120 "$tmp/jni-diagnostic-log.txt" || true
     echo "missing expected callback host evidence: $expected"
     exit 1
   fi

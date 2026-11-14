@@ -112,6 +112,7 @@ exports.run = async function () {
 
     const enterSource = 'fn main() {\r\nreturn 1;\r\n}\r\n';
     await replace(document, enterSource);
+    const enterBuffer = document.getText();
     const enterPosition = new vscode.Position(1, 0);
     const enterOptions = {tabSize: 3, insertSpaces: false};
     const rawEnter = await client.sendRequest('textDocument/onTypeFormatting', {
@@ -129,9 +130,9 @@ exports.run = async function () {
     const enterStartLine = enter[0].range.startLineNumber ?? enter[0].range.start.line + 1;
     const enterEndLine = enter[0].range.endLineNumber ?? enter[0].range.end.line + 1;
     assert.ok(enterStartLine >= 2 && enterEndLine <= 3);
-    assert.equal(applyEdits(enterSource, document, enter), applyEdits(enterSource, document, rawEnter));
-    assert.equal(document.getText(), enterSource, 'newline formatting leaves editor application to VS Code');
-    passed.push('VS Code invokes newline formatting with CRLF and editor options');
+    assert.equal(applyEdits(enterBuffer, document, enter), applyEdits(enterBuffer, document, rawEnter));
+    assert.equal(document.getText(), enterBuffer, 'newline formatting leaves editor application to VS Code');
+    passed.push('VS Code invokes newline formatting with the document EOL and editor options');
 
     const cancelled = new vscode.CancellationTokenSource();
     cancelled.cancel();

@@ -45,9 +45,10 @@ shasum -a 256 "$task_dir/std/net_centrifugo.ve" "$task_dir/tests/fixtures/centri
 "$compiler" check "$probe/tests/centrifugo_client_publish_live.ve" > "$logs/db08-client-publish-live-check.log" 2>&1
 "$compiler" build "$probe/tests/centrifugo_client_publish_live.ve" -o "$client" > "$logs/db08-client-publish-live-build.log" 2>&1
 shasum -a 256 "$client" > "$logs/db08-client-publish-live.client.sha256"
+secret="$(openssl rand -hex 32)"
 cat > "$tmp/centrifugo.json" <<JSON
 {
-  "client": {"insecure": true},
+  "client": {"token": {"hmac_secret_key": "$secret"}},
   "http_server": {"address": "127.0.0.1", "port": "$port"},
   "channel": {"namespaces": [
     {"name": "db08", "allow_subscribe_for_client": true, "allow_publish_for_client": true},
@@ -57,6 +58,8 @@ cat > "$tmp/centrifugo.json" <<JSON
 JSON
 chmod 600 "$tmp/centrifugo.json"
 shasum -a 256 "$tmp/centrifugo.json" > "$logs/db08-client-publish-live.config.sha256"
+"$centrifugo" gentoken --config "$tmp/centrifugo.json" --user db08-publish-test --ttl -1 --quiet > "$tmp/connection.jwt"
+connection_token="$(cat "$tmp/connection.jwt")"
 "$centrifugo" --config "$tmp/centrifugo.json" > "$logs/db08-client-publish-live.server.log" 2>&1 & server_pid=$!
 printf '%s\n' "$server_pid" > "$logs/db08-client-publish-live.server.pid"
 ready=0
@@ -68,7 +71,9 @@ done
 if [[ "$ready" != 1 ]]; then echo "Centrifugo did not become ready" >&2; cat "$logs/db08-client-publish-live.server.log" >&2; exit 91; fi
 lsof -nP -iTCP:"$port" -sTCP:LISTEN > "$logs/db08-client-publish-live-listener.txt" 2>&1
 if ! rg -q '127\.0\.0\.1:' "$logs/db08-client-publish-live-listener.txt"; then echo "Centrifugo is not confirmed loopback-only" >&2; exit 92; fi
-"$client" > "$logs/db08-client-publish-live.client.log" 2>&1
+VEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" "$client" > "$logs/db08-client-publish-live.client.log" 2>&1
 rg -q '^DB08_CLIENT_PUBLISH_LIVE_OK$' "$logs/db08-client-publish-live.client.log"
 rg -q '^LIVE_REJECTION_PRESERVED_SESSION$' "$logs/db08-client-publish-live.client.log"
+if rg -F "$secret" "$logs"/db08-client-publish-live*; then echo "HMAC secret leaked into logs" >&2; exit 94; fi
+if rg -F "$connection_token" "$logs"/db08-client-publish-live*; then echo "connection token leaked into logs" >&2; exit 95; fi
 printf 'centrifugo_6_10_3=pass local_rejection=pass permitted_publish_ack=pass subscriber_push=pass\n' > "$logs/db08-client-publish-live.outcome.txt"

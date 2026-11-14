@@ -32,6 +32,8 @@ import {
     MigrationSqlType, MigrationColumn, MigrationTable, MigrationSnapshot
 }
 from "std/orm/migrations";
+import {IoLoop} from "std/io_loop";
+import {PgConnection,begin,queryAsync,rollback} from "std/db/postgresql";
 import {
     clone
 }
@@ -2050,6 +2052,7 @@ export struct CheckedOrmBulkInsertPlan {
     private _query: CompiledQuery;
     private _entityIdentity: string;
     private _dialect: SqlDialect;
+    private _rowCount: int;
 }
 export fn CheckedOrmBulkInsertPlan.query(self:&Self): CompiledQuery => clone(self._query);
 export fn CheckedOrmBulkInsertPlan.entityIdentity(self:&Self): string => clone(self._entityIdentity);
@@ -2133,8 +2136,98 @@ export fn compileTypedOrmBulkInsert<Entity>(catalog:&CheckedOrmProviderCatalog, 
     return Ok(new CheckedOrmBulkInsertPlan {
         _query: new CompiledQuery {
             sql: sql, parameters: parameters
-        }, _entityIdentity: target._schema.specializationIdentity(), _dialect: catalog._profile._dialect
+        }, _entityIdentity: target._schema.specializationIdentity(), _dialect: catalog._profile._dialect, _rowCount: rows.length
     });
+}
+const _MAX_ASYNC_PG_BULK_STATEMENTS=16;
+const _MAX_ASYNC_PG_BULK_ROWS=512;
+const _MAX_ASYNC_PG_BULK_SQL_UNITS=1048576;
+const _MAX_ASYNC_PG_BULK_PARAMETERS=2048;
+const _MAX_ASYNC_PG_BULK_PARAMETER_BYTES=16777216;
+fn _asyncBulkTextBytes(text:&string):Result<int,DbError>{
+    let bytes=0;let index=0;
+    while index<text.length{
+        let unit=-1;match codeUnitAt(text,index){Ok(value)=>{unit=value},Err(_)=>{return Err(_error("async PostgreSQL bulk transaction text parameter has invalid UTF-16"));}}
+        if unit>=55296&&unit<=56319{
+            if index+1>=text.length{return Err(_error("async PostgreSQL bulk transaction text parameter has an unpaired high surrogate"));}
+            let low=-1;match codeUnitAt(text,index+1){Ok(value)=>{low=value},Err(_)=>{return Err(_error("async PostgreSQL bulk transaction text parameter has invalid UTF-16"));}}
+            if low<56320||low>57343{return Err(_error("async PostgreSQL bulk transaction text parameter has an unpaired high surrogate"));}
+            bytes+=4;index+=2;
+        }else{
+            if unit>=56320&&unit<=57343{return Err(_error("async PostgreSQL bulk transaction text parameter has an unpaired low surrogate"));}
+            if unit<=127{bytes+=1;}else if unit<=2047{bytes+=2;}else{bytes+=3;}
+            index+=1;
+        }
+        if bytes>_MAX_ASYNC_PG_BULK_PARAMETER_BYTES{return Err(_error("async PostgreSQL bulk transaction text parameter exceeds its hard byte bound"));}
+    }
+    return Ok(bytes);
+}
+fn _asyncBulkParameterBytes(value:&SqlValue):Result<int,DbError>{
+    match &value{
+        SqlValue.Null=>{return Ok(0);}
+        SqlValue.Bool(item)=>{if item{return Ok(4);}return Ok(5);}
+        SqlValue.I64(item)=>{return Ok(toString(item).length);}
+        SqlValue.U64(item)=>{return Ok(toString(item).length);}
+        SqlValue.F64(item)=>{return Ok(toString(item).length);}
+        SqlValue.Text(text)=>{return _asyncBulkTextBytes(text);}
+        SqlValue.Bytes(bytes)=>{if bytes.length>(_MAX_ASYNC_PG_BULK_PARAMETER_BYTES-2)/2{return Err(_error("async PostgreSQL bulk transaction binary parameter exceeds its aggregate byte bound"));}return Ok(2+bytes.length*2);}
+    }
+}
+export struct CheckedOrmPostgresBulkWriteBatchPlan {
+    private _queries: CompiledQuery[];
+    private _rowCounts: int[];
+    private _entityIdentity: string;
+    private _expectedRows: int;
+}
+export fn CheckedOrmPostgresBulkWriteBatchPlan.expectedRows(self:&Self):int=>self._expectedRows;
+export fn compileTypedOrmPostgresBulkWriteBatch(plans:&CheckedOrmBulkInsertPlan[]):Result<CheckedOrmPostgresBulkWriteBatchPlan,DbError>{
+    if plans.length==0||plans.length>_MAX_ASYNC_PG_BULK_STATEMENTS{return Err(_error("async PostgreSQL bulk transaction statement count is outside its bound"));}
+    if plans[0]._dialect!=SqlDialect.PostgreSql||plans[0]._entityIdentity.length==0{return Err(_error("async PostgreSQL bulk transaction requires PostgreSQL plans for one entity"));}
+    let queries:CompiledQuery[]=[];let rowCounts:int[]=[];let totalRows=0;let totalSql=0;let totalParameters=0;let totalParameterBytes=0;let i=0;
+    while i<plans.length{
+        const plan=&plans[i];
+        if plan._dialect!=SqlDialect.PostgreSql||plan._entityIdentity!=plans[0]._entityIdentity{return Err(_error("async PostgreSQL bulk transaction plans must share PostgreSQL dialect and exact entity identity"));}
+        if plan._rowCount<=0||plan._rowCount>128||plan._query.sql.length==0||plan._query.parameters.length==0{return Err(_error("async PostgreSQL bulk transaction contains an invalid compiled insert plan"));}
+        if plan._rowCount>_MAX_ASYNC_PG_BULK_ROWS-totalRows||plan._query.sql.length>_MAX_ASYNC_PG_BULK_SQL_UNITS-totalSql{return Err(_error("async PostgreSQL bulk transaction exceeds aggregate row or SQL bounds"));}
+        if plan._query.parameters.length>_MAX_ASYNC_PG_BULK_PARAMETERS-totalParameters{return Err(_error("async PostgreSQL bulk transaction exceeds its aggregate parameter-count bound"));}
+        validateParameters(&plan._query.parameters)?;
+        let parameterIndex=0;while parameterIndex<plan._query.parameters.length{const size=match _asyncBulkParameterBytes(&plan._query.parameters[parameterIndex].value){Ok(value)=>{value},Err(error)=>{return Err(error);}};if size>_MAX_ASYNC_PG_BULK_PARAMETER_BYTES-totalParameterBytes{return Err(_error("async PostgreSQL bulk transaction exceeds its aggregate parameter-byte bound"));}totalParameterBytes+=size;parameterIndex+=1;}
+        totalParameters+=plan._query.parameters.length;
+        totalRows+=plan._rowCount;totalSql+=plan._query.sql.length;
+        queries.push(clone(plan._query));rowCounts.push(plan._rowCount);i+=1;
+    }
+    return Ok(new CheckedOrmPostgresBulkWriteBatchPlan{_queries:queries,_rowCounts:rowCounts,_entityIdentity:clone(plans[0]._entityIdentity),_expectedRows:totalRows});
+}
+fn _rollbackAsyncBulkWrite(connection:PgConnection,original:&DbError):DbError{
+    let owned=connection;let mutable=&mut owned;
+    match rollback(mutable){
+        Ok(_)=>{return clone(original);}
+        Err(cleanup)=>{return new DbError{kind:DbErrorKind.OutcomeUnknown,operation:DbOperation.Rollback,outcome:DbOutcome.Unknown,providerCode:clone(cleanup.providerCode),message:original.message+"; async PostgreSQL bulk transaction rollback failed: "+cleanup.message};}
+    }
+}
+fn _bestEffortRollbackAsyncBulk(connection:PgConnection){let owned=connection;let mutable=&mut owned;rollback(mutable);}
+fn _asyncBulkWriteError(message:&string):DbError=>new DbError{kind:DbErrorKind.Provider,operation:DbOperation.Execute,outcome:DbOutcome.KnownFailure,providerCode:null,message:message};
+export async fn executeCheckedPostgresBulkWriteBatchAsync(loop:IoLoop,connection:PgConnection,plan:CheckedOrmPostgresBulkWriteBatchPlan):Result<int,DbError>{
+    if plan._queries.length==0||plan._queries.length>_MAX_ASYNC_PG_BULK_STATEMENTS||plan._queries.length!=plan._rowCounts.length||plan._expectedRows<=0||plan._expectedRows>_MAX_ASYNC_PG_BULK_ROWS{return Err(_error("async PostgreSQL bulk transaction plan is invalid or outside its hard bounds"));}
+    let beginConnection=clone(connection);let beginRef=&mut beginConnection;
+    match begin(beginRef){Ok(_)=>{},Err(error)=>{return Err(error);}}
+    // If the outer coroutine is cancelled between completed statements, this
+    // synchronous cleanup rolls the open transaction back. During a query,
+    // queryAsync cancellation closes the shared connection first.
+    defer{_bestEffortRollbackAsyncBulk(clone(connection));}
+    let index=0;
+    while index<plan._queries.length{
+        const query=&plan._queries[index];const pending=queryAsync(clone(loop),clone(connection),clone(query.sql),clone(query.parameters));defer{pending.cancel();}
+        const result=match await pending{Ok(value)=>{value},Err(error)=>{return Err(_rollbackAsyncBulkWrite(clone(connection),&error));}};
+        const expectedTag="INSERT 0 "+toString(i64(plan._rowCounts[index]));
+        if result.commandTag!=expectedTag||result.rows.length!=0{const failure=_asyncBulkWriteError("PostgreSQL bulk insert result did not report the exact checked affected-row count");return Err(_rollbackAsyncBulkWrite(clone(connection),&failure));}
+        index+=1;
+    }
+    const commitPending=queryAsync(clone(loop),clone(connection),"COMMIT",[]);defer{commitPending.cancel();}
+    const commitResult=match await commitPending{Ok(value)=>{value},Err(error)=>{return Err(error);}};
+    if commitResult.commandTag=="ROLLBACK"{return Err(_asyncBulkWriteError("PostgreSQL rolled back the checked bulk transaction instead of committing"));}
+    if commitResult.commandTag!="COMMIT"||commitResult.rows.length!=0{return Err(new DbError{kind:DbErrorKind.OutcomeUnknown,operation:DbOperation.Commit,outcome:DbOutcome.Unknown,providerCode:null,message:"PostgreSQL returned an unexpected checked bulk transaction commit result"});}
+    return Ok(plan._expectedRows);
 }
 @cfg(os == "macos" || os == "ios" || os == "linux") {
     fn _typedBulkInsertCleanupFailure(statement:&SqliteStatement, original:&DbError): DbError {

@@ -23,6 +23,7 @@ emulator_pid=""
 started_device=0
 
 if ! mkdir "$lock"; then
+  rm -rf "$tmp"
   printf 'native slot B is busy\n' >&2
   exit 73
 fi

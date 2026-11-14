@@ -4,7 +4,7 @@ set -euo pipefail
 task_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work_root="$(cd "$task_root/../.." && pwd)"
 sdk="/path/to/local-workspace/Library/Android/sdk"
-ndk="$sdk/ndk/21.4.7075529"
+ndk="$sdk/ndk/27.1.12297006"
 compiler="$work_root/verify-pipeline-009-attempt-2/generation-1"
 clang="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android21-clang"
 adb="$sdk/platform-tools/adb"
@@ -92,7 +92,8 @@ cp "$tmp/callback-dex/dex/classes.dex" "$tmp/apk/classes.dex"
 "$build_tools/aapt" package -f -M "$task_root/native/android/AndroidManifest.xml" \
   -S "$task_root/native/android/res" -I "$sdk/platforms/android-36/android.jar" \
   -F "$tmp/base.apk"
-(cd "$tmp/apk" && zip -q -r "$tmp/stage/base.apk" lib)
+cp "$tmp/base.apk" "$tmp/stage/base.apk"
+(cd "$tmp/apk" && zip -q -r "$tmp/stage/base.apk" classes.dex lib)
 unzip -l "$tmp/stage/base.apk" > "$tmp/package-contents.txt"
 rg -q 'lib/arm64-v8a/libveyra_mob01_host\.so' "$tmp/package-contents.txt"
 rg -q 'classes\.dex' "$tmp/package-contents.txt"

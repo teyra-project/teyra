@@ -77,7 +77,7 @@ fi
 /bin/cp "$task_root/std/media_lottie.ve" "$out_root/package/tests/media_lottie.ve"
 /bin/cp "$task_root/std/media_svg_test.ve" "$out_root/package/tests/svg_test.ve"
 /bin/cp "$task_root/std/media_lottie_test.ve" "$out_root/package/tests/lottie_test.ve"
-/usr/bin/perl -pi -e 's/from "thorvg"/from "\.\/lib\/libthorvg-1.1.dylib"/g' "$out_root/package/tests/media_svg.ve" "$out_root/package/tests/media_lottie.ve"
+/usr/bin/perl -pi -e 's/from "thorvg"/from "\.\.\/lib\/libthorvg-1.1.dylib"/g' "$out_root/package/tests/media_svg.ve" "$out_root/package/tests/media_lottie.ve"
 /usr/bin/perl -pi -e 's/from "std\/media\/svg"/from "\.\/media_svg"/g' "$out_root/package/tests/svg_test.ve"
 /usr/bin/perl -pi -e 's/from "std\/media\/lottie"/from "\.\/media_lottie"/g' "$out_root/package/tests/lottie_test.ve"
 /bin/cp "$task_root/fixtures/lottie-two-color-layers.json" "$out_root/package/fixtures/lottie-two-color-layers.json"
@@ -106,13 +106,13 @@ receipt="$out_root/receipt.txt"
   echo "library_install_name=$library_id"
   echo "feature_profile=cpu,shared,capi,threads,svg,lottie; Meson 1.12.1 profile recorded in build receipt"
   echo "build_input=$local_library"
-  echo "relocation=package tree copied to a fresh directory and loaded via relative dlopen path; DYLD_* overrides unset"
+  echo "relocation=package tree copied to a fresh directory and loaded via module-relative dlopen path; DYLD_* overrides unset"
   echo "test_command=$veyra_bin test $out_root/relocated/tests/svg_test.ve $out_root/relocated/tests/lottie_test.ve --jobs 1 --memory-check"
 } > "$receipt"
 
 # Re-copy the complete package to a different path so the test cannot rely on
-# the initial packaging location. Run from the relocated package root because
-# dlopen resolves the task-local relative library path against process cwd.
+# the initial packaging location. The native import path is resolved relative
+# to the task-local test-module directory, which is stable inside the package.
 /bin/cp -R "$out_root/package" "$out_root/relocated"
 cd "$out_root/relocated"
 unset DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_FALLBACK_LIBRARY_PATH

@@ -4,7 +4,7 @@ set -euo pipefail
 task_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work_root="$(cd "$task_root/../.." && pwd)"
 sdk="/path/to/local-workspace/Library/Android/sdk"
-ndk="$sdk/ndk/21.4.7075529"
+ndk="$sdk/ndk/27.1.12297006"
 compiler="$work_root/verify-pipeline-009-attempt-2/generation-1"
 clang="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android21-clang"
 adb="$sdk/platform-tools/adb"

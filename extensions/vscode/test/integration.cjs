@@ -148,10 +148,14 @@ exports.run = async function () {
   const nested = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, 'src', 'main.ve')));
   await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', nested.uri, nested.positionAt(nested.getText().lastIndexOf('value'))), values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith(path.join('src','model','value.ve'))), 'nested entry alias root');
   report.push('nested src/main.ve defines the same @/ root as the compiler');
+  const restartText = 'fn main():int{const resumed="still open";return resumed.length;}';
+  await replace(document, restartText);
+  const restartHover = document.positionAt(restartText.lastIndexOf('resumed') + 2);
+  assert.equal(await fs.readFile(uri.fsPath, 'utf8'), editorFeatures, 'restart fixture remains an unsaved buffer');
   await vscode.commands.executeCommand('veyra.restartServer');
   const restarted = api.getClient();
   assert.ok(restarted);
-  await until(() => vscode.commands.executeCommand('vscode.executeHoverProvider', uri, document.positionAt(document.getText().lastIndexOf('answer'))), values => hoverText(values).includes('int'), 'hover after restart');
+  await until(() => vscode.commands.executeCommand('vscode.executeHoverProvider', uri, restartHover), values => hoverText(values).includes('string'), 'hover after restart');
   report.push('client restart resynchronizes unsaved buffers');
   // Revert only isolated fixture documents, avoiding unsaved-close dialogs.
   for (const changed of [document, dependency]) {

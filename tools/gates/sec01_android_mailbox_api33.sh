@@ -10,6 +10,9 @@ clang="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android21-c
 adb="$sdk/platform-tools/adb"
 emulator="$sdk/emulator/emulator"
 build_tools="$sdk/build-tools/36.0.0"
+android_jar="$sdk/platforms/android-30/android.jar"
+javac="$(command -v javac)"
+d8="$build_tools/d8"
 avd="Pixel_8_Pro_API_TiramisuPrivacySandbox"
 device="emulator-5554"
 package="dev.veyra.mob01host"
@@ -76,15 +79,20 @@ cd "$task_root"
   21 build "$clang" "$tmp/native-build"
 so="$tmp/native-build/libveyra_sec01.so"
 test -s "$so"
+"$compiler" run tools/android_biometric_callback_dex.ve -o "$tmp/dex-generator" -- \
+  "$tmp/callback-dex" "$android_jar" "$javac" "$d8"
+test -s "$tmp/callback-dex/dex/classes.dex"
 
 mkdir -p "$tmp/apk/lib/arm64-v8a" "$tmp/stage"
 cp "$so" "$tmp/apk/lib/arm64-v8a/libveyra_mob01_host.so"
+cp "$tmp/callback-dex/dex/classes.dex" "$tmp/apk/classes.dex"
 "$build_tools/aapt" package -f -M "$task_root/native/android/AndroidManifest.xml" \
   -S "$task_root/native/android/res" -I "$sdk/platforms/android-36/android.jar" \
   -F "$tmp/base.apk"
 (cd "$tmp/apk" && zip -q -r "$tmp/stage/base.apk" lib)
 unzip -l "$tmp/stage/base.apk" > "$tmp/package-contents.txt"
 rg -q 'lib/arm64-v8a/libveyra_mob01_host\.so' "$tmp/package-contents.txt"
+rg -q 'classes\.dex' "$tmp/package-contents.txt"
 "$build_tools/zipalign" -f 4 "$tmp/stage/base.apk" "$tmp/aligned.apk"
 keytool -genkeypair -keystore "$tmp/test-key.jks" -storepass sec01-test-only \
   -keypass sec01-test-only -alias sec01 -dname 'CN=Veyra SEC-01 test, O=Local' \
@@ -95,7 +103,9 @@ keytool -genkeypair -keystore "$tmp/test-key.jks" -storepass sec01-test-only \
 "$build_tools/apksigner" verify --verbose "$tmp/sec01-mailbox.apk" > "$tmp/apksigner-verify.log" 2>&1
 unzip -l "$tmp/sec01-mailbox.apk" > "$tmp/signed-package-contents.txt"
 rg -q 'lib/arm64-v8a/libveyra_mob01_host\.so' "$tmp/signed-package-contents.txt"
-shasum -a 256 "$compiler" "$clang" "$so" "$tmp/sec01-mailbox.apk" > "$tmp/artifact-sha256.txt"
+rg -q 'classes\.dex' "$tmp/signed-package-contents.txt"
+shasum -a 256 "$compiler" "$clang" "$android_jar" "$d8" "$javac" "$so" \
+  "$tmp/callback-dex/dex/classes.dex" "$tmp/sec01-mailbox.apk" > "$tmp/artifact-sha256.txt"
 
 # Reuse the existing local Android tools/AVD. This script never stops the ADB
 # server; cleanup is limited to this package and emulator process/device.

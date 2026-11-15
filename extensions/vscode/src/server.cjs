@@ -27,4 +27,4 @@ async function resolveServer({extensionPath, configured = '', platform = process
   }
   throw new Error(`No native Veyra language server for ${platform}-${arch}. Build extensions/jsx/lsp.ve and set veyra.serverPath, or add veyra-lsp to PATH.`);
 }
-module.exports = {resolveServer};
+module.exports = {resolveServer, executable};

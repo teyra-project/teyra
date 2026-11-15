@@ -1,0 +1,470 @@
+@cfg(os=="macos" || os=="linux") {
+// Bounded Redis request/reply client over the current blocking TCP adapter.
+// DNS/connect and the original operations can block. Opt-in Until operations
+// enforce one monotonic deadline on an already connected client. Async
+// cancellation, pooling and TLS are pending. Failed commands are never retried.
+import {clone,share,write} from "std/memory";
+import {toString, utf8, fromUtf8Lossy} from "std/text";
+import {TcpSocket, TcpRead, connectTcp, tcpReadBlocking, tcpReadSome, tcpWriteAll, tcpReadUntil, tcpWriteAllUntil, closeTcp} from "std/net/tcp";
+import {monotonicNanos} from "std/time";
+import {RespValue, RespParse, RespLimits, defaultLimits, parseWithLimits, encodeCommand} from "std/db/redis/resp";
+import {RespEvent, RespReplyDrain, RespDrainLimits, drainReplies} from "std/db/redis/pipeline";
+
+struct _RedisLease { generation:i64; }
+export struct RedisClient {
+    private lease:Shared<_RedisLease>;
+    private generation:i64;
+    private socket:TcpSocket;
+    private input:u8[];
+    private limits:RespLimits;
+    private pendingPushes:RedisPushQueue;
+    private closed:bool;
+}
+export struct RedisReply {client:RedisClient;value:RespValue;}
+export struct RedisPushes {values:RespValue[];}
+export struct RedisPushQueueLimits {maxFrames:int=256;maxBytes:int=1048576;maxNodes:int=65536;}
+export struct RedisPushQueue {private values:RespValue[];private bytes:int;private nodes:int;private limits:RedisPushQueueLimits;}
+struct _RedisPushCost {bytes:int;nodes:int;}
+export struct RedisCommand {arguments:u8[][];}
+export struct RedisPipelineResponse {commandIndex:int;value:RespValue;}
+export enum RedisPipelineEvent { Reply(RedisPipelineResponse), Push(RespValue) }
+export struct RedisPipelineReply {client:RedisClient;events:RedisPipelineEvent[];replyCount:int;}
+export struct RedisPipelineLimits {
+    maxCommands:int=1024;
+    maxRequestBytes:int=16777216;
+    maxResponseBytes:int=16777216;
+    maxBufferedBytes:int=16777216;
+    maxFrames:int=65536;
+}
+
+export fn defaultPipelineLimits():RedisPipelineLimits=>new RedisPipelineLimits{};
+fn _validPipelineLimits(limits:&RedisPipelineLimits):bool=>limits.maxCommands>0&&limits.maxCommands<=1024&&limits.maxRequestBytes>0&&limits.maxRequestBytes<=16777216&&limits.maxResponseBytes>0&&limits.maxResponseBytes<=16777216&&limits.maxBufferedBytes>0&&limits.maxBufferedBytes<=16777216&&limits.maxFrames>0&&limits.maxFrames<=65536;
+
+export fn connectRedis(host:&string,port:int):Result<RedisClient,string>{
+    const socket=connectTcp(host,port)?;
+    return Ok(new RedisClient{lease:share(new _RedisLease{generation:0}),generation:0,socket:socket,input:[],limits:defaultLimits(),pendingPushes:newRedisPushQueue(defaultRedisPushQueueLimits()),closed:false});
+}
+// Redis input, push queues and subscription cursors must have one active owner.
+/// Moving preserves that owner. A copied client can advance once and invalidates older snapshots.
+fn _claim(client:&mut RedisClient):Result<null,string>{
+    if client.closed{return Err("Redis client is closed");}
+    const expected=client.generation;
+    const advanced=write(client.lease,lease=>{
+        if lease.generation!=expected||expected==i64(9223372036854775807){return false;}
+        lease.generation+=1;return true;
+    });
+    if !advanced{return Err("Redis client handle is stale or exhausted");}
+    client.generation+=1;return Ok(null);
+}
+export fn closeRedis(client:&mut RedisClient){
+    const expected=client.generation;
+    if !client.closed{
+        const owner=write(client.lease,lease=>{
+            if lease.generation!=expected{return false;}
+            lease.generation=-1;return true;
+        });
+        if owner{closeTcp(client.socket);}
+        client.closed=true;
+    }
+    client.input.clear();_clearRedisPushQueue(client.pendingPushes);
+}
+fn _isPush(value:&RespValue):bool{
+    match &value{
+        RespValue.Push(_)=>{return true;}
+        RespValue.Attribute(attributes)=>{if attributes.length==1{return _isPush(&attributes[0].value);}return false;}
+        _=>{return false;}
+    }
+}
+fn _validPushQueueLimits(limits:&RedisPushQueueLimits):bool=>limits.maxFrames>0&&limits.maxFrames<=256&&limits.maxBytes>0&&limits.maxBytes<=1048576&&limits.maxNodes>0&&limits.maxNodes<=65536;
+export fn defaultRedisPushQueueLimits():RedisPushQueueLimits=>new RedisPushQueueLimits{};
+export fn newRedisPushQueue(limits:&RedisPushQueueLimits):RedisPushQueue=>new RedisPushQueue{values:[],bytes:0,nodes:0,limits:clone(limits)};
+fn _mergePushCost(cost:_RedisPushCost,child:&_RedisPushCost,limits:&RedisPushQueueLimits):Result<_RedisPushCost,string>{
+    if child.bytes>limits.maxBytes||cost.bytes>limits.maxBytes-child.bytes{return Err("Redis pending push aggregate byte limit exceeded");}
+    if child.nodes>limits.maxNodes||cost.nodes>limits.maxNodes-child.nodes{return Err("Redis pending push aggregate node limit exceeded");}
+    return Ok(new _RedisPushCost{bytes:cost.bytes+child.bytes,nodes:cost.nodes+child.nodes});
+}
+fn _measurePushValue(value:&RespValue,depth:int,limits:&RedisPushQueueLimits):Result<_RedisPushCost,string>{
+    if depth>64{return Err("Redis pending push nesting exceeds hard limit");}
+    let cost=new _RedisPushCost{bytes:0,nodes:1};
+    match &value{
+        RespValue.Simple(bytes)=>{cost.bytes=bytes.length;}
+        RespValue.Error(bytes)=>{cost.bytes=bytes.length;}
+        RespValue.Bulk(bytes)=>{cost.bytes=bytes.length;}
+        RespValue.Double(bytes)=>{cost.bytes=bytes.length;}
+        RespValue.BigNumber(bytes)=>{cost.bytes=bytes.length;}
+        RespValue.BulkError(bytes)=>{cost.bytes=bytes.length;}
+        RespValue.Verbatim(bytes)=>{cost.bytes=bytes.length;}
+        RespValue.Array(values)=>{let i=0;while i<values.length{const child=_measurePushValue(&values[i],depth+1,limits)?;cost=_mergePushCost(cost,&child,limits)?;i+=1;}}
+        RespValue.Set(values)=>{let i=0;while i<values.length{const child=_measurePushValue(&values[i],depth+1,limits)?;cost=_mergePushCost(cost,&child,limits)?;i+=1;}}
+        RespValue.Push(values)=>{let i=0;while i<values.length{const child=_measurePushValue(&values[i],depth+1,limits)?;cost=_mergePushCost(cost,&child,limits)?;i+=1;}}
+        RespValue.Map(pairs)=>{let i=0;while i<pairs.length{const key=_measurePushValue(&pairs[i].key,depth+1,limits)?;cost=_mergePushCost(cost,&key,limits)?;const item=_measurePushValue(&pairs[i].value,depth+1,limits)?;cost=_mergePushCost(cost,&item,limits)?;i+=1;}}
+        RespValue.Attribute(attributes)=>{let i=0;while i<attributes.length{let j=0;while j<attributes[i].pairs.length{const key=_measurePushValue(&attributes[i].pairs[j].key,depth+1,limits)?;cost=_mergePushCost(cost,&key,limits)?;const item=_measurePushValue(&attributes[i].pairs[j].value,depth+1,limits)?;cost=_mergePushCost(cost,&item,limits)?;j+=1;}const nested=_measurePushValue(&attributes[i].value,depth+1,limits)?;cost=_mergePushCost(cost,&nested,limits)?;i+=1;}}
+        _=>{}
+    }
+    if cost.bytes>limits.maxBytes||cost.nodes>limits.maxNodes{return Err("Redis pending push aggregate limit exceeded");}
+    return Ok(cost);
+}
+export fn queueRedisPush(queue:&mut RedisPushQueue,value:&RespValue):Result<null,string>{
+    if !_validPushQueueLimits(&queue.limits){return Err("Redis pending push limits are invalid");}
+    if !_isPush(value){return Err("only RESP3 Push frames may enter the Redis pending push queue");}
+    if queue.values.length>=queue.limits.maxFrames{return Err("Redis pending push frame-count limit exceeded");}
+    const cost=_measurePushValue(value,0,&queue.limits)?;
+    if cost.bytes>queue.limits.maxBytes||queue.bytes>queue.limits.maxBytes-cost.bytes{return Err("Redis pending push aggregate byte limit exceeded");}
+    if cost.nodes>queue.limits.maxNodes||queue.nodes>queue.limits.maxNodes-cost.nodes{return Err("Redis pending push aggregate node limit exceeded");}
+    queue.values.push(clone(value));queue.bytes+=cost.bytes;queue.nodes+=cost.nodes;return Ok(null);
+}
+export fn takeRedisPushQueue(queue:&mut RedisPushQueue):RedisPushes{
+    const result=new RedisPushes{values:clone(queue.values)};queue.values.clear();queue.bytes=0;queue.nodes=0;return result;
+}
+fn _clearRedisPushQueue(queue:&mut RedisPushQueue){queue.values.clear();queue.bytes=0;queue.nodes=0;}
+// Executes one command and returns its client handle with one non-push reply.
+// Extra reply bytes remain buffered; RESP3 Push frames are available separately.
+fn _failValue(client:&mut RedisClient,message:&string):Result<RespValue,string>{
+    if !client.closed{let socket=&mut client.socket;closeTcp(socket);client.closed=true;}client.input.clear();let queue=&mut client.pendingPushes;_clearRedisPushQueue(queue);return Err(message);
+}
+fn _pipelineFail(client:&mut RedisClient,message:&string):Result<RedisPipelineReply,string>{
+    closeRedis(client);return Err(message);
+}
+// Mutable in-place form for typed command adapters. Any transport/protocol
+// failure closes and invalidates the handle; no ambiguous write is retried.
+export fn executeInPlace(client:&mut RedisClient,arguments:&u8[][],maxRequestBytes:int):Result<RespValue,string>{
+    return _executeInPlaceUntil(client,arguments,maxRequestBytes,null);
+}
+// One absolute monotonic deadline covers encoding, write, push frames and
+// the complete reply. Expiry closes the client; uncertain writes are not replayed.
+export fn executeInPlaceUntil(client:&mut RedisClient,arguments:&u8[][],maxRequestBytes:int,deadline:u64):Result<RespValue,string>{
+    return _executeInPlaceUntil(client,arguments,maxRequestBytes,deadline);
+}
+fn _expired(deadline:&u64|null):bool{match &deadline{value:u64=>{return monotonicNanos()>=value;},_=>{return false;}}}
+fn _writeTransport(socket:&TcpSocket,payload:&u8[],deadline:&u64|null):Result<null,string>{
+    match &deadline{value:u64=>{return tcpWriteAllUntil(socket,payload,value);},_=>{return tcpWriteAll(socket,payload);}}
+}
+fn _readTransport(socket:&TcpSocket,capacity:int,deadline:&u64|null):Result<TcpRead,string>{
+    match &deadline{value:u64=>{return tcpReadUntil(socket,capacity,value);},_=>{return tcpReadBlocking(socket,capacity);}}
+}
+fn _executeInPlaceUntil(client:&mut RedisClient,arguments:&u8[][],maxRequestBytes:int,deadline:u64|null):Result<RespValue,string>{
+    _claim(client)?;
+    if client.closed{return Err("Redis client is closed");}
+    if maxRequestBytes<=0||maxRequestBytes>16777216{return Err("Redis request byte limit is outside the supported range");}
+    if arguments.length==0{return Err("Redis command must contain at least one argument");}
+    const payload=encodeCommand(arguments)?;
+    if payload.length>maxRequestBytes{return Err("Redis command exceeds configured request byte limit");}
+    if _expired(&deadline){return _failValue(client,"Redis operation deadline exceeded before submission");}
+    match _writeTransport(&client.socket,&payload,&deadline){Ok(_)=>{},Err(message)=>{return _failValue(client,&message);}}
+    while true{
+        if _expired(&deadline){return _failValue(client,"Redis operation deadline exceeded");}
+        match parseWithLimits(&client.input,&client.limits){
+            RespParse.Complete(frame)=>{
+                if frame.consumed<=0{return _failValue(client,"RESP parser returned an empty frame");}
+                if _isPush(&frame.value){
+                    let queue=&mut client.pendingPushes;match queueRedisPush(queue,&frame.value){Ok(_)=>{},Err(message)=>{return _failValue(client,&message);}}
+                    const rest=client.input.slice(frame.consumed,client.input.length);client.input.clear();client.input.pushAll(rest);
+                    continue;
+                }
+                const value=clone(frame.value);
+                const rest=client.input.slice(frame.consumed,client.input.length);
+                client.input.clear();client.input.pushAll(rest);
+                return Ok(value);
+            }
+            RespParse.Invalid(error)=>{const message="invalid Redis reply at byte "+toString(error.offset)+": "+error.message;return _failValue(client,&message);}
+            RespParse.NeedMore=>{}
+        }
+        if client.input.length>=client.limits.maxFrameBytes{return _failValue(client,"Redis reply exceeded configured frame limit");}
+        let read=new TcpRead{bytes:[],wouldBlock:false,eof:false};match _readTransport(&client.socket,65536,&deadline){Ok(value)=>{read=value;},Err(message)=>{return _failValue(client,&message);}}
+        if read.eof{return _failValue(client,"Redis server closed the connection before replying");}
+        if client.input.length+read.bytes.length>client.limits.maxFrameBytes{return _failValue(client,"Redis reply exceeded configured frame limit");}
+        client.input.pushAll(read.bytes);
+    }
+    return _failValue(client,"unreachable Redis parser state");
+}
+export fn execute(client:&move RedisClient,arguments:&u8[][]):Result<RedisReply,string>{
+    match executeInPlace(client,arguments,16777216){
+        Err(message)=>{closeRedis(client);return Err(message);}
+        Ok(value)=>{return Ok(new RedisReply{client:client,value:value});}
+    }
+}
+export fn takePushes(client:&mut RedisClient):RedisPushes{match _claim(client){Err(_)=>{return new RedisPushes{values:[]};},Ok(_)=>{}}let queue=&mut client.pendingPushes;return takeRedisPushQueue(queue);}
+
+// AUTH credentials are deliberately accepted as byte slices so Redis ACL names
+// and passwords are binary-safe. Errors from Redis and the transport are
+// replaced with fixed text because either may contain credential material.
+const _REDIS_AUTH_MAX_CREDENTIAL:int=32768;
+const _REDIS_AUTH_MAX_COMBINED:int=65500;
+const _REDIS_AUTH_MAX_REQUEST:int=65536;
+fn _authError(client:&mut RedisClient,message:&string):Result<null,string>{closeRedis(client);return Err(message);}
+fn _authCommand(client:&mut RedisClient,username:&u8[]|null,password:&u8[]):Result<null,string>{
+    if client.closed{return Err("Redis client is closed");}
+    if password.length>_REDIS_AUTH_MAX_CREDENTIAL{return Err("Redis AUTH credential exceeds the supported byte limit");}
+    let args:u8[][]=[];
+    args.push(utf8("AUTH")?);
+    match &username{
+        value:u8[]=>{
+            if value.length>_REDIS_AUTH_MAX_CREDENTIAL||value.length>_REDIS_AUTH_MAX_COMBINED-password.length{return Err("Redis AUTH credentials exceed the supported byte limit");}
+            args.push(clone(value));
+        }
+        null=>{}
+    }
+    args.push(clone(password));
+    let reply:RespValue=RespValue.Null;
+    match executeInPlace(client,&args,_REDIS_AUTH_MAX_REQUEST){
+        Err(_)=>{return _authError(client,"Redis AUTH failed; connection closed");}
+        Ok(value)=>{reply=value;}
+    }
+    match reply{
+        RespValue.Simple(bytes)=>{
+            const expected=utf8("OK")?;
+            if _sameSubBytes(&bytes,&expected){return Ok(null);}
+            return _authError(client,"Redis AUTH returned an unexpected response; connection closed");
+        }
+        _=>{return _authError(client,"Redis AUTH was rejected; connection closed");}
+    }
+}
+export fn authenticateRedis(client:&mut RedisClient,username:&u8[],password:&u8[]):Result<null,string>{
+    return _authCommand(client,username,password);
+}
+export fn authenticateRedisDefault(client:&mut RedisClient,password:&u8[]):Result<null,string>{
+    return _authCommand(client,null,password);
+}
+
+// Sends one bounded batch and drains exactly one non-push frame per command.
+// A protocol/transport failure closes the consumed client; no batch is retried.
+export fn executePipeline(client:&move RedisClient,commands:&RedisCommand[],limits:&RedisPipelineLimits):Result<RedisPipelineReply,string>{
+    return _executePipelineUntil(client,commands,limits,null);
+}
+export fn executePipelineUntil(client:&move RedisClient,commands:&RedisCommand[],limits:&RedisPipelineLimits,deadline:u64):Result<RedisPipelineReply,string>{
+    return _executePipelineUntil(client,commands,limits,deadline);
+}
+fn _executePipelineUntil(client:&move RedisClient,commands:&RedisCommand[],limits:&RedisPipelineLimits,deadline:u64|null):Result<RedisPipelineReply,string>{
+    _claim(client)?;
+    if commands.length==0||commands.length>limits.maxCommands||!_validPipelineLimits(limits){
+        return _pipelineFail(client,"Redis pipeline limits or command count are invalid");
+    }
+    let encodedCommands:u8[][]=[];let requestBytes=0;let commandIndex=0;
+    while commandIndex<commands.length{
+        if commands[commandIndex].arguments.length==0{return _pipelineFail(client,"Redis pipeline command must contain at least one argument");}
+        let encoded:u8[]=[];
+        match encodeCommand(&commands[commandIndex].arguments){
+            Ok(value)=>{encoded=value;}
+            Err(message)=>{return _pipelineFail(client,&message);}
+        }
+        if encoded.length>limits.maxRequestBytes||requestBytes>limits.maxRequestBytes-encoded.length{return _pipelineFail(client,"Redis pipeline request exceeds configured byte limit");}
+        requestBytes+=encoded.length;encodedCommands.push(encoded);commandIndex+=1;
+    }
+    let payload:u8[]=[];payload.reserve(requestBytes);commandIndex=0;
+    while commandIndex<encodedCommands.length{payload.pushAll(encodedCommands[commandIndex]);commandIndex+=1;}
+    if _expired(&deadline){return _pipelineFail(client,"Redis pipeline deadline exceeded before submission");}
+    match _writeTransport(&client.socket,&payload,&deadline){Ok(_)=>{},Err(message)=>{return _pipelineFail(client,&message);}}
+
+    let events:RedisPipelineEvent[]=[];let replyCount=0;let frameCount=0;let responseBytes=client.input.length;
+    if responseBytes>limits.maxResponseBytes||client.input.length>limits.maxBufferedBytes{return _pipelineFail(client,"Redis pipeline response exceeds configured byte limit");}
+    while replyCount<commands.length{
+        if _expired(&deadline){return _pipelineFail(client,"Redis pipeline deadline exceeded");}
+        if frameCount>=limits.maxFrames{return _pipelineFail(client,"Redis pipeline exceeds configured frame count");}
+        const drainLimits=new RespDrainLimits{maxBufferBytes:limits.maxBufferedBytes,maxFrames:limits.maxFrames-frameCount,frameLimits:clone(client.limits)};
+        match drainReplies(&client.input,commands.length-replyCount,drainLimits){
+            RespReplyDrain.Complete(batch)=>{
+                let eventIndex=0;
+                while eventIndex<batch.events.length{
+                    match clone(batch.events[eventIndex]){
+                        RespEvent.Push(value)=>{events.push(RedisPipelineEvent.Push(value));}
+                        RespEvent.Reply(value)=>{events.push(RedisPipelineEvent.Reply(new RedisPipelineResponse{commandIndex:replyCount,value:value}));replyCount+=1;}
+                    }
+                    eventIndex+=1;
+                }
+                frameCount+=batch.events.length;const rest=client.input.slice(batch.consumed,client.input.length);client.input.clear();client.input.pushAll(rest);
+                return Ok(new RedisPipelineReply{client:client,events:events,replyCount:replyCount});
+            }
+            RespReplyDrain.NeedMore(batch)=>{
+                let eventIndex=0;
+                while eventIndex<batch.events.length{
+                    match clone(batch.events[eventIndex]){
+                        RespEvent.Push(value)=>{events.push(RedisPipelineEvent.Push(value));}
+                        RespEvent.Reply(value)=>{events.push(RedisPipelineEvent.Reply(new RedisPipelineResponse{commandIndex:replyCount,value:value}));replyCount+=1;}
+                    }
+                    eventIndex+=1;
+                }
+                frameCount+=batch.events.length;const rest=client.input.slice(batch.consumed,client.input.length);client.input.clear();client.input.pushAll(rest);
+                if client.input.length>=client.limits.maxFrameBytes{return _pipelineFail(client,"Redis pipeline frame exceeded configured byte limit");}
+                if responseBytes>=limits.maxResponseBytes{return _pipelineFail(client,"Redis pipeline response exceeded configured byte limit");}
+                let readSize=limits.maxResponseBytes-responseBytes;if readSize>65536{readSize=65536;}
+                let read=new TcpRead{bytes:[],wouldBlock:false,eof:false};match _readTransport(&client.socket,readSize,&deadline){Ok(value)=>{read=value;},Err(message)=>{return _pipelineFail(client,&message);}}
+                if read.eof{return _pipelineFail(client,"Redis server closed the connection before the pipeline replies were complete");}
+                if read.bytes.length==0{return _pipelineFail(client,"Redis socket read made no progress before the pipeline replies were complete");}
+                if responseBytes>limits.maxResponseBytes-read.bytes.length||client.input.length>limits.maxBufferedBytes-read.bytes.length{return _pipelineFail(client,"Redis pipeline response exceeds configured byte limit");}
+                responseBytes+=read.bytes.length;client.input.pushAll(read.bytes);
+            }
+            RespReplyDrain.FrameLimit(_)=>{return _pipelineFail(client,"Redis pipeline exceeds configured frame count");}
+            RespReplyDrain.Invalid(failure)=>{const message="invalid Redis pipeline reply at byte "+toString(failure.error.offset)+": "+failure.error.message;return _pipelineFail(client,&message);}
+        }
+    }
+    return Ok(new RedisPipelineReply{client:client,events:events,replyCount:replyCount});
+}
+
+
+// Synchronous channel-only Pub/Sub over RESP3 Push frames. Polling is caller-paced;
+// subscribe setup and writes remain blocking, and no command is retried.
+export struct RedisSubscriptionLimits {
+    maxChannels:int=128;
+    maxCommandBytes:int=1048576;
+    maxBufferedBytes:int=1048576;
+}
+export struct RedisSubscriptionAck {channel:u8[];activeCount:int;}
+export struct RedisUnsubscriptionAck {channel:u8[]|null;activeCount:int;}
+export struct RedisPubSubMessage {channel:u8[];payload:u8[];}
+export enum RedisSubscriptionEvent {
+    Subscribed(RedisSubscriptionAck),
+    Unsubscribed(RedisUnsubscriptionAck),
+    Message(RedisPubSubMessage),
+    OtherPush(RespValue)
+}
+export enum RedisSubscriptionPoll { Event(RedisSubscriptionEvent), Pending }
+export struct RedisSubscription {
+    private client:RedisClient;
+    private limits:RedisSubscriptionLimits;
+    private requestedChannels:int;
+    private activeChannels:int;
+    private cancelSent:bool;
+    private closed:bool;
+}
+export fn defaultRedisSubscriptionLimits():RedisSubscriptionLimits=>new RedisSubscriptionLimits{};
+fn _validSubscriptionLimits(limits:&RedisSubscriptionLimits):bool=>limits.maxChannels>0&&limits.maxChannels<=128&&limits.maxCommandBytes>0&&limits.maxCommandBytes<=1048576&&limits.maxBufferedBytes>0&&limits.maxBufferedBytes<=1048576;
+fn _subClose(client:&mut RedisClient){closeRedis(client);}
+fn _closeSubscription(subscription:&mut RedisSubscription){let client=&mut subscription.client;_subClose(client);subscription.closed=true;}
+fn _subBytes(text:&string):u8[]{match utf8(text){Ok(value)=>{return value;},Err(_)=>{return [];}}}
+fn _subWrite(client:&RedisClient,args:&u8[][]):Result<null,string>{match encodeCommand(args){Ok(payload)=>{if payload.length>1048576{return Err("Redis Pub/Sub command exceeds hard byte limit");}return tcpWriteAll(&client.socket,&payload);},Err(message)=>{return Err(message);}}}
+fn _subReadBlocking(client:&mut RedisClient,maxBufferedBytes:int):Result<RespValue,string>{
+    while true{
+        match parseWithLimits(&client.input,&client.limits){
+            RespParse.Complete(frame)=>{if frame.consumed<=0{return Err("RESP parser returned an empty Pub/Sub setup frame");}const value=clone(frame.value);const rest=client.input.slice(frame.consumed,client.input.length);client.input.clear();client.input.pushAll(rest);return Ok(value);}
+            RespParse.Invalid(error)=>{return Err("invalid Redis Pub/Sub setup reply at byte "+toString(error.offset)+": "+error.message);}
+            RespParse.NeedMore=>{}
+        }
+        if client.input.length>=client.limits.maxFrameBytes{return Err("Redis Pub/Sub setup frame exceeded configured limit");}
+        if client.input.length>=maxBufferedBytes{return Err("Redis Pub/Sub setup buffer exceeded configured limit");}
+        let capacity=maxBufferedBytes-client.input.length;if capacity>65536{capacity=65536;}
+        let read=new TcpRead{bytes:[],wouldBlock:false,eof:false};match tcpReadBlocking(&client.socket,capacity){Ok(value)=>{read=value;},Err(message)=>{return Err(message);}}
+        if read.eof{return Err("Redis closed the connection during Pub/Sub setup");}
+        if client.input.length>client.limits.maxFrameBytes-read.bytes.length||client.input.length>maxBufferedBytes-read.bytes.length{return Err("Redis Pub/Sub setup frame exceeded configured limit");}
+        client.input.pushAll(read.bytes);
+    }
+    return Err("unreachable Redis Pub/Sub setup state");
+}
+fn _sameSubBytes(left:&u8[],right:&u8[]):bool{if left.length!=right.length{return false;}let i=0;while i<left.length{if left[i]!=right[i]{return false;}i+=1;}return true;}
+export fn subscribeRedis(client:&move RedisClient,channels:&u8[][],limits:&RedisSubscriptionLimits):Result<RedisSubscription,string>{
+    _claim(client)?;
+    if !_validSubscriptionLimits(limits)||channels.length==0||channels.length>limits.maxChannels||client.input.length!=0||client.pendingPushes.values.length!=0{
+        _subClose(client);return Err("Redis Pub/Sub limits, channel count, or fresh-client precondition is invalid");
+    }
+    let totalChannelBytes=0;let i=0;
+    while i<channels.length{
+        if totalChannelBytes>limits.maxCommandBytes-channels[i].length{_subClose(client);return Err("Redis Pub/Sub channel bytes exceed configured command limit");}
+        totalChannelBytes+=channels[i].length;let j=0;
+        while j<i{if _sameSubBytes(&channels[i],&channels[j]){_subClose(client);return Err("Redis Pub/Sub channel list contains duplicates");}j+=1;}
+        i+=1;
+    }
+    let helloArgs:u8[][]=[_subBytes("HELLO"),_subBytes("3")];
+    match encodeCommand(&helloArgs){Ok(payload)=>{if payload.length>limits.maxCommandBytes{_subClose(client);return Err("Redis Pub/Sub HELLO command exceeds configured limit");}match tcpWriteAll(&client.socket,&payload){Ok(_)=>{},Err(message)=>{_subClose(client);return Err(message);}}},Err(message)=>{_subClose(client);return Err(message);}}
+    match _subReadBlocking(client,limits.maxBufferedBytes){
+        Ok(value)=>{match value{RespValue.Map(_)=>{},RespValue.Error(bytes)=>{_subClose(client);return Err("Redis HELLO 3 failed: "+fromUtf8Lossy(bytes));},_=>{_subClose(client);return Err("Redis HELLO 3 returned an unexpected RESP frame");}}}
+        Err(message)=>{_subClose(client);return Err(message);}
+    }
+    let args:u8[][]=[_subBytes("SUBSCRIBE")];args.pushAll(channels);
+    match encodeCommand(&args){Ok(payload)=>{if payload.length>limits.maxCommandBytes{_subClose(client);return Err("Redis Pub/Sub subscribe command exceeds configured limit");}match tcpWriteAll(&client.socket,&payload){Ok(_)=>{},Err(message)=>{_subClose(client);return Err(message);}}},Err(message)=>{_subClose(client);return Err(message);}}
+    return Ok(new RedisSubscription{client:client,limits:clone(limits),requestedChannels:channels.length,activeChannels:channels.length,cancelSent:false,closed:false});
+}
+fn _pubSubRawBytes(value:&RespValue):Result<u8[],string>{
+    match &value{RespValue.Simple(bytes)=>{return Ok(clone(bytes));},RespValue.Bulk(bytes)=>{return Ok(clone(bytes));},RespValue.Verbatim(bytes)=>{return Ok(clone(bytes));},_=>{return Err("Redis Pub/Sub push field is not a byte string");}}
+}
+fn _pubSubInteger(value:&RespValue):Result<int,string>{match &value{RespValue.Integer(number)=>{if number<0||number>i64(128){return Err("Redis Pub/Sub subscription count is outside bounds");}return Ok(int(number));},_=>{return Err("Redis Pub/Sub acknowledgement count is not an integer");}}}
+fn _decodePubSubInner(value:&RespValue,original:&RespValue):Result<RedisSubscriptionEvent,string>{
+    match &value{
+        RespValue.Attribute(attributes)=>{if attributes.length==1{return _decodePubSubInner(&attributes[0].value,original);}return Err("Redis Pub/Sub attribute wrapper has invalid shape");}
+        RespValue.Push(fields)=>{
+            if fields.length==0{return Err("Redis Pub/Sub push has no event name");}
+            let name:u8[]=[];match _pubSubRawBytes(&fields[0]){Ok(bytes)=>{name=bytes;},Err(message)=>{return Err(message);}}
+            const subscribeName=_subBytes("subscribe");const unsubscribeName=_subBytes("unsubscribe");const messageName=_subBytes("message");
+            if _sameSubBytes(&name,&subscribeName){
+                if fields.length!=3{return Err("Redis subscribe acknowledgement has invalid shape");}
+                const channel=_pubSubRawBytes(&fields[1])?;const count=_pubSubInteger(&fields[2])?;
+                return Ok(RedisSubscriptionEvent.Subscribed(new RedisSubscriptionAck{channel:channel,activeCount:count}));
+            }
+            if _sameSubBytes(&name,&unsubscribeName){
+                if fields.length!=3{return Err("Redis unsubscribe acknowledgement has invalid shape");}
+                let channel:u8[]|null=null;match &fields[1]{RespValue.Null=>{},_=>{channel=_pubSubRawBytes(&fields[1])?;}}
+                const count=_pubSubInteger(&fields[2])?;
+                return Ok(RedisSubscriptionEvent.Unsubscribed(new RedisUnsubscriptionAck{channel:channel,activeCount:count}));
+            }
+            if _sameSubBytes(&name,&messageName){
+                if fields.length!=3{return Err("Redis Pub/Sub message has invalid shape");}
+                const channel=_pubSubRawBytes(&fields[1])?;const payload=_pubSubRawBytes(&fields[2])?;
+                return Ok(RedisSubscriptionEvent.Message(new RedisPubSubMessage{channel:channel,payload:payload}));
+            }
+            return Ok(RedisSubscriptionEvent.OtherPush(clone(original)));
+        }
+        _=>{return Err("Redis Pub/Sub received a non-push RESP frame");}
+    }
+}
+fn _decodePubSub(value:&RespValue):Result<RedisSubscriptionEvent,string>=>_decodePubSubInner(value,value);
+
+fn _readSubscriptionFrame(subscription:&mut RedisSubscription):Result<RespValue|null,string>{
+    match parseWithLimits(&subscription.client.input,&subscription.client.limits){
+        RespParse.Complete(frame)=>{if frame.consumed<=0{return Err("RESP parser returned an empty subscription frame");}const value=clone(frame.value);const rest=subscription.client.input.slice(frame.consumed,subscription.client.input.length);subscription.client.input.clear();subscription.client.input.pushAll(rest);return Ok(value);}
+        RespParse.Invalid(error)=>{return Err("invalid Redis subscription frame at byte "+toString(error.offset)+": "+error.message);}
+        RespParse.NeedMore=>{}
+    }
+    if subscription.client.input.length>=subscription.client.limits.maxFrameBytes{return Err("Redis subscription frame exceeded configured limit");}
+    if subscription.client.input.length>=subscription.limits.maxBufferedBytes{return Err("Redis subscription buffer exceeded configured limit");}
+    let capacity=subscription.limits.maxBufferedBytes-subscription.client.input.length;if capacity>65536{capacity=65536;}
+    let read=new TcpRead{bytes:[],wouldBlock:false,eof:false};match tcpReadSome(&subscription.client.socket,capacity){Ok(value)=>{read=value;},Err(message)=>{return Err(message);}}
+    if read.eof{return Err("Redis closed the subscription connection");}
+    if read.wouldBlock{return Ok(null);}
+    if subscription.client.input.length>subscription.limits.maxBufferedBytes-read.bytes.length{return Err("Redis subscription buffer exceeded configured limit");}
+    subscription.client.input.pushAll(read.bytes);
+    match parseWithLimits(&subscription.client.input,&subscription.client.limits){
+        RespParse.Complete(frame)=>{if frame.consumed<=0{return Err("RESP parser returned an empty subscription frame");}const value=clone(frame.value);const rest=subscription.client.input.slice(frame.consumed,subscription.client.input.length);subscription.client.input.clear();subscription.client.input.pushAll(rest);return Ok(value);}
+        RespParse.Invalid(error)=>{return Err("invalid Redis subscription frame at byte "+toString(error.offset)+": "+error.message);}
+        RespParse.NeedMore=>{if subscription.client.input.length>=subscription.client.limits.maxFrameBytes{return Err("Redis subscription frame exceeded configured limit");}return Ok(null);}
+    }
+}
+export fn pollRedisSubscription(subscription:&mut RedisSubscription):Result<RedisSubscriptionPoll,string>{
+    if !subscription.closed{_claim(subscription.client)?;}
+    if subscription.closed{return Err("Redis subscription is closed");}
+    let maybeFrame:RespValue|null=null;
+    match _readSubscriptionFrame(subscription){
+        Ok(value)=>{maybeFrame=value;}
+        Err(message)=>{_closeSubscription(subscription);return Err(message);}
+    }
+    match maybeFrame{
+        null=>{return Ok(RedisSubscriptionPoll.Pending);}
+        frame:RespValue=>{
+            match _decodePubSub(&frame){
+                Err(message)=>{_closeSubscription(subscription);return Err(message);}
+                Ok(event)=>{
+                    match &event{
+                        RedisSubscriptionEvent.Subscribed(ack)=>{
+                            if ack.activeCount>subscription.requestedChannels{_closeSubscription(subscription);return Err("Redis subscribe acknowledgement count exceeds requested channels");}
+                            subscription.activeChannels=ack.activeCount;
+                        }
+                        RedisSubscriptionEvent.Unsubscribed(ack)=>{
+                            if ack.activeCount>subscription.requestedChannels{_closeSubscription(subscription);return Err("Redis unsubscribe acknowledgement count exceeds requested channels");}
+                            subscription.activeChannels=ack.activeCount;
+                        }
+                        _=>{}
+                    }
+                    return Ok(RedisSubscriptionPoll.Event(event));
+                }
+            }
+        }
+    }
+}
+
+export fn cancelRedisSubscription(subscription:&mut RedisSubscription):Result<null,string>{
+    if !subscription.closed{_claim(subscription.client)?;}
+    if subscription.closed{return Err("Redis subscription is closed");}
+    if subscription.cancelSent{return Ok(null);}
+    const args:u8[][]=[_subBytes("UNSUBSCRIBE")];
+    match _subWrite(&subscription.client,&args){Ok(_)=>{subscription.cancelSent=true;return Ok(null);},Err(message)=>{_closeSubscription(subscription);return Err(message);}}
+}
+export fn closeRedisSubscription(subscription:&mut RedisSubscription){if !subscription.closed{_closeSubscription(subscription);}}
+
+}

@@ -34,3 +34,17 @@ VEYRA_UI_LIBRARY=/tmp/veyra-ui-test/libmount_lifecycle.dylib \
 Геометрия решателя, обход дерева, границы рисования и hit testing проверяются отдельно в `tests/layout`. Прогон настоящего окна и системной кадровой частоты требует активного дисплея; headless-проверки не подтверждают эти свойства. Старые Python/Objective-C пробы в `native/ui/tests` сохранены как исторические источники сценариев.
 
 AppKit может удерживать объекты доступности после закрытия окна. Зарегистрированные реализации Objective-C остаются в памяти процесса, а данные окна и указатели на callback приложения доступны только во время синхронного `vr_ui_run`. Элементы доступности сохраняют идентичность по ключам между кадрами. Все координаты окна и событий остаются в логических пикселях, а геометрия доступности преобразуется AppKit в экранные координаты.
+
+On macOS 14 and later, a window with an available NSView display link delivers
+requested Frame events from the display containing that view. The link stays
+paused while the application has no outstanding frame request. Its callback
+posts a coalesced wake to the AppKit event loop. Application code receives the
+Frame after the Cocoa callback returns. Older systems use the existing
+monotonic timer. Bit 32 in the event flags indicates Frame scheduling; bit 64
+identifies display-linked delivery.
+
+The executable probe `native/ui/tests/veyra_display_link_probe.ve` requests
+eight frames and closes the window. An interactive macOS run delivered all
+eight frames. The observed interval from the first to the eighth was
+0.165388042 s. This is a delivery and cleanup test. Refresh-rate benchmarks
+require separate workload runs. [Apple NSView display link](https://developer.apple.com/documentation/appkit/nsview/displaylink(target:selector:))

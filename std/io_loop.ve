@@ -1,11 +1,13 @@
-// Explicit, single-threaded POSIX I/O driver. Unlike std/tasks, this module
-// does not integrate with async-main or vr_task_wait; callers drive IoLoop.
+// Single-threaded POSIX I/O driver. Explicit IoLoop values retain manual
+// driving; free wait functions register on the async-main idle service.
+import {Context} from "std/context";
+import {installIdleDriver} from "std/tasks/idle_driver";
 import {
     Pointer, fromAddress
 }
 from "std/ffi";
 import {
-    allocate, release, offset, storeI32, storeU16, loadU16, loadI32
+    allocate, release, offset, storeI32, storeU16, loadU16, loadI32, loadU64, storeU64, fill
 }
 from "std/raw";
 import {
@@ -188,7 +190,12 @@ fn _createWait(loop: &IoLoop, fd: int, interests: u16, timeoutMs: int): Result<I
     write(state, waiter => {
         waiter.task = clone(task);
     });
-    const unregistration = task.onFinishMove(() => _removeWaiter(loop._state, id));
+    // Cancellation through the projected Future owns the wait task too.
+    // A spawn observer may cancel the task before onFinish is registered.
+    task.onFinishMove(() => _removeWaiter(loop._state, id));
+    if !completion.bindTask(task) {
+        _removeWaiter(loop._state, id);
+    }
     return Ok(new IoWaitHandle {
         _loop: clone(loop._state), _state: state, _task: task, _future: completion.future()
     });
@@ -197,6 +204,36 @@ export fn IoLoop.waitReadable(self: &Self, fd: int, timeoutMs: int): Result<IoWa
 export fn IoLoop.waitWritable(self: &Self, fd: int, timeoutMs: int): Result<IoWaitHandle, IoLoopError> => _createWait(self, fd, _POLLOUT, timeoutMs);
 // Wait until either side of a nonblocking full-duplex protocol can progress.
 export fn IoLoop.waitReadableOrWritable(self: &Self, fd: int, timeoutMs: int): Result<IoWaitHandle, IoLoopError> => _createWait(self, fd, _POLLIN | _POLLOUT, timeoutMs);
+struct _AutomaticLoop {loop:IoLoop;}
+fn _automaticIdle(loop:&IoLoop):int {
+    const entries=read(loop._state,state=>state.waiters.entries());
+    if entries.length==0{return -1;}
+    match _drivePlatform(loop._state,entries) {
+        Ok(_)=>{return 1;},
+        Err(_)=>{
+            // Wake every owner on backend failure instead of leaving tasks
+            // permanently parked. Protocol code checks the event error flag.
+            let i=0;while i<entries.length{
+                _setWaiterResult(entries[i].value,new IoEvents{status:IoStatus.Ready,readable:false,writable:false,error:true,hangup:false,invalid:true});i+=1;
+            }
+            return 1;
+        }
+    }
+}
+fn _automaticLoop():Result<IoLoop,IoLoopError> {
+    if !_platformSupported(){return Err(IoLoopError.Unsupported);}
+    const channel=Context<_AutomaticLoop>.typed();
+    match channel.get(){current:_AutomaticLoop=>{return Ok(clone(current.loop));},null=>{}}
+    const loop=IoLoop.make();const owned=clone(loop);
+    if !installIdleDriver(()=>_automaticIdle(owned)){return Err(IoLoopError.Runtime("another executor idle service is already installed"));}
+    if !channel.initDefault(new _AutomaticLoop{loop:clone(loop)},()=>{}){
+        return Err(IoLoopError.Closed);
+    }
+    return Ok(loop);
+}
+export fn waitReadable(fd:int,timeoutMs:int):Result<IoWaitHandle,IoLoopError>=>_automaticLoop()?.waitReadable(fd,timeoutMs);
+export fn waitWritable(fd:int,timeoutMs:int):Result<IoWaitHandle,IoLoopError>=>_automaticLoop()?.waitWritable(fd,timeoutMs);
+export fn waitReadableOrWritable(fd:int,timeoutMs:int):Result<IoWaitHandle,IoLoopError>=>_automaticLoop()?.waitReadableOrWritable(fd,timeoutMs);
 export fn IoLoop.sleep(self: &Self, timeoutMs: int): Result<IoWaitHandle, IoLoopError> {
     if timeoutMs < 0 {
         return Err(IoLoopError.InvalidTimeout);
@@ -205,6 +242,7 @@ export fn IoLoop.sleep(self: &Self, timeoutMs: int): Result<IoWaitHandle, IoLoop
 }
 export fn IoWaitHandle.future(self: &Self): Future<IoEvents> => clone(self._future);
 export fn IoWaitHandle.cancel(self: &Self): bool {
+    if self._future.isCancelled() { return false; }
     const changed = write(self._state, state => {
         if state.cancelled || state.completed {
             return false;
@@ -246,21 +284,180 @@ struct _CloseSnapshot {
     waiters: Shared<_WaitState>[];
 }
 @cfg(os == "macos" && arch == "aarch64") {
-    // Darwin's SDK poll.h: nfds_t is uint32_t; struct pollfd is 8 bytes,
-    // align 4, with fd/events/revents at byte offsets 0/4/6.
-    import native fn _poll(entries: Pointer, count: u32, timeout: int): int from "c" as "poll";
-    import native fn _errno(): Pointer from "c" as "__error";
-    fn _pollNative(entries: Pointer, count: int, timeout: int): int => unsafe _poll(entries, u32(count), timeout);
+    import native fn _kqueue():int from "c" as "kqueue";
+    import native fn _kevent(queue:int, changes:Pointer, changeCount:int, events:Pointer, capacity:int,
+        flags:u32, timeout:Pointer):int from "c" as "kevent64";
+    import native fn _closeQueue(queue:int):int from "c" as "close";
+    import native fn _errno():Pointer from "c" as "__error";
+
+    // Darwin sys/event.h kevent64_s is 48 bytes. READ and WRITE filters
+    // are signed -1 and -2 respectively; store their exact 16-bit encodings.
+    unsafe fn _change(buffer:&Pointer, index:int, fd:int, filter:u16) {
+        const event=offset(buffer,i64(index)*48);
+        storeU64(event,u64(fd));
+        storeU16(offset(event,8),filter);
+        storeU16(offset(event,10),u16(1)); // EV_ADD
+    }
+    fn _pollNative(entries:Pointer, count:int, timeout:int):int {
+        const queue=unsafe _kqueue();
+        if queue<0 { return -1; }
+        defer {unsafe _closeQueue(queue);}
+        // Each waiter owns at most two filters. A nonempty output buffer
+        // also allows an empty-interest wait to sleep until its timeout.
+        const capacity=count*2+1;
+        const bytes=u64(capacity)*48;
+        const storage=unsafe allocate(bytes*2+16);
+        const address=storage.address();
+        defer {unsafe release(unsafe fromAddress(address));}
+        unsafe fill(storage,u8(0),bytes*2+16);
+        const events=unsafe offset(storage,i64(bytes));
+        let changeCount=0;
+        let invalidCount=0;
+        let index=0;
+        while index<count {
+            const entry=unsafe offset(entries,i64(index)*8);
+            const fd=unsafe loadI32(entry);
+            const interests=unsafe loadU16(unsafe offset(entry,4));
+            // kqueue can reuse a descriptor that was already closed by the caller.
+            if fd==queue {unsafe storeU16(unsafe offset(entry,6),u16(32)); invalidCount+=1;}
+            else if fd>=0 {
+                if (interests & u16(1)) != u16(0) {
+                    unsafe _change(storage,changeCount,fd,u16(65535)); changeCount+=1;
+                }
+                if (interests & u16(4)) != u16(0) {
+                    unsafe _change(storage,changeCount,fd,u16(65534)); changeCount+=1;
+                }
+            }
+            index+=1;
+        }
+        let time=unsafe fromAddress(0);
+        if invalidCount>0 || timeout>=0 {
+            time=unsafe offset(storage,i64(bytes)*2);
+            if invalidCount==0 {
+                unsafe storeU64(time,u64(timeout/1000));
+                unsafe storeU64(unsafe offset(time,8),u64(timeout%1000)*1000000);
+            }
+        }
+        const ready=unsafe _kevent(queue,clone(storage),changeCount,clone(events),capacity,u32(0),time);
+        if ready<0 {
+            if unsafe loadI32(unsafe _errno())==4 {return -2;}
+            return -1;
+        }
+        // kqueue coalesces requests for the same fd and filter. Fan out
+        // each delivered event to all matching waiter registrations.
+        let masks=Map<int,u16>.make();
+        index=0;
+        while index<ready {
+            const event=unsafe offset(events,i64(index)*48);
+            const fd=int(unsafe loadU64(event));
+            const flags=unsafe loadU16(unsafe offset(event,10));
+            let bits=u16(0);
+            if (flags & u16(16384))!=u16(0) {
+                if unsafe loadU64(unsafe offset(event,16))==u64(9) {bits=u16(32);}
+                else {bits=u16(8);}
+            } else {
+                if unsafe loadU16(unsafe offset(event,8))==u16(65535) {bits=u16(1);}
+                else {bits=u16(4);}
+                if (flags & u16(32768))!=u16(0) {bits=bits|u16(16);}
+            }
+            match masks.get(fd) { value:u16=>{bits=bits|value;},null=>{} }
+            masks.set(fd,bits); index+=1;
+        }
+        _scatterReady(entries,count,masks);
+        return ready+invalidCount;
+    }
 }
 @cfg(os == "linux" && arch == "aarch64") {
-    // Linux arm64 (glibc and musl headers): nfds_t is unsigned long (u64);
-    // pollfd layout and poll event constants match the measured receipts in
-    // docs/io-loop-linux-arm64-abi.md.
+    import native fn _epollCreate(flags:int):int from "c" as "epoll_create1";
+    import native fn _epollCtl(queue:int, op:int, fd:int, event:Pointer):int from "c" as "epoll_ctl";
+    import native fn _epollWait(queue:int, events:Pointer, capacity:int, timeout:int):int from "c" as "epoll_wait";
+    import native fn _closeQueue(queue:int):int from "c" as "close";
     import native fn _poll(entries: Pointer, count: u64, timeout: int): int from "c" as "poll";
     import native fn _errno(): Pointer from "c" as "__errno_location";
-    fn _pollNative(entries: Pointer, count: int, timeout: int): int => unsafe _poll(entries, u64(count), timeout);
+
+    fn _epollBatch(entries:&Pointer,count:int,timeout:int):int {
+        const queue=unsafe _epollCreate(524288); // EPOLL_CLOEXEC
+        if queue<0 {return -1;}
+        defer {unsafe _closeQueue(queue);}
+        // Linux/aarch64 epoll_event has a 32-bit mask at 0 and its 64-bit
+        // user datum at 8. One kernel registration serves all aliases of an fd.
+        let interest=Map<int,u16>.make();
+        let invalid=0;
+        let i=0;
+        while i<count {
+            const entry=unsafe offset(entries,i64(i)*8);
+            const fd=unsafe loadI32(entry);
+            if fd==queue {unsafe storeU16(unsafe offset(entry,6),u16(32));invalid+=1;}
+            else if fd>=0 {
+                let bits=unsafe loadU16(unsafe offset(entry,4));
+                match interest.get(fd){prior:u16=>{bits=bits|prior;},null=>{}}
+                interest.set(fd,bits);
+            }
+            i+=1;
+        }
+        const requests=interest.entries();
+        const capacity=requests.length+1;
+        const scratch=unsafe allocate(u64(capacity)*16);
+        const address=scratch.address();
+        defer {unsafe release(unsafe fromAddress(address));}
+        unsafe fill(scratch,u8(0),u64(capacity)*16);
+        let masks=Map<int,u16>.make();
+        i=0;
+        while i<requests.length {
+            const fd=requests[i].key;
+            unsafe storeI32(scratch,int(requests[i].value));
+            unsafe storeU64(unsafe offset(scratch,8),u64(fd));
+            if unsafe _epollCtl(queue,1,fd,clone(scratch))<0 {
+                const error=unsafe loadI32(unsafe _errno());
+                if error==9 {masks.set(fd,u16(32));invalid+=1;}
+                else if error==1 {return -3;} // regular files need poll(2)
+                else if error==4 {return -2;}
+                else {return -1;}
+            }
+            i+=1;
+        }
+        let wait=timeout;
+        if invalid>0 {wait=0;}
+        const ready=unsafe _epollWait(queue,clone(scratch),capacity,wait);
+        if ready<0 {
+            if unsafe loadI32(unsafe _errno())==4 {return -2;}
+            return -1;
+        }
+        i=0;
+        while i<ready {
+            const event=unsafe offset(scratch,i64(i)*16);
+            const bits=unsafe loadU16(event);
+            const fd=int(unsafe loadU64(unsafe offset(event,8)));
+            masks.set(fd,bits);
+            i+=1;
+        }
+        _scatterReady(entries,count,masks);
+        return ready+invalid;
+    }
+    fn _pollNative(entries:Pointer,count:int,timeout:int):int {
+        const result=_epollBatch(entries,count,timeout);
+        if result != -3 {return result;}
+        // epoll explicitly rejects regular files. Preserve their poll semantics
+        // with a single blocking wait using the same deadline, after closing epfd.
+        const legacy=unsafe _poll(entries,u64(count),timeout);
+        if legacy<0 && unsafe loadI32(unsafe _errno())==4 {return -2;}
+        return legacy;
+    }
 }
 @cfg((os == "macos" || os == "linux") && arch == "aarch64") {
+    fn _scatterReady(entries:&Pointer,count:int,masks:&Map<int,u16>) {
+        let index=0;
+        while index<count {
+            const entry=unsafe offset(entries,i64(index)*8);
+            match masks.get(unsafe loadI32(entry)) {
+                bits:u16=>{
+                    const interests=unsafe loadU16(unsafe offset(entry,4));
+                    unsafe storeU16(unsafe offset(entry,6),bits & (interests | u16(56)));
+                },null=>{}
+            }
+            index+=1;
+        }
+    }
     struct _PollEntry {
         state: Shared<_WaitState>;
     }
@@ -337,7 +534,7 @@ struct _CloseSnapshot {
             // `_pollNative` owns its `Pointer` argument; recreate the wrapper
             // from the still-live raw allocation for every interrupted retry.
             ready = _pollNative(unsafe fromAddress(address), count, _pollTimeout(entries));
-            if ready < 0 && unsafe loadI32(unsafe _errno()) != 4 {
+            if ready < 0 && ready != -2 {
                 return Err(IoLoopError.PollFailed);
             }
         }
@@ -462,15 +659,9 @@ fn _cancelTimeout(timer: &IoWaitHandle, observer: &Task, maxPolls: int): IoLoopE
 
 // Drives ready scheduler tasks until this target settles. A watcher polls the
 // target so Deferred.resolve can wake it through the Future waiter list. The
-// idle sources are this IoLoop's registered waits and its optional timeout;
-// this is not the general async-main executor. In particular, std/tasks.sleep
-// owns a scheduler deadline that this loop does not include in its native poll
-// timeout. Such a task is polled again only after another loop source or the
-// explicit loop timeout wakes the driver, so a short task sleep can be delayed
-// by a long driveFuture timeout. Await futures that depend on ordinary task
-// sleeps (including std/net HTTPS retry delays) from regular async execution.
-// With timeoutMs == -1, the call returns Stalled when no loop source can
-// progress the target. Other ordinary unregistered waits remain invisible.
+// idle sources include this loop's registrations and scheduler sleep deadlines.
+// With no timeout or other source of progress a pending target returns Stalled.
+// A driver timeout leaves the caller's future pending.
 export fn IoLoop.driveFuture<T>(self: &Self, future: &Future<T>, timeoutMs: int, maxPolls: int): Result<Poll<T>, IoLoopError> {
     if !_platformSupported() {
         return Err(IoLoopError.Unsupported);

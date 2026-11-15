@@ -1,0 +1,49 @@
+#!/bin/bash
+set -eu
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+wave=$(cd "$repo/../.." && pwd -P)
+profile=${1:-deadline}
+case "$profile" in deadline|pool) ;; *) echo 'expected deadline or pool profile';exit 1;; esac
+bundle=$repo/build/strong14-pg-$profile
+mkdir -p "$bundle"
+cp "$repo/tests/fixtures/postgresql-$profile-manifest.json" "$bundle/manifest.json"
+cp "$repo/std/db_postgresql.ve" "$bundle/db_postgresql.ve"
+if test "$profile" = pool; then cp "$repo/std/db_postgresql_pool.ve" "$bundle/db_postgresql_pool.ve"; fi
+lease=
+for lane in I J C D G H; do
+ candidate=$wave/native-slot-$lane.lock
+ if mkdir "$candidate" 2>/dev/null; then lease=$candidate; break; fi
+done
+test -n "$lease" || { echo 'eligible native slots busy'; exit 2; }
+echo "sol14_data PostgreSQL $profile $$" > "$lease/owner"
+pid=
+db=
+cleanup(){
+ rc=$?;trap - EXIT
+ if test -n "$pid"; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+ if test -n "$db"; then
+  cp "$db/postgres.log" "$repo/logs/strong14-data/pg-deadline-server-$$.txt" 2>/dev/null || true
+  case "$db" in /private/tmp/strong14-owned-pgd.??????) rm -rf -- "$db";; esac
+ fi
+ rm -f "$lease/owner";rmdir "$lease";exit "$rc"
+}
+trap cleanup EXIT
+if /usr/bin/nc -z -w1 127.0.0.1 55473; then echo 'private fixture port occupied'; exit 3; fi
+db=$(mktemp -d /private/tmp/strong14-owned-pgd.XXXXXX)
+pg=/opt/homebrew/opt/postgresql@14/bin
+export VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1
+export DYLD_LIBRARY_PATH=/opt/homebrew/opt/postgresql@14/lib/postgresql@14
+export VEYRA_STD_MANIFEST="$bundle/manifest.json"
+export VEYRA_STRONG14_PG_FIXTURE=owned-$profile-55473
+"$pg/initdb" -D "$db/data" -U veyra -A trust --no-locale >"$db/init.log" 2>&1
+"$pg/postgres" -D "$db/data" -h 127.0.0.1 -p 55473 -c unix_socket_directories= -c max_connections=12 -c shared_buffers=16MB -c statement_timeout=5000 >"$db/postgres.log" 2>&1 &
+pid=$!
+echo "server_pid=$pid bind=127.0.0.1:55473 fixture=$db"
+ready=0
+for i in {1..100}; do
+ kill -0 "$pid" 2>/dev/null || break
+ if /usr/sbin/lsof -nP -a -p "$pid" -iTCP@127.0.0.1:55473 -sTCP:LISTEN >/dev/null && rg -q 'ready to accept connections' "$db/postgres.log"; then ready=1; break; fi
+ sleep .1
+done
+test "$ready" = 1 || { cat "$db/postgres.log"; exit 4; }
+"$wave/strong-preflight-341-recovery/veyra" test "$repo/tests/db_postgresql_${profile}_live_test.ve" --jobs 1 --memory-check

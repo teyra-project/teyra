@@ -1,0 +1,95 @@
+// Explicit PostgreSQL leases. One active lease pins one native connection.
+import {PgConnection,PgLimits,PgResult,connectWithLimits,close,query,queryAsync,queryAsyncUntil,begin,commit,rollback,resetPostgresConnection} from "std/db/postgresql";
+import {SqlParameter,DbError,DbErrorKind,DbOperation,DbOutcome} from "std/db/core";
+import {share,clone,write} from "std/memory";
+import {monotonicNanos} from "std/time";
+import {IoLoop} from "std/io_loop";
+import {Future} from "std/tasks";
+struct _Slot {db:PgConnection;generation:i64;active:bool;retired:bool;flight:bool;deadline:u64|null;}
+struct _State {slots:_Slot[];closed:bool;}
+struct _Token {index:int;generation:i64;}
+struct _Flight {db:PgConnection;deadline:u64|null;}
+export struct PostgresPool {private state:Shared<_State>;}
+export struct PostgresLease {private state:Shared<_State>;private token:_Token;}
+fn _error(kind:DbErrorKind,op:DbOperation,outcome:DbOutcome,message:string):DbError=>new DbError{kind:kind,operation:op,outcome:outcome,providerCode:null,message:message};
+fn _invalid(op:DbOperation):DbError=>_error(DbErrorKind.InvalidResourceState,op,DbOutcome.NotSubmitted,"PostgreSQL lease is stale, released or closed");
+fn _expired(deadline:&u64|null):bool{match &deadline{value:u64=>{return monotonicNanos()>=value;},_=>{return false;}}}
+fn _validate(state:&_State,token:&_Token,op:DbOperation):Result<null,DbError>{
+    if state.closed||token.index<0||token.index>=state.slots.length{return Err(_invalid(op));}
+    const slot=&state.slots[token.index];
+    if !slot.active||slot.retired||slot.generation!=token.generation{return Err(_invalid(op));}
+    if slot.flight{return Err(_error(DbErrorKind.Busy,op,DbOutcome.NotSubmitted,"PostgreSQL lease has an asynchronous operation in flight"));}
+    return Ok(null);
+}
+export fn openPostgresPool(info:&string,capacity:int,limits:&PgLimits):Result<PostgresPool,DbError>{
+    if capacity<1||capacity>16{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Open,DbOutcome.NotSubmitted,"PostgreSQL pool capacity must be 1..16"));}
+    let slots:_Slot[]=[];let i=0;
+    while i<capacity{
+        match connectWithLimits(info,limits){
+            Ok(db)=>{slots.push(new _Slot{db:db,generation:0,active:false,retired:false,flight:false,deadline:null});}
+            Err(error)=>{let j=0;while j<slots.length{close(slots[j].db);j+=1;}return Err(error);}
+        }
+        i+=1;
+    }
+    return Ok(new PostgresPool{state:share(new _State{slots:slots,closed:false})});
+}
+export fn tryAcquirePostgresLease(pool:&PostgresPool,deadline:u64|null):Result<PostgresLease,DbError>{
+    const reserved:Result<_Token,DbError>=write(pool.state,state=>{
+        if state.closed{return Err(_invalid(DbOperation.Open));}
+        if _expired(&deadline){return Err(_error(DbErrorKind.DeadlineExceeded,DbOperation.Open,DbOutcome.NotSubmitted,"PostgreSQL acquisition deadline elapsed"));}
+        let i=0;while i<state.slots.length{
+            let slot=&mut state.slots[i];
+            if !slot.active&&!slot.retired&&slot.generation<i64(9223372036854775807){
+                slot.generation+=1;slot.active=true;slot.deadline=clone(deadline);return Ok(new _Token{index:i,generation:slot.generation});
+            }
+            i+=1;
+        }
+        return Err(_error(DbErrorKind.Busy,DbOperation.Open,DbOutcome.NotSubmitted,"all PostgreSQL pool connections are leased or retired"));
+    });
+    return Ok(new PostgresLease{state:clone(pool.state),token:reserved?});
+}
+export fn releasePostgresLease(lease:&PostgresLease):Result<null,DbError>{
+    const token=clone(lease.token);
+    return write(lease.state,state=>{
+        _validate(state,&token,DbOperation.Close)?;
+        let slot=&mut state.slots[token.index];slot.active=false;slot.deadline=null;
+        match resetPostgresConnection(slot.db){Ok(_)=>{return Ok(null);},Err(error)=>{slot.retired=true;close(slot.db);return Err(error);}}
+    });
+}
+export fn closePostgresPool(pool:&PostgresPool){
+    write(pool.state,state=>{state.closed=true;let i=0;while i<state.slots.length{state.slots[i].active=false;close(state.slots[i].db);i+=1;}});
+}
+fn _before(slot:&_Slot):Result<null,DbError>{
+    if _expired(&slot.deadline){return Err(_error(DbErrorKind.DeadlineExceeded,DbOperation.Execute,DbOutcome.NotSubmitted,"PostgreSQL lease deadline elapsed"));}return Ok(null);
+}
+export fn queryPostgresLease(lease:&PostgresLease,sql:&string,parameters:&SqlParameter[]):Result<PgResult,DbError>{
+    const token=clone(lease.token);
+    return write(lease.state,state=>{_validate(state,&token,DbOperation.Execute)?;_before(&state.slots[token.index])?;return query(state.slots[token.index].db,sql,parameters);});
+}
+fn _control(lease:&PostgresLease,op:DbOperation):Result<null,DbError>{
+    const token=clone(lease.token);
+    return write(lease.state,state=>{
+        _validate(state,&token,op)?;let slot=&mut state.slots[token.index];
+        if op!=DbOperation.Rollback{_before(slot)?;}
+        if op==DbOperation.Begin{return begin(slot.db);}if op==DbOperation.Commit{return commit(slot.db);}return rollback(slot.db);
+    });
+}
+export fn beginPostgresLease(lease:&PostgresLease):Result<null,DbError>=>_control(lease,DbOperation.Begin);
+export fn commitPostgresLease(lease:&PostgresLease):Result<null,DbError>=>_control(lease,DbOperation.Commit);
+export fn rollbackPostgresLease(lease:&PostgresLease):Result<null,DbError>=>_control(lease,DbOperation.Rollback);
+fn _endFlight(state:&Shared<_State>,token:&_Token){
+    write(state,state=>{if token.index>=0&&token.index<state.slots.length&&state.slots[token.index].generation==token.generation{state.slots[token.index].flight=false;}});
+}
+export fn queryPostgresLeaseAsync(loop:IoLoop,lease:&PostgresLease,sql:&string,parameters:&SqlParameter[]):Future<Result<PgResult,DbError>>=>_queryAsync(loop,clone<PostgresLease>(lease),sql,clone(parameters));
+async fn _queryAsync(loop:IoLoop,lease:PostgresLease,sql:string,parameters:SqlParameter[]):Result<PgResult,DbError>{
+    const token=clone(lease.token);
+    const flight:Result<_Flight,DbError>=write(lease.state,state=>{
+        _validate(state,&token,DbOperation.Execute)?;let slot=&mut state.slots[token.index];_before(slot)?;slot.flight=true;
+        return Ok(new _Flight{db:clone(slot.db),deadline:clone(slot.deadline)});
+    });
+    const reserved=flight?;defer{_endFlight(&lease.state,&token);}
+    match reserved.deadline{
+        value:u64=>{return await queryAsyncUntil(loop,clone(reserved.db),sql,parameters,value);}
+        _=>{return await queryAsync(loop,clone(reserved.db),sql,parameters);}
+    }
+}

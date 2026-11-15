@@ -35,6 +35,27 @@ VEYRA_UI_LIBRARY=/tmp/veyra-ui-test/libmount_lifecycle.dylib \
 
 AppKit может удерживать объекты доступности после закрытия окна. Зарегистрированные реализации Objective-C остаются в памяти процесса, а данные окна и указатели на callback приложения доступны только во время синхронного `vr_ui_run`. Элементы доступности сохраняют идентичность по ключам между кадрами. Все координаты окна и событий остаются в логических пикселях, а геометрия доступности преобразуется AppKit в экранные координаты.
 
+Optional semantics ABI 1 adds `ui_semantics_abi_version` and
+`ui_semantics(key, role, flags, utf8Value, byteLength, minimum, maximum, current)`.
+It binds scalar metadata only to a control already registered in the current
+paint. Role values 1–13 are Button, Checkbox, Switch, Radio, ComboBox, ListBox,
+Option, ProgressIndicator, Tab, MenuItem, TreeItem, Link and Status. Flag bits
+are disabled 1, read-only 2, selected 4, expanded 8, checked 16, multiselect 32,
+busy 64, value-present 128 and range-present 256. Ranges must be finite,
+ordered and contain the current value. Snapshot replay does not mutate the
+logical controls. Protected input keeps its secure role and exposes no value.
+
+The bridge maps AppKit roles/subroles, scalar values/ranges and selected/expanded
+properties; read-only and disabled state also gate actions. Busy/multiselect
+compatibility queries do not establish screen-reader behavior. This API does
+not create a virtual child hierarchy. Native offscreen object tests and service
+symbol checks are separate from real VoiceOver/window validation.
+
+Optional affine ABI 1 scopes graphics changes to one draw frame, context,
+capture and clip depth. Out-of-order/stale tickets fail, and an unfinished scope
+is restored/released and makes the frame unhealthy. Offscreen service fixtures
+must explicitly call frame entry/exit just like the real window path.
+
 On macOS 14 and later, a window with an available NSView display link delivers
 requested Frame events from the display containing that view. The link stays
 paused while the application has no outstanding frame request. Its callback

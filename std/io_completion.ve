@@ -1,0 +1,174 @@
+// Scoped owner-thread IOCP. Native storage survives cancellation until dequeue.
+@cfg(os=="windows"&&(arch=="x86_64"||arch=="aarch64")) {
+import {Pointer,fromAddress,nullPointer,utf16,free,readBytes as copyBytes} from "std/ffi";
+import {allocate,release,fill,storeU8} from "std/raw";
+import {NativeLease,ownNativeResource} from "std/ffi/resource";
+import {share,read as readState,write as writeState,clone,replace} from "std/memory";
+import {Map} from "std/maps";
+import {Future,Deferred,TaskGroup,deferred,ownFuture,nextSleepDeadline} from "std/tasks";
+import {registerIdleDriver} from "std/tasks/idle_driver";
+import {monotonicNanos} from "std/time";
+import {toString} from "std/text";
+export struct IoCompletion {data:u8[];transferred:int;eof:bool;}
+struct _Job {overlap:u64;handle:u64;buffer:u64;capacity:int;kind:int;cancelled:bool;completion:Deferred<Result<IoCompletion,string>>;}
+struct _Port {handle:u64;closing:bool;closed:bool;jobs:Map<u64,_Job>;handles:NativeLease[];retired:u64[];servers:Map<u64,bool>;}
+export struct CompletionPort {private _state:Shared<_Port>;}
+export struct CompletionPipe {private _port:Shared<_Port>;private _handle:u64;}
+export struct CompletionOperation {private _port:Shared<_Port>;private _overlap:u64;private _future:Future<Result<IoCompletion,string>>;}
+const _MAX_PENDING=64;const _MAX_STARTED=1024;const _MAX_BUFFER=1048576;
+import native fn _createPort(file:Pointer,existing:Pointer,key:u64,threads:u32):Pointer from "kernel32.dll" as "CreateIoCompletionPort";
+import native fn _dequeue(port:Pointer,bytes:&mut u32,key:&mut u64,overlap:&mut Pointer,milliseconds:u32):int from "kernel32.dll" as "GetQueuedCompletionStatus";
+import native fn _post(port:Pointer,bytes:u32,key:u64,overlap:Pointer):int from "kernel32.dll" as "PostQueuedCompletionStatus";
+import native fn _cancel(file:Pointer,overlap:Pointer):int from "kernel32.dll" as "CancelIoEx";
+import native fn _close(handle:Pointer):int from "kernel32.dll" as "CloseHandle";
+import native fn _error():u32 from "kernel32.dll" as "GetLastError";
+import native fn _pipe(name:Pointer,openMode:u32,pipeMode:u32,instances:u32,outSize:u32,inSize:u32,timeout:u32,security:Pointer):Pointer from "kernel32.dll" as "CreateNamedPipeW";
+import native fn _openPipe(name:Pointer,access:u32,sharing:u32,security:Pointer,creation:u32,flags:u32,template:Pointer):Pointer from "kernel32.dll" as "CreateFileW";
+import native fn _connect(handle:Pointer,overlap:Pointer):int from "kernel32.dll" as "ConnectNamedPipe";
+import native fn _read(handle:Pointer,buffer:Pointer,size:u32,transferred:Pointer,overlap:Pointer):int from "kernel32.dll" as "ReadFile";
+import native fn _write(handle:Pointer,buffer:Pointer,size:u32,transferred:Pointer,overlap:Pointer):int from "kernel32.dll" as "WriteFile";
+fn _message(operation:&string,code:u32):string=>operation+" failed (Windows "+toString(code)+")";
+fn _dispose(handle:Pointer){unsafe _close(handle);}
+fn _make():Result<CompletionPort,string>{
+    const port=unsafe _createPort(unsafe fromAddress(u64(18446744073709551615)),nullPointer(),0,1);
+    if port.isNull(){return Err(_message("CreateIoCompletionPort",unsafe _error()));}
+    return Ok(new CompletionPort{_state:share(new _Port{handle:port.address(),closing:false,closed:false,jobs:Map<u64,_Job>.make(),handles:[],retired:[],servers:Map<u64,bool>.make()})});
+}
+export fn CompletionPort.pending(self:&Self):int=>readState(self._state,state=>state.jobs.size());
+fn _pipeAdmission(state:&Shared<_Port>,name:&string):Result<null,string>{
+    if !name.startsWith("\\\\.\\pipe\\")||name.length<=9||name.length>256||name.indexOf("\0",0)>=0{return Err("expected a bounded local named-pipe path");}
+    if readState(state,state=>state.closing||state.closed||state.handles.length>=64){return Err("completion port cannot admit a pipe");}return Ok(null);
+}
+fn _adoptPipe(state:&Shared<_Port>,handle:Pointer,server:bool):Result<CompletionPipe,string>{
+    const native=handle.address();const resource=unsafe ownNativeResource(handle,_dispose)?;defer{resource.close();}
+    const lease=resource.acquire()?;const port=readState(state,value=>value.handle);
+    if unsafe _createPort(unsafe fromAddress(native),unsafe fromAddress(port),native,0).isNull(){
+        const code=unsafe _error();lease.release();return Err(_message("associate named pipe",code));
+    }
+    writeState(state,value=>{value.handles.push(clone(lease));if server{value.servers.set(native,true);}});
+    return Ok(new CompletionPipe{_port:clone(state),_handle:native});
+}
+export fn CompletionPort.createPipe(self:&Self,name:&string):Result<CompletionPipe,string>{
+    _pipeAdmission(self._state,name)?;
+    const wide=utf16(name)?;const address=wide.address();defer{unsafe free(unsafe fromAddress(address));}
+    // Duplex, overlapped, first instance; byte mode and reject remote clients.
+    const handle=unsafe _pipe(unsafe fromAddress(address),u32(0x40080003),8,1,65536,65536,0,nullPointer());
+    if handle.address()==u64(18446744073709551615){return Err(_message("CreateNamedPipeW",unsafe _error()));}
+    return _adoptPipe(self._state,handle,true);
+}
+export fn CompletionPort.connectPipe(self:&Self,name:&string):Result<CompletionPipe,string>{
+    _pipeAdmission(self._state,name)?;
+    const wide=utf16(name)?;const address=wide.address();defer{unsafe free(unsafe fromAddress(address));}
+    const handle=unsafe _openPipe(unsafe fromAddress(address),u32(0xC0000000),0,nullPointer(),3,u32(0x40000000),nullPointer());
+    if handle.address()==u64(18446744073709551615){return Err(_message("open named pipe",unsafe _error()));}
+    return _adoptPipe(self._state,handle,false);
+}
+fn _finish(state:&Shared<_Port>,overlap:u64,transferred:u32,code:u32):bool{
+    const removed=writeState(state,port=>port.jobs.remove(overlap));
+    match removed{job:_Job=>{
+        let outcome:Result<IoCompletion,string>=Err(_message("overlapped operation",code));
+        if code==0&&transferred<=u32(job.capacity){
+            let data:u8[]=[];
+            if job.kind==1&&transferred>0{match unsafe copyBytes(unsafe fromAddress(job.buffer),int(transferred)){Ok(value)=>{data=value;},Err(error)=>{panic(error);}}}
+            outcome=Ok(new IoCompletion{data:data,transferred:int(transferred),eof:job.kind==1&&transferred==0});
+        }else if job.kind==1&&code==109{outcome=Ok(new IoCompletion{data:[],transferred:0,eof:true});}
+        else if code==0{outcome=Err("native completion exceeded its owned buffer");}
+        if job.buffer!=0{unsafe release(unsafe fromAddress(job.buffer));}
+        // OVERLAPPED addresses are quarantined until port close, even after
+        // immediate errors, so queued stale failures cannot alias a new job.
+        if !job.cancelled{job.completion.resolve(outcome);}return true;
+    },null=>{return false;}}
+}
+fn _requestCancel(state:&Shared<_Port>,overlap:u64):Result<bool,string>{
+    const job=writeState(state,(port:&mut _Port):_Job|null=>{
+        match port.jobs.get(overlap){value:_Job=>{
+            if value.cancelled{return null;}let next=value;next.cancelled=true;port.jobs.set(overlap,clone(next));return next;
+        },null=>{return null;}}
+    });
+    match job{value:_Job=>{
+        const status=unsafe _cancel(unsafe fromAddress(value.handle),unsafe fromAddress(overlap));const code=unsafe _error();
+        value.completion.cancel();
+        if status==0&&code!=1168{return Err(_message("CancelIoEx",code));}
+        return Ok(true);
+    },null=>{return Ok(false);}}
+}
+export fn CompletionOperation.future(self:&Self):Future<Result<IoCompletion,string>>=>clone(self._future);
+export fn CompletionOperation.cancel(self:&Self):Result<bool,string>=>_requestCancel(self._port,self._overlap);
+fn _begin(pipe:&CompletionPipe,kind:int,capacity:int,data:&u8[]):Result<CompletionOperation,string>{
+    if capacity<0||capacity>_MAX_BUFFER||kind==1&&capacity==0{return Err("invalid completion buffer capacity");}
+    if readState(pipe._port,state=>state.closing||state.closed||state.jobs.size()>=_MAX_PENDING||state.retired.length>=_MAX_STARTED){return Err("completion port is closed or at its bounded operation limit");}
+    const completion=deferred<Result<IoCompletion,string>>();
+    if kind==2&&capacity==0{return Ok(new CompletionOperation{_port:clone(pipe._port),_overlap:0,_future:Future.ready(Ok(new IoCompletion{data:[],transferred:0,eof:false}))});}
+    // Win64 OVERLAPPED is32 bytes; keep an owned DWORD output at offset32.
+    const overlap=unsafe allocate(40).address();unsafe fill(unsafe fromAddress(overlap),u8(0),40);
+    let buffer=u64(0);if capacity>0{buffer=unsafe allocate(u64(capacity)).address();}
+    if kind==2{let i=0;while i<data.length{unsafe storeU8(unsafe fromAddress(buffer+u64(i)),data[i]);i+=1;}}
+    const job=new _Job{overlap:overlap,handle:pipe._handle,buffer:buffer,capacity:capacity,kind:kind,cancelled:false,completion:clone(completion)};
+    writeState(pipe._port,state=>{state.retired.push(overlap);state.jobs.set(overlap,clone(job));});
+    let status=0;
+    if kind==0{status=unsafe _connect(unsafe fromAddress(pipe._handle),unsafe fromAddress(overlap));}
+    else if kind==1{status=unsafe _read(unsafe fromAddress(pipe._handle),unsafe fromAddress(buffer),u32(capacity),unsafe fromAddress(overlap+32),unsafe fromAddress(overlap));}
+    else{status=unsafe _write(unsafe fromAddress(pipe._handle),unsafe fromAddress(buffer),u32(capacity),unsafe fromAddress(overlap+32),unsafe fromAddress(overlap));}
+    let code=u32(0);if status==0{code=unsafe _error();}
+    if kind==0&&code==535{
+        // Already-connected pipes do not enqueue an accept completion.
+        const port=readState(pipe._port,state=>state.handle);
+        if unsafe _post(unsafe fromAddress(port),0,pipe._handle,unsafe fromAddress(overlap))==0{_finish(pipe._port,overlap,0,unsafe _error());}
+    }else if status==0&&code!=997{_finish(pipe._port,overlap,0,code);}
+    return Ok(new CompletionOperation{_port:clone(pipe._port),_overlap:overlap,_future:completion.future()});
+}
+export fn CompletionPipe.accept(self:&Self):Result<CompletionOperation,string>{
+    if !readState(self._port,state=>state.servers.has(self._handle)){return Err("accept requires a server pipe");}
+    return _begin(self,0,0,[]);
+}
+export fn CompletionPipe.read(self:&Self,capacity:int):Result<CompletionOperation,string>=>_begin(self,1,capacity,[]);
+export fn CompletionPipe.write(self:&Self,data:&u8[]):Result<CompletionOperation,string>=>_begin(self,2,data.length,data);
+export fn CompletionPort.drive(self:&Self,timeoutMillis:int):Result<bool,string>{
+    if timeoutMillis<0{return Err("completion wait must have a finite nonnegative timeout");}
+    const port=readState(self._state,state=>{if state.closed{return u64(0);}return state.handle;});
+    if port==0{return Err("completion port is closed");}
+    let count=u32(0);let key=u64(0);let overlap=nullPointer();
+    const status=unsafe _dequeue(unsafe fromAddress(port),count,key,overlap,u32(timeoutMillis));
+    let code=u32(0);if status==0{code=unsafe _error();}
+    if overlap.isNull(){if status==0&&code==258{return Ok(false);}return Err(_message("GetQueuedCompletionStatus",code));}
+    const handle=readState(self._state,state=>{match state.jobs.get(overlap.address()){job:_Job=>{return job.handle;},null=>{return u64(0);}}});
+    if handle!=0&&handle!=key{panic("completion key does not match its owned handle");}
+    _finish(self._state,overlap.address(),count,code);return Ok(true);
+}
+fn _shutdown(port:&CompletionPort):Result<null,string>{
+    const jobs=writeState(port._state,state=>{state.closing=true;return state.jobs.keys();});
+    let cancelError:string|null=null;
+    for(let i=0;i<jobs.length;i+=1){match _requestCancel(port._state,jobs[i]){Ok(_)=>{},Err(error)=>{cancelError=error;}}}
+    // CancelIoEx requests cancellation; only terminal dequeue releases buffers.
+    // A private-port integrity failure cannot safely free outstanding storage.
+    while port.pending()>0{match port.drive(1000){Ok(_)=>{},Err(error)=>{panic("cannot drain private completion port: "+error);}}}
+    const handles=writeState(port._state,state=>{state.closed=true;state.servers.clear();return replace(state.handles,[]);});
+    for(let i=0;i<handles.length;i+=1){handles[i].release();}
+    const native=readState(port._state,state=>state.handle);const closed=unsafe _close(unsafe fromAddress(native));const code=unsafe _error();
+    const retired=writeState(port._state,state=>replace(state.retired,[]));
+    for(let i=0;i<retired.length;i+=1){unsafe release(unsafe fromAddress(retired[i]));}
+    if closed==0{return Err(_message("close completion port",code));}
+    match cancelError{error:string=>{return Err(error);},null=>{return Ok(null);}}
+}
+export fn withCompletionPort<T>(body:&fn(&CompletionPort):Result<T,string>):Result<T,string>{
+    const port=_make()?;const result=body(port);_shutdown(port)?;return result;
+}
+fn _idle(port:&CompletionPort):int{
+    if port.pending()==0{return -1;}
+    let timeout=1000;const now=monotonicNanos();
+    match nextSleepDeadline(){deadline:u64=>{
+        if deadline<=now{timeout=0;}else{const nanos=deadline-now;const millis=nanos/u64(1000000)+u64(1);if millis<u64(timeout){timeout=int(millis);}}
+    },null=>{}}
+    match port.drive(timeout){Ok(_)=>{return 1;},Err(error)=>{panic(error);}}
+}
+export async fn withCompletionPortAsync<T>(body:fn(CompletionPort):Future<Result<T,string>>):Result<T,string>{
+    const port=_make()?;
+    const registration=match registerIdleDriver(()=>_idle(port)){
+        Ok(value)=>value,Err(error)=>{_shutdown(port)?;return Err(error);}
+    };
+    const children=TaskGroup.make();
+    defer{children.cancel();registration.close();match _shutdown(port){Ok(_)=>{},Err(error)=>{panic(error);}}}
+    const future=children.run(()=>body(clone(port)));
+    return await ownFuture(future);
+}
+}

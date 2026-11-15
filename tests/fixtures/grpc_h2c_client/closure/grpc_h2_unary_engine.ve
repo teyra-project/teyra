@@ -1,0 +1,453 @@
+// Bounded one-shot HTTP/2 unary engine. It owns one byte transport and one
+// request/response stream; all transport I/O is serialized through this owner.
+import {clone,share,read,write} from "std/memory";
+import {IoLoop} from "./io_loop.ve";
+import {monotonicNanos} from "std/time";
+import {Future} from "std/tasks";
+import {H2Endpoint,H2Limits,H2Frame,H2Connection,H2Event,H2Batch,H2Settings,newH2Connection,encodeH2ClientPreface,encodeH2Frame,feedH2Connection} from "./http2_frame.ve";
+import {HpackHeader,HpackDecoder,createHpackDecoder} from "./http2_hpack.ve";
+import {H2Request,H2Response,H2ResponseHeader} from "./http2_session.ve";
+import {GrpcUnaryResult,GrpcUnaryCallError,GrpcStatusCode} from "./grpc_unary_mapping.ve";
+import {decodeH2UnaryResponseTypedWithMetadata} from "./grpc_h2_unary.ve";
+
+const _MAX_FRAME:int=16384;
+const _MAX_BODY:int=65535;
+const _MAX_HEADER_BLOCK:int=16384;
+const _MAX_HEADERS:int=128;
+const _MAX_CONTINUATIONS:int=32;
+const _READ_BUFFER:int=4096;
+const _P_METHOD:u8[]=[58,109,101,116,104,111,100];
+const _P_SCHEME:u8[]=[58,115,99,104,101,109,101];
+const _P_AUTHORITY:u8[]=[58,97,117,116,104,111,114,105,116,121];
+const _P_PATH:u8[]=[58,112,97,116,104];
+const _H_CONTENT_TYPE:u8[]=[99,111,110,116,101,110,116,45,116,121,112,101];
+const _H_TE:u8[]=[116,101];
+const _V_CONTENT_TYPE:u8[]=[97,112,112,108,105,99,97,116,105,111,110,47,103,114,112,99];
+const _V_TE:u8[]=[116,114,97,105,108,101,114,115];
+const _RESERVED_GRPC_PREFIX:u8[]=[103,114,112,99,45];
+const _BINARY_SUFFIX:u8[]=[45,98,105,110];
+const _V_POST:u8[]=[80,79,83,84];
+const _V_HTTP:u8[]=[104,116,116,112];
+
+export enum GrpcH2cClientError {
+    Connect;
+    Transport;
+    Protocol;
+    Cancelled;
+    DeadlineExceeded;
+    InvalidArgument;
+    MalformedResponse;
+    RemoteStatus(GrpcStatusCode)
+}
+export enum GrpcH2IoError { Transport; Timeout; Cancelled; Closed; Invalid; }
+export interface GrpcH2ByteTransport {
+    readSome(self:&Self,loop:&IoLoop,maxBytes:int,timeoutMs:int):Future<Result<u8[]|null,GrpcH2IoError>>;
+    writeAll(self:&Self,loop:&IoLoop,bytes:&u8[],timeoutMs:int):Future<Result<null,GrpcH2IoError>>;
+    tryWriteControl(self:&Self,bytes:&u8[]):bool;
+    abort(self:&Self):bool;
+    close(self:&Self):bool;
+}
+
+struct _ClientState {
+    secure:bool;
+    transport:dyn GrpcH2ByteTransport;
+    closed:bool;
+    active:bool;
+    cancelled:bool;
+    connection:H2Connection;
+    decoder:HpackDecoder;
+    rx:u8[];
+    peerMaxFrame:int;
+    peerMaxHeaderList:int;
+    peerInitialWindow:int;
+    connectionSendWindow:int;
+    streamSendWindow:int;
+    deadlineNanos:u64|null;
+}
+
+export type GrpcH2UnaryClientError = GrpcH2cClientError;
+export struct GrpcH2UnaryClient { private _state:Shared<_ClientState>; }
+export type GrpcH2cClient = GrpcH2UnaryClient;
+
+struct _FrameRead {frame:H2Frame;batch:H2Batch;}
+struct _DecodedResponseHeaders {status:int|null;contentType:u8[]|null;contentLength:int|null;headers:H2ResponseHeader[];trailers:H2ResponseHeader[];}
+
+fn _copy(bytes:&u8[],start:int,count:int):u8[]{let output:u8[]=[];output.reserve(count);let i=0;while i<count{output.push(bytes[start+i]);i+=1;}return output;}
+fn _u24(bytes:&u8[],at:int):int=>int(bytes[at])*65536+int(bytes[at+1])*256+int(bytes[at+2]);
+fn _u32(bytes:&u8[],at:int):u32=>u32(bytes[at])*u32(16777216)+u32(bytes[at+1])*u32(65536)+u32(bytes[at+2])*u32(256)+u32(bytes[at+3]);
+fn _appendU32(output:&mut u8[],value:u32){output.push(u8((value>>24)&u32(255)));output.push(u8((value>>16)&u32(255)));output.push(u8((value>>8)&u32(255)));output.push(u8(value&u32(255)));}
+fn _sameBytes(left:&u8[],right:&u8[]):bool{if left.length!=right.length{return false;}let i=0;while i<left.length{if left[i]!=right[i]{return false;}i+=1;}return true;}
+
+export fn encodeGrpcTimeoutMilliseconds(timeoutMs:int):Result<u8[],string>{
+    if timeoutMs<1||timeoutMs>86400000{return Err("gRPC timeout must be from 1 through 86400000 milliseconds");}
+    let reversed:u8[]=[];let value=timeoutMs;
+    while value>0{reversed.push(u8(48+value%10));value=value/10;}
+    let output:u8[]=[];let i=reversed.length;while i>0{i-=1;output.push(reversed[i]);}
+    output.push(u8(109));return Ok(output);
+}
+
+// HPACK string lengths use a 7-bit prefix integer; strings here are raw
+// octets (Huffman=0). The client never inserts request headers into a table.
+fn _appendHpackInteger(output:&mut u8[],value:int,prefixBits:int,prefix:int):Result<null,string>{
+    if value<0||prefixBits!=7{return Err("invalid HPACK integer");}
+    const mask=(1<<prefixBits)-1;
+    if value<mask{output.push(u8(prefix|value));return Ok(null);}
+    output.push(u8(prefix|mask));let remaining=value-mask;
+    while remaining>=128{output.push(u8((remaining%128)|128));remaining=remaining/128;}
+    output.push(u8(remaining));return Ok(null);
+}
+fn _appendHpackString(output:&mut u8[],value:&u8[]):Result<null,string>{
+    if value.length>_MAX_HEADER_BLOCK{return Err("HPACK string exceeds header budget");}
+    _appendHpackInteger(output,value.length,7,0)?;output.pushAll(value);return Ok(null);
+}
+export fn encodeGrpcH2cHeaderBlock(headers:&HpackHeader[]):Result<u8[],string>{
+    if headers.length==0||headers.length>_MAX_HEADERS{return Err("HTTP/2 header count exceeds client bound");}
+    let output:u8[]=[];let total=0;let regularSeen=false;let i=0;
+    while i<headers.length{
+        const header=clone(headers[i]);
+        if header.name.length==0||header.name.length>256||header.value.length>8192{return Err("invalid HTTP/2 header size");}
+        if header.name[0]==u8(58){if regularSeen{return Err("HTTP/2 pseudo-header appears after regular header");}}
+        else{regularSeen=true;}
+        let j=0;while j<header.name.length{
+            const c=int(header.name[j]);
+            const alpha=(c>=97&&c<=122)||(c>=48&&c<=57);
+            const mark=c==33||c==35||c==36||c==37||c==38||c==39||c==42||c==43||c==45||c==46||c==94||c==95||c==96||c==124||c==126;
+            if c==58{if j!=0{return Err("invalid HTTP/2 header name");}}
+            else if !alpha&&!mark{return Err("invalid HTTP/2 header name");}
+            j+=1;
+        }
+        j=0;while j<header.value.length{const c=int(header.value[j]);if c<32||c>126{return Err("invalid HTTP/2 header value");}j+=1;}
+        if header.name.length>_MAX_HEADER_BLOCK-total{return Err("HTTP/2 header list exceeds client bound");}total+=header.name.length;
+        if header.value.length>_MAX_HEADER_BLOCK-total{return Err("HTTP/2 header list exceeds client bound");}total+=header.value.length;
+        if 32>_MAX_HEADER_BLOCK-total{return Err("HTTP/2 header list exceeds client bound");}total+=32;
+        output.push(u8(0)); // literal header field without indexing, new name
+        let outputRef =&mut output;_appendHpackString(outputRef,&header.name)?;_appendHpackString(outputRef,&header.value)?;
+        if output.length>_MAX_HEADER_BLOCK{return Err("HTTP/2 encoded header block exceeds client bound");}
+        i+=1;
+    }
+    return Ok(output);
+}
+
+// Validate the HTTP/2 framing field independently of gRPC metadata. This is
+// also useful to low-level callers that inspect synthetic response blocks.
+export fn validateGrpcH2cContentLength(headers:&HpackHeader[],trailerSection:bool,bodyLength:int|null):Result<int|null,string>{
+    const name:u8[]=[u8(99),u8(111),u8(110),u8(116),u8(101),u8(110),u8(116),u8(45),u8(108),u8(101),u8(110),u8(103),u8(116),u8(104)];
+    let found:int|null=null;let i=0;
+    while i<headers.length{
+        const field=clone(headers[i]);
+        if _sameBytes(&field.name,&name){
+            if trailerSection{return Err("content-length is forbidden in HTTP/2 trailers");}
+            if found!=null{return Err("response repeats content-length");}
+            if field.value.length==0||field.value.length>10{return Err("invalid response content-length");}
+            let parsed=0;let j=0;while j<field.value.length{const digit=int(field.value[j]);if digit<48||digit>57||parsed>(_MAX_BODY-(digit-48))/10{return Err("invalid response content-length");}parsed=parsed*10+digit-48;j+=1;}
+            found=parsed;
+        }
+        i+=1;
+    }
+    match bodyLength{expected:int=>{if expected<0||expected>_MAX_BODY{return Err("response body length exceeds client bound");}match found{value:int=>{if value!=expected{return Err("content-length does not match response body");}},null=>{}}},null=>{}}
+    return Ok(found);
+}
+
+export fn newGrpcH2UnaryClient(transport:dyn GrpcH2ByteTransport):Result<GrpcH2UnaryClient,GrpcH2cClientError>{
+    return newGrpcH2UnaryClientForTransport(transport,false);
+}
+export fn newGrpcH2UnaryClientForTransport(transport:dyn GrpcH2ByteTransport,secure:bool):Result<GrpcH2UnaryClient,GrpcH2cClientError>{
+    const frameLimits=new H2Limits{maxFrameBytes:_MAX_FRAME,maxBufferedBytes:_MAX_FRAME+9};
+    const connection=match newH2Connection(H2Endpoint.Client,&frameLimits){Ok(value)=>{value},Err(_)=>{transport.close();return Err(GrpcH2cClientError.Protocol);}};
+    const decoder=match createHpackDecoder(0){Ok(value)=>{value},Err(_)=>{transport.close();return Err(GrpcH2cClientError.Protocol);}};
+    return Ok(new GrpcH2UnaryClient{_state:share(new _ClientState{secure:secure,transport:transport,closed:false,active:false,cancelled:false,connection:connection,decoder:decoder,rx:[],peerMaxFrame:_MAX_FRAME,peerMaxHeaderList:2147483647,peerInitialWindow:65535,connectionSendWindow:65535,streamSendWindow:65535,deadlineNanos:null})});
+}
+fn _closeState(state:Shared<_ClientState>,cancelled:bool){
+    const snapshot=write(state,value=>{if cancelled{value.cancelled=true;}if value.closed||value.active{return new _ClientCloseSnapshot{transport:null,changed:false};}value.closed=true;return new _ClientCloseSnapshot{transport:clone(value.transport),changed:true};});
+    match clone(snapshot.transport){transport:dyn GrpcH2ByteTransport=>{transport.close();},null=>{}}
+}
+struct _ClientCloseSnapshot{transport:dyn GrpcH2ByteTransport|null;changed:bool;}
+fn _trySendCancelControl(transport:dyn GrpcH2ByteTransport){
+    const frame=new H2Frame{typeId:3,flags:u8(0),streamId:1,payload:[0,0,0,8]};
+    const limits=new H2Limits{maxFrameBytes:_MAX_FRAME,maxBufferedBytes:_MAX_FRAME+9};
+    match encodeH2Frame(&frame,&limits){Ok(bytes)=>{transport.tryWriteControl(&bytes);},Err(_)=>{}}
+}
+fn _remainingTimeoutMs(state:&Shared<_ClientState>):Result<int,GrpcH2cClientError>{
+    const deadline=read(state,value=>clone(value.deadlineNanos));
+    match deadline{
+        at:u64=>{const now=monotonicNanos();if now>=at{return Err(GrpcH2cClientError.DeadlineExceeded);}const ns=at-now;const rounded=(ns+u64(999999))/u64(1000000);if rounded>u64(86400000){return Ok(86400000);}return Ok(int(rounded));},
+        null=>{return Ok(-1);}
+    }
+}
+async fn _checkDeadline(state:Shared<_ClientState>):Result<null,GrpcH2cClientError>{match _remainingTimeoutMs(&state){Err(error)=>{return Err(error);},Ok(remaining)=>{if remaining==0{return Err(GrpcH2cClientError.DeadlineExceeded);}return Ok(null);}}}
+fn _deadlineExpired(state:&Shared<_ClientState>):bool=>read(state,value=>match value.deadlineNanos{at:u64=>{monotonicNanos()>=at},null=>{false}});
+async fn _sendAll(loop:IoLoop,state:Shared<_ClientState>,bytes:u8[]):Result<null,GrpcH2cClientError>{
+    (await _checkDeadline(clone(state)))?;
+    const timeout=match _remainingTimeoutMs(&state){Ok(value)=>{value},Err(error)=>{return Err(error);}};
+    const transport=read(state,value=>clone(value.transport));
+    match await transport.writeAll(clone(loop),&bytes,timeout){
+        Ok(_)=>{return Ok(null);},
+        Err(error)=>{match error{GrpcH2IoError.Timeout=>{return Err(GrpcH2cClientError.DeadlineExceeded);},GrpcH2IoError.Cancelled=>{return Err(GrpcH2cClientError.Cancelled);},_=>{return Err(GrpcH2cClientError.Transport);}}}
+    }
+}
+async fn _readMore(loop:IoLoop,state:Shared<_ClientState>,rx:u8[]):Result<u8[],GrpcH2cClientError>{
+    if rx.length>=_MAX_FRAME+9{return Err(GrpcH2cClientError.Protocol);}
+    (await _checkDeadline(clone(state)))?;
+    let capacity=_MAX_FRAME+9-rx.length;
+    if capacity>_READ_BUFFER{capacity=_READ_BUFFER;}
+    const timeout=match _remainingTimeoutMs(&state){Ok(value)=>{value},Err(error)=>{return Err(error);}};
+    const transport=read(state,value=>clone(value.transport));
+    match await transport.readSome(clone(loop),capacity,timeout){
+        Ok(bytes)=>{if bytes==null{return Err(GrpcH2cClientError.Transport);}if bytes.length==0||bytes.length>capacity{return Err(GrpcH2cClientError.Transport);}rx.pushAll(bytes);return Ok(rx);},
+        Err(error)=>{match error{GrpcH2IoError.Timeout=>{return Err(GrpcH2cClientError.DeadlineExceeded);},GrpcH2IoError.Cancelled=>{return Err(GrpcH2cClientError.Cancelled);},_=>{return Err(GrpcH2cClientError.Transport);}}}
+    }
+}
+export fn GrpcH2UnaryClient.close(self:&Self):bool{
+    const snapshot=write(self._state,state=>{if state.closed{return new _ClientCloseRequest{transport:null,active:false,changed:false};}state.cancelled=state.active;return new _ClientCloseRequest{transport:clone(state.transport),active:state.active,changed:true};});
+    match clone(snapshot.transport){transport:dyn GrpcH2ByteTransport=>{if snapshot.active{_trySendCancelControl(clone(transport));transport.abort();}else{_closeState(clone(self._state),false);}},null=>{}}
+    return snapshot.changed;
+}
+export fn GrpcH2UnaryClient.cancel(self:&Self):bool{
+    const snapshot=write(self._state,state=>{if state.closed||state.cancelled{return new _ClientCancelRequest{transport:null,active:false,changed:false};}state.cancelled=true;return new _ClientCancelRequest{transport:clone(state.transport),active:state.active,changed:true};});
+    match clone(snapshot.transport){transport:dyn GrpcH2ByteTransport=>{if snapshot.active{_trySendCancelControl(clone(transport));transport.abort();}else{_closeState(clone(self._state),false);}},null=>{}}
+    return snapshot.changed;
+}
+struct _ClientCloseRequest{transport:dyn GrpcH2ByteTransport|null;active:bool;changed:bool;}
+struct _ClientCancelRequest{transport:dyn GrpcH2ByteTransport|null;active:bool;changed:bool;}
+
+export fn GrpcH2UnaryClient.callUnary(self:&Self,loop:&IoLoop,request:&H2Request):Future<Result<GrpcUnaryResult<u8[]>,GrpcH2cClientError>>=>_callUnary(clone(self._state),clone(loop),clone(request));
+export fn GrpcH2UnaryClient.callUnaryWithTimeout(self:&Self,loop:&IoLoop,request:&H2Request,timeoutMs:int):Future<Result<GrpcUnaryResult<u8[]>,GrpcH2cClientError>>=>_callUnaryWithTimeout(clone(self._state),clone(loop),clone(request),timeoutMs);
+
+fn _checkClient(state:&Shared<_ClientState>):Result<null,GrpcH2cClientError>{
+    return read(state,value=>{if value.cancelled{return Err(GrpcH2cClientError.Cancelled);}if value.closed{return Err(GrpcH2cClientError.Transport);}return Ok(null);});
+}
+async fn _sendFrame(loop:IoLoop,state:Shared<_ClientState>,frame:H2Frame):Result<null,GrpcH2cClientError>{
+    const limits=new H2Limits{maxFrameBytes:_MAX_FRAME,maxBufferedBytes:_MAX_FRAME+9};
+    const encoded=match encodeH2Frame(&frame,&limits){Ok(bytes)=>{bytes},Err(_)=>{return Err(GrpcH2cClientError.Protocol);}};
+    return await _sendAll(clone(loop),clone(state),encoded);
+}
+async fn _takeFrame(loop:IoLoop,state:Shared<_ClientState>):Result<_FrameRead,GrpcH2cClientError>{
+    let rx=read(state,value=>clone(value.rx));
+    while rx.length<9{rx=(await _readMore(clone(loop),clone(state),rx))?;}
+    const length=_u24(rx,0);if length>_MAX_FRAME{return Err(GrpcH2cClientError.Protocol);}
+    while rx.length<9+length{rx=(await _readMore(clone(loop),clone(state),rx))?;}
+    const wire=rx.slice(0,9+length);const tail=rx.slice(9+length,rx.length);write(state,value=>{value.rx=clone(tail);});
+    let frame=new H2Frame{typeId:int(wire[3]),flags:wire[4],streamId:int(_u32(&wire,5)&u32(0x7fffffff)),payload:_copy(&wire,9,length)};
+    const parsed=write(state,value=>{let connectionRef =&mut value.connection;return feedH2Connection(connectionRef,&wire);});
+    const batch=match parsed{Ok(value)=>{value},Err(_)=>{return Err(GrpcH2cClientError.Protocol);}};
+    let i=0;while i<batch.responses.length{(await _sendFrame(clone(loop),clone(state),clone(batch.responses[i])))?;i+=1;}
+    return Ok(new _FrameRead{frame:frame,batch:batch});
+}
+fn _applySettings(state:Shared<_ClientState>,settings:&H2Settings):Result<null,GrpcH2cClientError>{
+    if settings.ack{return Ok(null);}
+    let i=0;while i<settings.values.length{
+        const setting=clone(settings.values[i]);
+        if setting.id==4{
+            const next=int(setting.value);const delta=next-read(state,value=>value.peerInitialWindow);
+            const updated=write(state,value=>{value.streamSendWindow+=delta;value.peerInitialWindow=next;return value.streamSendWindow;});
+            if updated>2147483647||updated< -2147483648{return Err(GrpcH2cClientError.Protocol);}
+        }else if setting.id==5{write(state,value=>{value.peerMaxFrame=int(setting.value);});}
+        else if setting.id==6{write(state,value=>{value.peerMaxHeaderList=int(setting.value);});}
+        i+=1;
+    }
+    return Ok(null);
+}
+fn _applyWindowUpdate(state:Shared<_ClientState>,frame:&H2Frame):Result<null,GrpcH2cClientError>{
+    const increment=int(_u32(&frame.payload,0)&u32(0x7fffffff));if increment==0{return Err(GrpcH2cClientError.Protocol);}
+    if frame.streamId==0{
+        const updated=write(state,value=>{value.connectionSendWindow+=increment;return value.connectionSendWindow;});
+        if updated>2147483647{return Err(GrpcH2cClientError.Protocol);}
+    }else if frame.streamId==1{
+        const updated=write(state,value=>{value.streamSendWindow+=increment;return value.streamSendWindow;});
+        if updated>2147483647{return Err(GrpcH2cClientError.Protocol);}
+    }else{return Err(GrpcH2cClientError.Protocol);}
+    return Ok(null);
+}
+async fn _waitForSettings(loop:IoLoop,state:Shared<_ClientState>):Result<null,GrpcH2cClientError>{
+    let settingsSeen=false;let count=0;
+    while !settingsSeen&&count<64{
+        const received=(await _takeFrame(clone(loop),clone(state)))?;
+        match received.frame.typeId{
+            4=>{let i=0;while i<received.batch.events.length{match &received.batch.events[i]{H2Event.Settings(settings)=>{if !settings.ack{_applySettings(clone(state),settings)?;settingsSeen=true;}},_=>{}}i+=1;}},
+            6=>{},
+            7=>{return Err(GrpcH2cClientError.Transport);},
+            _=>{return Err(GrpcH2cClientError.Protocol);}
+        }
+        count+=1;
+    }
+    if !settingsSeen{return Err(GrpcH2cClientError.Protocol);}
+    return Ok(null);
+}
+async fn _waitForSendWindow(loop:IoLoop,state:Shared<_ClientState>):Result<null,GrpcH2cClientError>{
+    let count=0;
+    while (read(state,value=>value.connectionSendWindow)<=0||read(state,value=>value.streamSendWindow)<=0)&&count<128{
+        const received=(await _takeFrame(clone(loop),clone(state)))?;
+        match received.frame.typeId{
+            8=>{_applyWindowUpdate(clone(state),&received.frame)?;},
+            4=>{let i=0;while i<received.batch.events.length{match &received.batch.events[i]{H2Event.Settings(settings)=>{_applySettings(clone(state),settings)?;},_=>{}}i+=1;}},
+            6=>{},
+            3|7=>{return Err(GrpcH2cClientError.Transport);},
+            _=>{return Err(GrpcH2cClientError.Protocol);}
+        }
+        count+=1;
+    }
+    if read(state,value=>value.connectionSendWindow)<=0||read(state,value=>value.streamSendWindow)<=0{return Err(GrpcH2cClientError.Protocol);}
+    return Ok(null);
+}
+fn _startsWithBytes(value:&u8[],prefix:&u8[]):bool{if prefix.length>value.length{return false;}let i=0;while i<prefix.length{if value[i]!=prefix[i]{return false;}i+=1;}return true;}
+fn _endsWithBytes(value:&u8[],suffix:&u8[]):bool{if suffix.length>value.length{return false;}let start=value.length-suffix.length;let i=0;while i<suffix.length{if value[start+i]!=suffix[i]{return false;}i+=1;}return true;}
+fn _validTimeoutHeader(value:&u8[]):bool{
+    if value.length<2||value.length>9{return false;}
+    let i=0;let digits=0;let amount=0;
+    while i<value.length-1{const c=int(value[i]);if c<48||c>57{return false;}if digits==0&&c==48{return false;}if amount>86400000/10{return false;}amount=amount*10+c-48;if amount>86400000{return false;}digits+=1;i+=1;}
+    const unit=value[value.length-1];return digits>0&&(unit==u8(72)||unit==u8(77)||unit==u8(83)||unit==u8(109)||unit==u8(117)||unit==u8(110));
+}
+fn _validRequest(request:&H2Request,allowTimeout:bool,secure:bool):bool{
+    const post=clone(_V_POST);let http=clone(_V_HTTP);if secure{http.push(u8(115));}
+    const methodName=clone(_P_METHOD);const schemeName=clone(_P_SCHEME);const authorityName=clone(_P_AUTHORITY);const pathName=clone(_P_PATH);
+    const contentTypeName=clone(_H_CONTENT_TYPE);const teName=clone(_H_TE);const contentTypeValue=clone(_V_CONTENT_TYPE);const teValue=clone(_V_TE);
+    const timeoutName:u8[]=[103,114,112,99,45,116,105,109,101,111,117,116];
+    const grpcPrefix=clone(_RESERVED_GRPC_PREFIX);const binarySuffix=clone(_BINARY_SUFFIX);
+    if request.streamId!=1||!_sameBytes(&request.method,&post)||!_sameBytes(&request.scheme,&http)||request.path.length==0||request.path[0]!=u8(47)||request.body.length<5||request.body.length>_MAX_BODY||request.body[0]!=u8(0){return false;}
+    if _u32(&request.body,1)!=u32(request.body.length-5){return false;}
+    let methodCount=0;let schemeCount=0;let authorityCount=0;let pathCount=0;let contentTypeCount=0;let teCount=0;let timeoutCount=0;let regularSeen=false;let i=0;
+    while i<request.headers.length{
+        const header=clone(request.headers[i]);
+        if header.name.length>0&&header.name[0]==u8(58){
+            if regularSeen{return false;}
+            if _sameBytes(&header.name,&methodName){methodCount+=1;if !_sameBytes(&header.value,&request.method){return false;}}
+            else if _sameBytes(&header.name,&schemeName){schemeCount+=1;if !_sameBytes(&header.value,&request.scheme){return false;}}
+            else if _sameBytes(&header.name,&authorityName){authorityCount+=1;if !_sameBytes(&header.value,&request.authority){return false;}}
+            else if _sameBytes(&header.name,&pathName){pathCount+=1;if !_sameBytes(&header.value,&request.path){return false;}}
+            else{return false;}
+        }else{
+            regularSeen=true;
+            if _sameBytes(&header.name,&contentTypeName){contentTypeCount+=1;if !_sameBytes(&header.value,&contentTypeValue){return false;}}
+            else if _sameBytes(&header.name,&teName){teCount+=1;if !_sameBytes(&header.value,&teValue){return false;}}
+            else if _sameBytes(&header.name,&timeoutName){timeoutCount+=1;if !allowTimeout||!_validTimeoutHeader(&header.value){return false;}}
+            else if _startsWithBytes(&header.name,&grpcPrefix)||_endsWithBytes(&header.name,&binarySuffix){return false;}
+        }
+        i+=1;
+    }
+    if methodCount!=1||schemeCount!=1||pathCount!=1||contentTypeCount!=1||teCount!=1||timeoutCount>1{return false;}
+    if request.authority.length==0{if authorityCount!=0{return false;}}else if authorityCount!=1{return false;}
+    return true;
+}
+async fn _sendRequest(loop:IoLoop,state:Shared<_ClientState>,request:H2Request,allowTimeout:bool):Result<null,GrpcH2cClientError>{
+    if !_validRequest(&request,allowTimeout,read(state,v=>v.secure)){return Err(GrpcH2cClientError.Protocol);}
+    const headers=match encodeGrpcH2cHeaderBlock(&request.headers){Ok(value)=>{value},Err(_)=>{return Err(GrpcH2cClientError.Protocol);}};
+    if headers.length>_MAX_FRAME{return Err(GrpcH2cClientError.Protocol);}
+    let headerListBytes=0;let hi=0;while hi<request.headers.length{const h=clone(request.headers[hi]);if h.name.length>2147483647-headerListBytes{return Err(GrpcH2cClientError.Protocol);}headerListBytes+=h.name.length;if h.value.length>2147483647-headerListBytes{return Err(GrpcH2cClientError.Protocol);}headerListBytes+=h.value.length;if 32>2147483647-headerListBytes{return Err(GrpcH2cClientError.Protocol);}headerListBytes+=32;hi+=1;}
+    if headerListBytes>read(state,value=>value.peerMaxHeaderList){return Err(GrpcH2cClientError.Protocol);}
+    const prefaceLimits=new H2Limits{maxFrameBytes:_MAX_FRAME,maxBufferedBytes:_MAX_FRAME+9};
+    const preface=match encodeH2ClientPreface(&prefaceLimits){Ok(value)=>{value},Err(_)=>{return Err(GrpcH2cClientError.Protocol);}};
+    (await _sendAll(clone(loop),clone(state),preface))?;
+    const settings=new H2Frame{typeId:4,flags:u8(0),streamId:0,payload:[0,1,0,0,0,0,0,2,0,0,0,0,0,4,0,0,255,255]};
+    (await _sendFrame(clone(loop),clone(state),settings))?;
+    (await _waitForSettings(clone(loop),clone(state)))?;
+    const head=new H2Frame{typeId:1,flags:u8(4),streamId:1,payload:headers};
+    (await _sendFrame(clone(loop),clone(state),head))?;
+    let offset=0;
+    while offset<request.body.length{
+        (await _waitForSendWindow(clone(loop),clone(state)))?;
+        let count=request.body.length-offset;const maxFrame=read(state,value=>value.peerMaxFrame);const connWindow=read(state,value=>value.connectionSendWindow);const streamWindow=read(state,value=>value.streamSendWindow);
+        if count>maxFrame{count=maxFrame;}if count>connWindow{count=connWindow;}if count>streamWindow{count=streamWindow;}
+        if count<=0{return Err(GrpcH2cClientError.Protocol);}
+        const last=offset+count==request.body.length;let flags=u8(0);if last{flags=u8(1);}
+        const data=new H2Frame{typeId:0,flags:flags,streamId:1,payload:request.body.slice(offset,offset+count)};
+        (await _sendFrame(clone(loop),clone(state),data))?;
+        write(state,value=>{value.connectionSendWindow-=count;value.streamSendWindow-=count;});offset+=count;
+    }
+    return Ok(null);
+}
+
+async fn _decodeHeaderBlock(state:Shared<_ClientState>,first:H2Frame,loop:IoLoop,trailerSection:bool):Result<_DecodedResponseHeaders,GrpcH2cClientError>{
+    if first.typeId!=1||first.streamId!=1||(first.flags&u8(8))!=u8(0)||(first.flags&u8(32))!=u8(0){return Err(GrpcH2cClientError.Protocol);}
+    let block=clone(first.payload);let endStream=(first.flags&u8(1))!=u8(0);let endHeaders=(first.flags&u8(4))!=u8(0);let continuations=0;
+    while !endHeaders{
+        let received=(await _takeFrame(clone(loop),clone(state)))?;
+        if received.frame.typeId!=9||received.frame.streamId!=1||(received.frame.flags&u8(8))!=u8(0){return Err(GrpcH2cClientError.Protocol);}
+        if block.length>_MAX_HEADER_BLOCK-received.frame.payload.length{return Err(GrpcH2cClientError.Protocol);}
+        block.pushAll(received.frame.payload);continuations+=1;if continuations>_MAX_CONTINUATIONS{return Err(GrpcH2cClientError.Protocol);}
+        endHeaders=(received.frame.flags&u8(4))!=u8(0);
+    }
+    let decoded=match write(state,value=>value.decoder.decodeHeaderBlock(&block)){Ok(headers)=>{headers},Err(_)=>{return Err(GrpcH2cClientError.Protocol);}};
+    if decoded.length>_MAX_HEADERS{return Err(GrpcH2cClientError.Protocol);}
+    const checkedLength=match validateGrpcH2cContentLength(&decoded,trailerSection,null){Ok(value)=>{value},Err(_)=>{return Err(GrpcH2cClientError.Protocol);}};
+    let status:int|null=null;let contentType:u8[]|null=null;let headers:H2ResponseHeader[]=[];let trailers:H2ResponseHeader[]=[];let regularSeen=false;const statusName:u8[]=[58,115,116,97,116,117,115];const contentTypeName:u8[]=[99,111,110,116,101,110,116,45,116,121,112,101];const contentLengthName:u8[]=[99,111,110,116,101,110,116,45,108,101,110,103,116,104];let i=0;
+    while i<decoded.length{
+        const header=clone(decoded[i]);if header.name.length>0&&header.name[0]==u8(58){if regularSeen||!_sameBytes(&header.name,&statusName)||status!=null{return Err(GrpcH2cClientError.Protocol);}if header.value.length!=3{return Err(GrpcH2cClientError.Protocol);}let code=0;let j=0;while j<3{let b=int(header.value[j]);if b<48||b>57{return Err(GrpcH2cClientError.Protocol);}code=code*10+b-48;j+=1;}status=code;
+        }else{
+            regularSeen=true;
+            if _sameBytes(&header.name,&contentTypeName){if contentType!=null{return Err(GrpcH2cClientError.Protocol);}contentType=clone(header.value);}
+            else if _sameBytes(&header.name,&contentLengthName){}
+            else{const entry=new H2ResponseHeader{name:clone(header.name),value:clone(header.value)};if endStream{trailers.push(entry);}else{headers.push(entry);}}
+        }
+        i+=1;
+    }
+    return Ok(new _DecodedResponseHeaders{status:clone(status),contentType:contentType,contentLength:checkedLength,headers:headers,trailers:trailers});
+}
+fn _validResponseLength(headers:&_DecodedResponseHeaders,body:&u8[]):bool{match headers.contentLength{value:int=>{return value==body.length;},null=>{return true;}}}
+async fn _readResponse(loop:IoLoop,state:Shared<_ClientState>):Result<H2Response,GrpcH2cClientError>{
+    let initial:_DecodedResponseHeaders|null=null;let trailers:H2ResponseHeader[]=[];let body:u8[]=[];let headerBytes=0;let frames=0;
+    while frames<8192{
+        const received=(await _takeFrame(clone(loop),clone(state)))?;let frame=clone(received.frame);
+        match frame.typeId{
+            1=>{
+                const decoded=(await _decodeHeaderBlock(clone(state),clone(frame),clone(loop),initial!=null))?;
+                if initial==null{
+                    match decoded.status{value:int=>{},null=>{return Err(GrpcH2cClientError.Protocol);}}
+                    if decoded.contentType==null{return Err(GrpcH2cClientError.Protocol);}
+                    if (frame.flags&u8(1))!=u8(0){if !_validResponseLength(&decoded,&body){return Err(GrpcH2cClientError.Protocol);}return _responseValue(&decoded,&body);}
+                    initial=decoded;
+                }else{
+                    if decoded.status!=null||decoded.contentType!=null||decoded.contentLength!=null||(frame.flags&u8(1))==u8(0){return Err(GrpcH2cClientError.Protocol);}
+                    trailers=clone(decoded.trailers);
+                    const first=clone(initial);
+                    if !_validResponseLength(&first,&body){return Err(GrpcH2cClientError.Protocol);}
+                    return _responseValueWithTrailers(&first,&body,&trailers);
+                }
+            },
+            0=>{if initial==null||frame.streamId!=1||(frame.flags&u8(8))!=u8(0)||(frame.flags&u8(1))!=u8(0){return Err(GrpcH2cClientError.Protocol);}if frame.payload.length>_MAX_BODY-body.length{return Err(GrpcH2cClientError.Protocol);}body.pushAll(frame.payload);},
+            8=>{_applyWindowUpdate(clone(state),&frame)?;},
+            4=>{},6=>{},
+            3=>{return Err(GrpcH2cClientError.Transport);},
+            7=>{return Err(GrpcH2cClientError.Transport);},
+            _=>{return Err(GrpcH2cClientError.Protocol);}
+        }
+        if frame.typeId==1{headerBytes+=frame.payload.length;if headerBytes>_MAX_HEADER_BLOCK*2{return Err(GrpcH2cClientError.Protocol);}}
+        frames+=1;
+    }
+    return Err(GrpcH2cClientError.Protocol);
+}
+fn _responseValue(initial:&_DecodedResponseHeaders,body:&u8[]):Result<H2Response,GrpcH2cClientError>{return _responseValueWithTrailers(initial,body,&initial.trailers);}
+fn _responseValueWithTrailers(initial:&_DecodedResponseHeaders,body:&u8[],trailers:&H2ResponseHeader[]):Result<H2Response,GrpcH2cClientError>{
+    const status=match clone(initial.status){value:int=>{value},null=>{return Err(GrpcH2cClientError.Protocol);}};
+    const contentType=match clone(initial.contentType){value:u8[]=>{value},null=>{return Err(GrpcH2cClientError.Protocol);}};
+    return Ok(new H2Response{status:status,contentType:contentType,headers:clone(initial.headers),body:clone(body),trailers:clone(trailers)});
+}
+async fn _callUnary(state:Shared<_ClientState>,loop:IoLoop,request:H2Request):Result<GrpcUnaryResult<u8[]>,GrpcH2cClientError>{
+    return await _runCall(state,loop,request,false,null);
+}
+async fn _callUnaryWithTimeout(state:Shared<_ClientState>,loop:IoLoop,request:H2Request,timeoutMs:int):Result<GrpcUnaryResult<u8[]>,GrpcH2cClientError>{
+    const encoded=match encodeGrpcTimeoutMilliseconds(timeoutMs){Ok(value)=>{value},Err(_)=>{return Err(GrpcH2cClientError.InvalidArgument);}};
+    const timeoutName:u8[]=[103,114,112,99,45,116,105,109,101,111,117,116];let existing=0;while existing<request.headers.length{const header=clone(request.headers[existing]);if _sameBytes(&header.name,&timeoutName){return Err(GrpcH2cClientError.InvalidArgument);}existing+=1;}
+    const timeoutHeader=new HpackHeader{name:timeoutName,value:encoded,neverIndexed:false};let timed=clone(request);let headers:HpackHeader[]=[];let regularSeen=false;let inserted=false;let index=0;
+    while index<timed.headers.length{const header=clone(timed.headers[index]);const pseudo=header.name.length>0&&header.name[0]==u8(58);if !pseudo&&!regularSeen{headers.push(clone(timeoutHeader));inserted=true;}headers.push(header);if !pseudo{regularSeen=true;}index+=1;}
+    if !inserted{headers.push(timeoutHeader);}timed.headers=headers;
+    return await _runCall(state,loop,timed,true,timeoutMs);
+}
+async fn _runCall(state:Shared<_ClientState>,loop:IoLoop,request:H2Request,allowTimeout:bool,timeoutMs:int|null):Result<GrpcUnaryResult<u8[]>,GrpcH2cClientError>{
+    ( _checkClient(&state) )?;
+    const claimed=write(state,value=>{if value.active||value.closed{return false;}value.active=true;return true;});if !claimed{return Err(GrpcH2cClientError.Transport);}
+    defer{write(state,value=>{value.active=false;});_closeState(clone(state),false);}
+    match timeoutMs{value:int=>{write(state,stateValue=>{stateValue.deadlineNanos=monotonicNanos()+u64(value)*u64(1000000);});},null=>{}}
+    const result=await _performUnary(clone(state),clone(loop),request,allowTimeout);
+    if read(state,value=>value.cancelled){return Err(GrpcH2cClientError.Cancelled);}
+    if allowTimeout&&_deadlineExpired(&state){const transport=read(state,value=>clone(value.transport));_trySendCancelControl(clone(transport));transport.abort();return Err(GrpcH2cClientError.DeadlineExceeded);}
+    return result;
+}
+async fn _performUnary(state:Shared<_ClientState>,loop:IoLoop,request:H2Request,allowTimeout:bool):Result<GrpcUnaryResult<u8[]>,GrpcH2cClientError>{
+    (await _sendRequest(clone(loop),clone(state),request,allowTimeout))?;
+    let response=(await _readResponse(clone(loop),clone(state)))?;
+    match decodeH2UnaryResponseTypedWithMetadata(&response){
+        Ok(result)=>{return Ok(result);},
+        Err(error)=>{match error{GrpcUnaryCallError.MalformedResponse=>{return Err(GrpcH2cClientError.MalformedResponse);},GrpcUnaryCallError.RemoteStatus(code)=>{return Err(GrpcH2cClientError.RemoteStatus(code));}}}
+    }
+    return Err(GrpcH2cClientError.Protocol);
+}

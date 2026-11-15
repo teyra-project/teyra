@@ -3,6 +3,7 @@ const vscode = require('vscode');
 const {LanguageClient, TransportKind, State} = require('vscode-languageclient/node');
 const {resolveServer} = require('./server.cjs');
 const {createWatchers, disposeWatchers} = require('./watchers.cjs');
+const {registerDebug} = require('./debug.cjs');
 let client;
 let output;
 let status;
@@ -57,7 +58,7 @@ async function activate(context) {
   output = vscode.window.createOutputChannel('Veyra', {log: true});
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 50);
   status.command = 'veyra.selectTarget';
-  context.subscriptions.push(output, status,
+  context.subscriptions.push(output, status, registerDebug(vscode),
     vscode.commands.registerCommand('veyra.restartServer', () => enqueueStart(context)),
     vscode.commands.registerCommand('veyra.showOutput', () => output.show()),
     vscode.commands.registerCommand('veyra.selectTarget', async () => {
@@ -81,7 +82,7 @@ async function activate(context) {
     vscode.workspace.onDidGrantWorkspaceTrust(() => { void enqueueStart(context).catch(() => {}); })
   );
   updateStatus();
-  await enqueueStart(context);
+  await enqueueStart(context).catch(() => {});
   return {getClient: () => client};
 }
 async function deactivate() {

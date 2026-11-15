@@ -1,0 +1,135 @@
+// A lease pins one connection and validates its generation before each operation.
+// All database calls are synchronous on the owning thread.
+@cfg(os=="macos"||os=="ios"||os=="linux") {
+import {share, write, clone} from "std/memory";
+import {monotonicNanos} from "std/time";
+import {SqlParameter,SqlValue,DbError,DbErrorKind,DbOperation,DbOutcome} from "std/db/core";
+import {SqliteConnection,SqliteRow,SqliteStep,open,close,prepare,bind,step,finalize,begin,commit,rollback} from "std/db/sqlite";
+struct _PoolSlot { db:SqliteConnection; generation:i64; active:bool; retired:bool; deadline:u64|null; }
+struct _PoolState { slots:_PoolSlot[]; closed:bool; }
+struct _Token { slot:int; generation:i64; }
+export struct SqlitePool { private state:Shared<_PoolState>; }
+export struct SqliteLease { private state:Shared<_PoolState>; private token:_Token; }
+export struct SqlitePoolLimits { maxRows:int=1024; maxCells:int=16384; maxPayloadBytes:int=1048576; }
+fn _error(kind:DbErrorKind,op:DbOperation,outcome:DbOutcome,message:string):DbError=>new DbError{kind:kind,operation:op,outcome:outcome,message:message,providerCode:null};
+fn _invalid(op:DbOperation):DbError=>_error(DbErrorKind.InvalidResourceState,op,DbOutcome.NotSubmitted,"SQLite lease is stale, released or closed");
+fn _expired(deadline:&u64|null):bool{match &deadline{value:u64=>{return monotonicNanos()>=value;},_=>{return false;}}}
+fn _deadline(op:DbOperation,outcome:DbOutcome):DbError=>_error(DbErrorKind.DeadlineExceeded,op,outcome,"SQLite lease deadline elapsed");
+fn _reset(slot:&mut _PoolSlot):Result<null,DbError>{
+    slot.active=false;slot.deadline=null;
+    match rollback(slot.db){
+        Ok(_)=>{return Ok(null);}
+        Err(error)=>{
+            if error.kind==DbErrorKind.InvalidTransactionState{return Ok(null);}
+            slot.retired=true;const ignored=close(&slot.db);return Err(error);
+        }
+    }
+}
+export fn openSqlitePool(path:&string,capacity:int):Result<SqlitePool,DbError>{
+    if capacity<1||capacity>32||path.length==0||(path==":memory:"&&capacity!=1){
+        return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Open,DbOutcome.NotSubmitted,"SQLite pool requires a path and 1..32 connections; private memory databases require one connection"));
+    }
+    let slots:_PoolSlot[]=[];
+    let i=0;
+    while i<capacity{
+        match open(path){
+            Ok(db)=>{slots.push(new _PoolSlot{db:db,generation:0,active:false,retired:false,deadline:null});}
+            Err(error)=>{let j=0;while j<slots.length{const ignored=close(&slots[j].db);j+=1;}return Err(error);}
+        }
+        i+=1;
+    }
+    return Ok(new SqlitePool{state:share(new _PoolState{slots:slots,closed:false})});
+}
+export fn tryAcquireSqliteLease(pool:&SqlitePool,deadlineNanos:u64|null):Result<SqliteLease,DbError>{
+    const reserved:Result<_Token,DbError>=write(pool.state,state=>{
+        if state.closed{return Err(_invalid(DbOperation.Open));}
+        if _expired(&deadlineNanos){return Err(_deadline(DbOperation.Open,DbOutcome.NotSubmitted));}
+        let i=0;
+        while i<state.slots.length{
+            let slot=&mut state.slots[i];
+            if slot.active&&_expired(&slot.deadline){_reset(slot)?;}
+            if !slot.active&&!slot.retired&&slot.generation<i64(9223372036854775807){
+                slot.generation+=1;slot.active=true;slot.deadline=clone(deadlineNanos);
+                return Ok(new _Token{slot:i,generation:slot.generation});
+            }
+            i+=1;
+        }
+        return Err(_error(DbErrorKind.Busy,DbOperation.Open,DbOutcome.NotSubmitted,"all SQLite pool connections are leased or retired"));
+    });
+    const token=reserved?;
+    return Ok(new SqliteLease{state:clone(pool.state),token:token});
+}
+fn _validate(state:&_PoolState,token:&_Token,op:DbOperation):Result<null,DbError>{
+    if state.closed||token.slot<0||token.slot>=state.slots.length{return Err(_invalid(op));}
+    const slot=&state.slots[token.slot];
+    if !slot.active||slot.retired||slot.generation!=token.generation{return Err(_invalid(op));}
+    return Ok(null);
+}
+export fn releaseSqliteLease(lease:&SqliteLease):Result<null,DbError>{
+    const token=clone(lease.token);
+    return write(lease.state,state=>{_validate(state,&token,DbOperation.Close)?;return _reset(state.slots[token.slot]);});
+}
+export fn closeSqlitePool(pool:&SqlitePool):Result<null,DbError>{
+    return write(pool.state,state=>{
+        state.closed=true;let first:DbError|null=null;let i=0;
+        while i<state.slots.length{
+            let slot=&mut state.slots[i];slot.active=false;
+            match close(&slot.db){Ok(_)=>{},Err(error)=>{if first==null{first=error;}}}
+            i+=1;
+        }
+        match first{error:DbError=>{return Err(error);},_=>{return Ok(null);}}
+    });
+}
+fn _control(lease:&SqliteLease,op:DbOperation):Result<null,DbError>{
+    const token=clone(lease.token);
+    return write(lease.state,state=>{
+        _validate(state,&token,op)?;
+        let slot=&mut state.slots[token.slot];
+        if op!=DbOperation.Rollback&&_expired(&slot.deadline){return Err(_deadline(op,DbOutcome.NotSubmitted));}
+        if op==DbOperation.Begin{return begin(slot.db);}
+        if op==DbOperation.Commit{return commit(slot.db);}
+        return rollback(slot.db);
+    });
+}
+export fn beginSqliteLease(lease:&SqliteLease):Result<null,DbError>=>_control(lease,DbOperation.Begin);
+export fn commitSqliteLease(lease:&SqliteLease):Result<null,DbError>=>_control(lease,DbOperation.Commit);
+export fn rollbackSqliteLease(lease:&SqliteLease):Result<null,DbError>=>_control(lease,DbOperation.Rollback);
+fn _payload(value:&SqlValue):int{
+    match &value{SqlValue.Text(text)=>{return text.length*2;},SqlValue.Bytes(bytes)=>{return bytes.length;},_=>{return 8;}}
+}
+fn _query(slot:&_PoolSlot,sql:&string,parameters:&SqlParameter[],limits:&SqlitePoolLimits):Result<SqliteRow[],DbError>{
+    if limits.maxRows<0||limits.maxRows>65536||limits.maxCells<0||limits.maxCells>1048576||limits.maxPayloadBytes<0||limits.maxPayloadBytes>16777216{
+        return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"invalid SQLite result bounds"));
+    }
+    if _expired(&slot.deadline){return Err(_deadline(DbOperation.Execute,DbOutcome.NotSubmitted));}
+    const stmt=prepare(&slot.db,sql)?;
+    defer {const ignored=finalize(&stmt);}
+    bind(&stmt,parameters)?;
+    let rows:SqliteRow[]=[];let cells=0;let bytes=0;let submitted=false;
+    while true{
+        if _expired(&slot.deadline){
+            if submitted{return Err(_deadline(DbOperation.Execute,DbOutcome.Unknown));}
+            return Err(_deadline(DbOperation.Execute,DbOutcome.NotSubmitted));
+        }
+        submitted=true;
+        match step(&stmt)?{
+            SqliteStep.Done=>{return Ok(rows);}
+            SqliteStep.Row(row)=>{
+                if rows.length>=limits.maxRows||row.values.length>limits.maxCells-cells{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Execute,DbOutcome.Unknown,"SQLite result exceeds row or cell limit"));}
+                cells+=row.values.length;let i=0;
+                while i<row.values.length{
+                    const size=_payload(&row.values[i]);
+                    if size>limits.maxPayloadBytes-bytes{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Execute,DbOutcome.Unknown,"SQLite result exceeds payload limit"));}
+                    bytes+=size;i+=1;
+                }
+                rows.push(row);
+            }
+        }
+    }
+    return Err(_invalid(DbOperation.Execute));
+}
+export fn querySqliteLease(lease:&SqliteLease,sql:&string,parameters:&SqlParameter[],limits:&SqlitePoolLimits):Result<SqliteRow[],DbError>{
+    const token=clone(lease.token);
+    return write(lease.state,state=>{_validate(state,&token,DbOperation.Execute)?;return _query(&state.slots[token.slot],sql,parameters,limits);});
+}
+}

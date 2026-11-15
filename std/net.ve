@@ -1,15 +1,54 @@
-// HTTP/1.1 client over TCP, written in Veyra. Socket calls go to the platform
-// C library through native imports. Reads and writes never block
-// (MSG_DONTWAIT): a socket that is not ready parks its task on a short timer
-// and retries, because the scheduler has no descriptor wait. Connecting and
-// host name resolution block the calling thread; connect is bounded by a
-// timeout. HTTPS uses an explicit OpenSSL 3 path; every request uses its own connection.
+// HTTP/1.1 client over native sockets. POSIX connect/read/write and OpenSSL
+// WANT_READ/WANT_WRITE use the kernel idle reactor. GNU Linux DNS uses its
+// asynchronous resolver. macOS DNS and Windows connect retain their legacy
+// adapters; Windows read/write retain bounded timer retry. Each request owns
+// its connection and cancels owned child operations before releasing it.
 import {Pointer, fromAddress, nullPointer, utf8 as packedUtf8, bytes as packedBytes, free, readBytes} from "std/ffi";
-import {sleep, Future} from "std/tasks";
-import {clone, replace} from "std/memory";
+import {sleep, Future, ownFuture, currentTask, Task} from "std/tasks";
+import {clone, replace, share, write} from "std/memory";
 import {loadI32, loadU64, loadU16, storeI32, storeU64, storeU16, offset, fill, allocate} from "std/raw";
 import {fromUtf8, fromUtf8Lossy, utf8, toLowerCase, trim, indexOf, slice, split, startsWith, codeUnitAt, toString, TextBuilder} from "std/text";
 import {monotonicNanos} from "std/time";
+@cfg(os=="macos"||os=="linux") {
+    import {waitReadable,waitWritable,IoEvents,IoStatus,IoWaitHandle,IoLoopError} from "std/io_loop";
+    fn _socketRegistration(socket:int,writable:bool,timeoutMs:int):Result<IoWaitHandle,IoLoopError>{
+        if writable{return waitWritable(socket,timeoutMs);}return waitReadable(socket,timeoutMs);
+    }
+    fn _ioResult(events:&IoEvents):Result<null,string>{
+        if events.status==IoStatus.TimedOut{return Err("socket operation timed out");}
+        if events.status==IoStatus.Closed{return Err("socket readiness service is closed");}
+        if events.invalid||events.error{return Err("socket readiness failed");}
+        return Ok(null);
+    }
+    fn _waitSocket(socket:int,writable:bool,timeoutMs:int,retryDelay:int):Future<Result<null,string>>{
+        const registration=_socketRegistration(socket,writable,timeoutMs);
+        const handle=match registration{Ok(value)=>value,Err(_)=>{return Future.ready(Err("cannot register socket readiness"));}};
+        let remove:fn():void=()=>{};
+        match currentTask(){parent:Task=>{
+            const owned=clone(handle);remove=parent.onFinish(()=>{owned.cancel();});
+            if !parent.pending(){handle.cancel();}
+        },null=>{}}
+        const result=handle.future().mapOwned(_ioResult);
+        match result.task(){task:Task=>{task.onFinish(()=>{handle.cancel();remove();});},null=>{handle.cancel();remove();}}
+        return ownFuture(result);
+    }
+} else {
+    async fn _waitSocket(socket:_Socket,writable:bool,timeoutMs:int,retryDelay:int):Result<null,string>{await sleep(retryDelay);return Ok(null);}
+}
+@cfg(os=="linux"&&(arch=="aarch64"||arch=="x86_64")) {
+    import {resolve as _resolveAsync} from "std/net/dns";
+    async fn _addressesAsync(host:string,port:int):Result<_Address[],string>{
+        if toLowerCase(host)=="localhost"||_ipv4(host)!=null||_ipv6(host)!=null{return _addresses(host,port);}
+        if !_hostName(host){return Err("invalid host name: "+host);}
+        const resolved=match await ownFuture(_resolveAsync(host,port,10000)){Ok(value)=>value,Err(_)=>{return Err("cannot resolve host "+host);}};
+        let result:_Address[]=[];let i=0;while i<resolved.length{
+            result.push(new _Address{family:resolved[i].family,bytes:clone<u8[]>(resolved[i].socketAddress)});i+=1;
+        }
+        return Ok(result);
+    }
+} else {
+    async fn _addressesAsync(host:string,port:int):Result<_Address[],string>{return _addresses(host,port);}
+}
 
 @cfg(os == "linux" && (arch == "x86_64" || arch == "aarch64")) {
     import native fn _tlsClientMethod():Pointer from "libssl.so.3" as "TLS_client_method";
@@ -31,6 +70,12 @@ import {monotonicNanos} from "std/time";
     import native fn _tlsShutdown(session:Pointer):int from "libssl.so.3" as "SSL_shutdown";
     import native fn _tlsSocketNonblocking(fd:int,mode:int):int from "libcrypto.so.3" as "BIO_socket_nbio";
     import native fn _tlsErrorClear():void from "libcrypto.so.3" as "ERR_clear_error";
+    import native fn _signalEmpty(set:Pointer):int from "c" as "sigemptyset";
+    import native fn _signalAdd(set:Pointer,signal:int):int from "c" as "sigaddset";
+    import native fn _signalMember(set:Pointer,signal:int):int from "c" as "sigismember";
+    import native fn _signalPending(set:Pointer):int from "c" as "sigpending";
+    import native fn _signalMask(how:int,set:Pointer,previous:Pointer):int from "c" as "pthread_sigmask";
+    import native fn _signalWait(set:Pointer,info:Pointer,timeout:Pointer):int from "c" as "sigtimedwait";
 }
 
 import native fn _allocate(size:u64):Pointer from "c" as "malloc";
@@ -201,6 +246,48 @@ fn _connectTo(target:&_Target):Result<_Socket,string>{
     let i=0;
     while i<addresses.length{const socket=unsafe _openAddress(addresses[i]);if _socketValid(socket){return Ok(socket);}i+=1;}
     return Err("cannot connect to "+target.authority);
+}
+@cfg(os=="macos"||os=="linux") {
+    struct _Connecting {socket:int;pending:bool;}
+    import native fn _getFlags(fd:int,command:int):int from "c" as "fcntl";
+    import native fn _putFlags(fd:int,command:int,... flags:int):int from "c" as "fcntl";
+    import native fn _socketOption(fd:int,level:int,name:int,value:&mut int,size:&mut u32):int from "c" as "getsockopt";
+    @cfg(os=="macos") {
+        fn _nonblocking():int=>4;fn _inProgress():int=>36;fn _socketLevel():int=>65535;fn _socketError():int=>4103;
+    } else {
+        fn _nonblocking():int=>2048;fn _inProgress():int=>115;fn _socketLevel():int=>1;fn _socketError():int=>4;
+    }
+    unsafe fn _beginAddress(address:&_Address):_Connecting {
+        const socket=_socket(address.family,1,6);
+        if socket<0{return new _Connecting{socket:-1,pending:false};}
+        _configure(socket);const flags=_getFlags(socket,3);
+        if flags<0||_putFlags(socket,4,flags|_nonblocking())!=0{_close(socket);return new _Connecting{socket:-1,pending:false};}
+        const native=_pack(address.bytes);const status=_connect(socket,fromAddress(native),u32(address.bytes.length));
+        const error=_errno();_free(native);
+        if status==0{return new _Connecting{socket:socket,pending:false};}
+        if error==_inProgress()||error==4||error==_wouldBlock(){return new _Connecting{socket:socket,pending:true};}
+        _close(socket);return new _Connecting{socket:-1,pending:false};
+    }
+    fn _releaseConnecting(owner:&Shared<int>){const socket=write(owner,value=>replace(value,-1));if socket>=0{_closeSocket(socket);}}
+    async fn _connectToAsync(target:_Target):Result<_Socket,string>{
+        const addresses=(await ownFuture(_addressesAsync(target.host,target.port)))?;
+        const deadline=monotonicNanos()+10000000000;let i=0;
+        while i<addresses.length {
+            const started=unsafe _beginAddress(addresses[i]);i+=1;if started.socket<0{continue;}
+            const descriptor=started.socket;const owner=share(descriptor);defer {_releaseConnecting(owner);}
+            if started.pending {
+                const now=monotonicNanos();if now>=deadline{return Err("connection timed out");}
+                const remaining=int((deadline-now+999999)/1000000);
+                match await _waitSocket(started.socket,true,remaining,1){Err(_)=>{continue;},Ok(_)=>{}}
+                let error=0;let size=u32(4);
+                if unsafe _socketOption(started.socket,_socketLevel(),_socketError(),error,size)!=0||size!=4||error!=0{continue;}
+            }
+            write(owner,value=>{value=-1;});return Ok(started.socket);
+        }
+        return Err("cannot connect to "+target.authority);
+    }
+} else {
+    async fn _connectToAsync(target:_Target):Result<_Socket,string>{return _connectTo(target);}
 }
 fn _retry(code:int):bool=>code==_wouldBlock()||code==4;
 
@@ -586,18 +673,18 @@ async fn _sendAll(socket:_Socket,payload:u8[]):Result<null,string>{
     while sent<payload.length{
         const result=unsafe _sendSome(socket,native+u64(sent),payload.length-sent);
         const count=result?;
-        if count>0{sent+=count;delay=1;}else{await sleep(delay);delay=_delay(delay);}
+        if count>0{sent+=count;delay=1;}else{(await _waitSocket(socket,true,-1,delay))?;delay=_delay(delay);}
     }
     return Ok(null);
 }
 async fn _fetch(request:Request):Result<Response,string>{
     const target=_target(request.url)?;
     const payload=_payload(request,target)?;
-    const socket=_connectTo(target)?;
+    const socket=(await ownFuture(_connectToAsync(clone<_Target>(target))))?;
     defer _closeSocket(socket);
     const buffer=_buffer()?;
     defer _free(buffer);
-    const sent=await _sendAll(socket,payload);
+    const sent=await ownFuture(_sendAll(socket,payload));
     sent?;
     let parser=_Parser.make(request.method=="HEAD");let text=TextBuilder.make();let delay=1;
     while true{
@@ -609,7 +696,7 @@ async fn _fetch(request:Request):Result<Response,string>{
         if text.length()>33554432{return Err("response body is too large");}
         parser.compact();
         if done{break;}
-        if count==0{await sleep(delay);delay=_delay(delay);}else{delay=1;}
+        if count==0{(await _waitSocket(socket,false,-1,delay))?;delay=_delay(delay);}else{delay=1;}
     }
     if parser.body.length>0{return Err("response body is not valid UTF-8");}
     return Ok(new Response{status:parser.status,headers:replace(parser.headers,[]),body:text.finish()});
@@ -624,16 +711,51 @@ async fn _fetch(request:Request):Result<Response,string>{
     const _SSL_ERROR_WANT_WRITE=3;
     const _SSL_ERROR_ZERO_RETURN=6;
     struct _Tls {context:Pointer;session:Pointer;}
+    struct _TlsSignal {address:u64;pending:bool;}
+    struct _TlsStep {status:int;error:int;amount:u64;}
+    fn _tlsSignalEnter():Result<_TlsSignal,string>{
+        // GNU libc LP64 sigset_t128, saved mask128, pending128, timespec16.
+        const p=unsafe allocate(400);const address=p.address();
+        if p.isNull(){return Err("cannot allocate TLS signal guard");}
+        unsafe fill(p,u8(0),400);
+        if unsafe _signalEmpty(unsafe fromAddress(address))!=0||unsafe _signalAdd(unsafe fromAddress(address),13)!=0{
+            _free(address);return Err("cannot prepare TLS signal guard");
+        }
+        if unsafe _signalMask(0,unsafe fromAddress(address),unsafe fromAddress(address+128))!=0{
+            _free(address);return Err("cannot block TLS SIGPIPE on this thread");
+        }
+        if unsafe _signalPending(unsafe fromAddress(address+256))!=0{
+            unsafe _signalMask(2,unsafe fromAddress(address+128),nullPointer());_free(address);return Err("cannot inspect pending TLS signals");
+        }
+        return Ok(new _TlsSignal{address:address,pending:unsafe _signalMember(unsafe fromAddress(address+256),13)==1});
+    }
+    fn _tlsSignalLeave(guard:&_TlsSignal){
+        const address=guard.address;
+        if !guard.pending&&unsafe _signalPending(unsafe fromAddress(address+256))==0&&unsafe _signalMember(unsafe fromAddress(address+256),13)==1{
+            // Consume only a newly generated SIGPIPE. Preserve a signal that
+            // was already pending before this synchronous OpenSSL operation.
+            let result=unsafe _signalWait(unsafe fromAddress(address),nullPointer(),unsafe fromAddress(address+384));
+            while result<0&&unsafe _errno()==4{result=unsafe _signalWait(unsafe fromAddress(address),nullPointer(),unsafe fromAddress(address+384));}
+        }
+        unsafe _signalMask(2,unsafe fromAddress(address+128),nullPointer());_free(address);
+    }
+    fn _tlsStep(kind:int,session:u64,buffer:u64,size:u64):Result<_TlsStep,string>{
+        const guard=_tlsSignalEnter()?;defer {_tlsSignalLeave(guard);}
+        let amount=u64(0);let status=0;unsafe _tlsErrorClear();
+        if kind==0{status=unsafe _tlsConnect(unsafe fromAddress(session));}
+        else if kind==1{status=unsafe _tlsWrite(unsafe fromAddress(session),unsafe fromAddress(buffer),size,amount);}
+        else if kind==2{status=unsafe _tlsRead(unsafe fromAddress(session),unsafe fromAddress(buffer),size,amount);}
+        else{status=unsafe _tlsShutdown(unsafe fromAddress(session));}
+        let error=0;if status!=1{error=unsafe _tlsGetError(unsafe fromAddress(session),status);}
+        return Ok(new _TlsStep{status:status,error:error,amount:amount});
+    }
 
     fn _tlsDeadline():u64=>monotonicNanos()+30000000000;
-    fn _tlsTimedOut(deadline:u64):bool=>monotonicNanos()>=deadline;
-    async fn _tlsWait(deadline:u64,delay:int):Result<null,string>{
-        if _tlsTimedOut(deadline){return Err("HTTPS operation timed out");}
-        await sleep(delay);
-        if _tlsTimedOut(deadline){return Err("HTTPS operation timed out");}
-        return Ok(null);
+    async fn _tlsWait(socket:int,writable:bool,deadline:u64):Result<null,string>{
+        const now=monotonicNanos();if now>=deadline{return Err("HTTPS operation timed out");}
+        const remaining=int((deadline-now+999999)/1000000);
+        return await _waitSocket(socket,writable,remaining,1);
     }
-    fn _tlsBackoff(delay:int):int=>_delay(delay);
     fn _tlsCreateError(contextAddress:u64,sessionAddress:u64,hostAddress:u64,message:string):Result<_Tls,string>{
         if hostAddress!=0{unsafe free(unsafe fromAddress(hostAddress));}
         if sessionAddress!=0{unsafe _tlsFree(unsafe fromAddress(sessionAddress));}
@@ -670,61 +792,61 @@ async fn _fetch(request:Request):Result<Response,string>{
     }
     unsafe fn _tlsDestroy(tls:&_Tls){
         const sessionAddress=tls.session.address();const contextAddress=tls.context.address();
-        _tlsErrorClear();const shutdown=_tlsShutdown(fromAddress(sessionAddress));
+        const shutdown=_tlsStep(3,sessionAddress,0,0);
         // One nonblocking close_notify attempt; never wait during cancellation.
         _tlsFree(fromAddress(sessionAddress));_tlsCtxFree(fromAddress(contextAddress));
     }
     fn _tlsDestroySafe(tls:&_Tls){unsafe _tlsDestroy(tls);}
-    async fn _tlsHandshake(sessionAddress:u64,deadline:u64):Result<null,string>{
-        let delay=1;
+    async fn _tlsHandshake(sessionAddress:u64,socket:int,deadline:u64):Result<null,string>{
         while true{
-            unsafe _tlsErrorClear();const status=unsafe _tlsConnect(unsafe fromAddress(sessionAddress));
-            if status==1{if unsafe _tlsVerifyResult(unsafe fromAddress(sessionAddress))!=0{return Err("TLS peer certificate verification failed");}return Ok(null);}
-            const error=unsafe _tlsGetError(unsafe fromAddress(sessionAddress),status);
+            const step=_tlsStep(0,sessionAddress,0,0)?;
+            if step.status==1{if unsafe _tlsVerifyResult(unsafe fromAddress(sessionAddress))!=0{return Err("TLS peer certificate verification failed");}return Ok(null);}
+            const error=step.error;
             if error!=_SSL_ERROR_WANT_READ&&error!=_SSL_ERROR_WANT_WRITE{return Err("TLS handshake or certificate verification failed");}
-            (await _tlsWait(deadline,delay))?;delay=_tlsBackoff(delay);
+            (await ownFuture(_tlsWait(socket,error==_SSL_ERROR_WANT_WRITE,deadline)))?;
         }
     }
-    async fn _tlsWriteAll(sessionAddress:u64,bytes:u8[],deadline:u64):Result<null,string>{
-        const native=_pack(bytes);defer _free(native);let sent=0;let delay=1;
+    async fn _tlsWriteAll(sessionAddress:u64,socket:int,bytes:u8[],deadline:u64):Result<null,string>{
+        const native=_pack(bytes);defer _free(native);let sent=0;
         while sent<bytes.length{
-            let written:u64=0;unsafe _tlsErrorClear();
-            const status=unsafe _tlsWrite(unsafe fromAddress(sessionAddress),unsafe fromAddress(native+u64(sent)),u64(bytes.length-sent),written);
-            if status==1{
+            const step=_tlsStep(1,sessionAddress,native+u64(sent),u64(bytes.length-sent))?;const written=step.amount;
+            if step.status==1{
                 if written==0{return Err("TLS write made no progress");}
-                sent+=int(written);delay=1;continue;
+                if written>u64(bytes.length-sent){return Err("TLS write reported an invalid byte count");}
+                sent+=int(written);continue;
             }
-            const error=unsafe _tlsGetError(unsafe fromAddress(sessionAddress),status);
+            const error=step.error;
             if error!=_SSL_ERROR_WANT_READ&&error!=_SSL_ERROR_WANT_WRITE{return Err("TLS request write failed");}
-            (await _tlsWait(deadline,delay))?;delay=_tlsBackoff(delay);
+            (await ownFuture(_tlsWait(socket,error==_SSL_ERROR_WANT_WRITE,deadline)))?;
         }
         return Ok(null);
     }
-    // Returns bytes read, 0 when OpenSSL wants readiness, and -1 for close_notify.
-    unsafe fn _tlsReadSome(sessionAddress:u64,buffer:u64,capacity:int,into:&mut u8[]):Result<int,string>{
-        let received:u64=0;_tlsErrorClear();
-        const status=_tlsRead(fromAddress(sessionAddress),fromAddress(buffer),u64(capacity),received);
-        if status==1{
-            if received==0{return Ok(0);}
-            into.pushAll(readBytes(fromAddress(buffer),int(received))?);return Ok(int(received));
+    struct _TlsRead {count:int;writable:bool;}
+    // Preserve WANT_WRITE: SSL_read may need to write handshake/key data.
+    unsafe fn _tlsReadSome(sessionAddress:u64,buffer:u64,capacity:int,into:&mut u8[]):Result<_TlsRead,string>{
+        const step=_tlsStep(2,sessionAddress,buffer,u64(capacity))?;const received=step.amount;
+        if step.status==1{
+            if received>u64(capacity){return Err("TLS read reported an invalid byte count");}
+            if received>0{into.pushAll(readBytes(fromAddress(buffer),int(received))?);}
+            return Ok(new _TlsRead{count:int(received),writable:false});
         }
-        const error=_tlsGetError(fromAddress(sessionAddress),status);
-        if error==_SSL_ERROR_ZERO_RETURN{return Ok(-1);}
-        if error==_SSL_ERROR_WANT_READ||error==_SSL_ERROR_WANT_WRITE{return Ok(0);}
+        const error=step.error;
+        if error==_SSL_ERROR_ZERO_RETURN{return Ok(new _TlsRead{count:-1,writable:false});}
+        if error==_SSL_ERROR_WANT_READ||error==_SSL_ERROR_WANT_WRITE{return Ok(new _TlsRead{count:0,writable:error==_SSL_ERROR_WANT_WRITE});}
         return Err("TLS read failed or peer closed without close_notify");
     }
     async fn _fetchHttps(request:Request):Result<Response,string>{
         const target=_httpsTarget(request.url)?;const payload=_payload(request,target)?;
         if _ipv4(target.host)!=null||_ipv6(target.host)!=null{return Err("HTTPS certificate validation requires a DNS hostname");}
-        const socket=_connectTo(target)?;defer _closeSocket(socket);
+        const socket=(await ownFuture(_connectToAsync(clone<_Target>(target))))?;defer _closeSocket(socket);
         const tls=_tlsCreate(socket,target)?;defer _tlsDestroySafe(tls);
         const sessionAddress=tls.session.address();const deadline=_tlsDeadline();
-        (await _tlsHandshake(sessionAddress,deadline))?;(await _tlsWriteAll(sessionAddress,payload,deadline))?;
+        (await ownFuture(_tlsHandshake(sessionAddress,socket,deadline)))?;(await ownFuture(_tlsWriteAll(sessionAddress,socket,payload,deadline)))?;
         const buffer=_buffer()?;defer _free(buffer);
-        let parser=_Parser.make(request.method=="HEAD");let text=TextBuilder.make();let delay=1;let tlsClosed=false;
+        let parser=_Parser.make(request.method=="HEAD");let text=TextBuilder.make();let tlsClosed=false;
         while true{
-            const count=unsafe _tlsReadSome(sessionAddress,buffer,65536,parser.input)?;
-            if count==0{(await _tlsWait(deadline,delay))?;delay=_tlsBackoff(delay);}else{delay=1;}
+            const reading=unsafe _tlsReadSome(sessionAddress,buffer,65536,parser.input)?;const count=reading.count;
+            if count==0{(await ownFuture(_tlsWait(socket,reading.writable,deadline)))?;}
             if count<0{tlsClosed=true;parser.closed()?;}
             const done=parser.feed()?;_decode(parser.body,text)?;
             if text.length()>33554432{return Err("response body is too large");}
@@ -733,10 +855,10 @@ async fn _fetch(request:Request):Result<Response,string>{
         // A length-framed response is still required to end with TLS close_notify.
         // Reject any plaintext bytes after the framed response.
         while !tlsClosed{
-            const count=unsafe _tlsReadSome(sessionAddress,buffer,65536,parser.input)?;
+            const reading=unsafe _tlsReadSome(sessionAddress,buffer,65536,parser.input)?;const count=reading.count;
             if count<0{tlsClosed=true;}
             else if count>0{return Err("TLS peer sent bytes after the HTTP response");}
-            else{(await _tlsWait(deadline,delay))?;delay=_tlsBackoff(delay);}
+            else{(await ownFuture(_tlsWait(socket,reading.writable,deadline)))?;}
         }
         if parser.body.length>0{return Err("response body is not valid UTF-8");}
         return Ok(new Response{status:parser.status,headers:replace(parser.headers,[]),body:text.finish()});
@@ -745,16 +867,16 @@ async fn _fetch(request:Request):Result<Response,string>{
         const target=_httpsTarget(request.url)?;let stream=request;
         if _ipv4(target.host)!=null||_ipv6(target.host)!=null{return Err("HTTPS certificate validation requires a DNS hostname");}
         stream.headers.push(new Header{name:"Accept",value:"text/event-stream"});stream.headers.push(new Header{name:"Cache-Control",value:"no-cache"});
-        const payload=_payload(stream,target)?;const socket=_connectTo(target)?;defer _closeSocket(socket);
+        const payload=_payload(stream,target)?;const socket=(await ownFuture(_connectToAsync(clone<_Target>(target))))?;defer _closeSocket(socket);
         const tls=_tlsCreate(socket,target)?;defer _tlsDestroySafe(tls);
         const sessionAddress=tls.session.address();let deadline=_tlsDeadline();
-        (await _tlsHandshake(sessionAddress,deadline))?;(await _tlsWriteAll(sessionAddress,payload,deadline))?;
+        (await ownFuture(_tlsHandshake(sessionAddress,socket,deadline)))?;(await ownFuture(_tlsWriteAll(sessionAddress,socket,payload,deadline)))?;
         const buffer=_buffer()?;defer _free(buffer);
-        let parser=_Parser.make(false);let events=_Events.make();let checked=false;let delay=1;let tlsClosed=false;
+        let parser=_Parser.make(false);let events=_Events.make();let checked=false;let tlsClosed=false;
         while true{
             deadline=_tlsDeadline();
-            const count=unsafe _tlsReadSome(sessionAddress,buffer,65536,parser.input)?;
-            if count==0{(await _tlsWait(deadline,delay))?;delay=_tlsBackoff(delay);}else{delay=1;}
+            const reading=unsafe _tlsReadSome(sessionAddress,buffer,65536,parser.input)?;const count=reading.count;
+            if count==0{(await ownFuture(_tlsWait(socket,reading.writable,deadline)))?;}
             if count<0{tlsClosed=true;parser.closed()?;}
             const done=parser.feed()?;
             if !checked&&parser.status!=0{
@@ -765,10 +887,10 @@ async fn _fetch(request:Request):Result<Response,string>{
             events.feed(parser.body,onEvent)?;parser.compact();
             if done{
                 while !tlsClosed{
-                    deadline=_tlsDeadline();const extra=unsafe _tlsReadSome(sessionAddress,buffer,65536,parser.input)?;
+                    deadline=_tlsDeadline();const extraRead=unsafe _tlsReadSome(sessionAddress,buffer,65536,parser.input)?;const extra=extraRead.count;
                     if extra<0{tlsClosed=true;}
                     else if extra>0{return Err("TLS peer sent bytes after the event stream response");}
-                    else{(await _tlsWait(deadline,delay))?;delay=_tlsBackoff(delay);}
+                    else{(await ownFuture(_tlsWait(socket,extraRead.writable,deadline)))?;}
                 }
                 return Ok(null);
             }
@@ -824,11 +946,11 @@ async fn _events(request:Request,onEvent:fn(&ServerEvent):void):Result<null,stri
     stream.headers.push(new Header{name:"Accept",value:"text/event-stream"});
     stream.headers.push(new Header{name:"Cache-Control",value:"no-cache"});
     const payload=_payload(stream,target)?;
-    const socket=_connectTo(target)?;
+    const socket=(await ownFuture(_connectToAsync(clone<_Target>(target))))?;
     defer _closeSocket(socket);
     const buffer=_buffer()?;
     defer _free(buffer);
-    const sent=await _sendAll(socket,payload);
+    const sent=await ownFuture(_sendAll(socket,payload));
     sent?;
     let parser=_Parser.make(false);let events=_Events.make();let delay=1;let checked=false;
     while true{
@@ -846,7 +968,7 @@ async fn _events(request:Request,onEvent:fn(&ServerEvent):void):Result<null,stri
         events.feed(parser.body,onEvent)?;
         parser.compact();
         if done{return Ok(null);}
-        if count==0{await sleep(delay);delay=_delay(delay);}else{delay=1;}
+        if count==0{(await _waitSocket(socket,false,-1,delay))?;delay=_delay(delay);}else{delay=1;}
     }
     return Ok(null);
 }

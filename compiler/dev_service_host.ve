@@ -1,0 +1,337 @@
+import {Invocation} from "./cli_args";
+
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+import {canonicalize,createDirectory,kind,removeFile,FileKind} from "std/fs";
+import {AtomicWriteMode,writeBytesAtomic} from "std/fs/atomic";
+import {join,parent} from "std/path";
+import {seed} from "std/hash";
+import {toString} from "std/text";
+import {eprint} from "std/io";
+import {monotonicNanos} from "std/time";
+import {clone,replace} from "std/memory";
+import {GenerationIdentity} from "std/dev/generation";
+import {GenerationCommand,GenerationStatus} from "std/dev/generation_protocol";
+import {DevStateSnapshot,encodeDevState,decodeDevState} from "std/dev/state_wire";
+import {hostTarget} from "./target";
+import {hostExecutable} from "./host_executable";
+import {buildSourceTargetKey,BuildSourceReport,materializeBuildSourceInputs} from "./build_source_report";
+import {ProjectSourceSnapshot} from "./project_source_snapshot";
+import {reserveDevServiceDirectory,releaseDevDirectory} from "./build_manager";
+import {readSourceFile} from "./source_file";
+import {externalStandardSourcePaths} from "./standard_source_input";
+import {WatchSnapshot,snapshot,differs} from "./dev_watch";
+import {waitMillis} from "./platform_io";
+import {GenerationProcess,startGenerationProcess} from "./dev_service_process";
+import {buildDevWorker} from "./dev_service_build";
+
+struct Worker {
+    process: GenerationProcess;
+    directory: string;
+    pid: int = 0;
+    active: bool = false;
+}
+
+struct ServiceSession {
+    compiler: string;
+    directory: string;
+    targetKey: string;
+    worker: Worker|null = null;
+    generation: u64 = 0;
+    retainArtifacts: bool = false;
+}
+
+enum Revision { Applied(ProjectSourceSnapshot[]), Rejected(string) }
+
+fn controlDeadline(): u64 => monotonicNanos() + u64(7000000000);
+
+fn appendHex(output: &mut string, value: u64) {
+    const alphabet = "0123456789abcdef";
+    for (let i = 15; i >= 0; i -= 1) {
+        const digit = int(value >> u64(i * 4) & u64(15));
+        output += alphabet.slice(digit, digit + 1);
+    }
+}
+
+fn identity(generation: u64): GenerationIdentity {
+    const key = seed();
+    let nonce = "";
+    appendHex(nonce, key.k0);
+    appendHex(nonce, key.k1);
+    return new GenerationIdentity { generation: toString(generation), nonce: nonce };
+}
+
+fn command(worker: &mut Worker, request: GenerationCommand, state: string|null): Result<null,string> {
+    const reply = worker.process.request(request, state, controlDeadline())?;
+    if reply.status == GenerationStatus.Error {
+        match &reply.error {
+            error: string => { return Err(error); },
+            null => { return Err("generation operation failed without a diagnostic"); }
+        }
+    }
+    return Ok(null);
+}
+
+fn quiesce(worker: &mut Worker, path: &string): Result<u8[],string> {
+    if kind(path)? != null { return Err("generation snapshot output is already occupied"); }
+    command(worker, GenerationCommand.Quiesce, path)?;
+    worker.active = false;
+    let source = readSourceFile(path, 33554432, "generation snapshot exceeds 32 MiB")?;
+    decodeDevState(source.bytes)?;
+    return Ok(replace(source.bytes, []));
+}
+
+fn collectWorker(worker: &mut Worker, retainArtifacts: &mut bool): Result<null,string> {
+    match worker.process.stop() {
+        Ok(_) => {},
+        Err(error) => { retainArtifacts = true; return Err(error); }
+    }
+    releaseDevDirectory(worker.directory)?;
+    return Ok(null);
+}
+
+fn retireWorker(worker: &mut Worker, retainArtifacts: &mut bool): Result<null,string> {
+    const retired = worker.process.retire(controlDeadline());
+    collectWorker(worker, retainArtifacts)?;
+    return retired;
+}
+
+fn drainWorker(worker: &(Worker|null)): Result<null,string> {
+    match &worker {
+        value: Worker => { return value.process.drainActive(); },
+        null => { return Ok(null); }
+    }
+}
+
+fn buildCandidate(session: &mut ServiceSession, invocation: &Invocation, entry: &string, directory: &string): Result<BuildSourceReport,string> {
+    const active = clone(session.worker);
+    const progress = () => drainWorker(active);
+    return buildDevWorker(session.compiler, entry, directory, session.targetKey, invocation, progress, session.retainArtifacts);
+}
+
+fn clearSnapshot(path: &string): Result<null,string> {
+    match kind(path)? {
+        null => {},
+        FileKind.File => { removeFile(path)?; },
+        _ => { return Err("invalid generation snapshot entry"); }
+    }
+    return Ok(null);
+}
+
+fn stageState(session: &mut ServiceSession, snapshotPath: &string, inputPath: &string): Result<null,string> {
+    const bytes = match &mut session.worker {
+        old: Worker => quiesce(old, snapshotPath)?,
+        null => encodeDevState(new DevStateSnapshot { entries: [] })?,
+    };
+    writeBytesAtomic(inputPath, bytes, AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+
+fn activate(worker: &mut Worker, report: &BuildSourceReport, input: &string): Result<ProjectSourceSnapshot[],string> {
+    command(worker, GenerationCommand.Prepare, input)?;
+    const sources = materializeBuildSourceInputs(report)?;
+    command(worker, GenerationCommand.Activate, null)?;
+    worker.active = true;
+    return Ok(sources);
+}
+
+fn rollback(session: &mut ServiceSession, reason: &string): Result<Revision,string> {
+    match &mut session.worker {
+        old: Worker => {
+            command(old, GenerationCommand.Resume, null)?;
+            old.active = true;
+            eprint("dev: service candidate rejected, resumed pid " + toString(old.pid) + "\n" + reason);
+        },
+        null => { eprint("dev: service candidate rejected\n" + reason); }
+    }
+    return Ok(Revision.Rejected(reason));
+}
+
+fn rejectCandidate(session: &mut ServiceSession, directory: &string, input: &string, snapshotPath: &string,
+    error: &string): Result<Revision,string> {
+    releaseDevDirectory(directory)?;
+    clearSnapshot(input)?;
+    clearSnapshot(snapshotPath)?;
+    return rollback(session, error);
+}
+
+fn handoff(session: &mut ServiceSession, report: &BuildSourceReport, directory: &string): Result<Revision,string> {
+    const snapshotPath = join(session.directory, "handoff.bin")?;
+    const inputPath = join(session.directory, "candidate.bin")?;
+    match stageState(session, snapshotPath, inputPath) {
+        Ok(_) => {},
+        Err(error) => {
+            match &session.worker {
+                old: Worker => { if old.active { return Err(error); } },
+                null => {}
+            }
+            return rejectCandidate(session, directory, inputPath, snapshotPath, error);
+        }
+    }
+    let candidate = match startGenerationProcess(report.program, session.directory, identity(session.generation)) {
+        Ok(process) => new Worker { process: process, directory: directory },
+        Err(error) => { return rejectCandidate(session, directory, inputPath, snapshotPath, error); }
+    };
+    match candidate.process.pid() {
+        Ok(value) => { candidate.pid = value; },
+        Err(error) => {
+            collectWorker(candidate, session.retainArtifacts)?;
+            clearSnapshot(inputPath)?;
+            clearSnapshot(snapshotPath)?;
+            return rollback(session, error);
+        }
+    }
+    candidate.process.forwardStderr();
+    match activate(candidate, report, inputPath) {
+        Err(error) => {
+            // Try the worker's cleanup hooks. The owned group must be
+            // collected even when the protocol failed or the worker panicked.
+            match retireWorker(candidate, session.retainArtifacts) {
+                Err(message) => {
+                    if session.retainArtifacts { return Err(message); }
+                    eprint("dev: candidate retirement failed: " + message);
+                },
+                Ok(_) => {}
+            }
+            clearSnapshot(inputPath)?;
+            clearSnapshot(snapshotPath)?;
+            return rollback(session, error);
+        },
+        Ok(sources) => {
+            let previous = replace(session.worker, candidate);
+            match previous {
+                old: Worker => {
+                    let obsolete = old;
+                    retireWorker(obsolete, session.retainArtifacts)?;
+                    eprint("dev: service retired pid " + toString(obsolete.pid));
+                },
+                null => {}
+            }
+            clearSnapshot(inputPath)?;
+            clearSnapshot(snapshotPath)?;
+            return Ok(Revision.Applied(sources));
+        }
+    }
+}
+
+fn revise(session: &mut ServiceSession, invocation: &Invocation, entry: &string): Result<Revision,string> {
+    if session.generation == u64(18446744073709551615) { return Err("service generation counter exhausted"); }
+    session.generation += 1;
+    const path = join(session.directory, "generation-" + toString(session.generation))?;
+    if !createDirectory(path)? { return Err("could not reserve a generation directory"); }
+    const directory = canonicalize(path)?;
+    match buildCandidate(session, invocation, entry, directory) {
+        Ok(report) => {
+            // Check the full resolved input graph before taking the old worker offline.
+            match materializeBuildSourceInputs(report) {
+                Ok(_) => { return handoff(session, report, directory); },
+                Err(error) => {
+                    releaseDevDirectory(directory)?;
+                    eprint("dev: service build rejected\n" + error);
+                    return Ok(Revision.Rejected(error));
+                }
+            }
+        },
+        Err(error) => {
+            if session.retainArtifacts { return Err(error); }
+            releaseDevDirectory(directory)?;
+            eprint("dev: service build rejected\n" + error);
+            return Ok(Revision.Rejected(error));
+        }
+    }
+}
+
+fn watched(entry: &string, standard: &string[], sources: &ProjectSourceSnapshot[]): string[] {
+    let result = [entry];
+    result.pushAll(standard);
+    for (let i = 0; i < sources.length; i += 1) { result.push(sources[i].path); }
+    return result;
+}
+
+fn watch(session: &mut ServiceSession, invocation: &Invocation, entry: &string, root: &string, standard: &string[]): Result<int,string> {
+    let dependencies = watched(entry, standard, []);
+    let baseline = snapshot(root, dependencies)?;
+    let revisions = u64(0);
+    let changed = true;
+    eprint("dev: process service reload active");
+    while true {
+        if changed {
+            match revise(session, invocation, entry)? {
+                Revision.Applied(sources) => {
+                    dependencies = watched(entry, standard, sources);
+                    baseline.noteCompiled(sources)?;
+                    revisions += 1;
+                    match &session.worker {
+                        worker: Worker => { eprint("dev: applied service revision " + toString(revisions) + " pid " + toString(worker.pid)); },
+                        null => { return Err("applied service revision has no worker"); }
+                    }
+                    match invocation.maxUpdates {
+                        limit: u64 => { if revisions >= limit { return Ok(0); } },
+                        null => {}
+                    }
+                },
+                Revision.Rejected(error) => {
+                    match invocation.maxUpdates {
+                        limit: u64 => { if revisions == 0 && limit == 1 { return Err(error); } },
+                        null => {}
+                    }
+                }
+            }
+        }
+        for (let i = 0; i < 10; i += 1) {
+            drainWorker(session.worker)?;
+            waitMillis(20)?;
+        }
+        const current = snapshot(root, dependencies)?;
+        changed = differs(baseline, current);
+        baseline = current;
+    }
+}
+
+fn closeSession(session: &mut ServiceSession): Result<null,string> {
+    let failure: string|null = null;
+    match &mut session.worker {
+        current: Worker => {
+            if current.active {
+                match quiesce(current, join(session.directory, "shutdown.bin")?) {
+                    Err(error) => { failure = error; },
+                    Ok(_) => {}
+                }
+            }
+            match retireWorker(current, session.retainArtifacts) {
+                Err(error) => { failure = error; },
+                Ok(_) => { eprint("dev: service retired pid " + toString(current.pid)); }
+            }
+        },
+        null => {}
+    }
+    if session.retainArtifacts { return Err("generation cleanup incomplete, artifacts retained at " + session.directory); }
+    releaseDevDirectory(session.directory)?;
+    match failure { error: string => { return Err(error); }, null => { return Ok(null); } }
+}
+
+export fn runDevService(invocation: &Invocation, path: &string): Result<int,string> {
+    const entry = canonicalize(path)?;
+    const root = match parent(entry)? {
+        directory: string => directory,
+        null => { return Err("dev service entry has no parent directory"); }
+    };
+    const target = hostTarget();
+    const standard = match externalStandardSourcePaths(target)? { files: string[] => files, null => [] };
+    const compiler = canonicalize(hostExecutable()?)?;
+    const directory = canonicalize(reserveDevServiceDirectory(entry)?)?;
+    let session = new ServiceSession { compiler: compiler, directory: directory, targetKey: buildSourceTargetKey(target) };
+    const result = watch(session, invocation, entry, root, standard);
+    const cleanup = closeSession(session);
+    match result {
+        Ok(code) => { cleanup?; return Ok(code); },
+        Err(error) => {
+            match cleanup { Err(cleanupError) => { return Err(error + "\n" + cleanupError); }, Ok(_) => {} }
+            return Err(error);
+        }
+    }
+}
+} else {
+    export fn runDevService(invocation: &Invocation, path: &string): Result<int,string> {
+        return Err("dev --service requires a macOS, Linux, or Windows host");
+    }
+}

@@ -1,0 +1,154 @@
+// One owned process and one outstanding control request. Process exit is the
+// image lifetime boundary. Application output belongs on stderr.
+import {Child,startWithOptions,poll,write,stopAsync,childProcessId,tryWait} from "std/process";
+import {GenerationIdentity} from "std/dev/generation";
+import {GenerationCommand,GenerationRequest,GenerationReply,GenerationStatus,
+        encodeGenerationRequest,decodeGenerationReply,validateGenerationReply} from "std/dev/generation_protocol";
+import {fromUtf8,fromUtf8Lossy,utf8,toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {Poll,hasReadyTasks,runReady,sleep} from "std/tasks";
+import {idleProgress} from "std/tasks/idle_driver";
+import {waitMillis,writeStderrBytes} from "./platform_io";
+
+export struct GenerationProcess {
+    private child: Child;
+    private identity: GenerationIdentity;
+    private nextSequence: u32 = 1;
+    private usable: bool = true;
+    private diagnostics: u8[] = [];
+    private forwardOutput: bool = false;
+}
+
+export fn appendGenerationFrame(frame: &mut u8[], data: &u8[]): Result<string|null,string> {
+    if data.length > 65536 - frame.length { return Err("generation control frame exceeds 64 KiB"); }
+    frame.pushAll(data);
+    for (let index = frame.length - data.length; index < frame.length; index += 1) {
+        if frame[index] == u8(10) {
+            if index + 1 != frame.length { return Err("unexpected data after generation control frame"); }
+            return Ok(fromUtf8(frame)?);
+        }
+    }
+    return Ok(null);
+}
+
+export fn startGenerationProcess(program: &string, directory: &string, identity: GenerationIdentity): Result<GenerationProcess,string> {
+    const child = startWithOptions(program, [identity.generation, identity.nonce, directory], directory, [], false, true)?;
+    return Ok(new GenerationProcess { child: child, identity: identity });
+}
+
+export fn GenerationProcess.pid(self: &Self): Result<int,string> => childProcessId(self.child);
+export fn GenerationProcess.exitStatus(self: &Self): Result<int|null,string> => tryWait(self.child);
+
+// The detached stop owns the process until termination and collection. Give
+// the kernel wait driver a timer so a sync caller never blocks past the limit.
+export fn collectDevChild(child: &Child): Result<null,string> {
+    const until = monotonicNanos() + u64(12000000000);
+    const deadline = sleep(12000);
+    defer { deadline.cancel(); }
+    const stopped = stopAsync(child, true);
+    while monotonicNanos() < until {
+        runReady(256)?;
+        match stopped.poll() {
+            Poll.Ready(result) => { return result; },
+            Poll.Cancelled => { return Err("generation process cleanup was interrupted"); },
+            Poll.Pending => {}
+        }
+        if !hasReadyTasks() && idleProgress() <= 0 { waitMillis(2)?; }
+    }
+    return Err("generation process cleanup exceeded its deadline");
+}
+
+export fn GenerationProcess.stop(self: &Self): Result<null,string> => collectDevChild(self.child);
+export fn GenerationProcess.forwardStderr(self: &mut Self) { self.forwardOutput = true; }
+
+export fn GenerationProcess.drainActive(self: &Self): Result<null,string> {
+    if !self.usable { return Err("active generation control is unavailable"); }
+    const chunk = poll(self.child)?;
+    writeStderrBytes(chunk.error)?;
+    if chunk.output.length != 0 { return Err("active generation sent unsolicited control output"); }
+    if chunk.stdoutClosed || chunk.exitStatus != null { return Err("active generation exited or closed its control output"); }
+    return Ok(null);
+}
+
+fn recordStderr(process: &mut GenerationProcess, data: &u8[]): Result<null,string> {
+    if process.forwardOutput { return writeStderrBytes(data); }
+    if data.length > 1048576 - process.diagnostics.length { return Err("generation stderr exceeds 1 MiB"); }
+    process.diagnostics.pushAll(data);
+    return Ok(null);
+}
+
+fn exchange(process: &mut GenerationProcess, request: &GenerationRequest, deadline: u64): Result<GenerationReply,string> {
+    const outgoing = utf8(encodeGenerationRequest(request)?)?;
+    let frame: u8[] = [];
+    let sent = 0;
+    while monotonicNanos() < deadline {
+        if sent < outgoing.length { sent += write(process.child, outgoing, sent)?; }
+        const chunk = poll(process.child)?;
+        recordStderr(process, chunk.error)?;
+        match appendGenerationFrame(frame, chunk.output)? {
+            line: string => {
+                if sent != outgoing.length { return Err("generation replied before receiving its request"); }
+                const reply = decodeGenerationReply(line)?;
+                if reply.status == GenerationStatus.Error {
+                    if reply.generation != request.generation || reply.nonce != request.nonce || reply.sequence != request.sequence {
+                        return Err("generation error belongs to another operation or process");
+                    }
+                } else { validateGenerationReply(request, reply)?; }
+                if request.command != GenerationCommand.Retire && chunk.exitStatus != null {
+                    return Err("generation exited before remaining available after its reply");
+                }
+                return Ok(reply);
+            },
+            null => {}
+        }
+        if chunk.stdoutClosed { return Err("generation closed control output before its reply: " + fromUtf8Lossy(process.diagnostics)); }
+        waitMillis(2)?;
+    }
+    return Err("generation control deadline expired: " + fromUtf8Lossy(process.diagnostics));
+}
+
+export fn GenerationProcess.request(self: &mut Self, command: GenerationCommand, snapshot: string|null, deadline: u64): Result<GenerationReply,string> {
+    if !self.usable || self.nextSequence > u32(2147483647) { return Err("generation control is unavailable"); }
+    const request = new GenerationRequest { generation: self.identity.generation, nonce: self.identity.nonce,
+        sequence: int(self.nextSequence), command: command, snapshotPath: snapshot };
+    self.nextSequence += 1;
+    match exchange(self, request, deadline) {
+        Ok(reply) => {
+            if reply.status == GenerationStatus.Retired { self.usable = false; }
+            return Ok(reply);
+        },
+        Err(message) => {
+            self.usable = false;
+            return Err(message);
+        }
+    }
+}
+
+export fn GenerationProcess.retire(self: &mut Self, deadline: u64): Result<null,string> {
+    const reply = self.request(GenerationCommand.Retire, null, deadline)?;
+    if reply.status != GenerationStatus.Retired {
+        match reply.error {
+            message: string => { return Err("generation rejected retirement: " + message); },
+            null => { return Err("generation did not acknowledge retirement"); }
+        }
+    }
+    // RETIRE tells the worker to exit. A separate half-close would race with
+    // a worker that already closed its side of the socket after replying.
+    while monotonicNanos() < deadline {
+        const chunk = poll(self.child)?;
+        recordStderr(self, chunk.error)?;
+        if chunk.output.length != 0 { return Err("unexpected control data after retirement acknowledgement"); }
+        if chunk.closed {
+            match chunk.exitStatus {
+                status: int => {
+                    collectDevChild(self.child)?;
+                    if status != 0 { return Err("retired generation exited with status " + toString(status)); }
+                    return Ok(null);
+                },
+                null => { return Err("retired generation closed without an exit status"); }
+            }
+        }
+        waitMillis(2)?;
+    }
+    return Err("retired generation did not exit before its deadline");
+}

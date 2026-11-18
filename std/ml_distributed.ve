@@ -1,0 +1,227 @@
+import {clone} from "std/memory";
+import {codeUnitAt} from "std/text";
+export struct RankCheckpoint { rank:int; world:int; epoch:u64; step:int; digest:string; }
+export struct DistributedCheckpoint { world:int; epoch:u64; step:int; digest:string; }
+fn _validDigest(digest:&string):bool{
+    if digest.length!=64{return false;}
+    for(let i=0;i<64;i+=1){
+        const unit=match codeUnitAt(digest,i){Ok(value)=>value,Err(_)=>{return false;}};
+        if !((unit>=48&&unit<=57)||(unit>=97&&unit<=102)){return false;}
+    }
+    return true;
+}
+// Publication needs one identical checkpoint acknowledgement from every rank.
+// No partial cohort may be resumed as though its optimizer state were agreed.
+export fn agreeDistributedCheckpoint(acknowledgements:&RankCheckpoint[]):Result<DistributedCheckpoint,string>{
+    if acknowledgements.length==0 || acknowledgements.length>4096{return Err("distributed world must contain 1..4096 ranks");}
+    const first=&acknowledgements[0];
+    if first.world!=acknowledgements.length || first.step<0 || !_validDigest(first.digest){return Err("invalid distributed checkpoint world, step or digest");}
+    let seen:bool[]=[];for(let i=0;i<first.world;i+=1){seen.push(false);}
+    for(let i=0;i<acknowledgements.length;i+=1){
+        const ack=&acknowledgements[i];
+        if ack.rank<0 || ack.rank>=first.world || ack.world!=first.world || ack.epoch!=first.epoch || ack.step!=first.step || ack.digest!=first.digest{return Err("distributed checkpoints disagree");}
+        if seen[ack.rank]{return Err("duplicate distributed checkpoint rank");}seen[ack.rank]=true;
+    }
+    return Ok(new DistributedCheckpoint{world:first.world,epoch:first.epoch,step:first.step,digest:clone(first.digest)});
+}
+export fn nextDistributedEpoch(checkpoint:&DistributedCheckpoint,newWorld:int):Result<u64,string>{
+    if checkpoint.epoch==18446744073709551615 || checkpoint.world<1 || checkpoint.world>4096 || checkpoint.step<0 || !_validDigest(checkpoint.digest) || newWorld<1 || newWorld>4096{return Err("distributed recovery epoch, checkpoint or world is invalid");}
+    return Ok(checkpoint.epoch+1);
+}
+
+@cfg(os=="linux" && (arch=="x86_64" || arch=="aarch64")) {
+import {Pointer,nullPointer,bytes,free,readBytes} from "std/ffi";
+import {allocate,release} from "std/raw";
+import {share,read,write,replace} from "std/memory";
+import {NativeResource,NativeLease,ownNativeResource,nativeLeaseAddress} from "std/ffi/resource";
+import {CudaSession,CudaStream,CudaF32Buffer,CudaSubmission,CudaContextLease,CudaError,CudaErrorPhase,withCudaContext,submitCudaNative,retainCudaSessionForNativeFailure} from "std/ml/cuda";
+import {sleep} from "std/time";
+
+export struct NcclError { operation:string; status:i32; }
+enum _NcclOutcome {Pending,Complete,Failed(NcclError)}
+struct _NcclCleanup {done:bool;failure:NcclError|null;}
+export struct NcclCommunicator { private _owner:NativeResource; private _aborted:Shared<bool>; private _cleanup:Shared<_NcclCleanup>; private _context:CudaContextLease; private _session:CudaSession; private _operationLeases:Shared<NativeLease[]>; private _rank:int; private _world:int; private _epoch:u64; }
+export struct NcclSubmission { private _cuda:CudaSubmission; private _lease:NativeLease; private _communicator:NcclCommunicator;private _outcome:Shared<_NcclOutcome>; }
+import native fn _version(out:&mut i32):i32 from "libnccl.so.2" as "ncclGetVersion";
+import native fn _unique(out:Pointer):i32 from "libnccl.so.2" as "ncclGetUniqueId";
+import native fn _init(out:&mut Pointer,world:i32,id:Pointer,rank:i32):i32 from "libveyra_nccl_record.so" as "veyra_record_nccl_init_rank";
+import native fn _allReduce(input:Pointer,output:Pointer,count:usize,dtype:i32,operation:i32,comm:Pointer,stream:Pointer):i32 from "libnccl.so.2" as "ncclAllReduce";
+import native fn _error(comm:Pointer,status:&mut i32):i32 from "libnccl.so.2" as "ncclCommGetAsyncError";
+import native fn _destroy(comm:Pointer):i32 from "libnccl.so.2" as "ncclCommDestroy";
+import native fn _abort(comm:Pointer):i32 from "libnccl.so.2" as "ncclCommAbort";
+fn _failure(operation:&string,status:i32):NcclError=>new NcclError{operation:clone(operation),status:status};
+fn _check(code:i32,operation:&string):Result<null,NcclError>{if code!=0{return Err(_failure(operation,code));}return Ok(null);}
+fn _cuda<T>(value:Result<T,CudaError>):Result<T,NcclError>{match value{Ok(result)=>{return Ok(result);},Err(error)=>{return Err(_failure(error.operation,error.status));}}}
+fn _checkedVersion():Result<null,NcclError>{let version:i32=0;_check(unsafe _version(version),"ncclGetVersion")?;if version!=22707{return Err(_failure("NCCL must match pinned 2.27.7",version));}return Ok(null);}
+export fn ncclUniqueId():Result<u8[],NcclError>{
+    _checkedVersion()?;const data=unsafe allocate(128);defer{unsafe release(clone(data));}
+    _check(unsafe _unique(clone(data)),"ncclGetUniqueId")?;
+    match unsafe readBytes(data,128){Ok(value)=>{return Ok(value);},Err(_)=>{return Err(_failure("read NCCL unique ID",-1));}}
+}
+// Collective initialization synchronizes with the other ranks. Invoke on
+// separate owner processes; distribute this opaque 128-byte token beforehand.
+// The ncclUniqueId creator process must remain alive until every rank finishes
+// initialization: the ID may name its native bootstrap listener, not just bytes.
+export fn openNcclRank(session:&CudaSession,world:int,rank:int,epoch:u64,id:&u8[]):Result<NcclCommunicator,NcclError>{
+    if world<1||world>4096||rank<0||rank>=world||id.length!=128{return Err(_failure("invalid NCCL rank, world or ID",-1));}
+    _checkedVersion()?;
+    const context=_cuda(session.acquireContext())?;
+    const data=bytes(id);defer{unsafe free(clone(data));}
+    const retained=share(false);const created=share(false);
+    const initialized=unsafe withCudaContext(context,(_):Result<Pointer,CudaError>=>{
+        let comm=nullPointer();const status=unsafe _init(comm,i32(world),clone(data),i32(rank));
+        if status!=0{if !comm.isNull(){const aborted=unsafe _abort(clone(comm));if aborted!=0{write(retained,value=>{value=true;});return Err(new CudaError{phase:CudaErrorPhase.Submission,operation:"ncclCommInitRank abort failed; native context retained",status:aborted});}}return Err(new CudaError{phase:CudaErrorPhase.Submission,operation:"ncclCommInitRank",status:status});}
+        if comm.isNull(){return Err(new CudaError{phase:CudaErrorPhase.Submission,operation:"ncclCommInitRank returned null",status:-1});}
+        // Context restoration can fail AFTER this successful native creation.
+        // Keep the operation's context lease on that outer error as well.
+        write(created,value=>{value=true;});
+        return Ok(comm);
+    });
+    let comm=nullPointer();
+    match initialized{Ok(value)=>{comm=value;},Err(error)=>{if read(retained,value=>value)||read(created,value=>value){unsafe retainCudaSessionForNativeFailure(session,"NCCL initialization/restore did not establish native quiescence");}else{context.release();}return Err(_failure(error.operation,error.status));}}
+    const aborted=share(false);const releaseContext=clone(context);const releaseAborted=clone(aborted);
+    const cleanup=share(new _NcclCleanup{done:false,failure:null});const releaseCleanup=clone(cleanup);
+    const owned=unsafe ownNativeResource(comm,(pointer)=>{
+        // An abort failure can leave an invalid/partially destroyed handle.
+        // Never retry a deleter or release its context/code on that uncertainty.
+        if read(releaseCleanup,value=>value.failure!=null){return;}
+        const disposed=unsafe withCudaContext(releaseContext,(_):Result<null,CudaError>=>{
+            if !read(releaseAborted,value=>value){const status=unsafe _destroy(clone(pointer));if status!=0{return Err(new CudaError{phase:CudaErrorPhase.Completion,operation:"ncclCommDestroy; native context retained",status:status});}}
+            return Ok(null);
+        });
+        match disposed{Ok(_)=>{releaseContext.release();write(releaseCleanup,value=>{value.done=true;});},Err(error)=>{write(releaseCleanup,value=>{value.failure=_failure(error.operation,error.status);});}}
+    });
+    match owned{Ok(owner)=>{return Ok(new NcclCommunicator{_owner:owner,_aborted:aborted,_cleanup:cleanup,_context:context,_session:clone(session),_operationLeases:share<NativeLease[]>([]),_rank:rank,_world:world,_epoch:epoch});},Err(_)=>{unsafe retainCudaSessionForNativeFailure(session,"NCCL ownership could not be registered");return Err(_failure("NCCL ownership; native context retained",-1));}}
+}
+export fn NcclCommunicator.close(self:&Self){self._owner.close();}
+export fn NcclCommunicator.cleanupStatus(self:&Self):Result<bool,NcclError>{return read(self._cleanup,(value):Result<bool,NcclError>=>{match clone<NcclError|null>(value.failure){error:NcclError=>{return Err(error);},null=>{return Ok(value.done);}}});}
+fn _abortAddress(communicator:&NcclCommunicator,address:&Pointer):Result<null,NcclError>{
+    if read(communicator._aborted,value=>value){return Ok(null);}
+    match read(communicator._cleanup,value=>clone<NcclError|null>(value.failure)){error:NcclError=>{return Err(error);},null=>{}}
+    const result=_cuda(unsafe withCudaContext(communicator._context,(_):Result<null,CudaError>=>{
+        const code=unsafe _abort(clone(address));
+        if code!=0{return Err(new CudaError{phase:CudaErrorPhase.Completion,operation:"ncclCommAbort",status:code});}
+        return Ok(null);
+    }));
+    match result{Err(error)=>{const saved=clone(error);write(communicator._cleanup,value=>{value.failure=clone(saved);});unsafe retainCudaSessionForNativeFailure(communicator._session,"NCCL abort did not establish native quiescence");communicator._owner.close();return Err(error);},Ok(_)=>{}}
+    write(communicator._aborted,value=>{value=true;});communicator._owner.close();return Ok(null);
+}
+fn _pendingLease(communicator:&NcclCommunicator):NativeLease|null{
+    return read(communicator._operationLeases,leases=>{
+        for(let i=0;i<leases.length;i+=1){
+            match unsafe nativeLeaseAddress(leases[i]){Ok(_)=>{return clone<NativeLease>(leases[i]);},Err(_)=>{}}
+        }
+        return null;
+    });
+}
+fn _pruneLeases(communicator:&NcclCommunicator){
+    write(communicator._operationLeases,leases=>{
+        let active:NativeLease[]=[];
+        for(let i=0;i<leases.length;i+=1){match unsafe nativeLeaseAddress(leases[i]){Ok(_)=>{active.push(clone<NativeLease>(leases[i]));},Err(_)=>{}}}
+        replace(leases,active);
+    });
+}
+export fn NcclCommunicator.abort(self:&Self):Result<null,NcclError>{
+    if read(self._aborted,value=>value){return Ok(null);}
+    // A pending operation retains abort authority after close stopped new
+    // admission, including when its wait Future was cancelled/dropped.
+    match _pendingLease(self){lease:NativeLease=>{
+        const address=match unsafe nativeLeaseAddress(lease){Ok(value)=>value,Err(_)=>{return Err(_failure("NCCL operation lease released",-1));}};
+        return _abortAddress(self,address);
+    },null=>{}}
+    const acquired=self._owner.acquire();const lease=match acquired{Ok(value)=>value,Err(_)=>{return Err(_failure("NCCL communicator closed",-1));}};
+    defer{lease.release();}
+    const address=match unsafe nativeLeaseAddress(lease){Ok(value)=>value,Err(_)=>{return Err(_failure("NCCL lease released",-1));}};
+    return _abortAddress(self,address);
+}
+export fn NcclCommunicator.asyncError(self:&Self):Result<null,NcclError>{
+    if read(self._aborted,value=>value){return Err(_failure("NCCL communicator aborted",-1));}
+    const acquired=self._owner.acquire();const lease=match acquired{Ok(value)=>value,Err(_)=>{return Err(_failure("NCCL communicator closed",-1));}};
+    defer{lease.release();}
+    const address=match unsafe nativeLeaseAddress(lease){Ok(value)=>value,Err(_)=>{return Err(_failure("NCCL lease released",-1));}};
+    let status:i32=0;_check(unsafe _error(address,status),"ncclCommGetAsyncError")?;
+    return _check(status,"NCCL asynchronous rank failure");
+}
+export fn NcclCommunicator.allReduceF32Sum(self:&Self,stream:&CudaStream,buffer:&CudaF32Buffer,epoch:u64):Result<NcclSubmission,NcclError>{
+    if epoch!=self._epoch{return Err(_failure("stale NCCL recovery epoch",-1));}
+    if !self._context.matchesStream(stream){return Err(_failure("NCCL stream does not match communicator CUDA context",-1));}
+    _pruneLeases(self);if read(self._operationLeases,leases=>leases.length>=65536){return Err(_failure("NCCL operation budget exhausted",-1));}
+    self.asyncError()?;
+    const acquired=self._owner.acquire();const lease=match acquired{Ok(value)=>value,Err(_)=>{return Err(_failure("NCCL communicator closed",-1));}};
+    const address=match unsafe nativeLeaseAddress(lease){Ok(value)=>value,Err(_)=>{lease.release();return Err(_failure("NCCL lease released",-1));}};
+    const count=buffer.length();
+    const submitted=unsafe submitCudaNative(stream,[clone(buffer)],(nativeStream,addresses):Result<null,CudaError>=>{
+        // ncclFloat32=7 and ncclSum=0 in the pinned 2.27.7 ABI.
+        const status=unsafe _allReduce(clone(addresses[0]),clone(addresses[0]),usize(count),7,0,clone(address),nativeStream);
+        if status!=0{return Err(new CudaError{phase:CudaErrorPhase.Submission,operation:"ncclAllReduce",status:status});}
+        return Ok(null);
+    });
+    match submitted{Ok(cuda)=>{
+        write(self._operationLeases,leases=>{leases.push(clone(lease));});
+        return Ok(new NcclSubmission{_cuda:cuda,_lease:lease,_communicator:clone(self),_outcome:share(_NcclOutcome.Pending)});
+    },Err(error)=>{
+        // An unsuccessful submission may have enqueued work. Abort its
+        // communicator before allowing destruction of the native handle.
+        write(self._operationLeases,leases=>{leases.push(clone(lease));});const aborted=self.abort();self._owner.close();
+        return Err(_failure(error.operation,error.status));
+    }}
+}
+// If abort itself fails after partial submission, native ownership stays
+// pinned. Only a completed CUDA draining shutdown permits retiring those pins.
+export fn NcclCommunicator.retireAfterShutdown(self:&Self):bool{
+    if !self._session.isClosed(){return false;}
+    const leases=write(self._operationLeases,values=>replace(values,[]));
+    for(let i=0;i<leases.length;i+=1){leases[i].release();}
+    return true;
+}
+export fn NcclCommunicator.retireFailedAfterShutdown(self:&Self):bool=>self.retireAfterShutdown();
+export fn NcclSubmission.retire(self:&Self):bool{
+    if !self._cuda.retired(){return false;}
+    // Retirement is a pin operation, not a declaration that the collective
+    // succeeded. poll caches its actual success/failure before releasing.
+    const observed=self.poll();self._lease.release();_pruneLeases(self._communicator);return true;
+}
+export fn NcclSubmission.abort(self:&Self):Result<null,NcclError>{
+    if read(self._communicator._aborted,value=>value){return Ok(null);}
+    const address=match unsafe nativeLeaseAddress(self._lease){Ok(value)=>value,Err(_)=>{return Err(_failure("NCCL submission retired",-1));}};
+    return _abortAddress(self._communicator,address);
+}
+fn _operationError(communicator:&NcclCommunicator,address:&Pointer):Result<null,NcclError>{
+    // A failed abort may already have invalidated the native communicator.
+    // Retention keeps its context alive; it does not make that address callable.
+    match read(communicator._cleanup,value=>clone<NcclError|null>(value.failure)){error:NcclError=>{return Err(error);},null=>{}}
+    const pointer=clone(address);
+    const queried=unsafe withCudaContext(communicator._context,(_):Result<i32,CudaError>=>{
+        let status:i32=0;const code=unsafe _error(clone(pointer),status);
+        if code!=0{return Err(new CudaError{phase:CudaErrorPhase.Completion,operation:"ncclCommGetAsyncError",status:code});}
+        return Ok(status);
+    });
+    return _check(_cuda(queried)?,"NCCL asynchronous rank failure");
+}
+fn _failedSubmission(submission:&NcclSubmission,error:NcclError):Result<bool,NcclError>{
+    const returned=clone(error);write(submission._outcome,value=>{value=_NcclOutcome.Failed(clone(error));});
+    if submission._cuda.retired(){submission._lease.release();_pruneLeases(submission._communicator);}
+    return Err(returned);
+}
+export fn NcclSubmission.poll(self:&Self):Result<bool,NcclError>{
+    const previous=read(self._outcome,value=>clone<_NcclOutcome>(value));
+    match previous{
+        _NcclOutcome.Complete=>{return Ok(true);},
+        _NcclOutcome.Failed(error)=>{if self._cuda.retired(){self._lease.release();_pruneLeases(self._communicator);}return Err(error);},
+        _NcclOutcome.Pending=>{}
+    }
+    if read(self._communicator._aborted,value=>value){return _failedSubmission(self,_failure("NCCL communicator aborted; drain CUDA then retire submission",-1));}
+    const address=match unsafe nativeLeaseAddress(self._lease){Ok(value)=>value,Err(_)=>{return _failedSubmission(self,_failure("NCCL submission retired before its result was observed",-1));}};
+    let ready=self._cuda.retired();
+    if !ready{
+        match _operationError(self._communicator,address){Err(error)=>{return _failedSubmission(self,error);},Ok(_)=>{}}
+        match self._cuda.poll(){Ok(value)=>{ready=value;},Err(error)=>{return _failedSubmission(self,_failure(error.operation,error.status));}}
+        if !ready{return Ok(false);}
+    }
+    // Another stream's terminal event can prove CUDA completion. It cannot
+    // replace NCCL's asynchronous error check or turn a failed rank into OK.
+    match _operationError(self._communicator,address){Err(error)=>{return _failedSubmission(self,error);},Ok(_)=>{}}
+    write(self._outcome,value=>{value=_NcclOutcome.Complete;});self._lease.release();_pruneLeases(self._communicator);return Ok(true);
+}
+export async fn NcclSubmission.wait(self:Self):Result<null,NcclError>{while !self.poll()?{await sleep(1);}return Ok(null);}
+}

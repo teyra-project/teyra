@@ -1,0 +1,122 @@
+// Manual Linux two-NVIDIA-device failure/recovery gate. Never run on a CPU
+// substitute. Native rank startup and peer-death observation need an external
+// bounded process supervisor; see docs/ml/distributed-recovery.md.
+import {CudaSession,CudaStream,CudaF32Buffer,CudaError,openCudaSession} from "std/ml/cuda";
+import {NcclCommunicator,NcclError,NcclSubmission,ncclUniqueId,openNcclRank,RankCheckpoint,agreeDistributedCheckpoint,nextDistributedEpoch} from "std/ml/distributed";
+import {SgdConfig,SgdState,sgdStep,saveSgdCheckpoint,loadSgdCheckpoint} from "std/ml/train";
+import {createDirectory,canonicalize,readBytes,writeBytes,readText,writeText,kind} from "std/fs";
+import {AtomicWriteMode,writeTextAtomic} from "std/fs/atomic";
+import {args,outputLimited} from "std/process";
+import {Json,JsonEntry,parse,stringify,integer} from "std/json";
+import {sleep} from "std/time";
+import {clone} from "std/memory";
+import {toString} from "std/text";
+import {print,eprint} from "std/io";
+fn field(name:string,value:Json):JsonEntry=>new JsonEntry{key:name,value:value};
+fn cuda<T>(value:Result<T,CudaError>):Result<T,string>{match value{Ok(item)=>{return Ok(item);},Err(error)=>{return Err(error.operation+" "+toString(error.status));}}}
+fn nccl<T>(value:Result<T,NcclError>):Result<T,string>{match value{Ok(item)=>{return Ok(item);},Err(error)=>{return Err(error.operation+" "+toString(error.status));}}}
+fn check(value:bool,message:&string):Result<null,string>{if !value{return Err(message);}return Ok(null);}
+fn sha(path:&string,root:&string):Result<string,string>{const value=outputLimited("/usr/bin/sha256sum",[path],root,5000,4096)?;if value.timedOut||value.status!=0||value.stdout.length<64{return Err("checkpoint SHA256 utility failed");}return Ok(value.stdout.slice(0,64));}
+fn checkpointPath(root:&string,rank:int):string=>root+"/rank"+toString(rank)+".checkpoint";
+fn loadAcknowledgement(root:&string,rank:int):Result<RankCheckpoint,string>{
+    const value=parse(readText(root+"/rank"+toString(rank)+".ack")?)?;
+    check(value.intOr("rank",-1)==rank&&value.intOr("world",-1)==2&&value.intOr("epoch",-1)==1&&value.intOr("step",-1)==1,"checkpoint rank/world/epoch/step differs")?;
+    const digest=value.textOr("digest","");check(sha(checkpointPath(root,rank),root)?==digest,"acknowledged checkpoint bytes changed")?;
+    return Ok(new RankCheckpoint{rank:rank,world:2,epoch:1,step:1,digest:digest});
+}
+fn recoverId(root:&string):Result<null,string>{
+    check(readText(root+"/epoch1-failure-drained")?=="aborted/drained/retired\n","old communicator did not prove quiescence")?;
+    const agreed=agreeDistributedCheckpoint([loadAcknowledgement(root,0)?,loadAcknowledgement(root,1)?])?;
+    check(nextDistributedEpoch(agreed,2)?==2,"recovery epoch differs")?;
+    check(kind(root+"/epoch2.id")?==null,"recovery ID must be fresh")?;
+    writeBytes(root+"/epoch2.id",nccl(ncclUniqueId())?)?;
+    writeTextAtomic(root+"/agreed.json",stringify(Json.Object([field("world",integer(2)),field("epoch",integer(2)),field("step",integer(1)),field("digest",Json.String(agreed.digest))]))?+"\n",AtomicWriteMode.CreateNew)?;
+    return Ok(null);
+}
+async fn holdBootstrap(root:string,epoch:u64):Result<null,string>{
+    const prefix=root+"/epoch"+toString(epoch)+"-init";
+    for(let i=0;i<30000;i+=1){if kind(prefix+"0")?!=null&&kind(prefix+"1")?!=null{return Ok(null);}await sleep(1);}return Err("NCCL ID creator bootstrap deadline expired");
+}
+fn abortAndDrain(comm:&NcclCommunicator,session:&CudaSession):Result<null,string>{
+    nccl(comm.abort())?;cuda(session.close())?;check(comm.retireAfterShutdown(),"failed NCCL leases were not retired after drain")?;
+    comm.close();check(nccl(comm.cleanupStatus())?,"native communicator cleanup did not complete")?;return Ok(null);
+}
+async fn observeRankFailure(root:string,submission:NcclSubmission):Result<NcclError,string>{
+    check(!nccl(submission.poll())?,"second collective finished before the peer fault")?;
+    const published=writeTextAtomic(root+"/rank0-submitted","second collective pending\n",AtomicWriteMode.CreateNew)?;
+    check(published,"could not publish the pending collective marker")?;
+    match await submission.wait(){
+        Ok(_)=>{return Err("peer-death collective unexpectedly succeeded");},
+        Err(error)=>{
+            check(error.operation=="NCCL asynchronous rank failure"&&error.status>0,
+                "collective did not report an NCCL asynchronous rank error: "+error.operation+" "+toString(error.status))?;
+            return Ok(error);
+        }
+    }
+}
+async fn reducedGradient(comm:NcclCommunicator,stream:CudaStream,weight:CudaF32Buffer,two:CudaF32Buffer,gradient:CudaF32Buffer,value:f32,epoch:u64):Result<f32,string>{
+    cuda(weight.upload([value]))?;
+    // Real device gradient 2*w, followed on the SAME stream by the NCCL sum;
+    // there is no host round trip between local GPU compute and collective.
+    const local=cuda(stream.sgemm(weight,two,gradient,1,1,1,1.0,0.0))?;
+    const collective=nccl(comm.allReduceF32Sum(stream,gradient,epoch))?;const completed=await collective.wait();nccl(completed)?;
+    check(cuda(local.poll())?,"collective terminal event did not retire its local GPU predecessor")?;
+    const values=cuda(gradient.download())?;check(values.length==1,"wrong collective output extent")?;return Ok(values[0]/f32(2));
+}
+async fn rankRun(root:string,rank:int,recover:bool):Result<null,string>{
+    let epoch:u64=1;let id=root+"/epoch1.id";let initial:f32=3.0;let optimizer=new SgdState{steps:0,velocity:[]};const config=new SgdConfig{learningRate:0.25,momentum:0.0};
+    if recover{
+        const acknowledged=agreeDistributedCheckpoint([loadAcknowledgement(root,0)?,loadAcknowledgement(root,1)?])?;check(nextDistributedEpoch(acknowledged,2)?==2,"invalid resumed epoch")?;
+        const agreed=parse(readText(root+"/agreed.json")?)?;check(agreed.textOr("digest","")==acknowledged.digest&&agreed.intOr("epoch",-1)==2,"recovery agreement changed")?;
+        const restored=loadSgdCheckpoint(checkpointPath(root,0))?;check(restored.weights.length==1&&restored.weights[0]==1.5&&restored.state.steps==1&&restored.config.learningRate==0.25&&restored.config.momentum==0.0,"restored functional optimizer differs")?;
+        initial=restored.weights[0];optimizer=clone(restored.state);epoch=2;id=root+"/epoch2.id";
+    }
+    const session=cuda(openCudaSession(i32(rank),1048576))?;defer{const ignored=session.close();}
+    const comm=nccl(openNcclRank(session,2,rank,epoch,readBytes(id)?))?;defer{comm.close();}
+    writeText(root+"/epoch"+toString(epoch)+"-init"+toString(rank),"native rank initialization completed\n")?;
+    const stream=cuda(session.createStream())?;const weight=cuda(session.allocateF32(1))?;const two=cuda(session.allocateF32(1))?;const gradient=cuda(session.allocateF32(1))?;cuda(two.upload([f32(2)]))?;
+    if recover{match comm.allReduceF32Sum(stream,gradient,1){
+        Ok(_)=>{abortAndDrain(comm,session)?;return Err("old recovery epoch was accepted");},
+        Err(error)=>{check(error.operation=="stale NCCL recovery epoch","old epoch failed for an unexpected reason")?;}
+    }}
+    const calculated=await reducedGradient(clone(comm),clone(stream),clone(weight),clone(two),clone(gradient),initial,epoch);let mean:f32=0.0;
+    match calculated{Ok(value)=>{mean=value;},Err(message)=>{abortAndDrain(comm,session)?;return Err(message);}}
+    const update=sgdStep([initial],[mean],config,optimizer)?;
+    if recover{
+        const first=sgdStep([f32(3)],[f32(6)],config,new SgdState{steps:0,velocity:[]})?;const reference=sgdStep(first.weights,[f32(3)],config,first.state)?;
+        check(update.weights[0]==reference.weights[0]&&update.weights[0]==0.75&&update.state.steps==2&&update.state.velocity[0]==reference.state.velocity[0],"recovered GPU training differs from uninterrupted reference")?;
+        saveSgdCheckpoint(root+"/recovered-rank"+toString(rank)+".checkpoint",update.weights,config,update.state)?;
+        comm.close();check(nccl(comm.cleanupStatus())?,"resumed communicator did not dispose")?;cuda(session.close())?;
+        print("NCCL fresh epoch recovery matched uninterrupted SGD step2/weight0.75");return Ok(null);
+    }
+    check(update.weights[0]==1.5&&update.state.steps==1,"first GPU-distributed update differs")?;const path=checkpointPath(root,rank);saveSgdCheckpoint(path,update.weights,config,update.state)?;
+    writeTextAtomic(root+"/rank"+toString(rank)+".ack",stringify(Json.Object([field("rank",integer(rank)),field("world",integer(2)),field("epoch",integer(1)),field("step",integer(1)),field("digest",Json.String(sha(path,root)?))]))?+"\n",AtomicWriteMode.CreateNew)?;
+    if rank==1{
+        writeText(root+"/rank1-ready-to-kill","checkpoint1 persisted\n")?;print("rank1 checkpoint1 ready; supervisor must terminate this owned process");
+        while true{await sleep(100);}
+    }
+    for(let i=0;i<30000;i+=1){if kind(root+"/rank1-ready-to-kill")?!=null{break;}if i==29999{return Err("peer checkpoint readiness deadline expired");}await sleep(1);}
+    cuda(weight.upload([update.weights[0]]))?;
+    const local=cuda(stream.sgemm(weight,two,gradient,1,1,1,1.0,0.0))?;
+    const submission=match comm.allReduceF32Sum(stream,gradient,epoch){
+        Ok(value)=>value,
+        Err(error)=>{abortAndDrain(comm,session)?;return Err("second collective submission failed: "+error.operation+" "+toString(error.status));}
+    };
+    const observed=await observeRankFailure(root,clone(submission));
+    abortAndDrain(comm,session)?;
+    const failure=observed?;
+    check(local.retired(),"CUDA predecessor remained pinned after drain")?;
+    match submission.poll(){
+        Ok(_)=>{return Err("NCCL rank failure disappeared after drain");},
+        Err(error)=>{check(error.operation==failure.operation&&error.status==failure.status,"NCCL rank failure changed after drain")?;}
+    }
+    writeTextAtomic(root+"/epoch1-failure-drained","aborted/drained/retired\n",AtomicWriteMode.CreateNew)?;
+    print("NCCL peer death observed with status "+toString(failure.status)+". Old epoch aborted, CUDA drained and native leases retired.");return Ok(null);
+}
+async fn run():Result<null,string>{
+    const values=args()?;if values.length!=2{return Err("usage: gate id|fail0|fail1|recover-id|recover0|recover1 directory");}const mode=values[0];
+    if mode=="id"{check(createDirectory(values[1])?,"failure gate directory must be fresh")?;const root=canonicalize(values[1])?;writeBytes(root+"/epoch1.id",nccl(ncclUniqueId())?)?;return await holdBootstrap(root,1);}
+    const root=canonicalize(values[1])?;if mode=="recover-id"{recoverId(root)?;return await holdBootstrap(root,2);}if mode!="fail0"&&mode!="fail1"&&mode!="recover0"&&mode!="recover1"{return Err("unknown NCCL failure/recovery mode");}
+    const rank=match mode{"fail0"=>0,"recover0"=>0,_=>1};return await rankRun(root,rank,mode=="recover0"||mode=="recover1");
+}
+async fn main():int{match await run(){Ok(_)=>{return 0;},Err(message)=>{eprint(message);return 1;}}}

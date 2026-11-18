@@ -1,0 +1,211 @@
+// A protected local Windows named pipe carries one unary request and reply.
+// A finite completion-port scope owns its native handle and terminal drain.
+@cfg(os=="windows"&&(arch=="x86_64"||arch=="aarch64")) {
+import {CompletionPort,CompletionPipe,CompletionOperation,IoCompletion} from "std/io/completion";
+import {PipeServerIdentity} from "std/io/windows_identity";
+import {Future,ownFuture} from "std/tasks";
+import {withTimeout,TimeoutResult} from "std/channel";
+import {monotonicNanos} from "std/time";
+import {clone,share,write,replace} from "std/memory";
+import {ServiceFrameError,decodeServiceFrameLength,encodeServiceFrame} from "std/service/framing";
+import {ServiceRuntime,AdmissionError} from "std/service/runtime";
+
+export enum ServicePipeError {
+    Invalid, Unauthorized, Provider(string), Timeout, Closed, Cancelled,
+    Framing(ServiceFrameError), Admission(AdmissionError), Application(string)
+}
+export struct ServicePipeMethod {
+    tenant:string;
+    service:string;
+    method:string;
+    version:int;
+    expectedSid:string;
+    maxFrameBytes:int;
+}
+export struct ServicePipeListener {
+    private _pipe:CompletionPipe;
+    private _name:string;
+    private _method:ServicePipeMethod;
+    private _started:Shared<bool>;
+}
+
+const _MAX_PAYLOAD=65536;
+const _HELLO:u8=86;
+const _READY:u8=65;
+
+fn _deadline(timeoutMs:int):Result<u64,ServicePipeError>{
+    if timeoutMs<1||timeoutMs>60000{return Err(ServicePipeError.Invalid);}
+    const now=monotonicNanos();
+    const duration=u64(timeoutMs)*1000000;
+    if now>18446744073709551615-duration{return Err(ServicePipeError.Invalid);}
+    return Ok(now+duration);
+}
+fn _remaining(deadline:u64):Result<int,ServicePipeError>{
+    const now=monotonicNanos();
+    if now>=deadline{return Err(ServicePipeError.Timeout);}
+    return Ok(int((deadline-now+999999)/1000000));
+}
+fn _operation(result:Result<CompletionOperation,string>):Result<CompletionOperation,ServicePipeError>{
+    match result{Ok(value)=>{return Ok(value);},Err(error)=>{return Err(ServicePipeError.Provider(error));}}
+}
+async fn _wait(operation:CompletionOperation,deadline:u64):Result<IoCompletion,ServicePipeError>{
+    const milliseconds=_remaining(deadline)?;
+    const timed=await ownFuture(withTimeout(operation.future(),milliseconds));
+    match timed{
+        Err(error)=>{return Err(ServicePipeError.Provider(error));},
+        Ok(outcome)=>{
+            match outcome{
+                TimeoutResult.TimedOut=>{return Err(ServicePipeError.Timeout);},
+                TimeoutResult.Cancelled=>{return Err(ServicePipeError.Cancelled);},
+                TimeoutResult.Ready(result)=>{
+                    _remaining(deadline)?;
+                    match result{Ok(value)=>{return Ok(value);},Err(error)=>{return Err(ServicePipeError.Provider(error));}}
+                }
+            }
+        }
+    }
+}
+async fn _receive(pipe:CompletionPipe,limit:int,deadline:u64):Result<u8[],ServicePipeError>{
+    let prefix=true;
+    let length=4;
+    let bytes:u8[]=[];
+    while bytes.length<length{
+        _remaining(deadline)?;
+        let need=length-bytes.length;
+        if need>4096{need=4096;}
+        const operation=_operation(pipe.read(need))?;
+        defer{const stopped=operation.cancel();}
+        const readResult=await ownFuture(_wait(clone(operation),deadline));
+        const part=readResult?;
+        if part.eof{return Err(ServicePipeError.Framing(ServiceFrameError.Truncated));}
+        if part.transferred<=0 || part.transferred>need || part.data.length!=part.transferred{
+            return Err(ServicePipeError.Framing(ServiceFrameError.Truncated));
+        }
+        bytes.pushAll(&part.data);
+        if prefix && bytes.length==4{
+            length=match decodeServiceFrameLength(&bytes,limit){
+                Ok(value)=>value,Err(error)=>{return Err(ServicePipeError.Framing(error));}
+            };
+            bytes=[];
+            prefix=false;
+        }
+    }
+    _remaining(deadline)?;
+    return Ok(bytes);
+}
+async fn _write(pipe:CompletionPipe,bytes:u8[],deadline:u64):Result<null,ServicePipeError>{
+    let at=0;
+    while at<bytes.length{
+        _remaining(deadline)?;
+        const part=bytes.slice(at,bytes.length);
+        const operation=_operation(pipe.write(&part))?;
+        defer{const stopped=operation.cancel();}
+        const writeResult=await ownFuture(_wait(clone(operation),deadline));
+        const sent=writeResult?;
+        if sent.eof||sent.transferred<1||sent.transferred>part.length{return Err(ServicePipeError.Closed);}
+        at+=sent.transferred;
+    }
+    _remaining(deadline)?;
+    return Ok(null);
+}
+async fn _checkByte(pipe:CompletionPipe,expected:u8,deadline:u64):Result<null,ServicePipeError>{
+    _remaining(deadline)?;
+    const reading=_operation(pipe.read(1))?;
+    defer{const stopped=reading.cancel();}
+    const readResult=await ownFuture(_wait(clone(reading),deadline));
+    const value=readResult?;
+    if value.eof||value.transferred!=1||value.data.length!=1||value.data[0]!=expected{
+        return Err(ServicePipeError.Unauthorized);
+    }
+    return Ok(null);
+}
+fn _frame(bytes:&u8[],limit:int):Result<u8[],ServicePipeError>{
+    match encodeServiceFrame(bytes,limit){
+        Ok(wire)=>{return Ok(wire);},Err(error)=>{return Err(ServicePipeError.Framing(error));}
+    }
+}
+
+export fn listenPrivateServicePipe(port:&CompletionPort,name:&string,method:&ServicePipeMethod):Result<ServicePipeListener,ServicePipeError>{
+    if method.version<1||method.maxFrameBytes<0||method.maxFrameBytes>_MAX_PAYLOAD{
+        return Err(ServicePipeError.Invalid);
+    }
+    const pipe=match port.createPrivatePipe(name,&method.expectedSid){
+        Ok(value)=>value,Err(error)=>{return Err(ServicePipeError.Provider(error));}
+    };
+    return Ok(new ServicePipeListener{_pipe:pipe,_name:clone(name),_method:clone(method),_started:share(false)});
+}
+export fn ServicePipeListener.name(self:&Self):string=>clone(self._name);
+export fn ServicePipeListener.serveUnary(self:&Self,runtime:&ServiceRuntime,timeoutMs:int,
+    handler:fn(&string,&u8[]):Result<u8[],ServicePipeError>):Future<Result<null,ServicePipeError>>{
+    match _deadline(timeoutMs){
+        Ok(deadline)=>{return _serve(clone(self),clone(runtime),deadline,handler);},
+        Err(error)=>{return Future<Result<null,ServicePipeError>>.ready(Err(error));}
+    }
+}
+async fn _serve(listener:ServicePipeListener,runtime:ServiceRuntime,deadline:u64,
+    handler:fn(&string,&u8[]):Result<u8[],ServicePipeError>):Result<null,ServicePipeError>{
+    _remaining(deadline)?;
+    if write(listener._started,claim=>replace(claim,true)){return Err(ServicePipeError.Closed);}
+    const pipe=clone(listener._pipe);
+    const accept=_operation(pipe.accept())?;
+    defer{const stopped=accept.cancel();}
+    const accepted=await ownFuture(_wait(clone(accept),deadline));
+    accepted?;
+    // Windows binds impersonation to the last message read by this server.
+    // The fixed hello is the only byte read before SID and route admission.
+    const hello=await ownFuture(_checkByte(clone(pipe),_HELLO,deadline));
+    hello?;
+    const sid=match pipe.clientUserSid(){
+        Ok(value)=>value,Err(_)=>{return Err(ServicePipeError.Unauthorized);}
+    };
+    if sid!=listener._method.expectedSid{return Err(ServicePipeError.Unauthorized);}
+    const now=i64(monotonicNanos()/1000000);
+    const requestedUntil=i64(deadline/1000000);
+    if requestedUntil<=now{return Err(ServicePipeError.Timeout);}
+    const limit=listener._method.maxFrameBytes;
+    const lease=match runtime.admitPipe(&listener._method.tenant,&listener._method.service,&listener._method.method,listener._method.version,&sid,&listener._name,now,requestedUntil){
+        Ok(value)=>value,Err(error)=>{return Err(ServicePipeError.Admission(error));}
+    };
+    defer{lease.release();}
+    const admittedUntil=u64(lease.deadline())*1000000;
+    const ready=await ownFuture(_write(clone(pipe),[_READY],admittedUntil));
+    ready?;
+    const request=await ownFuture(_receive(clone(pipe),limit,admittedUntil));
+    const bytes=request?;
+    _remaining(admittedUntil)?;
+    const response=handler(&sid,&bytes)?;
+    _remaining(admittedUntil)?;
+    const wire=_frame(&response,limit)?;
+    return await ownFuture(_write(pipe,wire,admittedUntil));
+}
+
+export fn callServicePipe(port:&CompletionPort,name:&string,identity:&PipeServerIdentity,payload:&u8[],maxFrameBytes:int,
+    timeoutMs:int):Future<Result<u8[],ServicePipeError>>{
+    if maxFrameBytes<0||maxFrameBytes>_MAX_PAYLOAD{
+        return Future<Result<u8[],ServicePipeError>>.ready(Err(ServicePipeError.Invalid));
+    }
+    const until=_deadline(timeoutMs);
+    match until{
+        Err(error)=>{return Future<Result<u8[],ServicePipeError>>.ready(Err(error));},
+        Ok(deadline)=>{
+            match _frame(payload,maxFrameBytes){
+                Ok(wire)=>{return _call(clone(port),clone(name),clone(identity),wire,maxFrameBytes,deadline);},
+                Err(error)=>{return Future<Result<u8[],ServicePipeError>>.ready(Err(error));}
+            }
+        }
+    }
+}
+async fn _call(port:CompletionPort,name:string,identity:PipeServerIdentity,wire:u8[],limit:int,deadline:u64):Result<u8[],ServicePipeError>{
+    _remaining(deadline)?;
+    const pipe=match port.connectPipeToServer(&name,identity.processId,identity.creationTime,&identity.userSid){
+        Ok(value)=>value,Err(error)=>{return Err(ServicePipeError.Provider(error));}
+    };
+    const hello=await ownFuture(_write(clone(pipe),[_HELLO],deadline));
+    hello?;
+    const accepted=await ownFuture(_checkByte(clone(pipe),_READY,deadline));
+    accepted?;
+    const sent=await ownFuture(_write(clone(pipe),wire,deadline));
+    sent?;
+    return await ownFuture(_receive(pipe,limit,deadline));
+}
+}

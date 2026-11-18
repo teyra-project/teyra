@@ -1,0 +1,152 @@
+@cfg(os=="macos"||os=="linux"){
+// gRPC messages over the shared HTTP/2 server stream. The HTTP/2 dispatcher owns
+// connection admission, flow control, the single reader and physical output.
+import {H2ServerRequest,H2ServerStream,H2ServerInput} from "std/http2/server";
+import {H2NativeHeader} from "std/http2/nghttp2";
+import {H2Request} from "std/http2/session";
+import {HpackHeader} from "std/http2/hpack";
+import {validateH2GrpcRequestHeaders} from "std/grpc/h2_unary";
+import {GrpcMessageDecoder,GrpcMessageStreamError,GrpcMessageStreamLimits,GrpcStreamMessage,makeGrpcMessageDecoder} from "std/grpc/message_stream";
+import {GrpcMetadata,GrpcUnaryHttpResponse,GrpcStatusCode,validateGrpcResponseMetadata} from "std/grpc/unary_mapping";
+import {encodeMessage} from "std/grpc/message_envelope";
+import {ByteStreamInfo,StreamRole} from "std/net/stream";
+import {Future,Task,ownFuture} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {fromUtf8,utf8Lossy,codeUnitAt,toString} from "std/text";
+import {clone,share,read,write} from "std/memory";
+export enum GrpcServerStreamError{InvalidArgument,Busy,Closed,Cancelled,DeadlineExceeded,MalformedRequest,LimitExceeded,UnsupportedCompression,Transport(string)}
+struct _Server{
+ decoder:GrpcMessageDecoder;segment:u8[];at:int;inputEnded:bool;failure:GrpcServerStreamError|null;
+ reading:bool;writing:bool;started:bool;finished:bool;inputValidated:bool;outputHeaders:GrpcMetadata[];sentMessages:int;sentBytes:int;
+}
+export struct GrpcServerStream{
+ private _stream:H2ServerStream;private _state:Shared<_Server>;private _deadline:u64;private _maximumDeadline:u64;
+ private _path:string;private _authority:string;private _metadata:GrpcMetadata[];private _clientStreaming:bool;private _serverStreaming:bool;private _limits:GrpcMessageStreamLimits;
+}
+fn _decoderError(error:GrpcMessageStreamError):GrpcServerStreamError{match error{GrpcMessageStreamError.LimitExceeded=>{return GrpcServerStreamError.LimitExceeded;},GrpcMessageStreamError.InvalidLimits=>{return GrpcServerStreamError.InvalidArgument;},_=>{return GrpcServerStreamError.MalformedRequest;}}}
+fn _text(bytes:&u8[]):Result<string,GrpcServerStreamError>{match fromUtf8(bytes){Ok(value)=>{return Ok(value);},Err(_)=>{return Err(GrpcServerStreamError.MalformedRequest);}}}
+fn _timeout(value:&string,now:u64,maximum:u64):Result<u64,GrpcServerStreamError>{
+ if value.length<2||value.length>9{return Err(GrpcServerStreamError.MalformedRequest);}let count:u64=0;
+ for(let i=0;i<value.length-1;i+=1){const unit=match codeUnitAt(value,i){Ok(v)=>{v},Err(_)=>{return Err(GrpcServerStreamError.MalformedRequest);}};if unit<48||unit>57{return Err(GrpcServerStreamError.MalformedRequest);}count=count*u64(10)+u64(unit-48);}
+ const suffix=match codeUnitAt(value,value.length-1){Ok(unit)=>{unit},Err(_)=>{return Err(GrpcServerStreamError.MalformedRequest);}};let factor:u64=0;match suffix{72=>{factor=3600000000000;},77=>{factor=60000000000;},83=>{factor=1000000000;},109=>{factor=1000000;},117=>{factor=1000;},110=>{factor=1;},_=>{return Err(GrpcServerStreamError.MalformedRequest);}}
+ if count>(maximum-now)/factor{return Ok(maximum);}return Ok(now+count*factor);
+}
+// maxDeadline is the application's absolute monotonic cap. An incoming timeout
+// can shorten it; request metadata cannot extend connection/application limits.
+export fn makeGrpcServerStream(request:&H2ServerRequest,stream:H2ServerStream,clientStreaming:bool,serverStreaming:bool,limits:&GrpcMessageStreamLimits,maxDeadline:u64):Result<GrpcServerStream,GrpcServerStreamError>{
+ const now=monotonicNanos();if maxDeadline<=now||maxDeadline-now>86400000000000||request.streamId!=stream.id()||request.headers.length<4||request.headers.length>128{return Err(GrpcServerStreamError.InvalidArgument);}
+ let method:u8[]=[];let scheme:u8[]=[];let authority:u8[]=[];let path:u8[]=[];let fields:HpackHeader[]=[];let metadata:GrpcMetadata[]=[];let deadline=maxDeadline;let timeoutCount=0;let encodingCount=0;let bytes=0;let ordinary=false;
+ for(let i=0;i<request.headers.length;i+=1){const field=&request.headers[i];if field.name.length<1||field.name.length>256||field.value.length>8192||field.name.length+field.value.length+32>16384-bytes{return Err(GrpcServerStreamError.LimitExceeded);}bytes+=field.name.length+field.value.length+32;
+  const name=_text(field.name)?;if name.startsWith(":"){if ordinary{return Err(GrpcServerStreamError.MalformedRequest);}}else{ordinary=true;}
+  const application=!name.startsWith(":")&&!name.startsWith("grpc-")&&name!="content-type"&&name!="content-length"&&name!="te"&&name!="user-agent";
+  if application{let printable=true;for(let k=0;k<field.value.length;k+=1){if field.value[k]<u8(32)||field.value[k]>u8(126){printable=false;}}if !printable{continue;}}
+  const value=_text(field.value)?;
+  if name==":method"{method=clone(field.value);}else if name==":scheme"{scheme=clone(field.value);}else if name==":authority"{authority=clone(field.value);}else if name==":path"{path=clone(field.value);}
+  if name=="grpc-timeout"{timeoutCount+=1;if timeoutCount!=1{return Err(GrpcServerStreamError.MalformedRequest);}deadline=_timeout(value,now,maxDeadline)?;}
+  if name=="grpc-encoding"{encodingCount+=1;if encodingCount!=1{return Err(GrpcServerStreamError.MalformedRequest);}if value!="identity"{return Err(GrpcServerStreamError.UnsupportedCompression);}continue;}
+  fields.push(new HpackHeader{name:clone(field.name),value:clone(field.value),neverIndexed:false});
+  if application{metadata.push(new GrpcMetadata{name:name,value:value});}
+ }
+ const info=stream.info();if info.role!=StreamRole.Server{return Err(GrpcServerStreamError.InvalidArgument);}const secure=info.tls!=null;
+ const authorityText=_text(authority)?;
+ const mapped=new H2Request{streamId:request.streamId,method:method,scheme:scheme,authority:authority,path:clone(path),headers:fields,body:[]};
+ match validateH2GrpcRequestHeaders(&mapped,secure){Ok(_)=>{},Err(_)=>{return Err(GrpcServerStreamError.MalformedRequest);}}
+ _metadata([],metadata,0)?;
+ const decoder=match makeGrpcMessageDecoder(limits){Ok(value)=>{value},Err(_)=>{return Err(GrpcServerStreamError.InvalidArgument);}};
+ if deadline<=now{return Err(GrpcServerStreamError.DeadlineExceeded);}
+ return Ok(new GrpcServerStream{_stream:stream,_state:share(new _Server{decoder:decoder,segment:[],at:0,inputEnded:request.endStream,failure:null,reading:false,writing:false,started:false,finished:false,inputValidated:false,outputHeaders:[],sentMessages:0,sentBytes:0}),_deadline:deadline,_maximumDeadline:maxDeadline,_path:_text(path)?,_authority:authorityText,_metadata:metadata,_clientStreaming:clientStreaming,_serverStreaming:serverStreaming,_limits:clone(limits)});
+}
+export fn GrpcServerStream.path(self:&Self):string=>clone(self._path);
+export fn GrpcServerStream.authority(self:&Self):string=>clone(self._authority);
+export fn GrpcServerStream.restrictDeadline(self:&mut Self,deadline:u64):Result<null,GrpcServerStreamError>{
+ if deadline<=monotonicNanos(){return Err(GrpcServerStreamError.DeadlineExceeded);}
+ if deadline<self._deadline{self._deadline=deadline;}return Ok(null);
+}
+export fn GrpcServerStream.metadata(self:&Self):GrpcMetadata[]=>clone(self._metadata);
+export fn GrpcServerStream.info(self:&Self):ByteStreamInfo=>self._stream.info();
+export fn GrpcServerStream.deadline(self:&Self):u64=>self._deadline;
+fn _live(call:&GrpcServerStream):Result<null,GrpcServerStreamError>{if read(call._state,state=>state.finished){return Err(GrpcServerStreamError.Closed);}if monotonicNanos()>=call._deadline{return Err(GrpcServerStreamError.DeadlineExceeded);}return Ok(null);}
+fn _failed(call:&GrpcServerStream,error:&GrpcServerStreamError){write(call._state,state=>{if state.failure==null{state.failure=clone(error);}});}
+fn _cancelled(call:&GrpcServerStream){const changed=write(call._state,state=>{if state.finished{return false;}state.finished=true;state.failure=GrpcServerStreamError.Cancelled;state.decoder.abort();state.segment=[];state.at=0;return true;});if changed{call._stream.reset(8);const ignored=call._stream.discard();}}
+fn _transport<T>(result:Result<T,string>):Result<T,GrpcServerStreamError>{match result{Ok(value)=>{return Ok(value);},Err(error)=>{return Err(GrpcServerStreamError.Transport(error));}}}
+fn _observe<T>(call:&GrpcServerStream,pending:Future<Result<T,GrpcServerStreamError>>):Future<Result<T,GrpcServerStreamError>>{
+ const observer=clone(pending);const held=clone<GrpcServerStream>(call);match pending.task(){task:Task=>{task.onFinish(()=>{if observer.isCancelled(){_cancelled(held);}});},null=>{}}
+ if pending.isCancelled(){_cancelled(call);}return pending;
+}
+export fn GrpcServerStream.next(self:&Self):Future<Result<GrpcStreamMessage|null,GrpcServerStreamError>>=>_observe(self,_next(clone<GrpcServerStream>(self)));
+async fn _next(call:GrpcServerStream):Result<GrpcStreamMessage|null,GrpcServerStreamError>{
+ _live(call)?;const claimed=write(call._state,state=>{if state.reading{return false;}state.reading=true;return true;});if !claimed{return Err(GrpcServerStreamError.Busy);}
+ const returned=share(false);defer{write(call._state,state=>{state.reading=false;});if !read(returned,value=>value){_cancelled(call);}}
+ const result=await ownFuture(_nextBody(clone(call)));match &result{Err(error)=>{_failed(call,error);},_=>{}}write(returned,value=>{value=true;});return result;
+}
+async fn _nextBody(call:GrpcServerStream):Result<GrpcStreamMessage|null,GrpcServerStreamError>{
+ while true{
+  _live(call)?;
+  const available=write<_Server,Result<GrpcStreamMessage|null,GrpcServerStreamError>>(call._state,state=>{
+   match &state.failure{error:GrpcServerStreamError=>{return Err(clone(error));},null=>{}}
+   if state.at<state.segment.length{const count=match state.decoder.feedSomeAt(state.segment,state.at){Ok(value)=>{value},Err(error)=>{return Err(_decoderError(error));}};state.at+=count;if state.at==state.segment.length{state.segment=[];state.at=0;}}
+   match state.decoder.next(){Ok(value)=>{return Ok(value);},Err(error)=>{return Err(_decoderError(error));}}
+  })?;
+  match available{message:GrpcStreamMessage=>{if !call._clientStreaming&&read(call._state,state=>state.decoder.messageCount()>1){return Err(GrpcServerStreamError.MalformedRequest);}_transport(call._stream.acknowledge(message.wireBytes))?;return Ok(message);},null=>{}}
+  if read(call._state,state=>state.inputEnded){
+   write<_Server,Result<null,GrpcServerStreamError>>(call._state,state=>{match state.decoder.finish(){Ok(_)=>{},Err(error)=>{return Err(_decoderError(error));}}if !call._clientStreaming&&state.decoder.messageCount()!=1{return Err(GrpcServerStreamError.MalformedRequest);}state.inputValidated=true;return Ok(null);})?;return Ok(null);
+  }
+  const pending=await ownFuture(call._stream.next(call._deadline));
+  if monotonicNanos()>=call._deadline{return Err(GrpcServerStreamError.DeadlineExceeded);}
+  const input=_transport(pending)?;
+  match input{H2ServerInput.Data(bytes)=>{if bytes.length>call._limits.maxBufferedBytes{return Err(GrpcServerStreamError.LimitExceeded);}write(call._state,state=>{state.segment=clone(bytes);state.at=0;});},H2ServerInput.End=>{write(call._state,state=>{state.inputEnded=true;});},H2ServerInput.Reset(_)=>{return Err(GrpcServerStreamError.Cancelled);},H2ServerInput.Trailers(_)=>{return Err(GrpcServerStreamError.MalformedRequest);}}
+ }
+}
+// A unary business handler must observe the request EOS before committing a
+// side effect. This helper validates exactly one inbound message first.
+export fn GrpcServerStream.unaryRequest(self:&Self):Future<Result<u8[],GrpcServerStreamError>>{
+ if self._clientStreaming{return Future<Result<u8[],GrpcServerStreamError>>.ready(Err(GrpcServerStreamError.InvalidArgument));}return _observe(self,_unaryRequest(clone<GrpcServerStream>(self)));
+}
+async fn _unaryRequest(call:GrpcServerStream):Result<u8[],GrpcServerStreamError>{
+ const first=(await ownFuture(call.next()))?;let payload:u8[]=[];match first{message:GrpcStreamMessage=>{payload=clone(message.payload);},null=>{return Err(GrpcServerStreamError.MalformedRequest);}}
+ match (await ownFuture(call.next()))?{message:GrpcStreamMessage=>{return Err(GrpcServerStreamError.MalformedRequest);},null=>{return Ok(payload);}}
+}
+fn _metadata(initial:&GrpcMetadata[],fields:&GrpcMetadata[],status:int):Result<H2NativeHeader[],GrpcServerStreamError>{
+ let headers=[new GrpcMetadata{name:"content-type",value:"application/grpc"}];headers.pushAll(initial);if fields.length>62{return Err(GrpcServerStreamError.LimitExceeded);}for(let i=0;i<fields.length;i+=1){if fields[i].name=="content-type"||fields[i].name=="content-length"||fields[i].name=="connection"||fields[i].name=="transfer-encoding"||fields[i].name=="te"||fields[i].name=="keep-alive"||fields[i].name=="proxy-connection"||fields[i].name=="upgrade"||fields[i].name=="http2-settings"||fields[i].name.startsWith("grpc-"){return Err(GrpcServerStreamError.InvalidArgument);}}
+ const value=toString(status);let terminal=clone(fields);terminal.push(new GrpcMetadata{name:"grpc-status",value:value});const response=new GrpcUnaryHttpResponse{httpStatus:200,headers:headers,body:[],trailers:terminal};match validateGrpcResponseMetadata(response){Ok(_)=>{},Err(_)=>{return Err(GrpcServerStreamError.InvalidArgument);}}
+ let output:H2NativeHeader[]=[];for(let i=0;i<fields.length;i+=1){output.push(new H2NativeHeader{name:utf8Lossy(fields[i].name),value:utf8Lossy(fields[i].value)});}return Ok(output);
+}
+fn _code(status:GrpcStatusCode):int{match status{GrpcStatusCode.Success=>{return 0;},GrpcStatusCode.Cancelled=>{return 1;},GrpcStatusCode.Unknown=>{return 2;},GrpcStatusCode.InvalidArgument=>{return 3;},GrpcStatusCode.DeadlineExceeded=>{return 4;},GrpcStatusCode.NotFound=>{return 5;},GrpcStatusCode.AlreadyExists=>{return 6;},GrpcStatusCode.PermissionDenied=>{return 7;},GrpcStatusCode.ResourceExhausted=>{return 8;},GrpcStatusCode.FailedPrecondition=>{return 9;},GrpcStatusCode.Aborted=>{return 10;},GrpcStatusCode.OutOfRange=>{return 11;},GrpcStatusCode.Unimplemented=>{return 12;},GrpcStatusCode.Internal=>{return 13;},GrpcStatusCode.Unavailable=>{return 14;},GrpcStatusCode.DataLoss=>{return 15;},GrpcStatusCode.Unauthenticated=>{return 16;}}}
+fn _header(name:&string,value:&string):H2NativeHeader=>new H2NativeHeader{name:utf8Lossy(name),value:utf8Lossy(value)};
+export fn GrpcServerStream.start(self:&Self,metadata:&GrpcMetadata[]):Future<Result<null,GrpcServerStreamError>>{match _metadata([],metadata,0){Ok(_)=>{},Err(error)=>{return Future<Result<null,GrpcServerStreamError>>.ready(Err(error));}}return _observe(self,_start(clone<GrpcServerStream>(self),clone(metadata)));}
+async fn _start(call:GrpcServerStream,metadata:GrpcMetadata[]):Result<null,GrpcServerStreamError>{
+ _live(call)?;const fields=_metadata([],metadata,0)?;
+ write<_Server,Result<null,GrpcServerStreamError>>(call._state,state=>{if state.writing{return Err(GrpcServerStreamError.Busy);}if state.started{return Err(GrpcServerStreamError.InvalidArgument);}state.writing=true;return Ok(null);})?;
+ const returned=share(false);defer{write(call._state,state=>{state.writing=false;});if !read(returned,value=>value){_cancelled(call);}}
+ let headers=[_header(":status","200"),_header("content-type","application/grpc")];headers.pushAll(fields);
+ _transport(await ownFuture(call._stream.response(headers,false,call._deadline)))?;write(call._state,state=>{state.started=true;state.outputHeaders=clone(metadata);});write(returned,value=>{value=true;});return Ok(null);
+}
+export fn GrpcServerStream.send(self:&Self,payload:&u8[]):Future<Result<null,GrpcServerStreamError>>{
+ if payload.length>self._limits.maxMessageBytes{return Future<Result<null,GrpcServerStreamError>>.ready(Err(GrpcServerStreamError.LimitExceeded));}return _observe(self,_send(clone<GrpcServerStream>(self),clone(payload)));
+}
+async fn _send(call:GrpcServerStream,payload:u8[]):Result<null,GrpcServerStreamError>{
+ _live(call)?;const wire=match encodeMessage(payload){Ok(value)=>{value},Err(_)=>{return Err(GrpcServerStreamError.LimitExceeded);}};
+ const claimed=write<_Server,Result<bool,GrpcServerStreamError>>(call._state,state=>{if state.writing{return Err(GrpcServerStreamError.Busy);}if !call._serverStreaming&&state.sentMessages!=0||state.sentMessages>=call._limits.maxMessages||wire.length>call._limits.maxEncodedBytes-state.sentBytes{return Err(GrpcServerStreamError.LimitExceeded);}state.writing=true;return Ok(!state.started);})?;
+ const returned=share(false);defer{write(call._state,state=>{state.writing=false;});if !read(returned,value=>value){_cancelled(call);}}
+ if claimed{_transport(await ownFuture(call._stream.response([_header(":status","200"),_header("content-type","application/grpc")],false,call._deadline)))?;write(call._state,state=>{state.started=true;});}
+ _transport(await ownFuture(call._stream.write(wire,false,call._deadline)))?;write(call._state,state=>{state.sentMessages+=1;state.sentBytes+=payload.length+5;});write(returned,value=>{value=true;});return Ok(null);
+}
+export fn GrpcServerStream.finish(self:&Self,status:GrpcStatusCode,trailers:&GrpcMetadata[]):Future<Result<null,GrpcServerStreamError>>{const initial=read(self._state,state=>clone(state.outputHeaders));match _metadata(initial,trailers,_code(status)){Ok(_)=>{},Err(error)=>{return Future<Result<null,GrpcServerStreamError>>.ready(Err(error));}}return _observe(self,_finish(clone<GrpcServerStream>(self),status,clone(trailers)));}
+async fn _finish(call:GrpcServerStream,status:GrpcStatusCode,trailers:GrpcMetadata[]):Result<null,GrpcServerStreamError>{
+ if read(call._state,state=>state.finished){return Err(GrpcServerStreamError.Closed);}let deadline=call._deadline;if monotonicNanos()>=deadline{if status!=GrpcStatusCode.DeadlineExceeded||monotonicNanos()>=call._maximumDeadline{return Err(GrpcServerStreamError.DeadlineExceeded);}deadline=call._maximumDeadline;}const initial=read(call._state,state=>clone(state.outputHeaders));let fields=_metadata(initial,trailers,_code(status))?;fields.push(_header("grpc-status",toString(_code(status))));
+ const started=write<_Server,Result<bool,GrpcServerStreamError>>(call._state,state=>{if state.writing{return Err(GrpcServerStreamError.Busy);}if status==GrpcStatusCode.Success{if state.failure!=null||!state.inputValidated||!call._serverStreaming&&state.sentMessages!=1{return Err(GrpcServerStreamError.InvalidArgument);}}state.writing=true;return Ok(state.started);})?;
+ const returned=share(false);defer{write(call._state,state=>{state.writing=false;});if !read(returned,value=>value){_cancelled(call);}}
+ if started{_transport(await ownFuture(call._stream.trailers(fields,deadline)))?;}else{let headers=[_header(":status","200"),_header("content-type","application/grpc")];headers.pushAll(fields);_transport(await ownFuture(call._stream.response(headers,true,deadline)))?;}
+ write(call._state,state=>{state.finished=true;state.decoder.abort();state.segment=[];state.at=0;});const ignored=call._stream.discard();write(returned,value=>{value=true;});return Ok(null);
+}
+export fn GrpcServerStream.cancel(self:&Self):bool{const changed=write(self._state,state=>{if state.finished{return false;}state.finished=true;state.failure=GrpcServerStreamError.Cancelled;state.decoder.abort();state.segment=[];state.at=0;return true;});if changed{self._stream.reset(8);const ignored=self._stream.discard();}return changed;}
+export fn GrpcServerStream.discard(self:&Self):Result<null,GrpcServerStreamError>{if !read(self._state,state=>state.finished){self.cancel();return Ok(null);}write(self._state,state=>{state.decoder.abort();state.segment=[];state.at=0;});return _transport(self._stream.discard());}
+// Error replies before a call exists (for example invalid timeout or unsupported
+// compression) use the handler's transport deadline, not an expired wire timeout.
+export fn rejectGrpcServerStream(stream:&H2ServerStream,status:GrpcStatusCode,deadlineNanos:u64):Future<Result<null,GrpcServerStreamError>>{
+ if status==GrpcStatusCode.Success{return Future<Result<null,GrpcServerStreamError>>.ready(Err(GrpcServerStreamError.InvalidArgument));}
+ let headers=[_header(":status","200"),_header("content-type","application/grpc"),_header("grpc-status",toString(_code(status)))];if status==GrpcStatusCode.Unimplemented{headers.push(_header("grpc-accept-encoding","identity"));}
+ const pending=stream.response(headers,true,deadlineNanos);return pending.mapOwned(result=>_transport(clone<Result<null,string>>(result)));
+}
+
+}

@@ -1,0 +1,270 @@
+import {ProtoLimits,ProtoIdempotencyLevel,GrpcServiceDescriptor,GrpcMethodDescriptor,parseProto3} from "std/protobuf/schema";
+import {ValidatedGrpcService,validateGrpcServiceContract,makeCheckedUnaryRequest} from "std/service/contracts";
+import {GrpcStatusCode} from "std/grpc/unary_mapping";
+import {makeH2TlsRequestFromMapping} from "std/grpc/h2_unary";
+import {GrpcH2TlsUnaryClientError,connectGrpcH2TlsUnaryIpv4,connectGrpcH2MutualTlsUnaryIpv4} from "std/grpc/h2_tls_unary_client";
+import {GrpcH2ClientIdentity,GrpcH2TlsError,GrpcH2TlsTransport,connectGrpcH2MutualTlsIpv4} from "std/grpc/h2_tls_transport";
+import {GrpcH2UnaryClient,GrpcH2UnaryClientError} from "std/grpc/h2_unary_engine";
+import {H2NativeHeader,H2NativeSession,H2NativeEvent,newH2NativeEventSession} from "std/http2/nghttp2";
+import {H2ServerLimits,newH2ServerConnection} from "std/http2/server";
+import {newH2TlsConnection} from "std/http2/tls";
+import {StreamRole} from "std/net/stream";
+import {TlsServerProtocol,ClientCertificatePolicy,newTlsServerContext} from "std/server/tls";
+import {TcpListener} from "std/tcp_server";
+import {ServiceTlsTarget,ServicePrincipal,ServiceTarget,ServiceRoute,makeServiceRuntime} from "std/service/runtime";
+import {bindGrpcMtlsUnary,dispatchGrpcMtlsUnary} from "std/service/grpc/transport";
+import {IoLoop} from "std/io_loop";
+import {Poll,ownFuture} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {readBytes} from "std/fs";
+import {encodeHex} from "std/encoding";
+import {HpackHeader} from "std/http2/hpack";
+import {clone,share,read,write} from "std/memory";
+import {utf8Lossy,fromUtf8,codeUnitAt,toString} from "std/text";
+import {args} from "std/process";
+import {print,eprint} from "std/io";
+
+fn contract():Result<ValidatedGrpcService,string>{
+    const source="syntax=\"proto3\";package demo;message Request{bytes value=1;}message Reply{bytes value=1;}service Echo{rpc Call(Request)returns(Reply);}";
+    const limits=new ProtoLimits{maxSourceUnits:4096,maxTokens:1024,maxDeclarations:16,maxFields:32,maxOutputUnits:32768,maxMessageDepth:8};
+    const file=parseProto3(&source,&limits)?;
+    const method=new GrpcMethodDescriptor{name:"Call",fullMethodName:"/demo.Echo/Call",inputType:".demo.Request",outputType:".demo.Reply",
+        clientStreaming:false,serverStreaming:false,deprecated:false,deprecatedSpecified:false,
+        idempotencyLevel:ProtoIdempotencyLevel.Unknown,idempotencyLevelSpecified:false};
+    const service=new GrpcServiceDescriptor{name:"Echo",fullName:"demo.Echo",methods:[method],deprecated:false,deprecatedSpecified:false};
+    match validateGrpcServiceContract(&file,&service){Ok(value)=>{return Ok(value);},Err(error)=>{return Err(error.message);}}
+}
+fn tlsonly(mode:&string):bool=>mode=="missing-cert"||mode=="untrusted-client"||mode=="wrong-server-ca"||mode=="stall";
+fn requestBytes():u8[]=>[10,3,0,255,7];
+fn replyBytes():u8[]=>[10,3,7,255,0];
+fn replyHandler(mode:&string,body:&u8[]):Result<u8[],GrpcStatusCode>{
+    if mode!="success"{panic("unauthorized request reached handler");}
+    if body.length!=5||body[0]!=10||body[1]!=3||body[2]!=0||body[3]!=255||body[4]!=7{return Err(GrpcStatusCode.InvalidArgument);}
+    return Ok(replyBytes());
+}
+async fn server(loop:IoLoop,mode:string,root:string):Result<null,string>{
+    const policy=newTlsServerContext(root+"/server.pem",root+"/server.key",TlsServerProtocol.Http2,ClientCertificatePolicy.Required,root+"/ca.pem")?;
+    defer{policy.close();}
+    const listener=TcpListener.bindIpv4("127.0.0.1",0)?;
+    defer{listener.shutdown();}
+    const port=listener.localPort();
+    const endpoint=new ServiceTlsTarget{host:"127.0.0.1",port:port,authority:"localhost"};
+    let configured=clone(endpoint);
+    if mode=="wrong-route"{configured.port=1;}
+    let limitMs=2000;
+    if mode=="body-deadline"{limitMs=150;}
+    const fingerprint=readBytes(root+"/approved.sha256")?;
+    const route=new ServiceRoute{tenant:"west",service:"Echo",method:"Call",version:1,
+        peer:ServicePrincipal.CertificateSha256(fingerprint),target:ServiceTarget.MutualTls(configured),maxInFlight:1,maxDurationMs:limitMs,callsPerWindow:1,windowMs:5000};
+    const runtime=match makeServiceRuntime([route]){Ok(value)=>value,Err(_)=>{return Err("invalid mutual TLS route");}};
+    const service=contract()?;
+    const binding=bindGrpcMtlsUnary(&service,0,"west","Echo",1,&endpoint,64)?;
+    print("ready "+toString(port));
+    let acceptFor:u64=4000000000;
+    if mode=="stall"{acceptFor=1300000000;}
+    const acceptUntil=monotonicNanos()+acceptFor;
+    const opening=listener.acceptTlsByteStream(&policy,&loop,acceptUntil);
+    const accepted=await ownFuture(opening);
+    const owned=match accepted{
+        Ok(value)=>value,
+        Err(error)=>{
+            if tlsonly(&mode){
+                if mode=="stall"&&error!="TLS handshake timed out"&&error!="TLS handshake deadline expired or exceeds24hours"{
+                    return Err("stalled handshake failed outside deadline: "+error);
+                }
+                print("TLS_REFUSED_BEFORE_H2="+mode);
+                return Ok(null);
+            }
+            return Err(error);
+        }
+    };
+    if tlsonly(&mode){owned.stream().close();return Err("TLS-negative fixture reached verified HTTP/2");}
+    const tls=newH2TlsConnection(owned,StreamRole.Server,1,131072)?;
+    const connection=newH2ServerConnection(tls,new H2ServerLimits{maxStreams:1,ioTimeoutNanos:3000000000})?;
+    defer{connection.close();}
+    const calls=share(0);
+    const deadline=monotonicNanos()+3000000000;
+    const serving=connection.serve((request,stream)=>dispatchGrpcMtlsUnary(clone(binding),clone(runtime),request,stream,deadline,body=>{
+        write(calls,value=>{value+=1;});
+        return replyHandler(&mode,body);
+    }));
+    const result=await ownFuture(serving);
+    const stats=result?;
+    let expectedCalls=0;
+    if mode=="success"{expectedCalls=1;}
+    if stats.started!=1||runtime.active()!=0||read(calls,value=>value)!=expectedCalls{
+        return Err("application callback or route lease did not match expected transport outcome");
+    }
+    if mode=="success"{print("HANDLER_EXECUTED_EXACTLY_ONCE");}
+    else{print("HANDLER_UNREACHED="+mode);}
+    return Ok(null);
+}
+
+fn parsePort(text:&string):Result<int,string>{
+    if text.length<1||text.length>5{return Err("invalid fixture port");}
+    let port=0;
+    for(let i=0;i<text.length;i+=1){
+        const unit=codeUnitAt(text,i)?;
+        if unit<48||unit>57{return Err("invalid decimal port");}
+        port=port*10+unit-48;
+    }
+    if port<1||port>65535{return Err("fixture port out of range");}
+    return Ok(port);
+}
+async fn connect(loop:IoLoop,mode:string,root:string,port:int,pin:u8[]):Result<GrpcH2UnaryClient,GrpcH2TlsUnaryClientError>{
+    let ca=root+"/ca.pem";
+    if mode=="wrong-server-ca"{ca=root+"/rogue-ca.pem";}
+    if mode=="missing-cert"{
+        return await ownFuture(connectGrpcH2TlsUnaryIpv4([127,0,0,1],port,"localhost",&ca,&pin,&loop,2500));
+    }
+    let subject="approved";
+    if mode=="wrong-client"{subject="other";}
+    if mode=="untrusted-client"{subject="rogue";}
+    const identity=new GrpcH2ClientIdentity{certificateChainPath:root+"/"+subject+".pem",privateKeyPath:root+"/"+subject+".key"};
+    return await ownFuture(connectGrpcH2MutualTlsUnaryIpv4([127,0,0,1],port,"localhost",&ca,&pin,&loop,2500,&identity));
+}
+fn _header(name:&string,value:&string):H2NativeHeader=>new H2NativeHeader{name:utf8Lossy(name),value:utf8Lossy(value)};
+fn remaining(deadline:u64):Result<int,string>{
+    const now=monotonicNanos();
+    if now>=deadline{return Err("stalled body fixture exceeded its observation window");}
+    return Ok(int((deadline-now+999999)/1000000));
+}
+async fn flushRaw(tls:GrpcH2TlsTransport,session:H2NativeSession,loop:IoLoop,deadline:u64):Result<null,string>{
+    while true{
+        const output=session.nextOutput()?;
+        if output.length==0{return Ok(null);}
+        const sent=await ownFuture(tls.writeAllWithTimeout(&loop,&output,remaining(deadline)?));
+        match sent{Ok(_)=>{},Err(_)=>{return Err("cannot flush local HTTP/2 body-deadline probe");}}
+    }
+}
+async fn stalledBody(loop:IoLoop,root:string,port:int,pin:u8[]):Result<null,string>{
+    const identity=new GrpcH2ClientIdentity{certificateChainPath:root+"/approved.pem",privateKeyPath:root+"/approved.key"};
+    const pending=connectGrpcH2MutualTlsIpv4([127,0,0,1],port,"localhost",root+"/ca.pem",pin,loop,2500,identity);
+    const connected=await ownFuture(pending);
+    const tls=match connected{Ok(value)=>value,Err(_)=>{return Err("body deadline fixture failed TLS");}};
+    defer{tls.close();}
+    const session=newH2NativeEventSession(true,1,65536)?;
+    defer{session.close();}
+    const id=session.request([_header(":method","POST"),_header(":scheme","https"),_header(":authority","localhost"),
+        _header(":path","/demo.Echo/Call"),_header("content-type","application/grpc"),_header("te","trailers"),
+        _header("grpc-timeout","2500m")],false)?;
+    const until=monotonicNanos()+2000000000;
+    while true{
+        const flushed=await ownFuture(flushRaw(clone(tls),clone(session),clone(loop),until));
+        flushed?;
+        const getting=tls.readSomeWithTimeout(&loop,16384,remaining(until)?);
+        const incoming=await ownFuture(getting);
+        match incoming{
+            Ok(value)=>{match value{
+                bytes:u8[]=>{session.receive(&bytes)?;},null=>{return Err("body deadline closed before the gRPC status");}
+            }},
+            Err(_)=>{return Err("body deadline transport failed before the gRPC status");}
+        }
+        while true{
+            match session.pollEvent()?{
+                event:H2NativeEvent=>{
+                    match event{
+                        H2NativeEvent.Header(field)=>{
+                            if field.streamId==id&&fromUtf8(&field.name)?=="grpc-status"{
+                                if fromUtf8(&field.value)?!="4"{return Err("stalled body did not receive DEADLINE_EXCEEDED");}
+                                print("BODY_DEADLINE_EXCEEDED");
+                                return Ok(null);
+                            }
+                        },
+                        _=>{}
+                    }
+                },
+                null=>{break;}
+            }
+        }
+    }
+}
+async fn client(loop:IoLoop,mode:string,root:string,port:int):Result<null,string>{
+    const pin=readBytes(root+"/server.sha256")?;
+    if mode=="body-deadline"{return await ownFuture(stalledBody(loop,root,port,pin));}
+    const connected=await ownFuture(connect(clone(loop),clone(mode),root,port,pin));
+    const session=match connected{
+        Ok(value)=>value,
+        Err(error)=>{
+            if tlsonly(&mode){
+                match error{
+                    GrpcH2TlsUnaryClientError.Tls(reason)=>{
+                        if reason==GrpcH2TlsError.TlsHandshake||reason==GrpcH2TlsError.CertificateVerify||
+                            reason==GrpcH2TlsError.Transport{print("CLIENT_TLS_REFUSED="+mode);return Ok(null);}
+                        return Err("TLS client failed during unrelated setup");
+                    },
+                    _=>{}
+                }
+            }
+            return Err("TLS failed before expected HTTP/2 call");
+        }
+    };
+    defer{session.close();}
+    if mode=="wrong-server-ca"{return Err("accepted wrong server CA");}
+    const service=contract()?;
+    const mapped=match makeCheckedUnaryRequest(&service,0,requestBytes()){Ok(value)=>value,Err(error)=>{return Err(error.message);}};
+    let authority="localhost";
+    if mode=="wrong-authority"{authority="other.local";}
+    let request=makeH2TlsRequestFromMapping(&mapped,1,utf8Lossy(authority))?;
+    if mode=="wrong-client"{
+        const claimed=readBytes(root+"/approved.sha256")?;
+        request.headers.push(new HpackHeader{name:utf8Lossy("x-client-certificate-sha256"),value:utf8Lossy(encodeHex(&claimed)),neverIndexed:false});
+    }
+    if mode=="wrong-method"{
+        const path=utf8Lossy("/demo.Echo/Other");
+        request.path=clone(path);
+        for(let i=0;i<request.headers.length;i+=1){
+            if fromUtf8(&request.headers[i].name)?==":path"{request.headers[i].value=clone(path);}
+        }
+    }
+    const pending=session.callUnaryWithTimeout(&loop,&request,2000);
+    const outcome=await ownFuture(pending);
+    match outcome{
+        Ok(reply)=>{
+            if mode!="success"||reply.value.length!=5||reply.value[0]!=10||reply.value[1]!=3||
+                reply.value[2]!=7||reply.value[3]!=255||reply.value[4]!=0{return Err("unexpected successful or mismatched reply");}
+            print("MTLS_UNARY_BINARY_ROUNDTRIP");
+            return Ok(null);
+        },
+        Err(error)=>{
+            match error{
+                GrpcH2UnaryClientError.RemoteStatus(status)=>{
+                    if mode=="wrong-method"&&status==GrpcStatusCode.Unimplemented{
+                        print("CLIENT_METHOD_REJECTED");return Ok(null);
+                    }
+                    if (mode=="wrong-client"||mode=="wrong-authority"||mode=="wrong-route")&&status==GrpcStatusCode.PermissionDenied{
+                        print("CLIENT_PERMISSION_DENIED="+mode);return Ok(null);
+                    }
+                },
+                GrpcH2UnaryClientError.Transport=>{
+                    if tlsonly(&mode){print("CLIENT_TLS_REFUSED="+mode);return Ok(null);}
+                },
+                _=>{}
+            }
+        }
+    }
+    return Err("gRPC response did not match expected typed outcome");
+}
+fn run(values:string[]):Result<null,string>{
+    if values.length<3{return Err("fixture arguments require process role, case and private files");}
+    const loop=IoLoop.make();
+    defer{loop.close();}
+    const work=match values[0]{
+        "server"=>server(clone(loop),values[1],values[2]),
+        "client"=>{
+            if values.length!=4{return Err("fixture client needs the assigned port");}
+            const port=parsePort(&values[3])?;
+            client(clone(loop),values[1],values[2],port)
+        },
+        _=>{return Err("unknown fixture process role");}
+    };
+    defer{work.cancel();}
+    const drove=match loop.driveFuture<Result<null,string>>(&work,8500,1024){
+        Ok(value)=>value,Err(_)=>{return Err("fixture could not drive local loop");}
+    };
+    match drove{Poll.Ready(result)=>{return result;},_=>{return Err("local fixture failed to settle");}}
+}
+fn main():int{
+    const arguments=match args(){Ok(value)=>value,Err(error)=>{eprint(error);return 64;}};
+    match run(arguments){Ok(_)=>{return 0;},Err(error)=>{eprint(error);return 1;}}
+}

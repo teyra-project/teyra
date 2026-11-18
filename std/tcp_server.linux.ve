@@ -9,6 +9,11 @@ import { Future } from "std/tasks";
 import { monotonicNanos } from "std/time";
 import { IoLoop, IoWaitHandle, IoEvents, IoStatus, IoLoopError } from "std/io_loop";
 import { HttpRequest, RequestParser } from "std/http1_request";
+import {OwnedByteStream} from "std/net/stream";
+import {acceptSocketWith} from "std/server/socket";
+import {TlsServerContext,acceptTlsByteStream as adoptTlsByteStream} from "std/server/tls";
+import {ownFuture} from "std/tasks";
+import {replace} from "std/memory";
 
 import native fn _socket(domain: int, kind: int, protocol: int): int from "c" as "socket";
 import native fn _bind(fd: int, address: Pointer, length: u32): int from "c" as "bind";
@@ -73,7 +78,7 @@ const _MAX_BODY = 33554432;
 const _READ_CHUNK = 16384;
 const _BACKLOG = 16;
 
-struct _ListenerState { fd: int; port: int; closed: bool; active: bool; context: u64; }
+struct _ListenerState { fd: int; port: int; closed: bool; active: bool; context: u64; acceptWait:IoWaitHandle|null=null; acceptEpoch:u64=1; }
 struct _OwnedFd { fd: int; }
 struct _ConnectionState { fd: int; session: u64; handedOff: bool; responseComplete: bool; }
 struct _ConnectionRequest { request: HttpRequest; connection: Shared<_ConnectionState>; }
@@ -269,7 +274,7 @@ fn _closeListener(state: Shared<_ListenerState>):bool {
     if snapshot.context != 0 { unsafe _tlsCtxFree(unsafe fromAddress(snapshot.context)); }
     return snapshot.fd>=0 || snapshot.context!=0;
 }
-struct _ListenerClose { fd: int; context: u64; }
+struct _ListenerClose { fd: int; context: u64; waiter:IoWaitHandle|null=null; }
 fn _cleanupBind(guard:Shared<_BindGuard>){
     const resources=write(guard,state=>{
         if state.handedOff{return new _ListenerClose{fd:-1,context:0};}
@@ -284,6 +289,11 @@ fn _cleanupBind(guard:Shared<_BindGuard>){
 export fn TcpListener.bindTlsIpv4(address: &string, port: int, certificatePath: &string, privateKeyPath: &string): Result<Self, string> {
     if port < 0 || port > 65535 { return Err("TCP port is outside 0..65535"); }
     const context = _createContext(certificatePath, privateKeyPath)?;
+    return _bindIpv4Context(address,port,context);
+}
+export fn TcpListener.bindIpv4(address:&string,port:int):Result<Self,string>=>_bindIpv4Context(address,port,0);
+fn _bindIpv4Context(address:&string,port:int,context:u64):Result<TcpListener,string>{
+    if port<0||port>65535{return Err("TCP port is outside 0..65535");}
     const guard=share(new _BindGuard{fd:-1,context:context,handedOff:false});
     defer{_cleanupBind(clone(&guard));}
     const text = cString(address)?; const textAddress = text.address();
@@ -319,8 +329,18 @@ export fn TcpListener.close(self: &Self): bool {
     return snapshot.fd>=0 || snapshot.context!=0;
 }
 
+export fn TcpListener.shutdown(self:&Self):bool{
+ const retired=write(self._state,value=>{
+     if value.closed||value.active&&value.context!=0{return new _ListenerClose{fd:-1,context:0};}
+     value.closed=true;
+     const fd=value.fd;const context=value.context;value.fd=-1;value.context=0;
+     return new _ListenerClose{fd:fd,context:context,waiter:replace(value.acceptWait,null)};
+ });
+ match &retired.waiter{waiter:IoWaitHandle=>{waiter.cancel();},null=>{}}if retired.fd>=0{unsafe _close(retired.fd);}if retired.context!=0{unsafe _tlsCtxFree(unsafe fromAddress(retired.context));}return retired.fd>=0||retired.context!=0;
+}
+
 async fn _acceptTls(state: Shared<_ListenerState>, loop: IoLoop): Result<_ConnectionRequest, string> {
-    const setup = write(state, state => { if state.closed || state.active { return new _AcceptSetup { fd: -1, context: 0 }; } state.active=true; return new _AcceptSetup { fd: state.fd, context: state.context }; });
+    const setup = write(state, state => { if state.closed || state.active || state.context==0 { return new _AcceptSetup { fd: -1, context: 0 }; } state.active=true; return new _AcceptSetup { fd: state.fd, context: state.context }; });
     if setup.fd < 0 { return Err("TLS listener is closed or already serving a connection"); }
     defer { _closeListener(clone(&state)); }
     const owner=share(new _ConnectionState{fd:-1,session:0,handedOff:false,responseComplete:false});
@@ -488,6 +508,24 @@ async fn _serveOneStreamWith(state:Shared<_ListenerState>,loop:IoLoop,handler:fn
     (await _writeTlsStreamResponse(clone(&loop),fd,session,accepted.request.method=="HEAD",response))?;
     write(accepted.connection,state=>{state.responseComplete=true;});
     return Ok(clone(accepted.request));
+}
+
+
+struct _AcceptClaim{fd:int;epoch:u64;}
+async fn _acceptStream(state:Shared<_ListenerState>,loop:IoLoop,deadline:u64,adopt:fn(int):Future<Result<OwnedByteStream,string>>):Result<OwnedByteStream,string>{
+ const claim=write(state,value=>{if value.closed||value.active||value.context!=0||value.acceptEpoch==u64(18446744073709551615){return new _AcceptClaim{fd:-1,epoch:0};}value.active=true;value.acceptEpoch+=1;return new _AcceptClaim{fd:value.fd,epoch:value.acceptEpoch};});if claim.fd<0{return Err("plain listener is closed or already accepting");}
+ defer{const waiter=write(state,(value:&mut _ListenerState):IoWaitHandle|null=>{if value.acceptEpoch!=claim.epoch{return null;}value.active=false;return replace(value.acceptWait,null);});match waiter{handle:IoWaitHandle=>{handle.cancel();},null=>{}}}
+ const opened=()=>read(state,value=>!value.closed&&value.active&&value.acceptEpoch==claim.epoch);
+ const watch=(handle:IoWaitHandle|null):bool=>write(state,value=>{if value.acceptEpoch!=claim.epoch||value.closed||!value.active{return false;}value.acceptWait=clone(handle);return true;});
+ const transferred=(accepted:int):Future<Result<OwnedByteStream,string>>=>{
+        const admitted=write(state,value=>{if value.closed||!value.active||value.acceptEpoch!=claim.epoch{return false;}value.active=false;value.acceptWait=null;return true;});
+        if !admitted{unsafe _close(accepted);return Future<Result<OwnedByteStream,string>>.ready(Err("listener stopped before accepted ownership transfer"));}
+        return adopt(accepted);
+    };
+    return await ownFuture(unsafe acceptSocketWith(claim.fd,loop,deadline,opened,watch,transferred));
+}
+export fn TcpListener.acceptTlsByteStream(self:&Self,context:&TlsServerContext,loop:&IoLoop,deadlineNanos:u64):Future<Result<OwnedByteStream,string>>{
+ const target=clone<IoLoop>(loop);const policy=clone<TlsServerContext>(context);return _acceptStream(clone(self._state),clone<IoLoop>(loop),deadlineNanos,accepted=>unsafe adoptTlsByteStream(&policy,accepted,clone(target),deadlineNanos));
 }
 
 }

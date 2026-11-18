@@ -53,6 +53,8 @@ typedef double (*VUiMeasure)(const unsigned char *,size_t,double,double,uint32_t
 typedef int32_t (*VUiSemanticActive)(void);
 typedef int32_t (*VUiSemanticText)(uint64_t,const unsigned char *,size_t,double,double,double,double);
 typedef int32_t (*VUiButton)(uint64_t,const unsigned char *,size_t,double,double,double,double);
+typedef int32_t (*VUiCheckbox)(uint64_t,const unsigned char *,size_t,int32_t,double,double,double,double);
+typedef uint32_t (*VUiApi6Version)(void);
 typedef int32_t (*VUiAccessibleInput)(uint64_t,const unsigned char *,size_t,const int32_t *,size_t,int32_t,int32_t);
 typedef int32_t (*VUiInputLayout)(uint64_t,double,double,double,double,uint32_t);
 typedef int32_t (*VUiInputHit)(uint64_t,const unsigned char *,size_t,double,double);
@@ -88,6 +90,7 @@ static VUiMeasure ui_measure;
 static VUiSemanticActive ui_semantic_active;
 static VUiSemanticText ui_semantic_text;
 static VUiButton ui_button;
+static VUiCheckbox ui_checkbox;
 static VUiInput ui_input;
 static VUiCaret ui_caret;
 static VUiSelection ui_selection;
@@ -117,7 +120,7 @@ static void ui_close(void) {
     dlclose(ui_library);
 #endif
     ui_clip_push=NULL;ui_clip_pop=NULL;ui_stroke_rect=NULL;ui_line=NULL;ui_path=NULL;ui_text_style=NULL;ui_measure_style=NULL;ui_text_width=NULL;ui_text_spans=NULL;ui_measure_spans=NULL;ui_capture_tab=NULL;
-    ui_library=NULL;ui_run=NULL;ui_clear=NULL;ui_rect=NULL;ui_text=NULL;ui_measure=NULL;ui_semantic_active=NULL;ui_semantic_text=NULL;ui_button=NULL;ui_input=NULL;ui_caret=NULL;ui_selection=NULL;ui_input_layout=NULL;ui_input_hit=NULL;ui_accessible_input=NULL;ui_button_focused=NULL;ui_request_redraw=NULL;ui_clipboard_read=NULL;ui_clipboard_write=NULL;
+    ui_library=NULL;ui_run=NULL;ui_clear=NULL;ui_rect=NULL;ui_text=NULL;ui_measure=NULL;ui_semantic_active=NULL;ui_semantic_text=NULL;ui_button=NULL;ui_checkbox=NULL;ui_input=NULL;ui_caret=NULL;ui_selection=NULL;ui_input_layout=NULL;ui_input_hit=NULL;ui_accessible_input=NULL;ui_button_focused=NULL;ui_request_redraw=NULL;ui_clipboard_read=NULL;ui_clipboard_write=NULL;
 }
 static void *ui_symbol(void *library,const char *name) {
 #ifdef _WIN32
@@ -204,6 +207,8 @@ static int ui_load(void) {
     memcpy(&ui_semantic_active,&symbols[5],sizeof(ui_semantic_active));memcpy(&ui_semantic_text,&symbols[6],sizeof(ui_semantic_text));
     memcpy(&ui_button,&symbols[7],sizeof(ui_button));
     memcpy(&ui_button_focused,&symbols[8],sizeof(ui_button_focused));
+    void *api6_version_symbol=ui_symbol(library,"vr_ui_api6_version");void *checkbox_symbol=ui_symbol(library,"vr_ui_checkbox");
+    if(api6_version_symbol&&checkbox_symbol){VUiApi6Version api6_version=NULL;_Static_assert(sizeof(api6_version)==sizeof(void *),"native function pointer size differs");memcpy(&api6_version,&api6_version_symbol,sizeof(api6_version));if(api6_version()==6){_Static_assert(sizeof(ui_checkbox)==sizeof(void *),"native function pointer size differs");memcpy(&ui_checkbox,&checkbox_symbol,sizeof(ui_checkbox));}}
     memcpy(&ui_request_redraw,&symbols[10],sizeof(ui_request_redraw));
     memcpy(&ui_input,&symbols[11],sizeof(ui_input));
     void *caret_symbol=ui_symbol(library,"vr_ui_caret");
@@ -280,6 +285,12 @@ int32_t vr_ui_button_checked(uint64_t key,const VStr *text,double x,double y,dou
     if(!active)return ui_button(key,NULL,0,x,y,width,height);
     size_t length=0;unsigned char *bytes=ui_encode_text(text,&length);if(!bytes)return 0;
     int32_t result=ui_button(key,bytes,length,x,y,width,height);free(bytes);return result;
+}
+int32_t vr_ui_checkbox_checked(uint64_t key,const VStr *label,int32_t flags,double x,double y,double width,double height){
+    if(!ui_library||!ui_checkbox)return -1;if(flags<0||flags>7)return 0;int32_t active=ui_semantic_active();if(active<0)return 0;
+    if(!active)return ui_checkbox(key,NULL,0,flags,x,y,width,height);
+    size_t length=0;unsigned char *bytes=ui_encode_text(label,&length);if(!bytes)return 0;
+    int32_t result=ui_checkbox(key,bytes,length,flags,x,y,width,height);free(bytes);return result;
 }
 int32_t vr_ui_input_checked(uint64_t key,const VStr *label,const VStr *value,double x,double y,double width,double height,double caret_x,double caret_y,double caret_height){
     if(!ui_library)return 0;int32_t active=ui_semantic_active();if(active<0)return 0;
@@ -393,3 +404,11 @@ double vr_ui_measure_spans_checked(const VArr *texts,const VArr *flags,double wi
     double result=ui_measure_spans((const unsigned char *const *)spans.texts,spans.lens,spans.flags,spans.count,width,size,max_lines);
     ui_spans_free(&spans);return result;
 }
+/* Optional RadioGroup API 7. Its symbols are resolved only after ABI 5 has loaded. */
+typedef uint32_t (*VUiApi7Version)(void);
+typedef int32_t (*VUiRadioGroup)(uint64_t,const unsigned char *,size_t,const unsigned char *,size_t,int32_t,int32_t,int32_t,int32_t,double,double,double,double);
+typedef int32_t (*VUiRadioOption)(uint64_t,uint64_t,int32_t,const unsigned char *,size_t,const unsigned char *,size_t,int32_t,double,double,double,double);
+static VUiRadioGroup ui_radio_group=NULL;static VUiRadioOption ui_radio_option=NULL;static int ui_radio_checked=0;
+static void ui_radio_load(void){if(ui_radio_checked||!ui_library)return;ui_radio_checked=1;void *version_symbol=ui_symbol(ui_library,"vr_ui_api7_version");void *group_symbol=ui_symbol(ui_library,"vr_ui_radio_group");void *option_symbol=ui_symbol(ui_library,"vr_ui_radio_option");if(!version_symbol||!group_symbol||!option_symbol)return;VUiApi7Version version=NULL;_Static_assert(sizeof(version)==sizeof(void *),"native function pointer size differs");memcpy(&version,&version_symbol,sizeof(version));if(version()!=7)return;memcpy(&ui_radio_group,&group_symbol,sizeof(ui_radio_group));memcpy(&ui_radio_option,&option_symbol,sizeof(ui_radio_option));}
+int32_t vr_ui_radio_group_checked(uint64_t key,const VStr *label,const VStr *value,int32_t flags,int32_t orientation,int32_t active_index,int32_t option_count,double x,double y,double width,double height){if(!ui_library&&!ui_load())return -1;int32_t active=ui_semantic_active();if(active==0)return 1;if(active<0)return -1;ui_radio_load();if(!ui_radio_group||!ui_radio_option)return -1;if(option_count<0||option_count>65536||flags<0||flags>7)return 0;size_t label_len=0,value_len=0;unsigned char *label_bytes=ui_encode_text(label,&label_len);unsigned char *value_bytes=ui_encode_text(value,&value_len);if(!label_bytes||!value_bytes){free(label_bytes);free(value_bytes);return 0;}int32_t result=ui_radio_group(key,label_bytes,label_len,value_bytes,value_len,flags,orientation,active_index,option_count,x,y,width,height);free(label_bytes);free(value_bytes);return result;}
+int32_t vr_ui_radio_option_checked(uint64_t group_key,uint64_t option_key,int32_t index,const VStr *label,const VStr *value,int32_t flags,double x,double y,double width,double height){if(!ui_library&&!ui_load())return -1;int32_t active=ui_semantic_active();if(active==0)return 1;if(active<0)return -1;ui_radio_load();if(!ui_radio_group||!ui_radio_option)return -1;if(index<0||index>=65536||flags<0||flags>7)return 0;size_t label_len=0,value_len=0;unsigned char *label_bytes=ui_encode_text(label,&label_len);unsigned char *value_bytes=ui_encode_text(value,&value_len);if(!label_bytes||!value_bytes){free(label_bytes);free(value_bytes);return 0;}int32_t result=ui_radio_option(group_key,option_key,index,label_bytes,label_len,value_bytes,value_len,flags,x,y,width,height);free(label_bytes);free(value_bytes);return result;}

@@ -1,17 +1,26 @@
 @cfg(os=="macos"||os=="linux") {
 // The method and authority are deployment inputs. The peer fingerprint comes
 // only from the accepted transport carried by the opaque HTTP/2 stream.
-import {GrpcServerStreamError,makeGrpcServerStream,rejectGrpcServerStream} from "std/grpc/server_stream";
-import {GrpcMessageStreamLimits} from "std/grpc/message_stream";
+import {GrpcServerStream,GrpcServerStreamError,makeGrpcServerStream,rejectGrpcServerStream} from "std/grpc/server_stream";
+import {GrpcMessageStreamLimits,makeGrpcMessageDecoder} from "std/grpc/message_stream";
 import {GrpcStatusCode} from "std/grpc/unary_mapping";
 import {H2ServerRequest,H2ServerStream} from "std/http2/server";
 import {ValidatedGrpcService} from "std/service/contracts";
 import {ByteStreamTlsInfo,StreamRole} from "std/net/stream";
-import {ServiceRuntime,ServiceTlsTarget,AdmissionError} from "std/service/runtime";
+import {ServiceLease,ServiceRuntime,ServiceTlsTarget,AdmissionError} from "std/service/runtime";
 import {monotonicNanos} from "std/time";
 import {Future,ownFuture} from "std/tasks";
+import {withTimeout,TimeoutResult} from "std/channel";
 import {clone} from "std/memory";
 
+struct _Route {
+    tenant:string;
+    service:string;
+    method:string;
+    path:string;
+    version:int;
+    target:ServiceTlsTarget;
+}
 export struct GrpcMtlsUnaryBinding {
     private _tenant:string;
     private _service:string;
@@ -21,9 +30,16 @@ export struct GrpcMtlsUnaryBinding {
     private _target:ServiceTlsTarget;
     private _maxPayloadBytes:int;
 }
-export fn bindGrpcMtlsUnary(contract:&ValidatedGrpcService,index:int,tenant:&string,service:&string,
-    version:int,endpoint:&ServiceTlsTarget,maxPayloadBytes:int):Result<GrpcMtlsUnaryBinding,string>{
-    if version<1||maxPayloadBytes<0||maxPayloadBytes>65530||tenant.length<1||tenant.length>256||
+export struct GrpcMtlsServerStreamBinding {
+    private _route:_Route;
+    private _limits:GrpcMessageStreamLimits;
+}
+export struct GrpcMtlsServerStreamWriter {private _call:GrpcServerStream;}
+export type GrpcMtlsServerStreamProducer=fn(u8[],GrpcMtlsServerStreamWriter):Future<Result<null,GrpcStatusCode>>;
+
+fn _bind(contract:&ValidatedGrpcService,index:int,tenant:&string,service:&string,
+    version:int,endpoint:&ServiceTlsTarget,serverStreaming:bool):Result<_Route,string>{
+    if version<1||tenant.length<1||tenant.length>256||
         service.length<1||service.length>256||endpoint.host.length<1||endpoint.host.length>256||
         endpoint.authority.length<1||endpoint.authority.length>256||endpoint.port<1||endpoint.port>65535{
         return Err("invalid mutual TLS service binding");
@@ -31,11 +47,28 @@ export fn bindGrpcMtlsUnary(contract:&ValidatedGrpcService,index:int,tenant:&str
     const method=match contract.method(index){
         Ok(value)=>value, Err(error)=>{return Err(error.message);}
     };
-    if method.clientStreaming||method.serverStreaming{return Err("mutual TLS unary binding requires a unary method");}
+    if method.clientStreaming||method.serverStreaming!=serverStreaming{
+        if serverStreaming{return Err("mutual TLS server stream binding requires a server-streaming method");}
+        return Err("mutual TLS unary binding requires a unary method");
+    }
+    return Ok(new _Route{tenant:clone(tenant),service:clone(service),method:clone(method.name),
+        path:clone(method.fullMethodName),version:version,target:clone(endpoint)});
+}
+export fn bindGrpcMtlsUnary(contract:&ValidatedGrpcService,index:int,tenant:&string,service:&string,
+    version:int,endpoint:&ServiceTlsTarget,maxPayloadBytes:int):Result<GrpcMtlsUnaryBinding,string>{
+    if maxPayloadBytes<0||maxPayloadBytes>65530{return Err("invalid mutual TLS service binding");}
+    const route=_bind(contract,index,tenant,service,version,endpoint,false)?;
     return Ok(new GrpcMtlsUnaryBinding{
-        _tenant:clone(tenant),_service:clone(service),_method:clone(method.name),_path:clone(method.fullMethodName),
-        _version:version,_target:clone(endpoint),_maxPayloadBytes:maxPayloadBytes
+        _tenant:route.tenant,_service:route.service,_method:route.method,_path:route.path,
+        _version:route.version,_target:clone(route.target),_maxPayloadBytes:maxPayloadBytes
     });
+}
+export fn bindGrpcMtlsServerStream(contract:&ValidatedGrpcService,index:int,tenant:&string,service:&string,
+    version:int,endpoint:&ServiceTlsTarget,limits:&GrpcMessageStreamLimits):Result<GrpcMtlsServerStreamBinding,string>{
+    if limits.maxMessages<1{return Err("invalid mutual TLS server stream limits");}
+    match makeGrpcMessageDecoder(limits){Ok(_)=>{},Err(_)=>{return Err("invalid mutual TLS server stream limits");}}
+    const route=_bind(contract,index,tenant,service,version,endpoint,true)?;
+    return Ok(new GrpcMtlsServerStreamBinding{_route:route,_limits:clone(limits)});
 }
 fn _peer(stream:&H2ServerStream):u8[]|null{
     const info=stream.info();
@@ -79,40 +112,47 @@ fn _output(value:Result<null,GrpcServerStreamError>):Result<null,string>{
 async fn _reject(stream:H2ServerStream,status:GrpcStatusCode,deadline:u64):Result<null,string>{
     return _output(await ownFuture(rejectGrpcServerStream(&stream,status,deadline)));
 }
+struct _Admitted {call:GrpcServerStream;lease:ServiceLease;}
+fn _admit(route:&_Route,runtime:&ServiceRuntime,request:&H2ServerRequest,stream:&H2ServerStream,
+    limits:&GrpcMessageStreamLimits,serverStreaming:bool,deadline:u64):Result<_Admitted,GrpcStatusCode>{
+    const fingerprint=match _peer(stream){
+        digest:u8[]=>digest,
+        null=>{return Err(GrpcStatusCode.Unauthenticated);}
+    };
+    let call=match makeGrpcServerStream(request,clone(stream),false,serverStreaming,limits,deadline){
+        Ok(value)=>value,
+        Err(error)=>{return Err(_callStatus(error));}
+    };
+    if call.path()!=route.path{return Err(GrpcStatusCode.Unimplemented);}
+    if call.authority()!=route.target.authority{return Err(GrpcStatusCode.PermissionDenied);}
+    const now=i64(monotonicNanos()/1000000);
+    const requestedUntil=i64(call.deadline()/1000000);
+    if requestedUntil<=now{return Err(GrpcStatusCode.DeadlineExceeded);}
+    const lease=match runtime.admitMutualTls(&route.tenant,&route.service,&route.method,route.version,
+        &fingerprint,&route.target,now,requestedUntil){
+        Ok(value)=>value,
+        Err(error)=>{return Err(_admissionStatus(error));}
+    };
+    match call.restrictDeadline(u64(lease.deadline())*1000000){
+        Ok(_)=>{},
+        Err(error)=>{lease.release();return Err(_callStatus(error));}
+    }
+    return Ok(new _Admitted{call:call,lease:lease});
+}
 export async fn dispatchGrpcMtlsUnary(binding:GrpcMtlsUnaryBinding,runtime:ServiceRuntime,request:H2ServerRequest,
     stream:H2ServerStream,deadline:u64,handler:fn(&u8[]):Result<u8[],GrpcStatusCode>):Result<null,string>{
-    const fingerprint=match _peer(&stream){
-        digest:u8[]=>digest,
-        null=>{return await ownFuture(_reject(stream,GrpcStatusCode.Unauthenticated,deadline));}
-    };
     const limit=binding._maxPayloadBytes;
     const limits=new GrpcMessageStreamLimits{maxMessageBytes:limit,maxBufferedBytes:limit+5,maxQueuedMessages:1,
         maxMessages:1,maxEncodedBytes:limit+5};
-    let call=match makeGrpcServerStream(&request,clone(stream),false,false,&limits,deadline){
+    const route=new _Route{tenant:binding._tenant,service:binding._service,method:binding._method,
+        path:binding._path,version:binding._version,target:clone(binding._target)};
+    const admitted=match _admit(&route,&runtime,&request,&stream,&limits,false,deadline){
         Ok(value)=>value,
-        Err(error)=>{return await ownFuture(_reject(stream,_callStatus(error),deadline));}
+        Err(code)=>{return await ownFuture(_reject(stream,code,deadline));}
     };
-    if call.path()!=binding._path{
-        return await ownFuture(_reject(stream,GrpcStatusCode.Unimplemented,deadline));
-    }
-    if call.authority()!=binding._target.authority{
-        return await ownFuture(_reject(stream,GrpcStatusCode.PermissionDenied,deadline));
-    }
-    const now=i64(monotonicNanos()/1000000);
-    const requestedUntil=i64(call.deadline()/1000000);
-    if requestedUntil<=now{
-        return await ownFuture(_reject(stream,GrpcStatusCode.DeadlineExceeded,deadline));
-    }
-    const lease=match runtime.admitMutualTls(&binding._tenant,&binding._service,&binding._method,binding._version,
-        &fingerprint,&binding._target,now,requestedUntil){
-        Ok(value)=>value,
-        Err(error)=>{return await ownFuture(_reject(stream,_admissionStatus(error),deadline));}
-    };
+    const lease=clone(admitted.lease);
     defer{lease.release();}
-    match call.restrictDeadline(u64(lease.deadline())*1000000){
-        Ok(_)=>{},
-        Err(error)=>{return await ownFuture(_reject(stream,_callStatus(error),deadline));}
-    }
+    const call=clone(admitted.call);
     const data=await ownFuture(call.unaryRequest());
     const payload=match data{
         Ok(value)=>value,
@@ -141,5 +181,49 @@ export async fn dispatchGrpcMtlsUnary(binding:GrpcMtlsUnaryBinding,runtime:Servi
             return _output(await ownFuture(call.finish(code,[])));
         }
     }
+}
+// Writes retire at the native stream's flow-control boundary before returning.
+// The dispatcher owns the handler deadline and terminal gRPC status.
+export fn GrpcMtlsServerStreamWriter.send(self:&Self,payload:&u8[]):Future<Result<null,GrpcServerStreamError>>{
+    return self._call.send(payload);
+}
+fn _producerStatus(result:TimeoutResult<Result<null,GrpcStatusCode>>):GrpcStatusCode{
+    match result{
+        TimeoutResult.Ready(response)=>{
+            match response{
+                Ok(_)=>{return GrpcStatusCode.Success;}
+                Err(code)=>{
+                    if code==GrpcStatusCode.Success{return GrpcStatusCode.Internal;}
+                    return code;
+                }
+            }
+        },
+        TimeoutResult.TimedOut=>{return GrpcStatusCode.DeadlineExceeded;},
+        TimeoutResult.Cancelled=>{return GrpcStatusCode.Cancelled;}
+    }
+}
+export async fn dispatchGrpcMtlsServerStream(binding:GrpcMtlsServerStreamBinding,runtime:ServiceRuntime,
+    request:H2ServerRequest,stream:H2ServerStream,deadline:u64,produce:GrpcMtlsServerStreamProducer):Result<null,string>{
+    const admitted=match _admit(&binding._route,&runtime,&request,&stream,&binding._limits,true,deadline){
+        Ok(value)=>value,
+        Err(code)=>{return await ownFuture(_reject(stream,code,deadline));}
+    };
+    const lease=clone(admitted.lease);
+    defer{lease.release();}
+    const call=clone(admitted.call);
+    const data=await ownFuture(call.unaryRequest());
+    const payload=match data{
+        Ok(value)=>value,
+        Err(error)=>{return await ownFuture(_reject(stream,_callStatus(error),deadline));}
+    };
+    const now=monotonicNanos();
+    if now>=call.deadline(){return await ownFuture(_reject(stream,GrpcStatusCode.DeadlineExceeded,deadline));}
+    defer{call.cancel();}
+    const writer=new GrpcMtlsServerStreamWriter{_call:clone(call)};
+    const remainingMs=int((call.deadline()-now+999999)/1000000);
+    const result=(await ownFuture(withTimeout(produce(payload,writer),remainingMs)))?;
+    let status=_producerStatus(result);
+    if monotonicNanos()>=call.deadline(){status=GrpcStatusCode.DeadlineExceeded;}
+    return _output(await ownFuture(call.finish(status,[])));
 }
 }

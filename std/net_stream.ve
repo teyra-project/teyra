@@ -1,0 +1,275 @@
+@cfg(os=="macos"||os=="ios"||os=="android"||os=="linux"||os=="windows"){
+// One owner-executor byte service. OS adapters retain their own native storage
+// and code leases through actual completion, independently of Future cancellation.
+import {Future,Task,TaskGroup,currentTask,ownFuture} from "std/tasks";
+import {withTimeout,TimeoutResult} from "std/channel";
+import {share,read,write,replace,clone} from "std/memory";
+import {monotonicNanos} from "std/time";
+export enum StreamRole{Client,Server}
+export struct ByteStreamTlsInfo{
+    negotiatedAlpn:string;
+    verifiedServer:bool;
+    verifiedClient:bool;
+    clientCertificateRequired:bool;
+    peerCertificateSha256:u8[]|null;
+    serverIdentity:string|null;
+}
+export struct ByteStreamInfo{role:StreamRole;tls:ByteStreamTlsInfo|null;}
+struct _State{
+    info:ByteStreamInfo;
+    source:fn(int,u64):Future<Result<u8[],string>>;
+    sink:fn(u8[],u64):Future<Result<null,string>>;
+    stop:fn():void;
+    closed:bool;next:u64;reading:u64;writing:u64;
+    reader:Task|null;writer:Task|null;tasks:TaskGroup;
+    delivered:(fn(int):void)|null;
+}
+export struct ByteStream{private _state:Shared<_State>;}
+fn _validate(info:&ByteStreamInfo):Result<null,string>{
+    match &info.tls{tls:ByteStreamTlsInfo=>{
+        if tls.negotiatedAlpn.length>255||tls.negotiatedAlpn.indexOf("\0",0)>=0{return Err("invalid negotiated ALPN metadata");}
+        if info.role==StreamRole.Client&&(tls.verifiedClient||tls.clientCertificateRequired){return Err("client stream cannot assert server-side client authentication");}
+        if info.role==StreamRole.Server&&(tls.verifiedServer||tls.serverIdentity!=null){return Err("server stream cannot assert client-side server authentication");}
+        match &tls.peerCertificateSha256{digest:u8[]=>{if digest.length!=32{return Err("peer certificate digest must contain32 bytes");}},null=>{if tls.verifiedServer||tls.verifiedClient{return Err("verified peer requires actual leaf certificate digest");}}}
+        match tls.serverIdentity{name:string=>{if name.length==0||name.length>253||name.indexOf("\0",0)>=0{return Err("invalid verified server identity");}},null=>{if tls.verifiedServer{return Err("verified server requires its actual checked identity");}}}
+    },null=>{}}return Ok(null);
+}
+// Transfers backend service ownership. The caller must attest that metadata
+// comes from the actual TLS handshake/peer certificate, and each callback keeps
+// native buffers/handles/code pinned until terminal completion. stop is an
+// idempotent admission/close request, safe after cancellation requests and on
+// callback reentry; it must not free still-owned native operation storage.
+export unsafe fn ownByteStream(info:ByteStreamInfo,
+    source:fn(int,u64):Future<Result<u8[],string>>,
+    sink:fn(u8[],u64):Future<Result<null,string>>,stop:fn():void):Result<ByteStream,string>{
+    match _validate(info){Ok(_)=>{},Err(error)=>{stop();return Err(error);}}
+    return Ok(new ByteStream{_state:share(new _State{info:info,source:source,sink:sink,stop:stop,
+        closed:false,next:1,reading:0,writing:0,reader:null,writer:null,tasks:TaskGroup.make(),delivered:null})});
+}
+export fn ByteStream.info(self:&Self):ByteStreamInfo=>read(self._state,state=>clone<ByteStreamInfo>(state.info));
+export fn ByteStream.closed(self:&Self):bool=>read(self._state,state=>state.closed);
+struct _Stop{reader:Task|null;writer:Task|null;}
+fn _close(state:&Shared<_State>):bool{
+    const stopped=write(state,(value:&mut _State):_Stop|null=>{
+        if value.closed{return null;}value.closed=true;
+        return new _Stop{reader:replace(value.reader,null),writer:replace(value.writer,null)};
+    });
+    match stopped{tasks:_Stop=>{
+        match &tasks.reader{task:Task=>{task.cancel();},null=>{}}
+        match &tasks.writer{task:Task=>{task.cancel();},null=>{}}
+        const stop=read(state,value=>clone(value.stop));stop();return true;
+    },null=>{return false;}}
+}
+// closed means no new operations are admitted. Native terminal drain remains
+// the backend's lease boundary, and may complete after this method returns.
+export fn ByteStream.close(self:&Self):bool=>_close(self._state);
+fn _milliseconds(deadline:u64):Result<int,string>{
+    const now=monotonicNanos();if deadline<=now{return Err("byte stream deadline expired");}
+    const remaining=deadline-now;
+    if remaining>u64(86400000000000){return Err("byte stream deadline exceeds24 hours");}
+    return Ok(int((remaining+999999)/1000000));
+}
+fn _begin(state:&Shared<_State>,writing:bool):Result<u64,string>{
+    const task=currentTask();
+    return write(state,(value:&mut _State):Result<u64,string>=>{
+        if value.closed{return Err("byte stream is closed");}
+        if writing&&value.writing!=0||!writing&&value.reading!=0{return Err("byte stream direction already has an operation");}
+        if value.next==u64(18446744073709551615){return Err("byte stream operation generation exhausted");}
+        const id=value.next;value.next+=1;
+        if writing{value.writing=id;value.writer=clone(task);}else{value.reading=id;value.reader=clone(task);}return Ok(id);
+    });
+}
+fn _finish(state:&Shared<_State>,id:u64,writing:bool){
+    write(state,value=>{
+        if writing&&value.writing==id{value.writing=0;value.writer=null;}
+        if !writing&&value.reading==id{value.reading=0;value.reader=null;}
+    });
+}
+async fn _read(state:Shared<_State>,maximum:int,deadline:u64):Result<u8[],string>{
+    if maximum<=0||maximum>1048576{return Err("byte stream read limit must be1..1048576");}
+    _milliseconds(deadline)?;const id=_begin(state,false)?;defer{_finish(state,id,false);}
+    const source=read(state,value=>clone(value.source));
+    const input=ownFuture(source(maximum,deadline));
+    const milliseconds=match _milliseconds(deadline){Ok(value)=>value,Err(error)=>{input.cancel();return Err(error);}};
+    const completed=await ownFuture(withTimeout(input,milliseconds));
+    if read(state,value=>value.closed){return Err("byte stream closed during read");}
+    match completed?{
+        TimeoutResult.Ready(result)=>{const bytes=result?;if bytes.length>maximum{return Err("byte stream backend exceeded read limit");}if monotonicNanos()>=deadline{return Err("byte stream read deadline expired");}const delivered=read(state,value=>clone(value.delivered));match delivered{ack:fn(int):void=>{ack(bytes.length);},null=>{}}return Ok(bytes);},
+        TimeoutResult.TimedOut=>{return Err("byte stream read timed out");},
+        TimeoutResult.Cancelled=>{return Err("byte stream read cancelled");}
+    }
+}
+async fn _write(state:Shared<_State>,bytes:u8[],deadline:u64):Result<null,string>{
+    if bytes.length>67108864{return Err("byte stream write exceeds64 MiB");}
+    _milliseconds(deadline)?;const id=_begin(state,true)?;defer{_finish(state,id,true);}
+    const sink=read(state,value=>clone(value.sink));
+    const input=ownFuture(sink(bytes,deadline));
+    const milliseconds=match _milliseconds(deadline){Ok(value)=>value,Err(error)=>{input.cancel();return Err(error);}};
+    const completed=await ownFuture(withTimeout(input,milliseconds));
+    if read(state,value=>value.closed){return Err("byte stream closed during write");}
+    match completed?{
+        TimeoutResult.Ready(result)=>{result?;if monotonicNanos()>=deadline{return Err("byte stream write deadline expired");}return Ok(null);},
+        TimeoutResult.TimedOut=>{return Err("byte stream write timed out");},
+        TimeoutResult.Cancelled=>{return Err("byte stream write cancelled");}
+    }
+}
+// Read returns owned bytes; an empty successful read is EOF. One read and one
+// write may run concurrently, while duplicate operations in a direction reject.
+// The returned operation owns its lifetime independently of the caller task
+// and its structured group. A driver may retain it across multiple nextEvent
+// calls; explicit Future.cancel/stream.close still retire its owned children.
+export fn ByteStream.read(self:&Self,maxBytes:int,deadlineNanos:u64):Future<Result<u8[],string>>{
+    const tasks=read(self._state,state=>clone(state.tasks));return tasks.run(()=>_read(clone(self._state),maxBytes,deadlineNanos));
+}
+export fn ByteStream.writeAll(self:&Self,bytes:u8[],deadlineNanos:u64):Future<Result<null,string>>{
+    const tasks=read(self._state,state=>clone(state.tasks));const pending=share(bytes);
+    return tasks.run(()=>_write(clone(self._state),write(pending,value=>replace(value,[])),deadlineNanos));
+}
+
+import {Pointer,fromAddress,readBytes} from "std/ffi";
+import {allocate,release,storeU8,offset} from "std/raw";
+import {NativeResource,NativeLease,ownNativeResource} from "std/ffi/resource";
+// Exact nonblocking native steps, invoked only on the owning executor. Wait
+// may name either direction (SSL_read can require writable readiness). Each
+// wait owns an independent registration; cancelling it must retire that wait
+// before returning, without closing the endpoint or cancelling its sibling.
+export enum NativeIoStep{Progress(int),Wait(bool),Eof}
+export struct NativeByteOperations{
+    read:fn(Pointer,int):Result<NativeIoStep,string>;
+    write:fn(Pointer,int):Result<NativeIoStep,string>;
+    wait:fn(bool):Future<Result<null,string>>;
+    stop:fn():void;
+}
+// The fence and endpoint are one authority. Safe callers cannot reconstruct
+// or mutate a pair containing another endpoint's already-closed resource.
+export struct OwnedByteStream{private _stream:ByteStream;private _lifetime:NativeResource;}
+export fn OwnedByteStream.stream(self:&Self):ByteStream=>clone<ByteStream>(self._stream);
+export fn OwnedByteStream.lifetime(self:&Self):NativeResource=>clone<NativeResource>(self._lifetime);
+struct _NativeState{
+    ops:NativeByteOperations;backend:NativeResource;lifetime:NativeResource;
+    tasks:TaskGroup;closed:bool;error:string|null;eof:bool;
+    cache:u8[];pendingRead:Future<Result<null,string>>|null;
+    lastWrite:Future<Result<null,string>>|null;queuedBytes:int;queuedWrites:int;
+}
+struct _Flight{backend:NativeLease;lifetime:NativeLease;started:Shared<bool>;}
+fn _flight(state:&Shared<_NativeState>):Result<_Flight,string>{
+    if read(state,value=>value.closed){return Err("native byte stream is closed");}
+    const backend=read(state,value=>clone(value.backend)).acquire()?;
+    const lifetime=match read(state,value=>clone(value.lifetime)).acquire(){Ok(value)=>value,Err(error)=>{backend.release();return Err(error);}};
+    return Ok(new _Flight{backend:backend,lifetime:lifetime,started:share(false)});
+}
+fn _releaseFlight(flight:&_Flight){flight.backend.release();flight.lifetime.release();}
+fn _watchFlight<T>(future:&Future<T>,flight:&_Flight){
+    match future.task(){task:Task=>{const held=clone<_Flight>(flight);task.onFinish(()=>{if !read(held.started,value=>value){_releaseFlight(held);}});},null=>{_releaseFlight(flight);}}
+}
+fn _nativeError(state:&Shared<_NativeState>,error:string){write(state,value=>{if value.error==null{value.error=error;}});}
+async fn _physicalRead(state:Shared<_NativeState>,flight:_Flight):Result<null,string>{
+    write(flight.started,value=>{value=true;});defer{_releaseFlight(flight);}
+    const pointer=unsafe allocate(65536);const address=pointer.address();
+    defer{unsafe release(fromAddress(address));}
+    // The pointer and offered length are identical on every WANT retry.
+    const ops=read(state,value=>clone(value.ops));
+    while true{
+        if read(state,value=>value.closed){return Err("native byte stream is closed");}
+        const step=match ops.read(unsafe fromAddress(address),65536){Ok(value)=>value,Err(error)=>{_nativeError(state,error);return Err(error);}};
+        match step{
+            NativeIoStep.Progress(count)=>{
+                if count<=0||count>65536{_nativeError(state,"invalid native read progress");return Err("invalid native read progress");}
+                const bytes=unsafe readBytes(fromAddress(address),count)?;
+                write(state,value=>{value.cache=clone(bytes);});return Ok(null);
+            },
+            NativeIoStep.Wait(writable)=>{match await ownFuture(ops.wait(writable)){Ok(_)=>{},Err(error)=>{_nativeError(state,error);return Err(error);}}},
+            NativeIoStep.Eof=>{write(state,value=>{value.eof=true;});return Ok(null);}
+        }
+    }
+}
+fn _observeNative(result:&Result<null,string>):Result<null,string>=>clone<Result<null,string>>(result);
+fn _pendingRead(state:&Shared<_NativeState>):Result<Future<Result<null,string>>,string>{
+    match read(state,value=>clone(value.pendingRead)){future:Future<Result<null,string>>=>{return Ok(future);},null=>{}}
+    const flight=_flight(state)?;const tasks=read(state,value=>clone(value.tasks));
+    const future=tasks.run(()=>_physicalRead(clone(state),clone(flight)));_watchFlight(future,flight);
+    write(state,value=>{value.pendingRead=clone(future);});return Ok(future);
+}
+async fn _nativeSource(state:Shared<_NativeState>,maximum:int):Result<u8[],string>{
+    if read(state,value=>value.closed){return Err("native byte stream is closed");}
+    const need=read(state,value=>value.cache.length==0&&!value.eof&&value.error==null);
+    if need{const future=_pendingRead(state)?;(await ownFuture(future.map(_observeNative)))?;}
+    return read(state,(value:&_NativeState):Result<u8[],string>=>{
+        if value.closed{return Err("native byte stream is closed");}
+        match value.error{error:string=>{return Err(error);},null=>{}}
+        let count=value.cache.length;if maximum<count{count=maximum;}
+        let bytes:u8[]=[];let i=0;while i<count{bytes.push(value.cache[i]);i+=1;}return Ok(bytes);
+    });
+}
+fn _delivered(state:&Shared<_NativeState>,count:int){
+    // Only the enclosing successful public read commits consumption. A cancelled
+    // proxy or deadline can leave already-consumed TLS plaintext here for reuse.
+    write(state,value=>{
+        if count<0||count>value.cache.length{panic("invalid native stream read acknowledgement");}
+        if count>0{value.cache.splice(0,count);}
+        if value.cache.length==0{value.pendingRead=null;}
+    });
+}
+async fn _physicalWrite(state:Shared<_NativeState>,flight:_Flight,bytes:u8[],previous:Future<Result<null,string>>|null):Result<null,string>{
+    write(flight.started,value=>{value=true;});
+    const length=bytes.length;
+    defer{write(state,value=>{value.queuedBytes-=length;value.queuedWrites-=1;});_releaseFlight(flight);}
+    match previous{future:Future<Result<null,string>>=>{(await ownFuture(future.map(_observeNative)))?;},null=>{}}
+    if read(state,value=>value.closed){return Err("native byte stream is closed");}
+    if length==0{return Ok(null);}
+    const pointer=unsafe allocate(u64(length));const address=pointer.address();defer{unsafe release(fromAddress(address));}
+    let i=0;while i<length{unsafe storeU8(offset(pointer,i64(i)),bytes[i]);i+=1;}
+    const ops=read(state,value=>clone(value.ops));let sent=0;
+    while sent<length{
+        if read(state,value=>value.closed){return Err("native byte stream is closed");}
+        const offered=length-sent;const at=unsafe offset(pointer,i64(sent));
+        const step=match ops.write(at,offered){Ok(value)=>value,Err(error)=>{_nativeError(state,error);return Err(error);}};
+        match step{
+            NativeIoStep.Progress(count)=>{
+                if count<=0||count>offered{_nativeError(state,"invalid native write progress");return Err("invalid native write progress");}
+                sent+=count;
+            },
+            NativeIoStep.Wait(writable)=>{match await ownFuture(ops.wait(writable)){Ok(_)=>{},Err(error)=>{_nativeError(state,error);return Err(error);}}},
+            NativeIoStep.Eof=>{_nativeError(state,"native write returned EOF");return Err("native write returned EOF");}
+        }
+    }return Ok(null);
+}
+fn _nativeSink(state:&Shared<_NativeState>,bytes:u8[]):Future<Result<null,string>>{
+    const length=bytes.length;
+    const accepted=write(state,value=>{
+        if value.closed||value.error!=null||value.queuedWrites>=1024||length>67108864-value.queuedBytes{return false;}
+        value.queuedBytes+=length;value.queuedWrites+=1;return true;
+    });
+    if !accepted{return Future<Result<null,string>>.ready(Err("native byte stream write queue is closed or full"));}
+    const flight=match _flight(state){Ok(value)=>value,Err(error)=>{write(state,value=>{value.queuedBytes-=length;value.queuedWrites-=1;});return Future<Result<null,string>>.ready(Err(error));}};
+    const previous=read(state,value=>clone(value.lastWrite));const tasks=read(state,value=>clone(value.tasks));
+    const pending=share(bytes);
+    const future=tasks.run(()=>_physicalWrite(clone(state),clone(flight),write(pending,value=>replace(value,[])),clone(previous)));
+    _watchFlight(future,flight);
+    // A task cancelled before its first poll has not installed its body defer.
+    match future.task(){task:Task=>{const started=clone(flight.started);const owner=clone(state);task.onFinish(()=>{if !read(started,value=>value){write(owner,value=>{value.queuedBytes-=length;value.queuedWrites-=1;});}});},null=>{}}
+    write(state,value=>{value.lastWrite=clone(future);});return future.map(_observeNative);
+}
+fn _stopNative(state:&Shared<_NativeState>){
+    if !write(state,value=>{if value.closed{return false;}value.closed=true;return true;}){return;}
+    const tasks=read(state,value=>clone(value.tasks));tasks.cancel();
+    const ops=read(state,value=>clone(value.ops));ops.stop();
+    const backend=read(state,value=>clone(value.backend));backend.close();
+    const lifetime=read(state,value=>clone(value.lifetime));lifetime.close();
+    write(state,value=>{value.pendingRead=null;value.lastWrite=null;value.cache=[];});
+}
+// Transfers exclusive use of an existing owner-executor native byte endpoint.
+// stop requests producer shutdown; backend's disposer must await the producer's
+// real terminal fence through its existing NativeLeases. Neither Future.cancel
+// nor this constructor authorizes foreign-thread managed state or image unload.
+export unsafe fn ownNativeByteStream(info:ByteStreamInfo,backend:&NativeResource,ops:NativeByteOperations):Result<OwnedByteStream,string>{
+    const setup=match backend.acquire(){Ok(value)=>value,Err(error)=>{ops.stop();backend.close();return Err(error);}};defer{setup.release();}
+    const address=unsafe allocate(1);const lifetime=unsafe ownNativeResource(address,pointer=>{unsafe release(pointer);})?;
+    const completion=lifetime.acquire()?;
+    match backend.onClosed(()=>{completion.release();}){Ok(_)=>{},Err(error)=>{completion.release();lifetime.close();ops.stop();backend.close();return Err(error);}}
+    const state=share(new _NativeState{ops:ops,backend:clone<NativeResource>(backend),lifetime:clone(lifetime),tasks:TaskGroup.make(),closed:false,error:null,eof:false,cache:[],pendingRead:null,lastWrite:null,queuedBytes:0,queuedWrites:0});
+    const stream=unsafe ownByteStream(info,(maximum,deadline)=>_nativeSource(clone(state),maximum),(bytes,deadline)=>_nativeSink(state,bytes),()=>_stopNative(state))?;
+    write(stream._state,value=>{value.delivered=(count:int):void=>_delivered(state,count);});
+    return Ok(new OwnedByteStream{_stream:stream,_lifetime:lifetime});
+}
+}

@@ -1,0 +1,97 @@
+@cfg(os=="macos"||os=="linux") {
+// Explicit bounded cluster redirection and Sentinel discovery. No transport-error replay.
+import {RedisClient,connectRedisIPv4Until,executeInPlaceUntil,closeRedis} from "std/db/redis/client";
+import {RespValue,encodeCommand} from "std/db/redis/resp";
+import {DbError,DbErrorKind,DbOperation,DbOutcome} from "std/db/core";
+import {clone} from "std/memory";
+import {utf8,fromUtf8,split,codeUnitAt,slice,toUpperCase} from "std/text";
+import {monotonicNanos} from "std/time";
+export struct RedisEndpoint {host:string;port:int;}
+export enum RedisRedirectKind {Moved,Ask}
+export struct RedisRedirect {kind:RedisRedirectKind;slot:int;endpoint:RedisEndpoint;}
+export struct RedisTopologyLimits {maxRedirects:int=4;maxRequestBytes:int=1048576;maxSentinels:int=8;}
+export struct RedisTopologyCredentials {username:u8[];password:u8[];}
+export struct RedisSentinelPrimary {endpoint:RedisEndpoint;client:RedisClient;}
+export struct RedisTopologyError {error:DbError;}
+fn _error(kind:DbErrorKind,outcome:DbOutcome,message:&string):RedisTopologyError=>new RedisTopologyError{error:new DbError{kind:kind,operation:DbOperation.Execute,outcome:outcome,providerCode:null,message:message}};
+fn _bytes(value:&string):Result<u8[],RedisTopologyError>{match utf8(value){Ok(bytes)=>{return Ok(bytes);},Err(message)=>{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,message));}}}
+fn _text(value:&u8[]):Result<string,RedisTopologyError>{match fromUtf8(value){Ok(text)=>{return Ok(text);},Err(message)=>{return Err(_error(DbErrorKind.Conversion,DbOutcome.KnownFailure,message));}}}
+fn _decimal(text:&string,maximum:int):Result<int,RedisTopologyError>{if text.length==0||text.length>5{return Err(_error(DbErrorKind.Conversion,DbOutcome.KnownFailure,"invalid Redis decimal endpoint/slot"));}let value=0;let i=0;while i<text.length{const c=match codeUnitAt(text,i){Ok(c)=>c,Err(_)=>{return Err(_error(DbErrorKind.Conversion,DbOutcome.KnownFailure,"invalid Redis decimal"));}};if c<48||c>57{return Err(_error(DbErrorKind.Conversion,DbOutcome.KnownFailure,"invalid Redis decimal"));}value=value*10+c-48;if value>maximum{return Err(_error(DbErrorKind.Conversion,DbOutcome.KnownFailure,"Redis decimal outside bounds"));}i+=1;}return Ok(value);}
+fn _validLimits(limits:&RedisTopologyLimits):bool=>limits.maxRedirects>=0&&limits.maxRedirects<=8&&limits.maxRequestBytes>0&&limits.maxRequestBytes<=16777216&&limits.maxSentinels>0&&limits.maxSentinels<=16;
+// CRC16-XMODEM over exact bytes, with the first nonempty {...} hash tag.
+export fn redisClusterSlot(key:&u8[]):int{
+    let start=0;let end=key.length;let i=0;while i<key.length{if key[i]==u8(123){let j=i+1;while j<key.length&&key[j]!=u8(125){j+=1;}if j<key.length&&j>i+1{start=i+1;end=j;}break;}i+=1;}
+    let crc=0;i=start;while i<end{crc=crc^(int(key[i])<<8);let bit=0;while bit<8{if (crc&32768)!=0{crc=((crc<<1)^4129)&65535;}else{crc=(crc<<1)&65535;}bit+=1;}i+=1;}return crc%16384;
+}
+export fn parseRedisRedirect(message:&string):Result<RedisRedirect|null,RedisTopologyError>{
+    const fields=split(message," ");if fields.length==0{return Ok(null);}let kind=RedisRedirectKind.Moved;if fields[0]=="ASK"{kind=RedisRedirectKind.Ask;}else if fields[0]!="MOVED"{return Ok(null);}
+    if fields.length!=3{return Err(_error(DbErrorKind.Conversion,DbOutcome.KnownFailure,"malformed Redis redirection"));}const slot=_decimal(&fields[1],16383)?;const address=split(&fields[2],":");
+    if address.length!=2||address[0].length==0||address[0].length>15{return Err(_error(DbErrorKind.UnsupportedValue,DbOutcome.KnownFailure,"Redis routing currently requires an explicit numeric IPv4 endpoint"));}const port=_decimal(&address[1],65535)?;if port==0{return Err(_error(DbErrorKind.Conversion,DbOutcome.KnownFailure,"Redis redirect port is zero"));}
+    return Ok(new RedisRedirect{kind:kind,slot:slot,endpoint:new RedisEndpoint{host:clone(address[0]),port:port}});
+}
+fn _request(arguments:&u8[][],limits:&RedisTopologyLimits):Result<null,RedisTopologyError>{const encoded=match encodeCommand(arguments){Ok(bytes)=>bytes,Err(message)=>{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,message));}};if encoded.length>limits.maxRequestBytes{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,"Redis request exceeds configured limit"));}return Ok(null);}
+fn _askingOkay(reply:&RespValue):bool{match &reply{RespValue.Simple(bytes)=>{match fromUtf8(bytes){Ok(text)=>{return text=="OK";},Err(_)=>{return false;}}},_=>{return false;}}}
+fn _open(endpoint:&RedisEndpoint,deadline:u64):Result<RedisClient,RedisTopologyError>{if monotonicNanos()>=deadline{return Err(_error(DbErrorKind.DeadlineExceeded,DbOutcome.NotSubmitted,"Redis topology deadline exceeded"));}match connectRedisIPv4Until(&endpoint.host,endpoint.port,deadline){Ok(client)=>{return Ok(client);},Err(message)=>{return Err(_error(DbErrorKind.Disconnected,DbOutcome.NotSubmitted,message));}}}
+fn _execute(client:&mut RedisClient,arguments:&u8[][],limits:&RedisTopologyLimits,deadline:u64):Result<RespValue,RedisTopologyError>{match executeInPlaceUntil(client,arguments,limits.maxRequestBytes,deadline){Ok(reply)=>{return Ok(reply);},Err(message)=>{return Err(_error(DbErrorKind.OutcomeUnknown,DbOutcome.Unknown,message));}}}
+// Supports a deliberately explicit single-key subset. Only an acknowledged
+// MOVED/ASK can cause another dispatch; all transport failures return Unknown.
+export fn executeRedisClusterSingleKey(seed:&RedisEndpoint,key:&u8[],command:&string,tail:&u8[][],deadline:u64,limits:&RedisTopologyLimits):Result<RespValue,RedisTopologyError>{
+    if !_validLimits(limits){return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,"Redis topology limits outside bounds"));}
+    if command=="SET"{if tail.length!=1{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,"cluster SET requires exactly one value"));}}else if command=="GET"||command=="INCR"||command=="DEL"{if tail.length!=0{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,"single-key command has unexpected arguments"));}}else{return Err(_error(DbErrorKind.UnsupportedValue,DbOutcome.NotSubmitted,"cluster command is outside GET/SET/INCR/DEL single-key profile"));}
+    let arguments:u8[][]=[_bytes(command)?,clone(key)];let i=0;while i<tail.length{arguments.push(clone(tail[i]));i+=1;}return _routeRedis(seed,&arguments,redisClusterSlot(key),deadline,limits,null);
+}
+fn _routeRedis(seed:&RedisEndpoint,arguments:&u8[][],slot:int,deadline:u64,limits:&RedisTopologyLimits,credentials:&RedisTopologyCredentials|null):Result<RespValue,RedisTopologyError>{
+    _validateCredentials(credentials)?;_request(arguments,limits)?;const ask:u8[][]=[_bytes("ASKING")?];let endpoint=clone(seed);let asking=false;let redirects=0;
+    while redirects<=limits.maxRedirects{
+        let client=match _openAuthenticated(&endpoint,credentials,deadline,limits){Ok(client)=>client,Err(error)=>{if redirects>0{return Err(_error(error.error.kind,DbOutcome.KnownFailure,error.error.message));}return Err(error);}};
+        // Close the current affine generation explicitly on every branch.
+        if asking{match _execute(client,&ask,limits,deadline){Err(error)=>{closeRedis(client);return Err(error);},Ok(reply)=>{if !_askingOkay(&reply){closeRedis(client);return Err(_error(DbErrorKind.Provider,DbOutcome.KnownFailure,"Redis ASKING did not acknowledge"));}}}}
+        const result=_execute(client,arguments,limits,deadline);closeRedis(client);const reply=result?;
+        let message="";match &reply{RespValue.Error(value)=>{message=_text(value)?;},RespValue.BulkError(value)=>{message=_text(value)?;},_=>{return Ok(clone(reply));}}
+        const redirected=parseRedisRedirect(&message)?;match redirected{
+            route:RedisRedirect=>{if route.slot!=slot{return Err(_error(DbErrorKind.Conversion,DbOutcome.KnownFailure,"Redis redirection slot does not match the command key"));}if redirects==limits.maxRedirects{return Err(_error(DbErrorKind.Provider,DbOutcome.KnownFailure,"Redis redirection limit exhausted"));}endpoint=clone(route.endpoint);asking=route.kind==RedisRedirectKind.Ask;redirects+=1;}
+            null=>{let bounded=clone(message);if message.length>4096{bounded=slice(&message,0,4096);}return Err(_error(DbErrorKind.Provider,DbOutcome.KnownFailure,bounded));}
+        }
+    }
+    return Err(_error(DbErrorKind.Provider,DbOutcome.KnownFailure,"Redis redirection limit exhausted"));
+}
+fn _replyText(value:&RespValue):Result<string,RedisTopologyError>{match &value{RespValue.Bulk(bytes)=>{return _text(bytes);},RespValue.Simple(bytes)=>{return _text(bytes);},_=>{return Err(_error(DbErrorKind.Conversion,DbOutcome.KnownFailure,"Redis discovery expected text"));}}}
+// Each explicit discovery reconnects and verifies ROLE on the same live client.
+// No business command is retained or replayed during discovery/failover.
+export fn discoverRedisSentinelPrimary(sentinels:&RedisEndpoint[],name:&string,deadline:u64,limits:&RedisTopologyLimits):Result<RedisEndpoint,RedisTopologyError>{let result=connectRedisSentinelPrimary(sentinels,name,deadline,limits,null,null)?;let client=clone(result.client);closeRedis(client);return Ok(clone(result.endpoint));}
+fn _primaryRole(reply:&RespValue):bool{match &reply{RespValue.Array(values)=>{if values.length==0{return false;}match _replyText(&values[0]){Ok(text)=>{return text=="master";},Err(_)=>{return false;}}},_=>{return false;}}}
+fn _sentinelEndpoint(reply:&RespValue):Result<RedisEndpoint|null,RedisTopologyError>{match &reply{RespValue.Array(fields)=>{if fields.length!=2{return Ok(null);}const host=_replyText(&fields[0])?;const text=_replyText(&fields[1])?;const port=_decimal(&text,65535)?;if port==0{return Ok(null);}return Ok(new RedisEndpoint{host:host,port:port});},_=>{return Ok(null);}}}
+export fn connectRedisSentinelPrimary(sentinels:&RedisEndpoint[],name:&string,deadline:u64,limits:&RedisTopologyLimits,sentinelCredentials:&RedisTopologyCredentials|null,primaryCredentials:&RedisTopologyCredentials|null):Result<RedisSentinelPrimary,RedisTopologyError>{
+    if !_validLimits(limits)||sentinels.length==0||sentinels.length>limits.maxSentinels||name.length==0||name.length>128{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,"Sentinel discovery input outside bounds"));}_validateCredentials(sentinelCredentials)?;_validateCredentials(primaryCredentials)?;
+    const command:u8[][]=[_bytes("SENTINEL")?,_bytes("get-master-addr-by-name")?,_bytes(name)?];const role:u8[][]=[_bytes("ROLE")?];let i=0;
+    while i<sentinels.length{const candidate=&sentinels[i];i+=1;let client=match _openAuthenticated(candidate,sentinelCredentials,deadline,limits){Ok(client)=>client,Err(_)=>{continue;}};const response=_execute(client,&command,limits,deadline);closeRedis(client);
+        let endpoint:RedisEndpoint|null=null;match response{Ok(reply)=>{match _sentinelEndpoint(&reply){Ok(value)=>{endpoint=value;},Err(_)=>{continue;}}},Err(_)=>{continue;}}
+        match endpoint{found:RedisEndpoint=>{let primary=match _openAuthenticated(&found,primaryCredentials,deadline,limits){Ok(client)=>client,Err(_)=>{continue;}};const response=_execute(primary,&role,limits,deadline);match response{Ok(reply)=>{if _primaryRole(&reply){return Ok(new RedisSentinelPrimary{endpoint:found,client:primary});}},Err(_)=>{}}closeRedis(primary);},null=>{}}
+    }
+    return Err(_error(DbErrorKind.Disconnected,DbOutcome.NotSubmitted,"Sentinel discovery found no verified reachable primary"));
+}
+fn _validateCredentials(credentials:&RedisTopologyCredentials|null):Result<null,RedisTopologyError>{match &credentials{value:RedisTopologyCredentials=>{if value.username.length>256||value.password.length>4096{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,"Redis credentials exceed configured profile bounds"));}},null=>{}}return Ok(null);}
+fn _openAuthenticated(endpoint:&RedisEndpoint,credentials:&RedisTopologyCredentials|null,deadline:u64,limits:&RedisTopologyLimits):Result<RedisClient,RedisTopologyError>{
+    let arguments:u8[][]=[];match &credentials{value:RedisTopologyCredentials=>{arguments.push(_bytes("AUTH")?);if value.username.length>0{arguments.push(clone(value.username));}arguments.push(clone(value.password));_request(&arguments,limits)?;},null=>{}}
+    let client=_open(endpoint,deadline)?;if arguments.length>0{const response=_execute(client,&arguments,limits,deadline);match response{Ok(reply)=>{if !_askingOkay(&reply){closeRedis(client);return Err(_error(DbErrorKind.Provider,DbOutcome.NotSubmitted,"Redis authentication failed"));}},Err(_)=>{closeRedis(client);return Err(_error(DbErrorKind.Disconnected,DbOutcome.NotSubmitted,"Redis authentication transport failed before business dispatch"));}}}return Ok(client);
+}
+
+fn _connectionScoped(command:&string):bool{const names=["AUTH","HELLO","SELECT","MULTI","EXEC","DISCARD","WATCH","UNWATCH","READONLY","READWRITE","ASKING","RESET","MONITOR","QUIT","CLIENT","SUBSCRIBE","PSUBSCRIBE","SSUBSCRIBE","UNSUBSCRIBE","PUNSUBSCRIBE","SUNSUBSCRIBE"];let i=0;while i<names.length{if command==names[i]{return true;}i+=1;}return false;}
+// Only known native data commands may follow wire redirections. Programmable
+// Lua/functions/modules can return a forged MOVED/ASK error after a write.
+// Use an explicit node client for those operations; this router never submits
+// them and therefore cannot mistake application error text for admission.
+export fn redisTopologyNativeCommands():string[]=>["GET","SET","GETDEL","GETEX","INCR","INCRBY","DECR","DECRBY","APPEND","STRLEN","DEL","UNLINK","EXISTS","TOUCH","MGET","MSET","MSETNX","HGET","HSET","HSETNX","HDEL","HMGET","HGETALL","HINCRBY","HEXISTS","HLEN","LPUSH","RPUSH","LPOP","RPOP","LLEN","LRANGE","SADD","SREM","SMEMBERS","SISMEMBER","SCARD","ZADD","ZREM","ZCARD","ZSCORE","ZRANGE","EXPIRE","PEXPIRE","TTL","PTTL","PERSIST","XADD","XLEN","XRANGE","XREVRANGE","XDEL"];
+fn _nativeRedirectCommand(command:&string):bool{const names=redisTopologyNativeCommands();let i=0;while i<names.length{if names[i]==command{return true;}i+=1;}return false;}
+// Caller identifies every key argument. Redis itself remains authoritative for
+// command semantics; all declared keys must share a slot before business I/O.
+// Stateful connection operations use the explicit node/pubsub/pipeline APIs.
+export fn executeRedisClusterCommand(seed:&RedisEndpoint,arguments:&u8[][],keyIndexes:&int[],deadline:u64,limits:&RedisTopologyLimits,credentials:&RedisTopologyCredentials|null):Result<RespValue,RedisTopologyError>{
+    if !_validLimits(limits)||arguments.length<2||arguments.length>1024||arguments[0].length<1||arguments[0].length>64||keyIndexes.length<1||keyIndexes.length>128{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,"Redis keyed command metadata outside bounds"));}
+    const command=match fromUtf8(&arguments[0]){Ok(text)=>toUpperCase(&text),Err(_)=>{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,"Redis command name must be text"));}};if _connectionScoped(&command){return Err(_error(DbErrorKind.UnsupportedValue,DbOutcome.NotSubmitted,"connection-scoped Redis command is outside this keyed routing profile"));}
+    if !_nativeRedirectCommand(&command){return Err(_error(DbErrorKind.UnsupportedValue,DbOutcome.NotSubmitted,"automatic Redis redirection accepts only the advertised native data command profile; programmable and custom commands require an explicit node"));}
+    let slot=-1;let i=0;while i<keyIndexes.length{const index=keyIndexes[i];if index<1||index>=arguments.length{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,"Redis key argument index outside bounds"));}let previous=0;while previous<i{if keyIndexes[previous]==index{return Err(_error(DbErrorKind.InvalidParameter,DbOutcome.NotSubmitted,"Redis key argument index repeats"));}previous+=1;}const current=redisClusterSlot(&arguments[index]);if slot>=0&&slot!=current{return Err(_error(DbErrorKind.UnsupportedValue,DbOutcome.NotSubmitted,"Redis command keys span cluster slots"));}slot=current;i+=1;}
+    return _routeRedis(seed,arguments,slot,deadline,limits,credentials);
+}
+
+}

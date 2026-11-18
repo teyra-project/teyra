@@ -1,0 +1,259 @@
+// One synchronous, bounded MongoDB command connection over TCP.
+import { BsonDocument, BsonElement, BsonValue } from "std/mongodb/bson";
+import { OpMsg, OpMsgLimits, defaultOpMsgLimits, encodeOpMsg, decodeOpMsg, OpMsgDecode } from "std/mongodb/opmsg";
+import { DbError, DbErrorKind, DbOperation, DbOutcome } from "std/db/core";
+import { Pointer, fromAddress, bytes as packBytes } from "std/ffi";
+import { allocate as allocateRaw, release as releaseRaw, offset, storeU8, loadU8 } from "std/raw";
+import { clone, share, write, read } from "std/memory";
+import { codeUnitAt, toString } from "std/text";
+
+fn _releaseRaw(address:u64){if address!=u64(0){unsafe releaseRaw(unsafe fromAddress(address));}}
+fn _unit(text:&string,at:int):int{match codeUnitAt(text,at){Ok(value)=>{return value;},Err(_)=>{return -1;}}}
+
+export struct MongoLimits { maxMessageBytes:int=16777216; }
+export struct MongoConnection { private _state:Shared<_MongoState>; }
+export struct MongoSessionId { private _uuid:u8[]; }
+export struct MongoTransaction { private _connection:MongoConnection; private _session:MongoSessionId; private _number:i64; }
+struct _MongoState { socket:int; closed:bool; nextRequestId:int; limits:MongoLimits; logicalSessionTimeoutMinutes:int|null; transactionSupported:bool; activeTransaction:bool; transactionNumber:i64; transactionPhase:int; hasTransactionNumber:bool; lastTransactionNumber:i64; }
+struct _SocketWriteError { sent:int; message:string; }
+export struct MongoCommandReply { document:BsonDocument; requestId:int; }
+export struct MongoClientError { error:DbError; }
+
+fn _error(kind:DbErrorKind,operation:DbOperation,outcome:DbOutcome,message:&string):MongoClientError => new MongoClientError { error:new DbError { kind:kind,operation:operation,outcome:outcome,providerCode:null,message:message } };
+fn _transactionStateError(operation:DbOperation,message:&string):MongoClientError=>_error(DbErrorKind.InvalidTransactionState,operation,DbOutcome.NotSubmitted,message);
+const _TX_STARTING=1;
+const _TX_ACTIVE=2;
+const _TX_BODY_FAILED=3;
+const _TX_COMMITTED=4;
+const _TX_ABORTED=5;
+const _TX_UNKNOWN=6;
+const _TX_FAILED=7;
+export fn defaultMongoLimits():MongoLimits => new MongoLimits {};
+export fn makeMongoSessionId(bytes:&u8[]):Result<MongoSessionId,MongoClientError>{
+    if bytes.length!=16{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"Mongo session UUID must contain exactly 16 bytes"));}
+    return Ok(new MongoSessionId{_uuid:clone(bytes)});
+}
+export fn MongoConnection.supportsSessions(self:&Self):bool=>read(clone(self._state),state=>state.logicalSessionTimeoutMinutes!=null);
+
+
+// Numeric IPv4 only: address parsing is local and cannot block on DNS.
+fn _ipv4(host:&string):Result<u8[],string>{
+    let bytes:u8[]=[];let value=0;let digits=0;let parts=0;let i=0;
+    while i<=host.length {
+        if i==host.length || _unit(host,i)==46 {
+            if digits==0||value>255||parts>=4{return Err("invalid numeric IPv4 address");}
+            bytes.push(u8(value));parts+=1;value=0;digits=0;
+        } else {
+            const c=_unit(host,i);if c<48||c>57{return Err("host must be a numeric IPv4 address");}
+            value=value*10+int(c-48);digits+=1;if digits>3||value>255{return Err("invalid numeric IPv4 address");}
+        }
+        i+=1;
+    }
+    if parts!=4{return Err("invalid numeric IPv4 address");}return Ok(bytes);
+}
+fn _readI32(bytes:&u8[],at:int):int {
+    let value=i64(0);let i=0;while i<4{value|=i64(bytes[at+i])<<(8*i);i+=1;}
+    if value>=i64(2147483648){value-=i64(4294967296);}return int(value);
+}
+
+@cfg(os=="macos" || os=="ios") {
+    import native fn _socket(domain:int,kind:int,protocol:int):int from "c" as "socket";
+    import native fn _connect(socket:int,address:Pointer,length:u32):int from "c" as "connect";
+    import native fn _send(socket:int,data:Pointer,length:u64,flags:int):i64 from "c" as "send";
+    import native fn _recv(socket:int,data:Pointer,length:u64,flags:int):i64 from "c" as "recv";
+    import native fn _close(socket:int):int from "c" as "close";
+    import native fn _setOption(socket:int,level:int,name:int,value:&int,length:u32):int from "c" as "setsockopt";
+    fn _connectSocket(host:&string,port:int):Result<int,string>{
+        if port<=0||port>65535{return Err("MongoDB port must be in 1..65535");}
+        const ip=_ipv4(host)?;let address=unsafe allocateRaw(16);defer _releaseRaw(address.address());
+        unsafe storeU8(unsafe offset(address,0),u8(16));unsafe storeU8(unsafe offset(address,1),u8(2));
+        unsafe storeU8(unsafe offset(address,2),u8(port/256));unsafe storeU8(unsafe offset(address,3),u8(port%256));
+        let i=0;while i<4{unsafe storeU8(unsafe offset(address,i64(i+4)),ip[i]);i+=1;}
+        i=8;while i<16{unsafe storeU8(unsafe offset(address,i64(i)),u8(0));i+=1;}
+        const fd=unsafe _socket(2,1,6);if fd<0{return Err("cannot create MongoDB TCP socket");}
+        let one=1;if unsafe _setOption(fd,65535,4130,one,4)!=0{const ignored=unsafe _close(fd);return Err("cannot disable SIGPIPE on MongoDB socket");}
+        if unsafe _connect(fd,unsafe fromAddress(address.address()),16)!=0{const ignored=unsafe _close(fd);return Err("cannot connect to MongoDB IPv4 endpoint");}
+        return Ok(fd);
+    }
+    fn _sendSome(fd:int,ptr:Pointer,length:int):int=>int(unsafe _send(fd,ptr,u64(length),0));
+    fn _recvSome(fd:int,ptr:Pointer,capacity:int):int=>int(unsafe _recv(fd,ptr,u64(capacity),0));
+    fn _closeSocket(fd:int){if fd>=0{const ignored=unsafe _close(fd);}}
+}
+@cfg(os=="linux" || os=="android") {
+    import native fn _socket(domain:int,kind:int,protocol:int):int from "c" as "socket";
+    import native fn _connect(socket:int,address:Pointer,length:u32):int from "c" as "connect";
+    import native fn _send(socket:int,data:Pointer,length:u64,flags:int):i64 from "c" as "send";
+    import native fn _recv(socket:int,data:Pointer,length:u64,flags:int):i64 from "c" as "recv";
+    import native fn _close(socket:int):int from "c" as "close";
+    fn _connectSocket(host:&string,port:int):Result<int,string>{
+        if port<=0||port>65535{return Err("MongoDB port must be in 1..65535");}
+        const ip=_ipv4(host)?;let address=unsafe allocateRaw(16);defer _releaseRaw(address.address());
+        unsafe storeU8(unsafe offset(address,0),u8(2));unsafe storeU8(unsafe offset(address,1),u8(0));
+        unsafe storeU8(unsafe offset(address,2),u8(port/256));unsafe storeU8(unsafe offset(address,3),u8(port%256));
+        let i=0;while i<4{unsafe storeU8(unsafe offset(address,i64(i+4)),ip[i]);i+=1;}
+        i=8;while i<16{unsafe storeU8(unsafe offset(address,i64(i)),u8(0));i+=1;}
+        const fd=unsafe _socket(2,1,6);if fd<0{return Err("cannot create MongoDB TCP socket");}
+        if unsafe _connect(fd,unsafe fromAddress(address.address()),16)!=0{const ignored=unsafe _close(fd);return Err("cannot connect to MongoDB IPv4 endpoint");}
+        return Ok(fd);
+    }
+    fn _sendSome(fd:int,ptr:Pointer,length:int):int=>int(unsafe _send(fd,ptr,u64(length),16384));
+    fn _recvSome(fd:int,ptr:Pointer,capacity:int):int=>int(unsafe _recv(fd,ptr,u64(capacity),0));
+    fn _closeSocket(fd:int){if fd>=0{const ignored=unsafe _close(fd);}}
+}
+@cfg(os=="windows") {
+    fn _connectSocket(host:&string,port:int):Result<int,string>=>Err("MongoDB TCP client is not implemented on Windows");
+    fn _sendSome(fd:int,ptr:Pointer,length:int):int=>-1;
+    fn _recvSome(fd:int,ptr:Pointer,capacity:int):int=>-1;
+    fn _closeSocket(fd:int){}
+}
+
+fn _sendAll(fd:int,bytes:u8[]):Result<int,_SocketWriteError>{const packed=packBytes(bytes);defer _releaseRaw(packed.address());let sent=0;while sent<bytes.length{const ptr=unsafe fromAddress(packed.address()+u64(sent));const n=_sendSome(fd,ptr,bytes.length-sent);if n<=0{return Err(new _SocketWriteError{sent:sent,message:"MongoDB socket write failed"});}sent+=n;}return Ok(sent);}
+fn _recvExact(fd:int,count:int):Result<u8[],string>{
+    if count<0||count>16777216{return Err("MongoDB receive size is outside the frame cap");}
+    let buffer=unsafe allocateRaw(u64(count));defer _releaseRaw(buffer.address());let got=0;
+    while got<count{const n=_recvSome(fd,unsafe fromAddress(buffer.address()+u64(got)),count-got);if n<=0{return Err("MongoDB socket closed or failed during frame read");}got+=n;}
+    let bytes:u8[]=[];let i=0;while i<count{bytes.push(unsafe loadU8(unsafe offset(buffer,i64(i))));i+=1;}return Ok(bytes);
+}
+fn _receiveFrame(fd:int,limits:&OpMsgLimits):Result<OpMsg,string>{
+    const header=_recvExact(fd,16)?;const size=_readI32(&header,0);
+    if size<26||size>limits.maxMessageBytes{return Err("MongoDB response frame length is invalid or exceeds configured cap");}
+    let frame=clone(header);const tail=_recvExact(fd,size-16)?;frame.pushAll(tail);
+    match decodeOpMsg(&frame,limits){OpMsgDecode.Complete(decoded)=>{if decoded.consumed!=frame.length{return Err("MongoDB response has trailing bytes");}const message=clone(decoded.message);return Ok(message);},OpMsgDecode.Invalid(error)=>{return Err("MongoDB response OP_MSG invalid len="+toString(size)+" opcode="+toString(_readI32(&frame,12))+" flags="+toString(_readI32(&frame,16))+" section="+toString(int(frame[20]))+" at="+toString(error.offset)+": "+error.message);},OpMsgDecode.NeedMore=>{return Err("MongoDB response OP_MSG frame is truncated");}}
+}
+fn _helloSessionTimeout(document:&BsonDocument):int|null{let i=0;while i<document.fields.length{if document.fields[i].key=="logicalSessionTimeoutMinutes"{match &document.fields[i].value{BsonValue.Int32(value)=>{if value>0{return value;}return null;},BsonValue.Int64(value)=>{if value>i64(0)&&value<=i64(2147483647){return int(value);}return null;},_=>{return null;}}}i+=1;}return null;}
+fn _helloTransactionSupport(document:&BsonDocument):bool{let i=0;while i<document.fields.length{if document.fields[i].key=="setName"{match &document.fields[i].value{BsonValue.String(value)=>{return value.length>0;},_=>{return false;}}}if document.fields[i].key=="msg"{match &document.fields[i].value{BsonValue.String(value)=>{if value=="isdbgrid"{return true;}},_=>{}}}i+=1;}return false;}
+fn _lsid(session:&MongoSessionId):BsonValue=>BsonValue.Document(new BsonDocument{fields:[new BsonElement{key:"id",value:BsonValue.Uuid(clone(session._uuid))}]});
+fn _command(state:&mut _MongoState,database:&string,document:&BsonDocument,session:MongoSessionId|null):Result<MongoCommandReply,MongoClientError>{
+    if state.closed{return Err(_error(DbErrorKind.Disconnected,DbOperation.Execute,DbOutcome.NotSubmitted,"MongoDB connection is closed"));}
+    if database.length==0||document.fields.length==0{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"MongoDB command and database must be nonempty"));}
+    if session!=null&&state.logicalSessionTimeoutMinutes==null{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"MongoDB server did not advertise logical session support"));}
+    let fields:BsonElement[]=[];let i=0;while i<document.fields.length{if document.fields[i].key=="$db"{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"caller must not supply MongoDB $db"));}if session!=null&&document.fields[i].key=="lsid"{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"caller must not supply MongoDB lsid"));}fields.push(clone(document.fields[i]));i+=1;}
+    if session!=null{fields.push(new BsonElement{key:"lsid",value:_lsid(&session)});}
+    fields.push(new BsonElement{key:"$db",value:BsonValue.String(clone(database))});
+    let message=new OpMsg{requestId:state.nextRequestId,responseTo:0,flags:u32(0),body:new BsonDocument{fields:fields}};
+    let opLimits=new OpMsgLimits{maxMessageBytes:state.limits.maxMessageBytes};
+    let frame=match encodeOpMsg(&message,&opLimits){Err(error)=>{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,error.message));},Ok(bytes)=>bytes};
+    match _sendAll(state.socket,frame){Err(failure)=>{state.closed=true;_closeSocket(state.socket);if failure.sent==0{return Err(_error(DbErrorKind.Disconnected,DbOperation.Execute,DbOutcome.NotSubmitted,failure.message));}return Err(_error(DbErrorKind.OutcomeUnknown,DbOperation.Execute,DbOutcome.Unknown,failure.message));},Ok(_)=>{}}
+    const response=match _receiveFrame(state.socket,&opLimits){Err(message)=>{state.closed=true;_closeSocket(state.socket);return Err(_error(DbErrorKind.OutcomeUnknown,DbOperation.Execute,DbOutcome.Unknown,message));},Ok(value)=>value};
+    if response.responseTo!=message.requestId||(response.flags&u32(2))!=u32(0){state.closed=true;_closeSocket(state.socket);return Err(_error(DbErrorKind.OutcomeUnknown,DbOperation.Execute,DbOutcome.Unknown,"MongoDB response correlation or flags are invalid"));}
+    if state.nextRequestId>=2147483647{state.nextRequestId=1;}else{state.nextRequestId+=1;}
+    validateMongoCommandStatus(&response.body)?;
+    const resultDocument=clone(response.body);
+    return Ok(new MongoCommandReply{document:resultDocument,requestId:message.requestId});
+}
+fn _containsField(document:&BsonDocument,name:&string):bool{let i=0;while i<document.fields.length{if document.fields[i].key==name{return true;}i+=1;}return false;}
+fn _transactionEnvelope(document:&BsonDocument,number:i64,first:bool,commandKind:int):Result<BsonDocument,MongoClientError>{
+    if document.fields.length==0{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"Mongo transaction command must be nonempty"));}
+    const reserved=["$db","lsid","txnNumber","startTransaction","autocommit"];
+    let i=0;while i<document.fields.length{let j=0;while j<reserved.length{if document.fields[i].key==reserved[j]{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"caller must not supply Mongo transaction envelope fields"));}j+=1;}
+        if commandKind==0&&!first&&(document.fields[i].key=="readConcern"||document.fields[i].key=="writeConcern"){return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"readConcern and writeConcern are only allowed on transaction control commands or the first command"));}
+        if commandKind==0&&first&&document.fields[i].key=="writeConcern"{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"writeConcern is not allowed on the first transaction command"));}
+        i+=1;
+    }
+    let fields:BsonElement[]=[];i=0;while i<document.fields.length{fields.push(clone(document.fields[i]));i+=1;}
+    fields.push(new BsonElement{key:"txnNumber",value:BsonValue.Int64(number)});
+    if first{fields.push(new BsonElement{key:"startTransaction",value:BsonValue.Boolean(true)});}
+    fields.push(new BsonElement{key:"autocommit",value:BsonValue.Boolean(false)});
+    return Ok(new BsonDocument{fields:fields});
+}
+fn _transactionState(state:&_MongoState,number:i64):int{if state.transactionNumber!=number{return 0;}return state.transactionPhase;}
+export fn beginMongoTransaction(connection:&mut MongoConnection,session:&MongoSessionId,transactionNumber:i64):Result<MongoTransaction,MongoClientError>{
+    if transactionNumber<=i64(0){return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"Mongo transaction number must be positive"));}
+    const stateResult:Result<null,MongoClientError>=write(clone(connection._state),state=>{
+        if state.closed{return Err(_error(DbErrorKind.Disconnected,DbOperation.Begin,DbOutcome.NotSubmitted,"MongoDB connection is closed"));}
+        if state.logicalSessionTimeoutMinutes==null{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"MongoDB server did not advertise logical session support"));}
+        if !state.transactionSupported{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"MongoDB hello did not advertise a replica set or sharded transaction topology"));}
+        if state.activeTransaction{return Err(_transactionStateError(DbOperation.Begin,"MongoDB connection already has an active transaction"));}
+        if state.hasTransactionNumber&&transactionNumber<=state.lastTransactionNumber{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"Mongo transaction number must increase on this connection"));}
+        state.hasTransactionNumber=true;state.lastTransactionNumber=transactionNumber;state.activeTransaction=true;state.transactionNumber=transactionNumber;state.transactionPhase=_TX_STARTING;return Ok(null);
+    });
+    match stateResult{Err(error)=>{return Err(error);},Ok(_)=>{return Ok(new MongoTransaction{_connection:clone(connection),_session:clone(session),_number:transactionNumber});}}
+}
+export fn executeMongoTransactionCommand(transaction:&mut MongoTransaction,database:&string,document:&BsonDocument):Result<MongoCommandReply,MongoClientError>{
+    return write(clone(transaction._connection._state),state=>{
+        const phase=_transactionState(&state,transaction._number);
+        if !state.activeTransaction||!(phase==_TX_STARTING||phase==_TX_ACTIVE){return Err(_transactionStateError(DbOperation.Execute,"Mongo transaction is not active"));}
+        const first=phase==_TX_STARTING;
+        const envelope=match _transactionEnvelope(document,transaction._number,first,0){Ok(value)=>value,Err(error)=>{return Err(error);}};
+        const reply=_command(state,database,&envelope,clone(transaction._session));
+        match reply{
+            Ok(value)=>{if _containsField(&value.document,"writeConcernError"){state.transactionPhase=_TX_UNKNOWN;state.activeTransaction=false;return Err(_error(DbErrorKind.OutcomeUnknown,DbOperation.Execute,DbOutcome.Unknown,"MongoDB transaction command returned writeConcernError; outcome is unknown and will not be retried"));}state.transactionPhase=_TX_ACTIVE;return Ok(value);}
+            Err(error)=>{if error.error.outcome==DbOutcome.Unknown{state.transactionPhase=_TX_UNKNOWN;state.activeTransaction=false;}else if error.error.outcome==DbOutcome.KnownFailure{state.transactionPhase=_TX_BODY_FAILED;}return Err(error);}
+        }
+    });
+}
+fn _transactionControl(transaction:&mut MongoTransaction,commit:bool,writeConcern:BsonDocument|null):Result<null,MongoClientError>{
+    return write(clone(transaction._connection._state),state=>{
+        const phase=_transactionState(&state,transaction._number);
+        if !state.activeTransaction||!(phase==_TX_STARTING||phase==_TX_ACTIVE||(!commit&&phase==_TX_BODY_FAILED)){let operation=DbOperation.Rollback;if commit{operation=DbOperation.Commit;}return Err(_transactionStateError(operation,"Mongo transaction is not active for this operation"));}
+        if phase==_TX_STARTING{if commit{state.transactionPhase=_TX_COMMITTED;}else{state.transactionPhase=_TX_ABORTED;}state.activeTransaction=false;return Ok(null);}
+        let command=new BsonDocument{fields:[new BsonElement{key:"abortTransaction",value:BsonValue.Int32(1)}]};
+        if commit{command=new BsonDocument{fields:[new BsonElement{key:"commitTransaction",value:BsonValue.Int32(1)}]};match &writeConcern{value:BsonDocument=>{command.fields.push(new BsonElement{key:"writeConcern",value:BsonValue.Document(clone(value))});},null=>{}}}
+        const envelope=match _transactionEnvelope(&command,transaction._number,false,1){Ok(value)=>value,Err(error)=>{return Err(error);}};
+        const reply=_command(state,"admin",&envelope,clone(transaction._session));
+        match reply{
+            Err(error)=>{if error.error.outcome==DbOutcome.Unknown{state.transactionPhase=_TX_UNKNOWN;}else if commit{state.transactionPhase=_TX_FAILED;}else{state.transactionPhase=_TX_ABORTED;}state.activeTransaction=false;return Err(error);}
+            Ok(value)=>{
+                if commit&&_containsField(&value.document,"writeConcernError"){state.transactionPhase=_TX_UNKNOWN;state.activeTransaction=false;return Err(_error(DbErrorKind.OutcomeUnknown,DbOperation.Commit,DbOutcome.Unknown,"MongoDB commit returned writeConcernError; outcome is unknown and will not be retried"));}
+                if commit{state.transactionPhase=_TX_COMMITTED;}else{state.transactionPhase=_TX_ABORTED;}state.activeTransaction=false;return Ok(null);
+            }
+        }
+    });
+}
+export fn commitMongoTransaction(transaction:&mut MongoTransaction):Result<null,MongoClientError>{return _transactionControl(transaction,true,null);}
+export fn commitMongoTransactionWithWriteConcern(transaction:&mut MongoTransaction,w:int,wtimeoutMs:int):Result<null,MongoClientError>{
+    if w<1||w>1024||wtimeoutMs<0||wtimeoutMs>600000{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"Mongo commit write concern requires w in 1..1024 and wtimeout in 0..600000 milliseconds"));}
+    const concern=new BsonDocument{fields:[new BsonElement{key:"w",value:BsonValue.Int32(w)},new BsonElement{key:"wtimeout",value:BsonValue.Int32(wtimeoutMs)}]};
+    return _transactionControl(transaction,true,concern);
+}
+export fn abortMongoTransaction(transaction:&mut MongoTransaction):Result<null,MongoClientError>{return _transactionControl(transaction,false,null);}
+export fn connectMongoIPv4(host:&string,port:int,limits:&MongoLimits):Result<MongoConnection,MongoClientError>{
+    if limits.maxMessageBytes<26||limits.maxMessageBytes>16777216{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"MongoDB message cap must be 26..16777216 bytes"));}
+    match _ipv4(host){Err(message)=>{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,message));},Ok(_)=>{}}
+    if port<=0||port>65535{return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,"MongoDB port must be in 1..65535"));}
+    const fd=match _connectSocket(host,port){Err(message)=>{return Err(_error(DbErrorKind.Disconnected,DbOperation.Open,DbOutcome.NotSubmitted,message));},Ok(value)=>value};
+    let connection=new MongoConnection{_state:share(new _MongoState{socket:fd,closed:false,nextRequestId:1,limits:clone(limits),logicalSessionTimeoutMinutes:null,transactionSupported:false,activeTransaction:false,transactionNumber:i64(0),transactionPhase:0,hasTransactionNumber:false,lastTransactionNumber:i64(0)})};
+    let hello=new BsonDocument{fields:[new BsonElement{key:"hello",value:BsonValue.Int32(1)},new BsonElement{key:"helloOk",value:BsonValue.Boolean(true)}]};
+    const helloReply=match write(clone(connection._state),state=>_command(state,"admin",&hello,null)){Err(error)=>{closeMongoConnection(connection);return Err(error);},Ok(value)=>value};
+    const timeout=_helloSessionTimeout(&helloReply.document);const transactionSupported=_helloTransactionSupport(&helloReply.document);write(clone(connection._state),state=>{state.logicalSessionTimeoutMinutes=timeout;state.transactionSupported=transactionSupported;});
+    return Ok(connection);
+}
+export fn executeMongoCommand(connection:&mut MongoConnection,database:&string,document:&BsonDocument):Result<MongoCommandReply,MongoClientError>{
+    return write(clone(connection._state),state=>{if state.activeTransaction{return Err(_transactionStateError(DbOperation.Execute,"use the active Mongo transaction handle while a transaction is active"));}return _command(state,database,document,null);});
+}
+export fn executeMongoCommandInSession(connection:&mut MongoConnection,session:&MongoSessionId,database:&string,document:&BsonDocument):Result<MongoCommandReply,MongoClientError>{
+    return write(clone(connection._state),state=>{if state.activeTransaction{return Err(_transactionStateError(DbOperation.Execute,"use the active Mongo transaction handle while a transaction is active"));}return _command(state,database,document,clone(session));});
+}
+fn _closeState(state:&mut _MongoState):Result<null,MongoClientError>{if !state.closed{if state.activeTransaction{state.transactionPhase=_TX_UNKNOWN;state.activeTransaction=false;}_closeSocket(state.socket);state.closed=true;}return Ok(null);}
+export fn closeMongoConnection(connection:&mut MongoConnection):Result<null,MongoClientError>{
+    return write(clone(connection._state),state=>_closeState(state));
+}
+
+// Missing/duplicate/noncanonical status is an ambiguous reply after submission.
+// Preserve fixed error text and numeric provider code without copying errmsg,
+// which can contain application values or authentication material.
+export fn validateMongoCommandStatus(document:&BsonDocument):Result<null,MongoClientError>{
+    if document.fields.length>1024{return Err(_error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,"MongoDB reply exceeds the field-count bound"));}
+    let found=false;let succeeded=false;let code:string|null=null;let codeSeen=false;let i=0;
+    while i<document.fields.length{
+        const field=&document.fields[i];
+        if field.key=="ok"{
+            if found{return Err(_error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,"MongoDB reply contains duplicate status fields"));}
+            found=true;
+            match &field.value{
+                BsonValue.Boolean(value)=>{succeeded=value;}
+                BsonValue.Int32(value)=>{if value!=0&&value!=1{return Err(_error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,"MongoDB reply status must be zero or one"));}succeeded=value==1;}
+                BsonValue.Int64(value)=>{if value!=i64(0)&&value!=i64(1){return Err(_error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,"MongoDB reply status must be zero or one"));}succeeded=value==i64(1);}
+                BsonValue.Double(value)=>{if value!=0.0&&value!=1.0{return Err(_error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,"MongoDB reply status must be zero or one"));}succeeded=value==1.0;}
+                _=>{return Err(_error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,"MongoDB reply status has an invalid BSON type"));}
+            }
+        }else if field.key=="code"{
+            if codeSeen{return Err(_error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,"MongoDB reply contains duplicate provider codes"));}
+            codeSeen=true;match &field.value{BsonValue.Int32(value)=>{code=toString(value);},BsonValue.Int64(value)=>{code=toString(value);},_=>{return Err(_error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,"MongoDB provider code must be an integer"));}}
+        }
+        i+=1;
+    }
+    if !found{return Err(_error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,"MongoDB reply omitted its command status"));}
+    if !succeeded{return Err(new MongoClientError{error:new DbError{kind:DbErrorKind.Provider,operation:DbOperation.Execute,outcome:DbOutcome.KnownFailure,providerCode:code,message:"MongoDB command was rejected"}});}
+    return Ok(null);
+}

@@ -1,14 +1,15 @@
 // HTTP/1.1 client over native sockets. POSIX connect/read/write and OpenSSL
 // WANT_READ/WANT_WRITE use the kernel idle reactor. GNU Linux DNS uses its
-// asynchronous resolver. macOS DNS and Windows connect retain their legacy
-// adapters; Windows read/write retain bounded timer retry. Each request owns
+// asynchronous resolver. Windows DNS/socket I/O use owned kernel event waits;
+// macOS DNS-SD replies use kqueue on their owner executor. Each request owns
 // its connection and cancels owned child operations before releasing it.
-import {Pointer, fromAddress, nullPointer, utf8 as packedUtf8, bytes as packedBytes, free, readBytes} from "std/ffi";
-import {sleep, Future, ownFuture, currentTask, Task} from "std/tasks";
-import {clone, replace, share, write} from "std/memory";
+import {Pointer, fromAddress, nullPointer, utf8 as packedUtf8, bytes as packedBytes, free, readBytes, utf16} from "std/ffi";
+import {sleep, Future, Poll, ownFuture, currentTask, Task} from "std/tasks";
+import {clone, replace, share, write, read} from "std/memory";
 import {loadI32, loadU64, loadU16, storeI32, storeU64, storeU16, offset, fill, allocate} from "std/raw";
 import {fromUtf8, fromUtf8Lossy, utf8, toLowerCase, trim, indexOf, slice, split, startsWith, codeUnitAt, toString, TextBuilder} from "std/text";
 import {monotonicNanos} from "std/time";
+struct _SocketReady{future:Future<Result<null,string>>;retire:fn():void;}
 @cfg(os=="macos"||os=="linux") {
     import {waitReadable,waitWritable,IoEvents,IoStatus,IoWaitHandle,IoLoopError} from "std/io_loop";
     fn _socketRegistration(socket:int,writable:bool,timeoutMs:int):Result<IoWaitHandle,IoLoopError>{
@@ -20,9 +21,9 @@ import {monotonicNanos} from "std/time";
         if events.invalid||events.error{return Err("socket readiness failed");}
         return Ok(null);
     }
-    fn _waitSocket(socket:int,writable:bool,timeoutMs:int,retryDelay:int):Future<Result<null,string>>{
+    fn _clientWaitSocket(socket:int,writable:bool,timeoutMs:int,retryDelay:int):_SocketReady{
         const registration=_socketRegistration(socket,writable,timeoutMs);
-        const handle=match registration{Ok(value)=>value,Err(_)=>{return Future.ready(Err("cannot register socket readiness"));}};
+        const handle=match registration{Ok(value)=>value,Err(_)=>{return new _SocketReady{future:Future.ready(Err("cannot register socket readiness")),retire:()=>{}};}};
         let remove:fn():void=()=>{};
         match currentTask(){parent:Task=>{
             const owned=clone(handle);remove=parent.onFinish(()=>{owned.cancel();});
@@ -30,17 +31,191 @@ import {monotonicNanos} from "std/time";
         },null=>{}}
         const result=handle.future().mapOwned(_ioResult);
         match result.task(){task:Task=>{task.onFinish(()=>{handle.cancel();remove();});},null=>{handle.cancel();remove();}}
-        return ownFuture(result);
+        return new _SocketReady{future:ownFuture(result),retire:()=>{handle.cancel();remove();}};
     }
+    fn _waitSocket(socket:int,writable:bool,timeoutMs:int,retryDelay:int):Future<Result<null,string>>=>_clientWaitSocket(socket,writable,timeoutMs,retryDelay).future;
 } else {
+  @cfg(os=="windows") {
+    import {NativeResource,ownNativeResource} from "std/ffi/resource";
+    import {NativeWaitHandle,NativeWaitResult,waitNative} from "std/io/windows_wait";
+    import {Context} from "std/context";
+    import {Map} from "std/maps";
+    import {read as _readState,same} from "std/memory";
+    import native fn _winCreateEvent():Pointer from "ws2_32.dll" as "WSACreateEvent";
+    import native fn _winCloseEvent(event:Pointer):int from "ws2_32.dll" as "WSACloseEvent";
+    import native fn _winEventSelect(socket:u64,event:Pointer,events:int):int from "ws2_32.dll" as "WSAEventSelect";
+    import native fn _winEventRecord(socket:u64,event:Pointer,events:Pointer):int from "ws2_32.dll" as "WSAEnumNetworkEvents";
+    import {Deferred,deferred,TaskGroup} from "std/tasks";
+    import {withTimeout,TimeoutResult} from "std/channel";
+    import {downgrade,upgrade} from "std/memory";
+    struct _SocketWaits{closed:bool;owners:Map<u64,Shared<_SocketMux>>;}
+    struct _SocketSubscriber{id:u64;writable:bool;signal:Deferred<Result<null,string>>;}
+    struct _SocketMux{
+        socket:u64;event:u64;resource:NativeResource;registry:Weak<_SocketWaits>;
+        active:bool;next:u64;subscribers:Map<u64,_SocketSubscriber>;
+        registration:NativeWaitHandle|null;pump:Future<null>|null;pumpEpoch:u64;
+    }
+    fn _socketWaits():Result<Shared<_SocketWaits>,string>{
+        const channel=Context<Shared<_SocketWaits>>.typed();
+        match channel.get(){value:Shared<_SocketWaits>=>{return Ok(value);},null=>{}}
+        const registry=share(new _SocketWaits{closed:false,owners:Map<u64,Shared<_SocketMux>>.make()});
+        if !channel.initDefault(clone(registry),()=>{
+            const owners=write(registry,value=>{value.closed=true;return value.owners.values();});
+            let i=0;while i<owners.length{_finishSocketMux(owners[i],"socket readiness service is closed");i+=1;}
+        }){return Err("socket wait service is shutting down");}return Ok(registry);
+    }
+    fn _disposeSocketEvent(event:Pointer){unsafe _winCloseEvent(event);unsafe _wsaEnd();}
+    struct _MuxStop{socket:u64;registration:NativeWaitHandle|null;pump:Future<null>|null;subscribers:_SocketSubscriber[];}
+    fn _finishSocketMux(owner:&Shared<_SocketMux>,error:string){
+        const stopped=write(owner,(value:&mut _SocketMux):_MuxStop|null=>{
+            if !value.active{return null;}value.active=false;
+            const subscribers=value.subscribers.values();value.subscribers.clear();
+            return new _MuxStop{socket:value.socket,registration:replace(value.registration,null),pump:replace(value.pump,null),subscribers:subscribers};
+        });
+        match stopped{stop:_MuxStop=>{
+            const weak=_readState(owner,value=>clone(value.registry));
+            match upgrade(weak){registry:Shared<_SocketWaits>=>{
+                const retired=write(registry,(value:&mut _SocketWaits):Shared<_SocketMux>|null=>{
+                    match value.owners.get(stop.socket){current:Shared<_SocketMux>=>{if same(current,owner){return value.owners.remove(stop.socket);}},null=>{}}return null;
+                });
+            },null=>{}}
+            // Request kernel-wait retirement and synchronously deselect before
+            // socket reuse. Its resource lease keeps the event valid if native
+            // task cancellation cleanup is drained later by the owner runtime.
+            match &stop.registration{registration:NativeWaitHandle=>{registration.cancel();},null=>{}}
+            unsafe _winEventSelect(stop.socket,nullPointer(),0);
+            match &stop.pump{pump:Future<null>=>{pump.cancel();},null=>{}}
+            const resource=_readState(owner,value=>clone(value.resource));resource.close();
+            let i=0;while i<stop.subscribers.length{stop.subscribers[i].signal.resolve(Err(error));i+=1;}
+        },null=>{}}
+    }
+    struct _MuxPause{registration:NativeWaitHandle|null;pump:Future<null>|null;}
+    fn _pauseSocketMux(owner:&Shared<_SocketMux>,epoch:u64){
+        const paused=write(owner,(value:&mut _SocketMux):_MuxPause|null=>{
+            if !value.active||value.pumpEpoch!=epoch||value.subscribers.size()!=0{return null;}
+            return new _MuxPause{registration:replace(value.registration,null),pump:replace(value.pump,null)};
+        });
+        match paused{pause:_MuxPause=>{
+            match &pause.registration{registration:NativeWaitHandle=>{registration.cancel();},null=>{}}
+            match &pause.pump{pump:Future<null>=>{pump.cancel();},null=>{}}
+        },null=>{}}
+        // Keep WSAEventSelect installed for the whole socket lifetime. FD_WRITE
+        // is edge-triggered: deselecting between would-block and re-registration
+        // can lose its transition. No kernel wait runs without subscribers.
+    }
+    fn _socketPumpStopped(owner:&Shared<_SocketMux>,epoch:u64){
+        if !_readState(owner,value=>value.active&&value.pumpEpoch==epoch){return;}
+        if _readState(owner,value=>value.subscribers.size()==0){_pauseSocketMux(owner,epoch);return;}
+        _finishSocketMux(owner,"socket readiness pump stopped");
+    }
+    fn _retireSocketWait(socket:u64){
+        match Context<Shared<_SocketWaits>>.typed().get(){registry:Shared<_SocketWaits>=>{
+            match _readState(registry,value=>value.owners.get(socket)){owner:Shared<_SocketMux>=>{_finishSocketMux(owner,"socket is closed");},null=>{}}
+        },null=>{}}
+    }
+    struct _SocketEvent{flags:int;readError:int;writeError:int;acceptError:int;connectError:int;closeError:int;}
+    fn _socketEvent(owner:&Shared<_SocketMux>):Result<_SocketEvent,string>{
+        const socket=_readState(owner,value=>value.socket);const event=_readState(owner,value=>value.event);
+        const record=unsafe allocate(44).address();defer{_free(record);}
+        unsafe fill(unsafe fromAddress(record),u8(0),44);
+        if unsafe _winEventRecord(socket,unsafe fromAddress(event),unsafe fromAddress(record))!=0{return Err("cannot inspect socket readiness ("+toString(unsafe _wsaError())+")");}
+        return Ok(new _SocketEvent{flags:unsafe loadI32(unsafe fromAddress(record)),readError:unsafe loadI32(unsafe fromAddress(record+4)),writeError:unsafe loadI32(unsafe fromAddress(record+8)),acceptError:unsafe loadI32(unsafe fromAddress(record+16)),connectError:unsafe loadI32(unsafe fromAddress(record+20)),closeError:unsafe loadI32(unsafe fromAddress(record+24))});
+    }
+    struct _SocketDelivery{signal:Deferred<Result<null,string>>;error:int;}
+    fn _dispatchSocketEvent(owner:&Shared<_SocketMux>,event:&_SocketEvent){
+        const deliveries=write(owner,value=>{
+            let deliveries:_SocketDelivery[]=[];if !value.active{return deliveries;}
+            const subscribers=value.subscribers.values();let i=0;
+            while i<subscribers.length{
+                const subscriber=&subscribers[i];let interests=41;if subscriber.writable{interests=50;}
+                if (event.flags&interests)!=0{
+                    let error=0;
+                    if (event.flags&32)!=0{error=event.closeError;}
+                    if subscriber.writable{
+                        if (event.flags&2)!=0&&event.writeError!=0{error=event.writeError;}
+                        if (event.flags&16)!=0&&event.connectError!=0{error=event.connectError;}
+                    }else{if (event.flags&1)!=0&&event.readError!=0{error=event.readError;}if (event.flags&8)!=0&&event.acceptError!=0{error=event.acceptError;}}
+                    value.subscribers.remove(subscriber.id);deliveries.push(new _SocketDelivery{signal:clone(subscriber.signal),error:error});
+                }i+=1;
+            }return deliveries;
+        });
+        if _readState(owner,value=>value.subscribers.size()==0){_pauseSocketMux(owner,_readState(owner,value=>value.pumpEpoch));}
+        let i=0;while i<deliveries.length{const delivery=&deliveries[i];if delivery.error==0{delivery.signal.resolve(Ok(null));}else{delivery.signal.resolve(Err("Winsock readiness failed ("+toString(delivery.error)+")"));}i+=1;}
+    }
+    async fn _socketPump(owner:Shared<_SocketMux>,epoch:u64):null{
+        defer{_socketPumpStopped(owner,epoch);}
+        while _readState(owner,value=>value.active&&value.pumpEpoch==epoch&&value.subscribers.size()>0){
+            const resource=_readState(owner,value=>clone(value.resource));
+            const wait=match unsafe waitNative(resource,-1){Ok(value)=>value,Err(error)=>{_finishSocketMux(owner,error);return null;}};
+            write(owner,value=>{value.registration=clone(wait);});
+            const status=await ownFuture(wait.future());wait.cancel();write(owner,value=>{if value.pumpEpoch==epoch{value.registration=null;}});
+            if !_readState(owner,value=>value.active&&value.pumpEpoch==epoch){return null;}
+            match status{NativeWaitResult.Signaled=>{},NativeWaitResult.TimedOut=>{continue;},NativeWaitResult.Abandoned=>{_finishSocketMux(owner,"socket event abandoned");return null;},NativeWaitResult.Failed(code)=>{_finishSocketMux(owner,"socket kernel wait failed ("+toString(code)+")");return null;}}
+            match _socketEvent(owner){Ok(event)=>{_dispatchSocketEvent(owner,event);},Err(error)=>{_finishSocketMux(owner,error);return null;}}
+            // A READ subscriber ignores an unrelated initial WRITE event.
+        }return null;
+    }
+    fn _socketMux(socket:u64):Result<Shared<_SocketMux>,string>{
+        const registry=_socketWaits()?;
+        if _readState(registry,value=>value.closed){return Err("socket wait service is closed");}
+        match _readState(registry,value=>value.owners.get(socket)){owner:Shared<_SocketMux>=>{return Ok(owner);},null=>{}}
+        if !(unsafe _startWinsock()){return Err("cannot initialize socket readiness");}
+        const event=unsafe _winCreateEvent();if event.isNull(){unsafe _wsaEnd();return Err("cannot create socket readiness event");}
+        const address=event.address();
+        const resource=match unsafe ownNativeResource(event,_disposeSocketEvent){Ok(value)=>value,Err(error)=>{_disposeSocketEvent(unsafe fromAddress(address));return Err(error);}};
+        // Exactly one event selection owns READ/WRITE/ACCEPT/CONNECT/CLOSE for SOCKET.
+        if unsafe _winEventSelect(socket,unsafe fromAddress(address),59)!=0{const error=unsafe _wsaError();resource.close();return Err("cannot select socket readiness ("+toString(error)+")");}
+        const owner=share(new _SocketMux{socket:socket,event:address,resource:resource,registry:downgrade(registry),active:true,next:1,subscribers:Map<u64,_SocketSubscriber>.make(),registration:null,pump:null,pumpEpoch:0});
+        write(registry,value=>{value.owners.set(socket,clone(owner));});return Ok(owner);
+    }
+    fn _removeSocketSubscriber(owner:&Shared<_SocketMux>,id:u64){
+        const removed=write(owner,value=>value.subscribers.remove(id));
+        match removed{subscriber:_SocketSubscriber=>{subscriber.signal.cancel();},null=>{}}
+        if _readState(owner,value=>value.subscribers.size()==0){_pauseSocketMux(owner,_readState(owner,value=>value.pumpEpoch));}
+    }
+    async fn _socketSubscriber(owner:Shared<_SocketMux>,subscriber:_SocketSubscriber,timeoutMs:int):Result<null,string>{
+        defer{_removeSocketSubscriber(owner,subscriber.id);}
+        if timeoutMs<0{return await ownFuture(subscriber.signal.future());}
+        match (await ownFuture(withTimeout(subscriber.signal.future(),timeoutMs)))?{
+            TimeoutResult.Ready(result)=>{return result;},TimeoutResult.TimedOut=>{return Err("socket operation timed out");},TimeoutResult.Cancelled=>{return Err("socket readiness cancelled");}
+        }
+    }
+    fn _clientWaitSocket(socket:u64,writable:bool,timeoutMs:int,retryDelay:int):_SocketReady{
+        if timeoutMs< -1{return new _SocketReady{future:Future.ready(Err("invalid socket readiness deadline")),retire:()=>{}};}
+        const owner=match _socketMux(socket){Ok(value)=>value,Err(error)=>{return new _SocketReady{future:Future.ready(Err(error)),retire:()=>{}};}};
+        const signal=deferred<Result<null,string>>();
+        const id=write(owner,value=>{
+            if !value.active||value.subscribers.size()>=1024||value.next==u64(18446744073709551615){return u64(0);}
+            const id=value.next;value.next+=1;value.subscribers.set(id,new _SocketSubscriber{id:id,writable:writable,signal:clone(signal)});return id;
+        });
+        if id==0{return new _SocketReady{future:Future.ready(Err("socket readiness subscriber capacity exhausted")),retire:()=>{}};}
+        const epoch=write(owner,value=>{if value.pump!=null{return u64(0);}if value.pumpEpoch>=u64(18446744073709551614){return u64(18446744073709551615);}value.pumpEpoch+=1;return value.pumpEpoch;});
+        if epoch==u64(18446744073709551615){_finishSocketMux(owner,"socket readiness pump generation exhausted");return new _SocketReady{future:Future.ready(Err("socket readiness pump generation exhausted")),retire:()=>{}};}
+        if epoch!=0{const pump=TaskGroup.detached(()=>_socketPump(clone(owner),epoch));write(owner,value=>{value.pump=clone(pump);});}
+        const subscriber=new _SocketSubscriber{id:id,writable:writable,signal:signal};
+        let remove:fn():void=()=>{};
+        match currentTask(){parent:Task=>{remove=parent.onFinish(()=>_removeSocketSubscriber(owner,id));if !parent.pending(){_removeSocketSubscriber(owner,id);}},null=>{}}
+        const result=_socketSubscriber(clone(owner),subscriber,timeoutMs);
+        match result.task(){task:Task=>{task.onFinish(()=>{_removeSocketSubscriber(owner,id);remove();});},null=>{_removeSocketSubscriber(owner,id);remove();}}
+        return new _SocketReady{future:ownFuture(result),retire:()=>{_removeSocketSubscriber(owner,id);remove();}};
+    }
+    fn _waitSocket(socket:u64,writable:bool,timeoutMs:int,retryDelay:int):Future<Result<null,string>>=>_clientWaitSocket(socket,writable,timeoutMs,retryDelay).future;
+  } else {
     async fn _waitSocket(socket:_Socket,writable:bool,timeoutMs:int,retryDelay:int):Result<null,string>{await sleep(retryDelay);return Ok(null);}
+  }
 }
-@cfg(os=="linux"&&(arch=="aarch64"||arch=="x86_64")) {
+@cfg((os=="macos"||os=="linux"||os=="windows")&&(arch=="aarch64"||arch=="x86_64")) {
     import {resolve as _resolveAsync} from "std/net/dns";
     async fn _addressesAsync(host:string,port:int):Result<_Address[],string>{
+        return await ownFuture(_addressesUntil(host,port,monotonicNanos()+u64(10000000000)));
+    }
+    async fn _addressesUntil(host:string,port:int,deadline:u64):Result<_Address[],string>{
+        const now=monotonicNanos();if now>=deadline{return Err("name resolution deadline expired");}
         if toLowerCase(host)=="localhost"||_ipv4(host)!=null||_ipv6(host)!=null{return _addresses(host,port);}
         if !_hostName(host){return Err("invalid host name: "+host);}
-        const resolved=match await ownFuture(_resolveAsync(host,port,10000)){Ok(value)=>value,Err(_)=>{return Err("cannot resolve host "+host);}};
+        const milliseconds=int((deadline-now+u64(999999))/u64(1000000));
+        const resolved=match await ownFuture(_resolveAsync(host,port,milliseconds)){Ok(value)=>value,Err(_)=>{return Err("cannot resolve host "+host);}};
+        if monotonicNanos()>=deadline{return Err("name resolution deadline expired");}
         let result:_Address[]=[];let i=0;while i<resolved.length{
             result.push(new _Address{family:resolved[i].family,bytes:clone<u8[]>(resolved[i].socketAddress)});i+=1;
         }
@@ -48,8 +223,37 @@ import {monotonicNanos} from "std/time";
     }
 } else {
     async fn _addressesAsync(host:string,port:int):Result<_Address[],string>{return _addresses(host,port);}
+    async fn _addressesUntil(host:string,port:int,deadline:u64):Result<_Address[],string>{return Err("asynchronous client DNS is unavailable on this target");}
 }
 
+@cfg(os == "macos" && (arch == "x86_64" || arch == "aarch64")) {
+    import native fn _tlsClientMethod():Pointer from "libssl.3.dylib" as "TLS_client_method";
+    import native fn _tlsCtxNew(method:Pointer):Pointer from "libssl.3.dylib" as "SSL_CTX_new";
+    import native fn _tlsCtxFree(context:Pointer):void from "libssl.3.dylib" as "SSL_CTX_free";
+    import native fn _tlsCtxDefaultPaths(context:Pointer):int from "libssl.3.dylib" as "SSL_CTX_set_default_verify_paths";
+    import native fn _tlsCtxSetVerify(context:Pointer,mode:int,callback:Pointer):void from "libssl.3.dylib" as "SSL_CTX_set_verify";
+    import native fn _tlsCtxControl(context:Pointer,command:int,value:i64,data:Pointer):i64 from "libssl.3.dylib" as "SSL_CTX_ctrl";
+    import native fn _tlsNew(context:Pointer):Pointer from "libssl.3.dylib" as "SSL_new";
+    import native fn _tlsFree(session:Pointer):void from "libssl.3.dylib" as "SSL_free";
+    import native fn _tlsSetFd(session:Pointer,fd:int):int from "libssl.3.dylib" as "SSL_set_fd";
+    import native fn _tlsControl(session:Pointer,command:int,value:i64,data:Pointer):i64 from "libssl.3.dylib" as "SSL_ctrl";
+    import native fn _tlsSetHost(session:Pointer,host:Pointer):int from "libssl.3.dylib" as "SSL_set1_host";
+    import native fn _tlsConnect(session:Pointer):int from "libssl.3.dylib" as "SSL_connect";
+    import native fn _tlsGetError(session:Pointer,result:int):int from "libssl.3.dylib" as "SSL_get_error";
+    import native fn _tlsVerifyResult(session:Pointer):i64 from "libssl.3.dylib" as "SSL_get_verify_result";
+    import native fn _tlsRead(session:Pointer,buffer:Pointer,capacity:u64,received:&mut u64):int from "libssl.3.dylib" as "SSL_read_ex";
+    import native fn _tlsWrite(session:Pointer,buffer:Pointer,length:u64,written:&mut u64):int from "libssl.3.dylib" as "SSL_write_ex";
+    import native fn _tlsShutdown(session:Pointer):int from "libssl.3.dylib" as "SSL_shutdown";
+    import native fn _tlsSocketNonblocking(fd:int,mode:int):int from "libcrypto.3.dylib" as "BIO_socket_nbio";
+    import native fn _tlsErrorClear():void from "libcrypto.3.dylib" as "ERR_clear_error";
+    import {verifyServerCertificate} from "std/net/tls_macos";
+    import native fn _tlsLoad(path:Pointer,flags:int):Pointer from "c" as "dlopen";
+    import native fn _tlsUnload(handle:Pointer):int from "c" as "dlclose";
+    fn _tlsReady():bool{const name=match packedUtf8("libssl.3.dylib"){Ok(value)=>value,Err(_)=>{return false;}};const loaded=unsafe _tlsLoad(clone(name),1);unsafe free(name);if loaded.isNull(){return false;}unsafe _tlsUnload(loaded);return true;}
+    fn _tlsPrepareTrust(context:u64):Result<null,string>{unsafe _tlsCtxSetVerify(unsafe fromAddress(context),0,nullPointer());return Ok(null);}
+    fn _tlsBindSocket(session:u64,socket:int):Result<null,string>{if unsafe _tlsSetFd(unsafe fromAddress(session),socket)!=1{return Err("cannot attach TLS to socket");}if unsafe _tlsSocketNonblocking(socket,1)!=1{return Err("cannot set TLS socket nonblocking");}return Ok(null);}
+    fn _tlsCheckPeer(session:u64,host:&string):Result<null,string>=>unsafe verifyServerCertificate(unsafe fromAddress(session),host);
+}
 @cfg(os == "linux" && (arch == "x86_64" || arch == "aarch64")) {
     import native fn _tlsClientMethod():Pointer from "libssl.so.3" as "TLS_client_method";
     import native fn _tlsCtxNew(method:Pointer):Pointer from "libssl.so.3" as "SSL_CTX_new";
@@ -76,6 +280,65 @@ import {monotonicNanos} from "std/time";
     import native fn _signalPending(set:Pointer):int from "c" as "sigpending";
     import native fn _signalMask(how:int,set:Pointer,previous:Pointer):int from "c" as "pthread_sigmask";
     import native fn _signalWait(set:Pointer,info:Pointer,timeout:Pointer):int from "c" as "sigtimedwait";
+
+    fn _tlsReady():bool=>true;
+    fn _tlsPrepareTrust(context:u64):Result<null,string>{
+        if unsafe _tlsCtxDefaultPaths(unsafe fromAddress(context))!=1{return Err("cannot load system CA trust paths");}
+        unsafe _tlsCtxSetVerify(unsafe fromAddress(context),1,nullPointer());return Ok(null);
+    }
+    fn _tlsBindSocket(session:u64,socket:int):Result<null,string>{
+        if unsafe _tlsSetFd(unsafe fromAddress(session),socket)!=1{return Err("cannot attach TLS to socket");}
+        if unsafe _tlsSocketNonblocking(socket,1)!=1{return Err("cannot set TLS socket nonblocking");}return Ok(null);
+    }
+    fn _tlsCheckPeer(session:u64,host:&string):Result<null,string>{
+        if unsafe _tlsVerifyResult(unsafe fromAddress(session))!=0{return Err("TLS peer certificate verification failed");}return Ok(null);
+    }
+}
+@cfg(os=="windows"&&arch=="x86_64") {
+    import {verifyServerCertificate} from "std/net/tls_windows";
+    import native fn _tlsClientMethod():Pointer from "libssl-3-x64.dll" as "TLS_client_method";
+    import native fn _tlsCtxNew(method:Pointer):Pointer from "libssl-3-x64.dll" as "SSL_CTX_new";
+    import native fn _tlsCtxFree(context:Pointer):void from "libssl-3-x64.dll" as "SSL_CTX_free";
+    import native fn _tlsCtxSetVerify(context:Pointer,mode:int,callback:Pointer):void from "libssl-3-x64.dll" as "SSL_CTX_set_verify";
+    import native fn _tlsCtxControl32(context:Pointer,command:int,value:int,data:Pointer):int from "libssl-3-x64.dll" as "SSL_CTX_ctrl";
+    import native fn _tlsNew(context:Pointer):Pointer from "libssl-3-x64.dll" as "SSL_new";
+    import native fn _tlsFree(session:Pointer):void from "libssl-3-x64.dll" as "SSL_free";
+    import native fn _tlsSetFd(session:Pointer,fd:int):int from "libssl-3-x64.dll" as "SSL_set_fd";
+    import native fn _tlsControl32(session:Pointer,command:int,value:int,data:Pointer):int from "libssl-3-x64.dll" as "SSL_ctrl";
+    import native fn _tlsSetHost(session:Pointer,host:Pointer):int from "libssl-3-x64.dll" as "SSL_set1_host";
+    import native fn _tlsConnect(session:Pointer):int from "libssl-3-x64.dll" as "SSL_connect";
+    import native fn _tlsGetError(session:Pointer,result:int):int from "libssl-3-x64.dll" as "SSL_get_error";
+    import native fn _tlsRead(session:Pointer,buffer:Pointer,capacity:u64,received:&mut u64):int from "libssl-3-x64.dll" as "SSL_read_ex";
+    import native fn _tlsWrite(session:Pointer,buffer:Pointer,length:u64,written:&mut u64):int from "libssl-3-x64.dll" as "SSL_write_ex";
+    import native fn _tlsShutdown(session:Pointer):int from "libssl-3-x64.dll" as "SSL_shutdown";
+    import native fn _tlsErrorClear():void from "libcrypto-3-x64.dll" as "ERR_clear_error";
+    import native fn _tlsLoad(name:Pointer):Pointer from "kernel32.dll" as "LoadLibraryW";
+    import native fn _tlsUnload(module:Pointer):int from "kernel32.dll" as "FreeLibrary";
+    unsafe fn _tlsCtxControl(context:Pointer,command:int,value:i64,data:Pointer):i64{
+        if value<i64(-2147483648)||value>i64(2147483647){return 0;}
+        return i64(_tlsCtxControl32(context,command,int(value),data));
+    }
+    unsafe fn _tlsControl(session:Pointer,command:int,value:i64,data:Pointer):i64{
+        if value<i64(-2147483648)||value>i64(2147483647){return 0;}
+        return i64(_tlsControl32(session,command,int(value),data));
+    }
+    fn _tlsReady():bool{
+        // Probe before any OpenSSL import is called, balancing these temporary
+        // loader refs. The ordinary FFI resolver retains its runtime DLL ref.
+        const ssl=match utf16("libssl-3-x64.dll"){Ok(value)=>value,Err(_)=>{return false;}};
+        const loaded=unsafe _tlsLoad(clone(ssl));unsafe free(ssl);if loaded.isNull(){return false;}
+        const address=loaded.address();unsafe _tlsUnload(unsafe fromAddress(address));return true;
+    }
+    fn _tlsPrepareTrust(context:u64):Result<null,string>{
+        // Windows chain/hostname policy runs after the handshake and before
+        // application bytes. OpenSSL does not substitute a PEM ROOT snapshot.
+        unsafe _tlsCtxSetVerify(unsafe fromAddress(context),0,nullPointer());return Ok(null);
+    }
+    fn _tlsBindSocket(session:u64,socket:u64):Result<null,string>{
+        if socket>u64(2147483647){return Err("OpenSSL socket descriptor exceeds its checked int ABI");}
+        if unsafe _tlsSetFd(unsafe fromAddress(session),int(socket))!=1{return Err("cannot attach TLS to socket");}return Ok(null);
+    }
+    fn _tlsCheckPeer(session:u64,host:&string):Result<null,string>=>unsafe verifyServerCertificate(unsafe fromAddress(session),host);
 }
 
 import native fn _allocate(size:u64):Pointer from "c" as "malloc";
@@ -114,7 +377,8 @@ export fn fetch(request:&Request):Future<Result<Response,string>>=>_fetch(clone(
 // completes when the server ends the stream; cancel the future to close it.
 export fn eventStream(request:&Request,onEvent:fn(&ServerEvent):void):Future<Result<null,string>>=>_events(clone(request),onEvent);
 // HTTPS is deliberately a separate API: callers cannot silently downgrade.
-// The Linux implementation uses OpenSSL 3 and the system CA store.
+// OpenSSL3 supplies TLS; native platform policy authenticates Darwin/Windows
+// peers, and Linux uses its OpenSSL system CA paths.
 export fn fetchHttps(request:&Request):Future<Result<Response,string>>=>_fetchHttps(clone(request));
 export fn eventStreamHttps(request:&Request,onEvent:fn(&ServerEvent):void):Future<Result<null,string>>=>_eventsHttps(clone(request),onEvent);
 
@@ -241,11 +505,13 @@ fn _addresses(host:&string,port:int):Result<_Address[],string>{
     if !_hostName(host){return Err("invalid host name: "+host);}
     return unsafe _resolveName(host,port);
 }
+@cfg(os!="windows") {
 fn _connectTo(target:&_Target):Result<_Socket,string>{
     const addresses=_addresses(target.host,target.port)?;
     let i=0;
     while i<addresses.length{const socket=unsafe _openAddress(addresses[i]);if _socketValid(socket){return Ok(socket);}i+=1;}
     return Err("cannot connect to "+target.authority);
+}
 }
 @cfg(os=="macos"||os=="linux") {
     struct _Connecting {socket:int;pending:bool;}
@@ -270,9 +536,13 @@ fn _connectTo(target:&_Target):Result<_Socket,string>{
     }
     fn _releaseConnecting(owner:&Shared<int>){const socket=write(owner,value=>replace(value,-1));if socket>=0{_closeSocket(socket);}}
     async fn _connectToAsync(target:_Target):Result<_Socket,string>{
-        const addresses=(await ownFuture(_addressesAsync(target.host,target.port)))?;
-        const deadline=monotonicNanos()+10000000000;let i=0;
+        return await ownFuture(_connectUntil(target,monotonicNanos()+u64(10000000000)));
+    }
+    async fn _connectUntil(target:_Target,deadline:u64):Result<_Socket,string>{
+        const addresses=(await ownFuture(_addressesUntil(target.host,target.port,deadline)))?;
+        let i=0;
         while i<addresses.length {
+            if monotonicNanos()>=deadline{return Err("connection timed out");}
             const started=unsafe _beginAddress(addresses[i]);i+=1;if started.socket<0{continue;}
             const descriptor=started.socket;const owner=share(descriptor);defer {_releaseConnecting(owner);}
             if started.pending {
@@ -287,7 +557,42 @@ fn _connectTo(target:&_Target):Result<_Socket,string>{
         return Err("cannot connect to "+target.authority);
     }
 } else {
+  @cfg(os=="windows") {
+    fn _releaseConnecting(owner:&Shared<u64>){const socket=write(owner,value=>replace(value,u64(18446744073709551615)));if _socketValid(socket){_closeSocket(socket);}}
+    async fn _connectToAsync(target:_Target):Result<_Socket,string>{
+        return await ownFuture(_connectUntil(target,monotonicNanos()+u64(10000000000)));
+    }
+    async fn _connectUntil(target:_Target,deadline:u64):Result<_Socket,string>{
+        const addresses=(await ownFuture(_addressesUntil(target.host,target.port,deadline)))?;
+        let i=0;
+        while i<addresses.length{
+            const address=clone(addresses[i]);i+=1;
+            const socket=unsafe _beginWinAddress(address);if !_socketValid(socket){continue;}
+            const owner=share(clone(socket));defer{_releaseConnecting(owner);}
+            const now=monotonicNanos();if now>=deadline{return Err("connection timed out");}
+            const remaining=int((deadline-now+u64(999999))/u64(1000000));
+            // Register before connect so a fast success/refusal cannot lose its
+            // FD_CONNECT record. The event select also preserves nonblocking mode.
+            const readiness=_waitSocket(socket,true,remaining,1);defer{readiness.cancel();}
+            match readiness.poll(){
+                Poll.Ready(result)=>{match result{Err(error)=>{return Err(error);},Ok(_)=>{}}},
+                Poll.Cancelled=>{return Err("connection readiness cancelled");},Poll.Pending=>{}
+            }
+            const packed=_pack(address.bytes);
+            const connected=unsafe _winConnect(socket,unsafe fromAddress(packed),address.bytes.length);const code=unsafe _wsaError();_free(packed);
+            if connected!=0{
+                if code!=10035&&code!=10036&&code!=10037{continue;}
+                match await clone(readiness){Err(_)=>{continue;},Ok(_)=>{}}
+                let error=0;let size=4;
+                if unsafe _winOption(socket,65535,4103,error,size)!=0||size!=4||error!=0{continue;}
+            }
+            readiness.cancel();write(owner,value=>{value=u64(18446744073709551615);});return Ok(socket);
+        }
+        return Err("cannot connect to "+target.authority);
+    }
+  } else {
     async fn _connectToAsync(target:_Target):Result<_Socket,string>{return _connectTo(target);}
+  }
 }
 fn _retry(code:int):bool=>code==_wouldBlock()||code==4;
 
@@ -301,12 +606,9 @@ fn _retry(code:int):bool=>code==_wouldBlock()||code==4;
     import native fn _winClose(socket:u64):int from "ws2_32.dll" as "closesocket";
     import native fn _winConnect(socket:u64,address:Pointer,length:int):int from "ws2_32.dll" as "connect";
     import native fn _winControl(socket:u64,command:int,value:&mut u32):int from "ws2_32.dll" as "ioctlsocket";
-    import native fn _winPoll(entries:Pointer,count:u32,timeout:int):int from "ws2_32.dll" as "WSAPoll";
     import native fn _winOption(socket:u64,level:int,name:int,value:&mut int,length:&mut int):int from "ws2_32.dll" as "getsockopt";
     import native fn _winSend(socket:u64,data:Pointer,count:int,flags:int):int from "ws2_32.dll" as "send";
     import native fn _winRecv(socket:u64,data:Pointer,count:int,flags:int):int from "ws2_32.dll" as "recv";
-    import native fn _winResolve(node:Pointer,service:Pointer,hints:Pointer,result:&mut u64):int from "ws2_32.dll" as "getaddrinfo";
-    import native fn _winFreeAddr(result:Pointer):void from "ws2_32.dll" as "freeaddrinfo";
     unsafe fn _startWinsock():bool {
         // Win64 WSADATA is 408 bytes and begins with the negotiated wVersion.
         const data=_allocate(408);
@@ -315,6 +617,8 @@ fn _retry(code:int):bool=>code==_wouldBlock()||code==4;
         defer {_free(address);}
         if _wsaStart(u16(514),fromAddress(address))!=0{return false;}
         if loadU16(fromAddress(address))!=u16(514){_wsaEnd();return false;}
+        // Cold native resolution must not intervene after a failing socket API.
+        _wsaError();
         return true;
     }
     fn _inet4(address:&u8[],port:int):_Address {
@@ -328,50 +632,18 @@ fn _retry(code:int):bool=>code==_wouldBlock()||code==4;
         return new _Address{family:23,bytes:bytes};
     }
     fn _wouldBlock():int=>10035;
-    unsafe fn _resolveName(host:&string,port:int):Result<_Address[],string> {
-        if !_startWinsock(){return Err("cannot initialize Winsock");}
-        defer {_wsaEnd();}
-        const node=packedUtf8(host)?;const nodeAddress=node.address();defer {_free(nodeAddress);}
-        const service=packedUtf8(toString(port))?;const serviceAddress=service.address();defer {_free(serviceAddress);}
-        let first=u64(0);
-        const hints=allocate(48);const hintAddress=hints.address();defer {_free(hintAddress);}
-        fill(hints,u8(0),48);storeI32(offset(hints,8),1);storeI32(offset(hints,12),6);
-        if _winResolve(fromAddress(nodeAddress),fromAddress(serviceAddress),clone(hints),first)!=0{return Err("cannot resolve host "+host);}
-        defer {_winFreeAddr(fromAddress(first));}
-        let at=first;let list:_Address[]=[];let count=0;
-        while at!=0 && count<64 {
-            const family=loadI32(fromAddress(at+4));const length=loadU64(fromAddress(at+16));
-            const address=loadU64(fromAddress(at+32));
-            if address!=0 && ((family==2 && length==16)||(family==23 && length==28)) {
-                list.push(new _Address{family:family,bytes:readBytes(fromAddress(address),int(length))?});
-            }
-            at=loadU64(fromAddress(at+40));count+=1;
-        }
-        if list.length==0{return Err("no TCP addresses for "+host);}
-        return Ok(list);
-    }
-    unsafe fn _connected(socket:u64,address:&_Address):bool {
-        let mode=u32(1);
-        // FIONBIO is signed long 0x8004667e on Win64 (LLP64).
-        if _winControl(socket,-2147195266,mode)!=0{return false;}
-        const packed=_pack(address.bytes);defer {_free(packed);}
-        if _winConnect(socket,fromAddress(packed),address.bytes.length)==0{return true;}
-        if _wsaError()!=10035{return false;}
-        // WSAPOLLFD has SOCKET at 0, short events at 8, revents at 10.
-        const pollfd=allocate(16);const pollAddress=pollfd.address();defer {_free(pollAddress);}
-        fill(pollfd,u8(0),16);storeU64(pollfd,u64(socket));storeU16(offset(pollfd,8),u16(16));
-        if _winPoll(clone(pollfd),u32(1),10000)<=0{return false;}
-        let error=0;let size=4;
-        return _winOption(socket,65535,4103,error,size)==0 && size==4 && error==0;
-    }
-    unsafe fn _openAddress(address:&_Address):_Socket {
-        if !_startWinsock(){return u64(18446744073709551615); }
-        const socket=_winSocket(address.family,1,6,nullPointer(),u32(0),u32(128));
+    // Numeric/localhost addresses are constructed inline. Other names must
+    // pass through the owned asynchronous resolver; no blocking fallback.
+    unsafe fn _resolveName(host:&string,port:int):Result<_Address[],string>=>Err("hostname requires asynchronous resolution");
+    unsafe fn _beginWinAddress(address:&_Address):_Socket{
+        if !_startWinsock(){return u64(18446744073709551615);}
+        // Match normal Winsock socket() overlapped capability, plus no inherit.
+        const socket=_winSocket(address.family,1,6,nullPointer(),0,129);
         if !_socketValid(socket){_wsaEnd();return socket;}
-        if !_connected(socket,address){_winClose(socket);_wsaEnd();return u64(18446744073709551615);}
+        let mode=u32(1);if _winControl(socket,-2147195266,mode)!=0{_winClose(socket);_wsaEnd();return u64(18446744073709551615);}
         return socket;
     }
-    fn _closeSocket(socket:_Socket){if _socketValid(socket){unsafe _winClose(socket);unsafe _wsaEnd();}}
+    fn _closeSocket(socket:_Socket){if _socketValid(socket){_retireSocketWait(socket);unsafe _winClose(socket);unsafe _wsaEnd();}}
     unsafe fn _sendSome(socket:_Socket,address:u64,length:int):Result<int,string>{
         const sent=_winSend(socket,fromAddress(address),length,0);
         if sent>=0{return Ok(sent);}
@@ -509,18 +781,18 @@ fn _retry(code:int):bool=>code==_wouldBlock()||code==4;
     }
 }
 
-fn _payload(request:&Request,target:&_Target):Result<u8[],string>{
-    if !_token(request.method){return Err("invalid HTTP method");}
-    const body=utf8(request.body)?;
+fn _payload(request:&Request,target:&_Target):Result<u8[],string>=>_payloadBytes(request.method,request.headers,target,utf8(request.body)?);
+fn _payloadBytes(method:&string,headers:&Header[],target:&_Target,body:&u8[]):Result<u8[],string>{
+    if !_token(method){return Err("invalid HTTP method");}
     let head=TextBuilder.make();
-    head.append(request.method);head.append(" ");head.append(target.path);
+    head.append(method);head.append(" ");head.append(target.path);
     head.append(" HTTP/1.1\r\nHost: ");head.append(target.authority);head.append("\r\nConnection: close\r\n");
-    if body.length>0||request.method=="POST"||request.method=="PUT"||request.method=="PATCH"{
+    if body.length>0||method=="POST"||method=="PUT"||method=="PATCH"{
         head.append("Content-Length: ");head.append(toString(body.length));head.append("\r\n");
     }
     let i=0;
-    while i<request.headers.length{
-        const header=&request.headers[i];
+    while i<headers.length{
+        const header=&headers[i];
         if !_token(header.name)||!_fieldValue(header.value){return Err("invalid HTTP header "+header.name);}
         const lower=toLowerCase(header.name);
         if lower=="host"||lower=="connection"||lower=="content-length"||lower=="transfer-encoding"{return Err("std/net sets the "+header.name+" header itself");}
@@ -535,8 +807,9 @@ fn _payload(request:&Request,target:&_Target):Result<u8[],string>{
 // Incremental HTTP/1.1 response framing. Stages: 0 head, 1 Content-Length
 // body, 2 chunk size, 3 chunk data, 4 chunk end, 5 trailers, 6 body until
 // the connection closes, 7 complete.
-struct _Parser {input:u8[];start:int;stage:int;remaining:int;status:int;headers:Header[];body:u8[];noBody:bool;}
-fn _Parser.make(noBody:bool):Self=>new Self{input:[],start:0,stage:0,remaining:0,status:0,headers:[],body:[],noBody:noBody};
+struct _Parser {input:u8[];start:int;stage:int;remaining:int;status:int;headers:Header[];body:u8[];noBody:bool;bodyLimit:int;}
+fn _Parser.make(noBody:bool):Self=>_Parser.makeBounded(noBody,2147483647);
+fn _Parser.makeBounded(noBody:bool,limit:int):Self=>new Self{input:[],start:0,stage:0,remaining:0,status:0,headers:[],body:[],noBody:noBody,bodyLimit:limit};
 fn _Parser._line(self:&Self,from:int):int{
     let i=from;while i+1<self.input.length{if self.input[i]==13&&self.input[i+1]==10{return i;}i+=1;}return -1;
 }
@@ -568,6 +841,7 @@ fn _Parser._head(self:&mut Self):Result<bool,string>{
         if line<0{if self.input.length-self.start>65536{return Err("HTTP response head is too large");}return Ok(false);}
         if line==at{end=line;}else{at=line+2;}
     }
+    if end+2-self.start>65536{return Err("HTTP response head is too large");}
     const text=fromUtf8Lossy(self.input.slice(self.start,end-2));
     self.start=end+2;
     const lines=split(text,"\r\n");
@@ -591,6 +865,7 @@ fn _Parser._head(self:&mut Self):Result<bool,string>{
         headers.push(new Header{name:name,value:value});i+=1;
     }
     if chunked&&length>=0{return Err("response has both Content-Length and Transfer-Encoding");}
+    if !self.noBody&&code!=204&&code!=304&&length>self.bodyLimit{return Err("HTTP response body exceeds configured bound");}
     self.status=code;self.headers=headers;
     if self.noBody||code==204||code==304{self.stage=7;}
     else if chunked{self.stage=2;}
@@ -599,8 +874,9 @@ fn _Parser._head(self:&mut Self):Result<bool,string>{
     else{self.stage=6;}
     return Ok(true);
 }
-fn _Parser._take(self:&mut Self,count:int){
-    const part=self.input.slice(self.start,self.start+count);self.body.pushAll(part);self.start+=count;
+fn _Parser._take(self:&mut Self,count:int):Result<null,string>{
+    if count<0||count>self.bodyLimit-self.body.length{return Err("HTTP response body exceeds configured bound");}
+    const part=self.input.slice(self.start,self.start+count);self.body.pushAll(part);self.start+=count;return Ok(null);
 }
 // Consumes buffered input into `body`. Ok(true) once the response is complete.
 fn _Parser.feed(self:&mut Self):Result<bool,string>{
@@ -610,11 +886,11 @@ fn _Parser.feed(self:&mut Self):Result<bool,string>{
         if self.stage==1||self.stage==3{
             if available==0{return Ok(false);}
             let count=available;if count>self.remaining{count=self.remaining;}
-            self._take(count);self.remaining-=count;
+            self._take(count)?;self.remaining-=count;
             if self.remaining==0{if self.stage==1{self.stage=7;}else{self.stage=4;}}
             continue;
         }
-        if self.stage==6{if available==0{return Ok(false);}self._take(available);continue;}
+        if self.stage==6{if available==0{return Ok(false);}self._take(available)?;continue;}
         if self.stage==4{
             if available<2{return Ok(false);}
             if self.input[self.start]!=13||self.input[self.start+1]!=10{return Err("invalid chunked response");}
@@ -702,7 +978,7 @@ async fn _fetch(request:Request):Result<Response,string>{
     return Ok(new Response{status:parser.status,headers:replace(parser.headers,[]),body:text.finish()});
 }
 
-@cfg(os == "linux" && (arch == "x86_64" || arch == "aarch64")) {
+@cfg(((os=="macos"||os=="linux")&&(arch=="x86_64"||arch=="aarch64"))||(os=="windows"&&arch=="x86_64")) {
     const _SSL_VERIFY_PEER=1;
     const _SSL_CTRL_SET_TLSEXT_HOSTNAME=55;
     const _SSL_CTRL_SET_MIN_PROTO_VERSION=123;
@@ -711,8 +987,9 @@ async fn _fetch(request:Request):Result<Response,string>{
     const _SSL_ERROR_WANT_WRITE=3;
     const _SSL_ERROR_ZERO_RETURN=6;
     struct _Tls {context:Pointer;session:Pointer;}
-    struct _TlsSignal {address:u64;pending:bool;}
     struct _TlsStep {status:int;error:int;amount:u64;}
+    @cfg(os=="linux") {
+        struct _TlsSignal {address:u64;pending:bool;}
     fn _tlsSignalEnter():Result<_TlsSignal,string>{
         // GNU libc LP64 sigset_t128, saved mask128, pending128, timespec16.
         const p=unsafe allocate(400);const address=p.address();
@@ -739,19 +1016,26 @@ async fn _fetch(request:Request):Result<Response,string>{
         }
         unsafe _signalMask(2,unsafe fromAddress(address+128),nullPointer());_free(address);
     }
-    fn _tlsStep(kind:int,session:u64,buffer:u64,size:u64):Result<_TlsStep,string>{
-        const guard=_tlsSignalEnter()?;defer {_tlsSignalLeave(guard);}
+
+        fn _tlsStep(kind:int,session:u64,buffer:u64,size:u64):Result<_TlsStep,string>{
+            const guard=_tlsSignalEnter()?;defer{_tlsSignalLeave(guard);}
+            return Ok(_tlsRawStep(kind,session,buffer,size));
+        }
+    } else {
+        fn _tlsStep(kind:int,session:u64,buffer:u64,size:u64):Result<_TlsStep,string>=>Ok(_tlsRawStep(kind,session,buffer,size));
+    }
+    fn _tlsRawStep(kind:int,session:u64,buffer:u64,size:u64):_TlsStep{
         let amount=u64(0);let status=0;unsafe _tlsErrorClear();
         if kind==0{status=unsafe _tlsConnect(unsafe fromAddress(session));}
         else if kind==1{status=unsafe _tlsWrite(unsafe fromAddress(session),unsafe fromAddress(buffer),size,amount);}
         else if kind==2{status=unsafe _tlsRead(unsafe fromAddress(session),unsafe fromAddress(buffer),size,amount);}
         else{status=unsafe _tlsShutdown(unsafe fromAddress(session));}
         let error=0;if status!=1{error=unsafe _tlsGetError(unsafe fromAddress(session),status);}
-        return Ok(new _TlsStep{status:status,error:error,amount:amount});
+        return new _TlsStep{status:status,error:error,amount:amount};
     }
 
     fn _tlsDeadline():u64=>monotonicNanos()+30000000000;
-    async fn _tlsWait(socket:int,writable:bool,deadline:u64):Result<null,string>{
+    async fn _tlsWait(socket:_Socket,writable:bool,deadline:u64):Result<null,string>{
         const now=monotonicNanos();if now>=deadline{return Err("HTTPS operation timed out");}
         const remaining=int((deadline-now+999999)/1000000);
         return await _waitSocket(socket,writable,remaining,1);
@@ -762,22 +1046,27 @@ async fn _fetch(request:Request):Result<Response,string>{
         if contextAddress!=0{unsafe _tlsCtxFree(unsafe fromAddress(contextAddress));}
         return Err(message);
     }
-    fn _tlsCreate(socket:int,target:&_Target):Result<_Tls,string>{
+    fn _tlsCreate(socket:_Socket,target:&_Target):Result<_Tls,string>=>_tlsCreateFor(socket,target,null);
+    fn _tlsCreateFor(socket:_Socket,target:&_Target,options:&(TlsClientOptions|null)):Result<_Tls,string>{
         const method=unsafe _tlsClientMethod();if method.isNull(){return Err("OpenSSL client method unavailable");}
         const context=unsafe _tlsCtxNew(method);if context.isNull(){return Err("cannot create OpenSSL context");}
         const contextAddress=context.address();
         let sessionAddress:u64=0;
-        if unsafe _tlsCtxDefaultPaths(unsafe fromAddress(contextAddress))!=1{return _tlsCreateError(contextAddress,0,0,"cannot load system CA trust paths");}
-        unsafe _tlsCtxSetVerify(unsafe fromAddress(contextAddress),_SSL_VERIFY_PEER,unsafe nullPointer());
+        let explicitCa=false;match &options{selected:TlsClientOptions=>{explicitCa=selected.caFile!=null;},null=>{}}
+        if !explicitCa{match _tlsPrepareTrust(contextAddress){Err(error)=>{return _tlsCreateError(contextAddress,0,0,error);},Ok(_)=>{}}}
+        match &options{selected:TlsClientOptions=>{
+            match _clientConfigureContext(contextAddress,selected){Err(error)=>{return _tlsCreateError(contextAddress,0,0,error);},Ok(_)=>{}}
+        },null=>{}}
         if unsafe _tlsCtxControl(unsafe fromAddress(contextAddress),_SSL_CTRL_SET_MIN_PROTO_VERSION,i64(_TLS1_2_VERSION),unsafe nullPointer())!=1{
             return _tlsCreateError(contextAddress,0,0,"cannot require TLS 1.2 or newer");
         }
         const session=unsafe _tlsNew(unsafe fromAddress(contextAddress));if session.isNull(){return _tlsCreateError(contextAddress,0,0,"cannot create TLS session");}
         sessionAddress=session.address();
-        if unsafe _tlsSetFd(unsafe fromAddress(sessionAddress),socket)!=1{return _tlsCreateError(contextAddress,sessionAddress,0,"cannot attach TLS to socket");}
-        if unsafe _tlsSocketNonblocking(socket,1)!=1{
-            return _tlsCreateError(contextAddress,sessionAddress,0,"cannot set TLS socket nonblocking");
-        }
+        match &options{selected:TlsClientOptions=>{
+            match _clientConfigureAlpn(sessionAddress,selected){Err(error)=>{return _tlsCreateError(contextAddress,sessionAddress,0,error);},Ok(_)=>{}}
+        },null=>{}}
+        unsafe _tlsGetError(unsafe fromAddress(sessionAddress),1);
+        match _tlsBindSocket(sessionAddress,socket){Err(error)=>{return _tlsCreateError(contextAddress,sessionAddress,0,error);},Ok(_)=>{}}
         let hostAddress:u64=0;
         match packedUtf8(target.host){
             Err(message)=>{return _tlsCreateError(contextAddress,sessionAddress,0,message);},
@@ -797,16 +1086,16 @@ async fn _fetch(request:Request):Result<Response,string>{
         _tlsFree(fromAddress(sessionAddress));_tlsCtxFree(fromAddress(contextAddress));
     }
     fn _tlsDestroySafe(tls:&_Tls){unsafe _tlsDestroy(tls);}
-    async fn _tlsHandshake(sessionAddress:u64,socket:int,deadline:u64):Result<null,string>{
+    async fn _tlsHandshake(sessionAddress:u64,socket:_Socket,host:string,deadline:u64):Result<null,string>{
         while true{
             const step=_tlsStep(0,sessionAddress,0,0)?;
-            if step.status==1{if unsafe _tlsVerifyResult(unsafe fromAddress(sessionAddress))!=0{return Err("TLS peer certificate verification failed");}return Ok(null);}
+            if step.status==1{return _tlsCheckPeer(sessionAddress,host);}
             const error=step.error;
             if error!=_SSL_ERROR_WANT_READ&&error!=_SSL_ERROR_WANT_WRITE{return Err("TLS handshake or certificate verification failed");}
             (await ownFuture(_tlsWait(socket,error==_SSL_ERROR_WANT_WRITE,deadline)))?;
         }
     }
-    async fn _tlsWriteAll(sessionAddress:u64,socket:int,bytes:u8[],deadline:u64):Result<null,string>{
+    async fn _tlsWriteAll(sessionAddress:u64,socket:_Socket,bytes:u8[],deadline:u64):Result<null,string>{
         const native=_pack(bytes);defer _free(native);let sent=0;
         while sent<bytes.length{
             const step=_tlsStep(1,sessionAddress,native+u64(sent),u64(bytes.length-sent))?;const written=step.amount;
@@ -838,10 +1127,11 @@ async fn _fetch(request:Request):Result<Response,string>{
     async fn _fetchHttps(request:Request):Result<Response,string>{
         const target=_httpsTarget(request.url)?;const payload=_payload(request,target)?;
         if _ipv4(target.host)!=null||_ipv6(target.host)!=null{return Err("HTTPS certificate validation requires a DNS hostname");}
+        if !_tlsReady(){return Err("OpenSSL 3 TLS provider is unavailable");}
         const socket=(await ownFuture(_connectToAsync(clone<_Target>(target))))?;defer _closeSocket(socket);
         const tls=_tlsCreate(socket,target)?;defer _tlsDestroySafe(tls);
         const sessionAddress=tls.session.address();const deadline=_tlsDeadline();
-        (await ownFuture(_tlsHandshake(sessionAddress,socket,deadline)))?;(await ownFuture(_tlsWriteAll(sessionAddress,socket,payload,deadline)))?;
+        (await ownFuture(_tlsHandshake(sessionAddress,socket,clone<string>(target.host),deadline)))?;(await ownFuture(_tlsWriteAll(sessionAddress,socket,payload,deadline)))?;
         const buffer=_buffer()?;defer _free(buffer);
         let parser=_Parser.make(request.method=="HEAD");let text=TextBuilder.make();let tlsClosed=false;
         while true{
@@ -867,10 +1157,11 @@ async fn _fetch(request:Request):Result<Response,string>{
         const target=_httpsTarget(request.url)?;let stream=request;
         if _ipv4(target.host)!=null||_ipv6(target.host)!=null{return Err("HTTPS certificate validation requires a DNS hostname");}
         stream.headers.push(new Header{name:"Accept",value:"text/event-stream"});stream.headers.push(new Header{name:"Cache-Control",value:"no-cache"});
-        const payload=_payload(stream,target)?;const socket=(await ownFuture(_connectToAsync(clone<_Target>(target))))?;defer _closeSocket(socket);
+        const payload=_payload(stream,target)?;if !_tlsReady(){return Err("OpenSSL 3 TLS provider is unavailable");}
+        const socket=(await ownFuture(_connectToAsync(clone<_Target>(target))))?;defer _closeSocket(socket);
         const tls=_tlsCreate(socket,target)?;defer _tlsDestroySafe(tls);
         const sessionAddress=tls.session.address();let deadline=_tlsDeadline();
-        (await ownFuture(_tlsHandshake(sessionAddress,socket,deadline)))?;(await ownFuture(_tlsWriteAll(sessionAddress,socket,payload,deadline)))?;
+        (await ownFuture(_tlsHandshake(sessionAddress,socket,clone<string>(target.host),deadline)))?;(await ownFuture(_tlsWriteAll(sessionAddress,socket,payload,deadline)))?;
         const buffer=_buffer()?;defer _free(buffer);
         let parser=_Parser.make(false);let events=_Events.make();let checked=false;let tlsClosed=false;
         while true{
@@ -898,9 +1189,9 @@ async fn _fetch(request:Request):Result<Response,string>{
         return Ok(null);
     }
 }
-@cfg(os != "linux" || (arch != "x86_64" && arch != "aarch64")) {
-    async fn _fetchHttps(request:Request):Result<Response,string>{return Err("HTTPS transport is supported only on Linux");}
-    async fn _eventsHttps(request:Request,onEvent:fn(&ServerEvent):void):Result<null,string>{return Err("HTTPS transport is supported only on Linux");}
+@cfg(((os!="macos"&&os!="linux")||(arch!="x86_64"&&arch!="aarch64"))&&(os!="windows"||arch!="x86_64")) {
+    async fn _fetchHttps(request:Request):Result<Response,string>{return Err("HTTPS transport requires Linux or the checked Windows x86-64 provider");}
+    async fn _eventsHttps(request:Request,onEvent:fn(&ServerEvent):void):Result<null,string>{return Err("HTTPS transport requires Linux or the checked Windows x86-64 provider");}
 }
 
 struct _Events {data:TextBuilder;hasData:bool;event:string;id:string;}
@@ -971,4 +1262,353 @@ async fn _events(request:Request,onEvent:fn(&ServerEvent):void):Result<null,stri
         if count==0{(await _waitSocket(socket,false,-1,delay))?;delay=_delay(delay);}else{delay=1;}
     }
     return Ok(null);
+}
+
+// Owned client transport over the shared native byte actor.
+@cfg(((os=="macos"||os=="linux")&&(arch=="x86_64"||arch=="aarch64"))||(os=="windows"&&arch=="x86_64")) {
+import {ByteStreamInfo,ByteStreamTlsInfo,StreamRole,NativeIoStep,NativeByteOperations,OwnedByteStream,ownNativeByteStream} from "std/net/stream";
+import {NativeLease} from "std/ffi/resource";
+@cfg(os!="windows"){
+    import {NativeResource,ownNativeResource} from "std/ffi/resource";
+    import {deferred,Deferred} from "std/tasks";
+}
+export struct TlsClientOptions{alpn:string[];caFile:string|null;certificateFile:string|null;privateKeyFile:string|null;}
+export fn TlsClientOptions.make():Self=>new Self{alpn:[],caFile:null,certificateFile:null,privateKeyFile:null};
+export struct ByteRequest{method:string;url:string;headers:Header[];body:u8[];tls:TlsClientOptions|null;}
+export struct ByteResponse{status:int;headers:Header[];body:u8[];}
+export fn ByteRequest.make(method:&string,url:&string):Self=>new Self{method:method,url:url,headers:[],body:[],tls:null};
+export fn ByteRequest.withHeader(self:&move Self,name:&string,value:&string):Self{self.headers.push(new Header{name:name,value:value});return self;}
+export fn ByteResponse.header(self:&Self,name:&string):string|null{let index=0;const lower=toLowerCase(name);while index<self.headers.length{if toLowerCase(self.headers[index].name)==lower{return self.headers[index].value;}index+=1;}return null;}
+// Request and response bodies are bytes. Content-Encoding is preserved for the
+// owning codec, and the HTTP parser does not require body UTF8 or decompress it.
+export fn fetchBytesUntil(request:&ByteRequest,deadlineNanos:u64):Future<Result<ByteResponse,string>>=>fetchBytesBoundedUntil(request,deadlineNanos,33554432);
+export fn fetchBytesBoundedUntil(request:&ByteRequest,deadlineNanos:u64,maxResponseBytes:int):Future<Result<ByteResponse,string>>=>_fetchBytes(clone<ByteRequest>(request),deadlineNanos,maxResponseBytes);
+async fn _fetchBytes(request:ByteRequest,deadline:u64,maxResponseBytes:int):Result<ByteResponse,string>{
+    if maxResponseBytes<1||maxResponseBytes>33554432{return Err("byte HTTP response bound must be1..33554432");}
+    _clientRemaining(deadline)?;let secure=false;let target=new _Target{host:"",port:0,path:"/",authority:""};
+    if startsWith(request.url,"https://"){secure=true;target=_httpsTarget(request.url)?;}else{target=_target(request.url)?;}
+    if request.body.length>33554432{return Err("byte HTTP request exceeds32 MiB");}
+    const payload=_payloadBytes(request.method,request.headers,target,request.body)?;
+    let options=clone(request.tls);
+    if secure{if options==null{let defaults=TlsClientOptions.make();defaults.alpn=["http/1.1"];options=defaults;}}
+    else if options!=null{return Err("TLS options require an HTTPS URL");}
+    const connecting=connectByteStreamUntil(target.host,target.port,options,deadline);const accepted=share(false);
+    // A Ready constructor result still needs cleanup when this caller is
+    // cancelled before it resumes and takes its explicit stream ownership.
+    defer{connecting.cancel();if !read(accepted,value=>value){connecting.inspect(result=>{match &result{Ok(owned)=>{owned.stream().close();},Err(_)=>{}}});}}
+    const owned=(await clone(connecting))?;defer{owned.stream().close();}write(accepted,value=>{value=true;});
+    const connectionInfo=owned.stream().info();match &connectionInfo.tls{tls:ByteStreamTlsInfo=>{if tls.negotiatedAlpn!=""&&tls.negotiatedAlpn!="http/1.1"{return Err("byte HTTP requires negotiated HTTP/1.1");}},null=>{}}
+    (await ownFuture(owned.stream().writeAll(payload,deadline)))?;
+    let parser=_Parser.makeBounded(request.method=="HEAD",maxResponseBytes);
+    while true{
+        const bytes=(await ownFuture(owned.stream().read(65536,deadline)))?;
+        parser.input.pushAll(bytes);const done=parser.feed()?;
+        if parser.body.length>33554432{return Err("byte HTTP response exceeds32 MiB");}
+        if bytes.length==0{parser.closed()?;}
+        if done||bytes.length==0{return Ok(new ByteResponse{status:parser.status,headers:replace(parser.headers,[]),body:replace(parser.body,[])});}
+        parser.compact();
+    }
+}
+fn _clientConfigureContext(context:u64,options:&TlsClientOptions):Result<null,string>{
+    match &options.caFile{file:string=>{
+        if file.length==0{return Err("TLS CA file is empty");}const path=packedUtf8(file)?;const address=path.address();defer{_free(address);}
+        if unsafe _clientLoadCa(fromAddress(context),fromAddress(address),nullPointer())!=1{return Err("cannot load explicit TLS CA file");}
+        unsafe _tlsCtxSetVerify(fromAddress(context),1,nullPointer());
+    },null=>{}}
+    if (options.certificateFile==null)!=(options.privateKeyFile==null){return Err("TLS client certificate and key must be supplied together");}
+    match &options.certificateFile{file:string=>{
+        if file.length==0{return Err("TLS client certificate file is empty");}const path=packedUtf8(file)?;const address=path.address();defer{_free(address);}
+        if unsafe _clientCert(fromAddress(context),fromAddress(address))!=1{return Err("cannot load TLS client certificate");}
+    },null=>{}}
+    match &options.privateKeyFile{file:string=>{
+        if file.length==0{return Err("TLS client key file is empty");}const path=packedUtf8(file)?;const address=path.address();defer{_free(address);}
+        if unsafe _clientKey(fromAddress(context),fromAddress(address),1)!=1||unsafe _clientCheckKey(fromAddress(context))!=1{return Err("cannot load matching TLS client private key");}
+    },null=>{}}return Ok(null);
+}
+fn _clientConfigureAlpn(session:u64,options:&TlsClientOptions):Result<null,string>{
+    let wire:u8[]=[];let i=0;
+    while i<options.alpn.length{const protocol=utf8(options.alpn[i])?;if protocol.length<1||protocol.length>255||wire.length+protocol.length+1>65535{return Err("invalid TLS ALPN protocol list");}wire.push(u8(protocol.length));wire.pushAll(protocol);i+=1;}
+    if wire.length>0{const pointer=_pack(wire);defer{_free(pointer);}if unsafe _clientAlpn(fromAddress(session),fromAddress(pointer),u32(wire.length))!=0{return Err("cannot configure TLS ALPN protocols");}}
+    return Ok(null);
+}
+fn _clientRemaining(deadline:u64):Result<int,string>{
+    const now=monotonicNanos();if deadline<=now{return Err("client operation deadline expired");}
+    if deadline-now>u64(86400000000000){return Err("client operation deadline exceeds24 hours");}
+    return Ok(int((deadline-now+u64(999999))/u64(1000000)));
+}
+struct _ClientEndpoint{socket:_Socket;context:u64;session:u64;}
+@cfg(os=="windows"){
+    fn _clientInvalid():_Socket=>u64(18446744073709551615);
+    unsafe fn _clientSocket(address:&_Address):_Socket=>_beginWinAddress(address);
+    unsafe fn _clientStart(socket:_Socket,address:&_Address):Result<bool,string>{
+        const packed=_pack(address.bytes);defer{_free(packed);}const result=_winConnect(socket,fromAddress(packed),address.bytes.length);const error=_wsaError();
+        if result==0{return Ok(true);}if error==10035||error==10036||error==10037||error==10004{return Ok(false);}return Err("Winsock connection failed");
+    }
+    unsafe fn _clientConnected(socket:_Socket):bool{let error=0;let size=4;return _winOption(socket,65535,4103,error,size)==0&&size==4&&error==0;}
+}else{
+    fn _clientInvalid():_Socket=>-1;
+    unsafe fn _clientSocket(address:&_Address):_Socket{
+        const socket=_socket(address.family,1,6);if socket<0{return socket;}_configure(socket);
+        const flags=_getFlags(socket,3);const descriptorFlags=_getFlags(socket,1);
+        if flags<0||descriptorFlags<0||_putFlags(socket,4,flags|_nonblocking())!=0||_putFlags(socket,2,descriptorFlags|1)!=0||(_getFlags(socket,3)&_nonblocking())==0||(_getFlags(socket,1)&1)==0{_close(socket);return -1;}return socket;
+    }
+    unsafe fn _clientStart(socket:_Socket,address:&_Address):Result<bool,string>{
+        const packed=_pack(address.bytes);defer{_free(packed);}const result=_connect(socket,fromAddress(packed),u32(address.bytes.length));const error=_errno();
+        if result==0{return Ok(true);}if error==_inProgress()||error==4||error==_wouldBlock(){return Ok(false);}return Err("TCP connection failed");
+    }
+    unsafe fn _clientConnected(socket:_Socket):bool{let error=0;let size=u32(4);return _socketOption(socket,_socketLevel(),_socketError(),error,size)==0&&size==4&&error==0;}
+}
+fn _clientCloseEndpoint(endpoint:&Shared<_ClientEndpoint>,storage:Pointer){
+    const old=write(endpoint,value=>{const old=new _ClientEndpoint{socket:value.socket,context:value.context,session:value.session};value.socket=_clientInvalid();value.context=0;value.session=0;return old;});
+    if old.session!=0{const tls=new _Tls{context:unsafe fromAddress(old.context),session:unsafe fromAddress(old.session)};_tlsDestroySafe(tls);}
+    if _socketValid(old.socket){_closeSocket(old.socket);}unsafe free(storage);
+}
+fn _clientDropSocket(endpoint:&Shared<_ClientEndpoint>){const socket=write(endpoint,value=>replace(value.socket,_clientInvalid()));if _socketValid(socket){_closeSocket(socket);}}
+fn _clientStep(endpoint:&Shared<_ClientEndpoint>,buffer:Pointer,size:int,writing:bool):Result<NativeIoStep,string>{
+    const value=read(endpoint,state=>new _ClientEndpoint{socket:state.socket,context:state.context,session:state.session});
+    if !_socketValid(value.socket){return Err("client endpoint is closed");}
+    if value.session!=0{
+        let kind=2;if writing{kind=1;}const step=_tlsStep(kind,value.session,buffer.address(),u64(size))?;
+        if step.status==1{if step.amount==0||step.amount>u64(size){return Err("invalid TLS byte progress");}return Ok(NativeIoStep.Progress(int(step.amount)));}
+        if step.error==_SSL_ERROR_WANT_READ||step.error==_SSL_ERROR_WANT_WRITE{return Ok(NativeIoStep.Wait(step.error==_SSL_ERROR_WANT_WRITE));}
+        if !writing&&step.error==_SSL_ERROR_ZERO_RETURN{return Ok(NativeIoStep.Eof);}return Err("TLS byte operation failed");
+    }
+    if writing{const count=(unsafe _sendSome(value.socket,buffer.address(),size))?;if count==0{return Ok(NativeIoStep.Wait(true));}return Ok(NativeIoStep.Progress(count));}
+    // The actor owns this exact native buffer; copy-free native recv is kept
+    // separate from the legacy parser's array-appending receive helper.
+    return unsafe _clientReadRaw(value.socket,buffer,size);
+}
+@cfg(os=="windows"){
+    unsafe fn _clientReadRaw(socket:_Socket,buffer:Pointer,size:int):Result<NativeIoStep,string>{const count=_winRecv(socket,buffer,size,0);if count>0{return Ok(NativeIoStep.Progress(count));}if count==0{return Ok(NativeIoStep.Eof);}const error=_wsaError();if error==10035||error==10004{return Ok(NativeIoStep.Wait(false));}return Err("Winsock byte read failed");}
+}else{
+    unsafe fn _clientReadRaw(socket:_Socket,buffer:Pointer,size:int):Result<NativeIoStep,string>{const count=_recv(socket,buffer,u64(size),_receiveFlags());if count>0{return Ok(NativeIoStep.Progress(int(count)));}if count==0{return Ok(NativeIoStep.Eof);}if _retry(_errno()){return Ok(NativeIoStep.Wait(false));}return Err("TCP byte read failed");}
+}
+fn _clientInfo(session:u64,host:&string):Result<ByteStreamInfo,string>{
+    let selected=unsafe nullPointer();let size=u32(0);unsafe _clientGetAlpn(fromAddress(session),selected,size);
+    if size>255||size>0&&selected.isNull(){return Err("invalid negotiated TLS ALPN");}let alpn="";if size>0{alpn=fromUtf8(unsafe readBytes(selected,int(size))?)?;}
+    const certificate=unsafe _clientPeer(fromAddress(session));if certificate.isNull(){return Err("TLS peer has no leaf certificate");}const cert=certificate.address();defer{unsafe _clientFreeCert(fromAddress(cert));}
+    const storage=unsafe allocate(32);const address=storage.address();defer{_free(address);}let written=u32(0);
+    if unsafe _clientDigest(fromAddress(cert),_clientSha(),fromAddress(address),written)!=1||written!=32{return Err("cannot hash TLS peer leaf certificate");}
+    const digest=unsafe readBytes(fromAddress(address),32)?;
+    return Ok(new ByteStreamInfo{role:StreamRole.Client,tls:new ByteStreamTlsInfo{negotiatedAlpn:alpn,verifiedServer:true,verifiedClient:false,clientCertificateRequired:false,peerCertificateSha256:digest,serverIdentity:host}});
+}
+async fn _clientBuild(endpoint:Shared<_ClientEndpoint>,backend:NativeResource,started:Shared<bool>,host:string,port:int,options:TlsClientOptions|null,deadline:u64,output:Deferred<Result<OwnedByteStream,string>>):Result<null,string>{
+    write(started,value=>{value=true;});let transferred=share(false);defer{if !read(transferred,value=>value){backend.close();}}
+    _clientRemaining(deadline)?;if port<1||port>65535{return Err("invalid client port");}
+    const target=new _Target{host:host,port:port,path:"/",authority:host+":"+toString(port)};
+    const addresses=(await ownFuture(_addressesUntil(host,port,deadline)))?;let index=0;let connected=false;
+    while index<addresses.length{
+        const remaining=_clientRemaining(deadline)?;const address=&addresses[index];index+=1;const socket=unsafe _clientSocket(address);if !_socketValid(socket){continue;}
+        write(endpoint,value=>{value.socket=socket;});const readiness=_clientWaitSocket(socket,true,remaining,1);
+        const status=unsafe _clientStart(socket,address);
+        let ready=false;match status{Ok(immediate)=>{if immediate{ready=true;}else{match await clone(readiness.future){Ok(_)=>{ready=unsafe _clientConnected(socket);},Err(_)=>{}}}},Err(_)=>{}}
+        readiness.retire();readiness.future.cancel();if ready{connected=true;break;}_clientDropSocket(endpoint);
+    }
+    if !connected{return Err("cannot connect client endpoint");}_clientRemaining(deadline)?;const socket=read(endpoint,value=>value.socket);
+    let info=new ByteStreamInfo{role:StreamRole.Client,tls:null};
+    match &options{selected:TlsClientOptions=>{
+        if !_tlsReady(){return Err("OpenSSL3 TLS provider is unavailable");}const tls=_tlsCreateFor(socket,target,options)?;
+        const session=tls.session.address();const context=tls.context.address();write(endpoint,value=>{value.context=context;value.session=session;});
+        while true{_clientRemaining(deadline)?;const step=_tlsStep(0,session,0,0)?;
+            if step.status==1{break;}if step.error!=_SSL_ERROR_WANT_READ&&step.error!=_SSL_ERROR_WANT_WRITE{return Err("TLS handshake failed");}
+            const waiting=_clientWaitSocket(socket,step.error==_SSL_ERROR_WANT_WRITE,_clientRemaining(deadline)?,1);
+            const result=await clone(waiting.future);waiting.retire();result?;
+        }
+        match &selected.caFile{_:string=>{if unsafe _clientVerify(fromAddress(session))!=0{return Err("explicit TLS CA or identity verification failed");}},null=>{_tlsCheckPeer(session,host)?;}}
+        info=_clientInfo(session,host)?;
+    },null=>{}}
+    _clientRemaining(deadline)?;match currentTask(){task:Task=>{if !task.pending()||output.future().isCancelled(){return Err("client construction was cancelled");}},null=>{return Err("client construction lost its task");}}
+    const ops=new NativeByteOperations{read:(buffer,size)=>_clientStep(endpoint,buffer,size,false),write:(buffer,size)=>_clientStep(endpoint,buffer,size,true),wait:(writable)=>_clientWaitSocket(socket,writable,-1,1).future,stop:()=>{}};
+    const owned=unsafe ownNativeByteStream(info,backend,ops)?;
+    if output.resolve(Ok(clone<OwnedByteStream>(owned))){write(transferred,value=>{value=true;});}else{owned.stream().close();}
+    return Ok(null);
+}
+// Resolving the public output is explicit: a cancellation requested from native
+// reentry cannot publish a newly-created socket/TLS stream after that request.
+export fn connectByteStreamUntil(host:&string,port:int,options:TlsClientOptions|null,deadlineNanos:u64):Future<Result<OwnedByteStream,string>>{
+    const output=deferred<Result<OwnedByteStream,string>>();const endpoint=share(new _ClientEndpoint{socket:_clientInvalid(),context:0,session:0});
+    const storage=unsafe allocate(1);const storageAddress=storage.address();const backend=match unsafe ownNativeResource(storage,pointer=>_clientCloseEndpoint(endpoint,pointer)){Ok(value)=>value,Err(error)=>{_free(storageAddress);return Future.ready(Err(error));}};
+    const started=share(false);const source=_clientBuild(clone(endpoint),clone(backend),clone(started),host,port,options,deadlineNanos,clone(output));
+    match source.task(){task:Task=>{
+        const public=output.future();
+        // Forward completion before bindTask's cancellation fallback. Native
+        // finish hooks are FIFO: the fallback must observe the settled output.
+        task.onFinish(()=>{if !read(started,value=>value){backend.close();}if !source.inspect(result=>{match &result{Err(error)=>{output.resolve(Err(error));},Ok(_)=>{}}}){output.cancel();}});
+        output.bindTask(task);return public;
+    },null=>{backend.close();return Future.ready(Err("cannot schedule client connection"));}}
+}
+}
+@cfg(os=="macos") {
+ import native fn _clientLoadCa(context:Pointer,file:Pointer,directory:Pointer):int from "libssl.3.dylib" as "SSL_CTX_load_verify_locations";
+ import native fn _clientCert(context:Pointer,file:Pointer):int from "libssl.3.dylib" as "SSL_CTX_use_certificate_chain_file";
+ import native fn _clientKey(context:Pointer,file:Pointer,kind:int):int from "libssl.3.dylib" as "SSL_CTX_use_PrivateKey_file";
+ import native fn _clientCheckKey(context:Pointer):int from "libssl.3.dylib" as "SSL_CTX_check_private_key";
+ import native fn _clientAlpn(session:Pointer,wire:Pointer,size:u32):int from "libssl.3.dylib" as "SSL_set_alpn_protos";
+ import native fn _clientGetAlpn(session:Pointer,data:&mut Pointer,size:&mut u32):void from "libssl.3.dylib" as "SSL_get0_alpn_selected";
+ import native fn _clientPeer(session:Pointer):Pointer from "libssl.3.dylib" as "SSL_get1_peer_certificate";
+ import native fn _clientVerify(session:Pointer):i64 from "libssl.3.dylib" as "SSL_get_verify_result";
+ import native fn _clientSha():Pointer from "libcrypto.3.dylib" as "EVP_sha256";
+ import native fn _clientDigest(certificate:Pointer,method:Pointer,buffer:Pointer,size:&mut u32):int from "libcrypto.3.dylib" as "X509_digest";
+ import native fn _clientFreeCert(certificate:Pointer):void from "libcrypto.3.dylib" as "X509_free";
+}
+@cfg(os=="linux") {
+ import native fn _clientLoadCa(context:Pointer,file:Pointer,directory:Pointer):int from "libssl.so.3" as "SSL_CTX_load_verify_locations";
+ import native fn _clientCert(context:Pointer,file:Pointer):int from "libssl.so.3" as "SSL_CTX_use_certificate_chain_file";
+ import native fn _clientKey(context:Pointer,file:Pointer,kind:int):int from "libssl.so.3" as "SSL_CTX_use_PrivateKey_file";
+ import native fn _clientCheckKey(context:Pointer):int from "libssl.so.3" as "SSL_CTX_check_private_key";
+ import native fn _clientAlpn(session:Pointer,wire:Pointer,size:u32):int from "libssl.so.3" as "SSL_set_alpn_protos";
+ import native fn _clientGetAlpn(session:Pointer,data:&mut Pointer,size:&mut u32):void from "libssl.so.3" as "SSL_get0_alpn_selected";
+ import native fn _clientPeer(session:Pointer):Pointer from "libssl.so.3" as "SSL_get1_peer_certificate";
+ import native fn _clientVerify(session:Pointer):i64 from "libssl.so.3" as "SSL_get_verify_result";
+ import native fn _clientSha():Pointer from "libcrypto.so.3" as "EVP_sha256";
+ import native fn _clientDigest(certificate:Pointer,method:Pointer,buffer:Pointer,size:&mut u32):int from "libcrypto.so.3" as "X509_digest";
+ import native fn _clientFreeCert(certificate:Pointer):void from "libcrypto.so.3" as "X509_free";
+}
+@cfg(os=="windows") {
+ import native fn _clientLoadCa(context:Pointer,file:Pointer,directory:Pointer):int from "libssl-3-x64.dll" as "SSL_CTX_load_verify_locations";
+ import native fn _clientCert(context:Pointer,file:Pointer):int from "libssl-3-x64.dll" as "SSL_CTX_use_certificate_chain_file";
+ import native fn _clientKey(context:Pointer,file:Pointer,kind:int):int from "libssl-3-x64.dll" as "SSL_CTX_use_PrivateKey_file";
+ import native fn _clientCheckKey(context:Pointer):int from "libssl-3-x64.dll" as "SSL_CTX_check_private_key";
+ import native fn _clientAlpn(session:Pointer,wire:Pointer,size:u32):int from "libssl-3-x64.dll" as "SSL_set_alpn_protos";
+ import native fn _clientGetAlpn(session:Pointer,data:&mut Pointer,size:&mut u32):void from "libssl-3-x64.dll" as "SSL_get0_alpn_selected";
+ import native fn _clientPeer(session:Pointer):Pointer from "libssl-3-x64.dll" as "SSL_get1_peer_certificate";
+ import native fn _clientVerify32(session:Pointer):int from "libssl-3-x64.dll" as "SSL_get_verify_result";
+ unsafe fn _clientVerify(session:Pointer):i64=>i64(_clientVerify32(session));
+ import native fn _clientSha():Pointer from "libcrypto-3-x64.dll" as "EVP_sha256";
+ import native fn _clientDigest(certificate:Pointer,method:Pointer,buffer:Pointer,size:&mut u32):int from "libcrypto-3-x64.dll" as "X509_digest";
+ import native fn _clientFreeCert(certificate:Pointer):void from "libcrypto-3-x64.dll" as "X509_free";
+}
+
+// One Windows socket owner shares the client reactor; no second TLS/I/O pump.
+@cfg(os=="windows"&&arch=="x86_64"){
+import {nativeLeaseAddress} from "std/ffi/resource";
+import {loadU8} from "std/raw";
+import native fn _winBind(socket:u64,address:Pointer,length:int):int from "ws2_32.dll" as "bind";
+import native fn _winListen(socket:u64,backlog:int):int from "ws2_32.dll" as "listen";
+import native fn _winAccept(socket:u64,address:Pointer,length:Pointer):u64 from "ws2_32.dll" as "accept";
+import native fn _winSocketName(socket:u64,address:Pointer,length:&mut int):int from "ws2_32.dll" as "getsockname";
+import native fn _winSetOption(socket:u64,level:int,name:int,value:&int,length:int):int from "ws2_32.dll" as "setsockopt";
+import native fn _winSetHandleFlags(handle:Pointer,mask:u32,flags:u32):int from "kernel32.dll" as "SetHandleInformation";
+import native fn _winHandleFlags(handle:Pointer,flags:&mut u32):int from "kernel32.dll" as "GetHandleInformation";
+struct _WindowsSocketState{socket:u64;tag:u64;closing:bool;}
+export struct WindowsAcceptedSocket{private _state:Shared<_WindowsSocketState>;private _resource:NativeResource;}
+struct _WindowsAcceptState{pending:bool;epoch:u64;task:Task|null;output:Deferred<Result<WindowsAcceptedSocket,string>>|null;}
+export struct WindowsTcpListener{private _socket:WindowsAcceptedSocket;private _state:Shared<_WindowsAcceptState>;private _port:int;}
+fn _windowsDisposeSocket(owner:&Shared<_WindowsSocketState>,tag:Pointer){
+    const socket=write(owner,value=>{value.closing=true;return replace(value.socket,_clientInvalid());});
+    if _socketValid(socket){_closeSocket(socket);}unsafe free(tag);
+}
+fn _windowsOwnSocket(socket:u64):Result<WindowsAcceptedSocket,string>{
+    const tag=unsafe allocate(1).address();const state=share(new _WindowsSocketState{socket:socket,tag:tag,closing:false});
+    const resource=match unsafe ownNativeResource(unsafe fromAddress(tag),pointer=>_windowsDisposeSocket(state,pointer)){
+        Ok(value)=>value,Err(error)=>{_closeSocket(socket);_free(tag);return Err(error);}
+    };return Ok(new WindowsAcceptedSocket{_state:state,_resource:resource});
+}
+export fn WindowsAcceptedSocket.resource(self:&Self):NativeResource=>clone<NativeResource>(self._resource);
+export fn WindowsAcceptedSocket.closed(self:&Self):bool=>read(self._state,value=>value.closing)||self._resource.closed();
+export fn WindowsAcceptedSocket.close(self:&Self):bool{
+    const socket=write(self._state,value=>{if value.closing{return _clientInvalid();}value.closing=true;return value.socket;});
+    if !_socketValid(socket){return false;}_retireSocketWait(socket);self._resource.close();return true;
+}
+// The exact active resource lease is required. Existing leases may access the
+// live socket for native cleanup after close requested admission shutdown.
+export unsafe fn windowsAcceptedSocketHandle(self:&WindowsAcceptedSocket,lease:&NativeLease):Result<u64,string>{
+    const tag=nativeLeaseAddress(lease)?.address();
+    const value=read(self._state,state=>new _WindowsSocketState{socket:state.socket,tag:state.tag,closing:state.closing});
+    if tag!=value.tag||self._resource.closed()||!_socketValid(value.socket){return Err("socket lease belongs to another or retired endpoint");}return Ok(value.socket);
+}
+fn _windowsWaitResult(result:&Result<null,string>):Result<null,string>=>clone<Result<null,string>>(result);
+export fn WindowsAcceptedSocket.wait(self:&Self,writable:bool,timeoutMillis:int):Future<Result<null,string>>{
+    if timeoutMillis< -1||self.closed(){return Future.ready(Err("accepted socket wait is closed or invalid"));}
+    const lease=match self._resource.acquire(){Ok(value)=>value,Err(error)=>{return Future.ready(Err(error));}};
+    const socket=match unsafe windowsAcceptedSocketHandle(self,lease){Ok(value)=>value,Err(error)=>{lease.release();return Future.ready(Err(error));}};
+    // Registration is synchronous on the current physical owner task, before
+    // a child Future can exist. Its lease outlives unregister on every exit.
+    const wait=_clientWaitSocket(socket,writable,timeoutMillis,1);const future=wait.future.map(_windowsWaitResult);
+    match future.task(){task:Task=>{task.onFinish(()=>{wait.retire();lease.release();});},null=>{wait.retire();lease.release();}}
+    return future;
+}
+export unsafe fn readWindowsAcceptedSocketStep(self:&WindowsAcceptedSocket,lease:&NativeLease,buffer:Pointer,length:int):Result<NativeIoStep,string>{
+    if self.closed()||length<=0{return Err("accepted socket read is closed or invalid");}
+    return _clientReadRaw(windowsAcceptedSocketHandle(self,lease)?,buffer,length);
+}
+export unsafe fn writeWindowsAcceptedSocketStep(self:&WindowsAcceptedSocket,lease:&NativeLease,buffer:Pointer,length:int):Result<NativeIoStep,string>{
+    if self.closed()||length<=0{return Err("accepted socket write is closed or invalid");}
+    const socket=windowsAcceptedSocketHandle(self,lease)?;const sent=_winSend(socket,buffer,length,0);
+    if sent>0{return Ok(NativeIoStep.Progress(sent));}if sent==0{return Err("accepted socket write made no progress");}
+    const error=_wsaError();if error==10035||error==10004{return Ok(NativeIoStep.Wait(true));}return Err("accepted Winsock write failed ("+toString(error)+")");
+}
+fn _windowsBoundPort(socket:u64):Result<int,string>{
+    const address=unsafe allocate(128).address();defer{_free(address);}let length=128;
+    if unsafe _winSocketName(socket,unsafe fromAddress(address),length)!=0||length<4||length>128{return Err("cannot read listener bound address");}
+    return Ok(int(unsafe loadU8(unsafe fromAddress(address+2)))*256+int(unsafe loadU8(unsafe fromAddress(address+3))));
+}
+export fn listenWindowsTcp(host:&string,port:int,backlog:int):Result<WindowsTcpListener,string>{
+    if port<0||port>65535||backlog<1||backlog>4096{return Err("invalid Windows listener port or backlog");}
+    let address:_Address|null=null;
+    match _ipv4(host){ip:u8[]=>{address=_inet4(ip,port);},null=>{match _ipv6(host){ip:u8[]=>{address=_inet6(ip,port);},null=>{return Err("Windows listener requires a numeric IP address");}}}}
+    const target=match address{value:_Address=>value,null=>{return Err("listener address is missing");}};
+    const socket=unsafe _beginWinAddress(target);if !_socketValid(socket){return Err("cannot create Windows listener socket");}
+    const handed=share(false);defer{if !read(handed,value=>value){_closeSocket(socket);}}
+    let exclusive=1;if unsafe _winSetOption(socket,65535,-5,exclusive,4)!=0{return Err("cannot set exclusive Windows listener address");}
+    const packed=_pack(target.bytes);defer{_free(packed);}
+    if unsafe _winBind(socket,unsafe fromAddress(packed),target.bytes.length)!=0{return Err("Windows listener bind failed ("+toString(unsafe _wsaError())+")");}
+    if unsafe _winListen(socket,backlog)!=0{return Err("Windows listen failed ("+toString(unsafe _wsaError())+")");}
+    const actual=_windowsBoundPort(socket)?;write(handed,value=>{value=true;});const owned=_windowsOwnSocket(socket)?;
+    return Ok(new WindowsTcpListener{_socket:owned,_state:share(new _WindowsAcceptState{pending:false,epoch:0,task:null,output:null}),_port:actual});
+}
+export fn WindowsTcpListener.port(self:&Self):int=>self._port;
+export fn WindowsTcpListener.closed(self:&Self):bool=>self._socket.closed();
+export fn WindowsTcpListener.lifetime(self:&Self):NativeResource=>self._socket.resource();
+fn _windowsFinishAccept(state:&Shared<_WindowsAcceptState>,epoch:u64){
+    const removed=write(state,(value:&mut _WindowsAcceptState):Deferred<Result<WindowsAcceptedSocket,string>>|null=>{if value.epoch!=epoch{return null;}value.pending=false;value.task=null;return replace(value.output,null);});
+}
+export fn WindowsTcpListener.close(self:&Self):bool{
+    const pending=write(self._state,value=>{const old=clone<_WindowsAcceptState>(value);value.pending=false;value.task=null;value.output=null;return old;});
+    match &pending.output{output:Deferred<Result<WindowsAcceptedSocket,string>>=>{output.resolve(Err("listener is closed"));},null=>{}}
+    match &pending.task{task:Task=>{task.cancel();},null=>{}}return self._socket.close();
+}
+unsafe fn _windowsAcceptNow(socket:u64):Result<u64|null,string>{
+    if !_startWinsock(){return Err("cannot retain Winsock for accepted socket");}
+    const accepted=_winAccept(socket,nullPointer(),nullPointer());
+    if !_socketValid(accepted){const error=_wsaError();_wsaEnd();if error==10035||error==10004{return Ok(null);}return Err("Winsock accept failed ("+toString(error)+")");}
+    // accept inherits the listening socket's event association. Detach the new
+    // socket before it may acquire its own persistent READ/WRITE event owner.
+    let nonblocking=u32(1);let flags=u32(0);
+    if _winEventSelect(accepted,nullPointer(),0)!=0||_winControl(accepted,-2147195266,nonblocking)!=0||_winSetHandleFlags(fromAddress(accepted),1,0)==0||_winHandleFlags(fromAddress(accepted),flags)==0||(flags&u32(1))!=0{
+        _winClose(accepted);_wsaEnd();return Err("cannot configure noninheritable nonblocking accepted socket");
+    }return Ok(accepted);
+}
+async fn _windowsAcceptBuild(socket:WindowsAcceptedSocket,state:Shared<_WindowsAcceptState>,lease:NativeLease,output:Deferred<Result<WindowsAcceptedSocket,string>>,started:Shared<bool>,epoch:u64,deadline:u64):Result<null,string>{
+    write(started,value=>{value=true;});defer{_windowsFinishAccept(state,epoch);lease.release();}
+    while true{
+        const remaining=_clientRemaining(deadline)?;if socket.closed(){return Err("listener is closed");}
+        const raw=unsafe windowsAcceptedSocketHandle(socket,lease)?;const accepted=unsafe _windowsAcceptNow(raw)?;
+        match accepted{native:u64=>{
+            const owned=_windowsOwnSocket(native)?;
+            match currentTask(){task:Task=>{if !task.pending()||output.future().isCancelled(){owned.close();return Err("accept was cancelled");}},null=>{owned.close();return Err("accept lost owner task");}}
+            if !output.resolve(Ok(clone<WindowsAcceptedSocket>(owned))){owned.close();return Err("accept output was cancelled");}return Ok(null);
+        },null=>{}}
+        const wait=_clientWaitSocket(raw,false,remaining,1);defer{wait.retire();}(await ownFuture(clone(wait.future)))?;
+    }
+}
+export fn WindowsTcpListener.accept(self:&Self,deadlineNanos:u64):Future<Result<WindowsAcceptedSocket,string>>{
+    match _clientRemaining(deadlineNanos){Ok(_)=>{},Err(error)=>{return Future.ready(Err(error));}}
+    if self.closed(){return Future.ready(Err("listener is closed"));}
+    const epoch=write(self._state,value=>{if value.pending||value.epoch==u64(18446744073709551615){return u64(0);}value.pending=true;value.epoch+=1;return value.epoch;});
+    if epoch==0{return Future.ready(Err("listener already has a pending accept or exhausted generation"));}
+    const lease=match self._socket._resource.acquire(){Ok(value)=>value,Err(error)=>{_windowsFinishAccept(self._state,epoch);return Future.ready(Err(error));}};
+    const output=deferred<Result<WindowsAcceptedSocket,string>>();write(self._state,value=>{value.output=clone(output);});
+    const started=share(false);const state=clone(self._state);const source=_windowsAcceptBuild(clone(self._socket),clone(state),clone(lease),clone(output),clone(started),epoch,deadlineNanos);
+    match source.task(){task:Task=>{
+        // Forward an explicit error before bindTask's cancellation fallback.
+        task.onFinish(()=>{
+            if !read(started,value=>value){_windowsFinishAccept(state,epoch);lease.release();}
+            source.inspect(result=>{match &result{Err(error)=>{output.resolve(Err(error));},Ok(_)=>{}}});
+            output.cancel();
+        });
+        write(state,value=>{if value.pending&&value.epoch==epoch{value.task=clone(task);}});output.bindTask(task);
+    },null=>{_windowsFinishAccept(state,epoch);lease.release();output.cancel();}}
+    return output.future();
+}
 }

@@ -1,0 +1,214 @@
+@cfg(os=="macos"||os=="linux"){
+// One mature-session event reader for HTTP and gRPC. Protocol framing/HPACK,
+// TLS I/O and ordered physical writes remain in the shared adapters.
+import {H2TlsConnection} from "std/http2/tls";
+import {H2SessionDriver} from "std/http2/driver";
+import {H2NativeSession,H2NativeEvent,H2NativeHeader} from "std/http2/nghttp2";
+import {ByteStreamInfo,StreamRole} from "std/net/stream";
+import {Future,Task,TaskGroup,Poll,Deferred,deferred,ownFuture} from "std/tasks";
+import {withTimeout,TimeoutResult,select2,SelectResult} from "std/channel";
+import {Map} from "std/maps";
+import {share,read,write,replace,clone} from "std/memory";
+import {monotonicNanos} from "std/time";
+import {fromUtf8} from "std/text";
+export enum H2ServerInput{Data(u8[]),Trailers(H2NativeHeader[]),End,Reset(u32)}
+export struct H2ServerRequest{streamId:int;headers:H2NativeHeader[];endStream:bool;transport:ByteStreamInfo;}
+export struct H2ServerLimits{
+ maxStreams:int=16;maxStreamEvents:int=1024;maxBufferedBytes:int=1048576;maxStreamBytes:int=65535;maxHeaders:int=128;maxHeaderBytes:int=65536;
+ maxQueuedOutputBytes:int=1048576;maxWriteBytes:int=65535;maxConnectionBytes:u64=1073741824;ioTimeoutNanos:u64=60000000000;
+}
+export struct H2ServerStats{started:u64=0;completed:u64=0;failed:u64=0;reset:u64=0;refused:u64=0;receivedBytes:u64=0;acknowledgedBytes:u64=0;peakBufferedBytes:int=0;}
+struct Stream{
+ id:int;headers:H2NativeHeader[];headerBytes:int;headerDone:bool;block:H2NativeHeader[];blockBytes:int;
+ input:H2ServerInput[];queued:int;appUnacked:int;nativeOwed:int;remoteEnd:bool;localEnd:bool;nativeClosed:bool;
+ resetCode:u32|null;responseStarted:bool;reading:bool;writing:bool;handlerDone:bool;handler:Future<Result<null,string>>|null;tasks:TaskGroup;
+ wake:Deferred<null>;outputEpoch:u64;
+}
+struct Connection{
+ tls:H2TlsConnection;driver:H2SessionDriver;session:H2NativeSession;info:ByteStreamInfo;limits:H2ServerLimits;group:TaskGroup;
+ streams:Map<int,Shared<Stream>>;refused:Map<int,bool>;closed:bool;draining:bool;running:bool;buffered:int;outgoing:int;
+ epoch:u64;flushed:u64;flush:Future<Result<null,string>>|null;pending:Future<Result<H2NativeEvent,string>>|null;wake:Deferred<null>;drained:Future<null>;stats:H2ServerStats;
+}
+export struct H2ServerConnection{private owner:Shared<Connection>;}
+export struct H2ServerStream{private owner:Shared<Connection>;private stream:Shared<Stream>;}
+export type H2ServerHandler=fn(H2ServerRequest,H2ServerStream):Future<Result<null,string>>;
+fn notify(owner:&Shared<Connection>){const signal=write(owner,value=>replace(value.wake,deferred<null>()));signal.resolve(null);}
+fn notifyStream(stream:&Shared<Stream>){const signal=write(stream,value=>replace(value.wake,deferred<null>()));signal.resolve(null);}
+fn milliseconds(deadline:u64):Result<int,string>{const now=monotonicNanos();if deadline<=now||deadline-now>u64(86400000000000){return Err("invalid HTTP2 stream deadline");}return Ok(int((deadline-now+u64(999999))/u64(1000000)));}
+fn ioDeadline(owner:&Shared<Connection>):Result<u64,string>{const now=monotonicNanos();const duration=read(owner,value=>value.limits.ioTimeoutNanos);if duration>u64(18446744073709551615)-now{return Err("HTTP2 connection clock exhausted");}return Ok(now+duration);}
+async fn wait(signal:Future<null>,deadline:u64):Result<null,string>{const timeout=milliseconds(deadline)?;match (await ownFuture(withTimeout(signal.map(_=>null),timeout)))?{TimeoutResult.Ready(_)=>{return Ok(null);},TimeoutResult.TimedOut=>{return Err("HTTP2 stream deadline expired");},TimeoutResult.Cancelled=>{return Err("HTTP2 stream waiter cancelled");}}}
+fn valid(limits:&H2ServerLimits):bool=>limits.maxStreams>=1&&limits.maxStreams<=256&&limits.maxStreamEvents>=1&&limits.maxStreamEvents<=4096&&limits.maxBufferedBytes>=65535&&limits.maxBufferedBytes<=16777216&&limits.maxStreamBytes>=1&&limits.maxStreamBytes<=limits.maxBufferedBytes&&limits.maxHeaders>=1&&limits.maxHeaders<=128&&limits.maxHeaderBytes>=128&&limits.maxHeaderBytes<=65536&&limits.maxWriteBytes>=1&&limits.maxWriteBytes<=1048576&&limits.maxQueuedOutputBytes>=limits.maxWriteBytes&&limits.maxQueuedOutputBytes<=1048576&&limits.maxConnectionBytes>0&&limits.ioTimeoutNanos>0&&limits.ioTimeoutNanos<=u64(86400000000000);
+export fn newH2ServerConnection(tls:H2TlsConnection,limits:H2ServerLimits):Result<H2ServerConnection,string>{
+ if !valid(&limits)||tls.info().role!=StreamRole.Server{tls.close();return Err("invalid HTTP2 server limits or transport role");}const driver=tls.driver();const session=match driver.withSession<H2NativeSession>(value=>Ok(clone<H2NativeSession>(value))){Ok(value)=>value,Err(error)=>{tls.close();return Err(error);}};
+ const terminal=deferred<null>();match tls.onClosed(()=>{terminal.resolve(null);}){Ok(_)=>{},Err(error)=>{tls.close();return Err(error);}}
+ return Ok(new H2ServerConnection{owner:share(new Connection{tls:clone(tls),driver:driver,session:session,info:tls.info(),limits:limits,group:TaskGroup.make(),streams:Map<int,Shared<Stream>>.make(),refused:Map<int,bool>.make(),closed:false,draining:false,running:false,buffered:0,outgoing:0,epoch:0,flushed:0,flush:null,pending:null,wake:deferred<null>(),drained:terminal.future(),stats:new H2ServerStats{}})});
+}
+fn close(owner:&Shared<Connection>):bool{
+ const changed=write(owner,value=>{if value.closed{return false;}value.closed=true;return true;});if !changed{return false;}
+ const driver=read(owner,value=>clone(value.driver));driver.close();const group=read(owner,value=>clone(value.group));group.cancel();
+ const streams:Shared<Stream>[]=read(owner,value=>value.streams.values());let i=0;while i<streams.length{const stream=clone<Shared<Stream>>(streams[i]);const tasks=read(stream,(value:&Stream)=>clone(value.tasks));tasks.cancel();notifyStream(&stream);i+=1;}notify(owner);return true;
+}
+export fn H2ServerConnection.close(self:&Self):bool=>close(self.owner);
+export fn H2ServerConnection.info(self:&Self):ByteStreamInfo=>read(self.owner,value=>clone(value.info));
+export fn H2ServerConnection.stats(self:&Self):H2ServerStats=>read(self.owner,value=>clone(value.stats));
+// Snapshot for tracing/admission diagnostics, including submitted controls and
+// flow-controlled application writes. Completion is still awaited via serve().
+export fn H2ServerConnection.outputPending(self:&Self):bool=>read(self.owner,value=>value.epoch>value.flushed||value.outgoing!=0);
+fn epoch(owner:&Shared<Connection>):Result<u64,string>{const token=write(owner,(value:&mut Connection):u64=>{if value.closed||value.epoch==u64(18446744073709551615){return 0;}value.epoch+=1;return value.epoch;});if token==0{return Err("HTTP2 output owner is closed or exhausted");}notify(owner);return Ok(token);}
+async fn flushLoop(owner:Shared<Connection>):Result<null,string>{
+ while true{const wanted=read(owner,value=>value.epoch);const driver=read(owner,value=>clone(value.driver));(await ownFuture(driver.flush(ioDeadline(&owner)?)))?;write(owner,value=>{if wanted>value.flushed{value.flushed=wanted;}});notify(&owner);if read(owner,value=>value.epoch==wanted){return Ok(null);}}
+}
+fn flush(owner:&Shared<Connection>):Result<u64,string>{
+ const token=epoch(owner)?;const existing=read(owner,value=>value.flush!=null);if !existing{const group=read(owner,value=>clone(value.group));const held=clone<Shared<Connection>>(owner);const pending=group.run(()=>flushLoop(clone(held)));write(owner,value=>{value.flush=clone(pending);});
+  match pending.task(){task:Task=>{task.onFinish(()=>{write(held,value=>{value.flush=null;});match pending.poll(){Poll.Ready(result)=>{match result{Ok(_)=>{},Err(_)=>{close(&held);}}},_=>{close(&held);}}notify(&held);});},null=>{close(owner);}}
+ }return Ok(token);
+}
+async fn flushed(owner:Shared<Connection>,token:u64,deadline:u64):Result<null,string>{while true{const signal=read(owner,value=>value.wake.future());if read(owner,value=>value.flushed>=token){return Ok(null);}if read(owner,value=>value.closed){return Err("HTTP2 connection closed during output");}(await ownFuture(wait(signal,deadline)))?;}}
+fn credit(owner:&Shared<Connection>,id:int,count:int):Result<null,string>{if count==0{return Ok(null);}if read(owner,value=>value.session.isClosed()){return Ok(null);}const driver=read(owner,value=>clone(value.driver));driver.withSession<null>(session=>session.acknowledgeStream(id,count))?;flush(owner)?;return Ok(null);}
+fn removeBytes(owner:&Shared<Connection>,count:int){write(owner,value=>{value.buffered-=count;if value.buffered<0{panic("HTTP2 incoming accounting underflow");}value.stats.acknowledgedBytes+=u64(count);});notify(owner);}
+export fn H2ServerStream.id(self:&Self):int=>read(self.stream,value=>value.id);
+export fn H2ServerStream.info(self:&Self):ByteStreamInfo=>read(self.owner,value=>clone(value.info));
+export fn H2ServerStream.acknowledge(self:&Self,count:int):Result<null,string>{
+ const owed=write(self.stream,(value:&mut Stream):Result<int,string>=>{if count<0||count>value.appUnacked{return Err("HTTP2 stream acknowledgement exceeds delivered DATA");}value.appUnacked-=count;let native=count;if native>value.nativeOwed{native=value.nativeOwed;}value.nativeOwed-=native;return Ok(native);})?;credit(self.owner,self.id(),owed)?;removeBytes(self.owner,count);return Ok(null);
+}
+fn discard(handle:&H2ServerStream,dropApp:bool):Result<null,string>{
+ const counts=write(handle.stream,value=>{const queued=value.queued;let total=queued;if dropApp{total+=value.appUnacked;value.appUnacked=0;}value.queued=0;value.input=[];const native=value.nativeOwed;value.nativeOwed=0;return [total,native];});credit(handle.owner,handle.id(),counts[1])?;removeBytes(handle.owner,counts[0]);notifyStream(handle.stream);return Ok(null);
+}
+export fn H2ServerStream.discard(self:&Self):Result<null,string>=>discard(self,true);
+export fn H2ServerStream.reset(self:&Self,code:u32):bool{
+ const changed=write(self.stream,value=>{if value.resetCode!=null{return false;}value.resetCode=code;if value.handler==null{value.handlerDone=true;}return true;});if !changed{return false;}
+ match discard(self,false){Ok(_)=>{},Err(_)=>{close(self.owner);}}const tasks=read(self.stream,value=>clone(value.tasks));tasks.cancel();
+ if !read(self.owner,value=>value.session.isClosed()){const driver=read(self.owner,value=>clone(value.driver));const id=self.id();match driver.withSession<null>(session=>session.resetStream(id,code)){Ok(_)=>{match flush(self.owner){Ok(token)=>{write(self.stream,value=>{value.outputEpoch=token;});},Err(_)=>{close(self.owner);}}},Err(_)=>{close(self.owner);}}}
+ write(self.owner,value=>{value.stats.reset+=1;});notifyStream(self.stream);notify(self.owner);return true;
+}
+async fn next(handle:H2ServerStream,deadline:u64):Result<H2ServerInput,string>{
+ milliseconds(deadline)?;const claimed=write(handle.stream,value=>{if value.reading{return false;}value.reading=true;return true;});if !claimed{return Err("HTTP2 stream already has an input reader");}defer{write(handle.stream,value=>{value.reading=false;});}
+ while true{const signal=read(handle.stream,value=>value.wake.future());milliseconds(deadline)?;
+  const item=write(handle.stream,(value:&mut Stream):H2ServerInput|null=>{if value.input.length==0{return null;}const item=value.input.shift();match &item{event:H2ServerInput=>{match &event{H2ServerInput.Data(bytes)=>{value.queued-=bytes.length;value.appUnacked+=bytes.length;},_=>{}}},null=>{}}return item;});
+  match item{event:H2ServerInput=>{return Ok(event);},null=>{}}const reset=read(handle.stream,value=>value.resetCode);match reset{code:u32=>{return Ok(H2ServerInput.Reset(code));},null=>{}}
+  if read(handle.stream,value=>value.remoteEnd){return Ok(H2ServerInput.End);}if read(handle.owner,value=>value.closed){return Err("HTTP2 transport ended before request completion");}
+  (await ownFuture(wait(signal,deadline)))?;
+ }
+}
+export fn H2ServerStream.next(self:&Self,deadlineNanos:u64):Future<Result<H2ServerInput,string>>=>next(clone<H2ServerStream>(self),deadlineNanos);
+struct Output{mode:int;headers:H2NativeHeader[];bytes:u8[];end:bool;}
+fn emptyOutput():Output=>new Output{mode:0,headers:[],bytes:[],end:false};
+async fn output(handle:H2ServerStream,operation:Output):Result<null,string>{
+ if read(handle.stream,value=>value.resetCode!=null){return Err("HTTP2 stream reset before output");}const driver=read(handle.owner,value=>clone(value.driver));const deadline=ioDeadline(handle.owner)?;const id=handle.id();
+ if operation.mode==1{driver.withSession<null>(session=>session.response(id,&operation.headers,operation.end))?;}
+ else{(await ownFuture(driver.waitDataRetired(id,deadline)))?;if operation.mode==2{driver.withSession<null>(session=>session.sendData(id,&operation.bytes,operation.end))?;}else{driver.withSession<null>(session=>session.trailers(id,&operation.headers))?;}}
+ let token=flush(handle.owner)?;write(handle.stream,value=>{value.outputEpoch=token;});(await ownFuture(flushed(clone(handle.owner),token,deadline)))?;
+ if operation.mode==2{(await ownFuture(driver.waitDataSourceRetired(id,deadline)))?;if read(handle.stream,value=>value.resetCode!=null){return Err("HTTP2 stream reset during DATA output");}token=flush(handle.owner)?;write(handle.stream,value=>{value.outputEpoch=token;});(await ownFuture(flushed(clone(handle.owner),token,deadline)))?;}return Ok(null);
+}
+async fn outputProxy(handle:H2ServerStream,physical:Future<Result<null,string>>,complete:Shared<bool>,deadline:u64):Result<null,string>{
+ match (await ownFuture(withTimeout(physical.map(value=>clone<Result<null,string>>(value)),milliseconds(deadline)?)))?{TimeoutResult.Ready(result)=>{result?;write(complete,value=>{value=true;});return Ok(null);},TimeoutResult.TimedOut=>{return Err("HTTP2 stream output deadline expired");},TimeoutResult.Cancelled=>{return Err("HTTP2 stream output waiter cancelled");}}
+}
+fn tokenByte(value:u8):bool=>value>=u8(97)&&value<=u8(122)||value>=u8(48)&&value<=u8(57)||value==u8(33)||value==u8(35)||value==u8(36)||value==u8(37)||value==u8(38)||value==u8(39)||value==u8(42)||value==u8(43)||value==u8(45)||value==u8(46)||value==u8(94)||value==u8(95)||value==u8(96)||value==u8(124)||value==u8(126);
+fn outputSize(operation:&Output,limits:&H2ServerLimits):Result<int,string>{
+ if operation.mode<1||operation.mode>3||operation.bytes.length>limits.maxWriteBytes||operation.headers.length>limits.maxHeaders{return Err("HTTP2 stream output exceeds its bounded profile");}
+ let headerBytes=0;let status=false;let i=0;while i<operation.headers.length{const h=&operation.headers[i];
+  if h.name.length==0||h.name.length>1024||h.value.length>16384{return Err("HTTP2 response header length exceeds its bounded profile");}
+  const count=h.name.length+h.value.length;if count>limits.maxHeaderBytes-headerBytes{return Err("HTTP2 response header budget exceeded");}headerBytes+=count;
+  const name=fromUtf8(h.name)?;if name==":status"{if operation.mode!=1||status||i!=0||h.value.length!=3||h.value[0]<u8(50)||h.value[0]>u8(53)||h.value[1]<u8(48)||h.value[1]>u8(57)||h.value[2]<u8(48)||h.value[2]>u8(57){return Err("invalid HTTP2 response status");}status=true;}
+  else{let j=0;while j<h.name.length{if !tokenByte(h.name[j]){return Err("HTTP2 response header name must be a lowercase token");}j+=1;}
+   if name=="connection"||name=="keep-alive"||name=="proxy-connection"||name=="transfer-encoding"||name=="upgrade"||name=="content-length"{return Err("HTTP2 response contains a transport-owned header");}}
+  let j=0;while j<h.value.length{const b=h.value[j];if b==u8(127)||b<u8(32)&&b!=u8(9){return Err("HTTP2 response header contains control bytes");}j+=1;}i+=1;
+ }if operation.mode==1&&!status{return Err("HTTP2 response requires exactly one leading status");}return Ok(headerBytes+operation.bytes.length);
+}
+fn startOutput(handle:&H2ServerStream,operation:Output,deadline:u64):Future<Result<null,string>>{
+ match milliseconds(deadline){Ok(_)=>{},Err(error)=>{return Future<Result<null,string>>.ready(Err(error));}}
+ const limits=read(handle.owner,value=>clone(value.limits));const size=match outputSize(&operation,&limits){Ok(value)=>value,Err(error)=>{return Future<Result<null,string>>.ready(Err(error));}};
+ const reserved=write(handle.owner,value=>{if value.closed||size>value.limits.maxQueuedOutputBytes-value.outgoing{return false;}value.outgoing+=size;return true;});if !reserved{return Future<Result<null,string>>.ready(Err("HTTP2 queued output budget exceeded"));}
+ const accepted=write(handle.stream,value=>{if value.writing||value.resetCode!=null||value.handlerDone||value.localEnd||operation.mode==1&&value.responseStarted||operation.mode!=1&&!value.responseStarted{return false;}value.writing=true;if operation.mode==1{value.responseStarted=true;}if operation.end||operation.mode==3{value.localEnd=true;}return true;});
+ if !accepted{write(handle.owner,value=>{value.outgoing-=size;});return Future<Result<null,string>>.ready(Err("HTTP2 stream output is closed, busy or out of order"));}
+ const group=read(handle.owner,value=>clone(value.group));const slot=share(operation);const held=clone<H2ServerStream>(handle);const physical=group.run(()=>output(clone(held),write(slot,value=>replace(value,emptyOutput()))));
+ match physical.task(){task:Task=>{task.onFinish(()=>{write(held.stream,value=>{value.writing=false;});write(held.owner,value=>{value.outgoing-=size;});notify(held.owner);});},null=>{close(handle.owner);}}
+ const complete=share(false);const pending=outputProxy(clone<H2ServerStream>(handle),physical,clone(complete),deadline);const observer=clone<H2ServerStream>(handle);match pending.task(){task:Task=>{task.onFinish(()=>{if !read(complete,value=>value){observer.reset(8);}});},null=>{observer.reset(8);}}return pending;
+}
+export fn H2ServerStream.response(self:&Self,headers:H2NativeHeader[],endStream:bool,deadlineNanos:u64):Future<Result<null,string>>=>startOutput(self,new Output{mode:1,headers:headers,bytes:[],end:endStream},deadlineNanos);
+export fn H2ServerStream.write(self:&Self,bytes:u8[],endStream:bool,deadlineNanos:u64):Future<Result<null,string>>=>startOutput(self,new Output{mode:2,headers:[],bytes:bytes,end:endStream},deadlineNanos);
+export fn H2ServerStream.trailers(self:&Self,headers:H2NativeHeader[],deadlineNanos:u64):Future<Result<null,string>>=>startOutput(self,new Output{mode:3,headers:headers,bytes:[],end:true},deadlineNanos);
+fn stream(owner:&Shared<Connection>,id:int):Shared<Stream>|null=>read(owner,value=>value.streams.get(id));
+fn makeStream(id:int):Shared<Stream>=>share(new Stream{id:id,headers:[],headerBytes:0,headerDone:false,block:[],blockBytes:0,input:[],queued:0,appUnacked:0,nativeOwed:0,remoteEnd:false,localEnd:false,nativeClosed:false,resetCode:null,responseStarted:false,reading:false,writing:false,handlerDone:false,handler:null,tasks:TaskGroup.make(),wake:deferred<null>(),outputEpoch:0});
+fn push(stream:&Shared<Stream>,item:H2ServerInput){write(stream,value=>{value.input.push(clone<H2ServerInput>(item));});notifyStream(stream);}
+fn drain(owner:&Shared<Connection>):bool{
+ const changed=write(owner,value=>{if value.closed||value.draining{return false;}value.draining=true;return true;});if !changed{return false;}const driver=read(owner,value=>clone(value.driver));match driver.withSession<null>(session=>session.drain()){Ok(_)=>{match flush(owner){Ok(_)=>{},Err(_)=>{close(owner);}}},Err(_)=>{close(owner);}}notify(owner);return true;
+}
+export fn H2ServerConnection.drain(self:&Self):bool=>drain(self.owner);
+fn refused(owner:&Shared<Connection>,id:int):Result<null,string>{
+ const admission=write(owner,value=>{if value.refused.has(id){return 0;}if value.refused.size()>=value.limits.maxStreams*2{return -1;}value.refused.set(id,true);value.stats.refused+=1;return 1;});if admission<0{return Err("HTTP2 rejected stream budget exceeded");}if admission==0{return Ok(null);}
+ const driver=read(owner,value=>clone(value.driver));driver.withSession<null>(session=>session.resetStream(id,7))?;flush(owner)?;drain(owner);return Ok(null);
+}
+fn headerStream(owner:&Shared<Connection>,id:int):Result<Shared<Stream>|null,string>{
+ match stream(owner,id){value:Shared<Stream>=>{return Ok(value);},null=>{}}
+ if id<=0||id%2!=1{return Err("HTTP2 server received an invalid peer stream");}
+ const admit=read(owner,value=>!value.closed&&!value.draining&&value.streams.size()<value.limits.maxStreams);if !admit{refused(owner,id)?;return Ok(null);}const created=makeStream(id);write(owner,value=>{value.streams.set(id,clone(created));});return Ok(created);
+}
+fn done(handle:&H2ServerStream,pending:&Future<Result<null,string>>){
+ const failed=match pending.poll(){Poll.Ready(result)=>match result{Ok(_)=>false,Err(_)=>true},_=>true};
+ write(handle.stream,value=>{value.handlerDone=true;value.handler=null;});write(handle.owner,value=>{if failed{value.stats.failed+=1;}else{value.stats.completed+=1;}});
+ const preserve=read(handle.owner,value=>value.closed)&&read(handle.stream,value=>value.remoteEnd);
+ if !preserve{match discard(handle,true){Ok(_)=>{},Err(_)=>{close(handle.owner);}}if failed||!read(handle.stream,value=>value.localEnd&&value.remoteEnd){handle.reset(8);}}
+ const tasks=read(handle.stream,value=>clone(value.tasks));tasks.cancel();notify(handle.owner);notifyStream(handle.stream);
+}
+fn startHandler(owner:&Shared<Connection>,stream:&Shared<Stream>,handler:&H2ServerHandler):Result<null,string>{
+ const info=read(owner,current=>clone(current.info));const request=read(stream,value=>new H2ServerRequest{streamId:value.id,headers:clone(value.headers),endStream:value.remoteEnd,transport:clone(info)});
+ const handle=new H2ServerStream{owner:clone<Shared<Connection>>(owner),stream:clone<Shared<Stream>>(stream)};const tasks=read(stream,value=>clone(value.tasks));
+ const callback=clone<H2ServerHandler>(handler);const pending=tasks.run(()=>callback(clone(request),clone(handle)));write(stream,value=>{value.handler=clone(pending);});write(owner,value=>{value.stats.started+=1;});
+ match pending.task(){task:Task=>{task.onFinish(()=>{done(&handle,&pending);});},null=>{done(&handle,&pending);}}return Ok(null);
+}
+fn process(owner:&Shared<Connection>,event:H2NativeEvent,handler:&H2ServerHandler):Result<null,string>{
+ const limits=read(owner,value=>clone(value.limits));
+ match event{
+  H2NativeEvent.Header(item)=>{
+   const target=match headerStream(owner,item.streamId)?{value:Shared<Stream>=>value,null=>{return Ok(null);}};
+   const bytes=item.name.length+item.value.length;const initial=read(target,value=>!value.headerDone);const admitted=write(target,value=>{
+    if value.resetCode!=null{return false;}if initial{if value.headers.length>=limits.maxHeaders||bytes>limits.maxHeaderBytes-value.headerBytes{return false;}value.headerBytes+=bytes;value.headers.push(new H2NativeHeader{name:clone(item.name),value:clone(item.value)});}
+    else{if value.block.length>=limits.maxHeaders||bytes>limits.maxHeaderBytes-value.blockBytes{return false;}value.blockBytes+=bytes;value.block.push(new H2NativeHeader{name:clone(item.name),value:clone(item.value)});}return true;
+   });if !admitted{new H2ServerStream{owner:clone<Shared<Connection>>(owner),stream:target}.reset(11);}return Ok(null);
+  },H2NativeEvent.HeadersComplete(item)=>{
+   const target=match stream(owner,item.streamId){value:Shared<Stream>=>value,null=>{return Ok(null);}};if read(target,value=>value.resetCode!=null){return Ok(null);}
+   const initial=write(target,value=>{if value.headerDone{return false;}value.headerDone=true;value.remoteEnd=item.endStream;return true;});
+   if initial{if item.endStream{push(&target,H2ServerInput.End);}startHandler(owner,&target,handler)?;}
+   else{if !item.endStream{return Err("HTTP2 request trailers do not terminate input");}const trailers=write(target,value=>{value.remoteEnd=true;value.blockBytes=0;return replace(value.block,[]);});push(&target,H2ServerInput.Trailers(trailers));push(&target,H2ServerInput.End);}return Ok(null);
+  },H2NativeEvent.Data(item)=>{
+   const count=item.bytes.length;const within=write(owner,value=>{if u64(count)>value.limits.maxConnectionBytes-value.stats.receivedBytes{return false;}value.stats.receivedBytes+=u64(count);return true;});if !within{return Err("HTTP2 connection DATA budget exceeded");}
+   const target=match stream(owner,item.streamId){value:Shared<Stream>=>value,null=>{const driver=read(owner,value=>clone(value.driver));driver.withSession<null>(session=>session.acknowledge(item.streamId,count))?;flush(owner)?;return Ok(null);}};
+   const accepted=read(target,value=>value.headerDone&&!value.remoteEnd&&value.resetCode==null&&!value.handlerDone&&value.input.length<limits.maxStreamEvents&&count<=limits.maxStreamBytes-value.queued-value.appUnacked)&&read(owner,value=>count<=value.limits.maxBufferedBytes-value.buffered);
+   if !accepted{const driver=read(owner,value=>clone(value.driver));driver.withSession<null>(session=>session.acknowledge(item.streamId,count))?;new H2ServerStream{owner:clone<Shared<Connection>>(owner),stream:target}.reset(11);return Ok(null);}
+   write(target,value=>{value.queued+=count;value.nativeOwed+=count;value.input.push(H2ServerInput.Data(clone<u8[]>(item.bytes)));});write(owner,value=>{value.buffered+=count;if value.buffered>value.stats.peakBufferedBytes{value.stats.peakBufferedBytes=value.buffered;}});
+   const driver=read(owner,value=>clone(value.driver));driver.withSession<null>(session=>session.acknowledgeConnection(count))?;flush(owner)?;notifyStream(&target);return Ok(null);
+  },H2NativeEvent.EndStream(id)=>{match stream(owner,id){target:Shared<Stream>=>{const first=write(target,value=>{if value.remoteEnd{return false;}value.remoteEnd=true;return true;});if first{push(&target,H2ServerInput.End);}},null=>{}}return Ok(null);},
+  H2NativeEvent.Reset(status)=>{match stream(owner,status.streamId){target:Shared<Stream>=>{new H2ServerStream{owner:clone<Shared<Connection>>(owner),stream:target}.reset(status.code);},null=>{}}return Ok(null);},
+  H2NativeEvent.StreamClosed(status)=>{match stream(owner,status.streamId){target:Shared<Stream>=>{write(target,value=>{value.nativeClosed=true;});if status.code!=0{new H2ServerStream{owner:clone<Shared<Connection>>(owner),stream:clone(target)}.reset(status.code);}notifyStream(&target);},null=>{}}notify(owner);return Ok(null);},
+  H2NativeEvent.GoAway(_)=>{drain(owner);return Ok(null);}
+ }
+}
+fn retire(owner:&Shared<Connection>){
+ const completed=read(owner,value=>value.flushed);const entries=read(owner,value=>value.streams.entries());let i=0;while i<entries.length{const entry=clone(entries[i]);const ready=read(entry.value,value=>value.handlerDone&&value.nativeClosed&&!value.writing&&value.outputEpoch<=completed&&value.queued==0&&value.appUnacked==0);if ready{write(owner,value=>{value.streams.remove(entry.key);});}i+=1;}
+}
+async fn finish(owner:Shared<Connection>):Result<H2ServerStats,string>{close(&owner);const terminal=read(owner,value=>clone(value.drained));(await ownFuture(wait(terminal,ioDeadline(&owner)?)))?;return Ok(read(owner,value=>clone(value.stats)));}
+async fn serve(owner:Shared<Connection>,handler:H2ServerHandler):Result<H2ServerStats,string>{
+ defer{close(&owner);}
+ while true{
+  retire(&owner);if read(owner,value=>value.closed){return await ownFuture(finish(clone(owner)));}
+  if read(owner,value=>value.draining&&value.streams.size()==0){
+   // drain() already submitted GOAWAY and started its epoch. All subsequent
+   // stream/control submissions also advance epoch. Await that actual work;
+   // inventing another empty flush races a peer closing after its last reply.
+   const token=read(owner,value=>value.epoch);
+   match await ownFuture(flushed(clone(owner),token,ioDeadline(&owner)?)){
+    Ok(_)=>{},Err(error)=>{(await ownFuture(finish(clone(owner))))?;return Err(error);}
+   }
+   return await ownFuture(finish(clone(owner)));
+  }
+  const signal=read(owner,value=>value.wake.future());let pending=read(owner,value=>clone(value.pending));if pending==null{const driver=read(owner,value=>clone(value.driver));const group=read(owner,value=>clone(value.group));const deadline=ioDeadline(&owner)?;const created=group.run(()=>driver.nextEvent(deadline));write(owner,value=>{value.pending=clone(created);});pending=created;}
+  const original=match pending{value:Future<Result<H2NativeEvent,string>>=>value,null=>{return Err("HTTP2 event reader not created");}};
+  const choice=await ownFuture(select2(original.map(value=>clone<Result<H2NativeEvent,string>>(value)),signal.map(_=>null)));
+  match choice{SelectResult.Second(_)=>{continue;},SelectResult.BothCancelled=>{close(&owner);return Err("HTTP2 connection event owner cancelled");},SelectResult.First(result)=>{
+   write(owner,value=>{value.pending=null;});match result{Ok(event)=>{process(&owner,event,&handler)?;},Err(_)=>{close(&owner);return await ownFuture(finish(clone(owner)));}}
+  }}
+ }
+}
+export fn H2ServerConnection.serve(self:&Self,handler:H2ServerHandler):Future<Result<H2ServerStats,string>>{const owner=clone(self.owner);const claimed=write(owner,value=>{if value.running||value.closed{return false;}value.running=true;return true;});if !claimed{return Future<Result<H2ServerStats,string>>.ready(Err("HTTP2 server already running or closed"));}const pending=serve(clone(owner),handler);match pending.task(){task:Task=>{task.onFinish(()=>{close(&owner);});},null=>{close(&owner);}}return pending;}
+}

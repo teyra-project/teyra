@@ -3,6 +3,8 @@
 // Android owns the activity/library. No Veyra closure or JNI environment is
 // stored in native state.
 import {clone,share,read,write} from "std/memory";
+import {Context,ExecutionContext,canSuspend,captureContext} from "std/context";
+import {Scope,createScope,scoped} from "std/reactivity";
 import {Pointer, fromAddress, nullPointer, utf8, free} from "std/ffi";
 import {addressOf,loadU64, storeU64, loadI32, storeI32, loadU8, storeU8, offset, allocate, release, fill, staticStorage, atomicAddAligned, atomicCompareExchangeAligned, atomicStoreAligned} from "std/raw";
 import {toString} from "std/text";
@@ -14,12 +16,15 @@ import {AndroidFocusState,AndroidFocusEvent,transitionAndroidFocus,androidFocusD
 import {Event} from "std/ui";
 import {Router,RouterOptions,route,router} from "std/router";
 import {StackNavigator,StackOptions,Tab,TabsOptions,TabsNavigator,bottomTabsNavigator,stackNavigator} from "std/ui/router";
-import {Future,Poll,runReady} from "std/tasks";
+import {Future,Poll,TaskGroup,runReady} from "std/tasks";
 import {AndroidBackRootPolicy,AndroidBackAction,androidNavigationSavedStateMaxBytes,encodeAndroidNavigationSnapshot,decodeAndroidNavigationSnapshot,openAndroidBackSession,androidBackSessionAction,androidBackSessionTabs,closeAndroidBackSession} from "std/mobile_android_navigation";
-import {staticIntField, Activity, BiometricCallback, SystemBackCallback, withActivity, currentActivity} from "native/android/JNI";
+import {staticIntField, Activity, BiometricCallback, SystemBackCallback, JNIHost, withActivity, currentActivity, withJNIHost} from "native/android/JNI";
 import {StrongBiometricAvailability} from "native/common/biometric_state";
 import {BiometricCallbackKind,BiometricCallbackEvent,BiometricCallbackReducer,BiometricCallbackOffer} from "native/common/biometric_callback_lifecycle";
 import {SystemBackMailboxState,SystemBackOffer} from "../common/system_back_state";
+import {AndroidActivityDispatch,makeAndroidActivityDispatch} from "./activity_dispatch";
+import {isAndroidComponentMainThread,pinAndroidComponentImage} from "./component_owner";
+import {javaSame} from "./jni_calls";
 import {withEnvironment} from "native/android/Runtime";
 import {Version} from "native/android/os";
 import {android_looper_for_thread as _looperForThread,android_looper_add_fd as _looperAddFd,android_looper_remove_fd as _looperRemoveFd,android_event_fd as _eventFd,android_read as _read,android_write as _write,android_close_fd as _closeFd,android_errno_pointer as _errno} from "native/android/NDK";
@@ -89,7 +94,7 @@ const _jniExceptionClearSlot: i64 = 17;
 const _jniVersion16: int = 65542;
 const _jniCallbackLocalCapacity: int = 16;
 
-const _libraryName = "libveyra_mob01_host.so";
+let _libraryName:string = "libveyra_mob01_host.so";
 const _tag = "VeyraMob01";
 const _onStartOffset: i64 = 0;
 const _onResumeOffset: i64 = 8;
@@ -169,7 +174,8 @@ const _biometricMailboxCapacity:u64=32;
 const _biometricMailboxEntrySize:u64=32;
 const _systemBackPendingOffset:i64=1152;
 const _systemBackEnabledOffset:i64=1160;
-const _biometricMailboxBytes:u64=1168;
+const _activityOwnerClosingOffset:i64=1168;
+const _biometricMailboxBytes:u64=1176;
 const _biometricMailboxEventFdFlags:int=0x80800;
 const _biometricMailboxLooperIdent:int=73;
 const _biometricEventAttemptFailed:int=1;
@@ -791,6 +797,10 @@ fn _checkActivityScopeCleared<R>(result:Result<R,string>):Result<R,string> {
     }
 }
 
+// This frame exists only inside the synchronous NativeActivity JNI scope.
+struct _ActivityJniFrame { activity:u64; environment:u64; object:u64; }
+const _activityJniFrame = Context<_ActivityJniFrame>.typedSync();
+
 unsafe fn _withActivityJni<R>(activity: Pointer, body: &fn():R): Result<R,string> {
     if activity.isNull() {
         return Err("null NativeActivity callback pointer");
@@ -849,8 +859,11 @@ unsafe fn _withActivityJni<R>(activity: Pointer, body: &fn():R): Result<R,string
 
     const environment = fromAddress(currentEnvironmentAddress);
     const activityObject = fromAddress(activityClassAddress);
+    const frame = new _ActivityJniFrame {
+        activity:activity.address(), environment:currentEnvironmentAddress, object:activityClassAddress
+    };
     match unsafe withEnvironment(&environment, ()=>{
-        const scoped = unsafe withActivity(&activityObject, (_borrowed: &Activity)=>body());
+        const scoped = unsafe withActivity(&activityObject, (_borrowed: &Activity)=>_activityJniFrame.with(clone(frame),body));
         return _checkActivityScopeCleared(scoped);
     }) {
         Ok(inner) => {
@@ -861,6 +874,237 @@ unsafe fn _withActivityJni<R>(activity: Pointer, body: &fn():R): Result<R,string
         },
         Err(error) => { return Err(error); },
     }
+}
+
+// An Activity owner retains identity only. Each operation rechecks its token
+// and generation against the live mailbox before borrowing the NDK Activity.
+export struct AndroidActivityOwner { private token:u64; private generation:u64; }
+export struct AndroidActivityOwnerIdentity { hostToken:u64; generation:u64; }
+struct _ActivityBinding { activity:u64; token:u64; generation:u64; closing:bool; }
+
+unsafe fn _liveActivityBinding():Result<_ActivityBinding,string> {
+    if !isAndroidComponentMainThread(){return Err("NativeActivity owner requires process main");}
+    const mailbox = _existingBiometricMailbox();
+    if mailbox.isNull(){return Err("NativeActivity owner is unavailable");}
+    _lockBiometricMailbox(&mailbox);
+    defer {_unlockBiometricMailbox(&mailbox);}
+    if loadU64(offset(&mailbox,_biometricMailboxAccepting))==0{
+        return Err("NativeActivity owner is unavailable");
+    }
+    return Ok(new _ActivityBinding {
+        activity:loadU64(offset(&mailbox,_biometricMailboxActivity)),
+        token:loadU64(offset(&mailbox,_biometricMailboxToken)),
+        generation:loadU64(offset(&mailbox,_biometricMailboxGeneration)),
+        closing:loadU64(offset(&mailbox,_activityOwnerClosingOffset))!=0
+    });
+}
+
+unsafe fn _activityBinding(owner:&AndroidActivityOwner,allowClosing:bool):Result<_ActivityBinding,string> {
+    const binding = _liveActivityBinding()?;
+    if binding.activity==0||binding.token!=owner.token||binding.generation!=owner.generation||binding.closing&&!allowClosing{
+        return Err("NativeActivity owner is stale or closing");
+    }
+    return Ok(binding);
+}
+
+export fn liveNativeActivityOwner():Result<AndroidActivityOwner,string> {
+    const binding = unsafe _liveActivityBinding()?;
+    if binding.activity==0||binding.closing{return Err("NativeActivity owner is closing");}
+    return Ok(new AndroidActivityOwner { token:binding.token, generation:binding.generation });
+}
+
+export fn AndroidActivityOwner.identity(self:&Self):Result<AndroidActivityOwnerIdentity,string> {
+    const binding = unsafe _activityBinding(self,false)?;
+    return Ok(new AndroidActivityOwnerIdentity { hostToken:binding.token, generation:binding.generation });
+}
+
+unsafe fn _callActivityFrame<R>(activity:u64,body:&fn(&Pointer,&Pointer):R):Result<R,string> {
+    match _activityJniFrame.get(){
+        frame:_ActivityJniFrame=>{
+            if frame.activity!=activity{return Err("NativeActivity owner does not match the current JNI frame");}
+            return Ok(body(fromAddress(frame.environment),fromAddress(frame.object)));
+        },
+        null=>{return Err("NativeActivity JNI frame is unavailable");}
+    }
+}
+
+unsafe fn _withOwnedActivityJNI<R>(owner:&AndroidActivityOwner,body:&fn(&Pointer,&Pointer):R,allowClosing:bool):Result<R,string> {
+    const binding = _activityBinding(owner,allowClosing)?;
+    if _activityJniFrame.has(){return _callActivityFrame(binding.activity,body);}
+    return _withActivityJni(fromAddress(binding.activity),()=>unsafe _callActivityFrame(binding.activity,body))?;
+}
+
+export unsafe fn withAndroidActivityOwnerJNI<R>(owner:&AndroidActivityOwner,body:&fn(&Pointer,&Pointer):R):Result<R,string> =>
+    _withOwnedActivityJNI(owner,body,false);
+
+// Closing rejects new work while this scope can still release owned handles.
+export unsafe fn withAndroidActivityOwnerCleanupJNI<R>(owner:&AndroidActivityOwner,body:&fn(&Pointer,&Pointer):R):Result<R,string> =>
+    _withOwnedActivityJNI(owner,body,true);
+
+export fn AndroidActivityOwner.withActivity<R>(self:&Self,body:&fn(&Activity):R):Result<R,string> {
+    return unsafe withAndroidActivityOwnerJNI(self,(_env:&Pointer,_object:&Pointer):Result<R,string>=>{
+        const activity = currentActivity()?;
+        return Ok(body(&activity));
+    })?;
+}
+
+export unsafe fn withAndroidActivityReceiverJNI<R>(owner:&AndroidActivityOwner,environment:&Pointer,receiver:&Pointer,body:&fn(&JNIHost):Result<R,string>):Result<R,string> {
+    if environment.isNull()||receiver.isNull(){return Err("Android receiver requires live JNI arguments");}
+    const incomingEnvironment = environment.address();
+    const incomingObject = receiver.address();
+    return withAndroidActivityOwnerJNI(owner,(fresh:&Pointer,activity:&Pointer):Result<R,string>=>{
+        if fresh.address()!=incomingEnvironment{return Err("Android receiver JNIEnv does not match its owner");}
+        return unsafe withJNIHost((host:&JNIHost):Result<R,string>=>{
+            if !unsafe javaSame(host,activity,fromAddress(incomingObject))?{
+                return Err("Android receiver belongs to another Activity");
+            }
+            return body(host);
+        })?;
+    })?;
+}
+
+fn _noApplicationReady(owner:&AndroidActivityOwner,dispatch:&AndroidActivityDispatch):Result<null,string> => Ok(null);
+fn _noApplicationLifecycle(event:ActivityEvent):Result<null,string> => Ok(null);
+fn _noApplicationClosing(owner:&AndroidActivityOwner):Result<null,string> => Ok(null);
+
+// Application callbacks run on the Activity thread after JNI scopes close.
+export struct AndroidActivityApplication {
+    ready:fn(&AndroidActivityOwner,&AndroidActivityDispatch):Result<null,string> = _noApplicationReady;
+    lifecycle:fn(ActivityEvent):Result<null,string> = _noApplicationLifecycle;
+    closing:fn(&AndroidActivityOwner):Result<null,string> = _noApplicationClosing;
+}
+struct _ActivityApplicationConfig { options:AndroidActivityApplication; creator:ExecutionContext; }
+struct _ActivityApplication {
+    activity:u64; owner:AndroidActivityOwner; dispatch:AndroidActivityDispatch;
+    scope:Scope; tasks:TaskGroup; creator:ExecutionContext;
+}
+let _activityApplicationConfig:_ActivityApplicationConfig|null = null;
+let _activityApplication:_ActivityApplication|null = null;
+let _nativeActivityStarted:bool = false;
+
+fn _applicationBoundary():Result<null,string> {
+    if !unsafe isAndroidComponentMainThread()||!canSuspend(){
+        return Err("NativeActivity application requires a post-JNI main-thread boundary");
+    }
+    return Ok(null);
+}
+
+// The app entry configures its app-owned library before invoking the framework
+// host entry. Recreated Activities reuse that configuration and get new owners.
+export fn configureNativeActivityApplication(library:&string,options:AndroidActivityApplication):Result<null,string> {
+    _applicationBoundary()?;
+    if _nativeActivityStarted||_activityApplicationConfig!=null{
+        return Err("NativeActivity application is already configured or started");
+    }
+    unsafe pinAndroidComponentImage(library)?;
+    _libraryName=library;
+    _activityApplicationConfig=new _ActivityApplicationConfig { options:options, creator:captureContext() };
+    return Ok(null);
+}
+
+unsafe fn _wakeApplication(owner:&AndroidActivityOwner):bool {
+    const binding=match _activityBinding(owner,false){Ok(value)=>value,Err(_)=>{return false;}};
+    const mailbox=_existingBiometricMailbox();
+    _lockBiometricMailbox(&mailbox);
+    defer {_unlockBiometricMailbox(&mailbox);}
+    const fd=loadI32(offset(&mailbox,_biometricMailboxFd));
+    return fd>=0&&loadU64(offset(&mailbox,_biometricMailboxToken))==binding.token&&_wakeBiometricMailbox(&mailbox,fd);
+}
+
+fn _withApplication<R>(instance:&_ActivityApplication,body:&fn():R):R =>
+    instance.creator.run(()=>scoped(instance.scope,()=>instance.tasks.run(body)));
+
+fn _applicationForActivity(activity:u64):_ActivityApplication|null {
+    match _activityApplication{
+        instance:_ActivityApplication=>{if instance.activity==activity{return clone(instance);}},
+        null=>{}
+    }
+    return null;
+}
+
+fn _closeApplication(activity:u64):Result<null,string> {
+    _applicationBoundary()?;
+    match _applicationForActivity(activity){
+        instance:_ActivityApplication=>{
+            _activityApplication=null;
+            const nativeCleanup=_withApplication(instance,():Result<null,string>=>{
+                const closed=instance.dispatch.close();
+                const cleaned=match _activityApplicationConfig{
+                    config:_ActivityApplicationConfig=>config.options.closing(instance.owner),
+                    null=>Ok(null)
+                };
+                instance.tasks.cancel();
+                closed?;
+                return cleaned;
+            });
+            const disposed=instance.scope.dispose();
+            nativeCleanup?;
+            disposed?;
+        },
+        null=>{}
+    }
+    return Ok(null);
+}
+
+fn _readyApplication(activity:u64):Result<null,string> {
+    match _activityApplicationConfig{
+        config:_ActivityApplicationConfig=>{
+            _applicationBoundary()?;
+            if _activityApplication!=null{return Err("NativeActivity application already has a live owner");}
+            const owner=liveNativeActivityOwner()?;
+            const binding=unsafe _activityBinding(owner,false)?;
+            if binding.activity!=activity{return Err("NativeActivity application callback has the wrong owner");}
+            const wakeOwner=clone(owner);
+            const dispatch=makeAndroidActivityDispatch(()=>unsafe _wakeApplication(wakeOwner))?;
+            const tasks=match TaskGroup.makeBounded(256){
+                Ok(value)=>value,
+                Err(_)=>{dispatch.close();return Err("cannot prepare the Activity task group");}
+            };
+            const scope=config.creator.run(()=>createScope());
+            const instance=new _ActivityApplication {
+                activity:activity,owner:owner,dispatch:dispatch,scope:scope,tasks:tasks,creator:clone(config.creator)
+            };
+            _activityApplication=clone(instance);
+            match _withApplication(instance,()=>config.options.ready(instance.owner,instance.dispatch)){
+                Ok(_)=>{},
+                Err(error)=>{_reportApplication(_closeApplication(activity),"cleanup after ready failure");return Err(error);}
+            }
+        },
+        null=>{}
+    }
+    return Ok(null);
+}
+
+fn _deliverApplicationLifecycle(activity:u64,event:ActivityEvent):Result<null,string> {
+    match _applicationForActivity(activity){
+        instance:_ActivityApplication=>{
+            _applicationBoundary()?;
+            match _activityApplicationConfig{
+                config:_ActivityApplicationConfig=>{return _withApplication(instance,()=>config.options.lifecycle(event));},
+                null=>{}
+            }
+        },
+        null=>{}
+    }
+    return Ok(null);
+}
+
+fn _drainApplication(activity:u64):Result<null,string> {
+    match _applicationForActivity(activity){
+        instance:_ActivityApplication=>{
+            _applicationBoundary()?;
+            return _withApplication(instance,():Result<null,string>=>{
+                instance.dispatch.drain()?;
+                runReady(64)?;
+                return Ok(null);
+            });
+        },
+        null=>{return Ok(null);}
+    }
+}
+
+fn _reportApplication(result:Result<null,string>,operation:&string) {
+    match result{Err(error)=>{unsafe _writeLog("ERROR: NativeActivity application "+operation+": "+error);},Ok(_)=>{}}
 }
 
 unsafe fn _runActivityJni(activity: Pointer, body: &fn():void) {
@@ -882,7 +1126,7 @@ unsafe fn _runActivityJniInt(activity: Pointer, body: &fn():int): int {
 unsafe fn _runActivityLifecycleEvent(activity: Pointer, event: ActivityEvent, message: &string, reportSdkVersion: bool) {
     const activityAddress = activity.address();
     match _withActivityJni(activity, ()=>{
-        if reportSdkVersion {
+        if reportSdkVersion && _activityApplicationConfig==null {
             match Version.SDK_INT() {
                 Ok(api) => { _writeLog("jniScope active sdk=" + toString(api)); },
                 Err(error) => { _writeLog("ERROR: JNI Build.VERSION.SDK_INT: " + error); },
@@ -988,6 +1232,7 @@ unsafe fn _runActivityLifecycleEvent(activity: Pointer, event: ActivityEvent, me
             if event==ActivityEvent.Stop{_applyHostFocusEvent(fromAddress(activityAddress),AndroidFocusEvent.Stop,"onStop");}
         },
     }
+    _reportApplication(_deliverApplicationLifecycle(activityAddress,event),message);
 }
 
 unsafe fn _cString(value: &string): Pointer {
@@ -1123,6 +1368,7 @@ unsafe fn _setupBiometricMailbox(activity:Pointer,stateAddress:u64):void {
     storeU64(offset(&mailbox,_biometricMailboxTerminalQueued),u64(0));
     storeU64(offset(&mailbox,_systemBackPendingOffset),u64(0));
     storeU64(offset(&mailbox,_systemBackEnabledOffset),u64(0));
+    storeU64(offset(&mailbox,_activityOwnerClosingOffset),u64(0));
     storeU64(offset(&mailbox,_biometricMailboxAccepting),u64(1));
     _unlockBiometricMailbox(&mailbox);
 
@@ -1217,6 +1463,7 @@ unsafe fn _shutdownBiometricMailboxFields(token:u64,fd:int,looper:Pointer):void 
         storeU64(offset(&mailbox,_biometricMailboxTerminalQueued),u64(0));
         storeU64(offset(&mailbox,_systemBackPendingOffset),u64(0));
         storeU64(offset(&mailbox,_systemBackEnabledOffset),u64(0));
+        storeU64(offset(&mailbox,_activityOwnerClosingOffset),u64(1));
     }
     _unlockBiometricMailbox(&mailbox);
     if !looper.isNull(){
@@ -1939,6 +2186,7 @@ export native fn mob10_on_biometric_mailbox(fd:int,events:int,data:Pointer):int 
         unsafe _deliverSystemBackRequest(activityAddress,token,backGeneration);
         unsafe _drainNavigationTasks();
     }
+    _reportApplication(_drainApplication(activityAddress),"owner dispatch");
     return 1;
 }
 
@@ -2007,6 +2255,18 @@ export native fn mob03_on_window_destroyed(activity: Pointer, window: Pointer) {
 
 export native fn mob01_on_destroy(activity: Pointer) {
     const activityAddress = activity.address();
+    // Deny new JNI work before application teardown. Its closing callback can
+    // borrow the still-live Activity to release existing resources.
+    const mailbox=unsafe _existingBiometricMailbox();
+    if !mailbox.isNull(){
+        unsafe _lockBiometricMailbox(&mailbox);
+        if unsafe loadU64(unsafe offset(&mailbox,_biometricMailboxActivity))==activityAddress{
+            unsafe storeU64(unsafe offset(&mailbox,_activityOwnerClosingOffset),u64(1));
+        }
+        unsafe _unlockBiometricMailbox(&mailbox);
+    }
+    _reportApplication(_deliverApplicationLifecycle(activityAddress,ActivityEvent.Destroy),"onDestroy");
+    _reportApplication(_closeApplication(activityAddress),"closing");
     match unsafe _withActivityJni(activity, ()=>{
         unsafe _destroyActivity(fromAddress(activityAddress));
         return true;
@@ -2131,9 +2391,12 @@ fn _restoreNavigationSnapshot(tabs:&TabsNavigator,savedState:Pointer,savedStateS
 // Android's NativeActivity loader resolves this exact C export. The NDK
 // callback offsets are checked by tools/android_native_activity_abi_check.ve.
 export native fn ANativeActivity_onCreate(activity: Pointer, savedState: Pointer, savedStateSize: u64) {
+    if !unsafe isAndroidComponentMainThread(){return;}
+    _nativeActivityStarted=true;
     if activity.isNull() {
         panic("NativeActivity supplied a null activity pointer");
     }
+    const activityAddress = activity.address();
     const tableAddress = unsafe loadU64(activity);
     if tableAddress == u64(0) {
         panic("NativeActivity supplied a null callback table");
@@ -2210,14 +2473,17 @@ export native fn ANativeActivity_onCreate(activity: Pointer, savedState: Pointer
     unsafe storeU64(offset(table, _onInputQueueCreatedOffset), onInputQueueCreated.address());
     unsafe storeU64(offset(table, _onInputQueueDestroyedOffset), onInputQueueDestroyed.address());
     unsafe _setupBiometricMailbox(clone(activity),state.address());
-    match unsafe _withActivityJni(activity,()=>{
-        unsafe _registerSystemBackCallback(state.address());
-        return true;
-    }){
-        Err(error)=>{unsafe _writeLog("ERROR: system Back registration JNI scope: "+error);},
-        Ok(_)=>{}
+    if _activityApplicationConfig==null{
+        match unsafe _withActivityJni(activity,()=>{
+            unsafe _registerSystemBackCallback(state.address());
+            return true;
+        }){
+            Err(error)=>{unsafe _writeLog("ERROR: system Back registration JNI scope: "+error);},
+            Ok(_)=>{}
+        }
     }
     unsafe _writeLog("onCreate");
     const probe=unsafe staticStorage<_NativeActivityRecreateProbe>();
     unsafe _writeLog("MOB01_RECREATE onCreate complete cycle="+toString(i64(unsafe loadU64(unsafe offset(&probe,48)))));
+    _reportApplication(_readyApplication(activityAddress),"ready");
 }

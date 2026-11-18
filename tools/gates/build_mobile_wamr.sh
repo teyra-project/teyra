@@ -13,7 +13,10 @@ case "$platform" in
     sdk=iphoneos; [[ "$platform" == ios-simulator ]] && sdk=iphonesimulator
     os=(-DWAMR_BUILD_PLATFORM=darwin -DCMAKE_SYSTEM_NAME=iOS "-DCMAKE_OSX_SYSROOT=$(xcrun --sdk "$sdk" --show-sdk-path)" -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DWAMR_BUILD_TARGET=AARCH64) ;;
   android)
-    os=(-DWAMR_BUILD_PLATFORM=android "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_ROOT:?select the Android NDK}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-21 -DWAMR_BUILD_TARGET=AARCH64) ;;
+    os=(-DWAMR_BUILD_PLATFORM=android
+        "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_ROOT:?select the Android NDK}/build/cmake/android.toolchain.cmake"
+        -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-21 -DWAMR_BUILD_TARGET=AARCH64
+        "-DCMAKE_C_STANDARD_LIBRARIES=-latomic -lm -llog") ;;
   *) exit 2 ;;
 esac
 cmake -S "$src" -B "$out/build" -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release \

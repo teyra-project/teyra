@@ -1,0 +1,385 @@
+// Single-executor session and value ownership shared by interpreter adapters.
+import {Map} from "std/maps";
+import {clone, read, replace, share, write, writeWith, writeWithMove} from "std/memory";
+
+export struct InteropAbiOffer {
+    major: u32;
+    minMinor: u32;
+    maxMinor: u32;
+    required: u64;
+}
+
+export struct InteropAbi {
+    major: u32;
+    minor: u32;
+    features: u64;
+}
+
+export enum InteropError {
+    IncompatibleAbi = 1,
+    Closed = 2,
+    Cancelled = 3,
+    InvalidHandle = 4,
+    Limit = 5,
+    WrongKind = 6,
+    InvalidBuffer = 7,
+    Busy = 8,
+    BufferTooSmall = 9,
+    WrongThread = 10
+}
+
+// V1.0 features: copied values, cooperative operation cancellation, scoped
+// opaque references. Backends negotiate their own execution capabilities.
+export fn negotiateInteropAbi(offer: &InteropAbiOffer): Result<InteropAbi, InteropError> {
+    const features: u64 = 7;
+    if offer.major != 1 || offer.minMinor > offer.maxMinor ||
+            offer.minMinor > 0 || (offer.required & ~features) != 0 {
+        return Err(InteropError.IncompatibleAbi);
+    }
+    return Ok(new InteropAbi{major:1, minor:0, features:features});
+}
+
+export enum InteropValue {
+    Null, Boolean(bool), Integer(i64), Float(f64), Text(string), Bytes(u8[])
+}
+
+export struct InteropSession {
+    private _state: Shared<_Session>;
+}
+
+export struct InteropOperation {
+    private _session: Shared<_Session>;
+    private _state: Shared<_Operation>;
+}
+
+enum _Phase { Open, Closing, Finalizing, Closed }
+enum _OperationPhase { Ready, Running, Finished }
+
+struct _Operation {
+    phase: _OperationPhase;
+    cancelled: bool;
+}
+
+struct _Reference {
+    token: u64;
+    dispose: fn(u64): void;
+}
+
+enum _Payload { Data(InteropValue), Reference(_Reference) }
+
+struct _Entry {
+    payload: _Payload | null;
+    cost: u64;
+    owners: int;
+    pins: int;
+}
+
+struct _Session {
+    abi: InteropAbi;
+    phase: _Phase;
+    operations: int;
+    loans: int;
+    entries: int;
+    bytes: u64;
+    tickets: Map<u64, Shared<_Entry>>;
+    disposals: _Reference[];
+    draining: bool;
+    shutdown: (fn():void) | null;
+}
+
+const _MAX_TICKETS: int = 16384;
+const _MAX_OPERATIONS: int = 256;
+const _MAX_VALUE_BYTES: u64 = 1048576;
+const _MAX_SESSION_BYTES: u64 = 16777216;
+const _ticketCounter: Shared<u64> = share(u64(1));
+
+fn _nextTicket(): Result<u64, InteropError> {
+    return write(_ticketCounter, (next: &mut u64): Result<u64, InteropError> => {
+        if next == u64(18446744073709551615) { return Err(InteropError.Limit); }
+        const issued = clone(next);
+        next += u64(2);
+        return Ok(issued);
+    });
+}
+
+export fn openInteropSession(offer: &InteropAbiOffer, onShutdown: fn():void): Result<InteropSession, InteropError> {
+    const abi = negotiateInteropAbi(offer)?;
+    return Ok(new InteropSession{_state:share(new _Session{
+        abi:abi, phase:_Phase.Open, operations:0, loans:0, entries:0, bytes:0,
+        tickets:Map<u64, Shared<_Entry>>.make(), disposals:[], draining:false, shutdown:onShutdown
+    })});
+}
+
+export fn InteropSession.abi(self: &Self): InteropAbi => read(self._state, state => clone(state.abi));
+export fn InteropSession.accepting(self: &Self): bool => read(self._state, state => state.phase == _Phase.Open);
+export fn InteropSession.closed(self: &Self): bool => read(self._state, state => state.phase == _Phase.Closed);
+
+fn _completeShutdown(session: &Shared<_Session>) {
+    const shutdown = write(session, (state: &mut _Session): (fn():void) | null => {
+        if state.phase != _Phase.Closing || state.operations != 0 || state.entries != 0 || state.draining {
+            return null;
+        }
+        state.phase = _Phase.Finalizing;
+        return replace(state.shutdown, null);
+    });
+    match shutdown {
+        run: fn():void => {
+            run();
+            write(session, state => { state.phase = _Phase.Closed; });
+        },
+        null => {}
+    }
+}
+
+export fn InteropSession.begin(self: &Self): Result<InteropOperation, InteropError> {
+    write(self._state, (state: &mut _Session): Result<null, InteropError> => {
+        if state.phase != _Phase.Open { return Err(InteropError.Closed); }
+        if state.operations == _MAX_OPERATIONS { return Err(InteropError.Limit); }
+        state.operations += 1;
+        return Ok(null);
+    })?;
+    return Ok(new InteropOperation{_session:clone(self._state), _state:share(new _Operation{
+        phase:_OperationPhase.Ready, cancelled:false
+    })});
+}
+
+export fn InteropOperation.check(self: &Self): Result<null, InteropError> {
+    const open = read(self._session, state => state.phase == _Phase.Open);
+    return read(self._state, (state: &_Operation): Result<null, InteropError> => {
+        if state.phase == _OperationPhase.Finished { return Err(InteropError.InvalidHandle); }
+        if !open || state.cancelled { return Err(InteropError.Cancelled); }
+        return Ok(null);
+    });
+}
+
+export fn InteropOperation.cancelled(self: &Self): bool {
+    const open = read(self._session, state => state.phase == _Phase.Open);
+    return read(self._state, state => state.cancelled || (!open && state.phase != _OperationPhase.Finished));
+}
+
+export fn InteropOperation.cancel(self: &Self): bool {
+    if !read(self._session, state => state.phase == _Phase.Open) { return false; }
+    return write(self._state, state => {
+        if state.phase == _OperationPhase.Finished || state.cancelled { return false; }
+        state.cancelled = true;
+        return true;
+    });
+}
+
+// Callbacks run without a session or operation guard. Different operations
+// may nest. Re-entering this operation or finishing it from its callback fails.
+export fn InteropOperation.run<T>(self: &Self, body: &fn():Result<T, InteropError>): Result<T, InteropError> {
+    self.check()?;
+    if !write(self._state, state => {
+        if state.phase != _OperationPhase.Ready { return false; }
+        state.phase = _OperationPhase.Running;
+        return true;
+    }) { return Err(InteropError.Busy); }
+    const result = body();
+    write(self._state, state => { state.phase = _OperationPhase.Ready; });
+    self.check()?;
+    return result;
+}
+
+// Async adapters call finish once all uses of their operation have returned.
+export fn InteropOperation.finish(self: &Self): bool {
+    const open = read(self._session, state => state.phase == _Phase.Open);
+    const retired = write(self._state, state => {
+        if state.phase != _OperationPhase.Ready { return false; }
+        state.phase = _OperationPhase.Finished;
+        state.cancelled = state.cancelled || !open;
+        return true;
+    });
+    if !retired { return false; }
+    write(self._session, state => { state.operations -= 1; });
+    _completeShutdown(self._session);
+    return true;
+}
+
+fn _cost(value: &InteropValue): u64 {
+    match &value {
+        InteropValue.Text(text) => { return u64(text.length) * u64(2); },
+        InteropValue.Bytes(bytes) => { return u64(bytes.length); },
+        _ => { return 0; }
+    }
+}
+
+fn _insert(session: &Shared<_Session>, cost: u64, payload: _Payload): Result<u64, InteropError> {
+    if cost > _MAX_VALUE_BYTES { return Err(InteropError.Limit); }
+    return writeWithMove(session, payload, (state: &mut _Session, owned: &move _Payload): Result<u64, InteropError> => {
+        if state.phase != _Phase.Open { return Err(InteropError.Closed); }
+        if state.tickets.size() == _MAX_TICKETS || state.entries == _MAX_TICKETS ||
+                cost > _MAX_SESSION_BYTES - state.bytes {
+            return Err(InteropError.Limit);
+        }
+        const ticket = _nextTicket()?;
+        state.bytes += cost;
+        state.entries += 1;
+        state.tickets.set(ticket, share(new _Entry{payload:owned, cost:cost, owners:1, pins:0}));
+        return Ok(ticket);
+    });
+}
+
+export fn InteropSession.put(self: &Self, value: InteropValue): Result<u64, InteropError> {
+    const cost = _cost(value);
+    return _insert(self._state, cost, _Payload.Data(value));
+}
+
+// Success transfers ownership of one foreign reference. Failure leaves the
+// foreign reference with the caller. The token can only be used in a loan.
+export fn InteropSession.adoptReference(self: &Self, token: u64, dispose: fn(u64):void): Result<u64, InteropError> {
+    if token == 0 { return Err(InteropError.InvalidHandle); }
+    return _insert(self._state, 0, _Payload.Reference(new _Reference{token:token, dispose:dispose}));
+}
+
+fn _entry(session: &Shared<_Session>, ticket: u64): Result<Shared<_Entry>, InteropError> {
+    return read(session, (state: &_Session): Result<Shared<_Entry>, InteropError> => {
+        if state.phase != _Phase.Open { return Err(InteropError.Closed); }
+        match state.tickets.get(ticket) {
+            found: Shared<_Entry> => { return Ok(found); },
+            null => { return Err(InteropError.InvalidHandle); }
+        }
+    });
+}
+
+// Each retain issues its own release ticket. Releasing one ticket twice
+// cannot consume another caller's ticket.
+export fn InteropSession.retain(self: &Self, ticket: u64): Result<u64, InteropError> {
+    const entry = _entry(self._state, ticket)?;
+    return writeWith(self._state, entry, (state: &mut _Session, source: &Shared<_Entry>): Result<u64, InteropError> => {
+        if state.tickets.size() == _MAX_TICKETS { return Err(InteropError.Limit); }
+        const alias = _nextTicket()?;
+        write(source, value => { value.owners += 1; });
+        state.tickets.set(alias, clone(source));
+        return Ok(alias);
+    });
+}
+
+export fn InteropSession.readValue(self: &Self, ticket: u64): Result<InteropValue, InteropError> {
+    const entry = _entry(self._state, ticket)?;
+    return read(entry, (state: &_Entry): Result<InteropValue, InteropError> => {
+        match &state.payload {
+            payload: _Payload => {
+                match &payload {
+                    _Payload.Data(value) => { return Ok(clone(value)); },
+                    _Payload.Reference(_) => { return Err(InteropError.WrongKind); }
+                }
+            },
+            null => { return Err(InteropError.InvalidHandle); }
+        }
+    });
+}
+
+fn _takeRetired(entry: &mut _Entry): _Payload | null {
+    if entry.owners == 0 && entry.pins == 0 { return replace(entry.payload, null); }
+    return null;
+}
+
+fn _drainDisposals(session: &Shared<_Session>) {
+    if !write(session, state => {
+        if state.draining { return false; }
+        state.draining = true;
+        return true;
+    }) { return; }
+    while true {
+        const next = write(session, state => state.disposals.pop());
+        match next {
+            reference: _Reference => {
+                reference.dispose(reference.token);
+                write(session, state => { state.entries -= 1; });
+            },
+            null => {
+                write(session, state => { state.draining = false; });
+                _completeShutdown(session);
+                return;
+            }
+        }
+    }
+}
+
+fn _disposeEntry(session: &Shared<_Session>, entry: &Shared<_Entry>, payload: _Payload | null) {
+    match payload {
+        retired: _Payload => {
+            match retired {
+                _Payload.Data(_) => {
+                    const cost = read(entry, state => state.cost);
+                    write(session, state => { state.entries -= 1; state.bytes -= cost; });
+                    _completeShutdown(session);
+                },
+                _Payload.Reference(reference) => {
+                    writeWithMove(session, reference, (state: &mut _Session, owned: &move _Reference) => {
+                        state.disposals.push(owned);
+                    });
+                    _drainDisposals(session);
+                }
+            }
+        },
+        null => {}
+    }
+}
+
+fn _releaseEntry(session: &Shared<_Session>, entry: &Shared<_Entry>) {
+    const payload = write(entry, state => {
+        state.owners -= 1;
+        return _takeRetired(state);
+    });
+    _disposeEntry(session, entry, payload);
+}
+
+export fn InteropSession.release(self: &Self, ticket: u64): bool {
+    const entry = write(self._state, state => state.tickets.remove(ticket));
+    match entry {
+        found: Shared<_Entry> => { _releaseEntry(self._state, found); return true; },
+        null => { return false; }
+    }
+}
+
+// The adopted token remains live during body, including if body re-enters
+// release or close. The adapter must scope all foreign uses to the callback.
+export fn InteropSession.withReference<T>(self: &Self, ticket: u64, body: &fn(u64):Result<T, InteropError>): Result<T, InteropError> {
+    const entry = _entry(self._state, ticket)?;
+    if read(self._state, state => state.loans == _MAX_OPERATIONS) { return Err(InteropError.Limit); }
+    const token = write(entry, (state: &mut _Entry): Result<u64, InteropError> => {
+        match &state.payload {
+            payload: _Payload => {
+                match &payload {
+                    _Payload.Reference(reference) => {
+                        state.pins += 1;
+                        return Ok(reference.token);
+                    },
+                    _Payload.Data(_) => { return Err(InteropError.WrongKind); }
+                }
+            },
+            null => { return Err(InteropError.InvalidHandle); }
+        }
+    })?;
+    write(self._state, state => { state.loans += 1; });
+    const result = body(token);
+    write(self._state, state => { state.loans -= 1; });
+    const retired = write(entry, state => {
+        state.pins -= 1;
+        return _takeRetired(state);
+    });
+    _disposeEntry(self._state, entry, retired);
+    return result;
+}
+
+// Close revokes all outstanding tickets before running any disposer. Operation
+// and reference loans keep the backend alive until their final use returns.
+export fn InteropSession.close(self: &Self) {
+    const detached = write(self._state, (state: &mut _Session): Map<u64, Shared<_Entry>> | null => {
+        if state.phase != _Phase.Open { return null; }
+        state.phase = _Phase.Closing;
+        return replace(state.tickets, Map<u64, Shared<_Entry>>.make());
+    });
+    match detached {
+        tickets: Map<u64, Shared<_Entry>> => {
+            const entries = tickets.values();
+            for (let i = 0; i < entries.length; i += 1) {
+                _releaseEntry(self._state, entries[i]);
+            }
+            _completeShutdown(self._state);
+        },
+        null => {}
+    }
+}

@@ -1,0 +1,208 @@
+import {encodeBytesField} from "std/protobuf/codec";
+import {GrpcMessageDecoder,GrpcStreamMessage,GrpcMessageStreamLimits,makeGrpcMessageDecoder} from "std/grpc/message_stream";
+import {GrpcH2ClientIdentity,GrpcH2TlsError,GrpcH2TlsTransport,connectGrpcH2MutualTlsIpv4} from "std/grpc/h2_tls_transport";
+import {H2NativeSession,H2NativeHeader,H2NativeEvent,newH2NativeEventSession} from "std/http2/nghttp2";
+import {IoLoop} from "std/io_loop";
+import {ownFuture} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {readBytes} from "std/fs";
+import {clone,share,read,write} from "std/memory";
+import {Map} from "std/maps";
+import {fromUtf8,utf8Lossy,toString} from "std/text";
+
+export const Window:int=65535;
+export fn quotas():GrpcMessageStreamLimits=>new GrpcMessageStreamLimits{
+    maxMessageBytes:50000,maxBufferedBytes:65535,maxQueuedMessages:1,maxMessages:3,maxEncodedBytes:140000
+};
+export fn equalBytes(left:&u8[],right:&u8[]):bool{
+    if left.length!=right.length{return false;}
+    for(let i=0;i<left.length;i+=1){if left[i]!=right[i]{return false;}}
+    return true;
+}
+export fn chunk(marker:u8):Result<u8[],string>{
+    let data:u8[]=[];
+    for(let i=0;i<40000;i+=1){data.push(marker);}
+    return encodeBytesField(1,&data,50000);
+}
+fn expected(mode:int,index:int):Result<u8[],string>{
+    if mode==31||mode==55{
+        if index==0{return chunk(33);}
+        if index==1{return chunk(44);}
+        if mode==31&&index==2{return Ok([10,1,59]);}
+        return Err("unexpected duplex response message");
+    }
+    if index!=0{return Err("unexpected extra response message");}
+    if mode==44{return Ok([10,1,47]);}
+    if mode==66{return Ok([10,1,69]);}
+    if mode==11||mode==12||mode==21{return Ok([10,1,u8(mode)]);}
+    return Err("unexpected DATA on terminal-only response");
+}
+fn header(name:&string,value:&string):H2NativeHeader=>new H2NativeHeader{name:utf8Lossy(name),value:utf8Lossy(value)};
+struct Reply{
+    mode:int;decoder:GrpcMessageDecoder;withhold:bool;bytes:int=0;messages:int=0;status:string="";
+    ended:bool=false;reset:bool=false;cancelled:bool=false;
+}
+export struct Call{id:int;private reply:Shared<Reply>;}
+export struct Wire{
+    session:H2NativeSession;
+    private tls:GrpcH2TlsTransport;private loop:IoLoop;private deadline:u64;
+    private replies:Shared<Map<int,Shared<Reply>>>;private drained:Shared<bool>;
+}
+fn remaining(deadline:u64):Result<int,string>{
+    const now=monotonicNanos();
+    if now>=deadline{return Err("duplex fixture deadline expired");}
+    return Ok(int((deadline-now+999999)/1000000));
+}
+export async fn connect(loop:IoLoop,root:string,port:int,identityName:string):Result<Wire,string>{
+    const identity=new GrpcH2ClientIdentity{certificateChainPath:root+"/"+identityName+".pem",privateKeyPath:root+"/"+identityName+".key"};
+    const pin=readBytes(root+"/server.sha256")?;
+    const opened=await ownFuture(connectGrpcH2MutualTlsIpv4([127,0,0,1],port,"localhost",root+"/ca.pem",pin,&loop,2500,identity));
+    const tls=match opened{Ok(value)=>value,Err(_)=>{return Err("duplex TLS connection failed");}};
+    const session=match newH2NativeEventSession(true,2,131072){Ok(value)=>value,Err(error)=>{tls.close();return Err(error);}};
+    return Ok(new Wire{session:session,tls:tls,loop:loop,deadline:monotonicNanos()+8000000000,
+        replies:share(Map<int,Shared<Reply>>.make()),drained:share(false)});
+}
+export fn close(wire:&Wire){wire.session.close();wire.tls.close();}
+export async fn flush(wire:Wire):Result<null,string>{
+    while true{
+        const packet=wire.session.nextOutput()?;
+        if packet.length==0{return Ok(null);}
+        match await ownFuture(wire.tls.writeAllWithTimeout(&wire.loop,&packet,remaining(wire.deadline)?)){
+            Ok(_)=>{},Err(_)=>{return Err("cannot flush duplex fixture TLS output");}
+        }
+    }
+}
+export async fn open(wire:Wire,method:string,mode:int,claimed:string):Result<Call,string>{
+    let timeout="6500m";
+    if mode==77{timeout="250m";}
+    let fields=[header(":method","POST"),header(":scheme","https"),header(":authority","localhost"),
+        header(":path","/demo.Duplex/"+method),header("content-type","application/grpc"),header("te","trailers"),
+        header("grpc-timeout",timeout)];
+    if claimed.length!=0{fields.push(header("x-client-certificate-sha256",claimed));}
+    const id=wire.session.request(&fields,false)?;
+    const decoder=match makeGrpcMessageDecoder(quotas()){Ok(value)=>value,Err(_)=>{return Err("fixture response limits");}};
+    const reply=share(new Reply{mode:mode,decoder:decoder,withhold:mode==31||mode==55});
+    write(wire.replies,all=>{all.set(id,clone(reply));});
+    (await ownFuture(flush(wire)))?;
+    return Ok(new Call{id:id,reply:reply});
+}
+fn input(reply:&mut Reply,bytes:&u8[]):Result<null,string>{
+    if reply.cancelled||reply.ended||reply.status.length!=0{return Err("DATA after duplex stream completion");}
+    reply.bytes+=bytes.length;
+    match reply.decoder.feed(bytes){
+        Ok(accepted)=>{if !accepted{return Err("bounded duplex decoder blocked");}},
+        Err(_)=>{return Err("invalid duplex response envelope");}
+    }
+    const next=match reply.decoder.next(){Ok(value)=>value,Err(_)=>{return Err("cannot decode duplex item");}};
+    match next{
+        item:GrpcStreamMessage=>{
+            const wanted=expected(reply.mode,reply.messages)?;
+            if !equalBytes(&item.payload,&wanted){return Err("duplex reply order or payload differs");}
+            reply.messages+=1;
+        },
+        null=>{}
+    }
+    return Ok(null);
+}
+fn collect(wire:&Wire,event:&H2NativeEvent):Result<null,string>{
+    let id=0;
+    match &event{
+        H2NativeEvent.Data(item)=>{id=item.streamId;},
+        H2NativeEvent.Header(item)=>{id=item.streamId;},
+        H2NativeEvent.HeadersComplete(item)=>{id=item.streamId;},
+        H2NativeEvent.Reset(item)=>{id=item.streamId;},
+        H2NativeEvent.EndStream(stream)=>{id=stream;},
+        H2NativeEvent.GoAway(_)=>{write(wire.drained,value=>{value=true;});return Ok(null);},
+        _=>{return Ok(null);}
+    }
+    const reply=match read(wire.replies,all=>all.get(id)){
+        value:Shared<Reply>=>value,null=>{return Err("unexpected duplex fixture stream");}
+    };
+    match &event{
+        H2NativeEvent.Data(item)=>{
+            const bytes=clone(item.bytes);
+            write(reply,value=>input(value,&bytes))?;
+            wire.session.acknowledgeConnection(bytes.length)?;
+            if !read(reply,value=>value.withhold){wire.session.acknowledgeStream(id,bytes.length)?;}
+        },
+        H2NativeEvent.Header(item)=>{
+            if fromUtf8(item.name)?=="grpc-status"{
+                const status=fromUtf8(item.value)?;
+                const seen=write(reply,value=>{if value.cancelled||value.status.length!=0{return false;}value.status=status;return true;});
+                if !seen{return Err("unexpected duplex terminal metadata");}
+            }
+        },
+        H2NativeEvent.HeadersComplete(item)=>{if item.endStream{write(reply,value=>{value.ended=true;});}},
+        H2NativeEvent.EndStream(_)=>{write(reply,value=>{value.ended=true;});},
+        H2NativeEvent.Reset(_)=>{
+            if read(reply,value=>value.cancelled){return Err("server echoed client's duplex reset");}
+            write(reply,value=>{value.reset=true;});
+        },
+        _=>{}
+    }
+    return Ok(null);
+}
+async fn readEvents(wire:Wire,closing:bool):Result<bool,string>{
+    const readResult=await ownFuture(wire.tls.readSomeWithTimeout(&wire.loop,16384,remaining(wire.deadline)?));
+    match readResult{
+        Ok(item)=>{match item{
+            packet:u8[]=>{if wire.session.receive(&packet)?!=packet.length{return Err("partial duplex H2 input");}},
+            null=>{if closing{return Ok(false);}return Err("duplex connection closed prematurely");}
+        }},
+        Err(error)=>{
+            if closing&&(error==GrpcH2TlsError.Transport||error==GrpcH2TlsError.Closed){return Ok(false);}
+            return Err("duplex fixture TLS read failed");
+        }
+    }
+    while true{
+        match wire.session.pollEvent()?{
+            event:H2NativeEvent=>{collect(&wire,&event)?;},
+            null=>{return Ok(true);}
+        }
+    }
+}
+export async fn pump(wire:Wire):Result<null,string>{
+    (await ownFuture(flush(clone(wire))))?;
+    (await ownFuture(readEvents(wire,false)))?;
+    return Ok(null);
+}
+export fn stoppedAtWindow(call:&Call):bool{
+    return read(call.reply,value=>value.bytes==Window&&value.messages==1&&!value.ended&&!value.reset);
+}
+export async fn waitWindow(wire:Wire,call:Call):Result<null,string>{
+    while read(call.reply,value=>value.bytes<Window&&!value.ended&&!value.reset){(await ownFuture(pump(clone(wire))))?;}
+    if !stoppedAtWindow(&call){return Err("duplex response did not stop at stream window");}
+    return Ok(null);
+}
+export fn releaseWindow(wire:&Wire,call:&Call):Result<null,string>{
+    if !stoppedAtWindow(call){return Err("duplex response was not blocked");}
+    wire.session.acknowledgeStream(call.id,Window)?;
+    write(call.reply,value=>{value.withhold=false;});
+    return Ok(null);
+}
+export async fn terminal(wire:Wire,call:Call,status:string,messages:int):Result<null,string>{
+    while !read(call.reply,value=>value.ended){
+        if read(call.reply,value=>value.reset){return Err("duplex reset before terminal status");}
+        (await ownFuture(pump(clone(wire))))?;
+    }
+    const code=read(call.reply,value=>value.status);
+    const found=read(call.reply,value=>value.messages);
+    if code!=status||found!=messages{return Err("duplex response status "+code+" messages "+toString(found));}
+    match read(call.reply,value=>value.decoder.finish()){Ok(_)=>{return Ok(null);},Err(_)=>{return Err("incomplete duplex response envelope");}}
+}
+export async fn waitReset(wire:Wire,call:Call):Result<null,string>{
+    while !read(call.reply,value=>value.reset){(await ownFuture(pump(clone(wire))))?;}
+    return Ok(null);
+}
+export fn cancel(wire:&Wire,call:&Call):Result<null,string>{
+    write(call.reply,value=>{value.cancelled=true;value.decoder.abort();});
+    return wire.session.resetStream(call.id,8);
+}
+export async fn drain(wire:Wire):Result<null,string>{
+    wire.session.drain()?;
+    (await ownFuture(flush(clone(wire))))?;
+    while !read(wire.drained,value=>value){
+        if !(await ownFuture(readEvents(clone(wire),true)))?{break;}
+    }
+    return Ok(null);
+}

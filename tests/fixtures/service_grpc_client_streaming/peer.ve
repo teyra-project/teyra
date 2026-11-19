@@ -1,0 +1,335 @@
+import {ProtoLimits,ProtoIdempotencyLevel,GrpcServiceDescriptor,GrpcMethodDescriptor,parseProto3} from "std/protobuf/schema";
+import {encodeBytesField} from "std/protobuf/codec";
+import {ValidatedGrpcService,validateGrpcServiceContract} from "std/service/contracts";
+import {ServicePrincipal,ServiceTarget,ServiceTlsTarget,ServiceRoute,makeServiceRuntime} from "std/service/runtime";
+import {GrpcMtlsClientStreamReader,bindGrpcMtlsClientStream,dispatchGrpcMtlsClientStream,bindGrpcMtlsUnary,dispatchGrpcMtlsUnary} from "std/service/grpc/transport";
+import {GrpcMessageStreamLimits,GrpcStreamMessage} from "std/grpc/message_stream";
+import {GrpcStatusCode} from "std/grpc/unary_mapping";
+import {encodeMessage} from "std/grpc/message_envelope";
+import {GrpcH2ClientIdentity,GrpcH2TlsError,GrpcH2TlsTransport,connectGrpcH2MutualTlsIpv4} from "std/grpc/h2_tls_transport";
+import {H2NativeSession,H2NativeHeader,H2NativeEvent,newH2NativeEventSession} from "std/http2/nghttp2";
+import {H2ServerConnection,H2ServerLimits,newH2ServerConnection} from "std/http2/server";
+import {newH2TlsConnection} from "std/http2/tls";
+import {StreamRole} from "std/net/stream";
+import {TlsServerProtocol,ClientCertificatePolicy,newTlsServerContext} from "std/server/tls";
+import {TcpListener} from "std/tcp_server";
+import {IoLoop} from "std/io_loop";
+import {Poll,Deferred,deferred,ownFuture} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {readBytes} from "std/fs";
+import {clone,share,read,write} from "std/memory";
+import {Map} from "std/maps";
+import {fromUtf8,utf8Lossy,codeUnitAt,toString} from "std/text";
+import {args} from "std/process";
+import {print,eprint} from "std/io";
+
+const Window:int=65535;
+fn header(name:&string,value:&string):H2NativeHeader=>new H2NativeHeader{name:utf8Lossy(name),value:utf8Lossy(value)};
+fn descriptor(name:&string,clientStreaming:bool):GrpcMethodDescriptor{
+    return new GrpcMethodDescriptor{name:clone(name),fullMethodName:"/demo.Upload/"+name,
+        inputType:".demo.Chunk",outputType:".demo.Reply",clientStreaming:clientStreaming,serverStreaming:false,
+        deprecated:false,deprecatedSpecified:false,idempotencyLevel:ProtoIdempotencyLevel.Unknown,idempotencyLevelSpecified:false};
+}
+fn contract():Result<ValidatedGrpcService,string>{
+    const proto="syntax=\"proto3\";package demo;message Chunk{bytes value=1;}message Reply{bytes value=1;}service Upload{rpc Push(stream Chunk)returns(Reply);rpc Echo(Chunk)returns(Reply);}";
+    const quota=new ProtoLimits{maxSourceUnits:4096,maxTokens:1024,maxDeclarations:16,maxFields:32,maxOutputUnits:32768,maxMessageDepth:8};
+    const source=parseProto3(&proto,&quota)?;
+    const service=new GrpcServiceDescriptor{name:"Upload",fullName:"demo.Upload",methods:[descriptor("Push",true),descriptor("Echo",false)],
+        deprecated:false,deprecatedSpecified:false};
+    match validateGrpcServiceContract(&source,&service){Ok(value)=>{return Ok(value);},Err(error)=>{return Err(error.message);}}
+}
+fn route(method:&string,endpoint:&ServiceTlsTarget,digest:&u8[]):ServiceRoute{
+    return new ServiceRoute{tenant:"west",service:"Upload",method:clone(method),version:1,
+        peer:ServicePrincipal.CertificateSha256(clone(digest)),target:ServiceTarget.MutualTls(clone(endpoint)),
+        maxInFlight:1,maxDurationMs:6500,callsPerWindow:8,windowMs:10000};
+}
+fn bytesMatch(left:&u8[],right:&u8[]):bool{
+    if left.length!=right.length{return false;}
+    for(let i=0;i<left.length;i+=1){if left[i]!=right[i]{return false;}}
+    return true;
+}
+fn chunk(marker:u8):Result<u8[],string>{
+    let content:u8[]=[];
+    for(let i=0;i<40000;i+=1){content.push(marker);}
+    return encodeBytesField(1,&content,50000);
+}
+struct ServerState{consumers:int=0;messages:int=0;halfCloses:int=0;earlyReplies:int=0;control:int=0;}
+async fn consume(reader:GrpcMtlsClientStreamReader,state:Shared<ServerState>,release:Deferred<null>):Result<u8[],GrpcStatusCode>{
+    write(state,value=>{value.consumers+=1;});
+    await ownFuture(release.future());
+    let seen=0;
+    while true{
+        const action=await ownFuture(reader.next());
+        match action{
+            Err(_)=>{return Err(GrpcStatusCode.Internal);},
+            Ok(item)=>{match item{
+                message:GrpcStreamMessage=>{
+                    if seen==0&&bytesMatch(&message.payload,[10,1,77]){
+                        write(state,value=>{value.earlyReplies+=1;});
+                        return Ok([10,1,99]);
+                    }
+                    let marker:u8=17;
+                    if seen==1{marker=254;}
+                    const wanted=match chunk(marker){Ok(value)=>value,Err(_)=>{return Err(GrpcStatusCode.Internal);}};
+                    if seen>=2||!bytesMatch(&message.payload,&wanted){return Err(GrpcStatusCode.InvalidArgument);}
+                    seen+=1;
+                    write(state,value=>{value.messages+=1;});
+                },
+                null=>{
+                    if seen!=2{return Err(GrpcStatusCode.InvalidArgument);}
+                    write(state,value=>{value.halfCloses+=1;});
+                    return Ok([10,1,51]);
+                }
+            }}
+        }
+    }
+}
+fn control(connection:&H2ServerConnection,state:&Shared<ServerState>,release:&Deferred<null>,body:&u8[]):Result<u8[],GrpcStatusCode>{
+    const operation=read(state,value=>value.control);
+    if operation==0&&bytesMatch(body,[10,1,11]){
+        if connection.stats().peakBufferedBytes<Window||read(state,value=>value.consumers!=1||value.messages!=0){
+            return Err(GrpcStatusCode.Internal);
+        }
+        write(state,value=>{value.control=1;});
+        return Ok([10,1,11]);
+    }
+    if operation==1&&bytesMatch(body,[10,1,12]){
+        write(state,value=>{value.control=2;});
+        release.resolve(null);
+        return Ok([10,1,12]);
+    }
+    return Err(GrpcStatusCode.InvalidArgument);
+}
+async fn serve(loop:IoLoop,root:string):Result<null,string>{
+    const policy=newTlsServerContext(root+"/server.pem",root+"/server.key",TlsServerProtocol.Http2,ClientCertificatePolicy.Required,root+"/ca.pem")?;
+    defer{policy.close();}
+    const listener=TcpListener.bindIpv4("127.0.0.1",0)?;
+    defer{listener.shutdown();}
+    const port=listener.localPort();
+    const endpoint=new ServiceTlsTarget{host:"127.0.0.1",port:port,authority:"localhost"};
+    const digest=readBytes(root+"/approved.sha256")?;
+    const runtime=match makeServiceRuntime([route("Push",&endpoint,&digest),route("Echo",&endpoint,&digest)]){
+        Ok(value)=>value,Err(_)=>{return Err("cannot configure client-streaming routes");}
+    };
+    const schema=contract()?;
+    const limits=new GrpcMessageStreamLimits{maxMessageBytes:50000,maxBufferedBytes:65535,maxQueuedMessages:1,maxMessages:2,maxEncodedBytes:100000};
+    const incoming=bindGrpcMtlsClientStream(&schema,0,"west","Upload",1,&endpoint,&limits)?;
+    const unary=bindGrpcMtlsUnary(&schema,1,"west","Upload",1,&endpoint,64)?;
+    match bindGrpcMtlsClientStream(&schema,1,"west","Upload",1,&endpoint,&limits){
+        Err(_)=>{},Ok(_)=>{return Err("client stream binding accepted a unary method");}
+    }
+    print("ready "+toString(port));
+    const accepted=(await ownFuture(listener.acceptTlsByteStream(&policy,&loop,monotonicNanos()+4000000000)))?;
+    const tls=newH2TlsConnection(accepted,StreamRole.Server,2,131072)?;
+    const connection=newH2ServerConnection(tls,new H2ServerLimits{maxStreams:2,ioTimeoutNanos:8500000000})?;
+    defer{connection.close();}
+    const released=deferred<null>();
+    const state=share(new ServerState{});
+    const serving=connection.serve((request,stream)=>{
+        let upload=false;
+        for(let i=0;i<request.headers.length;i+=1){
+            if bytesMatch(request.headers[i].name,utf8Lossy(":path"))&&bytesMatch(request.headers[i].value,utf8Lossy("/demo.Upload/Push")){
+                upload=true;
+            }
+        }
+        const deadline=monotonicNanos()+8000000000;
+        if upload{return dispatchGrpcMtlsClientStream(clone(incoming),clone(runtime),request,stream,deadline,
+            reader=>consume(reader,clone(state),clone(released)));}
+        return dispatchGrpcMtlsUnary(clone(unary),clone(runtime),request,stream,deadline,
+            body=>control(&connection,&state,&released,body));
+    });
+    const stats=(await ownFuture(serving))?;
+    if stats.started!=4||runtime.active()!=0||stats.receivedBytes!=stats.acknowledgedBytes||
+        stats.peakBufferedBytes<Window||stats.peakBufferedBytes>Window+64||
+        read(state,value=>value.consumers!=2||value.messages!=2||value.halfCloses!=1||value.earlyReplies!=1||value.control!=2){
+        eprint("started "+toString(stats.started)+" recv "+toString(stats.receivedBytes)+" ack "+toString(stats.acknowledgedBytes)+
+            " buffered "+toString(stats.peakBufferedBytes)+" active "+toString(runtime.active()));
+        return Err("client-streaming input or lease accounting differs");
+    }
+    print("UPLOAD_AND_SIBLING_LEASES_RELEASED");
+    return Ok(null);
+}
+struct Reply{status:string="";wire:u8[]=[];end:bool=false;reset:bool=false;}
+struct Call{id:int;reply:Shared<Reply>;}
+struct Client{
+    tls:GrpcH2TlsTransport;session:H2NativeSession;loop:IoLoop;deadline:u64;
+    replies:Shared<Map<int,Shared<Reply>>>;drained:Shared<bool>;
+}
+fn remaining(deadline:u64):Result<int,string>{
+    const now=monotonicNanos();
+    if now>=deadline{return Err("upload fixture expired");}
+    return Ok(int((deadline-now+999999)/1000000));
+}
+async fn flush(client:Client):Result<null,string>{
+    while true{
+        const packet=client.session.nextOutput()?;
+        if packet.length==0{return Ok(null);}
+        match await ownFuture(client.tls.writeAllWithTimeout(&client.loop,&packet,remaining(client.deadline)?)){
+            Ok(_)=>{},Err(_)=>{return Err("cannot flush upload fixture TLS output");}
+        }
+    }
+}
+async fn open(client:Client,method:string):Result<Call,string>{
+    const id=client.session.request([header(":method","POST"),header(":scheme","https"),header(":authority","localhost"),
+        header(":path","/demo.Upload/"+method),header("content-type","application/grpc"),header("te","trailers"),
+        header("grpc-timeout","6000m")],false)?;
+    const reply=share(new Reply{});
+    write(client.replies,calls=>{calls.set(id,clone(reply));});
+    (await ownFuture(flush(client)))?;
+    return Ok(new Call{id:id,reply:reply});
+}
+fn collect(client:&Client,event:&H2NativeEvent):Result<null,string>{
+    let id=0;
+    match &event{
+        H2NativeEvent.Data(item)=>{id=item.streamId;},
+        H2NativeEvent.Header(item)=>{id=item.streamId;},
+        H2NativeEvent.HeadersComplete(item)=>{id=item.streamId;},
+        H2NativeEvent.Reset(item)=>{id=item.streamId;},
+        H2NativeEvent.EndStream(stream)=>{id=stream;},
+        H2NativeEvent.GoAway(_)=>{write(client.drained,value=>{value=true;});return Ok(null);},
+        _=>{return Ok(null);}
+    }
+    const reply=match read(client.replies,calls=>calls.get(id)){
+        value:Shared<Reply>=>value,null=>{return Err("unexpected upload fixture stream");}
+    };
+    match &event{
+        H2NativeEvent.Data(item)=>{
+            if item.bytes.length>64-read(reply,value=>value.wire.length){return Err("response exceeds fixture quota");}
+            const bytes=clone(item.bytes);
+            write(reply,value=>{value.wire.pushAll(&bytes);});
+            client.session.acknowledge(id,bytes.length)?;
+        },
+        H2NativeEvent.Header(item)=>{
+            if fromUtf8(item.name)?=="grpc-status"{
+                const status=fromUtf8(item.value)?;
+                write(reply,value=>{value.status=status;});
+            }
+        },
+        H2NativeEvent.HeadersComplete(item)=>{if item.endStream{write(reply,value=>{value.end=true;});}},
+        H2NativeEvent.EndStream(_)=>{write(reply,value=>{value.end=true;});},
+        H2NativeEvent.Reset(_)=>{write(reply,value=>{value.reset=true;});},
+        _=>{}
+    }
+    return Ok(null);
+}
+async fn readEvents(client:Client,closing:bool):Result<bool,string>{
+    const outcome=await ownFuture(client.tls.readSomeWithTimeout(&client.loop,16384,remaining(client.deadline)?));
+    match outcome{
+        Ok(item)=>{match item{
+            packet:u8[]=>{if client.session.receive(&packet)?!=packet.length{return Err("partial upload H2 input");}},
+            null=>{
+                if closing{return Ok(false);}
+                return Err("peer ended the upload connection");
+            }
+        }},
+        Err(error)=>{
+            if closing&&(error==GrpcH2TlsError.Transport||error==GrpcH2TlsError.Closed){return Ok(false);}
+            return Err("upload fixture TLS read failed");
+        }
+    }
+    while true{
+        match client.session.pollEvent()?{
+            event:H2NativeEvent=>{collect(&client,&event)?;},
+            null=>{return Ok(true);}
+        }
+    }
+}
+async fn receive(client:Client):Result<null,string>{
+    (await ownFuture(readEvents(client,false)))?;
+    return Ok(null);
+}
+async fn awaitReply(client:Client,call:Call):Result<null,string>{
+    while !read(call.reply,value=>value.end){
+        if read(call.reply,value=>value.reset){return Err("peer reset before terminal status");}
+        (await ownFuture(flush(clone(client))))?;
+        (await ownFuture(receive(clone(client))))?;
+    }
+    return Ok(null);
+}
+fn verify(call:&Call,status:&string,wire:&u8[]):Result<null,string>{
+    const summary=read(call.reply,value=>clone(value));
+    if !summary.end||summary.status!=status||!bytesMatch(&summary.wire,wire){
+        return Err("upload reply mismatch, got status "+summary.status+", wire bytes "+toString(summary.wire.length));
+    }
+    return Ok(null);
+}
+async fn echo(client:Client,operation:u8):Result<null,string>{
+    const call=(await ownFuture(open(clone(client),"Echo")))?;
+    const wire=encodeMessage([10,1,operation])?;
+    client.session.sendData(call.id,&wire,true)?;
+    (await ownFuture(awaitReply(client,clone(call))))?;
+    return verify(&call,"0",&wire);
+}
+async fn client(loop:IoLoop,root:string,port:int):Result<null,string>{
+    const identity=new GrpcH2ClientIdentity{certificateChainPath:root+"/approved.pem",privateKeyPath:root+"/approved.key"};
+    const pin=readBytes(root+"/server.sha256")?;
+    const opened=await ownFuture(connectGrpcH2MutualTlsIpv4([127,0,0,1],port,"localhost",root+"/ca.pem",pin,&loop,2500,identity));
+    const tls=match opened{Ok(value)=>value,Err(_)=>{return Err("upload TLS connection failed");}};
+    defer{tls.close();}
+    const session=newH2NativeEventSession(true,2,131072)?;
+    defer{session.close();}
+    const client=new Client{tls:clone(tls),session:clone(session),loop:loop,deadline:monotonicNanos()+7500000000,
+        replies:share(Map<int,Shared<Reply>>.make()),drained:share(false)};
+    const upload=(await ownFuture(open(clone(client),"Push")))?;
+    let payload=encodeMessage(chunk(17)?)?;
+    payload.pushAll(encodeMessage(chunk(254)?)?);
+    session.sendData(upload.id,&payload,false)?;
+    (await ownFuture(flush(clone(client))))?;
+    (await ownFuture(echo(clone(client),11)))?;
+    if !session.dataSourcePending(upload.id)?||read(upload.reply,value=>value.end||value.wire.length!=0){
+        return Err("sibling call changed the upload's held stream credit");
+    }
+    print("UNARY_COMPLETED_WHILE_UPLOAD_HELD_STREAM_CREDIT");
+    (await ownFuture(echo(clone(client),12)))?;
+    while session.dataSourcePending(upload.id)?{
+        (await ownFuture(flush(clone(client))))?;
+        if session.dataSourcePending(upload.id)?{(await ownFuture(receive(clone(client))))?;}
+    }
+    if read(upload.reply,value=>value.end||value.wire.length!=0){return Err("successful reply preceded request half-close");}
+    session.sendData(upload.id,[],true)?;
+    (await ownFuture(awaitReply(clone(client),clone(upload))))?;
+    verify(&upload,"0",encodeMessage([10,1,51])?)?;
+    print("UPLOAD_RESUMED_AND_REPLIED_AFTER_HALF_CLOSE");
+    const early=(await ownFuture(open(clone(client),"Push")))?;
+    session.sendData(early.id,encodeMessage([10,1,77])?,false)?;
+    (await ownFuture(awaitReply(clone(client),clone(early))))?;
+    verify(&early,"3",[])?;
+    while !read(early.reply,value=>value.reset){(await ownFuture(receive(clone(client))))?;}
+    session.drain()?;
+    (await ownFuture(flush(clone(client))))?;
+    while !read(client.drained,value=>value){
+        if !(await ownFuture(readEvents(clone(client),true)))?{break;}
+    }
+    print("EARLY_HANDLER_SUCCESS_REFUSED_WITHOUT_DATA");
+    return Ok(null);
+}
+fn port(text:&string):Result<int,string>{
+    if text.length<1||text.length>5{return Err("invalid fixture port");}
+    let result=0;
+    for(let i=0;i<text.length;i+=1){
+        const digit=codeUnitAt(text,i)?-48;
+        if digit<0||digit>9{return Err("invalid decimal port");}
+        result=result*10+digit;
+    }
+    if result<1||result>65535{return Err("fixture port out of range");}
+    return Ok(result);
+}
+fn run(values:string[]):Result<null,string>{
+    if values.length<2{return Err("fixture needs process role and synthetic PKI directory");}
+    const loop=IoLoop.make();
+    defer{loop.close();}
+    const work=match values[0]{
+        "server"=>serve(clone(loop),values[1]),
+        "client"=>{if values.length!=3{return Err("fixture client needs the assigned port");}client(clone(loop),values[1],port(&values[2])?)},
+        _=>{return Err("unknown fixture role");}
+    };
+    defer{work.cancel();}
+    const result=match loop.driveFuture<Result<null,string>>(&work,11500,1024){
+        Ok(value)=>value,Err(_)=>{return Err("cannot drive upload fixture loop");}
+    };
+    match result{Poll.Ready(value)=>{return value;},_=>{return Err("upload fixture did not settle");}}
+}
+fn main():int{
+    const values=match args(){Ok(value)=>value,Err(error)=>{eprint(error);return 64;}};
+    match run(values){Ok(_)=>{return 0;},Err(error)=>{eprint(error);return 1;}}
+}

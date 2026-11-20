@@ -1,0 +1,147 @@
+// Frame I/O for an application-authorized HTTP/1.1 WebSocket upgrade.
+@cfg(os=="macos"||os=="ios"||os=="android"||os=="linux"||os=="windows"){
+import {HttpRequest} from "std/http1_request";
+import {Frame,FrameDecoder,EndpointRole,Opcode,encodeFrame} from "std/net/websocket/frame";
+import {ServerHandshake,buildServerHandshake} from "std/net/websocket/handshake";
+import {ByteStream,OwnedByteStream,ByteStreamTlsInfo,StreamRole} from "std/net/stream";
+import {Future,ownFuture} from "std/tasks";
+import {share,read,write,clone} from "std/memory";
+import {utf8} from "std/text";
+import {monotonicNanos} from "std/time";
+
+struct _State {
+    owner:OwnedByteStream;
+    decoder:FrameDecoder;
+    protocol:string|null;
+    frameLimit:int;
+    closed:bool=false;
+    peerClose:bool=false;
+    sentClose:bool=false;
+    next:u64=1;
+    reading:u64=0;
+    writing:u64=0;
+}
+export struct WebSocketServerStream { private _state:Shared<_State>; }
+
+export fn upgradeWebSocketServer(owner:OwnedByteStream,request:&HttpRequest,
+    protocols:&string[],readAhead:u8[],frameLimit:int,deadline:u64):Future<Result<WebSocketServerStream,string>>{
+    const handshake=buildServerHandshake(request,protocols);
+    return _upgrade(owner,handshake,readAhead,frameLimit,deadline);
+}
+async fn _upgrade(owner:OwnedByteStream,handshake:Result<ServerHandshake,string>,readAhead:u8[],
+    frameLimit:int,deadline:u64):Result<WebSocketServerStream,string>{
+    const stream=owner.stream();
+    const committed=share(false);
+    defer { if !read(committed,value=>value) { stream.close(); } }
+    const accepted=handshake?;
+    const info=stream.info();
+    if info.role!=StreamRole.Server { return Err("WebSocket upgrade requires a server byte stream"); }
+    match &info.tls {
+        tls:ByteStreamTlsInfo => {
+            if tls.negotiatedAlpn!="" && tls.negotiatedAlpn!="http/1.1" {
+                return Err("WebSocket upgrade requires HTTP/1.1 transport");
+            }
+        },
+        null => {},
+    }
+    let decoder=FrameDecoder.make(EndpointRole.Server,frameLimit)?;
+    decoder.feed(&readAhead)?;
+    (await ownFuture(stream.writeAll(utf8(&accepted.responseHead)?,deadline)))?;
+    const state=share(new _State{owner:owner,decoder:decoder,protocol:accepted.selectedProtocol,frameLimit:frameLimit});
+    write(committed,value=>{value=true;});
+    return Ok(new WebSocketServerStream{_state:state});
+}
+export fn WebSocketServerStream.selectedProtocol(self:&Self):string|null =>
+    read(self._state,state=>clone(state.protocol));
+
+fn _close(state:&Shared<_State>):bool{
+    const stream=write(state,(value:&mut _State):ByteStream|null=>{
+        if value.closed { return null; }
+        value.closed=true;
+        value.decoder.clear();
+        return value.owner.stream();
+    });
+    match stream {
+        value:ByteStream => { value.close(); return true; },
+        null => { return false; },
+    }
+}
+export fn WebSocketServerStream.close(self:&Self):bool => _close(self._state);
+
+fn _begin(state:&Shared<_State>,writing:bool,closeFrame:bool):Result<u64,string>{
+    return write(state,(value:&mut _State):Result<u64,string>=>{
+        if value.closed || (writing && value.sentClose) || (!writing && value.peerClose) {
+            return Err("WebSocket stream direction is closed");
+        }
+        if writing && value.peerClose && !closeFrame { return Err("WebSocket peer is closing"); }
+        if (writing && value.writing!=0) || (!writing && value.reading!=0) {
+            return Err("WebSocket direction already has an operation");
+        }
+        if value.next==u64(18446744073709551615) { return Err("WebSocket operation generation exhausted"); }
+        const id=value.next;
+        value.next+=1;
+        if writing { value.writing=id; } else { value.reading=id; }
+        return Ok(id);
+    });
+}
+fn _finish(state:&Shared<_State>,id:u64,writing:bool,closeFrame:bool):Result<null,string>{
+    const complete=write(state,(value:&mut _State):Result<bool,string>=>{
+        if value.closed { return Err("WebSocket closed during frame I/O"); }
+        if writing {
+            if value.writing!=id { return Err("WebSocket write ownership was retired"); }
+            value.writing=0;
+            value.sentClose=closeFrame;
+        } else {
+            if value.reading!=id { return Err("WebSocket read ownership was retired"); }
+            value.reading=0;
+            value.peerClose=closeFrame;
+        }
+        return Ok(value.sentClose && value.peerClose);
+    })?;
+    if complete { _close(state); }
+    return Ok(null);
+}
+fn _abandon(state:&Shared<_State>,id:u64,writing:bool){
+    const pending=read(state,value=>(writing && value.writing==id) || (!writing && value.reading==id));
+    if pending { _close(state); }
+}
+async fn _receive(state:Shared<_State>,deadline:u64):Result<Frame,string>{
+    const id=_begin(state,false,false)?;
+    defer { _abandon(state,id,false); }
+    const stream=read(state,value=>value.owner.stream());
+    while true {
+        if deadline<=monotonicNanos() { return Err("WebSocket read deadline expired"); }
+        const next=write(state,value=>value.decoder.next())?;
+        match next {
+            frame:Frame => {
+                _finish(state,id,false,frame.opcode==Opcode.Close)?;
+                return Ok(frame);
+            },
+            null => {},
+        }
+        const chunk=(await ownFuture(stream.read(4096,deadline)))?;
+        if chunk.length==0 {
+            read(state,value=>value.decoder.finish())?;
+            return Err("WebSocket peer closed before sending a close frame");
+        }
+        write(state,value=>value.decoder.feed(&chunk))?;
+    }
+    return Err("unreachable WebSocket read");
+}
+export fn WebSocketServerStream.readFrame(self:&Self,deadline:u64):Future<Result<Frame,string>> =>
+    _receive(clone(self._state),deadline);
+
+async fn _send(state:Shared<_State>,frame:Frame,deadline:u64):Result<null,string>{
+    const allowed=read(state,value=>value.frameLimit);
+    if frame.payload.length>allowed { return Err("WebSocket frame exceeds configured limit"); }
+    const isClose=frame.opcode==Opcode.Close;
+    const bytes=encodeFrame(&frame,EndpointRole.Server,null)?;
+    const id=_begin(state,true,isClose)?;
+    defer { _abandon(state,id,true); }
+    const stream=read(state,value=>value.owner.stream());
+    (await ownFuture(stream.writeAll(bytes,deadline)))?;
+    return _finish(state,id,true,isClose);
+}
+export fn WebSocketServerStream.writeFrame(self:&Self,frame:Frame,deadline:u64):Future<Result<null,string>> =>
+    _send(clone(self._state),frame,deadline);
+}

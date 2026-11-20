@@ -45,11 +45,18 @@ busy 64, value-present 128 and range-present 256. Ranges must be finite,
 ordered and contain the current value. Snapshot replay does not mutate the
 logical controls. Protected input keeps its secure role and exposes no value.
 
-The bridge maps AppKit roles/subroles, scalar values/ranges and selected/expanded
-properties; read-only and disabled state also gate actions. Busy/multiselect
-compatibility queries do not establish screen-reader behavior. This API does
-not create a virtual child hierarchy. Native offscreen object tests and service
-symbol checks are separate from real VoiceOver/window validation.
+The bridge maps AppKit roles and subroles, scalar values and ranges, and selected
+and expanded properties. Read-only and disabled state gate actions.
+
+The optional `ui_semantics_popup_begin(parentKey)` and
+`ui_semantics_popup_end(parentKey, start)` pair stages direct accessibility
+children for a painted, expanded combobox. Begin returns a positive pending
+frame cursor. End applies the parent to the buttons and text registered after
+that cursor. The native tree publishes these children in paint order after the
+frame commits. The option keys still own their actions, and the backdrop
+retains its window-level dismissal action. Providers that omit both symbols
+continue using scalar metadata and window-level options. VoiceOver navigation
+requires separate verification.
 
 Optional affine ABI 1 scopes graphics changes to one draw frame, context,
 capture and clip depth. Out-of-order/stale tickets fail, and an unfinished scope

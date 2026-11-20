@@ -2,6 +2,8 @@
 set -euo pipefail
 root=${1:?new private fixture directory}
 ssl=${2:-openssl}
+server_dns=${3:-localhost}
+[[ "$server_dns" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]]
 umask 077
 mkdir "$root"
 
@@ -17,7 +19,7 @@ make_leaf() {
         -subj "/CN=$name" -out "$root/$name.csr" -keyout "$root/$name.key"
     printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\n' "$role" > "$root/$name.ext"
     if [[ "$role" == serverAuth ]]; then
-        printf 'subjectAltName=DNS:localhost\n' >> "$root/$name.ext"
+        printf 'subjectAltName=DNS:%s\n' "$server_dns" >> "$root/$name.ext"
     fi
     "$ssl" x509 -req -in "$root/$name.csr" -CA "$root/$ca.pem" -CAkey "$root/$ca.key" \
         -CAcreateserial -days 2 -sha256 -extfile "$root/$name.ext" -out "$root/$name.pem"

@@ -4,17 +4,22 @@
     import {Pointer, fromAddress, nullPointer} from "std/ffi";
     import {allocate, release, fill, offset, loadU64, storeU64, atomicLoadAligned} from "std/raw";
     import {clone, read, share, write} from "std/memory";
+    import {Future, ownFuture, sleep} from "std/tasks";
+    import {NativeLease} from "std/ffi/resource";
 
     export struct ScalarWorkerEntry {private _address:u64;}
     fn _scalarWorkerEntry(address:u64):ScalarWorkerEntry=>new ScalarWorkerEntry{_address:address};
     export macro scalarWorkerEntry(leaf:expr)=>_scalarWorkerEntry(workerEntryPrimitive(leaf));
 
-    struct _WorkerState {thread:u64;job:u64;pin:u64;result:u64;cancelled:bool;joined:bool;}
+    struct _WorkerWake {descriptor:int;address:u64;lease:NativeLease;}
+    struct _WorkerState {thread:u64;job:u64;pin:u64;result:u64;cancelled:bool;joined:bool;wakeLease:NativeLease|null;}
     export struct ScalarWorker {private _state: Shared<_WorkerState>;}
     export enum WorkerPoll { Pending, Ready(u64), Cancelled }
     const _LIMIT=16;
     let _activeWorkers:Shared<int> = share(0);
     @cfg(os=="windows") {
+    const _JOB_BYTES:u64=24;
+    fn _configureWake(job:&Pointer,wake:&(_WorkerWake|null)){}
     import native fn _createThread(attrs:Pointer,stack:u64,entry:Pointer,job:Pointer,flags:u32,id:Pointer):u64 from "kernel32.dll" as "CreateThread";
     import native fn _waitThread(thread:u64,milliseconds:u32):u32 from "kernel32.dll" as "WaitForSingleObject";
     import native fn _closeThread(thread:u64):int from "kernel32.dll" as "CloseHandle";
@@ -40,6 +45,19 @@
         return Ok(null);
     }
     } else {
+    import {loadI32,storeI32} from "std/raw";
+    const _JOB_BYTES:u64=40;
+    fn _configureWake(job:&Pointer,wake:&(_WorkerWake|null)){
+        // The compiler's POSIX trampoline reads this optional suffix after
+        // publishing the result. The ordinary scalar path leaves it zeroed.
+        match &wake {
+            value:_WorkerWake=>{
+                unsafe storeU64(unsafe offset(job,24),value.address);
+                unsafe storeI32(unsafe offset(job,32),value.descriptor);
+            },
+            null=>{}
+        }
+    }
     import native fn _create(thread:&mut u64,attrs:Pointer,entry:Pointer,job:Pointer):int from "c" as "pthread_create";
     import native fn _join(thread:u64,result:Pointer):int from "c" as "pthread_join";
     import native fn _dladdr(address:Pointer,info:Pointer):int from "c" as "dladdr";
@@ -80,16 +98,19 @@
     }
     }
     fn _leave(){write(_activeWorkers,count=>{count-=1;});}
-    fn _startScalarWorker(entry:ScalarWorkerEntry,input:u64):Result<ScalarWorker,string>{
+    fn _startScalarWorker(entry:ScalarWorkerEntry,input:u64,wake:_WorkerWake|null):Result<ScalarWorker,string>{
         const pin=_pin(entry._address)?;
         if !write(_activeWorkers,count=>{if count>=_LIMIT{return false;}count+=1;return true;}) {
             _unpin(pin);return Err("scalar worker limit reached");
         }
-        const job=unsafe allocate(24);const address=job.address();
-        unsafe fill(job,u8(0),24);unsafe storeU64(job,input);
+        const job=unsafe allocate(_JOB_BYTES);const address=job.address();
+        if job.isNull(){_leave();_unpin(pin);return Err("cannot allocate scalar worker job");}
+        unsafe fill(job,u8(0),_JOB_BYTES);unsafe storeU64(job,input);
+        _configureWake(job,wake);
         const thread=match _startNative(entry._address,job){Ok(value)=>value,Err(message)=>{unsafe release(job);_leave();_unpin(pin);return Err(message);}};
+        const lease:NativeLease|null=match &wake{value:_WorkerWake=>clone(value.lease),null=>null};
         return Ok(new ScalarWorker{_state:share(new _WorkerState{
-            thread:thread,job:address,pin:pin,result:0,cancelled:false,joined:false
+            thread:thread,job:address,pin:pin,result:0,cancelled:false,joined:false,wakeLease:lease
         })});
     }
     fn _snapshot(state:&_WorkerState):WorkerPoll{
@@ -101,13 +122,20 @@
         if state.joined{return Ok(_snapshot(state));}
         _joinNative(state.thread)?;
         const value=unsafe loadU64(unsafe fromAddress(state.job+8));
-        const outcome=write(self._state,current=>{current.result=value;current.joined=true;return _snapshot(current);});
+        const outcome=write(self._state,current=>{
+            current.result=value;current.joined=true;current.wakeLease=null;
+            return _snapshot(current);
+        });
         unsafe release(unsafe fromAddress(state.job));_unpin(state.pin);_leave();
+        match &state.wakeLease {lease:NativeLease=>{lease.release();},null=>{}}
         return Ok(outcome);
     }
+    fn _published(worker:&ScalarWorker):bool{
+        const job=read(worker._state,state=>{if state.joined{return u64(0);}return state.job;});
+        return job==0 || unsafe atomicLoadAligned(unsafe fromAddress(job+16))!=0;
+    }
     export fn ScalarWorker.poll(self:&Self):Result<WorkerPoll,string>{
-        const job=read(self._state,state=>{if state.joined{return u64(0);}return state.job;});
-        if job!=0 && unsafe atomicLoadAligned(unsafe fromAddress(job+16))==0{return Ok(WorkerPoll.Pending);}
+        if !_published(self){return Ok(WorkerPoll.Pending);}
         return self.join();
     }
     // Cancellation discards the result. The leaf may already be executing.
@@ -119,8 +147,121 @@
         });
     }
     export fn withScalarWorker<T>(entry:ScalarWorkerEntry,input:u64,body:&fn(&ScalarWorker):Result<T,string>):Result<T,string>{
-        const worker=_startScalarWorker(entry,input)?;
+        const worker=_startScalarWorker(entry,input,null)?;
         const value=body(worker);worker.join()?;
         return value;
+    }
+
+    fn _drainCancelledWorker(worker:&ScalarWorker):void{
+        worker.cancel();
+        worker.join();
+    }
+
+    export async fn withScalarWorkerAsync<T>(entry:ScalarWorkerEntry,input:u64,body:fn(&ScalarWorker):Future<Result<T,string>>):Result<T,string>{
+        const worker=_startScalarWorker(entry,input,null)?;
+        const needsDrain=share(true);
+        defer {
+            if read(needsDrain,needed=>needed){_drainCancelledWorker(worker);}
+        }
+        const result=await ownFuture(body(worker));
+        while !_published(worker){await ownFuture(sleep(1));}
+        // Preserve a native join error and keep its storage conservatively pinned.
+        // Cancellation cleanup only owns paths that exit before this join.
+        write(needsDrain,needed=>{needed=false;});
+        worker.join()?;
+        return result;
+    }
+
+    @cfg(os=="macos"||os=="linux") {
+    import {utf8,free} from "std/ffi";
+    import {NativeResource,ownNativeResource} from "std/ffi/resource";
+    import {IoLoop,IoStatus} from "std/io_loop";
+    import native fn _wakeSymbol(image:Pointer,name:Pointer):Pointer from "c" as "dlsym";
+    import native fn _socketPair(domain:int,kind:int,protocol:int,descriptors:Pointer):int from "c" as "socketpair";
+    import native fn _descriptorFlags(fd:int,command:int,... flags:int):int from "c" as "fcntl";
+    import native fn _closeDescriptor(fd:int):int from "c" as "close";
+
+    struct _WakePair {resource:NativeResource;readFd:int;writeFd:int;shutdown:u64;}
+    @cfg(os=="macos") {
+        fn _wakeLibraries():string[]=>["/usr/lib/libSystem.B.dylib"];
+        const _WAKE_SOCKET_KIND=1;
+        const _WAKE_OPEN_FLAGS=6; // RTLD_NOW | RTLD_LOCAL
+    } else {
+        fn _wakeLibraries():string[]=>["libc.so.6","libc.so"];
+        const _WAKE_SOCKET_KIND=524289; // SOCK_STREAM | SOCK_CLOEXEC
+        const _WAKE_OPEN_FLAGS=2; // RTLD_NOW; RTLD_LOCAL is zero
+    }
+    fn _openWakeLibrary():Result<Pointer,string>{
+        const libraries=_wakeLibraries();
+        for(let i=0;i<libraries.length;i+=1){
+            const name=utf8(libraries[i])?;
+            const image=unsafe _dlopen(clone(name),_WAKE_OPEN_FLAGS);
+            unsafe free(name);
+            if !image.isNull(){return Ok(image);}
+        }
+        return Err("cannot open the POSIX worker notification library");
+    }
+    fn _closeWakePair(storage:Pointer){
+        const reader=unsafe loadI32(storage);const writer=unsafe loadI32(unsafe offset(storage,4));
+        unsafe _closeDescriptor(reader);unsafe _closeDescriptor(writer);unsafe release(storage);
+    }
+    fn _prepareWakePair(image:&Pointer):Result<_WakePair,string>{
+        const operation=utf8("shutdown")?;
+        const shutdown=unsafe _wakeSymbol(clone(image),clone(operation));unsafe free(operation);
+        if shutdown.isNull(){return Err("cannot resolve the POSIX worker shutdown function");}
+        const storage=unsafe allocate(8);
+        if storage.isNull(){return Err("cannot allocate POSIX worker descriptors");}
+        if unsafe _socketPair(1,_WAKE_SOCKET_KIND,0,clone(storage))!=0{
+            unsafe release(storage);return Err("cannot create POSIX worker notification socketpair");
+        }
+        const readFd=unsafe loadI32(storage);const writeFd=unsafe loadI32(unsafe offset(storage,4));
+        // F_SETFD / FD_CLOEXEC is needed on Darwin. Linux also sets it at creation.
+        if unsafe _descriptorFlags(readFd,2,1)!=0||unsafe _descriptorFlags(writeFd,2,1)!=0{
+            _closeWakePair(storage);return Err("cannot mark POSIX worker descriptors close-on-exec");
+        }
+        const library=image.address();
+        const resource=match unsafe ownNativeResource(clone(storage),pointer=>{
+            _closeWakePair(pointer);_unpin(library);
+        }){
+            Ok(value)=>value,
+            Err(message)=>{_closeWakePair(storage);return Err(message);}
+        };
+        return Ok(new _WakePair{resource:resource,readFd:readFd,writeFd:writeFd,shutdown:shutdown.address()});
+    }
+    fn _makeWakePair():Result<_WakePair,string>{
+        const image=_openWakeLibrary()?;
+        match _prepareWakePair(image){
+            Ok(pair)=>{return Ok(pair);},
+            Err(message)=>{_unpin(image.address());return Err(message);}
+        }
+    }
+
+    export async fn withScalarWorkerOnLoop<T>(loop:IoLoop,entry:ScalarWorkerEntry,input:u64,body:fn(&ScalarWorker):Future<Result<T,string>>):Result<T,string>{
+        const pair=_makeWakePair()?;
+        defer{pair.resource.close();}
+        const wait=match loop.waitReadable(pair.readFd,-1){
+            Ok(value)=>value,
+            Err(_)=>{return Err("scalar worker completion needs a live I/O loop registration");}
+        };
+        defer{wait.cancel();}
+        const lease=pair.resource.acquire()?;
+        const wake=new _WorkerWake{descriptor:pair.writeFd,address:pair.shutdown,lease:clone(lease)};
+        const worker=match _startScalarWorker(entry,input,wake){
+            Ok(value)=>value,
+            Err(message)=>{lease.release();return Err(message);}
+        };
+        const needsDrain=share(true);
+        defer{if read(needsDrain,needed=>needed){_drainCancelledWorker(worker);}}
+        const result=await ownFuture(body(worker));
+        if !_published(worker){
+            const ready=await ownFuture(wait.future());
+            if ready.status!=IoStatus.Ready||ready.invalid||ready.error||!_published(worker){
+                return Err("scalar worker completion listener closed or failed");
+            }
+        }
+        write(needsDrain,needed=>{needed=false;});
+        worker.join()?;
+        return result;
+    }
     }
 }

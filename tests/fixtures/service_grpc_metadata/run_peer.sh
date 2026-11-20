@@ -5,6 +5,7 @@ server=${1:?server executable}
 grpcurl=${2:?grpcurl executable}
 pki=${3:?fixture certificate directory}
 out=${4:?new log directory}
+group=${5:-existing}
 fixture=$(cd "$(dirname "$0")" && pwd -P)
 mkdir "$out"
 pid=
@@ -20,8 +21,10 @@ run_case() {
     local mode=$1 method=Echo identity=approved denied= matches=1 status=0 port= attempt=
     local server_log="$out/$mode-server.log" client_log="$out/$mode-client.log"
     case "$mode" in
-        reserved|combined-limit) denied=Internal;;
-        wrong-client) identity=other; denied=PermissionDenied; matches=0;;
+        reserved|combined-limit|error-reserved|error-combined-limit|error-invalid-success) denied=Internal;;
+        wrong-client|error-wrong-client) identity=other; denied=PermissionDenied; matches=0;;
+        error-metadata) denied=Aborted;;
+        error-trailers-only) denied=NotFound;;
         watch) method=Watch;;
     esac
     timeout --kill-after=2 10 "$server" "$pki" "$fixture/schema.proto" "$mode" > "$server_log" 2>&1 &
@@ -50,10 +53,22 @@ run_case() {
     grep -Fx "released $mode $matches" "$server_log"
     if [[ -n "$denied" ]]; then
         if (( status == 0 )) || ! grep -Eq "^[[:space:]]*Code: $denied$" "$client_log" ||
-            grep -Eq '^[[:space:]]*(x-proof-header:|x-proof-trailer:|"value":)' "$client_log"; then
+            grep -Eq '^[[:space:]]*"value":' "$client_log"; then
             cat "$client_log" >&2
             return 1
         fi
+        grep -Fxq 'Sent 1 request and received 0 responses' "$client_log"
+        case "$mode" in
+            error-metadata)
+                test "$(awk '/^Response headers received:/{section=1} /^Response trailers received:/{section=2} section==1 && /^x-proof-header: /{print $2}' "$client_log")" = $'first\nsecond'
+                test "$(application_trailers "$client_log")" = $'finished\nreported'
+                ;;
+            error-trailers-only)
+                if grep -Eq '^[[:space:]]*x-proof-header:' "$client_log"; then cat "$client_log" >&2; return 1; fi
+                test "$(application_trailers "$client_log")" = $'finished\nreported'
+                ;;
+            *) if grep -Eq '^[[:space:]]*x-proof-(header|trailer):' "$client_log"; then cat "$client_log" >&2; return 1; fi;;
+        esac
         return 0
     fi
     if (( status != 0 )); then cat "$client_log" >&2; return 1; fi
@@ -64,10 +79,22 @@ run_case() {
     else
         test "$payloads" = cGluZw==
         test "$(sed -n 's/^[[:space:]]*x-proof-header: //p' "$client_log")" = $'first\nsecond'
-        grep -Eq '^[[:space:]]*x-proof-trailer: finished$' "$client_log"
+        if [[ "$mode" == outcome-success ]]; then
+            test "$(application_trailers "$client_log")" = $'finished\nreported'
+        else
+            grep -Eq '^[[:space:]]*x-proof-trailer: finished$' "$client_log"
+        fi
     fi
 }
 
-for mode in echo reserved combined-limit wrong-client watch; do
+application_trailers(){
+    awk '/^Response trailers received:/{trailing=1} trailing && /^x-proof-trailer: /{print $2}' "$1"
+}
+case "$group" in
+    existing) modes=(echo reserved combined-limit wrong-client watch);;
+    errors) modes=(error-metadata error-trailers-only error-reserved error-combined-limit error-invalid-success error-wrong-client outcome-success);;
+    *) exit 64;;
+esac
+for mode in "${modes[@]}"; do
     run_case "$mode"
 done

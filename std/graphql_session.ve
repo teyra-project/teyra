@@ -1,0 +1,332 @@
+// A bounded graphql-transport-ws session on an authorized server upgrade.
+@cfg(os=="macos"||os=="ios"||os=="android"||os=="linux"||os=="windows"){
+import {Json,JsonEntry} from "std/json";
+import {GraphqlConnection,GraphqlEventSource,GraphqlEmission,GraphqlSubscription,newGraphqlConnection} from "std/graphql/subscription";
+import {GraphqlWsClientMessage,GraphqlWsServerMessage,GraphqlWsSubscribe,GraphqlWsOperationPayload,decodeGraphqlWsClient,encodeGraphqlWsServer} from "std/graphql/transport_ws";
+import {WebSocketServerStream} from "std/net/websocket/server";
+import {Frame,FragmentAssembler,Message,Opcode,newFragmentAssembler} from "std/net/websocket/frame";
+import {Channel,ChannelRead,ChannelError,TimeoutResult,withTimeout} from "std/channel";
+import {Deferred,Future,Task,TaskGroup,deferred,ownFuture} from "std/tasks";
+import {Map} from "std/maps";
+import {clone} from "std/memory";
+import {utf8} from "std/text";
+import {monotonicNanos} from "std/time";
+
+export struct GraphqlWsSessionOptions {
+    initializationTimeoutMs:int=3000;
+    idleTimeoutMs:int=60000;
+    writeTimeoutMs:int=5000;
+    maxMessageBytes:int=65536;
+    maxOperations:int=16;
+}
+export struct GraphqlWsSessionHandlers {
+    authenticate:fn(&Json):bool;
+    subscribe:fn(&GraphqlWsSubscribe):Result<GraphqlEventSource,string>;
+}
+
+struct _FrameEvent { outcome:Result<Frame,string>; receivedAt:u64; resume:Deferred<null>; }
+struct _OperationEvent {
+    id:string;
+    generation:u64;
+    outcome:Result<GraphqlEmission,string>;
+    resume:Deferred<null>;
+}
+enum _Event { Incoming(_FrameEvent), Produced(_OperationEvent) }
+enum _Action { Continue, Send(Frame), Close(Frame), ReplyClose(Frame) }
+struct _Work { action:_Action; resume:Deferred<null>; }
+struct _Active { generation:u64; subscription:GraphqlSubscription; worker:Future<null>; }
+struct _Session {
+    connection:GraphqlConnection;
+    tasks:TaskGroup;
+    inbox:Channel<_Event>;
+    options:GraphqlWsSessionOptions;
+    handlers:GraphqlWsSessionHandlers;
+    active:Map<string,_Active>;
+    fragments:FragmentAssembler;
+    fragmentBytes:int=0;
+    generation:u64=0;
+    ready:bool=false;
+}
+
+fn _validate(options:&GraphqlWsSessionOptions):Result<null,string>{
+    if options.initializationTimeoutMs<1 || options.initializationTimeoutMs>60000
+        || options.idleTimeoutMs<=options.initializationTimeoutMs || options.idleTimeoutMs>86400000
+        || options.writeTimeoutMs<1 || options.writeTimeoutMs>60000 {
+        return Err("invalid GraphQL WebSocket session timeouts");
+    }
+    if options.maxMessageBytes<1024 || options.maxMessageBytes>1048576
+        || options.maxOperations<1 || options.maxOperations>256 {
+        return Err("invalid GraphQL WebSocket session limits");
+    }
+    return Ok(null);
+}
+fn _until(milliseconds:int):u64 => monotonicNanos()+u64(milliseconds)*u64(1000000);
+
+async fn _read(stream:WebSocketServerStream,inbox:Channel<_Event>,idleTimeoutMs:int):null{
+    while true {
+        const outcome=await ownFuture(stream.readFrame(_until(idleTimeoutMs)));
+        const terminal=match &outcome { Ok(frame)=>frame.opcode==Opcode.Close, Err(_)=>true };
+        const resume=deferred<null>();
+        const event=_Event.Incoming(new _FrameEvent{outcome:outcome,receivedAt:monotonicNanos(),resume:clone(resume)});
+        match await ownFuture(inbox.send(event)) { Err(_)=>{return null;}, Ok(_)=>{} }
+        if terminal { return null; }
+        await ownFuture(resume.future());
+    }
+    return null;
+}
+async fn _produce(subscription:GraphqlSubscription,id:string,generation:u64,inbox:Channel<_Event>):null{
+    while true {
+        const outcome=await ownFuture(subscription.next());
+        const terminal=match &outcome {
+            Ok(emission)=>match &emission { GraphqlEmission.Next(_)=>false, GraphqlEmission.Complete=>true },
+            Err(_)=>true,
+        };
+        const resume=deferred<null>();
+        const event=_Event.Produced(new _OperationEvent{id:id,generation:generation,outcome:outcome,resume:clone(resume)});
+        match await ownFuture(inbox.send(event)) { Err(_)=>{return null;}, Ok(_)=>{} }
+        if terminal { return null; }
+        // Advance the source only after the sole writer has delivered this result.
+        await ownFuture(resume.future());
+    }
+    return null;
+}
+fn _channelValue(result:Result<ChannelRead<_Event>,ChannelError>):Result<_Event|null,string>{
+    match result {
+        Ok(item)=>match item {
+            ChannelRead<_Event>.Value(event)=>{return Ok(event);},
+            ChannelRead<_Event>.Closed=>{return Err("GraphQL WebSocket session inbox closed");},
+        },
+        Err(_)=>{return Err("GraphQL WebSocket session inbox failed");},
+    }
+}
+async fn _next(inbox:Channel<_Event>,ready:bool,deadline:u64):Result<_Event|null,string>{
+    if ready { return _channelValue(await ownFuture(inbox.receive())); }
+    const now=monotonicNanos();
+    if now>=deadline { return Ok(null); }
+    const remaining=int((deadline-now+u64(999999))/u64(1000000));
+    // Racing the channel wait leaves the transport read available during a close write.
+    const received=(await ownFuture(withTimeout(inbox.receive(),remaining)))?;
+    match received {
+        TimeoutResult<Result<ChannelRead<_Event>,ChannelError>>.Ready(value)=>{return _channelValue(value);},
+        TimeoutResult<Result<ChannelRead<_Event>,ChannelError>>.TimedOut=>{return Ok(null);},
+        TimeoutResult<Result<ChannelRead<_Event>,ChannelError>>.Cancelled=>{
+            return Err("GraphQL WebSocket inbox wait cancelled");
+        },
+    }
+}
+fn _closing(code:int,reason:&string):Result<_Action,string>{
+    let payload:u8[]=[u8((code>>8)&255),u8(code&255)];
+    payload.pushAll(utf8(reason)?);
+    return Ok(_Action.Close(new Frame{fin:true,opcode:Opcode.Close,payload:payload}));
+}
+fn _emit(message:&GraphqlWsServerMessage,limit:int):Result<_Action,string>{
+    const payload=encodeGraphqlWsServer(message,limit)?;
+    return Ok(_Action.Send(new Frame{fin:true,opcode:Opcode.Text,payload:payload}));
+}
+fn _operationError(id:&string,message:&string,limit:int):Result<_Action,string>{
+    const errors=Json.Array([Json.Object([new JsonEntry{key:"message",value:Json.String(clone(message))}])]);
+    return _emit(GraphqlWsServerMessage.Error(new GraphqlWsOperationPayload{id:clone(id),payload:errors}),limit);
+}
+fn _cancel(state:&mut _Session,id:&string):void{
+    match state.active.remove(id) {
+        active:_Active=>{active.subscription.cancel();active.worker.cancel();},
+        null=>{},
+    }
+}
+fn _start(state:&mut _Session,payload:GraphqlWsSubscribe):Result<_Action,string>{
+    if !state.ready { return _closing(4401,"Unauthorized"); }
+    const id=payload.id;
+    if state.active.has(&id) { return _closing(4409,"Subscriber already exists"); }
+    const limit=state.options.maxMessageBytes;
+    if state.active.size()>=state.options.maxOperations || state.generation==u64(18446744073709551615) {
+        return _operationError(&id,"GraphQL connection operation limit reached",limit);
+    }
+    const open=clone(state.handlers.subscribe);
+    const subscription=match state.connection.subscribe(id,()=>open(&payload)) {
+        Ok(value)=>value,
+        Err(_)=>{return _operationError(&id,"GraphQL operation could not be started",limit);},
+    };
+    state.generation+=1;
+    const generation=state.generation;
+    const inbox=clone(state.inbox);
+    const worker=state.tasks.run(()=>_produce(clone(subscription),id,generation,clone(inbox)));
+    state.active.set(id,new _Active{generation:generation,subscription:subscription,worker:worker});
+    return Ok(_Action.Continue());
+}
+fn _handleClient(state:&mut _Session,message:GraphqlWsClientMessage):Result<_Action,string>{
+    const limit=state.options.maxMessageBytes;
+    match message {
+        GraphqlWsClientMessage.ConnectionInit(payload)=>{
+            if state.ready { return _closing(4429,"Too many initialisation requests"); }
+            const params=match payload { item:Json=>item, null=>Json.Null() };
+            match state.connection.authenticate(&params,clone(state.handlers.authenticate)) {
+                Err(_)=>{return _closing(4403,"Forbidden");}, Ok(_)=>{},
+            }
+            state.ready=true;
+            return _emit(GraphqlWsServerMessage.ConnectionAck(null),limit);
+        },
+        GraphqlWsClientMessage.Ping(payload)=>{
+            match _emit(GraphqlWsServerMessage.Pong(payload),limit) {
+                Ok(action)=>{return Ok(action);},
+                Err(_)=>{return _closing(1009,"Heartbeat exceeds message limit");},
+            }
+        },
+        GraphqlWsClientMessage.Pong(_)=>{return Ok(_Action.Continue());},
+        GraphqlWsClientMessage.Subscribe(payload)=>{return _start(state,payload);},
+        GraphqlWsClientMessage.Complete(id)=>{_cancel(state,&id);return Ok(_Action.Continue());},
+    }
+}
+fn _handleFrame(state:&mut _Session,frame:Frame):Result<_Action,string>{
+    match frame.opcode {
+        Opcode.Close=>{return Ok(_Action.ReplyClose(frame));},
+        Opcode.Ping=>{return Ok(_Action.Send(new Frame{fin:true,opcode:Opcode.Pong,payload:clone(frame.payload)}));},
+        Opcode.Pong=>{return Ok(_Action.Continue());},
+        Opcode.Binary=>{return _closing(4400,"Expected a JSON text message");},
+        _=>{},
+    }
+    const limit=state.options.maxMessageBytes;
+    if frame.payload.length>limit-state.fragmentBytes { return _closing(1009,"Message exceeds configured limit"); }
+    const assembled=match state.fragments.accept(&frame) {
+        Ok(value)=>value,
+        Err(_)=>{return _closing(4400,"Invalid WebSocket message");},
+    };
+    state.fragmentBytes+=frame.payload.length;
+    match assembled {
+        message:Message=>{
+            state.fragmentBytes=0;
+            match decodeGraphqlWsClient(&message.payload,limit) {
+                Ok(value)=>{return _handleClient(state,value);},
+                Err(_)=>{return _closing(4400,"Invalid GraphQL WebSocket message");},
+            }
+        },
+        null=>{return Ok(_Action.Continue());},
+    }
+}
+fn _handleResult(state:&mut _Session,event:_OperationEvent):Result<_Action,string>{
+    const id=event.id;
+    match state.active.get(&id) {
+        active:_Active=>{if active.generation!=event.generation { return Ok(_Action.Continue()); }},
+        null=>{return Ok(_Action.Continue());},
+    }
+    const limit=state.options.maxMessageBytes;
+    match clone(event.outcome) {
+        Ok(emission)=>match emission {
+            GraphqlEmission.Next(payload)=>{
+                const message=GraphqlWsServerMessage.Next(new GraphqlWsOperationPayload{id:id,payload:payload});
+                match _emit(&message,limit) {
+                    Ok(action)=>{return Ok(action);},
+                    Err(_)=>{_cancel(state,&id);return _operationError(&id,"GraphQL result exceeds the configured wire profile",limit);},
+                }
+            },
+            GraphqlEmission.Complete=>{
+                _cancel(state,&id);
+                return _emit(GraphqlWsServerMessage.Complete(id),limit);
+            },
+        },
+        Err(_)=>{_cancel(state,&id);return _operationError(&id,"GraphQL subscription source failed",limit);},
+    }
+}
+// After a locally initiated close, allow the peer to reply within the same
+// bounded write profile. Only transport input can advance the close handshake.
+async fn _awaitPeerClose(inbox:Channel<_Event>,deadline:u64):null{
+    while true {
+        const received=await ownFuture(_next(clone(inbox),false,deadline));
+        const event=match received {
+            Ok(value)=>match value { item:_Event=>item, null=>{return null;} },
+            Err(_)=>{return null;},
+        };
+        match event {
+            _Event.Incoming(input)=>{
+                match &input.outcome {
+                    Ok(frame)=>{if frame.opcode==Opcode.Close { return null; }},
+                    Err(_)=>{return null;},
+                }
+                input.resume.resolve(null);
+            },
+            _Event.Produced(_)=>{},
+        }
+    }
+    return null;
+}
+fn _incomingWork(state:&mut _Session,input:&_FrameEvent,initializationDeadline:u64):Result<_Work,string>{
+    const frame=clone(input.outcome)?;
+    if !state.ready && input.receivedAt>=initializationDeadline && frame.opcode!=Opcode.Close {
+        return Ok(new _Work{action:_closing(4408,"Connection initialisation timeout")?,resume:clone(input.resume)});
+    }
+    return Ok(new _Work{action:_handleFrame(state,frame)?,resume:clone(input.resume)});
+}
+async fn _dispatch(stream:WebSocketServerStream,state:_Session):Result<null,string>{
+    let session=state;
+    const inbox=clone(session.inbox);
+    const initializationDeadline=_until(session.options.initializationTimeoutMs);
+    const writeTimeoutMs=session.options.writeTimeoutMs;
+    while true {
+        const event=(await ownFuture(_next(clone(inbox),session.ready,initializationDeadline)))?;
+        const work=match event {
+            value:_Event=>match value {
+                _Event.Incoming(input)=>_incomingWork(session,&input,initializationDeadline)?,
+                _Event.Produced(output)=>{
+                    const resume=clone(output.resume);
+                    new _Work{action:_handleResult(session,output)?,resume:resume}
+                },
+            },
+            null=>new _Work{action:_closing(4408,"Connection initialisation timeout")?,resume:deferred<null>()},
+        };
+        match clone(work.action) {
+            _Action.Continue=>{},
+            _Action.Send(frame)=>{(await ownFuture(stream.writeFrame(frame,_until(writeTimeoutMs))))?;},
+            _Action.Close(frame)=>{
+                session.connection.close();
+                const deadline=_until(writeTimeoutMs);
+                (await ownFuture(stream.writeFrame(frame,deadline)))?;
+                work.resume.resolve(null);
+                await ownFuture(_awaitPeerClose(clone(inbox),deadline));
+                return Ok(null);
+            },
+            _Action.ReplyClose(frame)=>{
+                return await ownFuture(stream.writeFrame(frame,_until(writeTimeoutMs)));
+            },
+        }
+        work.resume.resolve(null);
+    }
+    return Err("unreachable GraphQL WebSocket session dispatch");
+}
+fn _retire(connection:&GraphqlConnection,stream:&WebSocketServerStream,inbox:&Channel<_Event>,tasks:&TaskGroup):void{
+    connection.close();
+    inbox.close();
+    stream.close();
+    tasks.cancel();
+}
+async fn _serve(stream:WebSocketServerStream,options:GraphqlWsSessionOptions,handlers:GraphqlWsSessionHandlers):Result<null,string>{
+    _validate(&options)?;
+    match stream.selectedProtocol() {
+        protocol:string=>{if protocol!="graphql-transport-ws" { return Err("GraphQL WebSocket subprotocol was not negotiated"); }},
+        null=>{return Err("GraphQL WebSocket subprotocol was not negotiated");},
+    }
+    const connection=newGraphqlConnection(options.maxOperations)?;
+    const tasks=TaskGroup.make();
+    const inbox=Channel<_Event>.make(1,options.maxOperations+1)?;
+    defer { _retire(&connection,&stream,&inbox,&tasks); }
+    const idle=options.idleTimeoutMs;
+    const reader=tasks.run(()=>_read(clone(stream),clone(inbox),idle));
+    const session=new _Session{connection:clone(connection),tasks:clone(tasks),inbox:clone(inbox),
+        options:options,handlers:handlers,active:Map<string,_Active>.make(),fragments:newFragmentAssembler()};
+    const outcome=await ownFuture(_dispatch(clone(stream),session));
+    _retire(&connection,&stream,&inbox,&tasks);
+    await tasks.cancelAndDrain();
+    return outcome;
+}
+
+// The caller authorizes the HTTP route and Origin before upgrading and drives
+// the loop that owns this stream. The session owns the stream until retirement.
+export fn serveGraphqlWsSession(stream:WebSocketServerStream,options:GraphqlWsSessionOptions,
+    handlers:GraphqlWsSessionHandlers):Future<Result<null,string>>{
+    const owner=clone(stream);
+    const session=_serve(stream,options,handlers);
+    match session.task() {
+        task:Task=>{task.onFinish(()=>{owner.close();});},
+        null=>{owner.close();},
+    }
+    return session;
+}
+}

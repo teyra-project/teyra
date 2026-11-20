@@ -1,0 +1,216 @@
+import {readBytes} from "std/fs";
+import {print, eprint} from "std/io";
+import {IoLoop} from "std/io_loop";
+import {clone, share, read, write} from "std/memory";
+import {StreamRole} from "std/net/stream";
+import {args} from "std/process";
+import {TlsServerProtocol, ClientCertificatePolicy, newTlsServerContext} from "std/server/tls";
+import {Poll, ownFuture} from "std/tasks";
+import {TcpListener} from "std/tcp_server";
+import {repeat, toString} from "std/text";
+import {monotonicNanos, sleep} from "std/time";
+import {GrpcMessageStreamLimits, GrpcStreamMessage} from "std/grpc/message_stream";
+import {GrpcStatusCode} from "std/grpc/unary_mapping";
+import {H2ServerLimits, newH2ServerConnection} from "std/http2/server";
+import {newH2TlsConnection} from "std/http2/tls";
+import {GrpcMtlsClientStreamReader, GrpcMtlsServerStreamWriter,
+    bindGrpcMtlsServerStream, bindGrpcMtlsClientStream, bindGrpcMtlsBidi,
+    dispatchGrpcMtlsServerStream, dispatchGrpcMtlsClientStream, dispatchGrpcMtlsBidi} from "std/service/grpc/transport";
+import {ServiceTlsTarget, makeServiceRuntime} from "std/service/runtime";
+import {contract, route, decodeLabel, encodeLabel} from "./server.ve";
+
+const Rows = 128;
+const LabelBytes = 600;
+const MessageBytes = 640;
+const RowWireBytes = 608;
+
+enum Case { Steady, Error, Disconnect }
+struct Progress {
+    received: int = 0;
+    sent: int = 0;
+    ended: bool = false;
+    retired: int = 0;
+    elapsed: u64 = 0;
+}
+
+fn label(index: int): string {
+    const prefix = "row-" + toString(index) + ":";
+    return prefix + repeat("x", LabelBytes - prefix.length);
+}
+
+async fn send(writer: GrpcMtlsServerStreamWriter, index: int, progress: Shared<Progress>): Result<null, GrpcStatusCode> {
+    const payload = encodeLabel(label(index), MessageBytes)?;
+    match await ownFuture(writer.send(&payload)) {
+        Ok(_) => { write(progress, state => { state.sent += 1; }); return Ok(null); },
+        Err(_) => { return Err(GrpcStatusCode.Internal); }
+    }
+}
+
+async fn watch(payload: u8[], writer: GrpcMtlsServerStreamWriter, mode: Case,
+    count: int, progress: Shared<Progress>): Result<null, GrpcStatusCode> {
+    defer { write(progress, state => { state.retired += 1; }); }
+    if decodeLabel(&payload, LabelBytes)? != label(0) { return Err(GrpcStatusCode.InvalidArgument); }
+    write(progress, state => { state.received = 1; });
+    const start = monotonicNanos();
+    for (let i = 0; i < count; i += 1) {
+        (await ownFuture(send(clone(writer), i, clone(progress))))?;
+    }
+    match mode {
+        Case.Disconnect => {
+            print("handler waiting for peer disconnect");
+            await ownFuture(sleep(30000));
+            return Err(GrpcStatusCode.Internal);
+        },
+        Case.Error => { return Err(GrpcStatusCode.Aborted); },
+        Case.Steady => {
+            write(progress, state => { state.elapsed = monotonicNanos() - start; });
+            return Ok(null);
+        }
+    }
+}
+
+async fn receive(reader: GrpcMtlsClientStreamReader, writer: GrpcMtlsServerStreamWriter|null,
+    mode: Case, count: int, progress: Shared<Progress>): Result<null, GrpcStatusCode> {
+    defer { write(progress, state => { state.retired += 1; }); }
+    const start = monotonicNanos();
+    for (let i = 0; i < count; i += 1) {
+        const item = match await ownFuture(reader.next()) {
+            Ok(value) => value,
+            Err(_) => { return Err(GrpcStatusCode.Internal); }
+        };
+        const decoded = match item {
+            message: GrpcStreamMessage => decodeLabel(&message.payload, LabelBytes)?,
+            null => { return Err(GrpcStatusCode.InvalidArgument); }
+        };
+        if decoded != label(i) { return Err(GrpcStatusCode.InvalidArgument); }
+        write(progress, state => { state.received += 1; });
+        match clone(writer) {
+            output: GrpcMtlsServerStreamWriter => { (await ownFuture(send(output, i, clone(progress))))?; },
+            null => {}
+        }
+    }
+    if mode == Case.Disconnect { print("handler waiting for peer disconnect"); }
+    match await ownFuture(reader.next()) {
+        Ok(item) => { if item != null { return Err(GrpcStatusCode.InvalidArgument); } },
+        Err(_) => { return Err(GrpcStatusCode.Cancelled); }
+    }
+    if mode == Case.Disconnect { return Err(GrpcStatusCode.Internal); }
+    write(progress, state => { state.ended = true; });
+    if mode == Case.Error { return Err(GrpcStatusCode.Aborted); }
+    write(progress, state => { state.elapsed = monotonicNanos() - start; });
+    return Ok(null);
+}
+
+async fn upload(reader: GrpcMtlsClientStreamReader, mode: Case, count: int,
+    progress: Shared<Progress>): Result<u8[], GrpcStatusCode> {
+    (await ownFuture(receive(reader, null, mode, count, progress)))?;
+    return encodeLabel("received-" + toString(count), MessageBytes);
+}
+
+async fn serve(loop: IoLoop, pki: string, schema: string, method: string, mode: Case): Result<null, string> {
+    const policy = newTlsServerContext(pki + "/server.pem", pki + "/server.key",
+        TlsServerProtocol.Http2, ClientCertificatePolicy.Required, pki + "/ca.pem")?;
+    defer { policy.close(); }
+    const listener = TcpListener.bindIpv4("127.0.0.1", 0)?;
+    defer { listener.shutdown(); }
+    const port = listener.localPort();
+    const endpoint = new ServiceTlsTarget{host: "127.0.0.1", port: port, authority: "localhost"};
+    const digest = readBytes(pki + "/approved.sha256")?;
+    const configuredRoute = route(&method, &endpoint, &digest);
+    const routeBudget = u64(configuredRoute.maxDurationMs) * u64(1000000);
+    const runtime = match makeServiceRuntime([configuredRoute]) {
+        Ok(value) => value,
+        Err(_) => { return Err("could not make conformance route"); }
+    };
+    const service = contract(&schema)?;
+    const limits = new GrpcMessageStreamLimits{maxMessageBytes: MessageBytes, maxBufferedBytes: 2048,
+        maxQueuedMessages: 1, maxMessages: Rows, maxEncodedBytes: Rows * RowWireBytes};
+    const serverStream = bindGrpcMtlsServerStream(&service, 2, "west", "Streaming", 1, &endpoint, &limits)?;
+    const clientStream = bindGrpcMtlsClientStream(&service, 0, "west", "Streaming", 1, &endpoint, &limits)?;
+    const bidi = bindGrpcMtlsBidi(&service, 1, "west", "Streaming", 1, &endpoint, &limits)?;
+    print("ready " + toString(port));
+    const accepted = (await ownFuture(listener.acceptTlsByteStream(&policy, &loop, monotonicNanos() + 4000000000)))?;
+    const connectedAt = monotonicNanos();
+    const tls = newH2TlsConnection(accepted, StreamRole.Server, 1, 32768)?;
+    const connection = newH2ServerConnection(tls, new H2ServerLimits{maxStreams: 1, maxBufferedBytes: 65535,
+        maxQueuedOutputBytes: 8192, maxWriteBytes: 8192, ioTimeoutNanos: 9000000000})?;
+    defer { connection.close(); }
+    const count = match mode { Case.Steady => Rows, _ => 1 };
+    const progress = share(new Progress{});
+    const serving = connection.serve((head, stream) => {
+        const deadline = monotonicNanos() + 8500000000;
+        if method == "Watch" {
+            return dispatchGrpcMtlsServerStream(clone(serverStream), clone(runtime), head, stream, deadline,
+                (payload, writer) => watch(payload, writer, mode, count, clone(progress)));
+        }
+        if method == "Upload" {
+            return dispatchGrpcMtlsClientStream(clone(clientStream), clone(runtime), head, stream, deadline,
+                reader => upload(reader, mode, count, clone(progress)));
+        }
+        return dispatchGrpcMtlsBidi(clone(bidi), clone(runtime), head, stream, deadline,
+            (reader, writer) => receive(reader, writer, mode, count, clone(progress)));
+    });
+    const stats = (await ownFuture(serving))?;
+    if mode == Case.Disconnect {
+        if monotonicNanos() - connectedAt >= routeBudget {
+            return Err("the disconnected handler remained active until its route deadline");
+        }
+        print("peer disconnect retired before route deadline");
+    }
+    const seen = read(progress, state => clone(state));
+    const received = match method { "Watch" => 1, _ => count };
+    const sent = match method { "Upload" => 0, _ => count };
+    const halfClose = method != "Watch" && mode != Case.Disconnect;
+    if stats.started != 1 || stats.completed + stats.failed != 1 || stats.refused != 0 ||
+        stats.receivedBytes != u64(received * RowWireBytes) || stats.receivedBytes != stats.acknowledgedBytes ||
+        stats.peakBufferedBytes > 65535 || runtime.active() != 0 || connection.outputPending() ||
+        seen.received != received || seen.sent != sent || seen.ended != halfClose || seen.retired != 1 {
+        eprint("started=" + toString(stats.started) + " completed=" + toString(stats.completed) +
+            " failed=" + toString(stats.failed) + " reset=" + toString(stats.reset) + " read=" + toString(seen.received) +
+            " sent=" + toString(seen.sent) + " retired=" + toString(seen.retired) + " active=" + toString(runtime.active()) +
+            " bytes=" + toString(stats.receivedBytes) + " credit=" + toString(stats.acknowledgedBytes));
+        return Err("stream handler, route lease, output or credit did not retire");
+    }
+    if mode != Case.Disconnect && (stats.completed != 1 || stats.failed != 0 || stats.reset != 0) {
+        return Err("the normal terminal gRPC status did not complete");
+    }
+    if mode == Case.Steady {
+        if seen.elapsed == 0 { return Err("steady stream duration was not recorded"); }
+        print("steady messages=" + toString(count) + " label_bytes=" + toString(LabelBytes) +
+            " duration_ns=" + toString(seen.elapsed));
+    }
+    print("retired handler=1 leases=0 credited=" + toString(stats.acknowledgedBytes) +
+        " peak=" + toString(stats.peakBufferedBytes) + " resets=" + toString(stats.reset));
+    return Ok(null);
+}
+
+fn main(): int {
+    const argv = match args() { Ok(value) => value, Err(error) => { eprint(error); return 2; } };
+    if argv.length != 4 {
+        eprint("expected PKI directory, schema path, RPC name and conformance case");
+        return 2;
+    }
+    const method = &argv[2];
+    if method != "Watch" && method != "Upload" && method != "Chat" { return 2; }
+    const mode: Case = match argv[3] {
+        "steady" => Case.Steady,
+        "error" => Case.Error,
+        "disconnect" => Case.Disconnect,
+        _ => { return 2; }
+    };
+    const loop = IoLoop.make();
+    defer { loop.close(); }
+    const run = serve(clone(loop), argv[0], argv[1], method, mode);
+    defer { run.cancel(); }
+    match loop.driveFuture(run, 12000, 1000) {
+        Ok(polled) => {
+            match polled {
+                Poll.Ready(result) => { match result { Ok(_) => { return 0; }, Err(error) => { eprint(error); return 3; } } },
+                _ => {}
+            }
+        },
+        Err(_) => {}
+    }
+    eprint("streaming conformance fixture exceeded its process bound");
+    return 4;
+}

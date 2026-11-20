@@ -1,0 +1,186 @@
+import {exists} from "std/fs";
+import {GrpcServerStreamCall,GrpcServerStreamEvent,openGrpcServerStream} from "std/grpc/h2_server_stream_client";
+import {GrpcMessageStreamLimits,GrpcStreamMessage} from "std/grpc/message_stream";
+import {eprint,print} from "std/io";
+import {clone} from "std/memory";
+import {TlsClientOptions,connectByteStreamUntil} from "std/net";
+import {args} from "std/process";
+import {decodeLengthPayload,encodeBytesField,encodeVarintField} from "std/protobuf/codec";
+import {GrpcMethodDescriptor,GrpcServiceDescriptor,ProtoIdempotencyLevel} from "std/protobuf/schema";
+import {Poll,deferred,ownFuture,sleep} from "std/tasks";
+import {codeUnitAt} from "std/text";
+import {monotonicNanos} from "std/time";
+
+fn port(text:&string):Result<int,string>{
+    if text.length<1||text.length>5{return Err("invalid loopback port");}
+    let number=0;
+    for(let i=0;i<text.length;i+=1){
+        const digit=codeUnitAt(text,i)?-48;
+        if digit<0||digit>9{return Err("invalid loopback port");}
+        number=number*10+digit;
+    }
+    if number<1||number>65535{return Err("invalid loopback port");}
+    return Ok(number);
+}
+fn request(sizes:&int[],mode:&string):Result<u8[],string>{
+    let output:u8[]=[];
+    for(let i=0;i<sizes.length;i+=1){
+        let parameter=encodeVarintField(1,u64(sizes[i]),128)?;
+        if mode=="deadline"||mode=="cancel"&&i>0{
+            parameter.pushAll(encodeVarintField(2,1800000,128)?);
+        }
+        output.pushAll(encodeBytesField(2,&parameter,128)?);
+    }
+    return Ok(output);
+}
+fn checkMessage(message:&GrpcStreamMessage,size:int):Result<null,string>{
+    const payload=&message.payload;
+    if message.wireBytes!=payload.length+5||payload.length==0||payload[0]!=u8(10){
+        return Err("unexpected StreamingOutputCallResponse envelope");
+    }
+    const wrapper=decodeLengthPayload(payload,1,payload.length,65530)?;
+    if wrapper.nextOffset!=payload.length||wrapper.bytes.length==0||wrapper.bytes[0]!=u8(18){
+        return Err("unexpected grpc.testing.Payload wrapper");
+    }
+    const body=decodeLengthPayload(&wrapper.bytes,1,wrapper.bytes.length,65530)?;
+    if body.nextOffset!=wrapper.bytes.length||body.bytes.length!=size{
+        return Err("out-of-order or different StreamingOutputCallResponse size");
+    }
+    for(let i=0;i<body.bytes.length;i+=1){
+        if body.bytes[i]!=u8(0){return Err("unexpected grpc.testing.Payload body");}
+    }
+    return Ok(null);
+}
+async fn first(call:GrpcServerStreamCall,size:int):Result<null,string>{
+    match (await ownFuture(call.next()))?{
+        GrpcServerStreamEvent.Message(message)=>{return checkMessage(&message,size);},
+        GrpcServerStreamEvent.Complete(_)=>{return Err("gRPC peer ended the stream before the next ordered response");}
+    }
+}
+async fn waitGate(path:string,deadline:u64):Result<null,string>{
+    while !exists(&path)?{
+        if monotonicNanos()>=deadline{return Err("credit observation gate exceeded its deadline");}
+        await ownFuture(sleep(10));
+    }
+    return Ok(null);
+}
+async fn cancelPending(call:GrpcServerStreamCall):Result<null,string>{
+    (await ownFuture(first(clone(call),11)))?;
+    const pending=call.next();
+    defer{pending.cancel();}
+    await ownFuture(sleep(30));
+    match pending.poll(){Poll.Pending=>{},_=>{return Err("gRPC read was expected to be pending");}}
+    match await ownFuture(call.next()){
+        Err(error)=>{if error!="gRPC server stream already has a reader"{return Err(error);}},
+        Ok(_)=>{return Err("concurrent gRPC pull was admitted");}
+    }
+    if !(await ownFuture(call.cancel()))?{return Err("active gRPC call did not accept cancellation");}
+    match await ownFuture(pending){
+        Err(error)=>{if error!="gRPC server stream is closed"{return Err(error);}},
+        Ok(_)=>{return Err("cancelled gRPC read completed with a response");}
+    }
+    if (await ownFuture(call.cancel()))?{return Err("gRPC call cancelled twice");}
+    return Ok(null);
+}
+async fn run(pki:string,number:int,mode:string,gate:string):Result<null,string>{
+    let options=TlsClientOptions.make();
+    options.alpn=["h2"];
+    options.caFile=pki+"/ca.pem";
+    if mode=="trust"{options.caFile=pki+"/rogue-ca.pem";}
+    const span=match mode{"deadline"=>u64(750000000),_=>u64(7000000000)};
+    const deadline=monotonicNanos()+span;
+    const connected=await ownFuture(connectByteStreamUntil("localhost",number,options,deadline));
+    if mode=="trust"{
+        match connected{
+            Ok(untrusted)=>{untrusted.stream().close();return Err("untrusted gRPC peer was admitted");},
+            Err(_)=>{print("outbound stream rejected untrusted server");return Ok(null);}
+        }
+    }
+    const owned=connected?;
+    const lifetime=owned.lifetime();
+    const closed=deferred<null>();
+    const detach=lifetime.onClosed(()=>{closed.resolve(null);})?;
+    defer{detach();}
+    const methodName=match mode{"remote-status"=>"UnimplementedStream",_=>"StreamingOutputCall"};
+    const method=new GrpcMethodDescriptor{name:methodName,fullMethodName:"/grpc.testing.TestService/"+methodName,
+        inputType:".grpc.testing.StreamingOutputCallRequest",outputType:".grpc.testing.StreamingOutputCallResponse",
+        clientStreaming:mode=="shape",serverStreaming:true,deprecated:false,deprecatedSpecified:false,
+        idempotencyLevel:ProtoIdempotencyLevel.Unknown,idempotencyLevelSpecified:false};
+    const service=new GrpcServiceDescriptor{name:"TestService",fullName:"grpc.testing.TestService",methods:[clone(method)],
+        deprecated:false,deprecatedSpecified:false};
+    const sizes:int[]=match mode{
+        "ordered"=>[45000,43000,41000],"limit"=>[45000],"deadline"=>[11],"cancel"=>[11,17],_=>[]
+    };
+    const body=request(&sizes,&mode)?;
+    let limits=new GrpcMessageStreamLimits{maxMessageBytes:60000,maxBufferedBytes:60005,maxQueuedMessages:1,
+        maxMessages:4,maxEncodedBytes:200000};
+    if mode=="limit"{limits.maxMessageBytes=32000;}
+    const opening=openGrpcServerStream(owned,&service,&method,&body,deadline,&limits);
+    if mode=="open-cancel"{
+        opening.cancel();
+        await ownFuture(closed.future());
+        if !lifetime.closed(){return Err("cancelled opening left a live TLS owner");}
+        print("outbound stream retired cancelled opening before request");
+        return Ok(null);
+    }
+    const opened=await ownFuture(opening);
+    if mode=="shape"{
+        match opened{
+            Ok(unexpected)=>{unexpected.close();return Err("bidi descriptor was admitted as server streaming");},
+            Err(_)=>{}
+        }
+        await ownFuture(closed.future());
+        print("outbound stream rejected bidi method and retired TLS");
+        return Ok(null);
+    }
+    const call=opened?;
+    defer{call.close();}
+    const callClosed=deferred<null>();
+    const detachCall=call.onClosed(()=>{callClosed.resolve(null);})?;
+    defer{detachCall();}
+    match mode{
+        "cancel"=>{(await ownFuture(cancelPending(clone(call))))?;},
+        "deadline"=>{
+            match await ownFuture(call.next()){
+                Err(error)=>{if error.indexOf("deadline",0)<0&&error.indexOf("timed out",0)<0{return Err(error);}},
+                Ok(_)=>{return Err("slow gRPC peer completed before the outbound deadline");}
+            }
+        },
+        "limit"=>{
+            match await ownFuture(call.next()){
+                Err(error)=>{if error!="gRPC response exceeds its message limits"{return Err(error);}},
+                Ok(_)=>{return Err("gRPC response exceeded the configured message size");}
+            }
+        },
+        _=>{
+            if mode=="ordered"{
+                (await ownFuture(waitGate(gate,deadline)))?;
+                for(let i=0;i<sizes.length;i+=1){
+                    (await ownFuture(first(clone(call),sizes[i])))?;
+                    if i==0{(await ownFuture(waitGate(gate+"-continue",deadline)))?;}
+                }
+            }
+            const expected=match mode{"remote-status"=>12,_=>0};
+            match (await ownFuture(call.next()))?{
+                GrpcServerStreamEvent.Complete(metadata)=>{
+                    if metadata.status!=expected{return Err("unexpected terminal gRPC status");}
+                },
+                GrpcServerStreamEvent.Message(_)=>{return Err("gRPC peer produced an unrequested response");}
+            }
+        }
+    }
+    await ownFuture(closed.future());
+    await ownFuture(callClosed.future());
+    if !call.drained()||call.close(){return Err("outbound gRPC stream retained its TLS owner");}
+    print("outbound stream "+mode+" terminal and TLS drain matched");
+    return Ok(null);
+}
+async fn main():int{
+    const values=match args(){Ok(value)=>value,Err(error)=>{eprint(error);return 2;}};
+    if values.length!=4{return 2;}
+    const number=match port(&values[1]){Ok(value)=>value,Err(error)=>{eprint(error);return 2;}};
+    match await ownFuture(run(values[0],number,values[2],values[3])){
+        Ok(_)=>{return 0;},
+        Err(error)=>{eprint(error);return 3;}
+    }
+}

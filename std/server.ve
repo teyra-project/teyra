@@ -3,9 +3,10 @@
 // std/tcp_server; this module supplies routing, middleware, health checks,
 // bounded response streaming, CRUD adaptation, schema validation, and OpenAPI.
 import {
-    Json, JsonEntry, parse as parseJson, stringify as stringifyJson, integer as jsonInteger
+    Json, JsonEntry, parse as parseJson, stringify as stringifyJson, integer as jsonInteger, number as jsonNumber
 }
 from "std/json";
+import {sha256,hex as hexDigest} from "std/crypto/sha256_stream";
 import {
     SchemaError, SchemaErrorKind, parse as parseSchema
 }
@@ -15,21 +16,9 @@ import {
 }
 from "std/http1_request";
 import {
-    HttpResponse, HttpResponseHeader, TcpListener
+    HttpResponse, HttpResponseHeader, TcpListener, HttpResponseChunk, HttpStreamResponse, HttpServeStats
 }
 from "std/tcp_server";
-@cfg(os == "macos") {
-    import {
-        HttpResponseChunk, HttpStreamResponse, HttpServeStats
-    }
-    from "std/tcp_server";
-}
-@cfg(os == "linux") {
-    import {
-        HttpResponseChunk, HttpStreamResponse
-    }
-    from "std/tcp_server";
-}
 import {
     IoLoop
 }
@@ -38,8 +27,9 @@ import {
     Future
 }
 from "std/tasks";
+import {monotonicNanos} from "std/time";
 import {
-    fromUtf8, utf8 as encodeUtf8, startsWith
+    fromUtf8, utf8 as encodeUtf8, startsWith, toLowerCase, toString
 }
 from "std/text";
 import {
@@ -61,13 +51,27 @@ const _MAX_FIELDS = 64;
 const _MAX_OPERATIONS = 512;
 const _MAX_QUERY_CHARS = 1024;
 const _DEFAULT_PAGE_LIMIT = 20;
+const _MAX_CRUD_TOKEN_UNITS = 128;
 const _MAX_PAGE_LIMIT = 100;
 const _MAX_PAGE_OFFSET = 2147483647;
+const _MAX_CRUD_ID = 2147483647;
+const _CRUD_DELETED_STATUS = 204;
 export type HttpHandler = fn(&HttpRequest): Result<HttpResponse, string>;
 export type AsyncHttpHandler = fn(HttpRequest): Future<Result<HttpResponse, string>>;
 export type HttpMiddleware = fn(&HttpRequest): Result<HttpResponse | null, string>;
 export type AsyncHttpMiddleware = fn(HttpRequest): Future<Result<HttpResponse | null, string>>;
 export type HttpIntRouteHandler = fn(&HttpRequest, int): Result<HttpResponse, string>;
+export enum HttpDispatchMode { Buffered, Asynchronous, StreamHeaders }
+// The route is its registered path or template. It is null when no handler is selected.
+// Timings end when dispatch produces the response, or when stream headers are ready.
+export struct HttpRouteObservation {
+    method: string;
+    route: string | null;
+    status: int;
+    elapsedNanos: u64;
+    mode: HttpDispatchMode;
+}
+export type HttpRouteObserver = fn(&HttpRouteObservation): void;
 export struct ServiceHealth {
     live: bool;
     ready: bool;
@@ -85,6 +89,10 @@ export type HttpStreamHandler = fn(&HttpRequest): Result<ServerStreamResponse, s
 export type HealthProbe = fn(): Result<ServiceHealth, string>;
 export enum OpenApiScalar {
     String, Integer, Number, Boolean
+}
+export struct HttpQueryField {
+    name: string;
+    kind: OpenApiScalar;
 }
 export struct OpenApiField {
     name: string;
@@ -106,6 +114,16 @@ export struct OpenApiOperation {
     responseIsArray: bool = false;
     successStatus: int = 200;
     queryParameters: OpenApiQueryParameter[] = [];
+    pathParameters: OpenApiPathParameter[] = [];
+    requiresIfMatch: bool = false;
+    requiresIdempotencyKey: bool = false;
+    returnsEntityTag: bool = false;
+    returnsNextCursor: bool = false;
+}
+export struct OpenApiPathParameter {
+    name: string;
+    minimum: int | null = null;
+    maximum: int | null = null;
 }
 export struct OpenApiQueryParameter {
     name: string;
@@ -113,6 +131,8 @@ export struct OpenApiQueryParameter {
     minimum: int | null = null;
     maximum: int | null = null;
     defaultValue: int | null = null;
+    kind: OpenApiScalar = OpenApiScalar.Integer;
+    enumValues: string[] = [];
 }
 export struct PageQuery {
     limit: int;
@@ -253,6 +273,7 @@ export struct Router {
     private _crudModels: OpenApiModel[];
     private _crudOperations: OpenApiOperation[];
     private _crudPaths: string[];
+    private _observer: HttpRouteObserver | null = null;
 }
 struct _BufferedStreamState {
     body: u8[];
@@ -456,6 +477,96 @@ export fn decodeJsonBody<T>(request:&HttpRequest, maxBytes: int): Result<T, Sche
     }
 }
 
+fn _queryHex(value:u8):int {
+    if value>=48 && value<=57 {return int(value)-48;}
+    if value>=65 && value<=70 {return int(value)-55;}
+    if value>=97 && value<=102 {return int(value)-87;}
+    return -1;
+}
+fn _queryText(raw:&string):Result<string,string>{
+    const bytes=encodeUtf8(raw)?;
+    let decoded:u8[]=[];
+    decoded.reserve(bytes.length);
+    for (let i=0;i<bytes.length;i+=1) {
+        const value=bytes[i];
+        if value==43 {decoded.push(u8(32));}
+        else if value==37 {
+            if i+2>=bytes.length {return Err("incomplete query percent escape");}
+            const high=_queryHex(bytes[i+1]);
+            const low=_queryHex(bytes[i+2]);
+            if high<0 || low<0 {return Err("invalid query percent escape");}
+            decoded.push(u8(high*16+low));
+            i+=2;
+        } else {decoded.push(value);}
+    }
+    return fromUtf8(&decoded);
+}
+fn _queryValue(value:&string,kind:OpenApiScalar):Result<Json,string>{
+    match kind {
+        OpenApiScalar.String=>{return Ok(Json.String(value));},
+        OpenApiScalar.Boolean=>{
+            if value=="true" {return Ok(Json.Boolean(true));}
+            if value=="false" {return Ok(Json.Boolean(false));}
+            return Err("expected true or false");
+        },
+        OpenApiScalar.Integer=>{
+            if value.includes(".") || value.includes("e") || value.includes("E") {return Err("expected an integer");}
+            return jsonNumber(value);
+        },
+        OpenApiScalar.Number=>{return jsonNumber(value);},
+    }
+}
+fn _typedQuery<T>(target:&string,fields:&Map<string,OpenApiScalar>):Result<T,SchemaError>{
+    const marker=target.indexOf("?");
+    if marker<0 {return parseSchema<T>("{}");}
+    if target.length-marker-1>_MAX_QUERY_CHARS {
+        return Err(_schemaError(SchemaErrorKind.LimitExceeded,"query string exceeds 1024 code units"));
+    }
+    const query=target.slice(marker+1,target.length);
+    const pairs=query.split("&");
+    let entries:JsonEntry[]=[];
+    let seen=Map<string,bool>.make();
+    for (let i=0;i<pairs.length;i+=1) {
+        const pair=&pairs[i];
+        if pair.length==0 {continue;}
+        const equals=pair.indexOf("=");
+        let key:string=pair;
+        let raw="";
+        if equals>=0 {
+            key=pair.slice(0,equals);
+            raw=pair.slice(equals+1,pair.length);
+        }
+        const name=match _queryText(key) {
+            Ok(value)=>value,
+            Err(_)=>{return Err(_schemaError(SchemaErrorKind.TypeMismatch,"invalid query parameter name encoding"));},
+        };
+        const kind=match fields.get(&name) {
+            value:OpenApiScalar=>value,
+            null=>{return Err(_schemaError(SchemaErrorKind.UnknownField,"unknown query parameter"));},
+        };
+        const path="/"+name;
+        if seen.has(&name) {
+            return Err(new SchemaError{kind:SchemaErrorKind.DuplicateField,path:path,message:"duplicate query parameter",offset:null});
+        }
+        seen.set(name,true);
+        const decoded=match _queryText(&raw) {
+            Ok(value)=>value,
+            Err(_)=>{return Err(new SchemaError{kind:SchemaErrorKind.TypeMismatch,path:path,message:"invalid query parameter value encoding",offset:null});},
+        };
+        const value=match _queryValue(&decoded,kind) {
+            Ok(parsed)=>parsed,
+            Err(_)=>{return Err(new SchemaError{kind:SchemaErrorKind.TypeMismatch,path:path,message:"invalid typed query value",offset:null});},
+        };
+        entries.push(new JsonEntry{key:name,value:value});
+    }
+    const json=Json.Object(entries);
+    const text=match stringifyJson(&json) {
+        Ok(value)=>value,
+        Err(_)=>{return Err(_schemaError(SchemaErrorKind.TypeMismatch,"cannot encode typed query parameters"));},
+    };
+    return parseSchema<T>(&text);
+}
+
 // Middleware constructors are ordinary functions and can be installed in
 // order. JSON validation is deliberately bounded and runs before handlers.
 export fn bodyLimitMiddleware(maxBytes: int): HttpMiddleware {
@@ -518,6 +629,10 @@ export fn typedJsonMiddleware<T>(path: string, maxBytes: int): HttpMiddleware {
 export fn Router.make(): Self => new Self {
     _routes: [], _streamRoutes: [], _intRoutes: [], _asyncRoutes: [], _middleware: [], _asyncMiddleware: [], _middlewareSequence: [], _nextOrder: 0, _crudModels: [], _crudOperations: [], _crudPaths: []
 };
+// Called inline once for each completed dispatch. Passing null disables observation.
+export fn Router.setObserver(self:&mut Self, observer:HttpRouteObserver|null) {
+    self._observer=observer;
+}
 export fn Router.use(self:&mut Self, middleware: HttpMiddleware): Result<null, string>{
     if self._middleware.length + self._asyncMiddleware.length>=_MAX_MIDDLEWARE {
         return Err("router middleware limit exceeded");
@@ -593,6 +708,38 @@ export fn Router.addTypedJson<Context,Input,Output>(self:&mut Self,method:string
         const scope=match context(request){Ok(value)=>value,Err(response)=>{return Ok(response);}};
         const input=match decodeJsonBody<Input>(request,maxBodyBytes){Ok(value)=>value,Err(error)=>{return Ok(_schemaResponse(&error));}};
         match handler(&scope,input){
+            Ok(out)=>{match encode(&out){Ok(json)=>{return Ok(_jsonResponse(status,&json));},Err(error)=>{return Ok(_internalError(error));}}},
+            Err(response)=>{return Ok(response);}
+        }
+    });
+}
+
+export fn Router.addTypedQuery<Context,Query,Output>(self:&mut Self,method:string,path:string,fields:&HttpQueryField[],status:int,
+    context:fn(&HttpRequest):Result<Context,HttpResponse>,
+    handler:fn(&Context,Query):Result<Output,HttpResponse>,encode:fn(&Output):Result<Json,string>):Result<null,string>{
+    if fields.length>16 || status<200 || status>299 || status==204 || status==205 {
+        return Err("typed query route needs up to 16 parameters and a success status with content");
+    }
+    let contract=Map<string,OpenApiScalar>.make();
+    for (let i=0;i<fields.length;i+=1) {
+        const field=&fields[i];
+        if !_identifier(&field.name) || contract.has(&field.name) {
+            return Err("invalid or duplicate typed query parameter "+field.name);
+        }
+        contract.set(field.name,field.kind);
+    }
+    return self.add(method,path,request=>{
+        const scope=match context(request){Ok(value)=>value,Err(response)=>{return Ok(response);}};
+        const input=match _typedQuery<Query>(&request.target,&contract){
+            Ok(value)=>value,
+            Err(error)=>{
+                if error.kind==SchemaErrorKind.LimitExceeded {
+                    return Ok(_errorResponse(414,"LimitExceeded",error.message,error.path));
+                }
+                return Ok(_schemaResponse(&error));
+            },
+        };
+        match handler(&scope,input) {
             Ok(out)=>{match encode(&out){Ok(json)=>{return Ok(_jsonResponse(status,&json));},Err(error)=>{return Ok(_internalError(error));}}},
             Err(response)=>{return Ok(response);}
         }
@@ -809,117 +956,136 @@ fn _targetPath(target:&string): string {
     }
     return target.slice(0, query);
 }
-fn _matches(route:&_Route, request:&HttpRequest): bool {
-    if route.method != "*" && route.method != request.method {
-        return false;
+enum _RouteKind { None, Buffered, Stream, Integer, Asynchronous }
+struct _RouteSelection {kind:_RouteKind; index:int; id:int;}
+fn _noRoute():_RouteSelection => new _RouteSelection{kind:_RouteKind.None,index:-1,id:-1};
+
+fn _selectRoute(router:&Router,request:&HttpRequest):_RouteSelection{
+    const path=_targetPath(&request.target);
+    let selected=_noRoute();
+    let order=2147483647;
+    for (let i=0;i<router._routes.length;i+=1) {
+        const route=&router._routes[i];
+        if route.order>=order || (route.method!="*" && route.method!=request.method) {continue;}
+        if path!=route.path && (!route.prefix || !startsWith(&path,route.path+"/")) {continue;}
+        order=route.order;
+        selected=new _RouteSelection{kind:_RouteKind.Buffered,index:i,id:-1};
     }
-    const path = _targetPath(&request.target);
-    if !route.prefix {
-        return path == route.path;
+    for (let i=0;i<router._streamRoutes.length;i+=1) {
+        const route=&router._streamRoutes[i];
+        if route.order<order && route.method==request.method && route.path==path {
+            order=route.order;
+            selected=new _RouteSelection{kind:_RouteKind.Stream,index:i,id:-1};
+        }
     }
-    const prefix = route.path + "/";
-    return path == route.path || startsWith(&path,&prefix);
+    for (let i=0;i<router._intRoutes.length;i+=1) {
+        const route=&router._intRoutes[i];
+        if route.order>=order || route.method!=request.method {continue;}
+        const id=_itemId(&path,&route.base);
+        if id>0 {
+            order=route.order;
+            selected=new _RouteSelection{kind:_RouteKind.Integer,index:i,id:id};
+        }
+    }
+    for (let i=0;i<router._asyncRoutes.length;i+=1) {
+        const route=&router._asyncRoutes[i];
+        if route.order<order && route.method==request.method && route.path==path {
+            order=route.order;
+            selected=new _RouteSelection{kind:_RouteKind.Asynchronous,index:i,id:-1};
+        }
+    }
+    return selected;
 }
-fn _matchesStream(route:&_StreamRoute, request:&HttpRequest): bool => route.method == request.method && _targetPath(&request.target) == route.path;
-fn _intRouteId(route:&_IntRoute, request:&HttpRequest): int {
-    if route.method != request.method {
-        return - 1;
+fn _registeredRoute(router:&Router,selected:&_RouteSelection):string|null{
+    match selected.kind {
+        _RouteKind.None=>{return null;},
+        _RouteKind.Buffered=>{return router._routes[selected.index].path;},
+        _RouteKind.Stream=>{return router._streamRoutes[selected.index].path;},
+        _RouteKind.Integer=>{return router._intRoutes[selected.index].template;},
+        _RouteKind.Asynchronous=>{return router._asyncRoutes[selected.index].path;},
     }
-    const path = _targetPath(&request.target);
-    return _itemId(&path, &route.base);
+}
+fn _dispatchStarted(router:&Router):u64|null{
+    if router._observer==null {return null;}
+    return monotonicNanos();
+}
+fn _publishRouteObservation(router:&Router,method:&string,selected:&_RouteSelection,mode:HttpDispatchMode,status:int,started:u64|null) {
+    match started {
+        time:u64=>{
+            match &router._observer {
+                observer:HttpRouteObserver=>{
+                    const now=monotonicNanos();
+                    let elapsed:u64=0;
+                    if now>=time {elapsed=now-time;}
+                    const event=new HttpRouteObservation{method:method,route:_registeredRoute(router,selected),
+                        status:status,elapsedNanos:elapsed,mode:mode};
+                    observer(&event);
+                },
+                null=>{},
+            }
+        },
+        null=>{},
+    }
+}
+fn _observedResponse(router:&Router,request:&HttpRequest,selected:&_RouteSelection,mode:HttpDispatchMode,
+    started:u64|null,response:HttpResponse):HttpResponse{
+    _publishRouteObservation(router,&request.method,selected,mode,response.status,started);
+    return response;
+}
+fn _observedStream(router:&Router,request:&HttpRequest,selected:&_RouteSelection,
+    started:u64|null,response:ServerStreamResponse):ServerStreamResponse{
+    _publishRouteObservation(router,&request.method,selected,HttpDispatchMode.StreamHeaders,response.status,started);
+    return response;
+}
+fn _syncMiddleware(router:&Router,request:&HttpRequest):HttpResponse|null{
+    for (let i=0;i<router._middleware.length;i+=1) {
+        match router._middleware[i](request) {
+            Ok(response)=>{
+                match response {
+                    value:HttpResponse=>{return clone(value);},
+                    null=>{},
+                }
+            },
+            Err(message)=>{return _internalError(message);},
+        }
+    }
+    return null;
+}
+fn _dispatchBuffered(router:&Router,request:&HttpRequest,selected:&_RouteSelection):HttpResponse{
+    match selected.kind {
+        _RouteKind.None=>{return _errorResponse(404,"NotFound","no route matches this request","");},
+        _RouteKind.Stream=>{return _errorResponse(501,"StreamingRequired","route requires the streamed server adapter","");},
+        _RouteKind.Asynchronous=>{return _errorResponse(501,"AsyncRequired","route requires the asynchronous server adapter","");},
+        _RouteKind.Buffered=>{
+            return match router._routes[selected.index].handler(request) {
+                Ok(response)=>response,
+                Err(message)=>_internalError(message),
+            };
+        },
+        _RouteKind.Integer=>{
+            return match router._intRoutes[selected.index].handler(request,selected.id) {
+                Ok(response)=>response,
+                Err(message)=>_internalError(message),
+            };
+        },
+    }
 }
 export fn Router.dispatch(self:&Self, request:&HttpRequest): HttpResponse {
+    const started=_dispatchStarted(self);
     if self._asyncMiddleware.length>0 {
-        return _errorResponse(501, "AsyncRequired", "route requires the asynchronous server adapter", "");
+        return _observedResponse(self,request,_noRoute(),HttpDispatchMode.Buffered,started,
+            _errorResponse(501,"AsyncRequired","route requires the asynchronous server adapter",""));
     }
-    let i = 0;
-    while i<self._middleware.length {
-        match self._middleware[i](request) {
-            Ok(response) => {
-                match response {
-                    value: HttpResponse => {
-                        return clone(value);
-                    }, null => {}
-                }
-            }, Err(message) => {
-                return _internalError(message);
-            }
-        }
-        i += 1;
+    match _syncMiddleware(self,request) {
+        response:HttpResponse=>{return _observedResponse(self,request,_noRoute(),HttpDispatchMode.Buffered,started,response);},
+        null=>{},
     }
-    let selectedKind = 0;
-    let selectedIndex = - 1;
-    let selectedOrder = 2147483647;
-    let selectedId = - 1;
-    i = 0;
-    while i<self._routes.length {
-        const route =&self._routes[i];
-        if route.order<selectedOrder && _matches(route, request) {
-            selectedKind = 1;
-            selectedIndex = i;
-            selectedOrder = route.order;
-        }
-        i += 1;
-    }
-    i = 0;
-    while i<self._streamRoutes.length {
-        const route =&self._streamRoutes[i];
-        if route.order<selectedOrder && _matchesStream(route, request) {
-            selectedKind = 2;
-            selectedIndex = i;
-            selectedOrder = route.order;
-        }
-        i += 1;
-    }
-    i = 0;
-    while i<self._intRoutes.length {
-        const route = &self._intRoutes[i];
-        const id = _intRouteId(route, request);
-        if id > 0 && route.order < selectedOrder {
-            selectedKind = 3;
-            selectedIndex = i;
-            selectedOrder = route.order;
-            selectedId = id;
-        }
-        i += 1;
-    }
-    i = 0;
-    while i<self._asyncRoutes.length {
-        const route = &self._asyncRoutes[i];
-        if route.order < selectedOrder && route.method == request.method && _targetPath(&request.target) == route.path {
-            selectedKind = 4;
-            selectedIndex = i;
-            selectedOrder = route.order;
-        }
-        i += 1;
-    }
-    if selectedKind == 2 {
-        return _errorResponse(501, "StreamingRequired", "route requires the streamed server adapter", "");
-    }
-    if selectedKind == 4 {
-        return _errorResponse(501, "AsyncRequired", "route requires the asynchronous server adapter", "");
-    }
-    if selectedKind == 1 {
-        match self._routes[selectedIndex].handler(request) {
-            Ok(response) => {
-                return response;
-            }, Err(message) => {
-                return _internalError(message);
-            }
-        }
-    }
-    if selectedKind == 3 {
-        match self._intRoutes[selectedIndex].handler(request, selectedId) {
-            Ok(response) => {
-                return response;
-            }, Err(message) => {
-                return _internalError(message);
-            }
-        }
-    }
-    return _errorResponse(404, "NotFound", "no route matches this request", "");
+    const selected=_selectRoute(self,request);
+    return _observedResponse(self,request,&selected,HttpDispatchMode.Buffered,started,
+        _dispatchBuffered(self,request,&selected));
 }
 async fn _dispatchAsync(router: Router, request: HttpRequest): HttpResponse {
+    const started=_dispatchStarted(&router);
     let i = 0;
     while i<router._middlewareSequence.length {
         const entry = router._middlewareSequence[i];
@@ -927,12 +1093,13 @@ async fn _dispatchAsync(router: Router, request: HttpRequest): HttpResponse {
             match router._middleware[entry](&request) {
                 Ok(response) => {
                     match response {
-                        value: HttpResponse => {
-                            return clone(value);
-                        }, null => {}
+                        value:HttpResponse=>{
+                            return _observedResponse(&router,&request,_noRoute(),HttpDispatchMode.Asynchronous,started,clone(value));
+                        },
+                        null=>{},
                     }
                 }, Err(message) => {
-                    return _internalError(message);
+                    return _observedResponse(&router,&request,_noRoute(),HttpDispatchMode.Asynchronous,started,_internalError(message));
                 }
             }
         } else {
@@ -945,197 +1112,54 @@ async fn _dispatchAsync(router: Router, request: HttpRequest): HttpResponse {
             match await pending {
                 Ok(response) => {
                     match response {
-                        value: HttpResponse => {
-                            return clone(value);
-                        }, null => {}
+                        value:HttpResponse=>{
+                            return _observedResponse(&router,&request,_noRoute(),HttpDispatchMode.Asynchronous,started,clone(value));
+                        },
+                        null=>{},
                     }
                 }, Err(message) => {
-                    return _internalError(message);
+                    return _observedResponse(&router,&request,_noRoute(),HttpDispatchMode.Asynchronous,started,_internalError(message));
                 }
             }
         }
         i += 1;
     }
-    let selectedKind = 0;
-    let selectedIndex = - 1;
-    let selectedOrder = 2147483647;
-    let selectedId = - 1;
-    i = 0;
-    while i<router._routes.length {
-        const route = &router._routes[i];
-        if route.order < selectedOrder && _matches(route, &request) {
-            selectedKind = 1;
-            selectedIndex = i;
-            selectedOrder = route.order;
-        }
-        i += 1;
-    }
-    i = 0;
-    while i<router._streamRoutes.length {
-        const route = &router._streamRoutes[i];
-        if route.order < selectedOrder && _matchesStream(route, &request) {
-            selectedKind = 2;
-            selectedIndex = i;
-            selectedOrder = route.order;
-        }
-        i += 1;
-    }
-    i = 0;
-    while i<router._intRoutes.length {
-        const route = &router._intRoutes[i];
-        const id = _intRouteId(route, &request);
-        if id > 0 && route.order < selectedOrder {
-            selectedKind = 3;
-            selectedIndex = i;
-            selectedOrder = route.order;
-            selectedId = id;
-        }
-        i += 1;
-    }
-    i = 0;
-    while i<router._asyncRoutes.length {
-        const route = &router._asyncRoutes[i];
-        if route.order < selectedOrder && route.method == request.method && _targetPath(&request.target) == route.path {
-            selectedKind = 4;
-            selectedIndex = i;
-            selectedOrder = route.order;
-        }
-        i += 1;
-    }
-    if selectedKind == 1 {
-        match router._routes[selectedIndex].handler(&request) {
-            Ok(response) => {
-                return response;
-            }, Err(message) => {
-                return _internalError(message);
-            }
-        }
-    }
-    if selectedKind == 2 {
-        return _errorResponse(501, "StreamingRequired", "route requires the streamed server adapter", "");
-    }
-    if selectedKind == 3 {
-        match router._intRoutes[selectedIndex].handler(&request, selectedId) {
-            Ok(response) => {
-                return response;
-            }, Err(message) => {
-                return _internalError(message);
-            }
-        }
-    }
-    if selectedKind == 4 {
-        let pending = router._asyncRoutes[selectedIndex].handler(clone(request));
-        let cancelPending = clone(pending);
+    const selected=_selectRoute(&router,&request);
+    if selected.kind==_RouteKind.Asynchronous {
+        let pending=router._asyncRoutes[selected.index].handler(clone(request));
+        let cancelPending=clone(pending);
         defer {
             cancelPending.cancel();
         }
-        match await pending {
-            Ok(response) => {
-                return response;
-            }, Err(message) => {
-                return _internalError(message);
-            }
-        }
+        const response=match await pending {
+            Ok(value)=>value,
+            Err(message)=>_internalError(message),
+        };
+        return _observedResponse(&router,&request,&selected,HttpDispatchMode.Asynchronous,started,response);
     }
-    return _errorResponse(404, "NotFound", "no route matches this request", "");
+    return _observedResponse(&router,&request,&selected,HttpDispatchMode.Asynchronous,started,
+        _dispatchBuffered(&router,&request,&selected));
 }
 export fn Router.dispatchAsync(self:&Self, request: HttpRequest): Future<HttpResponse> => _dispatchAsync(clone(self), request);
 export fn Router.dispatchStream(self:&Self, request:&HttpRequest): ServerStreamResponse {
+    const started=_dispatchStarted(self);
     if self._asyncMiddleware.length>0 {
-        return _streamFromBuffered(_errorResponse(501, "AsyncRequired", "route requires the asynchronous server adapter", ""));
+        return _observedStream(self,request,_noRoute(),started,
+            _streamFromBuffered(_errorResponse(501,"AsyncRequired","route requires the asynchronous server adapter","")));
     }
-    let i = 0;
-    while i<self._middleware.length {
-        match self._middleware[i](request) {
-            Ok(response) => {
-                match response {
-                    value: HttpResponse => {
-                        return _streamFromBuffered(clone(value));
-                    }, null => {}
-                }
-            }, Err(message) => {
-                return _streamFromBuffered(_internalError(message));
-            }
-        }
-        i += 1;
+    match _syncMiddleware(self,request) {
+        response:HttpResponse=>{return _observedStream(self,request,_noRoute(),started,_streamFromBuffered(response));},
+        null=>{},
     }
-    let selectedKind = 0;
-    let selectedIndex = - 1;
-    let selectedOrder = 2147483647;
-    let selectedId = - 1;
-    i = 0;
-    while i<self._routes.length {
-        const route =&self._routes[i];
-        if route.order<selectedOrder && _matches(route, request) {
-            selectedKind = 1;
-            selectedIndex = i;
-            selectedOrder = route.order;
-        }
-        i += 1;
+    const selected=_selectRoute(self,request);
+    if selected.kind==_RouteKind.Stream {
+        const response=match self._streamRoutes[selected.index].handler(request) {
+            Ok(value)=>value,
+            Err(message)=>_streamFromBuffered(_internalError(message)),
+        };
+        return _observedStream(self,request,&selected,started,response);
     }
-    i = 0;
-    while i<self._streamRoutes.length {
-        const route =&self._streamRoutes[i];
-        if route.order<selectedOrder && _matchesStream(route, request) {
-            selectedKind = 2;
-            selectedIndex = i;
-            selectedOrder = route.order;
-        }
-        i += 1;
-    }
-    i = 0;
-    while i<self._intRoutes.length {
-        const route = &self._intRoutes[i];
-        const id = _intRouteId(route, request);
-        if id > 0 && route.order < selectedOrder {
-            selectedKind = 3;
-            selectedIndex = i;
-            selectedOrder = route.order;
-            selectedId = id;
-        }
-        i += 1;
-    }
-    i = 0;
-    while i<self._asyncRoutes.length {
-        const route = &self._asyncRoutes[i];
-        if route.order < selectedOrder && route.method == request.method && _targetPath(&request.target) == route.path {
-            selectedKind = 4;
-            selectedIndex = i;
-            selectedOrder = route.order;
-        }
-        i += 1;
-    }
-    if selectedKind == 2 {
-        match self._streamRoutes[selectedIndex].handler(request) {
-            Ok(response) => {
-                return response;
-            }, Err(message) => {
-                return _streamFromBuffered(_internalError(message));
-            }
-        }
-    }
-    if selectedKind == 1 {
-        match self._routes[selectedIndex].handler(request) {
-            Ok(response) => {
-                return _streamFromBuffered(response);
-            }, Err(message) => {
-                return _streamFromBuffered(_internalError(message));
-            }
-        }
-    }
-    if selectedKind == 3 {
-        match self._intRoutes[selectedIndex].handler(request, selectedId) {
-            Ok(response) => {
-                return _streamFromBuffered(response);
-            }, Err(message) => {
-                return _streamFromBuffered(_internalError(message));
-            }
-        }
-    }
-    if selectedKind == 4 {
-        return _streamFromBuffered(_errorResponse(501, "AsyncRequired", "route requires the asynchronous server adapter", ""));
-    }
-    return _streamFromBuffered(_errorResponse(404, "NotFound", "no route matches this request", ""));
+    return _observedStream(self,request,&selected,started,_streamFromBuffered(_dispatchBuffered(self,request,&selected)));
 }
 fn _healthHandler(probe: HealthProbe, liveOnly: bool): HttpHandler => _ => {
     match probe() {
@@ -1218,13 +1242,11 @@ export fn Router.serveOne(self:&Self, listener:&TcpListener, loop:&IoLoop): Futu
     const router = clone(self);
     return listener.serveOneWith(loop, request => Ok(router.dispatch(request)));
 }
-@cfg(os=="macos") {
-    export fn Router.serve(self:&Self,listener:&TcpListener,loop:&IoLoop):Future<Result<HttpServeStats,string>>{
-        const router=clone(self);return listener.serveWith(loop,request=>Ok(router.dispatch(request)));
-    }
-    export fn Router.serveConnections(self:&Self,listener:&TcpListener,loop:&IoLoop,maxConnections:int):Future<Result<HttpServeStats,string>>{
-        const router=clone(self);return listener.serveConnectionsWith(loop,maxConnections,request=>Ok(router.dispatch(request)));
-    }
+export fn Router.serve(self:&Self,listener:&TcpListener,loop:&IoLoop):Future<Result<HttpServeStats,string>>{
+    const router=clone(self);return listener.serveWith(loop,request=>Ok(router.dispatch(request)));
+}
+export fn Router.serveConnections(self:&Self,listener:&TcpListener,loop:&IoLoop,maxConnections:int):Future<Result<HttpServeStats,string>>{
+    const router=clone(self);return listener.serveConnectionsWith(loop,maxConnections,request=>Ok(router.dispatch(request)));
 }
 @cfg(os == "macos") {
     export fn Router.serveOneAsync(self:&Self, listener:&TcpListener, loop:&IoLoop): Future<Result<HttpRequest, string>> {
@@ -1278,6 +1300,31 @@ export fn Router.serveOne(self:&Self, listener:&TcpListener, loop:&IoLoop): Futu
         return listener.serveOneStreamWith(loop, request => Ok(_toTlsStream(router.dispatchStream(request))));
     }
 }
+export enum CrudConditionalResult<T> {
+    Applied(T), PreconditionFailed
+}
+export struct CrudConditionalWrites<T, Input> {
+    revision: fn(&T):u64;
+    update: fn(int,u64,Input):Result<CrudConditionalResult<T>,string>;
+    delete: fn(int,u64):Result<CrudConditionalResult<null>,string>;
+}
+export struct CrudCreateAttempt {
+    key: string;
+    bodySha256: string;
+}
+export enum CrudIdempotentCreateResult<T> {
+    Created(T), Replayed(T), Conflict, InProgress
+}
+export type CrudIdempotentCreate<T, Input> =
+    fn(&CrudCreateAttempt, Input): Result<CrudIdempotentCreateResult<T>,string>;
+export struct CrudUpdatedItem<T> {
+    id: int;
+    value: T;
+}
+export enum CrudWriteEvent<T> {
+    Created(T), Updated(CrudUpdatedItem<T>), Deleted(int)
+}
+export type CrudWriteAudit<T> = fn(&CrudWriteEvent<T>):void;
 export struct CrudOps<T, Input>{
     decode: fn(&string): Result<Input, SchemaError>;
     list: fn(int, int): Result<T[], string>;
@@ -1286,11 +1333,140 @@ export struct CrudOps<T, Input>{
     update: fn(int, Input): Result<T | null, string>;
     delete: fn(int): Result<bool, string>;
     encode: fn(&T): Result<Json, string>;
+    conditionalWrites: CrudConditionalWrites<T,Input> | null = null;
+    idempotentCreate: CrudIdempotentCreate<T,Input> | null = null;
+    writeAudit: CrudWriteAudit<T> | null = null;
 }
 export enum CrudAction {
     List, Create, Read, Update, Delete
 }
 export type CrudAuthorization = fn(&HttpRequest, CrudAction, int | null): Result<bool, string>;
+export struct CrudListFilter {
+    name: string;
+    value: Json;
+}
+export enum CrudSortDirection {
+    Ascending, Descending
+}
+export struct CrudListOrder {
+    field: string;
+    direction: CrudSortDirection;
+}
+export struct CrudListQuery {
+    page: PageQuery;
+    filters: CrudListFilter[];
+    order: CrudListOrder | null;
+    cursor: string | null = null;
+}
+export struct CrudListPage<T> {
+    items: T[];
+    nextCursor: string | null = null;
+}
+export struct CrudListPolicy {
+    private _filters: Map<string, OpenApiScalar>;
+    private _orders: Map<string, CrudListOrder>;
+    private _parameters: OpenApiQueryParameter[];
+    private _cursor: bool = false;
+}
+export fn CrudListPolicy.make(filters:&HttpQueryField[], sortFields:&string[]):Result<Self,string> {
+    if sortFields.length>16 || filters.length>14 || (sortFields.length>0 && filters.length>13) {
+        return Err("CRUD list query exceeds the filter or sort field limit");
+    }
+    let filterKinds=Map<string,OpenApiScalar>.make();
+    let orders=Map<string,CrudListOrder>.make();
+    let parameters:OpenApiQueryParameter[]=[];
+    for (let i=0;i<filters.length;i+=1) {
+        const filter=&filters[i];
+        if !_identifier(&filter.name) || filter.name=="limit" || filter.name=="offset" ||
+            filter.name=="sort" || filterKinds.has(&filter.name) {
+            return Err("invalid or duplicate CRUD filter field");
+        }
+        filterKinds.set(filter.name,filter.kind);
+        parameters.push(new OpenApiQueryParameter{name:filter.name,kind:filter.kind});
+    }
+    let choices:string[]=[];
+    for (let i=0;i<sortFields.length;i+=1) {
+        const field=clone<string>(&sortFields[i]);
+        if !_identifier(&field) || orders.has(&field) {
+            return Err("invalid or duplicate CRUD sort field");
+        }
+        const descending="-"+field;
+        orders.set(field,new CrudListOrder{field:field,direction:CrudSortDirection.Ascending});
+        orders.set(descending,new CrudListOrder{field:field,direction:CrudSortDirection.Descending});
+        choices.push(field);
+        choices.push(descending);
+    }
+    if choices.length>0 {
+        parameters.push(new OpenApiQueryParameter{name:"sort",kind:OpenApiScalar.String,enumValues:choices});
+    }
+    return Ok(new CrudListPolicy{_filters:filterKinds,_orders:orders,_parameters:parameters});
+}
+fn _withCrudCursor(policy:CrudListPolicy):Result<CrudListPolicy,string> {
+    if policy._filters.has("cursor") || policy._parameters.length>=14 {
+        return Err("CRUD cursor needs an available query parameter named cursor");
+    }
+    let selected=policy;
+    selected._cursor=true;
+    selected._parameters.push(new OpenApiQueryParameter{name:"cursor",kind:OpenApiScalar.String});
+    return Ok(selected);
+}
+fn _validCrudToken(value:&string):bool {
+    if value.length<1 || value.length>_MAX_CRUD_TOKEN_UNITS {return false;}
+    for (let index=0;index<value.length;index+=1) {
+        const unit=match value.codeUnitAt(index) {
+            Ok(value)=>value,
+            Err(_)=>{return false;},
+        };
+        const letter=(unit>=65 && unit<=90) || (unit>=97 && unit<=122);
+        const digit=unit>=48 && unit<=57;
+        if !letter && !digit && unit!=45 && unit!=95 {return false;}
+    }
+    return true;
+}
+fn _parseCrudListQuery(target:&string,policy:&CrudListPolicy):Result<CrudListQuery,string> {
+    let query=new CrudListQuery{page:new PageQuery{limit:_DEFAULT_PAGE_LIMIT,offset:0},filters:[],order:null};
+    const marker=target.indexOf("?");
+    if marker<0 {return Ok(query);}
+    const length=target.length-marker-1;
+    if length==0 || length>_MAX_QUERY_CHARS {return Err("CRUD list query must contain 1..1024 code units");}
+    const pairs=target.slice(marker+1,target.length).split("&");
+    if pairs.length>policy._parameters.length+2 {return Err("too many CRUD list query parameters");}
+    let seen=Map<string,bool>.make();
+    for (let i=0;i<pairs.length;i+=1) {
+        const pair=&pairs[i];
+        const equals=pair.indexOf("=");
+        if equals<=0 {return Err("CRUD list query parameter must have a name and value");}
+        const name=_queryText(pair.slice(0,equals))?;
+        if seen.has(&name) {return Err("duplicate CRUD list query parameter");}
+        seen.set(name,true);
+        const value=_queryText(pair.slice(equals+1,pair.length))?;
+        if name=="limit" {
+            query.page.limit=_parseQueryDecimal(&value,_MAX_PAGE_LIMIT,false)?;
+        } else if name=="offset" {
+            query.page.offset=_parseQueryDecimal(&value,_MAX_PAGE_OFFSET,true)?;
+        } else if name=="sort" {
+            const order=policy._orders.get(&value);
+            if order==null {return Err("CRUD sort field is not allowed");}
+            query.order=order;
+        } else if name=="cursor" && policy._cursor {
+            if !_validCrudToken(&value) {return Err("invalid CRUD continuation cursor");}
+            query.cursor=value;
+        } else {
+            const kind=match policy._filters.get(&name) {
+                value:OpenApiScalar=>value,
+                null=>{return Err("CRUD filter field is not allowed");},
+            };
+            const parsed=_queryValue(&value,kind)?;
+            if kind==OpenApiScalar.Integer {parsed.asInt()?;}
+            if kind==OpenApiScalar.Number {parsed.asFloat()?;}
+            query.filters.push(new CrudListFilter{name:name,value:parsed});
+        }
+    }
+    if query.cursor!=null && seen.has("offset") {return Err("cursor and offset cannot be combined");}
+    return Ok(query);
+}
+export type CrudListHandler<T> = fn(&CrudListQuery): Result<T[],string>;
+export type CrudCursorListHandler<T> = fn(&CrudListQuery): Result<CrudListPage<T>,string>;
 export struct CrudResource<T, Input>{
     path: string;
     maxBodyBytes: int;
@@ -1485,7 +1661,7 @@ fn _itemId(path:&string, base:&string): int {
                     return - 1;
                 }
                 const digit = unit - 48;
-                if value>214748364 || (value == 214748364 && digit>7) {
+                if value>(_MAX_CRUD_ID-digit)/10 {
                     return - 1;
                 }
                 value = value * 10 + digit;
@@ -1500,16 +1676,223 @@ fn _itemId(path:&string, base:&string): int {
     }
     return value;
 }
-fn _itemResponse<T, Input>(resource:&CrudResource<T, Input>, status: int, value:&T): HttpResponse {
+fn _itemResponse<T, Input>(resource:&CrudResource<T, Input>, status: int, value:&T, publishTag:bool): HttpResponse {
     match _encoded(resource, value) {
         Ok(json) => {
-            return _jsonResponse(status,&json);
+            let response=_jsonResponse(status,&json);
+            if publishTag && response.status==status {
+                match &resource._ops.conditionalWrites {
+                    writes:CrudConditionalWrites<T,Input>=>{
+                        const revision=writes.revision(value);
+                        if revision==u64(0) {return _internalError("invalid CRUD revision");}
+                        response.headers.push(new HttpResponseHeader{name:"ETag",value:"\""+toString(revision)+"\""});
+                    },
+                    null=>{},
+                }
+            }
+            return response;
         }, Err(response) => {
             return response;
         }
     }
 }
+fn _createdResponse<T,Input>(resource:&CrudResource<T,Input>,value:&T):HttpResponse {
+    match &resource._ops.writeAudit {
+        audit:CrudWriteAudit<T>=>{
+            const event:CrudWriteEvent<T>=CrudWriteEvent.Created(clone<T>(value));
+            audit(&event);
+        },
+        null=>{},
+    }
+    return _itemResponse(resource,201,value,true);
+}
+fn _updatedResponse<T,Input>(resource:&CrudResource<T,Input>,id:int,value:&T):HttpResponse {
+    match &resource._ops.writeAudit {
+        audit:CrudWriteAudit<T>=>{
+            const update=new CrudUpdatedItem<T>{id:id,value:clone<T>(value)};
+            const event:CrudWriteEvent<T>=CrudWriteEvent.Updated(update);
+            audit(&event);
+        },
+        null=>{},
+    }
+    return _itemResponse(resource,200,value,false);
+}
+fn _deletedResponse<T,Input>(resource:&CrudResource<T,Input>,id:int):HttpResponse {
+    match &resource._ops.writeAudit {
+        audit:CrudWriteAudit<T>=>{
+            const event:CrudWriteEvent<T>=CrudWriteEvent.Deleted(id);
+            audit(&event);
+        },
+        null=>{},
+    }
+    return new HttpResponse{status:_CRUD_DELETED_STATUS,body:[]};
+}
+fn _parseRevisionTag(tag:&string):u64 {
+    if tag.length<3 || tag.length>22 || tag.slice(0,1)!="\"" ||
+        tag.slice(tag.length-1,tag.length)!="\"" || tag.slice(1,2)=="0" {return u64(0);}
+    let revision:u64=0;
+    for (let i=1;i<tag.length-1;i+=1) {
+        const unit=match tag.codeUnitAt(i) {
+            Ok(value)=>value,
+            Err(_)=>{return u64(0);},
+        };
+        if unit<48 || unit>57 {return u64(0);}
+        const digit=u64(unit-48);
+        if revision>(u64(18446744073709551615)-digit)/u64(10) {return u64(0);}
+        revision=revision*u64(10)+digit;
+    }
+    return revision;
+}
+fn _singleCrudHeader(request:&HttpRequest,name:&string):Result<string|null,string> {
+    let selected:string|null=null;
+    for (let i=0;i<request.headers.length;i+=1) {
+        const header=&request.headers[i];
+        if toLowerCase(header.name)!=name {continue;}
+        if selected!=null {return Err("duplicate request header");}
+        selected=clone<string>(&header.value);
+    }
+    return Ok(selected);
+}
+fn _invalidIfMatch():HttpResponse =>
+    _errorResponse(400,"InvalidPrecondition","If-Match requires one strong positive revision tag","");
+fn _ifMatchRevision(request:&HttpRequest):Result<u64,HttpResponse> {
+    const tag=match _singleCrudHeader(request,"if-match") {
+        Ok(value)=>value,
+        Err(_)=>{return Err(_invalidIfMatch());},
+    };
+    return match tag {
+        value:string=>{
+            const revision=_parseRevisionTag(&value);
+            if revision==u64(0) {return Err(_invalidIfMatch());}
+            return Ok(revision);
+        },
+        null=>Err(_errorResponse(428,"PreconditionRequired","If-Match is required for this write","")),
+    };
+}
+fn _idempotencyKey(request:&HttpRequest):Result<string,HttpResponse> {
+    const header=match _singleCrudHeader(request,"idempotency-key") {
+        Ok(value)=>value,
+        Err(_)=>{return Err(_errorResponse(400,"InvalidIdempotencyKey","exactly one Idempotency-Key is required",""));},
+    };
+    let key=match header {
+        value:string=>value,
+        null=>{return Err(_errorResponse(400,"MissingIdempotencyKey","Idempotency-Key is required",""));},
+    };
+    if key.length>=2 && key.slice(0,1)=="\"" && key.slice(key.length-1,key.length)=="\"" {
+        key=key.slice(1,key.length-1);
+    }
+    if !_validCrudToken(&key) {
+        return Err(_errorResponse(400,"InvalidIdempotencyKey","Idempotency-Key must contain 1..128 URL-safe characters",""));
+    }
+    return Ok(key);
+}
+fn _createIdempotent<T,Input>(resource:&CrudResource<T,Input>,request:&HttpRequest,
+    create:&CrudIdempotentCreate<T,Input>):HttpResponse {
+    const key=match _idempotencyKey(request) {
+        Ok(value)=>value,
+        Err(response)=>{return response;},
+    };
+    const input=match _body(resource,request) {
+        Ok(value)=>value,
+        Err(response)=>{return response;},
+    };
+    const attempt=new CrudCreateAttempt{key:key,bodySha256:hexDigest(sha256(&request.body))};
+    const result=match create(&attempt,input) {
+        Ok(value)=>value,
+        Err(message)=>{return _internalError(message);},
+    };
+    return match result {
+        CrudIdempotentCreateResult.Created(value)=>_createdResponse(resource,&value),
+        CrudIdempotentCreateResult.Replayed(value)=>_itemResponse(resource,201,&value,true),
+        CrudIdempotentCreateResult.Conflict=>_errorResponse(422,"IdempotencyConflict","this key was used with a different request body",""),
+        CrudIdempotentCreateResult.InProgress=>_errorResponse(409,"IdempotencyInProgress","a request with this key is still running",""),
+    };
+}
+fn _revisionConflict():HttpResponse =>
+    _errorResponse(412,"PreconditionFailed","the item has no matching revision","");
+fn _conditionalUpdate<T,Input>(resource:&CrudResource<T,Input>,request:&HttpRequest,id:int,
+    writes:&CrudConditionalWrites<T,Input>):HttpResponse {
+    const revision=match _ifMatchRevision(request) {
+        Ok(value)=>value,
+        Err(response)=>{return response;},
+    };
+    const input=match _body(resource,request) {
+        Ok(value)=>value,
+        Err(response)=>{return response;},
+    };
+    const result=match writes.update(id,revision,input) {
+        Ok(value)=>value,
+        Err(message)=>{return _internalError(message);},
+    };
+    return match result {
+        CrudConditionalResult.Applied(item)=>_updatedResponse(resource,id,&item),
+        CrudConditionalResult.PreconditionFailed=>_revisionConflict(),
+    };
+}
+fn _conditionalDelete<T,Input>(resource:&CrudResource<T,Input>,request:&HttpRequest,id:int,
+    writes:&CrudConditionalWrites<T,Input>):HttpResponse {
+    const revision=match _ifMatchRevision(request) {
+        Ok(value)=>value,
+        Err(response)=>{return response;},
+    };
+    const result=match writes.delete(id,revision) {
+        Ok(value)=>value,
+        Err(message)=>{return _internalError(message);},
+    };
+    return match result {
+        CrudConditionalResult.Applied(_)=>_deletedResponse(resource,id),
+        CrudConditionalResult.PreconditionFailed=>_revisionConflict(),
+    };
+}
 export fn CrudResource<T, Input>.handle(self:&Self, request:&HttpRequest): Result<HttpResponse, string>{
+    return _handleCrud<T,Input>(self,request,(resource,target)=>_crudPage<T,Input>(resource,target));
+}
+fn _crudListResult<T>(values:Result<T[],string>):Result<CrudListPage<T>,HttpResponse> {
+    return match values {
+        Ok(rows)=>Ok(new CrudListPage<T>{items:rows}),
+        Err(message)=>Err(_internalError(message)),
+    };
+}
+fn _crudPage<T,Input>(resource:&CrudResource<T,Input>,target:&string):Result<CrudListPage<T>,HttpResponse> {
+    const page=match parsePageQuery(target) {
+        Ok(parsed)=>parsed,
+        Err(message)=>{return Err(_errorResponse(400,"InvalidQuery",message,""));},
+    };
+    return _crudListResult<T>(resource._ops.list(page.limit,page.offset));
+}
+fn _readCrudListQuery(target:&string,policy:&CrudListPolicy):Result<CrudListQuery,HttpResponse> {
+    return match _parseCrudListQuery(target,policy) {
+        Ok(parsed)=>Ok(parsed),
+        Err(message)=>Err(_errorResponse(400,"InvalidQuery",message,"")),
+    };
+}
+fn _crudFiltered<T>(target:&string,policy:&CrudListPolicy,list:&CrudListHandler<T>):Result<CrudListPage<T>,HttpResponse> {
+    const query=_readCrudListQuery(target,policy)?;
+    return _crudListResult<T>(list(&query));
+}
+fn _crudCursorPage<T>(target:&string,policy:&CrudListPolicy,list:&CrudCursorListHandler<T>):Result<CrudListPage<T>,HttpResponse> {
+    const query=_readCrudListQuery(target,policy)?;
+    const page=match list(&query) {
+        Ok(value)=>value,
+        Err(message)=>{return Err(_internalError(message));},
+    };
+    if page.items.length>query.page.limit {return Err(_internalError("cursor page exceeds its limit"));}
+    match &page.nextCursor {
+        token:string=>{
+            const repeated=match &query.cursor {
+                prior:string=>prior==token,
+                null=>false,
+            };
+            if repeated || !_validCrudToken(&token) {
+                return Err(_internalError("invalid next cursor from the CRUD repository"));
+            }
+        },
+        null=>{},
+    }
+    return Ok(page);
+}
+fn _handleCrud<T,Input>(self:&CrudResource<T,Input>,request:&HttpRequest,
+    list:fn(&CrudResource<T,Input>,&string):Result<CrudListPage<T>,HttpResponse>):Result<HttpResponse,string> {
     const path = _targetPath(&request.target);
     if path == self.path {
         if request.method == "GET" {
@@ -1518,22 +1901,24 @@ export fn CrudResource<T, Input>.handle(self:&Self, request:&HttpRequest): Resul
                     return Ok(response);
                 }, null => {}
             }
-            const page = match parsePageQuery(&request.target) {
-                Ok(value) => value, Err(message) => {
-                    return Ok(_errorResponse(400, "InvalidQuery", message, ""));
-                }
-            };
-            match self._ops.list(page.limit, page.offset) {
-                Ok(values) => {
-                    match _jsonArray(self,&values) {
+            match list(self,&request.target) {
+                Ok(page) => {
+                    match _jsonArray(self,&page.items) {
                         Ok(json) => {
-                            return Ok(_jsonResponse(200,&json));
+                            let response=_jsonResponse(200,&json);
+                            if response.status==200 {
+                                match &page.nextCursor {
+                                    token:string=>{response.headers.push(new HttpResponseHeader{name:"Next-Cursor",value:clone<string>(&token)});},
+                                    null=>{},
+                                }
+                            }
+                            return Ok(response);
                         }, Err(response) => {
                             return Ok(response);
                         }
                     }
-                }, Err(message) => {
-                    return Ok(_internalError(message));
+                }, Err(response) => {
+                    return Ok(response);
                 }
             }
         }
@@ -1543,6 +1928,10 @@ export fn CrudResource<T, Input>.handle(self:&Self, request:&HttpRequest): Resul
                     return Ok(response);
                 }, null => {}
             }
+            match &self._ops.idempotentCreate {
+                guarded:CrudIdempotentCreate<T,Input>=>{return Ok(_createIdempotent<T,Input>(self,request,&guarded));},
+                null=>{},
+            }
             let input = match _body(self, request) {
                 Ok(value) => value, Err(response) => {
                     return Ok(response);
@@ -1550,7 +1939,7 @@ export fn CrudResource<T, Input>.handle(self:&Self, request:&HttpRequest): Resul
             };
             match self._ops.create(input) {
                 Ok(value) => {
-                    return Ok(_itemResponse(self, 201,&value));
+                    return Ok(_createdResponse(self,&value));
                 }, Err(message) => {
                     return Ok(_internalError(message));
                 }
@@ -1572,7 +1961,7 @@ export fn CrudResource<T, Input>.handle(self:&Self, request:&HttpRequest): Resul
             Ok(value) => {
                 match value {
                     item: T => {
-                        return Ok(_itemResponse(self, 200,&item));
+                        return Ok(_itemResponse(self, 200,&item,true));
                     }, null => {
                         return Ok(_errorResponse(404, "NotFound", "CRUD item was not found", ""));
                     }
@@ -1588,6 +1977,10 @@ export fn CrudResource<T, Input>.handle(self:&Self, request:&HttpRequest): Resul
                 return Ok(response);
             }, null => {}
         }
+        match &self._ops.conditionalWrites {
+            writes:CrudConditionalWrites<T,Input>=>{return Ok(_conditionalUpdate<T,Input>(self,request,id,&writes));},
+            null=>{},
+        }
         let input = match _body(self, request) {
             Ok(value) => value, Err(response) => {
                 return Ok(response);
@@ -1597,7 +1990,7 @@ export fn CrudResource<T, Input>.handle(self:&Self, request:&HttpRequest): Resul
             Ok(value) => {
                 match value {
                     item: T => {
-                        return Ok(_itemResponse(self, 200,&item));
+                        return Ok(_updatedResponse(self,id,&item));
                     }, null => {
                         return Ok(_errorResponse(404, "NotFound", "CRUD item was not found", ""));
                     }
@@ -1613,12 +2006,14 @@ export fn CrudResource<T, Input>.handle(self:&Self, request:&HttpRequest): Resul
                 return Ok(response);
             }, null => {}
         }
+        match &self._ops.conditionalWrites {
+            writes:CrudConditionalWrites<T,Input>=>{return Ok(_conditionalDelete<T,Input>(self,request,id,&writes));},
+            null=>{},
+        }
         match self._ops.delete(id) {
             Ok(deleted) => {
                 if deleted {
-                    return Ok(new HttpResponse {
-                        status: 204, body: []
-                    });
+                    return Ok(_deletedResponse(self,id));
                 }
                 return Ok(_errorResponse(404, "NotFound", "CRUD item was not found", ""));
             }, Err(message) => {
@@ -1638,12 +2033,54 @@ fn _crudPathsOverlap(left:&string, right:&string): bool {
 }
 export fn Router.mountCrud<T, Input>(self:&mut Self, resource: CrudResource<T, Input>): Result<null, string>{
     const route=clone(resource);
-    return _mountCrud(self,resource,request=>route.handle(request));
+    return _mountCrud(self,resource,request=>route.handle(request),[],false);
+}
+export fn Router.mountCrudWithList<T,Input>(self:&mut Self,resource:CrudResource<T,Input>,
+    policy:CrudListPolicy,list:CrudListHandler<T>):Result<null,string> {
+    const route=clone(resource);
+    const parameters=clone(policy._parameters);
+    return _mountCrud(self,resource,request=>_handleCrud<T,Input>(&route,request,
+        (resource,target)=>_crudFiltered<T>(target,&policy,&list)),parameters,false);
+}
+export fn Router.mountCrudWithCursor<T,Input>(self:&mut Self,resource:CrudResource<T,Input>,
+    policy:CrudListPolicy,list:CrudCursorListHandler<T>):Result<null,string> {
+    const selected=_withCrudCursor(policy)?;
+    const route=clone(resource);
+    const parameters=clone(selected._parameters);
+    return _mountCrud(self,resource,request=>_handleCrud<T,Input>(&route,request,
+        (resource,target)=>_crudCursorPage<T>(target,&selected,&list)),parameters,true);
 }
 // The factory authenticates the request and returns operations bound to that
 // tenant. A missing scope rejects the request before decoding or repository I/O.
 export fn Router.mountScopedCrud<T, Input, Scope>(self:&mut Self, resource:CrudResource<T,Input>,
     resolve:fn(&HttpRequest):Result<Scope|null,string>, operations:fn(&Scope):CrudOps<T,Input>):Result<null,string>{
+    return _mountScopedCrud(self,resource,resolve,operations,(scoped,request,scope)=>scoped.handle(request),[],false);
+}
+export fn Router.mountScopedCrudWithList<T,Input,Scope>(self:&mut Self,resource:CrudResource<T,Input>,
+    resolve:fn(&HttpRequest):Result<Scope|null,string>,operations:fn(&Scope):CrudOps<T,Input>,
+    policy:CrudListPolicy,list:fn(&Scope,&CrudListQuery):Result<T[],string>):Result<null,string> {
+    const parameters=clone(policy._parameters);
+    return _mountScopedCrud(self,resource,resolve,operations,(scoped,request,scope)=>{
+        const selected=clone<Scope>(scope);
+        const bound:CrudListHandler<T>=query=>list(&selected,query);
+        return _handleCrud<T,Input>(scoped,request,(resource,target)=>_crudFiltered<T>(target,&policy,&bound));
+    },parameters,false);
+}
+export fn Router.mountScopedCrudWithCursor<T,Input,Scope>(self:&mut Self,resource:CrudResource<T,Input>,
+    resolve:fn(&HttpRequest):Result<Scope|null,string>,operations:fn(&Scope):CrudOps<T,Input>,
+    policy:CrudListPolicy,list:fn(&Scope,&CrudListQuery):Result<CrudListPage<T>,string>):Result<null,string> {
+    const selected=_withCrudCursor(policy)?;
+    const parameters=clone(selected._parameters);
+    return _mountScopedCrud(self,resource,resolve,operations,(scoped,request,scope)=>{
+        const tenant=clone<Scope>(scope);
+        const bound:CrudCursorListHandler<T>=query=>list(&tenant,query);
+        return _handleCrud<T,Input>(scoped,request,(resource,target)=>_crudCursorPage<T>(target,&selected,&bound));
+    },parameters,true);
+}
+fn _mountScopedCrud<T,Input,Scope>(self:&mut Router,resource:CrudResource<T,Input>,
+    resolve:fn(&HttpRequest):Result<Scope|null,string>,operations:fn(&Scope):CrudOps<T,Input>,
+    handle:fn(&CrudResource<T,Input>,&HttpRequest,&Scope):Result<HttpResponse,string>,
+    parameters:OpenApiQueryParameter[],cursor:bool):Result<null,string> {
     const template=clone(resource);
     return _mountCrud(self,resource,request=>{
         match resolve(request){
@@ -1652,14 +2089,19 @@ export fn Router.mountScopedCrud<T, Input, Scope>(self:&mut Self, resource:CrudR
                 match context{
                     value:Scope=>{
                         let scoped=clone(template);scoped._ops=operations(&value);
-                        return scoped.handle(request);
+                        if (scoped._ops.conditionalWrites==null)!=(template._ops.conditionalWrites==null) ||
+                            (scoped._ops.idempotentCreate==null)!=(template._ops.idempotentCreate==null) {
+                            return Ok(_internalError("scoped CRUD write policy differs from the mounted resource"));
+                        }
+                        return handle(&scoped,request,&value);
                     },null=>{return Ok(_errorResponse(403,"Forbidden","request is not authorized",""));}
                 }
             }
         }
-    });
+    },parameters,cursor);
 }
-fn _mountCrud<T,Input>(self:&mut Router, resource:CrudResource<T,Input>, handler:HttpHandler):Result<null,string>{
+fn _mountCrud<T,Input>(self:&mut Router, resource:CrudResource<T,Input>, handler:HttpHandler,
+    parameters:OpenApiQueryParameter[],cursor:bool):Result<null,string>{
     if self._crudPaths.length>=_MAX_MOUNTED_CRUD {
         return Err("router CRUD resource limit exceeded");
     }
@@ -1680,7 +2122,11 @@ fn _mountCrud<T,Input>(self:&mut Router, resource:CrudResource<T,Input>, handler
         }
         i += 1;
     }
-    const document = resource.openApiDocument("", "");
+    let document = resource.openApiDocument("", "");
+    for (let parameter=0;parameter<parameters.length;parameter+=1) {
+        document.operations[0].queryParameters.push(clone(parameters[parameter]));
+    }
+    document.operations[0].returnsNextCursor=cursor;
     match _addPrefix(self, "*", resource.path, handler) {
         Ok(_) => {
             self._crudPaths.push(resource.path);
@@ -1745,6 +2191,8 @@ fn _validModel(model:&OpenApiModel): bool {
     return true;
 }
 export fn CrudResource<T, Input>.openApiDocument(self:&Self, title: string, version: string): OpenApiDocument {
+    const itemPath = [new OpenApiPathParameter{name:"id", minimum:1, maximum:_MAX_CRUD_ID}];
+    const versioned=self._ops.conditionalWrites!=null;
     return new OpenApiDocument {
         title: title, version: version, models: [clone(self.inputModel), clone(self.outputModel)], operations: [new OpenApiOperation {
             method: "get", path: self.path, operationId: "list" + self.outputModel.name, summary: "List " + self.outputModel.name, responseModel: self.outputModel.name, responseIsArray: true, queryParameters: [new OpenApiQueryParameter {
@@ -1753,13 +2201,17 @@ export fn CrudResource<T, Input>.openApiDocument(self:&Self, title: string, vers
                 name: "offset", minimum: 0, maximum: _MAX_PAGE_OFFSET, defaultValue: 0
             }]
         }, new OpenApiOperation {
-            method: "post", path: self.path, operationId: "create" + self.outputModel.name, summary: "Create " + self.outputModel.name, requestModel: self.inputModel.name, responseModel: self.outputModel.name, successStatus: 201
+            method: "post", path: self.path, operationId: "create" + self.outputModel.name, summary: "Create " + self.outputModel.name, requestModel: self.inputModel.name, responseModel: self.outputModel.name, successStatus: 201,
+            returnsEntityTag:versioned, requiresIdempotencyKey:self._ops.idempotentCreate!=null
         }, new OpenApiOperation {
-            method: "get", path: self.path + "/{id}", operationId: "read" + self.outputModel.name, summary: "Read " + self.outputModel.name, responseModel: self.outputModel.name
+            method: "get", path: self.path + "/{id}", operationId: "read" + self.outputModel.name, summary: "Read " + self.outputModel.name, responseModel: self.outputModel.name,
+            pathParameters: clone(itemPath), returnsEntityTag:versioned
         }, new OpenApiOperation {
-            method: "put", path: self.path + "/{id}", operationId: "replace" + self.outputModel.name, summary: "Replace " + self.outputModel.name, requestModel: self.inputModel.name, responseModel: self.outputModel.name
+            method: "put", path: self.path + "/{id}", operationId: "replace" + self.outputModel.name, summary: "Replace " + self.outputModel.name, requestModel: self.inputModel.name, responseModel: self.outputModel.name,
+            pathParameters: clone(itemPath), requiresIfMatch:versioned
         }, new OpenApiOperation {
-            method: "delete", path: self.path + "/{id}", operationId: "delete" + self.outputModel.name, summary: "Delete " + self.outputModel.name
+            method: "delete", path: self.path + "/{id}", operationId: "delete" + self.outputModel.name, summary: "Delete " + self.outputModel.name,
+            successStatus: _CRUD_DELETED_STATUS, pathParameters: itemPath, requiresIfMatch:versioned
         }]
     };
 }
@@ -1802,6 +2254,64 @@ fn _modelSchema(model:&OpenApiModel): Json {
     }
     return Json.Object([_entry("type", _string("object")), _entry("properties", Json.Object(properties)), _entry("required", Json.Array(required)), _entry("additionalProperties", Json.Boolean(false))]);
 }
+fn _pathParameterJson(operation:&OpenApiOperation): Result<Json[], string>{
+    if operation.pathParameters.length>16 {
+        return Err("OpenAPI operation exceeds 16 explicit path parameters");
+    }
+    let declared = Map<string, OpenApiPathParameter>.make();
+    for (let index=0; index<operation.pathParameters.length; index+=1) {
+        const parameter = &operation.pathParameters[index];
+        if !_identifier(&parameter.name) || declared.has(&parameter.name) {
+            return Err("invalid or duplicate OpenAPI path parameter name");
+        }
+        match parameter.minimum {
+            floor:int => {
+                match parameter.maximum {
+                    ceiling:int => {
+                        if floor>ceiling { return Err("OpenAPI path parameter minimum exceeds maximum"); }
+                    },
+                    null => {},
+                }
+            },
+            null => {},
+        }
+        declared.set(parameter.name, clone<OpenApiPathParameter>(parameter));
+    }
+
+    let output:Json[] = [];
+    let names = Map<string,bool>.make();
+    let cursor = 0;
+    while cursor<operation.path.length {
+        const begin = operation.path.indexOf("{", cursor);
+        if begin<0 { break; }
+        const end = operation.path.indexOf("}", begin+1);
+        const name = operation.path.slice(begin+1, end);
+        if names.has(&name) { return Err("duplicate OpenAPI path variable"); }
+        names.set(name,true);
+        let schema = [_entry("type",_string("integer"))];
+        match declared.remove(&name) {
+            parameter:OpenApiPathParameter => {
+                match parameter.minimum {
+                    floor:int => { schema.push(_entry("minimum",jsonInteger(floor))); },
+                    null => {},
+                }
+                match parameter.maximum {
+                    ceiling:int => { schema.push(_entry("maximum",jsonInteger(ceiling))); },
+                    null => {},
+                }
+            },
+            null => {
+                if name=="id" { schema.push(_entry("minimum",jsonInteger(1))); }
+            },
+        }
+        output.push(Json.Object([_entry("name",_string(name)),_entry("in",_string("path")),
+            _entry("required",Json.Boolean(true)),_entry("schema",Json.Object(schema))]));
+        cursor=end+1;
+    }
+    if declared.size()!=0 { return Err("OpenAPI path descriptor has no matching template parameter"); }
+    return Ok(output);
+}
+
 fn _operationJson(operation:&OpenApiOperation, models:&OpenApiModel[]): Result<Json, string>{
     if !_identifier(&operation.operationId) {
         return Err("OpenAPI operationId must be a valid Veyra identifier");
@@ -1823,6 +2333,23 @@ fn _operationJson(operation:&OpenApiOperation, models:&OpenApiModel[]): Result<J
         const parameter =&operation.queryParameters[parameterIndex];
         if !_identifier(&parameter.name) {
             return Err("OpenAPI query parameter name must be a valid Veyra identifier");
+        }
+        if parameter.kind!=OpenApiScalar.Integer &&
+            (parameter.minimum!=null || parameter.maximum!=null || parameter.defaultValue!=null) {
+            return Err("OpenAPI query integer bounds and defaults require integer parameters");
+        }
+        if parameter.enumValues.length>0 {
+            if parameter.kind!=OpenApiScalar.String || parameter.enumValues.length>32 {
+                return Err("OpenAPI query enumeration requires at most 32 string choices");
+            }
+            let values=Map<string,bool>.make();
+            for (let j=0;j<parameter.enumValues.length;j+=1) {
+                const value=&parameter.enumValues[j];
+                if value.length>129 || values.has(value) {
+                    return Err("OpenAPI query enumeration has an invalid or duplicate choice");
+                }
+                values.set(clone<string>(value),true);
+            }
         }
         let prior = 0;
         while prior<parameterIndex {
@@ -1863,7 +2390,7 @@ fn _operationJson(operation:&OpenApiOperation, models:&OpenApiModel[]): Result<J
         parameterIndex += 1;
     }
     let responses: JsonEntry[] = [];
-    let success: Json = Json.Object([_entry("description", _string("Successful response"))]);
+    let successFields=[_entry("description", _string("Successful response"))];
     match operation.responseModel {
         name: string => {
             if !_findModel(models,&name) {
@@ -1873,13 +2400,33 @@ fn _operationJson(operation:&OpenApiOperation, models:&OpenApiModel[]): Result<J
             if operation.responseIsArray {
                 schema = Json.Object([_entry("type", _string("array")), _entry("items", schema)]);
             }
-            success = Json.Object([_entry("description", _string("Successful response")), _entry("content", Json.Object([_entry("application/json", Json.Object([_entry("schema", schema)]))]))]);
+            successFields.push(_entry("content", Json.Object([_entry("application/json", Json.Object([_entry("schema", schema)]))])));
         }, null => {}
     }
-    responses.push(_entry(_integerText(operation.successStatus), success));
+    let responseHeaders:JsonEntry[]=[];
+    if operation.returnsEntityTag {
+        const header=Json.Object([_entry("description",_string("Current strong revision tag")),
+            _entry("schema",Json.Object([_entry("type",_string("string"))]))]);
+        responseHeaders.push(_entry("ETag",header));
+    }
+    if operation.returnsNextCursor {
+        const header=Json.Object([_entry("description",_string("Opaque continuation cursor when another page is available")),
+            _entry("schema",Json.Object([_entry("type",_string("string")),_entry("maxLength",jsonInteger(_MAX_CRUD_TOKEN_UNITS))]))]);
+        responseHeaders.push(_entry("Next-Cursor",header));
+    }
+    if responseHeaders.length>0 {successFields.push(_entry("headers",Json.Object(responseHeaders)));}
+    responses.push(_entry(_integerText(operation.successStatus), Json.Object(successFields)));
     responses.push(_entry("400", Json.Object([_entry("description", _string("Invalid JSON, query, or schema validation failed"))])));
     responses.push(_entry("404", Json.Object([_entry("description", _string("Route or resource not found"))])));
     responses.push(_entry("405", Json.Object([_entry("description", _string("Method is not allowed for this route"))])));
+    if operation.requiresIdempotencyKey {
+        responses.push(_entry("409",Json.Object([_entry("description",_string("A request with the same key is still running"))])));
+        responses.push(_entry("422",Json.Object([_entry("description",_string("The key was already used with a different request body"))])));
+    }
+    if operation.requiresIfMatch {
+        responses.push(_entry("412",Json.Object([_entry("description",_string("No matching item revision"))])));
+        responses.push(_entry("428",Json.Object([_entry("description",_string("A current revision tag is required"))])));
+    }
     responses.push(_entry("413", Json.Object([_entry("description", _string("Request body exceeds its configured limit"))])));
     responses.push(_entry("500", Json.Object([_entry("description", _string("Handler failure"))])));
     let fields: JsonEntry[] = [_entry("operationId", _string(operation.operationId)), _entry("summary", _string(operation.summary))];
@@ -1891,20 +2438,33 @@ fn _operationJson(operation:&OpenApiOperation, models:&OpenApiModel[]): Result<J
             fields.push(_entry("requestBody", Json.Object([_entry("required", Json.Boolean(true)), _entry("content", Json.Object([_entry("application/json", Json.Object([_entry("schema", Json.Object([_entry("$ref", _string("#/components/schemas/" + name))]))]))]))])));
         }, null => {}
     }
-    let parameters: Json[] = [];
-    let pathIndex=0;let pathNames=Map<string,bool>.make();
-    while pathIndex<operation.path.length{
-        const begin=operation.path.indexOf("{",pathIndex);if begin<0{break;}
-        const end=operation.path.indexOf("}",begin+1);const name=operation.path.slice(begin+1,end);
-        if pathNames.has(name){return Err("duplicate OpenAPI path variable");}pathNames.set(name,true);
-        let schema=[_entry("type",_string("integer"))];if name=="id"{schema.push(_entry("minimum",Json.Number("1")));}
-        parameters.push(Json.Object([_entry("name",_string(name)),_entry("in",_string("path")),_entry("required",Json.Boolean(true)),_entry("schema",Json.Object(schema))]));
-        pathIndex=end+1;
+    let parameters = _pathParameterJson(operation)?;
+    if operation.requiresIfMatch {
+        parameters.push(Json.Object([_entry("name",_string("If-Match")),_entry("in",_string("header")),
+            _entry("required",Json.Boolean(true)),_entry("description",_string("One strong positive revision tag")),
+            _entry("schema",Json.Object([_entry("type",_string("string"))]))]));
+    }
+    if operation.requiresIdempotencyKey {
+        parameters.push(Json.Object([_entry("name",_string("Idempotency-Key")),_entry("in",_string("header")),
+            _entry("required",Json.Boolean(true)),_entry("description",_string("An opaque key scoped to this create operation")),
+            _entry("schema",Json.Object([_entry("type",_string("string"))]))]));
     }
     let queryIndex = 0;
     while queryIndex<operation.queryParameters.length {
         const parameter =&operation.queryParameters[queryIndex];
-        let schemaEntries: JsonEntry[] = [_entry("type", _string("integer"))];
+        let schemaEntries: JsonEntry[] = [_entry("type", _string(_scalarName(parameter.kind)))];
+        if operation.returnsNextCursor && parameter.name=="cursor" && parameter.kind==OpenApiScalar.String {
+            schemaEntries.push(_entry("minLength",jsonInteger(1)));
+            schemaEntries.push(_entry("maxLength",jsonInteger(_MAX_CRUD_TOKEN_UNITS)));
+            schemaEntries.push(_entry("pattern",_string("^[A-Za-z0-9_-]+$")));
+        }
+        if parameter.enumValues.length>0 {
+            let choices:Json[]=[];
+            for (let i=0;i<parameter.enumValues.length;i+=1) {
+                choices.push(Json.String(parameter.enumValues[i]));
+            }
+            schemaEntries.push(_entry("enum",Json.Array(choices)));
+        }
         match parameter.minimum {
             minimum: int => {
                 schemaEntries.push(_entry("minimum", Json.Number(_integerText(minimum))));

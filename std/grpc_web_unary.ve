@@ -1,0 +1,786 @@
+@cfg(os == "macos" || os == "linux") {
+import {TimeoutResult, withTimeout} from "std/channel";
+import {decodeBase64, encodeBase64} from "std/encoding";
+import {GrpcServerStreamCall, GrpcServerStreamEvent} from "std/grpc/h2_stream_client";
+import {GrpcUnaryDetailedResponse, GrpcUnaryRequest, GrpcStatusCode, grpcStatusCodeNumber} from "std/grpc/unary_mapping";
+import {MAX_MESSAGE_BYTES, decodeMessage, encodeMessage} from "std/grpc/message_envelope";
+import {HttpHeader, HttpRequest} from "std/http1_request";
+import {HTTP1_MAX_STREAM_BODY_BYTES, HTTP1_MAX_STREAM_CHUNKS, Http1AsyncStreamChunk, Http1AsyncStreamHandler,
+    Http1AsyncStreamResponse} from "std/http1/stream";
+import {H2NativeHeader} from "std/http2/nghttp2";
+import {H2ServerHandler, H2ServerInput, H2ServerRequest, H2ServerStream} from "std/http2/server";
+import {clone, read, replace, share, write} from "std/memory";
+import {ByteStreamInfo} from "std/net/stream";
+import {Router} from "std/server";
+import {ValidatedGrpcService, makeCheckedUnaryRequest} from "std/service/contracts";
+import {Future, ownFuture} from "std/tasks";
+import {HttpResponse, HttpResponseHeader} from "std/tcp_server";
+import {codeUnitAt, fromUtf8, startsWith, toLowerCase, toString, trim, utf8, utf8Lossy} from "std/text";
+import {monotonicNanos} from "std/time";
+
+const _MEDIA_TYPE = "application/grpc-web+proto";
+const _DEFAULT_MEDIA_TYPE = "application/grpc-web";
+const _TEXT_MEDIA_TYPE = "application/grpc-web-text+proto";
+const _DEFAULT_TEXT_MEDIA_TYPE = "application/grpc-web-text";
+const _MAX_TRAILER_BYTES = 8192;
+const _MAX_ORIGINS = 16;
+const _MAX_ORIGIN_UNITS = 512;
+const _MAX_PREFLIGHT_HEADER_UNITS = 128;
+const _ALLOW_HEADERS = "content-type, x-grpc-web, x-user-agent";
+const _PREFLIGHT_VARY = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
+
+export struct GrpcWebUnaryLimits {
+    maxRequestBytes: int = 65530;
+    maxResponseBytes: int = 65530;
+    maxTrailerBytes: int = 8192;
+}
+
+export type GrpcWebUnaryHandler = fn(GrpcUnaryRequest): Future<Result<GrpcUnaryDetailedResponse, string>>;
+
+fn _oneHeader(request: &HttpRequest, name: &string): Result<string|null, string> {
+    let value: string|null = null;
+    for (let i = 0; i < request.headers.length; i += 1) {
+        const field = &request.headers[i];
+        if toLowerCase(&field.name) == name {
+            if value != null { return Err("duplicate gRPC-Web transport header"); }
+            value = field.value;
+        }
+    }
+    return Ok(value);
+}
+
+fn _header(request: &HttpRequest, name: &string, fallback: &string): Result<string, string> {
+    const value = _oneHeader(request, name)?;
+    return Ok(match value { present: string => toLowerCase(trim(present)), null => fallback });
+}
+
+struct _RequestFormat {
+    status: int = 200;
+    requestText: bool = false;
+    responseText: bool = false;
+}
+
+fn _binaryType(value: &string): bool => value == _MEDIA_TYPE || value == _DEFAULT_MEDIA_TYPE;
+fn _textType(value: &string): bool => value == _TEXT_MEDIA_TYPE || value == _DEFAULT_TEXT_MEDIA_TYPE;
+
+fn _requestFormat(request: &HttpRequest, allowText: bool): Result<_RequestFormat, string> {
+    const media = _header(request, "content-type", "")?;
+    const requestText = _textType(&media);
+    if !_binaryType(&media) && (!allowText || !requestText) { return Ok(new _RequestFormat{status: 415}); }
+    const accept = _header(request, "accept", "*/*")?;
+    let responseText = requestText;
+    if accept != "*/*" {
+        if _binaryType(&accept) { responseText = false; }
+        else if allowText && _textType(&accept) { responseText = true; }
+        else { return Ok(new _RequestFormat{status: 406}); }
+    }
+    const encoding = _header(request, "grpc-encoding", "identity")?;
+    const contentEncoding = _header(request, "content-encoding", "identity")?;
+    if encoding != "identity" || contentEncoding != "identity" { return Ok(new _RequestFormat{status: 415}); }
+    return Ok(new _RequestFormat{requestText: requestText, responseText: responseText});
+}
+
+fn _framePayload(frame: &u8[], maxFrameBytes: int): Result<u8[], int> {
+    if frame.length > maxFrameBytes { return Err(413); }
+    if frame.length > 0 && frame[0] == u8(1) { return Err(415); }
+    match decodeMessage(frame) {
+        Ok(payload) => { return Ok(payload); },
+        Err(_) => { return Err(400); }
+    }
+}
+
+fn _requestPayload(body: &u8[], maxFrameBytes: int, text: bool): Result<u8[], int> {
+    if !text { return _framePayload(body, maxFrameBytes); }
+    // One buffered request message is one canonical base64 block. Bound both
+    // representations before allocating the decoded envelope.
+    if body.length > _base64Length(maxFrameBytes) { return Err(413); }
+    if body.length % 4 != 0 { return Err(400); }
+    let bytes = (body.length / 4) * 3;
+    if body.length > 0 && body[body.length - 1] == u8(61) {
+        bytes -= 1;
+        if body[body.length - 2] == u8(61) { bytes -= 1; }
+    }
+    if bytes > maxFrameBytes { return Err(413); }
+    const encoded = match fromUtf8(body) {
+        Ok(value) => value,
+        Err(_) => { return Err(400); }
+    };
+    const frame = match decodeBase64(&encoded) {
+        Ok(value) => value,
+        Err(_) => { return Err(400); }
+    };
+    return _framePayload(&frame, maxFrameBytes);
+}
+
+fn _appendDiagnostic(trailer: &mut u8[], message: &string, maxBytes: int): Result<null, string> {
+    trailer.pushAll(utf8Lossy("\r\ngrpc-message: "));
+    if message.length > maxBytes - trailer.length { return Err("gRPC-Web status message exceeds its trailer limit"); }
+    const wire = utf8(message)?;
+    const hex = utf8Lossy("0123456789ABCDEF");
+    for (let i = 0; i < wire.length; i += 1) {
+        const unit = wire[i];
+        if unit >= u8(33) && unit <= u8(126) && unit != u8(37) {
+            if trailer.length == maxBytes { return Err("gRPC-Web status message exceeds its trailer limit"); }
+            trailer.push(unit);
+        } else {
+            if trailer.length > maxBytes - 3 { return Err("gRPC-Web status message exceeds its trailer limit"); }
+            trailer.push(u8(37));
+            trailer.push(hex[int(unit) / 16]);
+            trailer.push(hex[int(unit) % 16]);
+        }
+    }
+    return Ok(null);
+}
+
+fn _base64Length(bytes: int): int => ((bytes + 2) / 3) * 4;
+
+fn _terminalCode(code: int, message: &(string|null), maxBytes: int): Result<u8[], string> {
+    let headers = utf8Lossy("grpc-status: " + toString(code));
+    match message {
+        text: string => { _appendDiagnostic(headers, text, maxBytes)?; },
+        null => {}
+    }
+    let frame = encodeMessage(&headers)?;
+    frame[0] = u8(128);
+    return Ok(frame);
+}
+
+fn _terminal(status: GrpcStatusCode, message: &(string|null), maxBytes: int): Result<u8[], string> =>
+    _terminalCode(grpcStatusCodeNumber(status), message, maxBytes);
+
+fn _webResponse(body: u8[], text: bool): HttpResponse {
+    if text {
+        return new HttpResponse{status: 200, body: utf8Lossy(encodeBase64(&body)),
+            headers: [new HttpResponseHeader{name: "content-type", value: _TEXT_MEDIA_TYPE}]};
+    }
+    return new HttpResponse{status: 200, body: body,
+        headers: [new HttpResponseHeader{name: "content-type", value: _MEDIA_TYPE}]};
+}
+
+fn _response(reply: &GrpcUnaryDetailedResponse, limits: &GrpcWebUnaryLimits, text: bool): Result<HttpResponse, string> {
+    match &reply.value {
+        Ok(payload) => {
+            if payload.length > limits.maxResponseBytes { return Err("upstream message exceeds the gRPC-Web response budget"); }
+            let body = encodeMessage(payload)?;
+            body.pushAll(_terminal(GrpcStatusCode.Success, null, limits.maxTrailerBytes)?);
+            return Ok(_webResponse(body, text));
+        },
+        Err(status) => {
+            if status.code == GrpcStatusCode.Success { return Err("upstream error has an OK gRPC status"); }
+            return Ok(_webResponse(_terminal(status.code, &status.message, limits.maxTrailerBytes)?, text));
+        }
+    }
+}
+
+fn _httpError(status: int): HttpResponse => new HttpResponse{status: status, body: []};
+
+async fn _serve(request: HttpRequest, contract: ValidatedGrpcService, methodIndex: int, path: string,
+    limits: GrpcWebUnaryLimits, handler: GrpcWebUnaryHandler, allowText: bool): Result<HttpResponse, string> {
+    if request.target != path { return Ok(_httpError(404)); }
+    const format = match _requestFormat(&request, allowText) {
+        Ok(value) => value,
+        Err(_) => { return Ok(_httpError(400)); }
+    };
+    if format.status != 200 { return Ok(_httpError(format.status)); }
+    const payload = match _requestPayload(&request.body, limits.maxRequestBytes + 5, format.requestText) {
+        Ok(value) => value,
+        Err(status) => { return Ok(_httpError(status)); }
+    };
+    const forwarded = match makeCheckedUnaryRequest(&contract, methodIndex, &payload) {
+        Ok(value) => value,
+        Err(error) => { return Err(error.message); }
+    };
+    const reply = match await ownFuture(handler(forwarded)) {
+        Ok(value) => value,
+        Err(_) => {
+            return Ok(_webResponse(_terminal(GrpcStatusCode.Unavailable, null, limits.maxTrailerBytes)?, format.responseText));
+        }
+    };
+    match _response(&reply, &limits, format.responseText) {
+        Ok(value) => { return Ok(value); },
+        Err(_) => { return Ok(_httpError(502)); }
+    }
+}
+
+fn _unaryPath(contract: &ValidatedGrpcService, methodIndex: int, limits: &GrpcWebUnaryLimits): Result<string, string> {
+    if limits.maxRequestBytes < 0 || limits.maxRequestBytes > MAX_MESSAGE_BYTES ||
+        limits.maxResponseBytes < 0 || limits.maxResponseBytes > MAX_MESSAGE_BYTES ||
+        limits.maxTrailerBytes < 16 || limits.maxTrailerBytes > _MAX_TRAILER_BYTES {
+        return Err("gRPC-Web unary limits are outside supported bounds");
+    }
+    const method = match contract.method(methodIndex) {
+        Ok(value) => value,
+        Err(error) => { return Err(error.message); }
+    };
+    if method.clientStreaming || method.serverStreaming { return Err("gRPC-Web binary route requires a unary method"); }
+    return Ok(method.fullMethodName);
+}
+
+// Bind one checked protobuf RPC to an HTTP/1 response with an in-body terminal
+// trailer. The ordinary Router middleware runs before the browser request.
+fn _registerUnary(router: &mut Router, contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebUnaryLimits, handler: GrpcWebUnaryHandler, allowText: bool): Result<null, string> {
+    const path = _unaryPath(contract, methodIndex, limits)?;
+    return router.addAsync("POST", path, request =>
+        _serve(request, clone(contract), methodIndex, path, clone(limits), clone(handler), allowText));
+}
+
+export fn registerGrpcWebBinaryUnary(router: &mut Router, contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebUnaryLimits, handler: GrpcWebUnaryHandler): Result<null, string> {
+    return _registerUnary(router, contract, methodIndex, limits, handler, false);
+}
+
+// Opt into both binary and text protobuf formats for one unary route.
+export fn registerGrpcWebUnary(router: &mut Router, contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebUnaryLimits, handler: GrpcWebUnaryHandler): Result<null, string> {
+    return _registerUnary(router, contract, methodIndex, limits, handler, true);
+}
+
+export struct GrpcWebServerStreamLimits {
+    maxRequestBytes: int = 16378;
+    maxResponseMessageBytes: int = 12283;
+    maxResponseMessages: int = 1024;
+    maxEncodedDataBytes: int = 1048576;
+    timeoutMs: int = 30000;
+}
+
+// The callback opens a checked upstream call for the selected method and
+// hands its owned stream to the gateway. Its deadline is absolute monotonic time.
+export type GrpcWebServerStreamOpen = fn(u8[], u64): Future<Result<GrpcServerStreamCall, string>>;
+
+fn _webH2Header(name: &string, value: &string): H2NativeHeader =>
+    new H2NativeHeader{name: utf8Lossy(name), value: utf8Lossy(value)};
+
+fn _webH2Request(request: &H2ServerRequest): Result<HttpRequest, string> {
+    let headers: HttpHeader[] = [];
+    let method = "";
+    let path = "";
+    for (let i = 0; i < request.headers.length; i += 1) {
+        const name = fromUtf8(request.headers[i].name)?;
+        const value = fromUtf8(request.headers[i].value)?;
+        if name == ":method" { method = value; }
+        else if name == ":path" { path = value; }
+        else { headers.push(new HttpHeader{name: name, value: value}); }
+    }
+    return Ok(new HttpRequest{method: method, target: path, version: "HTTP/2", headers: headers,
+        body: [], keepAlive: true});
+}
+
+fn _streamAuthority(request: &HttpRequest): Result<string, string> {
+    const scheme = _header(request, ":scheme", "")?;
+    const authority = match _oneHeader(request, ":authority")? {
+        host: string => host,
+        null => ""
+    };
+    if scheme != "https" || authority.length == 0 { return Err("gRPC-Web streaming requires an HTTPS authority"); }
+    return Ok("https://" + authority);
+}
+
+fn _streamOrigin(request: &HttpRequest, authority: &string, origins: &(string[]|null)): Result<string|null, int> {
+    const raw = _originHeader(request)?;
+    match raw {
+        null => { return Ok(null); },
+        origin: string => {
+            if origin == authority { return Ok(null); }
+            match &origins {
+                allowed: string[] => { return _allowedOrigin(&origin, allowed); },
+                null => { return Err(403); }
+            }
+        }
+    }
+}
+
+fn _streamMediaStatus(request: &HttpRequest): Result<int, string> {
+    const format = _requestFormat(request, true)?;
+    if format.status != 200 { return Ok(format.status); }
+    if !format.requestText { return Ok(415); }
+    if !format.responseText { return Ok(406); }
+    return Ok(200);
+}
+
+async fn _readWebH2Body(stream: H2ServerStream, wireLimit: int,
+    deadline: u64): Result<Result<u8[], int>, string> {
+    let body: u8[] = [];
+    while true {
+        const input = (await ownFuture(stream.next(deadline)))?;
+        match input {
+            H2ServerInput.Data(bytes) => {
+                if bytes.length > wireLimit - body.length {
+                    stream.discard()?;
+                    return Ok(Err(413));
+                }
+                body.pushAll(bytes);
+                stream.acknowledge(bytes.length)?;
+            },
+            H2ServerInput.End => { return Ok(Ok(body)); },
+            H2ServerInput.Trailers(_) => { return Ok(Err(400)); },
+            H2ServerInput.Reset(_) => { return Err("gRPC-Web request reset"); }
+        }
+    }
+}
+
+struct _WebFrame { body: u8[]; final: bool; }
+struct _WebBudget { limits: GrpcWebServerStreamLimits; messages: int = 0; bytes: int = 0; }
+
+fn _webTerminalFrame(code: int): Result<_WebFrame, string> {
+    const trailer = _terminalCode(code, null, 16)?;
+    return Ok(new _WebFrame{body: utf8Lossy(encodeBase64(&trailer)), final: true});
+}
+
+async fn _nextWebFrame(call: GrpcServerStreamCall, budget: Shared<_WebBudget>): Result<_WebFrame, string> {
+    const event = match await ownFuture(call.next()) {
+        Ok(value) => value,
+        Err(_) => {
+            call.close();
+            return _webTerminalFrame(grpcStatusCodeNumber(GrpcStatusCode.Unavailable));
+        }
+    };
+    match event {
+        GrpcServerStreamEvent.Complete(metadata) => {
+            call.close();
+            return _webTerminalFrame(metadata.status);
+        },
+        GrpcServerStreamEvent.Message(message) => {
+            const length = message.payload.length;
+            const size = _base64Length(length + 5);
+            const room = write(budget, value => {
+                if length > value.limits.maxResponseMessageBytes || value.messages >= value.limits.maxResponseMessages ||
+                    size > value.limits.maxEncodedDataBytes - value.bytes { return false; }
+                value.messages += 1;
+                value.bytes += size;
+                return true;
+            });
+            if !room {
+                call.close();
+                return _webTerminalFrame(grpcStatusCodeNumber(GrpcStatusCode.ResourceExhausted));
+            }
+            const frame = encodeMessage(&message.payload)?;
+            return Ok(new _WebFrame{body: utf8Lossy(encodeBase64(&frame)), final: false});
+        }
+    }
+}
+
+async fn _forwardWebStream(stream: H2ServerStream, call: GrpcServerStreamCall,
+    limits: GrpcWebServerStreamLimits, deadline: u64): Result<null, string> {
+    defer { call.close(); }
+    const budget = share(new _WebBudget{limits: limits});
+    while true {
+        const frame = (await ownFuture(_nextWebFrame(clone(call), clone(budget))))?;
+        // Each DATA source retires before pulling the next message.
+        (await ownFuture(stream.write(clone(frame.body), frame.final, deadline)))?;
+        if frame.final { return Ok(null); }
+    }
+}
+
+fn _webH2Reply(stream: &H2ServerStream, reply: HttpResponse, end: bool, deadline: u64): Future<Result<null, string>> {
+    let headers = [_webH2Header(":status", toString(reply.status))];
+    for (let i = 0; i < reply.headers.length; i += 1) {
+        headers.push(_webH2Header(&reply.headers[i].name, &reply.headers[i].value));
+    }
+    return stream.response(headers, end, deadline);
+}
+
+fn _streamCorsReply(reply: HttpResponse, varyOrigin: bool, origin: &(string|null)): HttpResponse {
+    if varyOrigin { return _corsResponse(reply, "Origin", origin); }
+    return reply;
+}
+
+async fn _webH2Preflight(stream: H2ServerStream, reply: HttpResponse, endStream: bool,
+    deadline: u64): Result<null, string> {
+    let output = reply;
+    if output.status == 204 && !endStream {
+        // A valid preflight carries no body. Empty trailing DATA can
+        // terminate the stream, with the same bound as headers-only input.
+        match (await ownFuture(_readWebH2Body(clone(stream), 0, deadline)))? {
+            Ok(_) => {},
+            Err(_) => { output = _corsResponse(_httpError(400), _PREFLIGHT_VARY, null); }
+        }
+    }
+    return await ownFuture(_webH2Reply(&stream, output, true, deadline));
+}
+
+fn _closeOpened(result: &Result<GrpcServerStreamCall, string>) {
+    match &result { Ok(call) => { call.close(); }, Err(_) => {} }
+}
+
+async fn _serveWebStream(request: H2ServerRequest, stream: H2ServerStream, path: string,
+    limits: GrpcWebServerStreamLimits, origins: string[]|null, open: GrpcWebServerStreamOpen): Result<null, string> {
+    const deadline = monotonicNanos() + u64(limits.timeoutMs) * u64(1000000);
+    const parsed = match _webH2Request(&request) {
+        Ok(value) => value,
+        Err(_) => { return await ownFuture(_webH2Reply(&stream, _httpError(400), true, deadline)); }
+    };
+    const varyOrigin = origins != null;
+    const preflight = parsed.method == "OPTIONS" && varyOrigin;
+    if parsed.target != path || (parsed.method != "POST" && !preflight) {
+        return await ownFuture(_webH2Reply(&stream, _httpError(404), true, deadline));
+    }
+    const authority = match _streamAuthority(&parsed) {
+        Ok(value) => value,
+        Err(_) => { return await ownFuture(_webH2Reply(&stream, _httpError(400), true, deadline)); }
+    };
+    if preflight {
+        const reply = _preflight(&parsed, &path, &origins);
+        return await ownFuture(_webH2Preflight(stream, reply, request.endStream, deadline));
+    }
+    const origin = match _streamOrigin(&parsed, &authority, &origins) {
+        Ok(value) => value,
+        Err(code) => {
+            const reply = _streamCorsReply(_httpError(code), varyOrigin, null);
+            return await ownFuture(_webH2Reply(&stream, reply, true, deadline));
+        }
+    };
+    const status = match _streamMediaStatus(&parsed) { Ok(code) => code, Err(_) => 400 };
+    if status != 200 {
+        return await ownFuture(_webH2Reply(&stream, _streamCorsReply(_httpError(status), varyOrigin, &origin), true, deadline));
+    }
+    const maxFrameBytes = limits.maxRequestBytes + 5;
+    const body = (await ownFuture(_readWebH2Body(clone(stream), _base64Length(maxFrameBytes), deadline)))?;
+    const decoded = match body {
+        Ok(bytes) => _requestPayload(&bytes, maxFrameBytes, true),
+        Err(code) => Err(code)
+    };
+    const payload = match decoded {
+        Ok(value) => value,
+        Err(code) => {
+            return await ownFuture(_webH2Reply(&stream, _streamCorsReply(_httpError(code), varyOrigin, &origin), true, deadline));
+        }
+    };
+    const reply = new HttpResponse{status: 200, body: [], headers: [
+        new HttpResponseHeader{name: "content-type", value: _TEXT_MEDIA_TYPE},
+        new HttpResponseHeader{name: "x-content-type-options", value: "nosniff"}
+    ]};
+    (await ownFuture(_webH2Reply(&stream, _streamCorsReply(reply, varyOrigin, &origin), false, deadline)))?;
+    const now = monotonicNanos();
+    if now >= deadline { return Err("gRPC-Web upstream deadline expired"); }
+    const remaining = int((deadline - now + u64(999999)) / u64(1000000));
+    const opening = open(payload, deadline);
+    // A browser reset can arrive after the open resolves and before this task
+    // resumes. The stream is ours even if the await never returns its value.
+    defer {
+        opening.cancel();
+        opening.inspect(_closeOpened);
+    }
+    const upstream = (await ownFuture(withTimeout(clone(opening), remaining)))?;
+    match upstream {
+        TimeoutResult.Ready(opened) => {
+            match opened {
+                Ok(call) => { return await ownFuture(_forwardWebStream(stream, call, limits, deadline)); },
+                Err(_) => {}
+            }
+        },
+        TimeoutResult.TimedOut => { return Err("gRPC-Web upstream deadline expired"); },
+        TimeoutResult.Cancelled => { return Err("gRPC-Web upstream opening cancelled"); }
+    }
+    const terminal = _webTerminalFrame(grpcStatusCodeNumber(GrpcStatusCode.Unavailable))?;
+    return await ownFuture(stream.write(clone(terminal.body), true, deadline));
+}
+
+fn _checkedWebStreamPath(contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebServerStreamLimits): Result<string, string> {
+    if limits.maxRequestBytes < 0 || limits.maxRequestBytes > 65530 ||
+        limits.maxResponseMessageBytes < 0 || limits.maxResponseMessageBytes > 12283 ||
+        limits.maxResponseMessages < 1 || limits.maxEncodedDataBytes < 8 ||
+        limits.timeoutMs < 1 || limits.timeoutMs > 86400000 {
+        return Err("gRPC-Web server stream limits are outside supported bounds");
+    }
+    const method = match contract.method(methodIndex) {
+        Ok(value) => value,
+        Err(error) => { return Err(error.message); }
+    };
+    if method.clientStreaming || !method.serverStreaming {
+        return Err("gRPC-Web text streaming requires a server-streaming method");
+    }
+    return Ok(method.fullMethodName);
+}
+
+fn _bindWebStream(contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebServerStreamLimits, origins: string[]|null, open: GrpcWebServerStreamOpen): Result<H2ServerHandler, string> {
+    const path = _checkedWebStreamPath(contract, methodIndex, limits)?;
+    const budget = clone(limits);
+    return Ok((request, stream) => _serveWebStream(request, stream, path, clone(budget), clone(origins), clone(open)));
+}
+
+// Same-origin HTTPS text streaming over the ordinary asynchronous HTTP/2 writer.
+export fn bindGrpcWebTextServerStream(contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebServerStreamLimits, open: GrpcWebServerStreamOpen): Result<H2ServerHandler, string> {
+    return _bindWebStream(contract, methodIndex, limits, null, open);
+}
+
+// Add credential-free POST preflights and exact cross-origin admission.
+export fn bindGrpcWebTextServerStreamWithOrigins(contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebServerStreamLimits, origins: &string[], open: GrpcWebServerStreamOpen): Result<H2ServerHandler, string> {
+    _originList(origins)?;
+    return _bindWebStream(contract, methodIndex, limits, clone(origins), open);
+}
+
+fn _http1Headers(response: &HttpResponse): HttpHeader[] =>
+    response.headers.map(header => new HttpHeader{name: header.name, value: header.value});
+
+fn _http1TextHeaders(varyOrigin: bool, origin: &(string|null)): HttpHeader[] {
+    const head = new HttpResponse{status: 200, body: [], headers: [
+        new HttpResponseHeader{name: "content-type", value: _TEXT_MEDIA_TYPE},
+        new HttpResponseHeader{name: "x-content-type-options", value: "nosniff"}
+    ]};
+    const response = _streamCorsReply(head, varyOrigin, origin);
+    return _http1Headers(&response);
+}
+
+fn _fixedHttp1(status: int, headers: HttpHeader[], body: u8[]): Http1AsyncStreamResponse {
+    return new Http1AsyncStreamResponse{status: status, headers: headers,
+        next: () => Future<Result<Http1AsyncStreamChunk, string>>.ready(Ok(new Http1AsyncStreamChunk{body: clone(body), final: true})),
+        close: () => {}};
+}
+
+fn _http1Reply(response: HttpResponse): Http1AsyncStreamResponse =>
+    _fixedHttp1(response.status, _http1Headers(&response), clone(response.body));
+
+fn _http1Authority(request: &HttpRequest, info: &ByteStreamInfo): Result<string, string> {
+    if info.tls == null { return Err("gRPC-Web streaming requires an HTTPS transport"); }
+    const host = match _oneHeader(request, "host") {
+        Ok(value) => match value { present: string => present, null => "" },
+        Err(_) => ""
+    };
+    if host.length == 0 { return Err("gRPC-Web streaming requires one HTTPS authority"); }
+    return Ok("https://" + host);
+}
+
+async fn _http1WebPull(call: GrpcServerStreamCall, budget: Shared<_WebBudget>): Result<Http1AsyncStreamChunk, string> {
+    const frame = (await ownFuture(_nextWebFrame(call, budget)))?;
+    return Ok(new Http1AsyncStreamChunk{body: clone(frame.body), final: frame.final});
+}
+
+async fn _serveWebHttp1(request: HttpRequest, info: ByteStreamInfo, path: string,
+    limits: GrpcWebServerStreamLimits, origins: string[]|null,
+    open: GrpcWebServerStreamOpen): Result<Http1AsyncStreamResponse, string> {
+    const varyOrigin = origins != null;
+    const preflight = request.method == "OPTIONS" && varyOrigin;
+    if request.target != path || (request.method != "POST" && !preflight) { return Ok(_fixedHttp1(404, [], [])); }
+    const authority = match _http1Authority(&request, &info) {
+        Ok(value) => value,
+        Err(_) => { return Ok(_fixedHttp1(400, [], [])); }
+    };
+    if preflight { return Ok(_http1Reply(_preflight(&request, &path, &origins))); }
+    const origin = match _streamOrigin(&request, &authority, &origins) {
+        Ok(value) => value,
+        Err(code) => { return Ok(_http1Reply(_streamCorsReply(_httpError(code), varyOrigin, null))); }
+    };
+    const code = match _streamMediaStatus(&request) { Ok(status) => status, Err(_) => 400 };
+    if code != 200 { return Ok(_http1Reply(_streamCorsReply(_httpError(code), varyOrigin, &origin))); }
+    const payload = match _requestPayload(&request.body, limits.maxRequestBytes + 5, true) {
+        Ok(value) => value,
+        Err(status) => { return Ok(_http1Reply(_streamCorsReply(_httpError(status), varyOrigin, &origin))); }
+    };
+    const headers = _http1TextHeaders(varyOrigin, &origin);
+    const deadline = monotonicNanos() + u64(limits.timeoutMs) * u64(1000000);
+    const opening = open(payload, deadline);
+    const transferred = share(false);
+    defer {
+        if !read(transferred, value => value) {
+            opening.cancel();
+            opening.inspect(_closeOpened);
+        }
+    }
+    const result = (await ownFuture(withTimeout(clone(opening), limits.timeoutMs)))?;
+    let terminal: GrpcStatusCode = GrpcStatusCode.Unavailable;
+    match result {
+        TimeoutResult.Ready(opened) => {
+            match opened {
+                Ok(call) => {
+                    const budget = share(new _WebBudget{limits: limits});
+                    const reply = new Http1AsyncStreamResponse{status: 200, headers: headers,
+                        next: () => _http1WebPull(clone(call), clone(budget)), close: () => { call.close(); }};
+                    write(transferred, value => { value = true; });
+                    return Ok(reply);
+                },
+                Err(_) => {}
+            }
+        },
+        TimeoutResult.TimedOut => { terminal = GrpcStatusCode.DeadlineExceeded; },
+        TimeoutResult.Cancelled => { return Err("gRPC-Web upstream opening cancelled"); }
+    }
+    const frame = _webTerminalFrame(grpcStatusCodeNumber(terminal))?;
+    return Ok(_fixedHttp1(200, headers, clone(frame.body)));
+}
+
+fn _bindWebHttp1(contract: &ValidatedGrpcService, methodIndex: int, limits: &GrpcWebServerStreamLimits,
+    origins: string[]|null, open: GrpcWebServerStreamOpen): Result<Http1AsyncStreamHandler, string> {
+    const path = _checkedWebStreamPath(contract, methodIndex, limits)?;
+    const terminalBytes = _base64Length(16 + 5);
+    if limits.maxResponseMessages >= HTTP1_MAX_STREAM_CHUNKS || limits.maxEncodedDataBytes > HTTP1_MAX_STREAM_BODY_BYTES - terminalBytes {
+        return Err("HTTP/1 gRPC-Web response limits must leave room for a terminal chunk");
+    }
+    const budget = clone(limits);
+    return Ok((request, info) => _serveWebHttp1(request, info, path, clone(budget), clone(origins), clone(open)));
+}
+
+// Same-origin HTTPS text streaming over the ordinary HTTP/1.1 chunk writer.
+export fn bindGrpcWebHttp1TextServerStream(contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebServerStreamLimits, open: GrpcWebServerStreamOpen): Result<Http1AsyncStreamHandler, string> {
+    return _bindWebHttp1(contract, methodIndex, limits, null, open);
+}
+
+// Exact cross-origin text streaming and credential-free preflights over HTTP/1.1.
+export fn bindGrpcWebHttp1TextServerStreamWithOrigins(contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebServerStreamLimits, origins: &string[], open: GrpcWebServerStreamOpen): Result<Http1AsyncStreamHandler, string> {
+    _originList(origins)?;
+    return _bindWebHttp1(contract, methodIndex, limits, clone(origins), open);
+}
+
+fn _unit(text: &string, index: int): int => match codeUnitAt(text, index) { Ok(value) => value, Err(_) => -1 };
+fn _digit(unit: int): bool => unit >= 48 && unit <= 57;
+fn _letter(unit: int): bool => unit >= 97 && unit <= 122;
+
+fn _originToken(origin: &string): bool {
+    if origin.length > _MAX_ORIGIN_UNITS { return false; }
+    let start = 7;
+    if startsWith(origin, "https://") { start = 8; }
+    else if !startsWith(origin, "http://") { return false; }
+    if start >= origin.length { return false; }
+
+    let end = start;
+    if _unit(origin, start) == 91 {
+        let colon = false;
+        end += 1;
+        while end < origin.length && _unit(origin, end) != 93 {
+            const unit = _unit(origin, end);
+            if unit == 58 { colon = true; }
+            else if !_digit(unit) && (unit < 97 || unit > 102) { return false; }
+            end += 1;
+        }
+        if !colon || end == origin.length { return false; }
+        end += 1;
+    } else {
+        let hasHost = false;
+        while end < origin.length && _unit(origin, end) != 58 {
+            const unit = _unit(origin, end);
+            if _letter(unit) || _digit(unit) { hasHost = true; }
+            else if unit != 45 && unit != 46 { return false; }
+            end += 1;
+        }
+        if !hasHost { return false; }
+    }
+    if end == origin.length { return true; }
+    if _unit(origin, end) != 58 || origin.length - end > 6 || _unit(origin, end + 1) == 48 { return false; }
+    let port = 0;
+    for (let i = end + 1; i < origin.length; i += 1) {
+        const unit = _unit(origin, i);
+        if !_digit(unit) { return false; }
+        port = port * 10 + unit - 48;
+    }
+    return port > 0 && port <= 65535;
+}
+
+fn _originList(origins: &string[]): Result<null, string> {
+    if origins.length > _MAX_ORIGINS { return Err("too many gRPC-Web origins"); }
+    for (let i = 0; i < origins.length; i += 1) {
+        if !_originToken(&origins[i]) { return Err("gRPC-Web origin requires a bounded HTTP or HTTPS origin token"); }
+        for (let j = 0; j < i; j += 1) {
+            if origins[j] == origins[i] { return Err("duplicate gRPC-Web origin"); }
+        }
+    }
+    return Ok(null);
+}
+
+fn _originHeader(request: &HttpRequest): Result<string|null, int> {
+    return match _oneHeader(request, "origin") { Ok(value) => Ok(value), Err(_) => Err(400) };
+}
+
+fn _allowedOrigin(origin: &string, origins: &string[]): Result<string|null, int> {
+    if origin.length == 0 || origin.length > _MAX_ORIGIN_UNITS { return Err(400); }
+    if origins.includes(origin) { return Ok(origin); }
+    return Err(403);
+}
+
+fn _admitOrigin(request: &HttpRequest, origins: &string[]): Result<string|null, int> {
+    match _originHeader(request)? {
+        origin: string => { return _allowedOrigin(&origin, origins); },
+        null => { return Ok(null); }
+    }
+}
+
+fn _requestedHeaders(request: &HttpRequest): int {
+    const header = match _oneHeader(request, "access-control-request-headers") {
+        Ok(value) => value,
+        Err(_) => { return 400; }
+    };
+    const text = match header { value: string => value, null => { return 204; } };
+    if text.length == 0 || text.length > _MAX_PREFLIGHT_HEADER_UNITS { return 400; }
+    const parts = text.split(",");
+    if parts.length > 3 { return 400; }
+    let seen: string[] = [];
+    for (let i = 0; i < parts.length; i += 1) {
+        const name = toLowerCase(trim(&parts[i]));
+        if name.length == 0 || seen.includes(name) { return 400; }
+        if name != "content-type" && name != "x-grpc-web" && name != "x-user-agent" { return 403; }
+        seen.push(name);
+    }
+    return 204;
+}
+
+fn _corsResponse(reply: HttpResponse, vary: &string, origin: &(string|null)): HttpResponse {
+    let response = reply;
+    response.headers.push(new HttpResponseHeader{name: "vary", value: vary});
+    match origin {
+        allowed: string => { response.headers.push(new HttpResponseHeader{name: "access-control-allow-origin", value: allowed}); },
+        null => {}
+    }
+    return response;
+}
+
+fn _preflight(request: &HttpRequest, path: &string, origins: &string[]): HttpResponse {
+    if request.target != path { return _corsResponse(_httpError(404), _PREFLIGHT_VARY, null); }
+    const admitted = match _admitOrigin(request, origins) {
+        Ok(value) => value,
+        Err(status) => { return _corsResponse(_httpError(status), _PREFLIGHT_VARY, null); }
+    };
+    if admitted == null || request.body.length != 0 { return _corsResponse(_httpError(400), _PREFLIGHT_VARY, null); }
+    const method = match _oneHeader(request, "access-control-request-method") {
+        Ok(value) => value,
+        Err(_) => { return _corsResponse(_httpError(400), _PREFLIGHT_VARY, null); }
+    };
+    const methodName = match method { name: string => name, null => "" };
+    if methodName.length == 0 { return _corsResponse(_httpError(400), _PREFLIGHT_VARY, null); }
+    if methodName != "POST" { return _corsResponse(_httpError(403), _PREFLIGHT_VARY, null); }
+    const status = _requestedHeaders(request);
+    if status != 204 { return _corsResponse(_httpError(status), _PREFLIGHT_VARY, null); }
+    let response = _corsResponse(_httpError(204), _PREFLIGHT_VARY, &admitted);
+    response.headers.push(new HttpResponseHeader{name: "access-control-allow-methods", value: "POST"});
+    response.headers.push(new HttpResponseHeader{name: "access-control-allow-headers", value: _ALLOW_HEADERS});
+    return response;
+}
+
+async fn _serveWithOrigins(request: HttpRequest, contract: ValidatedGrpcService, methodIndex: int, path: string,
+    limits: GrpcWebUnaryLimits, origins: string[], handler: GrpcWebUnaryHandler, allowText: bool): Result<HttpResponse, string> {
+    const origin = match _admitOrigin(&request, &origins) {
+        Ok(value) => value,
+        Err(status) => { return Ok(_corsResponse(_httpError(status), "Origin", null)); }
+    };
+    const reply = (await ownFuture(_serve(request, contract, methodIndex, path, limits, handler, allowText)))?;
+    return Ok(_corsResponse(reply, "Origin", &origin));
+}
+
+// Mount the binary unary route and its POST-only preflight as one change.
+// The supplied origins are exact serialized Origin values.
+fn _registerUnaryWithOrigins(router: &mut Router, contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebUnaryLimits, origins: &string[], handler: GrpcWebUnaryHandler, allowText: bool): Result<null, string> {
+    const path = _unaryPath(contract, methodIndex, limits)?;
+    _originList(origins)?;
+    let updated = clone<Router>(router);
+    updated.add("OPTIONS", path, request => Ok(_preflight(request, &path, origins)))?;
+    updated.addAsync("POST", path, request =>
+        _serveWithOrigins(request, clone(contract), methodIndex, path, clone(limits), clone(origins), clone(handler), allowText))?;
+    replace(router, updated);
+    return Ok(null);
+}
+
+export fn registerGrpcWebBinaryUnaryWithOrigins(router: &mut Router, contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebUnaryLimits, origins: &string[], handler: GrpcWebUnaryHandler): Result<null, string> {
+    return _registerUnaryWithOrigins(router, contract, methodIndex, limits, origins, handler, false);
+}
+
+export fn registerGrpcWebUnaryWithOrigins(router: &mut Router, contract: &ValidatedGrpcService, methodIndex: int,
+    limits: &GrpcWebUnaryLimits, origins: &string[], handler: GrpcWebUnaryHandler): Result<null, string> {
+    return _registerUnaryWithOrigins(router, contract, methodIndex, limits, origins, handler, true);
+}
+}

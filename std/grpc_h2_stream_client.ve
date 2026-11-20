@@ -1,0 +1,636 @@
+@cfg(os=="macos"||os=="linux"){
+import {GrpcMethodDescriptor,GrpcServiceDescriptor} from "std/protobuf/schema";
+import {GrpcMessageDecoder,GrpcMessageStreamError,GrpcMessageStreamLimits,GrpcStreamMessage,makeGrpcMessageDecoder} from "std/grpc/message_stream";
+import {GrpcMetadata,GrpcResponseMetadata,GrpcUnaryRequest,MAX_METADATA_ENTRIES,MAX_METADATA_UNITS,makeBidiStreamRequest,makeClientStreamRequest,makeServerStreamRequest,validateGrpcResponseMetadata} from "std/grpc/unary_mapping";
+import {encodeMessage} from "std/grpc/message_envelope";
+import {makeH2TlsRequestFromMapping,mapH2ResponseToGrpc} from "std/grpc/h2_unary";
+import {encodeGrpcTimeoutMilliseconds} from "std/grpc/h2_unary_engine";
+import {H2Response,H2ResponseHeader} from "std/http2/session";
+import {H2NativeEvent,H2NativeHeader,H2NativeHeaderEvent,H2NativeSession} from "std/http2/nghttp2";
+import {H2TlsConnection,newH2TlsConnection} from "std/http2/tls";
+import {ByteStreamTlsInfo,OwnedByteStream,StreamRole} from "std/net/stream";
+import {Deferred,Future,Task,deferred,ownFuture} from "std/tasks";
+import {clone,read,replace,share,write} from "std/memory";
+import {fromUtf8,utf8} from "std/text";
+import {monotonicNanos} from "std/time";
+
+export enum GrpcServerStreamEvent {Message(GrpcStreamMessage),Complete(GrpcResponseMetadata)}
+struct _State {
+    connection:H2TlsConnection;
+    decoder:GrpcMessageDecoder;
+    id:int;
+    deadline:u64;
+    pending:u8[]=[];
+    offset:int=0;
+    response:H2Response=new H2Response{status:0};
+    metadataEntries:int=0;
+    metadataUnits:int=0;
+    initialComplete:bool=false;
+    reading:bool=false;
+    stopped:bool=false;
+    peerEnded:bool=false;
+    terminalDelivered:bool=false;
+    outstanding:int=0;
+}
+export struct GrpcServerStreamCall {private _state:Shared<_State>;}
+
+fn _messageError(error:GrpcMessageStreamError):string{
+    match error{
+        GrpcMessageStreamError.InvalidLimits=>{return "invalid gRPC response message limits";},
+        GrpcMessageStreamError.Malformed=>{return "unsupported gRPC response message framing";},
+        GrpcMessageStreamError.LimitExceeded=>{return "gRPC response exceeds its message limits";},
+        GrpcMessageStreamError.Truncated=>{return "gRPC response ended within a message";},
+        GrpcMessageStreamError.Closed=>{return "gRPC response decoder is closed";}
+    }
+}
+fn _stop(state:&Shared<_State>):bool{
+    return write(state,value=>{
+        if value.stopped{return false;}
+        value.stopped=true;
+        value.decoder.abort();
+        value.pending=[];
+        value.response=new H2Response{status:0};
+        return true;
+    });
+}
+fn _abort(state:&Shared<_State>):bool{
+    if !_stop(state){return false;}
+    _closeTransport(state);
+    return true;
+}
+fn _closeTransport(state:&Shared<_State>){
+    const connection=read(state,value=>clone(value.connection));
+    connection.close();
+}
+fn _timeout(deadline:u64):Result<u8[],string>{
+    const now=monotonicNanos();
+    if deadline<=now||deadline-now>u64(86400000000000){return Err("gRPC stream deadline must be within the next 24 hours");}
+    return encodeGrpcTimeoutMilliseconds(int((deadline-now+u64(999999))/u64(1000000)));
+}
+fn _authority(connection:&H2TlsConnection):Result<u8[],string>{
+    const info=connection.info();
+    match &info.tls{
+        tls:ByteStreamTlsInfo=>{
+            match &tls.serverIdentity{
+                name:string=>{return utf8(name);},
+                null=>{}
+            }
+        },
+        null=>{}
+    }
+    return Err("gRPC streaming requires verified server authority");
+}
+struct _Prepared {
+    state:Shared<_State>;
+    body:u8[];
+}
+fn _prepare(owned:OwnedByteStream,request:Result<GrpcUnaryRequest,string>,
+    deadline:u64,limits:&GrpcMessageStreamLimits):Result<_Prepared,string>{
+    const connection=newH2TlsConnection(owned,StreamRole.Client,1,131072)?;
+    const accepted=share(false);
+    defer{if !read(accepted,value=>value){connection.close();}}
+    const decoder=match makeGrpcMessageDecoder(limits){Ok(value)=>value,Err(error)=>{return Err(_messageError(error));}};
+    const mapped=request?;
+    const requestHead=makeH2TlsRequestFromMapping(&mapped,1,_authority(&connection)?)?;
+    let headers:H2NativeHeader[]=[];
+    for(let i=0;i<requestHead.headers.length;i+=1){
+        const header=&requestHead.headers[i];
+        headers.push(new H2NativeHeader{name:clone(header.name),value:clone(header.value)});
+    }
+    headers.push(new H2NativeHeader{name:utf8("grpc-timeout")?,value:_timeout(deadline)?});
+    const driver=connection.driver();
+    const id=driver.withSession(session=>session.request(&headers,false))?;
+    const state=share(new _State{connection:clone(connection),decoder:decoder,id:id,deadline:deadline});
+    write(accepted,value=>{value=true;});
+    return Ok(new _Prepared{state:state,body:clone(requestHead.body)});
+}
+fn _onTaskFinish(task:Task|null,cleanup:fn():void){
+    match &task{owner:Task=>{owner.onFinish(cleanup);},null=>{cleanup();}}
+}
+async fn _openServer(prepared:_Prepared,accepted:Shared<bool>):Result<GrpcServerStreamCall,string>{
+    const connection=read(prepared.state,value=>clone(value.connection));
+    const deadline=read(prepared.state,value=>value.deadline);
+    const id=read(prepared.state,value=>value.id);
+    const driver=connection.driver();
+    // nghttp2 creates the writable stream when the request HEADERS are emitted.
+    (await ownFuture(driver.flush(deadline)))?;
+    const body=clone(prepared.body);
+    driver.withSession(session=>session.sendData(id,&body,true))?;
+    (await ownFuture(driver.flush(deadline)))?;
+    write(accepted,value=>{value=true;});
+    return Ok(new GrpcServerStreamCall{_state:clone(prepared.state)});
+}
+
+// Consumes one verified TLS stream, including on rejection. The request ends
+// the local half; the remote half is pulled by next() until Complete or error.
+export fn openGrpcServerStream(owned:OwnedByteStream,service:&GrpcServiceDescriptor,method:&GrpcMethodDescriptor,
+    request:&u8[],deadlineNanos:u64,limits:&GrpcMessageStreamLimits):Future<Result<GrpcServerStreamCall,string>>{
+    if request.length>65530{
+        owned.stream().close();
+        return Future.ready(Err("gRPC stream request exceeds one HTTP/2 window"));
+    }
+    const prepared=match _prepare(owned,makeServerStreamRequest(service,method,request),deadlineNanos,limits){
+        Ok(value)=>value,Err(error)=>{return Future.ready(Err(error));}
+    };
+    const state=clone(prepared.state);
+    const accepted=share(false);
+    const pending=_openServer(prepared,clone(accepted));
+    _onTaskFinish(pending.task(),()=>{if !read(accepted,value=>value){_abort(&state);}});
+    return pending;
+}
+
+fn _addHeader(state:&mut _State,item:&H2NativeHeaderEvent):Result<null,string>{
+    if item.streamId!=state.id||item.name.length==0||item.name.length>128{
+        return Err("invalid gRPC stream response header");
+    }
+    const name=fromUtf8(&item.name)?;
+    if item.name[0]==u8(58){
+        if name!=":status"||item.value.length!=3||fromUtf8(&item.value)?!="200"||
+            state.response.status!=0||state.initialComplete||state.metadataEntries!=0{
+            return Err("gRPC stream requires a single HTTP 200 response");
+        }
+        state.response.status=200;
+        return Ok(null);
+    }
+    if state.metadataEntries>=MAX_METADATA_ENTRIES||
+        item.value.length>MAX_METADATA_UNITS-state.metadataUnits-item.name.length{
+        return Err("gRPC stream response metadata exceeds its bounds");
+    }
+    state.metadataEntries+=1;
+    state.metadataUnits+=item.name.length+item.value.length;
+    if name=="content-type"{
+        if state.initialComplete||state.response.contentType!=null||item.value.length!=16||
+            fromUtf8(&item.value)?!="application/grpc"{
+            return Err("invalid gRPC stream response content type");
+        }
+        state.response.contentType=clone(item.value);
+    }else{
+        const field=new H2ResponseHeader{name:clone(item.name),value:clone(item.value)};
+        if state.initialComplete{state.response.trailers.push(field);}else{state.response.headers.push(field);}
+    }
+    return Ok(null);
+}
+enum _Ingress {Control,Headers(GrpcMetadata[]),Data(u8[]),Terminal(GrpcResponseMetadata)}
+fn _completeHeaders(state:&mut _State,id:int,endStream:bool):Result<_Ingress,string>{
+    if id!=state.id||state.response.status!=200||state.response.contentType==null{
+        return Err("incomplete gRPC stream response headers");
+    }
+    if !endStream{
+        if state.initialComplete{return Err("gRPC stream trailers must end the response");}
+        const mapped=mapH2ResponseToGrpc(&state.response)?;
+        state.initialComplete=true;
+        let headers:GrpcMetadata[]=[];
+        for(let i=0;i<mapped.headers.length;i+=1){
+            const header=&mapped.headers[i];
+            if header.name!="content-type"&&header.name!="grpc-message"&&header.name!="grpc-status-details-bin" {
+                headers.push(clone<GrpcMetadata>(header));
+            }
+        }
+        return Ok(_Ingress.Headers(headers));
+    }
+    // A trailers-only reply puts the terminal application metadata in the
+    // initial header block alongside :status and the gRPC content type.
+    if !state.initialComplete{state.response.trailers=replace(state.response.headers,[]);}
+    const mapped=mapH2ResponseToGrpc(&state.response)?;
+    return Ok(_Ingress.Terminal(validateGrpcResponseMetadata(&mapped)?));
+}
+fn _classify(state:&mut _State,event:&H2NativeEvent):Result<_Ingress,string>{
+    match &event{
+        H2NativeEvent.Header(item)=>{_addHeader(state,item)?;return Ok(_Ingress.Control);},
+        H2NativeEvent.HeadersComplete(item)=>{return _completeHeaders(state,item.streamId,item.endStream);},
+        H2NativeEvent.Data(item)=>{
+            if item.streamId!=state.id||!state.initialComplete{return Err("unexpected DATA before checked gRPC response headers");}
+            return Ok(_Ingress.Data(clone(item.bytes)));
+        },
+        H2NativeEvent.GoAway(status)=>{
+            if status.code!=u32(0)||status.streamId<state.id{return Err("HTTP/2 peer did not finish the gRPC stream");}
+            return Ok(_Ingress.Control);
+        },
+        H2NativeEvent.Reset(_)=>{return Err("HTTP/2 peer reset the gRPC stream");},
+        _=>{return Err("gRPC stream closed without terminal status");}
+    }
+}
+fn _finishDecode(decoder:&GrpcMessageDecoder):Result<null,string>{
+    match decoder.finish(){Ok(_)=>{return Ok(null);},Err(error)=>{return Err(_messageError(error));}}
+}
+fn _admit(state:&mut _State):Result<int,string>{
+    if state.pending.length==0{return Ok(0);}
+    const accepted=match state.decoder.feedSomeAt(&state.pending,state.offset){
+        Ok(value)=>value,Err(error)=>{return Err(_messageError(error));}
+    };
+    if accepted==0{return Err("gRPC response cannot admit another bounded message");}
+    state.offset+=accepted;
+    if state.offset==state.pending.length{state.pending=[];state.offset=0;}
+    return Ok(accepted);
+}
+fn _claimReader(state:&Shared<_State>):Result<null,string>{
+    return write(state,(value:&mut _State):Result<null,string>=>{
+        if value.stopped||value.terminalDelivered{return Err("gRPC server stream is closed");}
+        if value.reading{return Err("gRPC server stream already has a reader");}
+        value.reading=true;return Ok(null);
+    });
+}
+async fn _next(state:Shared<_State>):Result<GrpcServerStreamEvent,string>{
+    _claimReader(&state)?;
+    const delivered=share(false);
+    defer{
+        if !read(delivered,value=>value){_abort(&state);}
+        write(state,value=>{value.reading=false;});
+    }
+    const connection=read(state,value=>clone(value.connection));
+    const decoder=read(state,value=>clone(value.decoder));
+    const id=read(state,value=>value.id);
+    const deadline=read(state,value=>value.deadline);
+    const driver=connection.driver();
+    while true{
+        if read(state,value=>value.stopped){return Err("gRPC server stream is closed");}
+        if monotonicNanos()>=deadline{return Err("gRPC server stream deadline exceeded");}
+        match decoder.next(){
+            Ok(item)=>{match item{
+                message:GrpcStreamMessage=>{
+                    const bytes=message.wireBytes;
+                    driver.withSession(session=>session.acknowledgeStream(id,bytes))?;
+                    const flushed=await ownFuture(driver.flush(deadline));
+                    if read(state,value=>value.stopped){return Err("gRPC server stream is closed");}
+                    flushed?;
+                    write(delivered,value=>{value=true;});
+                    return Ok(GrpcServerStreamEvent.Message(message));
+                },
+                null=>{}
+            }},
+            Err(error)=>{return Err(_messageError(error));}
+        }
+        // A bounded native DATA event can outlive a pull. Its remaining
+        // bytes are admitted from the same offset after the next delivery.
+        const accepted=write(state,value=>_admit(value))?;
+        if accepted>0{
+            driver.withSession(session=>session.acknowledgeConnection(accepted))?;
+            continue;
+        }
+        const received=await ownFuture(driver.nextEvent(deadline));
+        if read(state,value=>value.stopped){return Err("gRPC server stream is closed");}
+        const event=received?;
+        match write(state,value=>_classify(value,&event))?{
+            _Ingress.Terminal(metadata)=>{_finishDecode(&decoder)?;return Ok(GrpcServerStreamEvent.Complete(clone(metadata)));},
+            _Ingress.Data(bytes)=>{write(state,value=>{value.pending=clone(bytes);});},
+            _=>{}
+        }
+    }
+}
+
+export fn GrpcServerStreamCall.next(self:&Self):Future<Result<GrpcServerStreamEvent,string>>=>_next(clone(self._state));
+export fn GrpcServerStreamCall.close(self:&Self):bool=>_abort(&self._state);
+export fn GrpcServerStreamCall.drained(self:&Self):bool=>read(self._state,value=>value.connection.drained());
+export fn GrpcServerStreamCall.onClosed(self:&Self,body:fn():void):Result<fn():void,string>{
+    const connection=read(self._state,value=>clone(value.connection));
+    return connection.onClosed(body);
+}
+async fn _cancel(state:Shared<_State>):Result<bool,string>{
+    if !_stop(&state){return Ok(false);}
+    const connection=read(state,value=>clone(value.connection));
+    defer{connection.close();}
+    const id=read(state,value=>value.id);
+    const deadline=read(state,value=>value.deadline);
+    const driver=connection.driver();
+    driver.withSession(session=>session.resetStream(id,u32(8)))?;
+    (await ownFuture(driver.flush(deadline)))?;
+    return Ok(true);
+}
+// Attempts to flush RST_STREAM(CANCEL) before closing the owned transport.
+export fn GrpcServerStreamCall.cancel(self:&Self):Future<Result<bool,string>>=>_cancel(clone(self._state));
+
+export struct GrpcClientStreamLimits {
+    maxRequestMessageBytes:int=65530;
+    maxRequestMessages:int=64;
+    maxRequestEncodedBytes:int=4194304;
+    maxResponseMessageBytes:int=65530;
+}
+export struct GrpcClientStreamResponse {
+    payload:u8[]|null;
+    metadata:GrpcResponseMetadata;
+}
+struct _Upload {
+    maxMessageBytes:int;
+    maxMessages:int;
+    maxEncodedBytes:int;
+    messages:int=0;
+    encodedBytes:int=0;
+    writing:bool=false;
+    ended:bool=false;
+}
+export struct GrpcClientStreamCall {
+    private _state:Shared<_State>;
+    private _upload:Shared<_Upload>;
+    private _terminal:Future<Result<GrpcClientStreamResponse,string>>;
+}
+fn _validUploadLimits(maxMessage:int,maxMessages:int,maxEncoded:int):bool{
+    return maxMessage>=0&&maxMessage<=65530&&maxMessages>=0&&maxMessages<=65536&&maxEncoded>=5&&maxEncoded<=67108864;
+}
+async fn _receiveUpload(state:Shared<_State>):Result<GrpcClientStreamResponse,string>{
+    defer{_abort(&state);}
+    let payload:u8[]|null=null;
+    while true{
+        match (await ownFuture(_next(clone(state))))?{
+            GrpcServerStreamEvent.Message(message)=>{payload=clone(message.payload);},
+            GrpcServerStreamEvent.Complete(metadata)=>{
+                if metadata.status==0&&payload==null{return Err("successful gRPC client stream lacks its response message");}
+                if metadata.status!=0{payload=null;}
+                return Ok(new GrpcClientStreamResponse{payload:payload,metadata:metadata});
+            }
+        }
+    }
+}
+async fn _openUpload(state:Shared<_State>,upload:Shared<_Upload>,accepted:Shared<bool>):Result<GrpcClientStreamCall,string>{
+    const connection=read(state,value=>clone(value.connection));
+    const deadline=read(state,value=>value.deadline);
+    (await ownFuture(connection.driver().flush(deadline)))?;
+    // The same reader processes peer WINDOW_UPDATE while an upload source is
+    // pending. One bounded response is retained until the caller finishes.
+    const terminal=_receiveUpload(clone(state));
+    if terminal.isCancelled(){return Err("cannot schedule the gRPC response reader");}
+    write(accepted,value=>{value=true;});
+    return Ok(new GrpcClientStreamCall{_state:state,_upload:upload,_terminal:terminal});
+}
+
+// Consumes the TLS stream. Only an exact client-streaming method is admitted.
+// The caller sends messages in order and explicitly finishes the request half.
+export fn openGrpcClientStream(owned:OwnedByteStream,service:&GrpcServiceDescriptor,method:&GrpcMethodDescriptor,
+    deadlineNanos:u64,limits:&GrpcClientStreamLimits):Future<Result<GrpcClientStreamCall,string>>{
+    if !_validUploadLimits(limits.maxRequestMessageBytes,limits.maxRequestMessages,limits.maxRequestEncodedBytes)||
+        limits.maxResponseMessageBytes<0||limits.maxResponseMessageBytes>65530{
+        owned.stream().close();
+        return Future.ready(Err("invalid gRPC client-stream limits"));
+    }
+    const responseLimits=new GrpcMessageStreamLimits{maxMessageBytes:limits.maxResponseMessageBytes,
+        maxBufferedBytes:limits.maxResponseMessageBytes+5,maxQueuedMessages:1,maxMessages:1,
+        maxEncodedBytes:limits.maxResponseMessageBytes+5};
+    const prepared=match _prepare(owned,makeClientStreamRequest(service,method),deadlineNanos,&responseLimits){
+        Ok(value)=>value,Err(error)=>{return Future.ready(Err(error));}
+    };
+    const state=clone(prepared.state);
+    const accepted=share(false);
+    const upload=share(new _Upload{maxMessageBytes:limits.maxRequestMessageBytes,maxMessages:limits.maxRequestMessages,
+        maxEncodedBytes:limits.maxRequestEncodedBytes});
+    const pending=_openUpload(clone(state),upload,clone(accepted));
+    _onTaskFinish(pending.task(),()=>{if !read(accepted,value=>value){_abort(&state);}});
+    return pending;
+}
+fn _claimUpload(upload:&Shared<_Upload>,length:int,endStream:bool):Result<null,string>{
+    return write(upload,value=>{
+        if value.ended{return Err("gRPC client-stream request is half-closed");}
+        if value.writing{return Err("gRPC client stream already has a writer");}
+        if endStream{
+            value.ended=true;
+        }else{
+            if length>value.maxMessageBytes||value.messages>=value.maxMessages||
+                length+5>value.maxEncodedBytes-value.encodedBytes{
+                return Err("gRPC upload exceeds its request message limits");
+            }
+            value.messages+=1;
+            value.encodedBytes+=length+5;
+        }
+        value.writing=true;
+        return Ok(null);
+    });
+}
+async fn _writeUpload(state:Shared<_State>,wire:u8[],endStream:bool):Result<null,string>{
+    if read(state,value=>value.stopped){return Err("gRPC client stream is closed");}
+    const id=read(state,value=>value.id);
+    const deadline=read(state,value=>value.deadline);
+    const connection=read(state,value=>clone(value.connection));
+    const driver=connection.driver();
+    driver.withSession(session=>session.sendData(id,&wire,endStream))?;
+    (await ownFuture(driver.flush(deadline)))?;
+    (await ownFuture(driver.waitDataSourceRetired(id,deadline)))?;
+    return await ownFuture(driver.flush(deadline));
+}
+async fn _sendUpload(state:Shared<_State>,wire:u8[],endStream:bool,completed:Shared<bool>):Result<null,string>{
+    (await ownFuture(_writeUpload(state,wire,endStream)))?;
+    write(completed,value=>{value=true;});
+    return Ok(null);
+}
+fn _retireUpload(upload:&Shared<_Upload>,state:&Shared<_State>,completed:&Shared<bool>){
+    write(upload,value=>{value.writing=false;});
+    if read(state,value=>value.peerEnded&&!value.stopped){_closeTransport(state);}
+    else if !read(completed,value=>value){_abort(state);}
+}
+fn _startUpload(state:&Shared<_State>,upload:&Shared<_Upload>,payload:&u8[],endStream:bool):Future<Result<null,string>>{
+    if read(state,value=>value.stopped||value.peerEnded){return Future.ready(Err("gRPC client stream is closed"));}
+    match _claimUpload(upload,payload.length,endStream){Ok(_)=>{},Err(error)=>{return Future.ready(Err(error));}}
+    const completed=share(false);
+    let wire:u8[]=[];
+    if !endStream{
+        wire=match encodeMessage(payload){
+            Ok(value)=>value,
+            Err(error)=>{_retireUpload(upload,state,&completed);return Future.ready(Err(error));}
+        };
+    }
+    const owner=clone(state);
+    const sender=clone(upload);
+    const pending=_sendUpload(clone(owner),wire,endStream,clone(completed));
+    _onTaskFinish(pending.task(),()=>_retireUpload(&sender,&owner,&completed));
+    return pending;
+}
+export fn GrpcClientStreamCall.send(self:&Self,payload:&u8[]):Future<Result<null,string>>=>
+    _startUpload(&self._state,&self._upload,payload,false);
+async fn _finishUpload(state:Shared<_State>,terminal:Future<Result<GrpcClientStreamResponse,string>>,
+    completed:Shared<bool>):Result<GrpcClientStreamResponse,string>{
+    let writeError:string|null=null;
+    if !read(state,value=>value.stopped){
+        match await ownFuture(_writeUpload(clone(state),[],true)){
+            Ok(_)=>{},Err(error)=>{writeError=error;}
+        }
+    }
+    // A remote terminal status can retire the transport while the local
+    // half-close is flushing. The received result stays authoritative.
+    const result=await terminal;
+    write(completed,value=>{value=true;});
+    match result{
+        Ok(response)=>{return Ok(response);},
+        Err(error)=>{return Err(match writeError{message:string=>message,null=>error});}
+    }
+}
+export fn GrpcClientStreamCall.finish(self:&Self):Future<Result<GrpcClientStreamResponse,string>>{
+    const upload=clone(self._upload);
+    match _claimUpload(&upload,0,true){Ok(_)=>{},Err(error)=>{return Future.ready(Err(error));}}
+    const state=clone(self._state);
+    const completed=share(false);
+    const pending=_finishUpload(clone(state),clone(self._terminal),clone(completed));
+    _onTaskFinish(pending.task(),()=>_retireUpload(&upload,&state,&completed));
+    return pending;
+}
+export fn GrpcClientStreamCall.close(self:&Self):bool=>_abort(&self._state);
+export fn GrpcClientStreamCall.drained(self:&Self):bool=>read(self._state,value=>value.connection.drained());
+export fn GrpcClientStreamCall.onClosed(self:&Self,body:fn():void):Result<fn():void,string>{
+    const connection=read(self._state,value=>clone(value.connection));
+    return connection.onClosed(body);
+}
+export fn GrpcClientStreamCall.cancel(self:&Self):Future<Result<bool,string>>=>_cancel(clone(self._state));
+
+export struct GrpcBidiClientLimits {
+    maxRequestMessageBytes:int=65530;
+    maxRequestMessages:int=64;
+    maxRequestEncodedBytes:int=4194304;
+    response:GrpcMessageStreamLimits=new GrpcMessageStreamLimits{};
+}
+export enum GrpcBidiClientEvent {InitialMetadata(GrpcMetadata[]),Message(GrpcStreamMessage),Complete(GrpcResponseMetadata)}
+struct _DuplexReceive {
+    headers:GrpcMetadata[]|null=null;
+    terminal:Result<GrpcResponseMetadata,string>|null=null;
+    changed:Deferred<null>;
+}
+export struct GrpcBidiClientCall {
+    private _state:Shared<_State>;
+    private _upload:Shared<_Upload>;
+    private _receive:Shared<_DuplexReceive>;
+}
+fn _wake(receive:&Shared<_DuplexReceive>){
+    const old=write(receive,value=>replace(value.changed,deferred<null>()));
+    old.resolve(null);
+}
+// The reader can consume H2 control while a caller pauses pulls. DATA kept
+// outside the decoder fits one receive window and gets no stream credit yet.
+fn _appendDuplex(state:&mut _State,bytes:&u8[]):Result<null,string>{
+    if bytes.length>65535-state.outstanding{return Err("gRPC duplex receive window exceeded");}
+    if bytes.length>65535-state.pending.length{
+        state.pending.splice(0,state.offset);
+        state.offset=0;
+    }
+    state.pending.pushAll(bytes);
+    state.outstanding+=bytes.length;
+    return Ok(null);
+}
+async fn _driveDuplex(state:Shared<_State>,receive:Shared<_DuplexReceive>):Result<GrpcResponseMetadata,string>{
+    const connection=read(state,value=>clone(value.connection));
+    const driver=connection.driver();
+    const deadline=read(state,value=>value.deadline);
+    while true{
+        const incoming=await ownFuture(driver.nextEvent(deadline));
+        if read(state,value=>value.stopped){return Err("gRPC bidi stream is closed");}
+        const event=incoming?;
+        match write(state,value=>_classify(value,&event))?{
+            _Ingress.Control=>{},
+            _Ingress.Headers(headers)=>{write(receive,value=>{value.headers=clone(headers);});_wake(&receive);},
+            _Ingress.Data(bytes)=>{
+                write(state,value=>_appendDuplex(value,&bytes))?;
+                const count=bytes.length;
+                driver.withSession(session=>session.acknowledgeConnection(count))?;
+                _wake(&receive);
+            },
+            _Ingress.Terminal(metadata)=>{return Ok(clone(metadata));}
+        }
+    }
+}
+fn _publishDuplex(state:&Shared<_State>,upload:&Shared<_Upload>,receive:&Shared<_DuplexReceive>,
+    terminal:Result<GrpcResponseMetadata,string>){
+    if write(state,value=>replace(value.peerEnded,true)){return;}
+    write(receive,value=>{value.terminal=clone<Result<GrpcResponseMetadata,string>>(terminal);});
+    _wake(receive);
+    // A flushed empty END_STREAM may still be retiring locally when the peer
+    // returns trailers. Let that writer complete before closing the driver.
+    if !read(state,value=>value.stopped)&&!read(upload,value=>value.writing&&value.ended){_closeTransport(state);}
+}
+async fn _pumpDuplex(state:Shared<_State>,upload:Shared<_Upload>,receive:Shared<_DuplexReceive>):null{
+    const terminal=await ownFuture(_driveDuplex(clone(state),clone(receive)));
+    _publishDuplex(&state,&upload,&receive,terminal);
+    return null;
+}
+async fn _openDuplex(state:Shared<_State>,upload:Shared<_Upload>,accepted:Shared<bool>):Result<GrpcBidiClientCall,string>{
+    const connection=read(state,value=>clone(value.connection));
+    const deadline=read(state,value=>value.deadline);
+    (await ownFuture(connection.driver().flush(deadline)))?;
+    const receive=share(new _DuplexReceive{changed:deferred<null>()});
+    const pump=_pumpDuplex(clone(state),clone(upload),clone(receive));
+    _onTaskFinish(pump.task(),()=>_publishDuplex(&state,&upload,&receive,Err("gRPC bidi response reader cancelled")));
+    if pump.isCancelled(){return Err("cannot schedule the gRPC bidi response reader");}
+    write(accepted,value=>{value=true;});
+    return Ok(new GrpcBidiClientCall{_state:clone(state),_upload:clone(upload),_receive:clone(receive)});
+}
+export fn openGrpcBidiStream(owned:OwnedByteStream,service:&GrpcServiceDescriptor,method:&GrpcMethodDescriptor,metadata:&GrpcMetadata[],
+    deadlineNanos:u64,limits:&GrpcBidiClientLimits):Future<Result<GrpcBidiClientCall,string>>{
+    if !_validUploadLimits(limits.maxRequestMessageBytes,limits.maxRequestMessages,limits.maxRequestEncodedBytes){
+        owned.stream().close();
+        return Future.ready(Err("invalid gRPC bidi request limits"));
+    }
+    const prepared=match _prepare(owned,makeBidiStreamRequest(service,method,metadata),deadlineNanos,&limits.response){
+        Ok(value)=>value,Err(error)=>{return Future.ready(Err(error));}
+    };
+    const state=clone(prepared.state);
+    const upload=share(new _Upload{maxMessageBytes:limits.maxRequestMessageBytes,maxMessages:limits.maxRequestMessages,
+        maxEncodedBytes:limits.maxRequestEncodedBytes});
+    const accepted=share(false);
+    const pending=_openDuplex(clone(state),upload,clone(accepted));
+    _onTaskFinish(pending.task(),()=>{if !read(accepted,value=>value){_abort(&state);}});
+    return pending;
+}
+async fn _nextDuplex(state:Shared<_State>,receive:Shared<_DuplexReceive>):Result<GrpcBidiClientEvent,string>{
+    _claimReader(&state)?;
+    const delivered=share(false);
+    defer{
+        if !read(delivered,value=>value){_abort(&state);}
+        write(state,value=>{value.reading=false;});
+    }
+    const connection=read(state,value=>clone(value.connection));
+    const driver=connection.driver();
+    const decoder=read(state,value=>clone(value.decoder));
+    const id=read(state,value=>value.id);
+    const deadline=read(state,value=>value.deadline);
+    while true{
+        if read(state,value=>value.stopped){return Err("gRPC bidi stream is closed");}
+        match write(receive,value=>replace(value.headers,null)){
+            headers:GrpcMetadata[]=>{write(delivered,value=>{value=true;});return Ok(GrpcBidiClientEvent.InitialMetadata(headers));},
+            null=>{}
+        }
+        const next=match decoder.next(){Ok(value)=>value,Err(error)=>{return Err(_messageError(error));}};
+        match next{
+            message:GrpcStreamMessage=>{
+                const count=message.wireBytes;
+                write(state,value=>{value.outstanding-=count;});
+                if !read(state,value=>value.peerEnded){
+                    driver.withSession(session=>session.acknowledgeStream(id,count))?;
+                    const flushed=await ownFuture(driver.flush(deadline));
+                    if read(state,value=>value.stopped){return Err("gRPC bidi stream is closed");}
+                    if !read(state,value=>value.peerEnded){flushed?;}
+                }
+                write(delivered,value=>{value=true;});
+                return Ok(GrpcBidiClientEvent.Message(message));
+            },
+            null=>{}
+        }
+        if write(state,value=>_admit(value))?>0{continue;}
+        match write(receive,value=>replace(value.terminal,null)){
+            terminal:Result<GrpcResponseMetadata,string>=>{
+                const metadata=terminal?;
+                _finishDecode(&decoder)?;
+                write(state,value=>{value.terminalDelivered=true;value.response=new H2Response{status:0};});
+                write(delivered,value=>{value=true;});
+                return Ok(GrpcBidiClientEvent.Complete(metadata));
+            },
+            null=>{}
+        }
+        const changed=read(receive,value=>value.changed.future());
+        await ownFuture(changed);
+    }
+}
+export fn GrpcBidiClientCall.next(self:&Self):Future<Result<GrpcBidiClientEvent,string>>=>
+    _nextDuplex(clone(self._state),clone(self._receive));
+export fn GrpcBidiClientCall.send(self:&Self,payload:&u8[]):Future<Result<null,string>>=>
+    _startUpload(&self._state,&self._upload,payload,false);
+export fn GrpcBidiClientCall.halfClose(self:&Self):Future<Result<null,string>>=>
+    _startUpload(&self._state,&self._upload,[],true);
+export fn GrpcBidiClientCall.close(self:&Self):bool{
+    if read(self._state,value=>value.terminalDelivered){return false;}
+    const stopped=_abort(&self._state);
+    if stopped{_wake(&self._receive);}
+    return stopped;
+}
+export fn GrpcBidiClientCall.drained(self:&Self):bool=>read(self._state,value=>value.connection.drained());
+export fn GrpcBidiClientCall.onClosed(self:&Self,body:fn():void):Result<fn():void,string>{
+    const connection=read(self._state,value=>clone(value.connection));
+    return connection.onClosed(body);
+}
+export fn GrpcBidiClientCall.cancel(self:&Self):Future<Result<bool,string>>{
+    if read(self._state,value=>value.peerEnded){return Future.ready(Ok(false));}
+    return _cancel(clone(self._state));
+}
+}

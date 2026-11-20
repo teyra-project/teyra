@@ -1,0 +1,267 @@
+import {Pointer, fromAddress, nullPointer, utf8, free} from "std/ffi";
+import {canSuspend} from "std/context";
+import {clone} from "std/memory";
+import {Store, store} from "std/reactivity";
+import {toString} from "std/text";
+import {Button, Column, Node, Text, TextInput, TextInputMode} from "std/ui";
+import {TextEditor} from "std/ui/input";
+import {ActivityEvent} from "std/mobile_android_lifecycle";
+import {JNIHost, withJNIHost, jniString, jniDeleteLocal} from "native/android/JNI";
+import {JValue, javaBoolean, javaDeleteGlobal, javaGlobal, javaInt, javaObject, javaObjectNullable, javaStringBounded, javaVoid, newJavaObject} from "./jni_calls";
+import {AndroidActivityDispatch} from "./activity_dispatch";
+import {AndroidActivityApplication, AndroidActivityOwner, ANativeActivity_onCreate, configureNativeActivityApplication, withAndroidActivityOwnerJNI, withAndroidActivityOwnerCleanupJNI} from "./native_activity_host";
+import {isAndroidComponentMainThread} from "./component_owner";
+import {mountAndroidUi} from "./ui_host";
+import {AndroidSurface, androidSurfaceCleanupComplete, requestAndroidSurfaceDraw, setAndroidSurfaceActive, setAndroidSurfaceAfterDraw} from "../ui/android/surface";
+
+import native fn androidLog(priority:int, tag:Pointer, text:Pointer):int from "liblog.so" as "__android_log_write";
+
+enum Phase {WaitingFocus, Composing, Committing, WaitingEnter, Committed, Recreating, Complete}
+let phase:Phase = Phase.WaitingFocus;
+let configured:bool = false;
+let cycle:int = 0;
+let closed:int = 0;
+let submissions:int = 0;
+let initialPainted:bool = false;
+let retainedText:string = "";
+let connection:u64 = 0;
+let active:AndroidSurface|null = null;
+let previousSurface:AndroidSurface|null = null;
+let previousOwner:AndroidActivityOwner|null = null;
+
+fn require(value:bool, message:&string):Result<null,string> {
+    if !value { return Err(message); }
+    return Ok(null);
+}
+
+unsafe fn record(message:&string):Result<null,string> {
+    const tag = utf8("VeyraMultilineInput")?.address();
+    defer free(fromAddress(tag));
+    const body = utf8(message)?.address();
+    defer free(fromAddress(body));
+    androidLog(4,fromAddress(tag),fromAddress(body));
+    return Ok(null);
+}
+
+unsafe fn findEditor(host:&JNIHost, activity:&Pointer):Result<Pointer,string> {
+    const content = javaObject(host,activity,"findViewById","(I)Landroid/view/View;",[JValue.Int(16908290)])?;
+    const matches = newJavaObject(host,"java/util/ArrayList","()V",[])?;
+    const target = jniString(host,"Editor")?;
+    javaVoid(host,content,"findViewsWithText","(Ljava/util/ArrayList;Ljava/lang/CharSequence;I)V",
+        [JValue.Object(matches.address()),JValue.Object(target.address()),JValue.Int(2)])?;
+    const count = javaInt(host,matches,"size","()I",[])?;
+    require(count>=0 && count<=16,"unexpected probe View count")?;
+    for (let i=0; i<count; i+=1) {
+        const child = javaObject(host,matches,"get","(I)Ljava/lang/Object;",[JValue.Int(i)])?;
+        const description = javaObjectNullable(host,child,"getContentDescription","()Ljava/lang/CharSequence;",[])?;
+        if !description.isNull() {
+            const address = description.address();
+            defer jniDeleteLocal(host,fromAddress(address));
+            const label = javaObject(host,description,"toString","()Ljava/lang/String;",[])?;
+            const labelAddress = label.address();
+            defer jniDeleteLocal(host,fromAddress(labelAddress));
+            if javaStringBounded(host,label,64)?=="Editor" { return Ok(child); }
+        }
+        jniDeleteLocal(host,child);
+    }
+    return Ok(nullPointer());
+}
+
+unsafe fn startComposition(owner:&AndroidActivityOwner):Result<u64,string> {
+    const result = withAndroidActivityOwnerJNI(owner,(_env:&Pointer,activity:&Pointer):Result<u64,string>=>withJNIHost((host:&JNIHost):Result<u64,string>=>{
+        const editor = findEditor(host,activity)?;
+        if editor.isNull() || !javaBoolean(host,editor,"hasFocus","()Z",[])? || !javaBoolean(host,editor,"hasWindowFocus","()Z",[])? {
+            return Ok(u64(0));
+        }
+        const info = newJavaObject(host,"android/view/inputmethod/EditorInfo","()V",[])?;
+        const input = javaObject(host,editor,"onCreateInputConnection","(Landroid/view/inputmethod/EditorInfo;)Landroid/view/inputmethod/InputConnection;",[JValue.Object(info.address())])?;
+        require(javaBoolean(host,input,"beginBatchEdit","()Z",[])?,"IME batch rejected")?;
+        const changed = ():Result<null,string>=>{
+            require(javaBoolean(host,input,"setSelection","(II)Z",[JValue.Int(1),JValue.Int(1)])?,"IME selection rejected")?;
+            const marked = jniString(host,"Ω")?;
+            return require(javaBoolean(host,input,"setComposingText","(Ljava/lang/CharSequence;ILandroid/view/inputmethod/TextAttribute;)Z",
+                [JValue.Object(marked.address()),JValue.Int(1),JValue.Object(0)])?,"IME preedit rejected");
+        };
+        const edited = changed();
+        javaBoolean(host,input,"endBatchEdit","()Z",[])?;
+        edited?;
+        return Ok(javaGlobal(host,input)?.address());
+    })?);
+    return result?;
+}
+
+fn onWake(owner:&AndroidActivityOwner):Result<null,string> {
+    if phase!=Phase.WaitingFocus { return Ok(null); }
+    require(canSuspend(),"editor wake retained JNI")?;
+    const opened = unsafe startComposition(owner)?;
+    if opened!=0 {
+        connection = opened;
+        phase = Phase.Composing;
+        unsafe record("multiline.framework-focus")?;
+    }
+    return Ok(null);
+}
+
+unsafe fn commitComposition(owner:&AndroidActivityOwner):Result<null,string> {
+    const address = connection;
+    const result = withAndroidActivityOwnerJNI(owner,(_env:&Pointer,_activity:&Pointer):Result<null,string>=>withJNIHost((host:&JNIHost):Result<null,string>=>{
+        const value = jniString(host,"Z\nC")?;
+        return require(javaBoolean(host,fromAddress(address),"commitText","(Ljava/lang/CharSequence;ILandroid/view/inputmethod/TextAttribute;)Z",
+            [JValue.Object(value.address()),JValue.Int(1),JValue.Object(0)])?,"IME commit rejected");
+    })?);
+    return result?;
+}
+
+unsafe fn checkEditor(owner:&AndroidActivityOwner, expected:&string, liveConnection:bool, lines:int):Result<null,string> {
+    const address = connection;
+    const result = withAndroidActivityOwnerJNI(owner,(_env:&Pointer,activity:&Pointer):Result<null,string>=>withJNIHost((host:&JNIHost):Result<null,string>=>{
+        const editor = findEditor(host,activity)?;
+        require(!editor.isNull(),"owned Android TextInput view is absent")?;
+        require((javaInt(host,editor,"getInputType","()I",[])?&131072)!=0,"Android editor has no multiline input type")?;
+        if lines>1 { require(javaInt(host,editor,"getLineCount","()I",[])?==lines,"Android native editor line count differs")?; }
+        const editable = javaObject(host,editor,"getText","()Landroid/text/Editable;",[])?;
+        const value = javaObject(host,editable,"toString","()Ljava/lang/String;",[])?;
+        require(javaStringBounded(host,value,64)?==expected,"EditText and renderer model diverged")?;
+        if liveConnection {
+            const before = javaObject(host,fromAddress(address),"getTextBeforeCursor","(II)Ljava/lang/CharSequence;",[JValue.Int(1),JValue.Int(0)])?;
+            const text = javaObject(host,before,"toString","()Ljava/lang/String;",[])?;
+            require(javaStringBounded(host,text,64)?=="C","active InputConnection could not read its committed prefix")?;
+        }
+        return Ok(null);
+    })?);
+    return result?;
+}
+
+unsafe fn verifyOldConnection(owner:&AndroidActivityOwner):Result<null,string> {
+    const surface = match clone(previousSurface) {
+        value:AndroidSurface => value, null => { return Err("retired Surface was absent"); }
+    };
+    const prior = match clone(previousOwner) {
+        value:AndroidActivityOwner => value, null => { return Err("retired Activity owner was absent"); }
+    };
+    require(!requestAndroidSurfaceDraw(surface) && androidSurfaceCleanupComplete(surface)?,"retired renderer admitted redraw")?;
+    match prior.identity() { Ok(_) => { return Err("retired Activity owner was admitted"); }, Err(_) => {} }
+    require(connection!=0,"retired InputConnection was absent")?;
+    const address = connection;
+    const result = withAndroidActivityOwnerJNI(owner,(_env:&Pointer,_activity:&Pointer):Result<null,string>=>withJNIHost((host:&JNIHost):Result<null,string>=>{
+        defer { javaDeleteGlobal(host,fromAddress(address)); connection=0; }
+        const value = jniString(host,"retired")?;
+        require(!javaBoolean(host,fromAddress(address),"commitText","(Ljava/lang/CharSequence;I)Z",
+            [JValue.Object(value.address()),JValue.Int(1)])?,"retired InputConnection committed text")?;
+        const text = javaObjectNullable(host,fromAddress(address),"getTextBeforeCursor","(II)Ljava/lang/CharSequence;",[JValue.Int(1),JValue.Int(0)])?;
+        return require(text.isNull(),"retired InputConnection disclosed text");
+    })?);
+    result??;
+    previousSurface = null;
+    previousOwner = null;
+    return record("multiline.retired-denied");
+}
+
+fn afterDraw(owner:&AndroidActivityOwner, model:&Store<TextEditor>):Result<null,string> {
+    require(canSuspend(),"editor afterDraw retained JNI")?;
+    if !initialPainted && cycle==1 {
+        unsafe checkEditor(owner,"ab",false,1)?;
+        initialPainted = true;
+        unsafe record("multiline.initial ab")?;
+    }
+    if phase==Phase.Composing && model.read(editor=>editor.preeditLength()>0)? {
+        require(model.read(editor=>editor.text()=="ab" && editor.preeditText()=="Ω" && editor.displayText()=="aΩb")?,"renderer did not preserve the marked span and committed text")?;
+        unsafe record("multiline.preedit ab aΩb")?;
+        phase = Phase.Committing;
+        return unsafe commitComposition(owner);
+    }
+    if phase==Phase.Committing && model.read(editor=>editor.preeditLength()==0 && editor.text()=="aZ\nCb")? {
+        unsafe checkEditor(owner,"aZ\nCb",true,2)?;
+        phase = Phase.WaitingEnter;
+        return unsafe record("multiline.commit 2");
+    }
+    if phase==Phase.WaitingEnter && model.read(editor=>editor.text()!="aZ\nCb")? {
+        require(model.read(editor=>editor.text()=="aZ\nC\nb")? && submissions==0,
+            "native Enter did not insert exactly one newline")?;
+        unsafe checkEditor(owner,"aZ\nC\nb",false,3)?;
+        retainedText = model.read(editor=>editor.text())?;
+        phase = Phase.Committed;
+        return unsafe record("multiline.enter 3");
+    }
+    if phase==Phase.Recreating && cycle==2 {
+        unsafe checkEditor(owner,retainedText,false,0)?;
+        phase = Phase.Complete;
+        return unsafe record("multiline.recreated-paint");
+    }
+    return Ok(null);
+}
+
+fn action(owner:&AndroidActivityOwner,generation:int):Result<null,string> {
+    require(canSuspend(),"editor Button retained JNI")?;
+    if generation==1 {
+        require(phase==Phase.Committed,"recreate requested before native Enter")?;
+        require(owner.withActivity(activity=>activity.recreate())??,"Activity recreate returned false")?;
+        phase = Phase.Recreating;
+        return Ok(null);
+    }
+    require(phase==Phase.Complete,"finish requested before the replacement painted")?;
+    unsafe checkEditor(owner,retainedText,false,3)?;
+    unsafe record("multiline.recreated-lines 3")?;
+    return require(owner.withActivity(activity=>activity.finish())??,"Activity finish returned false");
+}
+
+fn ready(owner:&AndroidActivityOwner, pump:&AndroidActivityDispatch):Result<null,string> {
+    cycle += 1;
+    require(cycle<=2,"unexpected new Input Activity")?;
+    if cycle==2 { unsafe verifyOldConnection(owner)?; }
+    const generation = cycle;
+    const model = store(TextEditor.make(match cycle==1 { true=>"ab", false=>retainedText }));
+    const retained = clone(owner);
+    const surface = unsafe mountAndroidUi(owner,pump,_size=>Node.Column(new Column {padding:20.0,gap:18.0,children:[
+        Node.Text(new Text {key:1,value:"Multiline editor",size:24.0}),
+        Node.TextInput(new TextInput {key:2,label:"Editor",model:clone(model),mode:TextInputMode.Multiline,
+            onSubmit:():Result<null,string>=>{submissions+=1;return Ok(null);},width:260.0,size:21.0,background:u32(0xff37536c)}),
+        Node.Button(new Button {key:3,value:match generation==1 { true=>"Recreate", false=>"Finish" },width:180.0,onClick:()=>{
+            match action(retained,generation) { Ok(_) => {}, Err(error) => { unsafe record("multiline.error "+error); } }
+        }})
+    ]}), (result:&Result<null,string>)=>{
+        match &result { Ok(_) => { closed+=1; }, Err(error) => { unsafe record("multiline.error "+error); } }
+    })?;
+    active = clone(surface);
+    if generation==1 {
+        previousSurface = clone(surface);
+        previousOwner = clone(owner);
+        pump.subscribe(()=>onWake(retained),()=>{})?;
+    }
+    return setAndroidSurfaceAfterDraw(surface,()=>afterDraw(retained,model));
+}
+
+fn lifecycle(event:ActivityEvent):Result<null,string> {
+    const surface = match clone(active) {
+        value:AndroidSurface => value, null => { return Ok(null); }
+    };
+    if event==ActivityEvent.Resume { return unsafe setAndroidSurfaceActive(surface,true); }
+    if event==ActivityEvent.Pause { return unsafe setAndroidSurfaceActive(surface,false); }
+    return Ok(null);
+}
+
+fn closing(owner:&AndroidActivityOwner):Result<null,string> {
+    if connection!=0 && (phase!=Phase.Recreating || cycle>1) {
+        const address = connection;
+        unsafe withAndroidActivityOwnerCleanupJNI(owner,(_env:&Pointer,_object:&Pointer):Result<null,string>=>withJNIHost((host:&JNIHost)=>javaDeleteGlobal(host,fromAddress(address)))?)??;
+        connection = 0;
+    }
+    const surface = match clone(active) {
+        value:AndroidSurface => value, null => { return Err("closing input has no Surface"); }
+    };
+    active = null;
+    require(submissions==0 && canSuspend() && androidSurfaceCleanupComplete(surface)? && closed==cycle,"owned TextInput did not close")?;
+    unsafe record("multiline.cleaned " + toString(cycle))?;
+    if cycle==2 { unsafe record("ANDROID_MULTILINE_TEXT_INPUT_OK")?; }
+    return Ok(null);
+}
+
+export native unsafe fn VeyraMultilineInput_onCreate(activity:Pointer,saved:Pointer,size:u64) {
+    if !isAndroidComponentMainThread() { return; }
+    if !configured {
+        match configureNativeActivityApplication("libveyra_canvas.so",new AndroidActivityApplication {ready:ready,lifecycle:lifecycle,closing:closing}) {
+            Ok(_) => { configured=true; }, Err(error) => { record("multiline.error "+error); return; }
+        }
+    }
+    ANativeActivity_onCreate(activity,saved,size);
+}

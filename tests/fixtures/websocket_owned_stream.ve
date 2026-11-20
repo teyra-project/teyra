@@ -1,0 +1,158 @@
+import {HttpRequest,RequestParser} from "std/http1_request";
+import {IoLoop} from "std/io_loop";
+import {TcpListener} from "std/tcp_server";
+import {TlsServerContext,TlsServerProtocol,ClientCertificatePolicy,newTlsServerContext} from "std/server/tls";
+import {ByteStream,OwnedByteStream} from "std/net/stream";
+import {TlsClientOptions,connectByteStreamUntil} from "std/net";
+import {WebSocketServerStream,upgradeWebSocketServer} from "std/net/websocket/server";
+import {buildClientHandshake} from "std/net/websocket/handshake";
+import {Frame,FrameDecoder,Opcode,EndpointRole,encodeFrame} from "std/net/websocket/frame";
+import {Future,Poll,ownFuture} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {clone} from "std/memory";
+import {utf8,fromUtf8,startsWith,includes} from "std/text";
+import {args} from "std/process";
+import {print,eprint} from "std/io";
+
+struct Prefix { header:u8[]; remainder:u8[]; }
+fn headerEnd(bytes:&u8[]):int{
+    for (let i=0; i+3<bytes.length; i+=1) {
+        if bytes[i]==13 && bytes[i+1]==10 && bytes[i+2]==13 && bytes[i+3]==10 { return i+4; }
+    }
+    return -1;
+}
+async fn readPrefix(stream:ByteStream,deadline:u64):Result<Prefix,string>{
+    let bytes:u8[]=[];
+    while bytes.length<8192 {
+        const chunk=(await ownFuture(stream.read(1024,deadline)))?;
+        if chunk.length==0 { return Err("unexpected end of upgrade headers"); }
+        bytes.pushAll(chunk);
+        const end=headerEnd(&bytes);
+        if end>=0 { return Ok(new Prefix{header:bytes.slice(0,end),remainder:bytes.slice(end,bytes.length)}); }
+    }
+    return Err("upgrade header exceeded fixture bound");
+}
+async fn acceptServer(listener:TcpListener,ctx:TlsServerContext,loop:IoLoop,deadline:u64):Result<WebSocketServerStream,string>{
+    const owner=(await ownFuture(listener.acceptTlsByteStream(&ctx,&loop,deadline)))?;
+    const prefix=(await ownFuture(readPrefix(owner.stream(),deadline)))?;
+    let parser=RequestParser.default();
+    parser.feed(&prefix.header)?;
+    const request=match parser.next()? {
+        value:HttpRequest => value,
+        null => { return Err("upgrade request was incomplete"); },
+    };
+    return await ownFuture(upgradeWebSocketServer(owner,&request,["proof"],clone(prefix.remainder),128,deadline));
+}
+async fn connectClient(port:int,cert:string,deadline:u64):Result<OwnedByteStream,string>{
+    const tls=new TlsClientOptions{alpn:["http/1.1"],caFile:cert,certificateFile:null,privateKeyFile:null};
+    const owner=(await ownFuture(connectByteStreamUntil("127.0.0.1",port,tls,deadline)))?;
+    const stream=owner.stream();
+    const nonce:u8[]=[116,104,101,32,115,97,109,112,108,101,32,110,111,110,99,101];
+    const request=buildClientHandshake("localhost","/socket",&nonce,["proof"])?;
+    (await ownFuture(stream.writeAll(utf8(&request.requestHead)?,deadline)))?;
+    const response=(await ownFuture(readPrefix(clone(stream),deadline)))?;
+    const header=fromUtf8(&response.header)?;
+    if !startsWith(&header,"HTTP/1.1 101 ") ||
+        !includes(&header,"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") ||
+        !includes(&header,"Sec-WebSocket-Protocol: proof\r\n") {
+        stream.close();
+        return Err("wrong WebSocket upgrade reply");
+    }
+    return Ok(owner);
+}
+fn drive<T>(loop:&IoLoop,future:&Future<Result<T,string>>):Result<T,string>{
+    match loop.driveFuture<Result<T,string>>(future,6000,2048) {
+        Ok(result) => {
+            match result {
+                Poll.Ready(value) => { return value; },
+                _ => { return Err("native WebSocket future did not finish"); },
+            }
+        },
+        Err(_) => { return Err("native WebSocket loop did not complete"); },
+    }
+}
+fn readWire(loop:&IoLoop,peer:&ByteStream,decoder:&mut FrameDecoder,deadline:u64):Result<Frame,string>{
+    while true {
+        match decoder.next()? {
+            frame:Frame => { return Ok(frame); },
+            null => {},
+        }
+        const chunk=drive<u8[]>(loop,peer.read(1024,deadline))?;
+        if chunk.length==0 { return Err("native peer closed mid-frame"); }
+        decoder.feed(&chunk)?;
+    }
+    return Err("unreachable native frame read");
+}
+fn exchange(loop:&IoLoop,peer:&ByteStream,server:&WebSocketServerStream,deadline:u64):Result<null,string>{
+    const key:u8[]=[1,2,3,4];
+    const hello=new Frame{fin:true,opcode:Opcode.Text,payload:utf8("hello")?};
+    const ping=new Frame{fin:true,opcode:Opcode.Ping,payload:[u8(7)]};
+    const textWire=encodeFrame(&hello,EndpointRole.Client,clone(key))?;
+    drive<null>(loop,peer.writeAll(textWire.slice(0,4),deadline))?;
+    let rest=textWire.slice(4,textWire.length);
+    rest.pushAll(encodeFrame(&ping,EndpointRole.Client,clone(key))?);
+    drive<null>(loop,peer.writeAll(rest,deadline))?;
+    const first=drive<Frame>(loop,server.readFrame(deadline))?;
+    const second=drive<Frame>(loop,server.readFrame(deadline))?;
+    if first.opcode!=Opcode.Text || fromUtf8(&first.payload)?!="hello" || second.opcode!=Opcode.Ping {
+        return Err("native frame assembly or order changed");
+    }
+    drive<null>(loop,server.writeFrame(clone(first),deadline))?;
+    drive<null>(loop,server.writeFrame(new Frame{fin:true,opcode:Opcode.Pong,payload:clone(second.payload)},deadline))?;
+    let decoder=FrameDecoder.make(EndpointRole.Client,128)?;
+    const reply=readWire(loop,peer,decoder,deadline)?;
+    const pong=readWire(loop,peer,decoder,deadline)?;
+    if reply.opcode!=Opcode.Text || fromUtf8(&reply.payload)?!="hello" || pong.opcode!=Opcode.Pong
+        || pong.payload.length!=1 || pong.payload[0]!=u8(7) { return Err("wrong frame reply"); }
+    const close=new Frame{fin:true,opcode:Opcode.Close,payload:[u8(3),u8(232)]};
+    drive<null>(loop,peer.writeAll(encodeFrame(&close,EndpointRole.Client,key)?,deadline))?;
+    const receivedClose=drive<Frame>(loop,server.readFrame(deadline))?;
+    if receivedClose.opcode!=Opcode.Close { return Err("native close was lost"); }
+    match drive<null>(loop,server.writeFrame(hello,deadline)) {
+        Ok(_) => { return Err("server admitted data after peer close"); },
+        Err(_) => {},
+    }
+    drive<null>(loop,server.writeFrame(receivedClose,deadline))?;
+    if readWire(loop,peer,decoder,deadline)?.opcode!=Opcode.Close || server.close() {
+        return Err("native close did not drain");
+    }
+    return Ok(null);
+}
+fn scenario(cert:&string,key:&string,cancel:bool):Result<null,string>{
+    const loop=IoLoop.make();
+    defer { const drained=loop.drive(2048); loop.close(); }
+    const listener=TcpListener.bindIpv4("127.0.0.1",0)?;defer { listener.close(); }
+    const ctx=newTlsServerContext(cert,key,TlsServerProtocol.Http1,ClientCertificatePolicy.None,null)?;
+    defer { ctx.close(); }
+    const deadline=monotonicNanos()+u64(7000000000);
+    const serverTask=loop.withSocketWaits(()=>acceptServer(clone(listener),clone(ctx),clone(loop),deadline));
+    const clientTask=loop.withSocketWaits(()=>connectClient(listener.localPort(),clone(cert),deadline));
+    const client=drive<OwnedByteStream>(&loop,&clientTask)?;
+    const peer=client.stream();defer { peer.close(); }
+    const server=drive<WebSocketServerStream>(&loop,&serverTask)?;defer { server.close(); }
+    match server.selectedProtocol() {
+        protocol:string => { if protocol!="proof" { return Err("wrong selected protocol"); } },
+        null => { return Err("missing selected protocol"); },
+    }
+    if !cancel { return exchange(&loop,&peer,&server,deadline); }
+    const pending=server.readFrame(deadline);
+    match loop.driveFuture<Result<Frame,string>>(&pending,10,256) {
+        Ok(_) => { return Err("unfed native read became ready"); },
+        Err(_) => {},
+    }
+    if !pending.cancel() { return Err("native read could not be cancelled"); }
+    const drained=loop.drive(256);
+    if server.close() { return Err("native cancelled read retained its server stream"); }
+    return Ok(null);
+}
+fn run():Result<null,string>{
+    const values=args()?;
+    if values.length!=2 { return Err("expected certificate and key file paths"); }
+    scenario(values[0],values[1],false)?;
+    scenario(values[0],values[1],true)?;
+    print("owned WebSocket TLS frames, close and read cancellation passed");
+    return Ok(null);
+}
+fn main():int{
+    match run(){Ok(_)=>{return 0;},Err(message)=>{eprint(message);return 1;}}
+}

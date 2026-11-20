@@ -1,25 +1,28 @@
 import {Compositor,startFrame,abort,dispose} from "./compositor";
 import {beginAffineFrame,endAffineFrame,beginWindowGeometry} from "./affine";
-import {Pointer, fromAddress} from "std/ffi";
+import {Pointer, fromAddress, bytes, free} from "std/ffi";
 import {clone, read, write} from "std/memory";
 import {Context} from "std/context";
 import {storeU64, offset} from "std/raw";
-import {codeUnitAt} from "std/text";
+import {codeUnitAt, utf8} from "std/text";
 import {monotonicNanos} from "std/time";
 import {
     Point, Rect, Range, rect, range, missingRange, cocoaClass, subclass, method,
     adopt, publishClass, discardClass, pool, drain, loadAppKit, pinService, onMainThread,
     object, objectWith, objectWithDouble, send, sendObject, sendBool, boolWith,
     boolValue, boolWithInt, wordValue, shortValue, doubleValue, pointValue,
-    pointWith, rectValue, initWindow, nextEvent, newUtf8, newString, releaseCF, readString,
+    pointWith, rectValue, rectWith, initWindow, nextEvent, newUtf8, newString, releaseCF, readString,
     frameworkConstant, selector, isWakeEvent
 } from "./cocoa";
-import {save, restore} from "./graphics";
+import {save, restore, validCoordinate} from "./graphics";
 import {
-    Connection, Session, UiEvent, Control, session, current, emit, fail, nextWake,
-    hitControl, region, inputKey, eventKey, isTextInputKey, buttonKey, tab, publishFocus, commitFrameIfHealthy, interruptWait
+    Connection, Session, UiEvent, Control, DialogFocus, session, current, emit, fail, nextWake,
+    hitControl, controlContains, region, inputKey, eventKey, isTextInputKey, buttonKey, tab, publishFocus, commitFrameIfHealthy, interruptWait, clearMarked,
+    DRAW_REJECTION_CONTROL
 } from "./session";
 import {registerAx, publishAccessibility, disposeAccessibility, screenRect} from "./accessibility";
+import {Transform, inverse, point as mapPoint, boxPoints, bounds as geometryBounds} from "./geometry";
+import {Layout, FirstRangeBox, firstRangeBox, characterHit, layoutText, releaseLayout} from "./text";
 
 struct Method {name: string; exportName: string; encoding: string;}
 fn imp(name: &string, exportName: &string, encoding: &string): Method =>
@@ -250,24 +253,35 @@ export fn canEditComposition(state:&Session,key:u64):bool{
     if state.failed||state.closed||key==0||state.focused!=key{return false;}
     match state.keys.get(key){index:int=>{const control=&state.controls[index];return control.kind==2&&!control.disabled&&!control.readOnly&&control.box.size.width>0.0&&control.box.size.height>0.0;},null=>{return false;}}
 }
-// Commit controls first, then cancel marked text whose owner is no longer
-// editable/focused. The returned callback is delivered after the write guard.
+// Commit controls first, then reconcile marked text with the focused editor.
+// The returned callback is delivered after the write guard.
 export fn commitInputFrame(state:&mut Session):u64|null{
     if state.failed||state.graphics!=0||state.compositing||state.captureId!=0||state.clips.length!=0{return null;}
     const previous=state.markedKey;
+    const cleared=state.clearedPreeditEpoch;
+    state.clearedPreeditEpoch=0;
     if !commitFrameIfHealthy(state){return null;}
     if state.closed||previous==0{return u64(0);}
-    if canEditComposition(state,previous){return u64(0);}
-    state.markedKey=0;state.markedLength=0;return previous;
+    if canEditComposition(state,previous)&&(cleared==0||cleared!=state.markedEpoch){return u64(0);}
+    clearMarked(state);
+    return previous;
 }
 export fn finishInputFrame(state:&Shared<Session>,deliver:&fn(&Shared<Session>,u64):int):bool{
     match write(state,commitInputFrame){key:u64=>{if key!=0&&deliver(state,key)<0{return false;}return true;},null=>{return false;}}
 }
+fn _discardInputFrame(state:&mut Session){
+    state.pending=[];
+    state.pendingKeys.clear();
+    state.pendingFocus=null;
+    state.pendingDialog=new DialogFocus{};
+    state.clearedPreeditEpoch=0;
+}
 fn _emitCompositionCancellation(state:&Shared<Session>,key:u64):int{
     // Marked range is already cleared. Discard the OS conversion outside the
-    // Shared/graphics guards; a reentrant unmark now sees no marked owner.
-    const view=read(state,s=>s.view);
+    // Shared/graphics guards, while ignoring reentrant composition messages.
+    const view=write(state,s=>{s.discardingMarked=true;return s.view;});
     if view!=0{const context=unsafe object(view,"inputContext");if context!=0{unsafe send(context,"discardMarkedText");}}
+    write(state,s=>{s.discardingMarked=false;});
     return unsafe emit(state,new UiEvent{kind:9,key:key});
 }
 export native fn appkitDraw(receiver: Pointer, operation: Pointer, damaged: Rect) {
@@ -286,6 +300,7 @@ export native fn appkitDraw(receiver: Pointer, operation: Pointer, damaged: Rect
             write(state,value=>{
                 value.graphics = graphics;
                 value.frameFailed = false;
+                value.clearedPreeditEpoch=0;
                 value.clips = [];value.windowClips=[];value.clipContexts=null;
             });
             const status = unsafe emit(state,new UiEvent {kind:1});
@@ -299,11 +314,11 @@ export native fn appkitDraw(receiver: Pointer, operation: Pointer, damaged: Rect
             for (let index = 0; index <= remaining; index += 1) { unsafe restore(graphics); }
             write(state,value=>{value.compositing=false;});
             if remaining != 0 || read(state,value=>value.frameFailed) { fail(state); return; }
-            if status >= 0 {
-                if !finishInputFrame(state,_emitCompositionCancellation) { fail(state); return; }
-                unsafe publishFocus(state);
-                unsafe publishAccessibility(state);
-            }
+            if status < 0 { return; }
+            if (status&DRAW_REJECTION_CONTROL)!=0 { write(state,_discardInputFrame); return; }
+            if !finishInputFrame(state,_emitCompositionCancellation) { fail(state); return; }
+            unsafe publishFocus(state);
+            unsafe publishAccessibility(state);
         }, null => {},
     }
 }
@@ -329,8 +344,7 @@ export native fn appkitWindowResize(receiver: Pointer, operation: Pointer, notif
 unsafe fn cancelComposition(state: &Shared<Session>) {
     const old = write(state,value=>{
         const key = value.markedKey;
-        value.markedKey=0;
-        value.markedLength=0;
+        clearMarked(value);
         return key;
     });
     if old != 0 {
@@ -516,17 +530,91 @@ unsafe fn plainText(value: u64): Result<string,string> {
     if boolWith(value,"isKindOfClass:",cocoaClass("NSString")) { return readString(value); }
     return Err( "unsupported AppKit text object");
 }
-unsafe fn composition(value: u64, commit: bool) {
+fn boundedMarkedSelection(selection:&Range,length:int):Range{
+    const limit=u64(length);
+    let start=selection.location;
+    if start>limit{start=limit;}
+    let span=selection.length;
+    if span>limit-start{span=limit-start;}
+    return range(start,span);
+}
+fn updateMarked(state:&mut Session,key:u64,origin:u64,text:&string,selection:&Range,ranges:bool){
+    const bounded=boundedMarkedSelection(selection,text.length);
+    state.markedKey=key;
+    state.markedOrigin=origin;
+    state.markedLength=text.length;
+    state.markedSelectionStart=bounded.location;
+    state.markedSelectionLength=bounded.length;
+    state.markedRanges=ranges;
+    match state.keys.get(key){
+        index:int=>{
+            const editor=&state.controls[index];
+            if !editor.protectedValue&&editor.editorSelectionStart>=0{state.markedText=clone(text);}
+            else{state.markedText="";}
+        },
+        null=>{}
+    }
+    state.markedEpoch+=1;
+}
+struct EditorReplacement {key:u64;start:int;end:int;previousMark:u64;epoch:u64;}
+fn editorReplacement(state:&Session,replacement:&Range):EditorReplacement|null{
+    const key=inputKey(state);
+    if state.discardingMarked||!canEditComposition(state,key){return null;}
+    const supported=match state.keys.get(key){
+        index:int=>state.controls[index].editorRanges,
+        null=>false
+    };
+    if !supported{return null;}
+    let target=clone<Range>(replacement);
+    if target.location==missingRange().location{
+        if !activeMark(state){return null;}
+        target=range(state.markedOrigin,u64(state.markedLength));
+    }
+    const limit=u64(2147483647);
+    if target.location>limit||target.length>limit-target.location{return null;}
+    return new EditorReplacement{key:key,start:int(target.location),end:int(target.location+target.length),
+        previousMark:state.markedKey,epoch:state.markedEpoch};
+}
+unsafe fn rangedComposition(state:&Shared<Session>,text:&string,commit:bool,selection:&Range,replacement:&Range){
+    match read(state,value=>editorReplacement(value,replacement)){
+        target:EditorReplacement=>{
+            let kind=9;
+            if commit{kind=8;}
+            // The negotiated ABI5 range event reuses the integer selection cells.
+            const status=emit(state,new UiEvent{kind:kind,code:1,key:target.key,text:clone(text),
+                selectionAnchor:target.start,selectionFocus:target.end});
+            // A mounted editor requests redraw only after applying the edit.
+            if status<0||(status&1)==0{return;}
+            write(state,value=>{
+                if value.markedKey!=target.previousMark||value.markedEpoch!=target.epoch{return;}
+                if commit||text.length==0{clearMarked(value);return;}
+                if canEditComposition(value,target.key){updateMarked(value,target.key,u64(target.start),text,selection,true);}
+            });
+        },
+        null=>{}
+    }
+}
+unsafe fn composition(value: u64, commit: bool, selection:&Range,replacement:&Range) {
     match current() {
         state: Shared<Session> => {
             match plainText(value) {
                 Ok(text) => {
+                    const rangeUpdate=(commit||text.length>0)&&read(state,value=>activeMark(value)&&value.markedRanges);
+                    if replacement.location!=missingRange().location||rangeUpdate{
+                        rangedComposition(state,text,commit,selection,replacement);
+                        return;
+                    }
                     const key = write(state,value=>{
+                        if value.discardingMarked{return u64(0);}
                         let key = value.markedKey;
                         if key == 0 { key=inputKey(value); }
-                        if !canEditComposition(value,key){value.markedKey=0;value.markedLength=0;return u64(0);}
-                        if commit || text.length == 0 { value.markedKey=0; value.markedLength=0; }
-                        else { value.markedKey=key; value.markedLength=text.length; }
+                        if !canEditComposition(value,key){clearMarked(value);return u64(0);}
+                        if commit||text.length==0{clearMarked(value);}
+                        else{
+                            let origin=value.markedOrigin;
+                            if value.markedKey==0{origin=committedSelection(value).location;}
+                            updateMarked(value,key,origin,text,selection,false);
+                        }
                         return key;
                     });
                     if key != 0 {
@@ -540,24 +628,29 @@ unsafe fn composition(value: u64, commit: bool) {
     }
 }
 export native fn appkitInsertText(receiver: Pointer, operation: Pointer, text: Pointer, replacement: Range) {
-    unsafe composition(text.address(),true);
+    unsafe composition(text.address(),true,missingRange(),&replacement);
 }
 export native fn appkitSetMarked(receiver: Pointer, operation: Pointer, text: Pointer, selection: Range, replacement: Range) {
-    unsafe composition(text.address(),false);
+    unsafe composition(text.address(),false,&selection,&replacement);
 }
 export native fn appkitUnmark(receiver: Pointer, operation: Pointer) {
     match current() {
         state: Shared<Session> => { unsafe cancelComposition(state); }, null => {},
     }
 }
+fn activeMark(value:&Session):bool=>value.markedLength>0&&value.markedKey==value.focused;
 export native fn appkitHasMarked(receiver: Pointer, operation: Pointer): bool {
     match current() {
-        state: Shared<Session> => { return read(state,value=>value.markedLength>0); }, null => { return false; },
+        state: Shared<Session> => { return read(state,activeMark); }, null => { return false; },
     }
 }
-fn selected(value: &Session): Range {
-    match region(value,inputKey(value)) {
-        item: Control => {
+fn committedSelection(value:&Session):Range{
+    match value.keys.get(inputKey(value)){
+        index:int=>{
+            const item=&value.controls[index];
+            if item.editorSelectionStart>=0{
+                return range(u64(item.editorSelectionStart),u64(item.editorSelectionEnd-item.editorSelectionStart));
+            }
             let first = item.anchor;
             let last = item.focus;
             if first > last { first=item.focus; last=item.anchor; }
@@ -565,12 +658,16 @@ fn selected(value: &Session): Range {
         }, null => { return missingRange(); },
     }
 }
+fn selected(value:&Session):Range{
+    if activeMark(value){return range(value.markedOrigin+value.markedSelectionStart,value.markedSelectionLength);}
+    return committedSelection(value);
+}
 export native fn appkitMarkedRange(receiver: Pointer, operation: Pointer): Range {
     match current() {
         state: Shared<Session> => {
             return read(state,value=>{
-                if value.markedLength == 0 { return missingRange(); }
-                return range(selected(value).location,u64(value.markedLength));
+                if !activeMark(value){return missingRange();}
+                return range(value.markedOrigin,u64(value.markedLength));
             });
         }, null => { return missingRange(); },
     }
@@ -588,19 +685,58 @@ unsafe fn writeRange(out: &Pointer, value: &Range) {
         storeU64(offset(out,8),value.length);
     }
 }
+fn ownsImeView(state:&Session,view:u64):bool=>!state.closed&&state.window!=0&&state.view==view;
+fn imeMarkEpoch(state:&Session):u64{
+    if activeMark(state){return state.markedEpoch;}
+    return 0;
+}
+fn utf16RangeFits(length:int,requested:&Range):bool{
+    const units=u64(length);
+    return requested.location<=units&&requested.length<=units-requested.location;
+}
+fn boundedSubstring(text:&string,requested:&Range):string|null{
+    if !utf16RangeFits(text.length,requested){return null;}
+    const start=int(requested.location);
+    const end=int(requested.location+requested.length);
+    if !utf16Boundary(text,start)||!utf16Boundary(text,end){return null;}
+    return text.slice(start,end);
+}
+fn requestedSubstring(value:&Session,view:u64,requested:&Range):string|null{
+    if !ownsImeView(value,view){return null;}
+    match value.keys.get(inputKey(value)){
+        index:int=>{
+            const item=&value.controls[index];
+            if item.protectedValue{return boundedSubstring("",requested);}
+            const epoch=imeMarkEpoch(value);
+            match &item.layoutText{
+                text:string=>{if item.layoutMarkEpoch==epoch{return boundedSubstring(text,requested);}},
+                null=>{}
+            }
+            // Before the next paint, the native mark can answer its own range.
+            if epoch!=0&&value.markedText.length>0&&requested.location>=value.markedOrigin{
+                const withinMark=range(requested.location-value.markedOrigin,requested.length);
+                if utf16RangeFits(value.markedText.length,withinMark){
+                    return boundedSubstring(value.markedText,withinMark);
+                }
+            }
+            // Older clients still supply their accepted value through AX.
+            if item.layoutText==null{return boundedSubstring(item.value,requested);}
+        },
+        null=>{}
+    }
+    return null;
+}
 export native fn appkitSubstring(receiver: Pointer, operation: Pointer, requested: Range, actual: Pointer): Pointer {
     unsafe writeRange(actual,missingRange());
     match current() {
         state: Shared<Session> => {
-            match read(state,value=>region(value,inputKey(value))) {
-                item: Control => {
-                    if requested.location <= u64(item.value.length) &&
-                        requested.length <= u64(item.value.length)-requested.location {
-                        const substring = item.value.slice(int(requested.location),int(requested.location+requested.length));
-                        const text = unsafe newString(substring);
-                        if text != 0 {
-                            const attributed = unsafe objectWith(unsafe object(unsafe cocoaClass("NSAttributedString"),"alloc"),"initWithString:",text);
-                            unsafe releaseCF(text);
+            match read(state,value=>requestedSubstring(value,receiver.address(),requested)) {
+                substring:string=>{
+                    const text=unsafe newString(substring);
+                    if text!=0{
+                        const attributed=unsafe objectWith(unsafe object(unsafe cocoaClass("NSAttributedString"),"alloc"),"initWithString:",text);
+                        unsafe releaseCF(text);
+                        if attributed!=0{
                             unsafe writeRange(actual,requested);
                             return unsafe fromAddress(unsafe object(attributed,"autorelease"));
                         }
@@ -611,24 +747,119 @@ export native fn appkitSubstring(receiver: Pointer, operation: Pointer, requeste
     }
     return unsafe fromAddress(0);
 }
+struct ImeTarget {window:u64;input:Control;canShape:bool;selectionStart:u64;}
+fn imeTarget(state:&Session,view:u64):ImeTarget|null{
+    if !ownsImeView(state,view){return null;}
+    match region(state,inputKey(state)){
+        item:Control=>{
+            // Geometry describes the accepted paint. A new mark can arrive
+            // before the owner has repainted that displayed text.
+            const canShape=!item.protectedValue&&item.textSize>0.0&&item.layoutMarkEpoch==imeMarkEpoch(state);
+            return new ImeTarget{window:state.window,input:item,canShape:canShape,selectionStart:selected(state).location};
+        },
+        null=>{return null;}
+    }
+}
+fn utf16Boundary(value:&string,position:int):bool{
+    if position==0||position==value.length{return true;}
+    match codeUnitAt(value,position){
+        Ok(unit)=>{return unit<0xdc00||unit>0xdfff;},
+        Err(_)=>{return false;}
+    }
+}
+struct ImeRangeBox {box:Rect;actual:Range;}
+unsafe fn imeLayout(item:&Control,text:&string):Result<Layout,string>{
+    const encoded=utf8(text)?;
+    const buffer=bytes(encoded).address();
+    defer free(fromAddress(buffer));
+    return layoutText(buffer,u64(encoded.length),item.textWidth,item.textSize,item.textColor,0,0);
+}
+unsafe fn shapedImeRect(item:&Control,text:&string,requested:&Range):Result<ImeRangeBox,string>{
+    if !utf16RangeFits(text.length,requested){return Err("invalid input range");}
+    const start=int(requested.location);
+    const end=int(requested.location+requested.length);
+    if !utf16Boundary(text,start)||!utf16Boundary(text,end){return Err("invalid UTF-16 range boundary");}
+    const layout=imeLayout(item,text)?;
+    defer releaseLayout(layout);
+    match firstRangeBox(layout,start,end,item.textWidth){
+        first:FirstRangeBox=>{
+            const local=rect(item.textX+first.box.origin.x,item.textY+first.box.origin.y,first.box.size.width,first.box.size.height);
+            const box=match &item.windowToLocal{
+                matrix:Transform=>{
+                    const points=boxPoints(inverse(matrix)?,local)?;
+                    geometryBounds(points)
+                },
+                null=>local
+            };
+            return Ok(new ImeRangeBox{box:box,actual:range(requested.location,u64(first.end-start))});
+        },
+        null=>{return Err("input range has no layout");}
+    }
+}
 export native fn appkitImeRect(receiver: Pointer, operation: Pointer, requested: Range, actual: Pointer): Rect {
     unsafe writeRange(actual,missingRange());
     match current() {
         state: Shared<Session> => {
-            match read(state,value=>region(value,inputKey(value))) {
-                item: Control => {
-                    const window = read(state,value=>value.window);
-                    unsafe writeRange(actual,requested);
-                    return unsafe screenRect(window,receiver.address(),item.caret);
-                }, null => {},
+            match read(state,value=>imeTarget(value,receiver.address())){
+                target:ImeTarget=>{
+                    if target.canShape&&requested.location!=missingRange().location{
+                        match &target.input.layoutText{
+                            text:string=>{
+                                match unsafe shapedImeRect(target.input,text,requested){
+                                    Ok(geometry)=>{
+                                        unsafe writeRange(actual,geometry.actual);
+                                        return unsafe screenRect(target.window,receiver.address(),geometry.box);
+                                    },
+                                    Err(_)=>{return rect(0.0,0.0,0.0,0.0);}
+                                }
+                            },
+                            null=>{}
+                        }
+                    }
+                    return unsafe screenRect(target.window,receiver.address(),target.input.caret);
+                },
+                null=>{}
             }
         }, null => {},
     }
     return rect(0.0,0.0,0.0,0.0);
 }
+unsafe fn imeCharacterIndex(target:&ImeTarget,view:u64,text:&string,screen:&Point):u64{
+    const unavailable=missingRange().location;
+    if !target.canShape||!validCoordinate(screen.x)||!validCoordinate(screen.y){return unavailable;}
+    const inWindow=rectWith(target.window,"convertRectFromScreen:",rect(screen.x,screen.y,0.0,0.0));
+    const inView=pointWith(view,"convertPoint:fromView:",clone(inWindow.origin),0);
+    const item=&target.input;
+    if !controlContains(item,inView.x,inView.y){return unavailable;}
+    const local=match &item.windowToLocal{
+        matrix:Transform=>mapPoint(matrix,inView.x,inView.y),
+        null=>inView
+    };
+    match imeLayout(item,text){
+        Ok(layout)=>{
+            defer releaseLayout(layout);
+            const index=characterHit(layout,text,local.x-item.textX,local.y-item.textY);
+            if index>=0&&index<=text.length&&utf16Boundary(text,index){return u64(index);}
+        },
+        Err(_)=>{}
+    }
+    return unavailable;
+}
 export native fn appkitCharacterIndex(receiver: Pointer, operation: Pointer, position: Point): u64 {
     match current() {
-        state: Shared<Session> => { return read(state,value=>selected(value).location); }, null => { return missingRange().location; },
+        state:Shared<Session>=>{
+            match read(state,value=>imeTarget(value,receiver.address())){
+                target:ImeTarget=>{
+                    match &target.input.layoutText{
+                        text:string=>{return unsafe imeCharacterIndex(target,receiver.address(),text,position);},
+                        null=>{return target.selectionStart;}
+                    }
+                },
+                null=>{}
+            }
+        },
+        null=>{}
     }
+    return missingRange().location;
 }
 export native fn appkitTextCommand(receiver: Pointer, operation: Pointer, command: Pointer) {}

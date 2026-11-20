@@ -1,0 +1,298 @@
+// Push installation/token lifecycle and a bounded delivery queue. Provider
+// transports and credential signing are adapters; this module never logs a
+// token and never reports a provider acceptance as device delivery.
+import {clone, share, read, write} from "std/memory";
+import {codeUnitAt} from "std/text";
+
+export const MAX_PUSH_TOKEN_LENGTH: int = 4096;
+export const MAX_PUSH_QUEUE: int = 1024;
+export const MAX_PUSH_DEDUP_IDS: int = 4096;
+export const MAX_PUSH_PAYLOAD: int = 4096;
+
+export enum PushProviderKind {Apns, Fcm, WebPush}
+export enum PushEnvironment {Sandbox, Production}
+export enum PushTokenState {Active, Rotated, Expired, Revoked, Invalid}
+export enum PushTokenAction {Registered, Rotated, Unchanged, Revoked}
+export enum PushDeliveryStatus {Queued, Retry, Delivered, Rejected, TokenInvalid, Expired, Duplicate}
+export enum PushErrorClass {None, Authentication, Permanent, RateLimited, Server, Network, TokenInvalid}
+
+export struct PushToken {
+    installationId: string;
+    accountId: string;
+    provider: PushProviderKind;
+    environment: PushEnvironment;
+    token: string;
+    revision: u64;
+    issuedAtMillis: i64;
+    expiresAtMillis: i64 | null;
+}
+export struct PushTokenRegistration {
+    state: PushTokenState;
+    action: PushTokenAction;
+    token: PushToken;
+    previousRevision: u64 | null;
+}
+export struct PushRetryPolicy {
+    maxAttempts: int;
+    baseDelayMillis: u64;
+    maximumDelayMillis: u64;
+}
+export struct PushMessage {
+    messageId: string;
+    installationId: string;
+    provider: PushProviderKind;
+    payload: string;
+    collapseId: string | null;
+    expiresAtMillis: i64 | null;
+}
+export struct PushQueueEntry {
+    message: PushMessage;
+    attempt: int;
+    nextAttemptMillis: i64;
+    status: PushDeliveryStatus;
+}
+export struct PushEnqueueResult {
+    status: PushDeliveryStatus;
+    queued: bool;
+    pendingCount: int;
+}
+export struct PushRetryDecision {
+    status: PushDeliveryStatus;
+    attempt: int;
+    delayMillis: u64;
+}
+
+fn _identifier(value: &string, maximum: int): bool {
+    if value.length < 1 || value.length > maximum { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = match codeUnitAt(value, index) {Ok(value) => int(value), Err(_) => -1};
+        const allowed = unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 || unit == 45 || unit == 46 || unit == 95 || unit == 58;
+        if !allowed { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn _token(value: &PushToken, nowMillis: i64): Result<null, string> {
+    if !_identifier(value.installationId, 128) { return Err("push installation ID must be a bounded simple identifier"); }
+    if !_identifier(value.accountId, 128) { return Err("push account ID must be a bounded simple identifier"); }
+    if value.token.length < 1 || value.token.length > MAX_PUSH_TOKEN_LENGTH { return Err("push token must contain1..4096 characters"); }
+    if value.revision == u64(0) { return Err("push token revision must be nonzero"); }
+    if value.issuedAtMillis < i64(0) { return Err("push token issue time must be nonnegative"); }
+    match value.expiresAtMillis {
+        expiry: i64 => {
+            if expiry <= value.issuedAtMillis { return Err("push token expiry must follow its issue time"); }
+            if expiry <= nowMillis { return Err("push token has already expired"); }
+        }, null => {}
+    }
+    return Ok(null);
+}
+// APNs tokens are hexadecimal device tokens; FCM installation IDs use the
+// registration token alphabet. Rejecting a wrong alphabet here avoids sending
+// a user identifier to the wrong provider endpoint.
+export fn validatePushToken(value: &PushToken, nowMillis: i64): Result<null, string> {
+    _token(value, nowMillis)?;
+    let index = 0;
+    while index < value.token.length {
+        const unit = match codeUnitAt(value.token, index) {Ok(value) => int(value), Err(_) => -1};
+        match value.provider {
+            PushProviderKind.Apns => {
+                const hex = unit >= 48 && unit <= 57 || unit >= 65 && unit <= 70 || unit >= 97 && unit <= 102;
+                if !hex { return Err("APNs token must be hexadecimal"); }
+            }, PushProviderKind.Fcm => {
+                const allowed = unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 || unit == 45 || unit == 46 || unit == 95 || unit == 58;
+                if !allowed { return Err("FCM token contains an unsupported character"); }
+            }, PushProviderKind.WebPush => {
+                if unit < 33 || unit == 127 { return Err("Web Push endpoint contains a control character"); }
+            }
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+export fn registerPushToken(previous: PushToken | null, next: &PushToken, nowMillis: i64): Result<PushTokenRegistration, string> {
+    validatePushToken(next, nowMillis)?;
+    match previous {
+        current: PushToken => {
+            if current.installationId != next.installationId || current.accountId != next.accountId { return Err("push token registration cannot change installation or account identity"); }
+            if current.provider != next.provider { return Err("push token registration cannot change provider without revoking the old binding"); }
+            if current.token == next.token {
+                if current.revision != next.revision { return Err("an unchanged push token must retain its revision"); }
+                return Ok(new PushTokenRegistration {state: PushTokenState.Active, action: PushTokenAction.Unchanged, token: clone(next), previousRevision: null});
+            }
+            if next.revision <= current.revision { return Err("a rotated push token must advance its revision"); }
+            return Ok(new PushTokenRegistration {state: PushTokenState.Rotated, action: PushTokenAction.Rotated, token: clone(next), previousRevision: current.revision});
+        }, null => {
+            return Ok(new PushTokenRegistration {state: PushTokenState.Active, action: PushTokenAction.Registered, token: clone(next), previousRevision: null});
+        }
+    }
+}
+export fn expirePushToken(value: &PushToken, nowMillis: i64): PushTokenState {
+    match value.expiresAtMillis {
+        expiry: i64 => {
+            if expiry <= nowMillis { return PushTokenState.Expired; }
+        }, null => {}
+    }
+    return PushTokenState.Active;
+}
+export fn revokePushToken(value: &PushToken): PushTokenRegistration => new PushTokenRegistration {
+    state: PushTokenState.Revoked, action: PushTokenAction.Revoked, token: clone(value), previousRevision: value.revision
+};
+export fn pushRetryPolicy(maxAttempts: int, baseDelayMillis: u64, maximumDelayMillis: u64): Result<PushRetryPolicy, string> {
+    if maxAttempts < 1 || maxAttempts > 16 { return Err("push retry attempts must be in1..16"); }
+    if baseDelayMillis == u64(0) || baseDelayMillis > u64(3600000) { return Err("push retry base delay must be in1..3600000 ms"); }
+    if maximumDelayMillis < baseDelayMillis || maximumDelayMillis > u64(86400000) { return Err("push retry maximum delay must be between the base delay and one day"); }
+    return Ok(new PushRetryPolicy {maxAttempts: maxAttempts, baseDelayMillis: baseDelayMillis, maximumDelayMillis: maximumDelayMillis});
+}
+export fn pushRetryDelay(policy: &PushRetryPolicy, attempt: int): Result<u64, string> {
+    if attempt < 0 || attempt >= policy.maxAttempts { return Err("push retry attempt is outside its policy"); }
+    let delay = policy.baseDelayMillis;
+    let index = 0;
+    while index < attempt {
+        if delay > policy.maximumDelayMillis / u64(2) { return Ok(policy.maximumDelayMillis); }
+        delay *= u64(2);
+        index += 1;
+    }
+    if delay > policy.maximumDelayMillis { delay = policy.maximumDelayMillis; }
+    return Ok(delay);
+}
+export fn classifyPushResponse(status: int, providerError: string | null): PushErrorClass {
+    if status >= 200 && status < 300 { return PushErrorClass.None; }
+    if status == 401 || status == 403 { return PushErrorClass.Authentication; }
+    if status == 404 || status == 410 { return PushErrorClass.TokenInvalid; }
+    if status == 429 { return PushErrorClass.RateLimited; }
+    if status >= 500 && status < 600 { return PushErrorClass.Server; }
+    if status == 0 { return PushErrorClass.Network; }
+    match providerError {
+        text: string => {
+            if text == "UNREGISTERED" || text == "INVALID_ARGUMENT" && status == 400 { return PushErrorClass.TokenInvalid; }
+            if text == "INTERNAL" || text == "UNAVAILABLE" { return PushErrorClass.Server; }
+            if text == "QUOTA_EXCEEDED" { return PushErrorClass.RateLimited; }
+        }, null => {}
+    }
+    return PushErrorClass.Permanent;
+}
+export fn pushStatusAfterError(value: PushErrorClass): PushDeliveryStatus => match value {
+    PushErrorClass.None => PushDeliveryStatus.Delivered, PushErrorClass.Authentication => PushDeliveryStatus.Rejected,
+    PushErrorClass.Permanent => PushDeliveryStatus.Rejected, PushErrorClass.RateLimited => PushDeliveryStatus.Retry,
+    PushErrorClass.Server => PushDeliveryStatus.Retry, PushErrorClass.Network => PushDeliveryStatus.Retry,
+    PushErrorClass.TokenInvalid => PushDeliveryStatus.TokenInvalid,
+};
+
+struct PushQueueState {
+    entries: PushQueueEntry[];
+    seen: string[];
+    capacity: int;
+}
+export struct PushQueue {
+    private _state: Shared<PushQueueState>;
+}
+fn _dedupKey(message: &PushMessage): string => message.messageId + "\u0000" + message.installationId;
+fn _seenIndex(values: &string[], key: &string): int {
+    let index = 0;
+    while index < values.length {
+        if values[index] == key { return index; }
+        index += 1;
+    }
+    return -1;
+}
+export fn pushQueue(capacity: int, dedupCapacity: int): Result<PushQueue, string> {
+    if capacity < 1 || capacity > MAX_PUSH_QUEUE { return Err("push queue capacity must be in1..1024"); }
+    if dedupCapacity < 1 || dedupCapacity > MAX_PUSH_DEDUP_IDS { return Err("push dedup capacity must be in1..4096"); }
+    return Ok(new PushQueue {_state: share(new PushQueueState {entries: [], seen: [], capacity: capacity})});
+}
+fn _validMessage(value: &PushMessage, nowMillis: i64): Result<null, string> {
+    if !_identifier(value.messageId, 128) { return Err("push message ID must be a bounded simple identifier"); }
+    if !_identifier(value.installationId, 128) { return Err("push installation ID must be a bounded simple identifier"); }
+    if value.payload.length == 0 || value.payload.length > MAX_PUSH_PAYLOAD { return Err("push payload must contain1..4096 UTF-16 units"); }
+    match value.collapseId {
+        id: string => {
+            if !_identifier(id, 64) { return Err("push collapse ID must be a bounded simple identifier"); }
+        }, null => {}
+    }
+    match value.expiresAtMillis {
+        expiry: i64 => {
+            if expiry <= nowMillis { return Err("push message has already expired"); }
+        }, null => {}
+    }
+    return Ok(null);
+}
+export fn PushQueue.enqueue(self: &Self, message: &PushMessage, nowMillis: i64): Result<PushEnqueueResult, string> {
+    _validMessage(message, nowMillis)?;
+    const key = _dedupKey(message);
+    return write(self._state, state => {
+        if _seenIndex(state.seen, key) >= 0 { return Ok(new PushEnqueueResult {status: PushDeliveryStatus.Duplicate, queued: false, pendingCount: state.entries.length}); }
+        if state.entries.length >= state.capacity { return Err("push queue is full"); }
+        if state.seen.length >= MAX_PUSH_DEDUP_IDS { state.seen.splice(0, 1); }
+        state.seen.push(key);
+        state.entries.push(new PushQueueEntry {message: clone(message), attempt: 0, nextAttemptMillis: nowMillis, status: PushDeliveryStatus.Queued});
+        return Ok(new PushEnqueueResult {status: PushDeliveryStatus.Queued, queued: true, pendingCount: state.entries.length});
+    });
+}
+fn _entryIndex(entries: &PushQueueEntry[], messageId: &string, installationId: &string): int {
+    let index = 0;
+    while index < entries.length {
+        if entries[index].message.messageId == messageId && entries[index].message.installationId == installationId { return index; }
+        index += 1;
+    }
+    return -1;
+}
+export fn PushQueue.pending(self: &Self): PushQueueEntry[] => read(self._state, state => clone(state.entries));
+export fn PushQueue.pendingCount(self: &Self): int => read(self._state, state => state.entries.length);
+export fn PushQueue.due(self: &Self, nowMillis: i64): PushQueueEntry[] {
+    return read(self._state, state => {
+        let output: PushQueueEntry[] = [];
+        let index = 0;
+        while index < state.entries.length {
+            if state.entries[index].nextAttemptMillis <= nowMillis && (state.entries[index].status == PushDeliveryStatus.Retry || state.entries[index].status == PushDeliveryStatus.Queued) {
+                output.push(clone(state.entries[index]));
+            }
+            index += 1;
+        }
+        return output;
+    });
+}
+export fn PushQueue.delivered(self: &Self, messageId: &string, installationId: &string): Result<bool, string> {
+    if !_identifier(messageId, 128) || !_identifier(installationId, 128) { return Err("push message identity is invalid"); }
+    return write(self._state, state => {
+        const index = _entryIndex(state.entries, messageId, installationId);
+        if index < 0 { return Ok(false); }
+        state.entries.splice(index, 1);
+        return Ok(true);
+    });
+}
+export fn PushQueue.failed(self: &Self, messageId: &string, installationId: &string, status: PushDeliveryStatus, policy: &PushRetryPolicy, nowMillis: i64): Result<PushRetryDecision, string> {
+    if !_identifier(messageId, 128) || !_identifier(installationId, 128) { return Err("push message identity is invalid"); }
+    return write(self._state, state => {
+        const index = _entryIndex(state.entries, messageId, installationId);
+        if index < 0 { return Err("push message is not pending"); }
+        const nextAttempt = state.entries[index].attempt + 1;
+        if status != PushDeliveryStatus.Retry || nextAttempt >= policy.maxAttempts {
+            let terminal = status;
+            if status == PushDeliveryStatus.Retry { terminal = PushDeliveryStatus.Rejected; }
+            state.entries.splice(index, 1);
+            return Ok(new PushRetryDecision {status: terminal, attempt: nextAttempt, delayMillis: u64(0)});
+        }
+        const delay = pushRetryDelay(policy, nextAttempt)?;
+        state.entries[index].attempt = nextAttempt;
+        state.entries[index].status = PushDeliveryStatus.Retry;
+        if nowMillis > i64(9223372036854775807) - i64(delay) { return Err("push retry deadline overflows"); }
+        state.entries[index].nextAttemptMillis = nowMillis + i64(delay);
+        return Ok(new PushRetryDecision {status: PushDeliveryStatus.Retry, attempt: nextAttempt, delayMillis: delay});
+    });
+}
+export fn PushQueue.discard(self: &Self, installationId: &string): Result<int, string> {
+    if !_identifier(installationId, 128) { return Err("push installation ID is invalid"); }
+    return write(self._state, state => {
+        let removed = 0;
+        let index = state.entries.length - 1;
+        while index >= 0 {
+            if state.entries[index].message.installationId == installationId {
+                state.entries.splice(index, 1);
+                removed += 1;
+            }
+            index -= 1;
+        }
+        return Ok(removed);
+    });
+}

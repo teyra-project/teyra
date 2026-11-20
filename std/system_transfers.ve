@@ -1,0 +1,437 @@
+// Resumable transfer descriptors, checkpoints and an injected-byte engine.
+// The POSIX spool (std/system/transfers/posix) or a platform adapter owns
+// durable file storage; this module owns only bounded state and integrity.
+import {clone, share, read, write} from "std/memory";
+import {Json, JsonEntry, parse, stringify} from "std/json";
+import {codeUnitAt, toString} from "std/text";
+import {Sha256, hex} from "std/crypto/sha256_stream";
+
+export const MAX_TRANSFER_CHUNK: int = 262144;
+export const MAX_TRANSFER_BYTES: u64 = u64(1099511627776);
+export const MAX_TRANSFER_CHECKPOINT: int = 16384;
+
+export enum TransferDirection {Download, Upload}
+export enum TransferState {Pending, Running, Paused, Retry, Completed, Failed, Cancelled}
+export enum TransferRetryStrategy {None, Exponential}
+export struct TransferRetryPolicy {strategy: TransferRetryStrategy; maxAttempts: int; baseDelayMillis: u64; maximumDelayMillis: u64;}
+export struct TransferDescriptor {
+    identifier: string;
+    direction: TransferDirection;
+    source: string;
+    destination: string;
+    totalBytes: u64;
+    offsetBytes: u64;
+    etag: string | null;
+    digestSha256: string | null;
+    retry: TransferRetryPolicy;
+    state: TransferState;
+    attempts: int;
+    nextAttemptMillis: i64;
+    lastError: string | null;
+}
+export struct TransferProgress {
+    identifier: string;
+    offsetBytes: u64;
+    totalBytes: u64;
+    completed: bool;
+}
+export struct TransferChunk {
+    data: u8[];
+    totalBytes: u64;
+    etag: string | null;
+    eof: bool;
+}
+export struct TransferSource {
+    read: fn(u64, int): Result<TransferChunk, string>;
+}
+export struct TransferSink {
+    append: fn(u64, &u8[]): Result<null, string>;
+    checkpoint: fn(&string): Result<null, string>;
+    publish: fn(): Result<null, string>;
+    discard: fn(): Result<null, string>;
+}
+export struct TransferRunResult {
+    state: TransferState;
+    offsetBytes: u64;
+    totalBytes: u64;
+    chunks: int;
+    digestSha256: string | null;
+}
+export struct TransferPlatformSupport {
+    platform: string;
+    backgroundContinuation: bool;
+    systemProgress: bool;
+    resumeAcrossRestart: bool;
+    reason: string;
+};
+
+fn _unit(value: &string, index: int): int => match codeUnitAt(value, index) {
+    Ok(unit) => int(unit), Err(_) => -1,
+};
+fn _simple(value: &string, maximum: int): bool {
+    if value.length < 1 || value.length > maximum { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        const allowed = unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 || unit == 45 || unit == 46 || unit == 95 || unit == 58 || unit == 47 || unit == 37 || unit == 63 || unit == 61 || unit == 38;
+        if !allowed { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn _text(value: &string, maximum: int): bool {
+    if value.length > maximum { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        if unit == 0 || unit < 32 && unit != 9 && unit != 10 && unit != 13 || unit == 127 { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn _hex(value: &string): bool {
+    if value.length != 64 { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        const digit = unit >= 48 && unit <= 57 || unit >= 65 && unit <= 70 || unit >= 97 && unit <= 102;
+        if !digit { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn _retry(value: &TransferRetryPolicy): Result<null, string> {
+    if value.maxAttempts < 0 || value.maxAttempts > 32 { return Err("transfer retry attempts must be in0..32"); }
+    if value.strategy == TransferRetryStrategy.None {
+        if value.maxAttempts != 0 { return Err("a no-retry transfer policy must have zero attempts"); }
+        return Ok(null);
+    }
+    if value.maxAttempts < 1 { return Err("an exponential transfer policy needs at least one attempt"); }
+    if value.baseDelayMillis == u64(0) || value.baseDelayMillis > u64(3600000) { return Err("transfer retry base delay must be in1..3600000 ms"); }
+    if value.maximumDelayMillis < value.baseDelayMillis || value.maximumDelayMillis > u64(86400000) { return Err("transfer retry maximum delay is invalid"); }
+    return Ok(null);
+}
+export fn validateTransferDescriptor(value: &TransferDescriptor, nowMillis: i64): Result<null, string> {
+    if !_simple(value.identifier, 128) { return Err("transfer ID must be a bounded simple identifier"); }
+    if !_simple(value.source, 4096) || !_simple(value.destination, 4096) { return Err("transfer source/destination must be bounded URIs or paths"); }
+    if value.totalBytes > MAX_TRANSFER_BYTES { return Err("transfer total exceeds1TiB"); }
+    if value.offsetBytes > value.totalBytes { return Err("transfer offset exceeds its total"); }
+    if value.attempts < 0 || value.attempts > 32 { return Err("transfer attempt count is invalid"); }
+    if value.nextAttemptMillis < i64(0) { return Err("transfer next-attempt time must be nonnegative"); }
+    match value.etag {
+        text: string => {
+            if text.length < 1 || text.length > 1024 || !_text(text, 1024) { return Err("transfer ETag exceeds its bound"); }
+        }, null => {}
+    }
+    match value.digestSha256 {
+        text: string => {
+            if !_hex(text) { return Err("transfer digest must be a 64-digit SHA-256 hex value"); }
+        }, null => {}
+    }
+    match value.lastError {
+        text: string => {
+            if text.length < 1 || text.length > 1024 || !_text(text, 1024) { return Err("transfer last error exceeds its bound"); }
+        }, null => {}
+    }
+    _retry(&value.retry)?;
+    return Ok(null);
+}
+export fn transferRetryPolicy(maxAttempts: int, baseDelayMillis: u64, maximumDelayMillis: u64): Result<TransferRetryPolicy, string> {
+    const value = new TransferRetryPolicy {strategy: TransferRetryStrategy.Exponential, maxAttempts: maxAttempts, baseDelayMillis: baseDelayMillis, maximumDelayMillis: maximumDelayMillis};
+    _retry(&value)?;
+    return Ok(value);
+}
+export fn transferNoRetry(): TransferRetryPolicy => new TransferRetryPolicy {strategy: TransferRetryStrategy.None, maxAttempts: 0, baseDelayMillis: u64(0), maximumDelayMillis: u64(0)};
+export fn transferRetryDelay(value: &TransferRetryPolicy, attempt: int): Result<u64, string> {
+    if value.strategy == TransferRetryStrategy.None { return Err("transfer policy has no retries"); }
+    if attempt < 0 || attempt >= value.maxAttempts { return Err("transfer retry attempt is out of range"); }
+    let delay = value.baseDelayMillis;
+    let index = 0;
+    while index < attempt {
+        if delay > value.maximumDelayMillis / u64(2) { return Ok(value.maximumDelayMillis); }
+        delay *= u64(2);
+        index += 1;
+    }
+    if delay > value.maximumDelayMillis { delay = value.maximumDelayMillis; }
+    return Ok(delay);
+}
+fn _directionName(value: TransferDirection): string => match value {TransferDirection.Download => "download", TransferDirection.Upload => "upload"};
+fn _stateName(value: TransferState): string => match value {
+    TransferState.Pending => "pending", TransferState.Running => "running", TransferState.Paused => "paused",
+    TransferState.Retry => "retry", TransferState.Completed => "completed", TransferState.Failed => "failed",
+    TransferState.Cancelled => "cancelled",
+};
+fn _retryJson(value: &TransferRetryPolicy): Json => Json.Object([
+    new JsonEntry {key: "strategy", value: Json.String(match value.strategy {TransferRetryStrategy.None => "none", TransferRetryStrategy.Exponential => "exponential"})},
+    new JsonEntry {key: "maxAttempts", value: Json.Number(toString(value.maxAttempts))},
+    new JsonEntry {key: "baseDelayMillis", value: Json.Number(toString(value.baseDelayMillis))},
+    new JsonEntry {key: "maximumDelayMillis", value: Json.Number(toString(value.maximumDelayMillis))}
+]);
+export fn transferCheckpointJson(value: &TransferDescriptor, nowMillis: i64): Result<string, string> {
+    validateTransferDescriptor(value, nowMillis)?;
+    const document = Json.Object([
+        new JsonEntry {key: "schema", value: Json.Number("1")},
+        new JsonEntry {key: "identifier", value: Json.String(clone(value.identifier))},
+        new JsonEntry {key: "direction", value: Json.String(_directionName(value.direction))},
+        new JsonEntry {key: "source", value: Json.String(clone(value.source))},
+        new JsonEntry {key: "destination", value: Json.String(clone(value.destination))},
+        new JsonEntry {key: "totalBytes", value: Json.Number(toString(value.totalBytes))},
+        new JsonEntry {key: "offsetBytes", value: Json.Number(toString(value.offsetBytes))},
+        new JsonEntry {key: "etag", value: match value.etag {text: string => Json.String(clone(text)), null => Json.Null}},
+        new JsonEntry {key: "digestSha256", value: match value.digestSha256 {text: string => Json.String(clone(text)), null => Json.Null}},
+        new JsonEntry {key: "retry", value: _retryJson(&value.retry)},
+        new JsonEntry {key: "state", value: Json.String(_stateName(value.state))},
+        new JsonEntry {key: "attempts", value: Json.Number(toString(value.attempts))},
+        new JsonEntry {key: "nextAttemptMillis", value: Json.Number(toString(value.nextAttemptMillis))},
+        new JsonEntry {key: "lastError", value: match value.lastError {text: string => Json.String(clone(text)), null => Json.Null}}
+    ]);
+    const output = stringify(&document)?;
+    if output.length > MAX_TRANSFER_CHECKPOINT { return Err("transfer checkpoint exceeds16KiB"); }
+    return Ok(output);
+}
+fn _field(value: &Json, key: &string): Result<Json, string> {
+    match value.get(key) {field: Json => {return Ok(field);}, null => {return Err("transfer checkpoint is missing field " + key);}}
+}
+fn _string(value: &Json, key: &string): Result<string, string> {
+    match _field(value, key)? {Json.String(text) => {return Ok(text);}, _ => {return Err("transfer checkpoint field " + key + " must be text");}}
+}
+fn _integer(value: &Json, key: &string): Result<int, string> => _field(value, key)?.asInt();
+fn _u64(value: &Json, key: &string): Result<u64, string> {
+    const parsed = _integer(value, key)?;
+    if parsed < 0 { return Err("transfer checkpoint byte count must be nonnegative"); }
+    return Ok(u64(parsed));
+}
+fn _state(value: &string): Result<TransferState, string> {
+    if value == "pending" { return Ok(TransferState.Pending); }
+    if value == "running" { return Ok(TransferState.Running); }
+    if value == "paused" { return Ok(TransferState.Paused); }
+    if value == "retry" { return Ok(TransferState.Retry); }
+    if value == "completed" { return Ok(TransferState.Completed); }
+    if value == "failed" { return Ok(TransferState.Failed); }
+    if value == "cancelled" { return Ok(TransferState.Cancelled); }
+    return Err("unknown transfer state");
+}
+fn _retryStrategy(value: &string): Result<TransferRetryStrategy, string> {
+    if value == "none" { return Ok(TransferRetryStrategy.None); }
+    if value == "exponential" { return Ok(TransferRetryStrategy.Exponential); }
+    return Err("unknown transfer retry strategy");
+}
+fn _retryFromJson(value: &Json): Result<TransferRetryPolicy, string> {
+    const strategy = _string(value, "strategy")?;
+    const policy = new TransferRetryPolicy {
+        strategy: _retryStrategy(&strategy)?,
+        maxAttempts: _integer(value, "maxAttempts")?, baseDelayMillis: _u64(value, "baseDelayMillis")?, maximumDelayMillis: _u64(value, "maximumDelayMillis")?
+    };
+    _retry(&policy)?;
+    return Ok(policy);
+}
+export fn parseTransferCheckpoint(text: &string, nowMillis: i64): Result<TransferDescriptor, string> {
+    if text.length == 0 || text.length > MAX_TRANSFER_CHECKPOINT { return Err("transfer checkpoint exceeds16KiB"); }
+    const root = parse(text)?;
+    let schema = "";
+    match _field(&root, "schema")? {
+        Json.String(text) => {schema = clone(text);}, Json.Number(text) => {schema = clone(text);}, _ => {return Err("transfer checkpoint schema must be numeric");}
+    }
+    if schema != "1" { return Err("unsupported transfer checkpoint schema"); }
+    const direction = _string(&root, "direction")?;
+    let directionValue = TransferDirection.Download;
+    if direction == "upload" { directionValue = TransferDirection.Upload; } else if direction != "download" { return Err("unknown transfer direction"); }
+    const retry = _field(&root, "retry")?;
+    const value = new TransferDescriptor {
+        identifier: _string(&root, "identifier")?, direction: directionValue, source: _string(&root, "source")?, destination: _string(&root, "destination")?,
+        totalBytes: _u64(&root, "totalBytes")?, offsetBytes: _u64(&root, "offsetBytes")?,
+        etag: match _field(&root, "etag")? {Json.String(text) => text, Json.Null => null, _ => {return Err("transfer ETag must be text or null");}},
+        digestSha256: match _field(&root, "digestSha256")? {Json.String(text) => text, Json.Null => null, _ => {return Err("transfer digest must be text or null");}},
+        retry: _retryFromJson(&retry)?, state: _state(_string(&root, "state")?)?, attempts: _integer(&root, "attempts")?,
+        nextAttemptMillis: i64(_integer(&root, "nextAttemptMillis")?),
+        lastError: match _field(&root, "lastError")? {Json.String(text) => text, Json.Null => null, _ => {return Err("transfer last error must be text or null");}}
+    };
+    validateTransferDescriptor(&value, nowMillis)?;
+    return Ok(value);
+}
+struct TransferCell {
+    descriptor: TransferDescriptor;
+    cancelled: bool;
+    paused: bool;
+    hash: Sha256;
+}
+export struct TransferController {
+    private _state: Shared<TransferCell>;
+}
+export fn transferController(descriptor: &TransferDescriptor, nowMillis: i64): Result<TransferController, string> {
+    validateTransferDescriptor(descriptor, nowMillis)?;
+    return Ok(new TransferController {_state: share(new TransferCell {descriptor: clone(descriptor), cancelled: false, paused: false, hash: Sha256.make()})});
+}
+export fn TransferController.descriptor(self: &Self): TransferDescriptor => read(self._state, state => clone(state.descriptor));
+export fn TransferController.cancelled(self: &Self): bool => read(self._state, state => state.cancelled);
+export fn TransferController.hashChunk(self: &Self, data: &u8[]): Result<null, string> {
+    return write(self._state, state => {
+        if state.cancelled { return Err("transfer is cancelled"); }
+        state.hash.update(data)?;
+        return Ok(null);
+    });
+}
+export fn TransferController.digest(self: &Self): Result<string, string> {
+    return read(self._state, state => {
+        const copy = clone<Sha256>(&state.hash);
+        let value = copy;
+        return Ok(hex(value.finish()?));
+    });
+}
+export fn TransferController.begin(self: &Self, nowMillis: i64): Result<null, string> {
+    return write(self._state, state => {
+        if state.cancelled { return Err("transfer is cancelled"); }
+        if state.descriptor.state == TransferState.Completed { return Err("transfer is already completed"); }
+        if state.descriptor.state == TransferState.Failed { return Err("transfer is failed; create a new attempt"); }
+        state.descriptor.state = TransferState.Running;
+        state.paused = false;
+        state.descriptor.nextAttemptMillis = nowMillis;
+        return Ok(null);
+    });
+}
+export fn TransferController.advance(self: &Self, offset: u64): Result<TransferProgress, string> {
+    return write(self._state, state => {
+        if state.cancelled { return Err("transfer is cancelled"); }
+        if state.descriptor.state != TransferState.Running { return Err("transfer is not running"); }
+        if offset < state.descriptor.offsetBytes || offset > state.descriptor.totalBytes { return Err("transfer offset is not monotonic"); }
+        state.descriptor.offsetBytes = offset;
+        return Ok(new TransferProgress {identifier: state.descriptor.identifier, offsetBytes: offset, totalBytes: state.descriptor.totalBytes, completed: offset == state.descriptor.totalBytes});
+    });
+}
+export fn TransferController.pause(self: &Self): Result<null, string> {
+    return write(self._state, state => {
+        if state.descriptor.state == TransferState.Running { state.descriptor.state = TransferState.Paused; state.paused = true; }
+        return Ok(null);
+    });
+}
+export fn TransferController.resume(self: &Self, remoteTotal: u64, remoteEtag: string | null, nowMillis: i64): Result<null, string> {
+    return write(self._state, state => {
+        if state.cancelled { return Err("transfer is cancelled"); }
+        if state.descriptor.state != TransferState.Paused && state.descriptor.state != TransferState.Retry { return Err("transfer is not resumable"); }
+        if remoteTotal < state.descriptor.offsetBytes { return Err("remote total is smaller than the committed offset"); }
+        if state.descriptor.totalBytes != remoteTotal { return Err("remote total changed since the checkpoint"); }
+        match state.descriptor.etag {
+            expected: string => {
+                match remoteEtag {
+                    actual: string => {if actual != expected { return Err("remote ETag changed since the checkpoint"); }},
+                    null => {return Err("remote ETag is missing; refusing to resume");}
+                }
+            }, null => {}
+        }
+        state.descriptor.state = TransferState.Running;
+        state.paused = false;
+        state.descriptor.nextAttemptMillis = nowMillis;
+        return Ok(null);
+    });
+}
+export fn TransferController.fail(self: &Self, message: &string, nowMillis: i64): Result<TransferState, string> {
+    if message.length < 1 || message.length > 1024 || !_text(message, 1024) { return Err("transfer failure message is invalid"); }
+    return write(self._state, state => {
+        if state.descriptor.state == TransferState.Completed || state.descriptor.state == TransferState.Cancelled { return Err("transfer is terminal"); }
+        state.descriptor.attempts += 1;
+        state.descriptor.lastError = clone(message);
+        if state.descriptor.attempts >= state.descriptor.retry.maxAttempts && state.descriptor.retry.maxAttempts > 0 {
+            state.descriptor.state = TransferState.Failed;
+            return Ok(TransferState.Failed);
+        }
+        if state.descriptor.retry.maxAttempts == 0 {
+            state.descriptor.state = TransferState.Failed;
+            return Ok(TransferState.Failed);
+        }
+        const delay = transferRetryDelay(&state.descriptor.retry, state.descriptor.attempts - 1)?;
+        state.descriptor.state = TransferState.Retry;
+        state.descriptor.nextAttemptMillis = nowMillis + i64(delay);
+        return Ok(TransferState.Retry);
+    });
+}
+export fn TransferController.complete(self: &Self, actualDigest: string | null): Result<null, string> {
+    return write(self._state, state => {
+        if state.descriptor.state == TransferState.Cancelled { return Err("transfer is cancelled"); }
+        if state.descriptor.offsetBytes != state.descriptor.totalBytes { return Err("transfer is incomplete"); }
+        match state.descriptor.digestSha256 {
+            expected: string => {
+                match actualDigest {
+                    actual: string => {if actual != expected { state.descriptor.state = TransferState.Failed; state.descriptor.lastError = "transfer digest mismatch"; return Err("transfer digest mismatch"); }},
+                    null => { return Err("transfer has no computed digest"); }
+                }
+            }, null => {}
+        }
+        state.descriptor.state = TransferState.Completed;
+        state.descriptor.lastError = null;
+        return Ok(null);
+    });
+}
+export fn TransferController.cancel(self: &Self): Result<null, string> {
+    return write(self._state, state => {
+        if state.descriptor.state == TransferState.Completed { return Err("cannot cancel a completed transfer"); }
+        state.cancelled = true;
+        state.descriptor.state = TransferState.Cancelled;
+        return Ok(null);
+    });
+}
+export fn transferPlatformSupport(platform: &string): TransferPlatformSupport {
+    if platform == "macos" {
+        return new TransferPlatformSupport {platform: platform, backgroundContinuation: false, systemProgress: false, resumeAcrossRestart: true, reason: "POSIX spool resumes across restart; NSURLSession background continuation and system progress are not implemented"};
+    }
+    if platform == "linux" {
+        return new TransferPlatformSupport {platform: platform, backgroundContinuation: false, systemProgress: false, resumeAcrossRestart: true, reason: "POSIX spool resumes across restart; portal/systemd transfer integration is not implemented"};
+    }
+    return new TransferPlatformSupport {platform: platform, backgroundContinuation: false, systemProgress: false, resumeAcrossRestart: false, reason: "no native transfer profile for this target"};
+}
+// The runner owns no UI and never calls a progress callback under a state lock.
+// A short chunk limit returns a resumable paused checkpoint rather than
+// blocking the caller indefinitely.
+export fn runTransfer(controller: &TransferController, source: TransferSource, sink: TransferSink, progress: fn(&TransferProgress): void, maximumChunks: int): Result<TransferRunResult, string> {
+    if maximumChunks < 1 || maximumChunks > 1024 { return Err("transfer chunk limit must be in1..1024"); }
+    controller.begin(i64(0))?;
+    let chunks = 0;
+    let descriptor = controller.descriptor();
+    while chunks < maximumChunks {
+        if controller.cancelled() {
+            controller.pause()?;
+            return Err("transfer cancelled");
+        }
+        descriptor = controller.descriptor();
+        if descriptor.state == TransferState.Completed { break; }
+        if descriptor.offsetBytes == descriptor.totalBytes { break; }
+        const remaining = descriptor.totalBytes - descriptor.offsetBytes;
+        let maximum = MAX_TRANSFER_CHUNK;
+        if remaining < u64(maximum) { maximum = int(remaining); }
+        const chunk = source.read(descriptor.offsetBytes, maximum)?;
+        if chunk.totalBytes != descriptor.totalBytes { return Err("transfer source changed its total size"); }
+        match descriptor.etag {
+            expected: string => {
+                match chunk.etag {
+                    actual: string => {if actual != expected { return Err("transfer source changed its ETag"); }},
+                    null => {return Err("transfer source omitted its ETag");}
+                }
+            }, null => {}
+        }
+        if chunk.data.length == 0 {
+            if chunk.eof { return Err("transfer source ended before the declared total"); }
+            return Err("transfer source made no progress");
+        }
+        if u64(chunk.data.length) > remaining { return Err("transfer chunk exceeds the declared total"); }
+        sink.append(descriptor.offsetBytes, &chunk.data)?;
+        controller.hashChunk(&chunk.data)?;
+        const next = descriptor.offsetBytes + u64(chunk.data.length);
+        const update = controller.advance(next)?;
+        const checkpoint = controller.descriptor();
+        sink.checkpoint(transferCheckpointJson(&checkpoint, i64(0))?)?;
+        progress(&update);
+        chunks += 1;
+        if next == descriptor.totalBytes { break; }
+        if chunk.eof { return Err("transfer source ended before the declared total"); }
+    }
+    const finalDescriptor = controller.descriptor();
+    if finalDescriptor.offsetBytes != finalDescriptor.totalBytes {
+        controller.pause()?;
+        return Ok(new TransferRunResult {state: TransferState.Paused, offsetBytes: finalDescriptor.offsetBytes, totalBytes: finalDescriptor.totalBytes, chunks: chunks, digestSha256: null});
+    }
+    const digest = controller.digest()?;
+    controller.complete(digest)?;
+    const published = controller.descriptor();
+    sink.checkpoint(transferCheckpointJson(&published, i64(0))?)?;
+    sink.publish()?;
+    return Ok(new TransferRunResult {state: TransferState.Completed, offsetBytes: finalDescriptor.totalBytes, totalBytes: finalDescriptor.totalBytes, chunks: chunks, digestSha256: digest});
+}

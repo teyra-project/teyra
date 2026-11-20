@@ -1,0 +1,836 @@
+// Structured spans and bounded metrics over native context propagation.
+//
+// Spans carry typed fields, never formatted text. Enabling a tracer is an
+// explicit choice; below-threshold spans are allocation-free no-ops. Entering a
+// span installs one private typed Context frame, so ordinary native tasks,
+// Futures and channels inherit it exactly like any other execution context.
+import { clone, share, read, write, writeWith, writeWithMove, replace } from "std/memory";
+import { Context } from "std/context";
+import { Future, Task, ownFuture } from "std/tasks";
+import { monotonicNanos } from "std/time";
+
+export enum Level { Error = 0, Warn = 1, Info = 2, Debug = 3, Trace = 4 }
+
+fn _rank(level: Level): int {
+    return match level {
+        Level.Error => 0,
+        Level.Warn => 1,
+        Level.Info => 2,
+        Level.Debug => 3,
+        Level.Trace => 4
+    };
+}
+
+// One typed value model is shared by span fields and metric labels. Text is
+// stored as-is; callers choose their own exporter and formatting policy.
+export enum FieldValue {
+    Bool(bool),
+    Integer(i64),
+    Unsigned(u64),
+    Float(float),
+    Text(string)
+}
+
+export struct Field { key: string; value: FieldValue; }
+
+export fn Field.text(key: string, value: string): Field =>
+    new Field { key: key, value: FieldValue.Text(value) };
+export fn Field.integer(key: string, value: i64): Field =>
+    new Field { key: key, value: FieldValue.Integer(value) };
+export fn Field.unsigned(key: string, value: u64): Field =>
+    new Field { key: key, value: FieldValue.Unsigned(value) };
+export fn Field.float(key: string, value: float): Field =>
+    new Field { key: key, value: FieldValue.Float(value) };
+export fn Field.boolean(key: string, value: bool): Field =>
+    new Field { key: key, value: FieldValue.Bool(value) };
+
+const _MAX_NAME_UNITS = 128;
+const _MAX_FIELD_UNITS = 128;
+const _MAX_TEXT_UNITS = 1024;
+
+fn _validName(value: &string): bool => value.length > 0 && value.length <= _MAX_NAME_UNITS;
+fn _validField(field: &Field): bool {
+    if field.key.length == 0 || field.key.length > _MAX_FIELD_UNITS { return false; }
+    return match &field.value {
+        FieldValue.Text(value) => value.length <= _MAX_TEXT_UNITS,
+        _ => true
+    };
+}
+
+export enum TraceError {
+    InvalidConfig,
+    InvalidName,
+    InvalidField,
+    TooManyFields,
+    TooManyActiveSpans
+}
+
+export struct TraceConfig {
+    maxFinished: int = 256;
+    maxActive: int = 4096;
+    maxFields: int = 32;
+    minLevel: Level = Level.Info;
+}
+
+struct _TracerState {
+    minLevel: Level;
+    maxFinished: int;
+    maxActive: int;
+    maxFields: int;
+    nextId: u64;
+    active: int;
+    closedCount: u64;
+    droppedSpans: u64;
+    finished: SpanRecord[];
+    nextFinished: int;
+}
+
+export struct SpanRecord {
+    id: u64;
+    parentId: u64 | null;
+    name: string;
+    level: Level;
+    fields: Field[];
+    startedNanos: u64;
+    endedNanos: u64;
+    droppedFields: int;
+}
+
+export fn SpanRecord.durationNanos(self: &Self): u64 => self.endedNanos - self.startedNanos;
+
+struct _SpanState {
+    tracer: Shared<_TracerState>;
+    id: u64;
+    parentId: u64 | null;
+    name: string;
+    level: Level;
+    fields: Field[];
+    maxFields: int;
+    droppedFields: int;
+    startedNanos: u64;
+    endedNanos: u64;
+    closed: bool;
+}
+
+export struct Span { private _state: Shared<_SpanState> | null; }
+
+export fn Span.disabled(): Self => new Span { _state: null };
+export fn Span.isEnabled(self: &Self): bool => self._state != null;
+export fn Span.id(self: &Self): u64 =>
+    match &self._state {
+        state: Shared<_SpanState> => read(state, value => value.id),
+        null => u64(0)
+    };
+export fn Span.parentId(self: &Self): u64 | null =>
+    match &self._state {
+        state: Shared<_SpanState> => read(state, value => clone<u64 | null>(value.parentId)),
+        null => null
+    };
+export fn Span.name(self: &Self): string =>
+    match &self._state {
+        state: Shared<_SpanState> => read(state, value => clone(value.name)),
+        null => ""
+    };
+export fn Span.level(self: &Self): Level =>
+    match &self._state {
+        state: Shared<_SpanState> => read(state, value => value.level),
+        null => Level.Info
+    };
+export fn Span.isClosed(self: &Self): bool =>
+    match &self._state {
+        state: Shared<_SpanState> => read(state, value => value.closed),
+        null => true
+    };
+export fn Span.droppedFields(self: &Self): int =>
+    match &self._state {
+        state: Shared<_SpanState> => read(state, value => value.droppedFields),
+        null => 0
+    };
+export fn Span.fields(self: &Self): Field[] =>
+    match &self._state {
+        state: Shared<_SpanState> => read(state, value => clone(value.fields)),
+        null => []
+    };
+
+// Adds one owned field to an open span. The per-span field count is bounded at
+// creation; an overflow is counted and reported as false, never allocated.
+export fn Span.add(self: &Self, field: Field): bool {
+    match &self._state {
+        state: Shared<_SpanState> => {
+            if !_validField(&field) {
+                write(state, value => { value.droppedFields += 1; });
+                return false;
+            }
+            return writeWithMove(state, field, (state: &mut _SpanState, owned: &move Field): bool => {
+                if state.closed || state.fields.length >= state.maxFields {
+                    state.droppedFields += 1;
+                    return false;
+                }
+                state.fields.pushMove(owned);
+                return true;
+            });
+        },
+        null => { return false; }
+    };
+}
+
+export fn Span.addText(self: &Self, key: string, value: string): bool =>
+    self.add(Field.text(key, value));
+export fn Span.addInteger(self: &Self, key: string, value: i64): bool =>
+    self.add(Field.integer(key, value));
+export fn Span.addUnsigned(self: &Self, key: string, value: u64): bool =>
+    self.add(Field.unsigned(key, value));
+export fn Span.addFloat(self: &Self, key: string, value: float): bool =>
+    self.add(Field.float(key, value));
+export fn Span.addBoolean(self: &Self, key: string, value: bool): bool =>
+    self.add(Field.boolean(key, value));
+
+fn _closeSpan(state: &Shared<_SpanState>): bool {
+    const ended = monotonicNanos();
+    const changed = write(state, value => {
+        if value.closed { return false; }
+        value.closed = true;
+        value.endedNanos = ended;
+        return true;
+    });
+    if !changed { return false; }
+    const tracer = read(state, value => clone(value.tracer));
+    const record = read(state, value => new SpanRecord {
+        id: value.id,
+        parentId: clone<u64 | null>(value.parentId),
+        name: clone(value.name),
+        level: value.level,
+        fields: clone(value.fields),
+        startedNanos: value.startedNanos,
+        endedNanos: value.endedNanos,
+        droppedFields: value.droppedFields
+    });
+    writeWithMove(tracer, record, (state: &mut _TracerState, record: &move SpanRecord) => {
+        if state.active > 0 { state.active -= 1; }
+        state.closedCount += u64(1);
+        if state.maxFinished <= 0 {
+            state.droppedSpans += u64(1);
+            return;
+        }
+        if state.finished.length < state.maxFinished {
+            state.finished.pushMove(record);
+            return;
+        }
+        const index = state.nextFinished;
+        state.finished[index] = record;
+        state.nextFinished = (index + 1) % state.finished.length;
+    });
+    return true;
+}
+
+export fn Span.close(self: &Self): bool {
+    return match &self._state {
+        state: Shared<_SpanState> => _closeSpan(state),
+        null => false
+    };
+}
+
+struct _SpanContext { span: Span; }
+
+fn _spanContext(): Context<_SpanContext> => Context<_SpanContext>.typed();
+
+fn _ensureContext(): bool {
+    if _spanContext().has() { return true; }
+    return _spanContext().initDefault(new _SpanContext { span: Span.disabled() }, () => {});
+}
+
+struct _GuardState {
+    previous: _SpanContext | null;
+    active: bool;
+}
+
+// A guard owns one private shared flag, so copied guards restore exactly once.
+// Disabled spans return an empty guard without touching any context.
+export struct SpanGuard { private _state: Shared<_GuardState> | null; }
+
+export fn SpanGuard.isActive(self: &Self): bool =>
+    match &self._state {
+        state: Shared<_GuardState> => read(state, value => value.active),
+        null => false
+    };
+
+// Explicit enter/exit. The current span is a normal typed Context binding, so
+// any task or Future created while it is installed inherits the binding.
+export fn Span.enter(self: &Self): SpanGuard {
+    if !self.isEnabled() || self.isClosed() || !_ensureContext() {
+        return new SpanGuard { _state: null };
+    }
+    const previous = _spanContext().get();
+    if !_spanContext().set(new _SpanContext { span: clone(self) }) {
+        return new SpanGuard { _state: null };
+    }
+    return new SpanGuard { _state: share(new _GuardState { previous: previous, active: true }) };
+}
+
+struct _ExitResult {
+    changed: bool;
+    previous: _SpanContext | null;
+}
+
+export fn SpanGuard.exit(self: &Self): bool {
+    const state = match &self._state {
+        value: Shared<_GuardState> => clone(value),
+        null => { return false; }
+    };
+    const result = write(state, value => {
+        if !value.active { return new _ExitResult { changed: false, previous: null }; }
+        value.active = false;
+        return new _ExitResult { changed: true, previous: replace(value.previous, null) };
+    });
+    if !result.changed { return false; }
+    const target = match &result.previous {
+        value: _SpanContext => clone(value),
+        null => new _SpanContext { span: Span.disabled() }
+    };
+    return _spanContext().set(target);
+}
+
+// Scoped span: enter for body, then close and restore the previous span.
+export fn Span.inSpan<R>(self: &Self, body: &fn(): R): R {
+    if !self.isEnabled() { return body(); }
+    const closing = clone(self);
+    let guard = self.enter();
+    defer {
+        guard.exit();
+        closing.close();
+    }
+    return body();
+}
+
+fn _instrumentFuture<T>(span: Span, input: Future<T>): Future<T> {
+    // mapOwned transfers producer cancellation with the instrumented result, so
+    // cancelling the instrumented Future also cancels the underlying operation.
+    const mapped = clone(span);
+    const output = input.mapOwned((value: &T): T => {
+        mapped.close();
+        return clone(value);
+    });
+    const finishing = clone(span);
+    match output.task() {
+        task: Task => { task.onFinishMove(() => { finishing.close(); }); },
+        null => { finishing.close(); }
+    }
+    return output;
+}
+
+// Async instrument. The operation is created while the span is current, so the
+// coroutine/task frames inherit the span binding; the span closes on completion
+// or cancellation of the returned Future.
+export fn Span.instrument<T>(self: &Self, operation: &fn(): Future<T>): Future<T> {
+    if !self.isEnabled() { return operation(); }
+    let guard = self.enter();
+    const future = operation();
+    guard.exit();
+    return ownFuture(_instrumentFuture(clone(self), future));
+}
+
+export struct Tracer { private _state: Shared<_TracerState>; }
+
+export fn Tracer.make(config: TraceConfig): Result<Self, TraceError> {
+    if config.maxFinished < 0 || config.maxFinished > 4096 ||
+        config.maxActive < 1 || config.maxActive > 65536 ||
+        config.maxFields < 0 || config.maxFields > 64 {
+        return Err(TraceError.InvalidConfig);
+    }
+    return Ok(new Tracer { _state: share(new _TracerState {
+        minLevel: config.minLevel,
+        maxFinished: config.maxFinished,
+        maxActive: config.maxActive,
+        maxFields: config.maxFields,
+        nextId: u64(1),
+        active: 0,
+        closedCount: u64(0),
+        droppedSpans: u64(0),
+        finished: [],
+        nextFinished: 0
+    }) });
+}
+
+export fn Tracer.makeDefault(): Result<Self, TraceError> => Tracer.make(new TraceConfig {});
+
+export fn Tracer.enabled(self: &Self, level: Level): bool =>
+    _rank(level) <= _rank(read(self._state, value => value.minLevel));
+
+export fn Tracer.minLevel(self: &Self): Level => read(self._state, value => value.minLevel);
+export fn Tracer.activeSpans(self: &Self): int => read(self._state, value => value.active);
+export fn Tracer.closedSpans(self: &Self): u64 => read(self._state, value => value.closedCount);
+export fn Tracer.droppedSpans(self: &Self): u64 => read(self._state, value => value.droppedSpans);
+export fn Tracer.retainedSpans(self: &Self): int => read(self._state, value => value.finished.length);
+
+struct _StartRequest {
+    name: string;
+    parentId: u64 | null;
+    level: Level;
+    fields: Field[];
+}
+
+// Validated span creation. Names and fields are bounded; a disabled level
+// returns an allocation-free no-op Span instead of an error.
+export fn Tracer.start(self: &Self, name: &string, level: Level, fields: Field[]): Result<Span, TraceError> {
+    if !_validName(name) { return Err(TraceError.InvalidName); }
+    const maxFields = read(self._state, value => value.maxFields);
+    if fields.length > maxFields { return Err(TraceError.TooManyFields); }
+    let index = 0;
+    while index < fields.length {
+        if !_validField(&fields[index]) { return Err(TraceError.InvalidField); }
+        index += 1;
+    }
+    if !self.enabled(level) { return Ok(Span.disabled()); }
+    const parent = currentSpanId();
+    const tracer = clone(self._state);
+    const created = writeWithMove(self._state, new _StartRequest {
+        name: clone(name),
+        parentId: parent,
+        level: level,
+        fields: fields
+    }, (state: &mut _TracerState, request: &move _StartRequest): Span | null => {
+        if state.active >= state.maxActive { return null; }
+        const id = state.nextId;
+        if id == u64(18446744073709551615) { return null; }
+        state.nextId += u64(1);
+        state.active += 1;
+        return new Span { _state: share(new _SpanState {
+            tracer: clone(tracer),
+            id: id,
+            parentId: clone<u64 | null>(request.parentId),
+            name: clone(request.name),
+            level: request.level,
+            fields: clone(request.fields),
+            maxFields: state.maxFields,
+            droppedFields: 0,
+            startedNanos: monotonicNanos(),
+            endedNanos: 0,
+            closed: false
+        }) };
+    });
+    match created {
+        span: Span => { return Ok(span); },
+        null => { return Err(TraceError.TooManyActiveSpans); }
+    }
+}
+
+export fn Tracer.span(self: &Self, name: &string): Span => self.spanAt(name, Level.Info);
+export fn Tracer.spanAt(self: &Self, name: &string, level: Level): Span {
+    // Keep the disabled path free of the empty array temporary that start()
+    // would need; Debug/Trace calls below the threshold must allocate nothing.
+    if !_validName(name) || !self.enabled(level) { return Span.disabled(); }
+    return match self.start(name, level, []) {
+        Ok(value) => value,
+        Err(_) => Span.disabled()
+    };
+}
+export fn Tracer.spanWith(self: &Self, name: &string, level: Level, fields: Field[]): Span {
+    return match self.start(name, level, fields) {
+        Ok(value) => value,
+        Err(_) => Span.disabled()
+    };
+}
+
+// Retained records in chronological order. Retention is bounded by maxFinished;
+// older records are replaced once the ring is full.
+export fn Tracer.records(self: &Self): SpanRecord[] {
+    return read(self._state, state => {
+        let result: SpanRecord[] = [];
+        if state.finished.length == 0 { return result; }
+        if state.finished.length < state.maxFinished {
+            let index = 0;
+            while index < state.finished.length {
+                result.push(clone(state.finished[index]));
+                index += 1;
+            }
+            return result;
+        }
+        let index = state.nextFinished;
+        let count = 0;
+        while count < state.finished.length {
+            result.push(clone(state.finished[index]));
+            index = (index + 1) % state.finished.length;
+            count += 1;
+        }
+        return result;
+    });
+}
+
+export fn Tracer.lastRecord(self: &Self): SpanRecord | null {
+    return read(self._state, state => {
+        if state.finished.length == 0 { return null; }
+        if state.finished.length < state.maxFinished {
+            return clone(state.finished[state.finished.length - 1]);
+        }
+        const index = (state.nextFinished + state.finished.length - 1) % state.finished.length;
+        return clone(state.finished[index]);
+    });
+}
+
+export fn currentSpan(): Span | null {
+    return match _spanContext().get() {
+        value: _SpanContext => {
+            if value.span.isEnabled() { return clone(value.span); }
+            return null;
+        },
+        null => null
+    };
+}
+
+export fn currentSpanId(): u64 | null {
+    return match currentSpan() {
+        span: Span => span.id(),
+        null => null
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Bounded metrics
+// ---------------------------------------------------------------------------
+
+export enum MetricError {
+    InvalidConfig,
+    InvalidName,
+    InvalidLabel,
+    DuplicateLabel,
+    TooManyLabels,
+    TooManySeries,
+    InvalidObservation,
+    Overflow
+}
+
+export struct MetricConfig {
+    maxSeries: int = 256;
+    maxLabels: int = 8;
+}
+
+export struct Label { key: string; value: FieldValue; }
+
+export fn Label.text(key: string, value: string): Label =>
+    new Label { key: key, value: FieldValue.Text(value) };
+export fn Label.integer(key: string, value: i64): Label =>
+    new Label { key: key, value: FieldValue.Integer(value) };
+export fn Label.unsigned(key: string, value: u64): Label =>
+    new Label { key: key, value: FieldValue.Unsigned(value) };
+export fn Label.float(key: string, value: float): Label =>
+    new Label { key: key, value: FieldValue.Float(value) };
+export fn Label.boolean(key: string, value: bool): Label =>
+    new Label { key: key, value: FieldValue.Bool(value) };
+
+fn _sameValue(left: &FieldValue, right: &FieldValue): bool {
+    return match &left {
+        FieldValue.Bool(a) => match &right { FieldValue.Bool(b) => a == b, _ => false },
+        FieldValue.Integer(a) => match &right { FieldValue.Integer(b) => a == b, _ => false },
+        FieldValue.Unsigned(a) => match &right { FieldValue.Unsigned(b) => a == b, _ => false },
+        FieldValue.Float(a) => match &right { FieldValue.Float(b) => a == b, _ => false },
+        FieldValue.Text(a) => match &right { FieldValue.Text(b) => a == b, _ => false }
+    };
+}
+
+fn _sameLabels(left: &Label[], right: &Label[]): bool {
+    if left.length != right.length { return false; }
+    let i = 0;
+    while i < left.length {
+        let found = false;
+        let j = 0;
+        while j < right.length {
+            if left[i].key == right[j].key && _sameValue(&left[i].value, &right[j].value) {
+                found = true;
+                break;
+            }
+            j += 1;
+        }
+        if !found { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn _validateLabels(labels: &Label[], maxLabels: int): MetricError | null {
+    if labels.length > maxLabels { return MetricError.TooManyLabels; }
+    let i = 0;
+    while i < labels.length {
+        if !_validName(&labels[i].key) { return MetricError.InvalidLabel; }
+        match &labels[i].value {
+            FieldValue.Text(value) => { if value.length > _MAX_TEXT_UNITS { return MetricError.InvalidLabel; } },
+            FieldValue.Float(value) => { if !_finite(value) { return MetricError.InvalidLabel; } },
+            _ => {}
+        }
+        let j = i + 1;
+        while j < labels.length {
+            if labels[i].key == labels[j].key { return MetricError.DuplicateLabel; }
+            j += 1;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+struct _CounterSeries { id: u64; name: string; labels: Label[]; value: u64; }
+struct _HistogramSeries {
+    id: u64;
+    name: string;
+    labels: Label[];
+    count: u64;
+    sum: float;
+    minimum: float;
+    maximum: float;
+}
+struct _MetricsState {
+    maxSeries: int;
+    maxLabels: int;
+    nextId: u64;
+    counters: Shared<_CounterSeries>[];
+    histograms: Shared<_HistogramSeries>[];
+    droppedSeries: u64;
+}
+
+export struct Counter { private _series: Shared<_CounterSeries>; }
+export struct CounterSnapshot { id: u64; name: string; labels: Label[]; value: u64; }
+
+export fn Counter.id(self: &Self): u64 => read(self._series, value => value.id);
+export fn Counter.name(self: &Self): string => read(self._series, value => clone(value.name));
+export fn Counter.labels(self: &Self): Label[] => read(self._series, value => clone(value.labels));
+export fn Counter.value(self: &Self): u64 => read(self._series, value => value.value);
+export fn Counter.snapshot(self: &Self): CounterSnapshot =>
+    read(self._series, value => new CounterSnapshot {
+        id: value.id,
+        name: clone(value.name),
+        labels: clone(value.labels),
+        value: value.value
+    });
+// Add saturates at u64 max instead of wrapping or aborting a metric path. The
+// delta travels as writeWith context, so the callback environment captures
+// nothing and a steady-state increment allocates no memory.
+export fn Counter.add(self: &Self, delta: u64): u64 {
+    return writeWith(self._series, delta, (value: &mut _CounterSeries, delta: &u64): u64 => {
+        if delta > u64(18446744073709551615) - value.value {
+            value.value = u64(18446744073709551615);
+        } else {
+            value.value += delta;
+        }
+        return value.value;
+    });
+}
+export fn Counter.increment(self: &Self): u64 => self.add(u64(1));
+
+export struct Histogram { private _series: Shared<_HistogramSeries>; }
+export struct HistogramSnapshot {
+    id: u64;
+    name: string;
+    labels: Label[];
+    count: u64;
+    sum: float;
+    minimum: float;
+    maximum: float;
+}
+export fn Histogram.id(self: &Self): u64 => read(self._series, value => value.id);
+export fn Histogram.name(self: &Self): string => read(self._series, value => clone(value.name));
+export fn Histogram.labels(self: &Self): Label[] => read(self._series, value => clone(value.labels));
+export fn Histogram.count(self: &Self): u64 => read(self._series, value => value.count);
+export fn Histogram.sum(self: &Self): float => read(self._series, value => value.sum);
+export fn Histogram.minimum(self: &Self): float => read(self._series, value => value.minimum);
+export fn Histogram.maximum(self: &Self): float => read(self._series, value => value.maximum);
+export fn Histogram.mean(self: &Self): float {
+    return read(self._series, value => {
+        if value.count == u64(0) { return float(0.0); }
+        return value.sum / float(value.count);
+    });
+}
+export fn Histogram.snapshot(self: &Self): HistogramSnapshot =>
+    read(self._series, value => new HistogramSnapshot {
+        id: value.id,
+        name: clone(value.name),
+        labels: clone(value.labels),
+        count: value.count,
+        sum: value.sum,
+        minimum: value.minimum,
+        maximum: value.maximum
+    });
+
+fn _finite(value: float): bool {
+    if value != value { return false; }
+    return value - value == float(0.0);
+}
+
+// Fixed-size statistics only: count, sum, minimum and maximum. Observations
+// never append per-sample storage.
+export fn Histogram.observe(self: &Self, value: float): Result<null, MetricError> {
+    if !_finite(value) { return Err(MetricError.InvalidObservation); }
+    return writeWith(self._series, value, (state: &mut _HistogramSeries, value: &float): Result<null, MetricError> => {
+        if state.count == u64(18446744073709551615) { return Err(MetricError.Overflow); }
+        const next = state.sum + value;
+        if !_finite(next) { return Err(MetricError.Overflow); }
+        state.count += u64(1);
+        state.sum = next;
+        if state.count == u64(1) {
+            state.minimum = value;
+            state.maximum = value;
+        } else {
+            if value < state.minimum { state.minimum = value; }
+            if value > state.maximum { state.maximum = value; }
+        }
+        return Ok(null);
+    });
+}
+
+export struct Metrics { private _state: Shared<_MetricsState>; }
+
+export fn Metrics.make(config: MetricConfig): Result<Self, MetricError> {
+    if config.maxSeries < 1 || config.maxSeries > 4096 ||
+        config.maxLabels < 0 || config.maxLabels > 32 {
+        return Err(MetricError.InvalidConfig);
+    }
+    return Ok(new Metrics { _state: share(new _MetricsState {
+        maxSeries: config.maxSeries,
+        maxLabels: config.maxLabels,
+        nextId: u64(1),
+        counters: [],
+        histograms: [],
+        droppedSeries: u64(0)
+    }) });
+}
+
+export fn Metrics.makeDefault(): Result<Self, MetricError> => Metrics.make(new MetricConfig {});
+
+fn _counterExists(state: &_MetricsState, name: &string, labels: &Label[]): Counter | null {
+    let index = 0;
+    while index < state.counters.length {
+        const series = clone(state.counters[index]);
+        if read(series, value => value.name == name && _sameLabels(value.labels, labels)) {
+            return new Counter { _series: clone(series) };
+        }
+        index += 1;
+    }
+    return null;
+}
+
+fn _histogramExists(state: &_MetricsState, name: &string, labels: &Label[]): Histogram | null {
+    let index = 0;
+    while index < state.histograms.length {
+        const series = clone(state.histograms[index]);
+        if read(series, value => value.name == name && _sameLabels(value.labels, labels)) {
+            return new Histogram { _series: clone(series) };
+        }
+        index += 1;
+    }
+    return null;
+}
+
+struct _SeriesRequest { name: string; labels: Label[]; }
+
+// Creating a series is bounded by maxSeries. Once full, new labels are dropped
+// without allocating a series; existing handles keep working.
+export fn Metrics.counter(self: &Self, name: &string, labels: Label[]): Result<Counter, MetricError> {
+    if !_validName(name) { return Err(MetricError.InvalidName); }
+    const maxLabels = read(self._state, value => value.maxLabels);
+    match _validateLabels(&labels, maxLabels) {
+        error: MetricError => { return Err(error); },
+        null => {}
+    }
+    const existing = read(self._state, state => _counterExists(state, name, &labels));
+    match existing {
+        counter: Counter => { return Ok(counter); },
+        null => {}
+    }
+    const full = read(self._state, state => state.counters.length + state.histograms.length >= state.maxSeries);
+    if full {
+        write(self._state, state => { state.droppedSeries += u64(1); });
+        return Err(MetricError.TooManySeries);
+    }
+    const created = writeWithMove(self._state, new _SeriesRequest { name: clone(name), labels: labels },
+        (state: &mut _MetricsState, request: &move _SeriesRequest): Shared<_CounterSeries> => {
+            const id = state.nextId;
+            state.nextId += u64(1);
+            const series = share(new _CounterSeries {
+                id: id,
+                name: clone(request.name),
+                labels: clone(request.labels),
+                value: u64(0)
+            });
+            state.counters.push(clone(series));
+            return series;
+        });
+    return Ok(new Counter { _series: created });
+}
+
+export fn Metrics.histogram(self: &Self, name: &string, labels: Label[]): Result<Histogram, MetricError> {
+    if !_validName(name) { return Err(MetricError.InvalidName); }
+    const maxLabels = read(self._state, value => value.maxLabels);
+    match _validateLabels(&labels, maxLabels) {
+        error: MetricError => { return Err(error); },
+        null => {}
+    }
+    const existing = read(self._state, state => _histogramExists(state, name, &labels));
+    match existing {
+        histogram: Histogram => { return Ok(histogram); },
+        null => {}
+    }
+    const full = read(self._state, state => state.counters.length + state.histograms.length >= state.maxSeries);
+    if full {
+        write(self._state, state => { state.droppedSeries += u64(1); });
+        return Err(MetricError.TooManySeries);
+    }
+    const created = writeWithMove(self._state, new _SeriesRequest { name: clone(name), labels: labels },
+        (state: &mut _MetricsState, request: &move _SeriesRequest): Shared<_HistogramSeries> => {
+            const id = state.nextId;
+            state.nextId += u64(1);
+            const series = share(new _HistogramSeries {
+                id: id,
+                name: clone(request.name),
+                labels: clone(request.labels),
+                count: u64(0),
+                sum: float(0.0),
+                minimum: float(0.0),
+                maximum: float(0.0)
+            });
+            state.histograms.push(clone(series));
+            return series;
+        });
+    return Ok(new Histogram { _series: created });
+}
+
+export fn Metrics.seriesCount(self: &Self): int =>
+    read(self._state, state => state.counters.length + state.histograms.length);
+export fn Metrics.droppedSeries(self: &Self): u64 => read(self._state, state => state.droppedSeries);
+export fn Metrics.counterCount(self: &Self): int => read(self._state, state => state.counters.length);
+export fn Metrics.histogramCount(self: &Self): int => read(self._state, state => state.histograms.length);
+
+export fn Metrics.counters(self: &Self): CounterSnapshot[] {
+    return read(self._state, state => {
+        let result: CounterSnapshot[] = [];
+        let index = 0;
+        while index < state.counters.length {
+            const series = clone(state.counters[index]);
+            result.push(read(series, value => new CounterSnapshot {
+                id: value.id,
+                name: clone(value.name),
+                labels: clone(value.labels),
+                value: value.value
+            }));
+            index += 1;
+        }
+        return result;
+    });
+}
+
+export fn Metrics.histograms(self: &Self): HistogramSnapshot[] {
+    return read(self._state, state => {
+        let result: HistogramSnapshot[] = [];
+        let index = 0;
+        while index < state.histograms.length {
+            const series = clone(state.histograms[index]);
+            result.push(read(series, value => new HistogramSnapshot {
+                id: value.id,
+                name: clone(value.name),
+                labels: clone(value.labels),
+                count: value.count,
+                sum: value.sum,
+                minimum: value.minimum,
+                maximum: value.maximum
+            }));
+            index += 1;
+        }
+        return result;
+    });
+}

@@ -1,0 +1,434 @@
+// Persisted background-job descriptors and a bounded scheduler. OS adapters
+// own registration, wake-up and execution; this module never turns a timer or
+// an accepted descriptor into a claim that the OS ran the job.
+import {clone, share, read, write} from "std/memory";
+import {Json, JsonEntry, parse, stringify} from "std/json";
+import {codeUnitAt, toString} from "std/text";
+
+export const MAX_BACKGROUND_JOBS: int = 256;
+export const MIN_BACKGROUND_INTERVAL_SECONDS: int = 60;
+export const MAX_BACKGROUND_PAYLOAD: int = 65536;
+
+export enum BackgroundJobState {Pending, Running, Completed, Failed, Cancelled, Expired}
+export enum BackgroundNetwork {Any, Connected, Unmetered}
+export enum BackgroundPower {Any, Charging, BatteryNotLow}
+export enum BackgroundPriority {Utility, Background, UserInitiated}
+export enum BackgroundPlatform {Macos, Windows, Linux, Ios, Android}
+export struct BackgroundConstraints {
+    network: BackgroundNetwork;
+    power: BackgroundPower;
+    deviceIdle: bool;
+}
+export struct BackgroundConditions {
+    networkAvailable: bool;
+    unmetered: bool;
+    charging: bool;
+    batteryNotLow: bool;
+    deviceIdle: bool;
+}
+export struct BackgroundJob {
+    identifier: string;
+    kind: string;
+    payload: string;
+    intervalSeconds: int;
+    deadlineMillis: i64 | null;
+    constraints: BackgroundConstraints;
+    priority: BackgroundPriority;
+    maxAttempts: int;
+    attempts: int;
+    state: BackgroundJobState;
+    nextRunMillis: i64;
+    lastError: string | null;
+}
+export struct BackgroundRunBatch {
+    jobs: BackgroundJob[];
+    skipped: int;
+}
+export struct BackgroundPlatformSupport {
+    platform: BackgroundPlatform;
+    persisted: bool;
+    execution: bool;
+    networkConstraints: bool;
+    powerConstraints: bool;
+    expiration: bool;
+    reason: string;
+}
+
+fn _unit(value: &string, index: int): int => match codeUnitAt(value, index) {
+    Ok(unit) => int(unit), Err(_) => -1,
+};
+fn _simple(value: &string, maximum: int): bool {
+    if value.length < 1 || value.length > maximum { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        const allowed = unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 || unit == 45 || unit == 46 || unit == 95 || unit == 58;
+        if !allowed { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn _text(value: &string, maximum: int): bool {
+    if value.length > maximum { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        if unit == 0 || unit < 32 && unit != 9 && unit != 10 && unit != 13 || unit == 127 { return false; }
+        index += 1;
+    }
+    return true;
+}
+export fn validateBackgroundJob(value: &BackgroundJob, nowMillis: i64): Result<null, string> {
+    if !_simple(value.identifier, 128) { return Err("background job ID must be a bounded simple identifier"); }
+    if !_simple(value.kind, 128) { return Err("background job kind must be a bounded simple identifier"); }
+    if value.payload.length > MAX_BACKGROUND_PAYLOAD || !_text(value.payload, MAX_BACKGROUND_PAYLOAD) { return Err("background job payload exceeds its bound"); }
+    if value.intervalSeconds != 0 && (value.intervalSeconds < MIN_BACKGROUND_INTERVAL_SECONDS || value.intervalSeconds > 2592000) { return Err("background interval must be0 or60..2592000 seconds"); }
+    if value.maxAttempts < 1 || value.maxAttempts > 16 { return Err("background attempts must be in1..16"); }
+    if value.attempts < 0 || value.attempts > value.maxAttempts { return Err("background attempt count is inconsistent"); }
+    if value.nextRunMillis < i64(0) { return Err("background next-run time must be nonnegative"); }
+    match value.deadlineMillis {
+        deadline: i64 => {
+            if deadline <= nowMillis { return Err("background job has already expired"); }
+            if deadline < value.nextRunMillis { return Err("background deadline precedes its next run"); }
+        }, null => {}
+    }
+    match value.lastError {
+        text: string => {
+            if text.length > 1024 || !_text(text, 1024) { return Err("background last error exceeds its bound"); }
+        }, null => {}
+    }
+    return Ok(null);
+}
+export fn backgroundEligible(value: &BackgroundJob, conditions: &BackgroundConditions, nowMillis: i64): bool {
+    if value.state != BackgroundJobState.Pending { return false; }
+    if value.nextRunMillis > nowMillis { return false; }
+    match value.deadlineMillis {
+        deadline: i64 => {
+            if deadline <= nowMillis { return false; }
+        }, null => {}
+    }
+    match value.constraints.network {
+        BackgroundNetwork.Any => {}, BackgroundNetwork.Connected => {
+            if !conditions.networkAvailable { return false; }
+        }, BackgroundNetwork.Unmetered => {
+            if !conditions.networkAvailable || !conditions.unmetered { return false; }
+        },
+    }
+    match value.constraints.power {
+        BackgroundPower.Any => {}, BackgroundPower.Charging => {
+            if !conditions.charging { return false; }
+        }, BackgroundPower.BatteryNotLow => {
+            if !conditions.batteryNotLow { return false; }
+        },
+    }
+    if value.constraints.deviceIdle && !conditions.deviceIdle { return false; }
+    return true;
+}
+export fn backgroundPlatformSupport(platform: BackgroundPlatform): BackgroundPlatformSupport => new BackgroundPlatformSupport {
+    platform: platform,
+    persisted: true,
+    execution: false,
+    networkConstraints: platform == BackgroundPlatform.Windows || platform == BackgroundPlatform.Linux,
+    powerConstraints: platform == BackgroundPlatform.Windows || platform == BackgroundPlatform.Linux,
+    expiration: true,
+    reason: match platform {
+        BackgroundPlatform.Macos => "persisted descriptors exist; NSBackgroundActivityScheduler/BGTaskScheduler registration is not implemented",
+        BackgroundPlatform.Windows => "persisted descriptors exist; Windows task/background registration is not implemented",
+        BackgroundPlatform.Linux => "persisted descriptors exist; systemd/portal scheduling is not implemented",
+        BackgroundPlatform.Ios => "persisted descriptors exist; BGTaskScheduler registration and device execution are outstanding",
+        BackgroundPlatform.Android => "persisted descriptors exist; WorkManager/JobScheduler registration is outstanding",
+    },
+};
+
+fn _constraintJson(value: &BackgroundConstraints): Json => Json.Object([
+    new JsonEntry {key: "network", value: Json.String(match value.network {BackgroundNetwork.Any => "any", BackgroundNetwork.Connected => "connected", BackgroundNetwork.Unmetered => "unmetered"})},
+    new JsonEntry {key: "power", value: Json.String(match value.power {BackgroundPower.Any => "any", BackgroundPower.Charging => "charging", BackgroundPower.BatteryNotLow => "batteryNotLow"})},
+    new JsonEntry {key: "deviceIdle", value: Json.Boolean(value.deviceIdle)}
+]);
+fn _stateName(value: BackgroundJobState): string => match value {
+    BackgroundJobState.Pending => "pending", BackgroundJobState.Running => "running", BackgroundJobState.Completed => "completed",
+    BackgroundJobState.Failed => "failed", BackgroundJobState.Cancelled => "cancelled", BackgroundJobState.Expired => "expired",
+};
+export fn backgroundJobJson(value: &BackgroundJob, nowMillis: i64): Result<string, string> {
+    validateBackgroundJob(value, nowMillis)?;
+    const document = Json.Object([
+        new JsonEntry {key: "identifier", value: Json.String(clone(value.identifier))},
+        new JsonEntry {key: "kind", value: Json.String(clone(value.kind))},
+        new JsonEntry {key: "payload", value: Json.String(clone(value.payload))},
+        new JsonEntry {key: "intervalSeconds", value: Json.Number(toString(value.intervalSeconds))},
+        new JsonEntry {key: "deadlineMillis", value: match value.deadlineMillis {deadline: i64 => Json.Number(toString(deadline)), null => Json.Null}},
+        new JsonEntry {key: "constraints", value: _constraintJson(&value.constraints)},
+        new JsonEntry {key: "priority", value: Json.String(match value.priority {BackgroundPriority.Utility => "utility", BackgroundPriority.Background => "background", BackgroundPriority.UserInitiated => "userInitiated"})},
+        new JsonEntry {key: "maxAttempts", value: Json.Number(toString(value.maxAttempts))},
+        new JsonEntry {key: "attempts", value: Json.Number(toString(value.attempts))},
+        new JsonEntry {key: "state", value: Json.String(_stateName(value.state))},
+        new JsonEntry {key: "nextRunMillis", value: Json.Number(toString(value.nextRunMillis))},
+        new JsonEntry {key: "lastError", value: match value.lastError {text: string => Json.String(clone(text)), null => Json.Null}}
+    ]);
+    const output = stringify(&document)?;
+    if output.length > 131072 { return Err("background job JSON exceeds128KiB"); }
+    return Ok(output);
+}
+fn _field(value: &Json, key: &string): Result<Json, string> {
+    match value.get(key) {
+        field: Json => {return Ok(field);}, null => {return Err("background job is missing field " + key);}
+    }
+}
+fn _textField(value: &Json, key: &string): Result<string, string> {
+    match _field(value, key)? {
+        Json.String(text) => {return Ok(text);}, _ => {return Err("background job field " + key + " must be text");}
+    }
+}
+fn _intField(value: &Json, key: &string): Result<int, string> {
+    const field = _field(value, key)?;
+    return field.asInt();
+}
+fn _optionalIntField(value: &Json, key: &string): Result<i64 | null, string> {
+    match _field(value, key)? {
+        Json.Null => {return Ok(null);}, field: Json => {return Ok(i64(field.asInt()?));}
+    }
+}
+fn _state(value: &string): Result<BackgroundJobState, string> {
+    if value == "pending" { return Ok(BackgroundJobState.Pending); }
+    if value == "running" { return Ok(BackgroundJobState.Running); }
+    if value == "completed" { return Ok(BackgroundJobState.Completed); }
+    if value == "failed" { return Ok(BackgroundJobState.Failed); }
+    if value == "cancelled" { return Ok(BackgroundJobState.Cancelled); }
+    if value == "expired" { return Ok(BackgroundJobState.Expired); }
+    return Err("unknown background job state");
+}
+fn _priority(value: &string): Result<BackgroundPriority, string> {
+    if value == "utility" { return Ok(BackgroundPriority.Utility); }
+    if value == "background" { return Ok(BackgroundPriority.Background); }
+    if value == "userInitiated" { return Ok(BackgroundPriority.UserInitiated); }
+    return Err("unknown background priority");
+}
+fn _constraints(value: &Json): Result<BackgroundConstraints, string> {
+    const network = _textField(value, "network")?;
+    const power = _textField(value, "power")?;
+    const idle = match _field(value, "deviceIdle")? {Json.Boolean(flag) => flag, _ => {return Err("background deviceIdle must be boolean");}};
+    let networkValue = BackgroundNetwork.Any;
+    if network == "connected" { networkValue = BackgroundNetwork.Connected; }
+    else if network == "unmetered" { networkValue = BackgroundNetwork.Unmetered; }
+    else if network != "any" { return Err("unknown background network constraint"); }
+    let powerValue = BackgroundPower.Any;
+    if power == "charging" { powerValue = BackgroundPower.Charging; }
+    else if power == "batteryNotLow" { powerValue = BackgroundPower.BatteryNotLow; }
+    else if power != "any" { return Err("unknown background power constraint"); }
+    return Ok(new BackgroundConstraints {network: networkValue, power: powerValue, deviceIdle: idle});
+}
+export fn parseBackgroundJob(text: &string, nowMillis: i64): Result<BackgroundJob, string> {
+    if text.length == 0 || text.length > 131072 { return Err("background job JSON exceeds128KiB"); }
+    const root = parse(text)?;
+    const constraintValue = _field(&root, "constraints")?;
+    const job = new BackgroundJob {
+        identifier: _textField(&root, "identifier")?, kind: _textField(&root, "kind")?, payload: _textField(&root, "payload")?,
+        intervalSeconds: _intField(&root, "intervalSeconds")?, deadlineMillis: _optionalIntField(&root, "deadlineMillis")?,
+        constraints: _constraints(&constraintValue)?, priority: _priority(_textField(&root, "priority")?)?,
+        maxAttempts: _intField(&root, "maxAttempts")?, attempts: _intField(&root, "attempts")?,
+        state: _state(_textField(&root, "state")?)?, nextRunMillis: i64(_intField(&root, "nextRunMillis")?),
+        lastError: match _field(&root, "lastError")? {Json.String(text) => text, Json.Null => null, _ => {return Err("background lastError must be text or null");}}
+    };
+    validateBackgroundJob(&job, nowMillis)?;
+    return Ok(job);
+}
+
+struct BackgroundState {
+    jobs: BackgroundJob[];
+    generation: u64;
+}
+export struct BackgroundScheduler {
+    private _state: Shared<BackgroundState>;
+}
+fn _jobIndex(values: &BackgroundJob[], identifier: &string): int {
+    let index = 0;
+    while index < values.length {
+        if values[index].identifier == identifier { return index; }
+        index += 1;
+    }
+    return -1;
+}
+export fn backgroundScheduler(initial: BackgroundJob[], nowMillis: i64): Result<BackgroundScheduler, string> {
+    if initial.length > MAX_BACKGROUND_JOBS { return Err("background job set exceeds256 entries"); }
+    let copied = clone(initial);
+    let index = 0;
+    while index < copied.length {
+        validateBackgroundJob(&copied[index], nowMillis)?;
+        let other = index + 1;
+        while other < copied.length {
+            if copied[other].identifier == copied[index].identifier { return Err("background job set contains duplicate IDs"); }
+            other += 1;
+        }
+        index += 1;
+    }
+    return Ok(new BackgroundScheduler {_state: share(new BackgroundState {jobs: copied, generation: u64(1)})});
+}
+export fn BackgroundScheduler.jobs(self: &Self): BackgroundJob[] => read(self._state, state => clone(state.jobs));
+export fn BackgroundScheduler.add(self: &Self, value: &BackgroundJob, nowMillis: i64): Result<bool, string> {
+    validateBackgroundJob(value, nowMillis)?;
+    return write(self._state, state => {
+        if state.jobs.length >= MAX_BACKGROUND_JOBS { return Err("background scheduler is full"); }
+        const existing = _jobIndex(state.jobs, value.identifier);
+        if existing >= 0 {
+            if state.jobs[existing].state == BackgroundJobState.Running { return Err("background job is already running"); }
+            state.jobs[existing] = clone(value);
+        } else {
+            state.jobs.push(clone(value));
+        }
+        return Ok(true);
+    });
+}
+export fn BackgroundScheduler.pendingCount(self: &Self): int {
+    return read(self._state, state => {
+        let count = 0;
+        let index = 0;
+        while index < state.jobs.length {
+            if state.jobs[index].state == BackgroundJobState.Pending || state.jobs[index].state == BackgroundJobState.Running { count += 1; }
+            index += 1;
+        }
+        return count;
+    });
+}
+fn _expire(state: &mut BackgroundState, nowMillis: i64): int {
+    let expired = 0;
+    let index = 0;
+    while index < state.jobs.length {
+        if state.jobs[index].state == BackgroundJobState.Pending || state.jobs[index].state == BackgroundJobState.Running {
+            match state.jobs[index].deadlineMillis {
+                deadline: i64 => {
+                    if deadline <= nowMillis {
+                        state.jobs[index].state = BackgroundJobState.Expired;
+                        state.jobs[index].lastError = "background job deadline elapsed";
+                        expired += 1;
+                    }
+                }, null => {}
+            }
+        }
+        index += 1;
+    }
+    return expired;
+}
+// Atomic dispatch marks selected jobs Running and returns owned copies. The OS
+// adapter then calls complete or failed exactly once for each selected job.
+export fn BackgroundScheduler.dispatch(self: &Self, conditions: &BackgroundConditions, nowMillis: i64, maximum: int): Result<BackgroundRunBatch, string> {
+    if maximum < 1 || maximum > 16 { return Err("background dispatch maximum must be in1..16"); }
+    return write(self._state, state => {
+        _expire(state, nowMillis);
+        let selected: BackgroundJob[] = [];
+        let skipped = 0;
+        let index = 0;
+        while index < state.jobs.length && selected.length < maximum {
+            if backgroundEligible(&state.jobs[index], conditions, nowMillis) {
+                state.jobs[index].state = BackgroundJobState.Running;
+                selected.push(clone(state.jobs[index]));
+            } else if state.jobs[index].state == BackgroundJobState.Pending {
+                skipped += 1;
+            }
+            index += 1;
+        }
+        return Ok(new BackgroundRunBatch {jobs: selected, skipped: skipped});
+    });
+}
+export fn BackgroundScheduler.complete(self: &Self, identifier: &string, nowMillis: i64): Result<bool, string> {
+    if !_simple(identifier, 128) { return Err("background job ID is invalid"); }
+    return write(self._state, state => {
+        const index = _jobIndex(state.jobs, identifier);
+        if index < 0 { return Ok(false); }
+        if state.jobs[index].state != BackgroundJobState.Running { return Err("background job is not running"); }
+        if state.jobs[index].intervalSeconds > 0 {
+            state.jobs[index].state = BackgroundJobState.Pending;
+            state.jobs[index].nextRunMillis = nowMillis + i64(state.jobs[index].intervalSeconds) * i64(1000);
+            state.jobs[index].lastError = null;
+        } else {
+            state.jobs[index].state = BackgroundJobState.Completed;
+            state.jobs[index].nextRunMillis = nowMillis;
+        }
+        return Ok(true);
+    });
+}
+export fn BackgroundScheduler.failed(self: &Self, identifier: &string, message: &string, nowMillis: i64): Result<bool, string> {
+    if !_simple(identifier, 128) { return Err("background job ID is invalid"); }
+    if message.length < 1 || message.length > 1024 || !_text(message, 1024) { return Err("background failure message is invalid"); }
+    return write(self._state, state => {
+        const index = _jobIndex(state.jobs, identifier);
+        if index < 0 { return Ok(false); }
+        if state.jobs[index].state != BackgroundJobState.Running { return Err("background job is not running"); }
+        let attempts = state.jobs[index].attempts + 1;
+        state.jobs[index].attempts = attempts;
+        state.jobs[index].lastError = clone(message);
+        if attempts >= state.jobs[index].maxAttempts {
+            state.jobs[index].state = BackgroundJobState.Failed;
+        } else {
+            let delay = i64(60) * i64(attempts);
+            if delay > i64(3600) { delay = i64(3600); }
+            state.jobs[index].state = BackgroundJobState.Pending;
+            state.jobs[index].nextRunMillis = nowMillis + delay * i64(1000);
+        }
+        return Ok(true);
+    });
+}
+export fn BackgroundScheduler.cancel(self: &Self, identifier: &string): Result<bool, string> {
+    if !_simple(identifier, 128) { return Err("background job ID is invalid"); }
+    return write(self._state, state => {
+        const index = _jobIndex(state.jobs, identifier);
+        if index < 0 { return Ok(false); }
+        if state.jobs[index].state == BackgroundJobState.Completed || state.jobs[index].state == BackgroundJobState.Cancelled || state.jobs[index].state == BackgroundJobState.Expired {
+            return Ok(false);
+        }
+        state.jobs[index].state = BackgroundJobState.Cancelled;
+        state.jobs[index].lastError = null;
+        return Ok(true);
+    });
+}
+export fn BackgroundScheduler.expire(self: &Self, nowMillis: i64): int {
+    return write(self._state, state => _expire(state, nowMillis));
+}
+// Restart recovery preserves terminal jobs, turns Running back into Pending and
+// keeps the original next-run/deadline unless it already passed. No polling
+// loop is started here; the host owns the OS wake-up source.
+export fn BackgroundScheduler.restore(self: &Self, persisted: BackgroundJob[], nowMillis: i64): Result<int, string> {
+    if persisted.length > MAX_BACKGROUND_JOBS { return Err("background restore exceeds256 entries"); }
+    return write(self._state, state => {
+        let restored = 0;
+        let index = 0;
+        while index < persisted.length {
+            const value = &persisted[index];
+            validateBackgroundJob(value, i64(0))?;
+            let next = clone<BackgroundJob>(value);
+            if next.state == BackgroundJobState.Running { next.state = BackgroundJobState.Pending; }
+            if next.state == BackgroundJobState.Pending && next.nextRunMillis < nowMillis { next.nextRunMillis = nowMillis; }
+            const existing = _jobIndex(state.jobs, next.identifier);
+            if existing >= 0 { state.jobs[existing] = next; } else { state.jobs.push(clone(next)); }
+            restored += 1;
+            index += 1;
+        }
+        return Ok(restored);
+    });
+}
+export struct BackgroundBackend {
+    schedule: fn(&BackgroundJob): Result<null, string>;
+    cancel: fn(&string): Result<bool, string>;
+}
+export struct BackgroundService {
+    private _scheduler: BackgroundScheduler;
+    private _backend: BackgroundBackend;
+}
+export fn backgroundService(scheduler: BackgroundScheduler, backend: BackgroundBackend): BackgroundService => new BackgroundService {
+    _scheduler: scheduler, _backend: backend
+};
+export fn BackgroundService.schedule(self: &Self, job: &BackgroundJob, nowMillis: i64): Result<null, string> {
+    validateBackgroundJob(job, nowMillis)?;
+    self._backend.schedule(job)?;
+    match self._scheduler.add(job, nowMillis) {
+        Ok(_) => {return Ok(null);}, Err(error) => {
+            self._backend.cancel(job.identifier);
+            return Err(error);
+        }
+    }
+}
+export fn BackgroundService.cancel(self: &Self, identifier: &string): Result<bool, string> {
+    const cancelled = self._backend.cancel(identifier)?;
+    if cancelled { self._scheduler.cancel(identifier)?; }
+    return Ok(cancelled);
+}
+export fn BackgroundService.scheduler(self: &Self): BackgroundScheduler => clone(self._scheduler);

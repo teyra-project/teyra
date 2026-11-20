@@ -1,0 +1,201 @@
+// Node.js engine adapter for Veyra.
+//
+// Embedded mode calls libnode's node::Start in-process through a typed pointer
+// call. It is one-shot per process: the first call owns Node's process-global
+// state. Isolated mode spawns the node executable, allowing repeated runs and
+// crash isolation. Both modes use the same bounded result contract:
+//
+//   globalThis.__veyraResult = value;
+//
+// The runner appends a footer that writes {version, modules, result} as JSON to
+// process.argv[2]. A script that calls process.exit() is outside the embedded
+// contract because it terminates the host.
+import {Pointer,fromAddress,nullPointer,utf8,free,readUtf8} from "std/ffi";
+import {share,read,write,clone} from "std/memory";
+import {allocate,release,storeU64} from "std/raw";
+import {readText,writeText,removeFile} from "std/fs";
+import {output,ProcessResult} from "std/process";
+import {Json,parse,stringify} from "std/json";
+import {monotonicNanos} from "std/time";
+import {TextBuilder,toString} from "std/text";
+
+export struct NodeOptions {
+    libraryPath:string;
+    workRoot:string;
+    nodeExecutable:string;
+    permissionModel:bool;
+}
+
+export struct NodeResult {
+    status:int;
+    version:string;
+    modules:string;
+    result:Json;
+    stdout:string;
+    stderr:string;
+}
+
+const _NODE_MODULE_VERSION = "147";
+const _MAX_SOURCE = 4194304;
+const _embeddedUsed: Shared<bool> = share(false);
+
+import native fn _startNode(address:Pointer,argc:int,argv:Pointer):int from "pointer";
+
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+    import native fn _dlopen(path:Pointer,flags:int):Pointer from "c" as "dlopen";
+    import native fn _dlsym(handle:Pointer,name:Pointer):Pointer from "c" as "dlsym";
+    import native fn _dlclose(handle:Pointer):int from "c" as "dlclose";
+
+    fn _symbol(handle:&Pointer,name:&string):Result<Pointer,string>{
+        const encoded=utf8(name)?;
+        const address=encoded.address();
+        defer { unsafe free(unsafe fromAddress(address)); }
+        const value=unsafe _dlsym(unsafe fromAddress(handle.address()),unsafe fromAddress(address));
+        if value.isNull(){return Err("Node symbol is unavailable: "+name);}
+        return Ok(value);
+    }
+
+    fn _validOptions(options:&NodeOptions):Result<null,string>{
+        if options.libraryPath.length==0||options.libraryPath.length>4096||options.libraryPath.indexOf("\"")>=0{
+            return Err("invalid Node library path");
+        }
+        if !options.libraryPath.startsWith("/"){return Err("Node library path must be absolute");}
+        if options.workRoot.length==0||options.workRoot.length>4096||!options.workRoot.startsWith("/")||options.workRoot.indexOf("..")>=0{
+            return Err("Node work root must be an absolute normalized path");
+        }
+        if options.nodeExecutable.length==0||options.nodeExecutable.length>4096{return Err("invalid Node executable");}
+        return Ok(null);
+    }
+
+    fn _footer():string =>
+        "import {writeFileSync as __veyraWriteFile} from 'node:fs';\n"+
+        "__veyraWriteFile(process.argv[2], JSON.stringify({version:process.versions.node,modules:process.versions.modules,result:(globalThis.__veyraResult===undefined?null:globalThis.__veyraResult)}));\n";
+
+    fn _scriptName(options:&NodeOptions,label:&string):string{
+        const stamp=toString(monotonicNanos());
+        return options.workRoot+"/veyra-"+label+"-"+stamp+".mjs";
+    }
+
+    fn _outputName(options:&NodeOptions,label:&string):string{
+        const stamp=toString(monotonicNanos());
+        return options.workRoot+"/veyra-"+label+"-"+stamp+".json";
+    }
+
+    fn _writeScript(path:&string,source:&string):Result<null,string>{
+        if source.length==0||source.length>_MAX_SOURCE{return Err("Node source must contain 1..4 Mi UTF-16 units");}
+        let text=TextBuilder.make();
+        text.append(source);
+        if !source.endsWith("\n"){text.append("\n");}
+        text.append(_footer());
+        const written=writeText(path,text.finish())?;
+        if !written{return Err("cannot write Node runner script");}
+        return Ok(null);
+    }
+
+    fn _readResult(status:int,stdout:string,stderr:string,outputPath:&string):Result<NodeResult,string>{
+        const raw=match readText(outputPath){
+            Ok(value)=>value,
+            Err(message)=>{return Err("Node runner did not publish a result (status "+status.toString()+"): "+message+" "+stderr);}
+        };
+        if raw.length==0||raw.length>4194304{return Err("Node result JSON is empty or too large");}
+        const parsed=parse(raw)?;
+        const version=parsed.textOr("version","");
+        const modules=parsed.textOr("modules","");
+        if modules!=_NODE_MODULE_VERSION{return Err("unsupported Node module ABI "+modules+"; expected "+_NODE_MODULE_VERSION);}
+        const result=match parsed.get("result"){value:Json=>value,null=>Json.Null};
+        return Ok(new NodeResult{status:status,version:version,modules:modules,result:result,stdout:stdout,stderr:stderr});
+    }
+
+    fn _argv(options:&NodeOptions,scriptPath:&string,outputPath:&string,arguments:&string[]):Result<Pointer[],string>{
+        let values:string[]=["node","--no-warnings"];
+        if options.permissionModel{
+            values.push("--permission");
+            values.push("--allow-fs-read="+options.workRoot);
+            values.push("--allow-fs-write="+options.workRoot);
+            values.push("--allow-ffi");
+        }
+        values.push(scriptPath);
+        values.push(outputPath);
+        let i=0;
+        while i<arguments.length{
+            if arguments[i].length>4096{return Err("Node argument is too long");}
+            values.push(arguments[i]);
+            i+=1;
+        }
+        let result:Pointer[]=[];
+        let j=0;
+        while j<values.length{
+            const text=utf8(values[j])?;
+            result.push(unsafe fromAddress(text.address()));
+            j+=1;
+        }
+        return Ok(result);
+    }
+
+    export fn runEmbedded(options:&NodeOptions,source:&string,arguments:&string[]):Result<NodeResult,string>{
+        _validOptions(options)?;
+        if read(_embeddedUsed,value=>value){return Err("embedded Node is one-shot per process");}
+        write(_embeddedUsed,value=>{value=true;});
+        const label="embedded";
+        const scriptPath=_scriptName(options,label);
+        const outputPath=_outputName(options,label);
+        defer { const ignored=removeFile(scriptPath); const ignoredOutput=removeFile(outputPath); }
+        _writeScript(scriptPath,source)?;
+        const library=utf8(options.libraryPath)?;
+        const handle=unsafe _dlopen(unsafe fromAddress(library.address()),2);
+        unsafe free(library);
+        if handle.isNull(){return Err("cannot load libnode: "+options.libraryPath);}
+        const start=_symbol(&handle,"_ZN4node5StartEiPPc")?;
+        const argv=_argv(options,scriptPath,outputPath,arguments)?;
+        const words=unsafe allocate(u64(u64(8)*u64(argv.length+1)));
+        const base=words.address();
+        defer { unsafe release(unsafe fromAddress(base)); }
+        let i=0;
+        while i<argv.length{
+            unsafe storeU64(unsafe fromAddress(base+u64(i)*u64(8)),u64(argv[i].address()));
+            i+=1;
+        }
+        unsafe storeU64(unsafe fromAddress(base+u64(argv.length)*u64(8)),u64(0));
+        const status=unsafe _startNode(start,argv.length,unsafe fromAddress(base));
+        i=0;
+        while i<argv.length{
+            unsafe free(clone(argv[i]));
+            i+=1;
+        }
+        return _readResult(status,"","",outputPath);
+    }
+
+    export fn runFileEmbedded(options:&NodeOptions,path:&string,arguments:&string[]):Result<NodeResult,string>{
+        return runEmbedded(options,readText(path)?,arguments);
+    }
+
+    export fn runIsolated(options:&NodeOptions,source:&string,arguments:&string[],timeoutMillis:int):Result<NodeResult,string>{
+        _validOptions(options)?;
+        if timeoutMillis<=0||timeoutMillis>600000{return Err("Node timeout must be 1..600000 ms");}
+        const label="isolated";
+        const scriptPath=_scriptName(options,label);
+        const outputPath=_outputName(options,label);
+        defer { const ignored=removeFile(scriptPath); const ignoredOutput=removeFile(outputPath); }
+        _writeScript(scriptPath,source)?;
+        let values:string[]=["--no-warnings"];
+        if options.permissionModel{
+            values.push("--permission");
+            values.push("--allow-fs-read="+options.workRoot);
+            values.push("--allow-fs-write="+options.workRoot);
+            values.push("--allow-ffi");
+        }
+        values.push(scriptPath);
+        values.push(outputPath);
+        let i=0;
+        while i<arguments.length{values.push(arguments[i]);i+=1;}
+        const result=output(options.nodeExecutable,values,options.workRoot,timeoutMillis)?;
+        if result.timedOut{return Err("Node isolated run timed out");}
+        return _readResult(result.status,result.stdout,result.stderr,outputPath);
+    }
+
+    export fn runFileIsolated(options:&NodeOptions,path:&string,arguments:&string[],timeoutMillis:int):Result<NodeResult,string>{
+        return runIsolated(options,readText(path)?,arguments,timeoutMillis);
+    }
+
+    export fn supportedNodeModuleVersion():string=>_NODE_MODULE_VERSION;
+}

@@ -1492,30 +1492,6 @@ static FILE *open_text(const VStr *path,int writing) {
     FILE *f=fopen((const char *)name,writing?"wb":"rb");free(name);return f;
 #endif
 }
-void vr_read_text(VResult *out,const VStr *path) {
-    FILE *f=open_text(path,0);if(!f){result_error(out,"cannot open file for reading");return;}
-    size_t len=0,cap=4096;unsigned char *bytes=allocate(cap,1);
-    for(;;) {
-        size_t count=fread(bytes+len,1,cap-len,f);len+=count;
-        if(len<cap) break;
-        if(cap>SIZE_MAX/2) vr_fail(4);cap*=2;
-        unsigned char *next=realloc(bytes,cap);if(!next) vr_fail(4);bytes=next;
-    }
-    int failed=ferror(f);if(fclose(f)!=0) failed=1;
-    if(failed){free(bytes);result_error(out,"cannot read file");return;}
-    VStr *text=decode_utf8(bytes,len);free(bytes);
-    if(!text){result_error(out,"file is not valid UTF-8");return;}
-    memset(out,0,sizeof(*out));out->tag=1;out->payload.text=text;
-}
-void vr_write_text(VResult *out,const VStr *path,const VStr *text) {
-    size_t len;unsigned char *bytes=encode_utf8(text,&len);
-    if(!bytes){result_error(out,"text contains an unpaired UTF-16 surrogate");return;}
-    FILE *f=open_text(path,1);if(!f){free(bytes);result_error(out,"cannot open file for writing");return;}
-    int failed=fwrite(bytes,1,len,f)!=len;free(bytes);if(fclose(f)!=0) failed=1;
-    if(failed){result_error(out,"cannot write file");return;}
-    memset(out,0,sizeof(*out));out->tag=1;out->payload.boolean=1;
-}
-
 static void file_byte_copy(void *dst,const void *src,void *context) {
     (void)context;memcpy(dst,src,sizeof(uint8_t));
 }

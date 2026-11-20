@@ -1,0 +1,302 @@
+// Owner-thread policy for one WebRTC peer connection: channel admission,
+// payload backpressure, transport close/reconnect races and generation
+// fencing. It never touches a native peer or OS thread; a host applies the
+// returned decisions to the pinned transport adapter.
+import {clone} from "std/memory";
+
+const _MAX_LABEL_UNITS:int=256;
+const _MAX_CHANNELS:int=64;
+const _MAX_MESSAGE_BYTES:int=65536;
+const _MAX_BUFFERED_BYTES:int=16777216;
+const _MAX_RECONNECT_ATTEMPTS:int=16;
+const _MAX_RECONNECT_DELAY_MS:int=300000;
+
+export enum RtcConnectionPhase {New,Offering,Answering,Connecting,Connected,Disconnected,Reconnecting,Failed,Closing,Closed}
+export enum RtcTransportState {New,Connecting,Connected,Disconnected,Failed,Closed}
+export enum RtcChannelReliability {Reliable,MaxRetransmits(int),MaxLifetimeMs(int)}
+
+export struct RtcChannelSpec {
+    label:string;
+    ordered:bool;
+    reliability:RtcChannelReliability;
+}
+export struct RtcChannelOptions {
+    ordered:bool;
+    reliable:bool;
+    maxRetransmits:int;
+    maxLifetimeMs:int;
+}
+export struct RtcConnectionPolicy {
+    maxMessageBytes:int;
+    maxBufferedBytes:int;
+    maxChannels:int;
+    maxReconnectAttempts:int;
+    reconnectDelayMs:int;
+    maxReconnectDelayMs:int;
+}
+export struct RtcConnectionStatus {
+    phase:RtcConnectionPhase;
+    generation:u64;
+    attempts:int;
+    nextReconnectAtMs:i64;
+    openChannels:int;
+    bufferedBytes:int;
+    reconnects:int;
+    staleEvents:u64;
+}
+export struct RtcPayloadReservation {
+    channel:i32;
+    bytes:int;
+    bufferedBytes:int;
+    remainingBytes:int;
+}
+struct _RtcChannel {
+    id:i32;
+    label:string;
+    generation:u64;
+    open:bool;
+    buffered:int;
+}
+/// Owns one bounded peer-connection state machine. All methods are
+/// owner-thread only; no method retains a callback or performs IO.
+export struct RtcConnectionSupervisor {
+    private _policy:RtcConnectionPolicy;
+    private _phase:RtcConnectionPhase;
+    private _generation:u64;
+    private _attempts:int;
+    private _nextReconnectAtMs:i64;
+    private _channels:_RtcChannel[];
+    private _bufferedBytes:int;
+    private _reconnects:int;
+    private _staleEvents:u64;
+    private _nextChannelId:i32;
+}
+
+fn _now(value:i64):bool=>value>=i64(0);
+fn _delay(policy:&RtcConnectionPolicy,attempt:int):int{
+    let delay=policy.reconnectDelayMs;let index=1;
+    while index<attempt {
+        if delay>=policy.maxReconnectDelayMs/2 {delay=policy.maxReconnectDelayMs;return delay;}
+        delay=delay*2;index+=1;
+    }
+    if delay>policy.maxReconnectDelayMs {delay=policy.maxReconnectDelayMs;}
+    return delay;
+}
+fn _channelIndex(channels:&_RtcChannel[],id:i32):int{
+    let index=0;while index<channels.length{if channels[index].id==id{return index;}index+=1;}return -1;
+}
+fn _labelIndex(channels:&_RtcChannel[],label:&string):int{
+    let index=0;while index<channels.length{if channels[index].label==label{return index;}index+=1;}return -1;
+}
+fn _labelValid(label:&string):bool=>label.length>0&&label.length<=_MAX_LABEL_UNITS&&label.indexOf("\0")<0;
+
+export fn makeRtcConnectionPolicy(maxMessageBytes:int,maxBufferedBytes:int,maxChannels:int,maxReconnectAttempts:int,reconnectDelayMs:int,maxReconnectDelayMs:int):Result<RtcConnectionPolicy,string>{
+    if maxMessageBytes<1||maxMessageBytes>_MAX_MESSAGE_BYTES{return Err("RTC connection message limit must be in 1..65536 bytes");}
+    if maxBufferedBytes<maxMessageBytes||maxBufferedBytes>_MAX_BUFFERED_BYTES{return Err("RTC connection buffered limit must cover one message and stay below 16 MiB");}
+    if maxChannels<1||maxChannels>_MAX_CHANNELS{return Err("RTC connection channel limit must be in 1..64");}
+    if maxReconnectAttempts<0||maxReconnectAttempts>_MAX_RECONNECT_ATTEMPTS{return Err("RTC reconnect attempt limit must be in 0..16");}
+    if reconnectDelayMs<1||reconnectDelayMs>_MAX_RECONNECT_DELAY_MS{return Err("RTC reconnect delay must be in 1..300000 ms");}
+    if maxReconnectDelayMs<reconnectDelayMs||maxReconnectDelayMs>_MAX_RECONNECT_DELAY_MS{return Err("RTC maximum reconnect delay must not be below its initial delay");}
+    return Ok(new RtcConnectionPolicy {maxMessageBytes:maxMessageBytes,maxBufferedBytes:maxBufferedBytes,
+        maxChannels:maxChannels,maxReconnectAttempts:maxReconnectAttempts,
+        reconnectDelayMs:reconnectDelayMs,maxReconnectDelayMs:maxReconnectDelayMs});
+}
+
+export fn RtcConnectionSupervisor.make(policy:&RtcConnectionPolicy):Self{
+    return new Self {_policy:clone(policy),_phase:RtcConnectionPhase.New,_generation:u64(1),
+        _attempts:0,_nextReconnectAtMs:i64(0),_channels:[],_bufferedBytes:0,
+        _reconnects:0,_staleEvents:u64(0),_nextChannelId:1};
+}
+
+/// Validates an ordered/unordered channel specification without native calls.
+/// A reliable channel has no retransmit or lifetime override; unordered
+/// reliable delivery is allowed by WebRTC but remains explicitly ordered=false.
+export fn rtcChannelOptions(spec:&RtcChannelSpec):Result<RtcChannelOptions,string>{
+    if !_labelValid(&spec.label){return Err("RTC channel label must be 1..256 UTF-16 units without NUL");}
+    match &spec.reliability{
+        RtcChannelReliability.Reliable=>{
+            return Ok(new RtcChannelOptions {ordered:spec.ordered,reliable:true,maxRetransmits:-1,maxLifetimeMs:-1});
+        },
+        RtcChannelReliability.MaxRetransmits(count)=>{
+            if count<0||count>65535{return Err("RTC max-retransmits must be in 0..65535");}
+            return Ok(new RtcChannelOptions {ordered:spec.ordered,reliable:false,maxRetransmits:count,maxLifetimeMs:-1});
+        },
+        RtcChannelReliability.MaxLifetimeMs(milliseconds)=>{
+            if milliseconds<1||milliseconds>600000{return Err("RTC max lifetime must be in 1..600000 ms");}
+            return Ok(new RtcChannelOptions {ordered:spec.ordered,reliable:false,maxRetransmits:-1,maxLifetimeMs:milliseconds});
+        },
+    }
+}
+
+export fn RtcConnectionSupervisor.status(self:&Self):RtcConnectionStatus{
+    let open=0;let index=0;while index<self._channels.length{if self._channels[index].open{open+=1;}index+=1;}
+    return new RtcConnectionStatus {phase:self._phase,generation:self._generation,attempts:self._attempts,
+        nextReconnectAtMs:self._nextReconnectAtMs,openChannels:open,bufferedBytes:self._bufferedBytes,
+        reconnects:self._reconnects,staleEvents:self._staleEvents};
+}
+
+export fn RtcConnectionSupervisor.generation(self:&Self):u64=>self._generation;
+export fn RtcConnectionSupervisor.phase(self:&Self):RtcConnectionPhase=>self._phase;
+export fn RtcConnectionSupervisor.bufferedBytes(self:&Self):int=>self._bufferedBytes;
+
+/// Marks the local role after the host starts or accepts the initial offer.
+export fn RtcConnectionSupervisor.begin(self:&mut Self,offering:bool):Result<null,string>{
+    if self._phase!=RtcConnectionPhase.New{return Err("RTC connection can begin only once");}
+    self._phase=RtcConnectionPhase.Answering;
+    if offering {self._phase=RtcConnectionPhase.Offering;}
+    return Ok(null);
+}
+
+/// Applies a transport state from the current generation. Events from an older
+/// generation are counted and ignored so a late callback cannot revive a
+/// closed or replaced connection.
+export fn RtcConnectionSupervisor.onTransport(self:&mut Self,state:RtcTransportState,generation:u64,nowMs:i64):Result<bool,string>{
+    if !_now(nowMs){return Err("RTC connection clock must be nonnegative");}
+    if generation!=self._generation||self._phase==RtcConnectionPhase.Closed{self._staleEvents+=u64(1);return Ok(false);}
+    if self._phase==RtcConnectionPhase.Closed{return Ok(false);}
+    match state{
+        RtcTransportState.New=>{
+            if self._phase!=RtcConnectionPhase.New&&self._phase!=RtcConnectionPhase.Connecting{return Ok(false);}
+            self._phase=RtcConnectionPhase.Connecting;
+        },
+        RtcTransportState.Connecting=>{
+            if self._phase==RtcConnectionPhase.Closed||self._phase==RtcConnectionPhase.Failed{return Ok(false);}
+            self._phase=RtcConnectionPhase.Connecting;
+        },
+        RtcTransportState.Connected=>{
+            if self._phase==RtcConnectionPhase.Closed||self._phase==RtcConnectionPhase.Failed{return Ok(false);}
+            self._phase=RtcConnectionPhase.Connected;self._attempts=0;self._nextReconnectAtMs=i64(0);
+        },
+        RtcTransportState.Disconnected=>{
+            if self._phase==RtcConnectionPhase.Connected||self._phase==RtcConnectionPhase.Connecting||
+                self._phase==RtcConnectionPhase.Offering||self._phase==RtcConnectionPhase.Answering {
+                self._scheduleReconnect(nowMs);
+            }
+        },
+        RtcTransportState.Failed=>{
+            if self._phase==RtcConnectionPhase.Connected||self._phase==RtcConnectionPhase.Connecting||
+                self._phase==RtcConnectionPhase.Offering||self._phase==RtcConnectionPhase.Answering {
+                self._scheduleReconnect(nowMs);
+            }else if self._phase!=RtcConnectionPhase.Closed{self._phase=RtcConnectionPhase.Failed;}
+        },
+        RtcTransportState.Closed=>{
+            self._closeChannels();self._phase=RtcConnectionPhase.Closed;self._nextReconnectAtMs=i64(0);
+        },
+    }
+    return Ok(true);
+}
+
+fn _scheduleReconnect(self:&mut RtcConnectionSupervisor,nowMs:i64){
+    if self._attempts>=self._policy.maxReconnectAttempts{
+        self._phase=RtcConnectionPhase.Failed;self._nextReconnectAtMs=i64(0);return;
+    }
+    self._attempts+=1;
+    self._phase=RtcConnectionPhase.Reconnecting;
+    self._nextReconnectAtMs=nowMs+i64(_delay(&self._policy,self._attempts));
+}
+
+export fn RtcConnectionSupervisor.reconnectDue(self:&Self,nowMs:i64):bool{
+    return self._phase==RtcConnectionPhase.Reconnecting&&_now(nowMs)&&nowMs>=self._nextReconnectAtMs;
+}
+
+/// Starts a fresh transport generation after the backoff deadline. The new
+/// generation invalidates every channel registered on the old transport;
+/// callers must re-create channels through the normal offer path.
+export fn RtcConnectionSupervisor.beginReconnect(self:&mut Self,nowMs:i64):Result<u64,string>{
+    if self._phase!=RtcConnectionPhase.Reconnecting{return Err("RTC connection is not awaiting reconnect");}
+    if !_now(nowMs){return Err("RTC connection clock must be nonnegative");}
+    if nowMs<self._nextReconnectAtMs{return Err("RTC reconnect backoff has not elapsed");}
+    self._closeChannels();
+    if self._generation==u64(18446744073709551615){self._phase=RtcConnectionPhase.Failed;return Err("RTC reconnect generation space is exhausted");}
+    self._generation+=u64(1);self._reconnects+=1;
+    self._phase=RtcConnectionPhase.Connecting;self._nextReconnectAtMs=i64(0);
+    return Ok(self._generation);
+}
+
+/// Registers a channel before or after the native channel exists. The id is
+/// supplied by the transport and must stay unique for the current generation.
+export fn RtcConnectionSupervisor.registerChannel(self:&mut Self,id:i32,spec:&RtcChannelSpec,generation:u64):Result<RtcChannelOptions,string>{
+    if self._phase==RtcConnectionPhase.Closed||self._phase==RtcConnectionPhase.Closing{return Err("RTC connection is closed");}
+    if generation!=self._generation{return Err("RTC channel belongs to a stale transport generation");}
+    if id<0{return Err("RTC channel id must be nonnegative");}
+    if self._channels.length>=self._policy.maxChannels{return Err("RTC connection channel limit reached");}
+    if _channelIndex(&self._channels,id)>=0{return Err("RTC channel id is already registered");}
+    if _labelIndex(&self._channels,&spec.label)>=0{return Err("RTC channel label is already registered");}
+    const options=rtcChannelOptions(spec)?;
+    self._channels.push(new _RtcChannel {id:id,label:clone(spec.label),generation:generation,open:false,buffered:0});
+    if id>=self._nextChannelId{self._nextChannelId=id+1;}
+    return Ok(options);
+}
+
+/// Allocates the next positive channel id for hosts that create channels
+/// before the native adapter returns one.
+export fn RtcConnectionSupervisor.nextChannelId(self:&mut Self):Result<i32,string>{
+    if self._nextChannelId==2147483647 {return Err("RTC channel id space is exhausted");}
+    const value=self._nextChannelId;self._nextChannelId+=1;return Ok(value);
+}
+
+export fn RtcConnectionSupervisor.channelOpened(self:&mut Self,id:i32,generation:u64):Result<bool,string>{
+    if generation!=self._generation{self._staleEvents+=u64(1);return Ok(false);}
+    if self._phase==RtcConnectionPhase.Closed{return Ok(false);}
+    const index=_channelIndex(&self._channels,id);
+    if index<0{return Err("RTC channel open event is not registered");}
+    self._channels[index].open=true;
+    return Ok(true);
+}
+
+export fn RtcConnectionSupervisor.channelClosed(self:&mut Self,id:i32,generation:u64):Result<int,string>{
+    if generation!=self._generation{self._staleEvents+=u64(1);return Ok(0);}
+    const index=_channelIndex(&self._channels,id);
+    if index<0{return Ok(0);}
+    const released=self._channels[index].buffered;
+    self._channels[index].open=false;self._channels[index].buffered=0;
+    self._bufferedBytes-=released;
+    if self._bufferedBytes<0{self._bufferedBytes=0;}
+    return Ok(released);
+}
+
+/// Reserves bounded outbound queue space before a native send. A missing or
+/// closed channel, a message over the transport limit, or exhausted queue
+/// space fails without mutating counters.
+export fn RtcConnectionSupervisor.reservePayload(self:&mut Self,id:i32,generation:u64,bytes:int):Result<RtcPayloadReservation,string>{
+    if generation!=self._generation{return Err("RTC send belongs to a stale transport generation");}
+    if self._phase!=RtcConnectionPhase.Connected{return Err("RTC send requires a connected transport");}
+    if bytes<1||bytes>self._policy.maxMessageBytes{return Err("RTC data message exceeds the configured byte limit");}
+    const index=_channelIndex(&self._channels,id);
+    if index<0{return Err("RTC data channel is not registered");}
+    if !self._channels[index].open{return Err("RTC data channel is not open");}
+    if self._bufferedBytes>self._policy.maxBufferedBytes-bytes{return Err("RTC data channel buffer limit reached");}
+    self._channels[index].buffered+=bytes;self._bufferedBytes+=bytes;
+    return Ok(new RtcPayloadReservation {channel:id,bytes:bytes,bufferedBytes:self._channels[index].buffered,
+        remainingBytes:self._policy.maxBufferedBytes-self._bufferedBytes});
+}
+
+export fn RtcConnectionSupervisor.releasePayload(self:&mut Self,id:i32,bytes:int):Result<bool,string>{
+    if bytes<0{return Err("released RTC bytes must be nonnegative");}
+    const index=_channelIndex(&self._channels,id);
+    if index<0{return Ok(false);}
+    if bytes>self._channels[index].buffered{return Err("released RTC bytes exceed the channel reservation");}
+    self._channels[index].buffered-=bytes;self._bufferedBytes-=bytes;
+    return Ok(true);
+}
+
+export fn RtcConnectionSupervisor.channelOpen(self:&Self,id:i32):bool{
+    const index=_channelIndex(&self._channels,id);
+    return index>=0&&self._channels[index].open;
+}
+
+/// Marks the local close boundary. Native deletion remains the host's job; late
+/// transport/channel events are then ignored without growing any queue.
+export fn RtcConnectionSupervisor.close(self:&mut Self):int{
+    if self._phase==RtcConnectionPhase.Closed{return 0;}
+    const released=self._bufferedBytes;
+    self._closeChannels();self._phase=RtcConnectionPhase.Closed;self._nextReconnectAtMs=i64(0);
+    return released;
+}
+
+fn _closeChannels(self:&mut RtcConnectionSupervisor){
+    let index=0;while index<self._channels.length{
+        self._channels[index].open=false;self._channels[index].buffered=0;index+=1;
+    }
+    self._bufferedBytes=0;
+}

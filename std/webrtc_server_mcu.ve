@@ -1,0 +1,323 @@
+// Bounded MCU audio mixing, mixed WAV recording and gateway RTP translation.
+// Source RTP packets must already be decrypted/encoded by their transport.
+// Opaque E2EE without gateway keys is rejected instead of silently mixing
+// ciphertext. No SIP stack, media decoder or device is included.
+import {clone} from "std/memory";
+import {codeUnitAt} from "std/text";
+import {RtcRtpPacket} from "std/rtc/rtp_packet";
+
+const _MAX_PARTICIPANTS:int=16;
+const _MAX_FRAME_SAMPLES:int=960;
+const _MAX_CHANNELS:int=2;
+const _MAX_RECORD_BYTES:int=67108864;
+const _MAX_GATEWAY_ROUTES:int=64;
+
+export struct RtcMcuLimits {
+    maxParticipants:int;
+    frameSamples:int;
+    channels:int;
+    maxFrameBytes:int;
+}
+export struct RtcMcuMember {
+    id:string;
+    generation:u64;
+    muted:bool;
+    gainQ8:int;
+}
+export struct RtcMcuFrame {
+    rtpTimestamp:u32;
+    frameIndex:u64;
+    participants:int;
+    clippedSamples:int;
+    pcmS16Le:u8[];
+}
+export struct RtcMcuStats {
+    members:int;
+    bufferedFrames:int;
+    mixedFrames:u64;
+    clippedSamples:u64;
+}
+struct _Member {
+    id:string;
+    generation:u64;
+    muted:bool;
+    gainQ8:int;
+    hasFrame:bool;
+    frameIndex:u64;
+    payload:u8[];
+}
+fn _id(value:&string):bool=>value.length>0&&value.length<=128&&value.indexOf("\0")<0;
+fn _find(members:&_Member[],id:&string,generation:u64):int{
+    let index=0;while index<members.length{
+        if members[index].id==id&&members[index].generation==generation{return index;}
+        index+=1;
+    }
+    return -1;
+}
+fn _readS16(bytes:&u8[],offset:int):int{
+    let value=int(bytes[offset])|(int(bytes[offset+1])<<8);
+    if value>=32768{value-=65536;}
+    return value;
+}
+fn _s16Bytes(value:int):u8[]{
+    const encoded=value&65535;
+    return [u8(encoded&255),u8((encoded>>8)&255)];
+}
+fn _leBytes(value:int,count:int):u8[]{
+    let result:u8[]=[];let rest=value;let index=0;
+    while index<count{result.push(u8(rest&255));rest=rest>>8;index+=1;}
+    return result;
+}
+fn _textBytes(value:&string):u8[]{
+    let result:u8[]=[];let index=0;
+    while index<value.length{
+        const unit=match codeUnitAt(value,index){Ok(found)=>found,Err(_)=>{return result;}};
+        result.push(u8(unit));index+=1;
+    }
+    return result;
+}
+
+/// One member frame per source. mix() consumes exactly the next frame index;
+/// missing or muted members contribute silence.
+export struct RtcMcuMixer {
+    private _limits:RtcMcuLimits;
+    private _members:_Member[];
+    private _nextFrame:u64;
+    private _baseRtp:u32;
+    private _mixed:u64;
+    private _clipped:u64;
+    private _nextGeneration:u64;
+    private _closed:bool;
+}
+
+export fn RtcMcuMixer.make(limits:&RtcMcuLimits,baseRtpTimestamp:u32):Result<Self,string>{
+    if limits.maxParticipants<1||limits.maxParticipants>_MAX_PARTICIPANTS{return Err("MCU participant limit must be in 1..16");}
+    if limits.frameSamples<1||limits.frameSamples>_MAX_FRAME_SAMPLES{return Err("MCU frame samples must be in 1..960");}
+    if limits.channels<1||limits.channels>_MAX_CHANNELS{return Err("MCU channels must be 1 or 2");}
+    const bytes=limits.frameSamples*limits.channels*2;
+    if limits.maxFrameBytes<bytes||limits.maxFrameBytes>_MAX_RECORD_BYTES{return Err("MCU frame byte limit must cover one frame");}
+    return Ok(new Self {_limits:clone(limits),_members:[],_nextFrame:u64(0),_baseRtp:baseRtpTimestamp,
+        _mixed:u64(0),_clipped:u64(0),_nextGeneration:u64(1),_closed:false});
+}
+
+export fn RtcMcuMixer.limits(self:&Self):RtcMcuLimits=>clone(self._limits);
+export fn RtcMcuMixer.nextFrameIndex(self:&Self):u64=>self._nextFrame;
+
+export fn RtcMcuMixer.join(self:&mut Self,id:&string):Result<RtcMcuMember,string>{
+    if self._closed{return Err("MCU mixer is closed");}
+    if !_id(id){return Err("MCU participant id is invalid");}
+    if self._members.length>=self._limits.maxParticipants{return Err("MCU participant limit reached");}
+    let index=0;while index<self._members.length{if self._members[index].id==id{return Err("MCU participant is already joined");}index+=1;}
+    if self._nextGeneration==u64(18446744073709551615){return Err("MCU participant generation space is exhausted");}
+    const generation=self._nextGeneration;self._nextGeneration+=u64(1);
+    self._members.push(new _Member {id:clone(id),generation:generation,muted:false,gainQ8:256,
+        hasFrame:false,frameIndex:u64(0),payload:[]});
+    return Ok(new RtcMcuMember {id:id,generation:generation,muted:false,gainQ8:256});
+}
+
+export fn RtcMcuMixer.leave(self:&mut Self,id:&string,generation:u64):Result<int,string>{
+    const index=_find(&self._members,id,generation);
+    if index<0{return Err("MCU participant token is stale or unknown");}
+    const released=self._members[index].payload.length;
+    self._members.splice(index,1);return Ok(released);
+}
+
+export fn RtcMcuMixer.setMuted(self:&mut Self,id:&string,generation:u64,muted:bool):Result<bool,string>{
+    const index=_find(&self._members,id,generation);
+    if index<0{return Err("MCU participant token is stale or unknown");}
+    if self._members[index].muted==muted{return Ok(false);}
+    self._members[index].muted=muted;return Ok(true);
+}
+
+export fn RtcMcuMixer.setGain(self:&mut Self,id:&string,generation:u64,gainQ8:int):Result<null,string>{
+    const index=_find(&self._members,id,generation);
+    if index<0{return Err("MCU participant token is stale or unknown");}
+    if gainQ8<0||gainQ8>512{return Err("MCU gain must be in 0..512 (Q8)");}
+    self._members[index].gainQ8=gainQ8;return Ok(null);
+}
+
+export fn RtcMcuMixer.push(self:&mut Self,id:&string,generation:u64,frameIndex:u64,pcmS16Le:&u8[]):Result<bool,string>{
+    if self._closed{return Err("MCU mixer is closed");}
+    const index=_find(&self._members,id,generation);
+    if index<0{return Err("MCU participant token is stale or unknown");}
+    const expected=self._limits.frameSamples*self._limits.channels*2;
+    if pcmS16Le.length!=expected{return Err("MCU frame byte length does not match the mixer layout");}
+    if frameIndex<self._nextFrame{return Ok(false);}
+    if self._members[index].hasFrame&&frameIndex<=self._members[index].frameIndex{return Ok(false);}
+    self._members[index].payload=clone(pcmS16Le);self._members[index].frameIndex=frameIndex;
+    self._members[index].hasFrame=true;return Ok(true);
+}
+
+export fn RtcMcuMixer.mix(self:&mut Self):Result<RtcMcuFrame|null,string>{
+    if self._closed{return Err("MCU mixer is closed");}
+    let contributors=0;let index=0;
+    while index<self._members.length{
+        if self._members[index].hasFrame&&self._members[index].frameIndex==self._nextFrame&&!self._members[index].muted{
+            contributors+=1;
+        }
+        index+=1;
+    }
+    let any=false;index=0;
+    while index<self._members.length{if self._members[index].hasFrame{any=true;}index+=1;}
+    if !any{return Ok(null);}
+    const sampleBytes=self._limits.frameSamples*self._limits.channels*2;
+    let mixed:u8[]=[];mixed.reserve(sampleBytes);
+    let clipped=0;let channelSample=0;
+    while channelSample<sampleBytes/2{
+        let sum=0;index=0;
+        while index<self._members.length{
+            const member=&self._members[index];
+            if member.hasFrame&&member.frameIndex==self._nextFrame&&!member.muted{
+                const value=_readS16(member.payload,channelSample*2);
+                sum+=value*member.gainQ8/256;
+            }
+            index+=1;
+        }
+        if sum>32767{sum=32767;clipped+=1;}
+        if sum< -32768{sum=-32768;clipped+=1;}
+        const pair=_s16Bytes(sum);mixed.push(pair[0]);mixed.push(pair[1]);channelSample+=1;
+    }
+    // Consume only frames at the mixed index. Older frames are stale input.
+    index=0;
+    while index<self._members.length{
+        if self._members[index].hasFrame&&self._members[index].frameIndex<=self._nextFrame{
+            self._members[index].hasFrame=false;self._members[index].payload=[];
+        }
+        index+=1;
+    }
+    const timestamp=u32((u64(self._baseRtp)+self._nextFrame*u64(self._limits.frameSamples))%u64(4294967296));
+    const frame=new RtcMcuFrame {rtpTimestamp:timestamp,frameIndex:self._nextFrame,participants:contributors,
+        clippedSamples:clipped,pcmS16Le:mixed};
+    self._nextFrame+=u64(1);self._mixed+=u64(1);self._clipped+=u64(clipped);
+    return Ok(frame);
+}
+
+export fn RtcMcuMixer.stats(self:&Self):RtcMcuStats{
+    let buffered=0;let index=0;while index<self._members.length{if self._members[index].hasFrame{buffered+=1;}index+=1;}
+    return new RtcMcuStats {members:self._members.length,bufferedFrames:buffered,mixedFrames:self._mixed,clippedSamples:self._clipped};
+}
+
+export fn RtcMcuMixer.close(self:&mut Self):int{
+    const released=self._members.length;self._members=[];self._closed=true;return released;
+}
+
+/// Bounded 16-bit stereo/mono WAV capture of mixed MCU frames. finish() writes
+/// the RIFF header after all data and consumes the buffer exactly once.
+export struct RtcWavRecording {
+    private _sampleRate:int;
+    private _channels:int;
+    private _limitBytes:int;
+    private _bytes:u8[];
+    private _frames:u64;
+    private _lastTimestamp:u32;
+    private _lastDelta:int;
+    private _closed:bool;
+}
+export fn RtcWavRecording.make(sampleRate:int,channels:int,limitBytes:int):Result<Self,string>{
+    if sampleRate<8000||sampleRate>192000{return Err("WAV recording sample rate must be in 8000..192000");}
+    if channels<1||channels>_MAX_CHANNELS{return Err("WAV recording channels must be 1 or 2");}
+    if limitBytes<1024||limitBytes>_MAX_RECORD_BYTES{return Err("WAV recording byte limit must be in 1024..64 MiB");}
+    return Ok(new Self {_sampleRate:sampleRate,_channels:channels,_limitBytes:limitBytes,_bytes:[],_frames:u64(0),
+        _lastTimestamp:u32(0),_lastDelta:0,_closed:false});
+}
+export fn RtcWavRecording.append(self:&mut Self,frame:&RtcMcuFrame):Result<null,string>{
+    if self._closed{return Err("WAV recording is closed");}
+    const expected=self._sampleRate/50*self._channels*2;
+    if frame.pcmS16Le.length<2||frame.pcmS16Le.length%2!=0{return Err("WAV recording frame is not aligned 16-bit PCM");}
+    if frame.pcmS16Le.length>expected*2{return Err("WAV recording frame exceeds 40 ms at the selected rate");}
+    if self._bytes.length+frame.pcmS16Le.length>self._limitBytes-44{return Err("WAV recording byte limit reached");}
+    if self._frames>u64(0){
+        const delta=int((u64(frame.rtpTimestamp)+u64(4294967296)-u64(self._lastTimestamp))%u64(4294967296));
+        if delta==0||u64(delta)>=u64(2147483648){return Err("WAV recording timestamp is stale or ambiguous");}
+        if self._lastDelta>0&&delta!=self._lastDelta{return Err("WAV recording frame spacing changed");}
+        self._lastDelta=delta;
+    }
+    let index=0;while index<frame.pcmS16Le.length{self._bytes.push(frame.pcmS16Le[index]);index+=1;}
+    self._lastTimestamp=frame.rtpTimestamp;self._frames+=u64(1);return Ok(null);
+}
+export fn RtcWavRecording.finish(self:&mut Self):Result<u8[],string>{
+    if self._closed||self._frames==u64(0){return Err("WAV recording is empty or already finished");}
+    const dataLength=self._bytes.length;
+    let output:u8[]=[];
+    const parts:u8[][]=[_textBytes("RIFF"),_leBytes(36+dataLength,4),_textBytes("WAVE"),
+        _textBytes("fmt "),_leBytes(16,4),_leBytes(1,2),_leBytes(self._channels,2),
+        _leBytes(self._sampleRate,4),_leBytes(self._sampleRate*self._channels*2,4),
+        _leBytes(self._channels*2,2),_leBytes(16,2),_textBytes("data"),_leBytes(dataLength,4)];
+    let part=0;
+    while part<parts.length{
+        let at=0;while at<parts[part].length{output.push(parts[part][at]);at+=1;}part+=1;
+    }
+    let index=0;while index<self._bytes.length{output.push(self._bytes[index]);index+=1;}
+    self._bytes=[];self._closed=true;
+    return Ok(output);
+}
+export fn RtcWavRecording.bytesRecorded(self:&Self):int=>self._bytes.length;
+
+export enum RtcGatewayLeg {Sip,WebRtc,Recording}
+export struct RtcGatewayRoute {
+    callId:string;
+    leg:RtcGatewayLeg;
+    generation:u64;
+    inputSsrc:u32;
+    outputSsrc:u32;
+    inputPayload:int;
+    outputPayload:int;
+}
+struct _Route {route:RtcGatewayRoute;}
+fn _payload(value:int):bool=>value>=0&&value<=127&&(value<64||value>95);
+export struct RtcGateway {
+    private _routes:_Route[];
+    private _next:u64;
+    private _opaqueE2ee:bool;
+}
+export fn RtcGateway.make():Self=>new Self {_routes:[],_next:u64(1),_opaqueE2ee:false};
+/// An opaque encrypted media path cannot be decoded, mixed or payload-rewritten
+/// without the gateway holding the matching keys. The explicit flag makes that
+/// incompatibility fail closed rather than forwarding ciphertext as PCM.
+export fn RtcGateway.setOpaqueE2ee(self:&mut Self,enabled:bool):Result<null,string>{
+    self._opaqueE2ee=enabled;return Ok(null);
+}
+export fn RtcGateway.canMix(self:&Self):bool=>!self._opaqueE2ee;
+export fn RtcGateway.register(self:&mut Self,callId:&string,leg:RtcGatewayLeg,inputSsrc:u32,outputSsrc:u32,
+    inputPayload:int,outputPayload:int):Result<RtcGatewayRoute,string>{
+    if !_id(callId){return Err("RTC gateway call id is invalid");}
+    if self._routes.length>=_MAX_GATEWAY_ROUTES{return Err("RTC gateway route limit reached");}
+    if !_payload(inputPayload)||!_payload(outputPayload){return Err("RTC gateway payload type is invalid or RTCP-reserved");}
+    if inputSsrc==outputSsrc&&inputPayload==outputPayload{return Err("RTC gateway route is an identity mapping");}
+    let index=0;while index<self._routes.length{
+        const route=&self._routes[index].route;
+        if route.callId==callId&&route.leg==leg{return Err("RTC gateway leg is already registered");}
+        if route.outputSsrc==outputSsrc{return Err("RTC gateway output SSRC is already used");}
+        index+=1;
+    }
+    const generation=self._next;self._next+=u64(1);
+    const route=new RtcGatewayRoute {callId:clone(callId),leg:leg,generation:generation,inputSsrc:inputSsrc,
+        outputSsrc:outputSsrc,inputPayload:inputPayload,outputPayload:outputPayload};
+    self._routes.push(new _Route {route:clone(route)});return Ok(route);
+}
+fn _route(route:&RtcGatewayRoute,callId:&string,generation:u64):bool=>route.callId==callId&&route.generation==generation;
+export fn RtcGateway.translate(self:&Self,callId:&string,generation:u64,packet:&RtcRtpPacket):Result<RtcRtpPacket,string>{
+    if self._opaqueE2ee{return Err("opaque E2EE media cannot be gateway-translated without keys");}
+    let index=0;while index<self._routes.length{
+        const route=&self._routes[index].route;
+        if _route(route,callId,generation){
+            if packet.ssrc!=route.inputSsrc||packet.payloadType!=route.inputPayload{
+                return Err("RTC gateway packet does not match its registered leg");
+            }
+            if packet.payload.length<1{return Err("RTC gateway packet has an empty payload");}
+            return Ok(new RtcRtpPacket {marker:packet.marker,payloadType:route.outputPayload,
+                sequenceNumber:packet.sequenceNumber,timestamp:packet.timestamp,ssrc:route.outputSsrc,
+                payload:clone(packet.payload)});
+        }
+        index+=1;
+    }
+    return Err("RTC gateway route token is stale or unknown");
+}
+export fn RtcGateway.remove(self:&mut Self,callId:&string,generation:u64):Result<bool,string>{
+    let index=0;while index<self._routes.length{
+        if _route(&self._routes[index].route,callId,generation){self._routes.splice(index,1);return Ok(true);}
+        index+=1;
+    }
+    return Err("RTC gateway route token is stale or unknown");
+}
+export fn RtcGateway.routes(self:&Self):int=>self._routes.length;

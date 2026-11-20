@@ -148,7 +148,20 @@ void vr_process_run(VResult *out,const VStr *program,const VArr *arguments) {
     char **environment=environ;
 #endif
     pid_t child;
-#if defined(__ANDROID__) && __ANDROID_API__ < 28
+#if defined(__ANDROID__) && __ANDROID_API__ >= 28 && defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+    /* The legacy path below API 33 still must not leak unrelated parent
+       descriptors into the child. Bionic's CLOEXEC_DEFAULT keeps only 0-2. */
+    posix_spawnattr_t attributes;
+    int configured=posix_spawnattr_init(&attributes);
+    int launched;
+    if(configured) launched=configured;
+    else {
+        configured=posix_spawnattr_setflags(&attributes,POSIX_SPAWN_CLOEXEC_DEFAULT);
+        if(configured) launched=configured;
+        else launched=posix_spawnp(&child,argv[0],NULL,&attributes,argv,environment);
+        posix_spawnattr_destroy(&attributes);
+    }
+#elif defined(__ANDROID__) && __ANDROID_API__ < 28
     int launched=process_android_spawnp(&child,argv,environment);
 #else
     int launched=posix_spawnp(&child,argv[0],NULL,NULL,argv,environment);

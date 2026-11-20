@@ -1,0 +1,220 @@
+// Bounded, explicit resilience policies. State lives in ordinary values or
+// per-instance Shared handles; this module adds no process-global lock and no
+// second task/event model. Retry drives std/tasks futures, and the circuit
+// breaker is an ordinary state machine that can wrap synchronous server or
+// database calls.
+import {Future, sleep} from "std/tasks";
+import {share, read, write, writeWith} from "std/memory";
+
+const _MAX_ATTEMPTS:int=256;
+const _MAX_DELAY_MS:int=2147483647;
+const _MAX_MULTIPLIER:int=1000;
+const _MAX_COOLDOWN_MS:int=86400000;
+const _MAX_FAILURE_THRESHOLD:int=1000000;
+const _MAX_HALF_OPEN_CALLS:int=64;
+
+export enum ResilienceError {
+    InvalidBaseDelay,
+    InvalidMaxDelay,
+    InvalidMultiplier,
+    InvalidJitter,
+    InvalidAttempts,
+    InvalidFailureThreshold,
+    InvalidCooldown,
+    InvalidHalfOpenCalls
+}
+
+// `seed` makes jitter reproducible for one policy instance. A zero
+// `jitterPercent` removes randomness; otherwise every retry attempt receives
+// an equal jitter window around its capped exponential delay.
+export struct BackoffPolicy {
+    baseDelayMs:int;
+    maxDelayMs:int;
+    multiplier:int;
+    jitterPercent:int;
+    seed:u64;
+}
+
+export fn BackoffPolicy.make(baseDelayMs:int,maxDelayMs:int,multiplier:int,jitterPercent:int,seed:u64):Result<Self,ResilienceError> {
+    if baseDelayMs<0||baseDelayMs>_MAX_DELAY_MS{return Err(ResilienceError.InvalidBaseDelay);}
+    if maxDelayMs<baseDelayMs||maxDelayMs>_MAX_DELAY_MS{return Err(ResilienceError.InvalidMaxDelay);}
+    if multiplier<1||multiplier>_MAX_MULTIPLIER{return Err(ResilienceError.InvalidMultiplier);}
+    if jitterPercent<0||jitterPercent>100{return Err(ResilienceError.InvalidJitter);}
+    return Ok(new Self{baseDelayMs:baseDelayMs,maxDelayMs:maxDelayMs,multiplier:multiplier,jitterPercent:jitterPercent,seed:seed});
+}
+
+fn _add64(left:u64,right:u64):u64=>u64((u128(left)+u128(right))&u128(0xffffffffffffffff));
+fn _mul64(left:u64,right:u64):u64=>u64((u128(left)*u128(right))&u128(0xffffffffffffffff));
+
+fn _mix64(value:u64):u64 {
+    let mixed=_add64(value,u64(0x9e3779b97f4a7c15));
+    mixed=_mul64(mixed^(mixed>>30),u64(0xbf58476d1ce4e5b9));
+    mixed=_mul64(mixed^(mixed>>27),u64(0x94d049bb133111eb));
+    return mixed^(mixed>>31);
+}
+
+// Attempts are one-based retry ordinals: attempt 1 is the wait after the first
+// failed try. Arithmetic is capped before multiplication can overflow.
+export fn BackoffPolicy.delayMs(self:&Self,attempt:int):int {
+    if attempt<1{return 0;}
+    let delay=u64(self.baseDelayMs);
+    const limit=u64(self.maxDelayMs);
+    // The cap makes more than 64 doublings indistinguishable; keep the
+    // public query bounded even for a hand-written huge attempt value.
+    let steps=attempt;
+    if steps>64{steps=64;}
+    let step=1;
+    while step<steps&&delay<limit {
+        delay=delay*u64(self.multiplier);
+        if delay>limit{delay=limit;}
+        step+=1;
+    }
+    if self.jitterPercent==0{return int(delay);}
+    const span=delay*u64(self.jitterPercent)/u64(100);
+    if span==0{return int(delay);}
+    const offset=_mix64(self.seed^u64(attempt))%(span*u64(2)+u64(1));
+    let jittered=delay;
+    if offset<span {
+        const decrease=span-offset;
+        if decrease>delay{jittered=0;}else{jittered=delay-decrease;}
+    } else {
+        jittered=delay+(offset-span);
+    }
+    if jittered>limit{return self.maxDelayMs;}
+    return int(jittered);
+}
+
+export struct RetryPolicy {
+    maxAttempts:int;
+    backoff:BackoffPolicy;
+}
+
+export fn RetryPolicy.make(maxAttempts:int,backoff:BackoffPolicy):Result<Self,ResilienceError> {
+    if maxAttempts<1||maxAttempts>_MAX_ATTEMPTS{return Err(ResilienceError.InvalidAttempts);}
+    return Ok(new Self{maxAttempts:maxAttempts,backoff:backoff});
+}
+
+// Delays are published for diagnostics and deterministic tests. The list has
+// exactly `maxAttempts - 1` entries; no delay follows the final attempt.
+export fn RetryPolicy.delaysMs(self:&Self):int[] {
+    let result:int[]=[];
+    let attempt=1;
+    while attempt<self.maxAttempts&&attempt<=_MAX_ATTEMPTS {result.push(self.backoff.delayMs(attempt));attempt+=1;}
+    return result;
+}
+
+export struct RetryResult<T> {value:T;attempts:int;}
+export enum RetryFailure<E> {Exhausted(E),NotRetryable(E)}
+
+async fn _retry<T,E>(policy:RetryPolicy,operation:fn():Future<Result<T,E>>,retryable:fn(&E):bool):Result<RetryResult<T>,RetryFailure<E>> {
+    let attempt=1;
+    while true {
+        match await operation() {
+            Ok(value)=>{return Ok(new RetryResult<T>{value:value,attempts:attempt});},
+            Err(error)=>{
+                if !retryable(&error){return Err(RetryFailure.NotRetryable(error));}
+                if attempt>=policy.maxAttempts{return Err(RetryFailure.Exhausted(error));}
+                const delay=policy.backoff.delayMs(attempt);
+                if delay>0{await sleep(delay);}
+                attempt+=1;
+            }
+        }
+    }
+}
+
+// The callback is evaluated after every failed attempt and before any sleep.
+// Retrying never runs the operation concurrently, so each failed call has
+// completed its side effects before the next call starts.
+export fn retry<T,E>(policy:RetryPolicy,operation:fn():Future<Result<T,E>>,retryable:fn(&E):bool):Future<Result<RetryResult<T>,RetryFailure<E>>>=>_retry<T,E>(policy,operation,retryable);
+
+export struct CircuitPolicy {
+    failureThreshold:int;
+    cooldownMs:int;
+    halfOpenMaxCalls:int;
+}
+
+export fn CircuitPolicy.make(failureThreshold:int,cooldownMs:int,halfOpenMaxCalls:int):Result<Self,ResilienceError> {
+    if failureThreshold<1||failureThreshold>_MAX_FAILURE_THRESHOLD{return Err(ResilienceError.InvalidFailureThreshold);}
+    if cooldownMs<0||cooldownMs>_MAX_COOLDOWN_MS{return Err(ResilienceError.InvalidCooldown);}
+    if halfOpenMaxCalls<1||halfOpenMaxCalls>_MAX_HALF_OPEN_CALLS{return Err(ResilienceError.InvalidHalfOpenCalls);}
+    return Ok(new Self{failureThreshold:failureThreshold,cooldownMs:cooldownMs,halfOpenMaxCalls:halfOpenMaxCalls});
+}
+
+export enum CircuitState {Closed,Open,HalfOpen}
+export struct CircuitSnapshot {
+    state:CircuitState;
+    failures:int;
+    probes:int;
+    openedAtMs:u64;
+}
+
+struct _CircuitState {
+    policy:CircuitPolicy;
+    state:CircuitState;
+    failures:int;
+    probes:int;
+    openedAtMs:u64;
+}
+
+export struct CircuitBreaker {private _state:Shared<_CircuitState>;}
+
+export fn CircuitBreaker.make(policy:CircuitPolicy):Self {
+    return new Self{_state:share(new _CircuitState{policy:policy,state:CircuitState.Closed,failures:0,probes:0,openedAtMs:0})};
+}
+
+// Reservation is intentionally separate from the protected operation. The
+// caller must report exactly one success or failure for each true result; a
+// rejected call performs no user work.
+export fn CircuitBreaker.allow(self:&Self,nowMs:u64):bool {
+    return writeWith(self._state,nowMs,(state,nowMs)=>{
+        if state.state==CircuitState.Closed{return true;}
+        if state.state==CircuitState.Open {
+            if nowMs<state.openedAtMs{return false;}
+            if nowMs-state.openedAtMs<u64(state.policy.cooldownMs){return false;}
+            state.state=CircuitState.HalfOpen;state.probes=0;
+        }
+        if state.state==CircuitState.HalfOpen {
+            if state.probes>=state.policy.halfOpenMaxCalls{return false;}
+            state.probes+=1;return true;
+        }
+        return false;
+    });
+}
+
+export fn CircuitBreaker.recordSuccess(self:&Self):void {
+    write(self._state,state=>{
+        state.state=CircuitState.Closed;state.failures=0;state.probes=0;state.openedAtMs=0;
+    });
+}
+
+export fn CircuitBreaker.recordFailure(self:&Self,nowMs:u64):void {
+    writeWith(self._state,nowMs,(state,nowMs)=>{
+        if state.state==CircuitState.HalfOpen {
+            state.state=CircuitState.Open;state.failures=state.policy.failureThreshold;
+            state.probes=0;state.openedAtMs=nowMs;return;
+        }
+        if state.state!=CircuitState.Closed{return;}
+        state.failures+=1;
+        if state.failures>=state.policy.failureThreshold {
+            state.state=CircuitState.Open;state.probes=0;state.openedAtMs=nowMs;
+        }
+    });
+}
+
+export fn CircuitBreaker.reset(self:&Self):void=>self.recordSuccess();
+
+export fn CircuitBreaker.snapshot(self:&Self):CircuitSnapshot=>read(self._state,state=>new CircuitSnapshot{state:state.state,failures:state.failures,probes:state.probes,openedAtMs:state.openedAtMs});
+
+export enum CircuitCall<T,E> {Rejected,Completed(Result<T,E>)}
+
+// A rejected call returns before evaluating `operation`, so callers can rely
+// on the circuit being a side-effect barrier as well as a load barrier.
+export fn CircuitBreaker.call<T,E>(self:&Self,nowMs:u64,operation:&fn():Result<T,E>):CircuitCall<T,E> {
+    if !self.allow(nowMs){return CircuitCall.Rejected;}
+    const result=operation();
+    match &result {
+        Ok(_)=>{self.recordSuccess();},
+        Err(_)=>{self.recordFailure(nowMs);}
+    }
+    return CircuitCall.Completed(result);
+}

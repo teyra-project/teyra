@@ -1,0 +1,275 @@
+// Single-thread service supervision and a named service registry. A child is
+// started through an ordinary callback that returns one owned service handle
+// and stopped through the matching callback. The supervisor schedules bounded
+// restarts and never runs two starts for the same child concurrently.
+//
+// This is a control-plane state machine: the owner calls `start` once and then
+// `tick` from its event loop. It deliberately does not wrap or duplicate
+// std/tasks.TaskGroup, and it owns no process-global lock or registry.
+import {BackoffPolicy} from "std/resilience";
+import {Map} from "std/maps";
+import {clone} from "std/memory";
+
+const _MAX_CHILDREN:int=1024;
+const _MAX_RESTARTS:int=1024;
+const _MAX_NAME_UNITS:int=128;
+const _MAX_REGISTRY_ENTRIES:int=1024;
+
+export enum ServiceError {
+    InvalidName,
+    DuplicateName,
+    RegistryFull,
+    SupervisorFull,
+    InvalidLimit,
+    UnknownService,
+    NotRunning
+}
+
+export enum RestartPolicy {Permanent,Transient,Temporary}
+export enum ChildState {Stopped,Running,Backoff,Failed}
+
+export struct ChildSpec {
+    name:string;
+    restart:RestartPolicy;
+    maxRestarts:int;
+    backoff:BackoffPolicy;
+    start:fn():Result<u64,string>;
+    stop:fn(u64):void;
+}
+
+fn _validName(name:&string):bool {
+    if name.length==0||name.length>_MAX_NAME_UNITS{return false;}
+    let index=0;
+    while index<name.length {
+        if name[index]==null{return false;}
+        index+=1;
+    }
+    return true;
+}
+
+export fn ChildSpec.make(name:string,restart:RestartPolicy,maxRestarts:int,backoff:BackoffPolicy,
+    start:fn():Result<u64,string>,stop:fn(u64):void):Result<Self,ServiceError> {
+    if !_validName(&name){return Err(ServiceError.InvalidName);}
+    if maxRestarts<0||maxRestarts>_MAX_RESTARTS{return Err(ServiceError.InvalidLimit);}
+    return Ok(new Self{name:name,restart:restart,maxRestarts:maxRestarts,backoff:backoff,start:start,stop:stop});
+}
+
+export struct ChildStatus {
+    name:string;
+    state:ChildState;
+    handle:u64;
+    restarts:int;
+    starts:int;
+    stops:int;
+    nextAttemptMs:u64;
+}
+
+export struct SupervisorReport {
+    started:int;
+    stopped:int;
+    failed:int;
+    pending:int;
+}
+
+struct _Child {
+    spec:ChildSpec;
+    state:ChildState;
+    handle:u64;
+    restarts:int;
+    starts:int;
+    stops:int;
+    nextAttemptMs:u64;
+}
+
+export struct Supervisor {
+    private _children:_Child[];
+    private _index:Map<string,int>;
+    private _maxChildren:int;
+}
+
+export fn Supervisor.make(maxChildren:int):Result<Self,ServiceError> {
+    if maxChildren<1||maxChildren>_MAX_CHILDREN{return Err(ServiceError.InvalidLimit);}
+    return Ok(new Self{_children:[],_index:Map<string,int>.make(),_maxChildren:maxChildren});
+}
+
+export fn Supervisor.size(self:&Self):int=>self._children.length;
+export fn Supervisor.running(self:&Self):int {
+    let count=0;let index=0;
+    while index<self._children.length{if self._children[index].state==ChildState.Running{count+=1;}index+=1;}
+    return count;
+}
+export fn Supervisor.pending(self:&Self):int {
+    let count=0;let index=0;
+    while index<self._children.length{if self._children[index].state==ChildState.Backoff{count+=1;}index+=1;}
+    return count;
+}
+
+fn _index(self:&Supervisor,name:&string):int|null=>self._index.get(name);
+
+export fn Supervisor.add(self:&mut Self,spec:ChildSpec):Result<null,ServiceError> {
+    if !_validName(&spec.name){return Err(ServiceError.InvalidName);}
+    if spec.maxRestarts<0||spec.maxRestarts>_MAX_RESTARTS{return Err(ServiceError.InvalidLimit);}
+    if self._index.has(&spec.name){return Err(ServiceError.DuplicateName);}
+    if self._children.length>=self._maxChildren{return Err(ServiceError.SupervisorFull);}
+    const position=self._children.length;
+    const childName=clone(spec.name);
+    self._children.push(new _Child{spec:spec,state:ChildState.Stopped,handle:0,restarts:0,starts:0,stops:0,nextAttemptMs:0});
+    self._index.set(childName,position);
+    return Ok(null);
+}
+
+export fn Supervisor.names(self:&Self):string[]=>self._index.keys();
+
+export fn Supervisor.status(self:&Self,name:&string):ChildStatus|null {
+    const position=match _index(self,name){value:int=>value,null=>{return null;}};
+    const child=&self._children[position];
+    return new ChildStatus{name:clone(child.spec.name),state:child.state,handle:child.handle,restarts:child.restarts,
+        starts:child.starts,stops:child.stops,nextAttemptMs:child.nextAttemptMs};
+}
+
+// Only a running child is addressable by name. A child in backoff has no live
+// handle, so callers cannot accidentally use a handle across a restart.
+export fn Supervisor.lookup(self:&Self,name:&string):u64|null {
+    const position=match _index(self,name){value:int=>value,null=>{return null;}};
+    const child=&self._children[position];
+    if child.state!=ChildState.Running{return null;}
+    return child.handle;
+}
+
+// The earliest backoff deadline lets an event loop sleep until work is due.
+export fn Supervisor.nextDeadlineMs(self:&Self):u64|null {
+    let found:u64|null=null;
+    let index=0;
+    while index<self._children.length {
+        const child=&self._children[index];
+        if child.state==ChildState.Backoff {
+            match found {
+                value:u64=>{if child.nextAttemptMs<value{found=child.nextAttemptMs;}},
+                null=>{found=child.nextAttemptMs;}
+            }
+        }
+        index+=1;
+    }
+    return found;
+}
+
+fn _saturatingAdd(now:u64,delay:int):u64 {
+    if delay<=0{return now;}
+    const amount=u64(delay);
+    if amount>u64(0xffffffffffffffff)-now{return u64(0xffffffffffffffff);}
+    return now+amount;
+}
+
+fn _schedule(child:&mut _Child,nowMs:u64):void {
+    if child.spec.restart==RestartPolicy.Temporary||child.restarts>=child.spec.maxRestarts {
+        child.state=ChildState.Failed;child.nextAttemptMs=0;return;
+    }
+    child.restarts+=1;
+    child.state=ChildState.Backoff;
+    child.nextAttemptMs=_saturatingAdd(nowMs,child.spec.backoff.delayMs(child.restarts));
+}
+
+fn _attempt(child:&mut _Child,nowMs:u64):bool {
+    const result=(child.spec.start)();
+    match result {
+        Ok(handle)=>{
+            child.state=ChildState.Running;child.handle=handle;child.starts+=1;child.nextAttemptMs=0;
+            return true;
+        },
+        Err(_)=>{_schedule(child,nowMs);return false;}
+    }
+}
+
+fn _startStopped(self:&mut Supervisor,nowMs:u64):SupervisorReport {
+    let started=0;let failed=0;let index=0;
+    while index<self._children.length {
+        const child=&mut self._children[index];
+        if child.state==ChildState.Stopped {
+            if _attempt(child,nowMs){started+=1;}else{failed+=1;}
+        }
+        index+=1;
+    }
+    return new SupervisorReport{started:started,stopped:0,failed:failed,pending:self.pending()};
+}
+
+export fn Supervisor.start(self:&mut Self,nowMs:u64):SupervisorReport=>_startStopped(self,nowMs);
+
+// Restart only children whose backoff deadline has arrived. A second call at
+// the same or an earlier time cannot start the same child twice.
+export fn Supervisor.tick(self:&mut Self,nowMs:u64):SupervisorReport {
+    let started=0;let failed=0;let index=0;
+    while index<self._children.length {
+        const child=&mut self._children[index];
+        if child.state==ChildState.Backoff&&nowMs>=child.nextAttemptMs {
+            if _attempt(child,nowMs){started+=1;}else{failed+=1;}
+        }
+        index+=1;
+    }
+    return new SupervisorReport{started:started,stopped:0,failed:failed,pending:self.pending()};
+}
+
+// A failed child is stopped exactly once before its restart is scheduled. A
+// child already in backoff or failed returns NotRunning, so repeated failure
+// reports cannot duplicate stop or start side effects.
+export fn Supervisor.reportFailure(self:&mut Self,name:&string,nowMs:u64):Result<ChildState,ServiceError> {
+    const position=match _index(self,name){value:int=>value,null=>{return Err(ServiceError.UnknownService);}};
+    const child=&mut self._children[position];
+    if child.state!=ChildState.Running{return Err(ServiceError.NotRunning);}
+    (child.spec.stop)(child.handle);
+    child.stops+=1;child.handle=0;
+    _schedule(child,nowMs);
+    return Ok(child.state);
+}
+
+// Explicit stop cancels any pending restart and resets the restart budget.
+export fn Supervisor.stop(self:&mut Self,name:&string):Result<bool,ServiceError> {
+    const position=match _index(self,name){value:int=>value,null=>{return Err(ServiceError.UnknownService);}};
+    const child=&mut self._children[position];
+    const active=child.state==ChildState.Running;
+    if active{(child.spec.stop)(child.handle);child.stops+=1;}
+    const changed=child.state!=ChildState.Stopped;
+    child.state=ChildState.Stopped;child.handle=0;child.restarts=0;child.nextAttemptMs=0;
+    return Ok(changed);
+}
+
+export fn Supervisor.shutdown(self:&mut Self):SupervisorReport {
+    let stopped=0;let index=0;
+    while index<self._children.length {
+        const child=&mut self._children[index];
+        if child.state==ChildState.Running{(child.spec.stop)(child.handle);child.stops+=1;stopped+=1;}
+        child.state=ChildState.Stopped;child.handle=0;child.restarts=0;child.nextAttemptMs=0;
+        index+=1;
+    }
+    return new SupervisorReport{started:0,stopped:stopped,failed:0,pending:0};
+}
+
+// A bounded instance registry for services that are not supervised here, such
+// as a database pool or an HTTP server owned by the application. Names are
+// exact, nonempty UTF-16 keys; no global registry is created.
+export struct ServiceRegistry {
+    private _entries:Map<string,u64>;
+    private _maxEntries:int;
+}
+
+export fn ServiceRegistry.make(maxEntries:int):Result<Self,ServiceError> {
+    if maxEntries<1||maxEntries>_MAX_REGISTRY_ENTRIES{return Err(ServiceError.InvalidLimit);}
+    return Ok(new Self{_entries:Map<string,u64>.make(),_maxEntries:maxEntries});
+}
+
+export fn ServiceRegistry.size(self:&Self):int=>self._entries.size();
+export fn ServiceRegistry.isFull(self:&Self):bool=>self._entries.size()>=self._maxEntries;
+
+export fn ServiceRegistry.register(self:&mut Self,name:&string,handle:u64):Result<null,ServiceError> {
+    if !_validName(name){return Err(ServiceError.InvalidName);}
+    if self._entries.has(name){return Err(ServiceError.DuplicateName);}
+    if self._entries.size()>=self._maxEntries{return Err(ServiceError.RegistryFull);}
+    self._entries.set(clone(name),handle);
+    return Ok(null);
+}
+
+export fn ServiceRegistry.lookup(self:&Self,name:&string):u64|null=>self._entries.get(name);
+export fn ServiceRegistry.require(self:&Self,name:&string):Result<u64,ServiceError> {
+    return match self._entries.get(name){value:u64=>{return Ok(value);},null=>{return Err(ServiceError.UnknownService);}};
+}
+export fn ServiceRegistry.remove(self:&mut Self,name:&string):bool=>self._entries.delete(name);
+export fn ServiceRegistry.names(self:&Self):string[]=>self._entries.keys();

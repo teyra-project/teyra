@@ -1,0 +1,387 @@
+// Owner-thread signaling profile above std/webrtc/signaling. It adds
+// authenticated session/expiry checks, perfect-negotiation glare handling,
+// generation-fenced renegotiation, transport-epoch handoff and short-lived
+// TURN/relay admission. It does not perform HTTP/SSE or ICE itself.
+import {SignalKind,SignalEnvelope,SignalReceiverState,SignalDelivery,acceptSignal,encodeSignal}
+from "std/webrtc/signaling";
+import {codeUnitAt} from "std/text";
+import {clone} from "std/memory";
+
+const _MAX_ID_UNITS:int=256;
+const _MAX_DEVICE_UNITS:int=128;
+const _MAX_TOKEN_UNITS:int=4096;
+const _MAX_SESSION_TTL_MS:int=86400000;
+const _MAX_VERSIONS:int=32;
+const _MAX_CANDIDATES:int=256;
+
+export enum RtcSignalRole {Caller,Callee}
+export enum RtcSignalPhase {Idle,Negotiating,Invited,Connected,Renegotiating,Closing,Closed,Failed}
+export enum RtcSignalAction {Accepted,Ignored,GlareRejected,HandoffRequired,Expired}
+export enum RtcIceMode {Direct,All,RelayOnly}
+
+export struct RtcSignalAuth {
+    token:string;
+    tenant:string;
+    subject:string;
+    expiresAtMs:int;
+}
+export struct RtcSignalProfile {
+    sessionTtlMs:int;
+    maxVersions:int;
+    maxCandidates:int;
+}
+export struct RtcSignalSessionState {
+    sessionId:string;
+    role:RtcSignalRole;
+    selfDevice:string;
+    remoteDevice:string;
+    phase:RtcSignalPhase;
+    localVersion:int;
+    remoteVersion:int;
+    endpointEpoch:u64;
+    remoteEndpointEpoch:u64;
+    endpoint:string;
+    outstandingOffer:bool;
+    offerGeneration:u64;
+    remoteOfferGeneration:u64;
+    authExpiresAtMs:int;
+    expiresAtMs:int;
+    lastSequence:int;
+    candidates:int;
+}
+export struct RtcSignalOutbound {
+    envelope:SignalEnvelope;
+    generation:u64;
+    version:int;
+    epoch:u64;
+}
+export struct RtcSignalOutcome {
+    action:RtcSignalAction;
+    generation:u64;
+    version:int;
+    detail:string;
+}
+export struct RtcTurnGrant {
+    username:string;
+    password:string;
+    host:string;
+    port:int;
+    expiresAtSeconds:u64;
+}
+export struct RtcIceProfile {
+    mode:RtcIceMode;
+    turn:RtcTurnGrant|null;
+    forcedRelay:bool;
+}
+export struct RtcHandoffPlan {
+    epoch:u64;
+    endpoint:string;
+    renegotiate:bool;
+    iceRestart:bool;
+}
+struct _State {
+    sessionId:string;
+    role:RtcSignalRole;
+    selfDevice:string;
+    remoteDevice:string;
+    phase:RtcSignalPhase;
+    localVersion:int;
+    remoteVersion:int;
+    endpointEpoch:u64;
+    remoteEndpointEpoch:u64;
+    endpoint:string;
+    outstandingOffer:bool;
+    offerGeneration:u64;
+    remoteOfferGeneration:u64;
+    nextGeneration:u64;
+    nextSequence:int;
+    receiver:SignalReceiverState;
+    authExpiresAtMs:int;
+    expiresAtMs:int;
+    maxVersions:int;
+    maxCandidates:int;
+    closed:bool;
+}
+/// A single signaling session handle. All methods are owner-thread only.
+export struct RtcSignalSession {
+    private _state:_State;
+}
+
+fn _id(value:&string):bool=>value.length>0&&value.length<=_MAX_ID_UNITS&&value.indexOf("\0")<0;
+fn _device(value:&string):bool=>value.length>0&&value.length<=_MAX_DEVICE_UNITS&&value.indexOf("\0")<0;
+fn _token(value:&string):bool{
+    if value.length<1||value.length>_MAX_TOKEN_UNITS{return false;}
+    let index=0;while index<value.length{
+        const unit=match codeUnitAt(value,index){Ok(result)=>result,Err(_)=>{return false;}};
+        if unit==0||unit==10||unit==13||unit==32||unit==9{return false;}
+        index+=1;
+    }
+    return true;
+}
+fn _turnValid(grant:&RtcTurnGrant,nowSeconds:u64):bool{
+    return grant.username.length>0&&grant.username.length<=128&&
+        grant.password.length>0&&grant.password.length<=512&&
+        grant.host.length>0&&grant.host.length<=255&&grant.host.indexOf("\0")<0&&
+        grant.port>=1&&grant.port<=65535&&grant.expiresAtSeconds>nowSeconds;
+}
+fn _terminal(phase:RtcSignalPhase):bool=>phase==RtcSignalPhase.Closing||phase==RtcSignalPhase.Closed||phase==RtcSignalPhase.Failed;
+fn _active(phase:RtcSignalPhase):bool=>phase!=RtcSignalPhase.Closing&&phase!=RtcSignalPhase.Closed&&phase!=RtcSignalPhase.Failed;
+fn _nextSequence(state:&mut _State):Result<int,string>{
+    const value=state.nextSequence;
+    if value>=2147483647{return Err("RTC signaling sequence space is exhausted");}
+    state.nextSequence+=1;return Ok(value);
+}
+fn _makeEnvelope(state:&mut _State,kind:SignalKind,payload:&string,nowMs:int,lifetimeMs:int):Result<SignalEnvelope,string>{
+    if lifetimeMs<1||lifetimeMs>_MAX_SESSION_TTL_MS{return Err("RTC signaling lifetime must be in 1..24h");}
+    if nowMs<0||nowMs>2147483647-lifetimeMs{return Err("RTC signaling time is out of range");}
+    const envelope=new SignalEnvelope {version:1,sessionId:state.sessionId,sequence:_nextSequence(state)?,
+        issuedAtMs:nowMs,expiresAtMs:nowMs+lifetimeMs,kind:kind,payload:payload};
+    encodeSignal(&envelope)?;
+    return Ok(envelope);
+}
+fn _authNow(state:&_State,nowMs:int):Result<null,string>{
+    if nowMs<0{return Err("RTC signaling clock must be nonnegative");}
+    if nowMs>=state.authExpiresAtMs{return Err("RTC signaling authorization has expired");}
+    if nowMs>=state.expiresAtMs{return Err("RTC signaling session has expired");}
+    return Ok(null);
+}
+fn _accept(state:&mut _State,envelope:&SignalEnvelope,nowMs:int):Result<SignalDelivery,string>{
+    _authNow(state,nowMs)?;
+    if envelope.sessionId!=state.sessionId{return Err("signaling envelope belongs to another session");}
+    if envelope.version!=1{return Err("unsupported signaling envelope version");}
+    return acceptSignal(&state.receiver,envelope,nowMs);
+}
+fn _snapshot(state:&_State):RtcSignalSessionState=>new RtcSignalSessionState {
+    sessionId:state.sessionId,role:state.role,selfDevice:state.selfDevice,remoteDevice:state.remoteDevice,
+    phase:state.phase,localVersion:state.localVersion,remoteVersion:state.remoteVersion,
+    endpointEpoch:state.endpointEpoch,remoteEndpointEpoch:state.remoteEndpointEpoch,endpoint:state.endpoint,
+    outstandingOffer:state.outstandingOffer,offerGeneration:state.offerGeneration,
+    remoteOfferGeneration:state.remoteOfferGeneration,authExpiresAtMs:state.authExpiresAtMs,
+    expiresAtMs:state.expiresAtMs,lastSequence:state.receiver.lastSequence,
+    candidates:state.receiver.seenCandidates.length
+};
+
+export fn RtcSignalSession.make(sessionId:&string,role:RtcSignalRole,selfDevice:&string,remoteDevice:&string,
+    auth:&RtcSignalAuth,profile:&RtcSignalProfile,nowMs:int):Result<Self,string>{
+    if !_id(sessionId)||!_device(selfDevice)||!_device(remoteDevice)||selfDevice==remoteDevice{
+        return Err("RTC signaling session/device identity is invalid");
+    }
+    if !_id(&auth.tenant)||!_id(&auth.subject)||!_token(&auth.token){return Err("RTC signaling authorization metadata is invalid");}
+    if auth.expiresAtMs<=nowMs{return Err("RTC signaling authorization is already expired");}
+    if profile.sessionTtlMs<1000||profile.sessionTtlMs>_MAX_SESSION_TTL_MS{return Err("RTC signaling session TTL must be in 1s..24h");}
+    if profile.maxVersions<1||profile.maxVersions>_MAX_VERSIONS{return Err("RTC signaling version limit must be in 1..32");}
+    if profile.maxCandidates<1||profile.maxCandidates>_MAX_CANDIDATES{return Err("RTC signaling candidate limit must be in 1..256");}
+    if nowMs>2147483647-profile.sessionTtlMs{return Err("RTC signaling session deadline is out of range");}
+    const expiresAtMs=nowMs+profile.sessionTtlMs;
+    return Ok(new Self {_state:new _State {sessionId:sessionId,role:role,selfDevice:selfDevice,remoteDevice:remoteDevice,
+        phase:RtcSignalPhase.Idle,localVersion:0,remoteVersion:0,endpointEpoch:u64(1),remoteEndpointEpoch:u64(0),
+        endpoint:"",outstandingOffer:false,offerGeneration:u64(0),remoteOfferGeneration:u64(0),nextGeneration:u64(1),
+        nextSequence:0,receiver:SignalReceiverState.make(sessionId),authExpiresAtMs:auth.expiresAtMs,
+        expiresAtMs:expiresAtMs,maxVersions:profile.maxVersions,maxCandidates:profile.maxCandidates,closed:false}});
+}
+
+export fn RtcSignalSession.snapshot(self:&Self):RtcSignalSessionState=>_snapshot(&self._state);
+export fn RtcSignalSession.phase(self:&Self):RtcSignalPhase=>self._state.phase;
+export fn RtcSignalSession.closed(self:&Self):bool=>self._state.closed;
+
+export fn rtcSignalAuthorizationHeader(auth:&RtcSignalAuth):Result<string,string>{
+    if !_token(&auth.token){return Err("RTC signaling token is invalid");}
+    return Ok("Bearer "+auth.token);
+}
+
+/// Starts the initial offer or a renegotiation. A second offer while one is
+/// outstanding is rejected; the caller must accept an answer or roll back.
+export fn RtcSignalSession.createOffer(self:&mut Self,sdp:&string,nowMs:int,lifetimeMs:int):Result<RtcSignalOutbound,string>{
+    const state=&mut self._state;
+    if _terminal(state.phase){return Err("RTC signaling session is not active");}
+    _authNow(state,nowMs)?;
+    if state.outstandingOffer{return Err("RTC signaling already has an outstanding offer");}
+    if state.localVersion>=state.maxVersions{return Err("RTC signaling version limit reached");}
+    if state.nextGeneration==u64(18446744073709551615){return Err("RTC signaling generation space is exhausted");}
+    const renegotiation=state.localVersion>0||state.remoteVersion>0;
+    const generation=state.nextGeneration;state.nextGeneration+=u64(1);
+    const envelope=_makeEnvelope(state,SignalKind.Offer,sdp,nowMs,lifetimeMs)?;
+    state.outstandingOffer=true;state.offerGeneration=generation;state.localVersion+=1;
+    state.phase=RtcSignalPhase.Negotiating;
+    if renegotiation{state.phase=RtcSignalPhase.Renegotiating;}
+    return Ok(new RtcSignalOutbound {envelope:envelope,generation:generation,version:state.localVersion,epoch:state.endpointEpoch});
+}
+
+/// Accepts an Offer. The caller is the impolite peer: on simultaneous offers
+/// it rejects the remote offer and keeps its own. The callee is polite and
+/// rolls back its outstanding offer before accepting. Both branches leave the
+/// winner usable for a normal answer.
+export fn RtcSignalSession.acceptOffer(self:&mut Self,envelope:&SignalEnvelope,remoteEpoch:u64,nowMs:int):Result<RtcSignalOutcome,string>{
+    const state=&mut self._state;
+    if _terminal(state.phase){return Err("RTC signaling session is not active");}
+    if envelope.kind!=SignalKind.Offer{return Err("RTC signaling expected an offer envelope");}
+    if remoteEpoch==u64(0){return Err("RTC signaling transport epoch must be positive");}
+    if state.remoteEndpointEpoch!=u64(0)&&remoteEpoch<state.remoteEndpointEpoch{
+        return Ok(new RtcSignalOutcome {action:RtcSignalAction.HandoffRequired,generation:state.remoteOfferGeneration,version:state.remoteVersion,detail:"stale remote transport epoch"});
+    }
+    const delivery=_accept(state,envelope,nowMs)?;
+    if !delivery.deliver{
+        state.receiver=clone(delivery.state);
+        return Ok(new RtcSignalOutcome {action:RtcSignalAction.Ignored,generation:state.remoteOfferGeneration,version:state.remoteVersion,detail:"duplicate or stale offer"});
+    }
+    if state.outstandingOffer&&state.role==RtcSignalRole.Caller{
+        return Ok(new RtcSignalOutcome {action:RtcSignalAction.GlareRejected,generation:state.offerGeneration,version:state.localVersion,detail:"impolite peer kept its offer"});
+    }
+    if state.outstandingOffer{
+        state.outstandingOffer=false;state.offerGeneration=u64(0);
+    }
+    if state.nextGeneration==u64(18446744073709551615){return Err("RTC signaling generation space is exhausted");}
+    if state.remoteVersion>=state.maxVersions{return Err("RTC signaling remote version limit reached");}
+    const generation=state.nextGeneration;state.nextGeneration+=u64(1);
+    state.remoteOfferGeneration=generation;state.remoteVersion+=1;
+    state.remoteEndpointEpoch=remoteEpoch;state.receiver=clone(delivery.state);
+    state.phase=RtcSignalPhase.Invited;
+    return Ok(new RtcSignalOutcome {action:RtcSignalAction.Accepted,generation:generation,version:state.remoteVersion,detail:"offer accepted"});
+}
+
+export fn RtcSignalSession.createAnswer(self:&mut Self,offerGeneration:u64,sdp:&string,nowMs:int,lifetimeMs:int):Result<RtcSignalOutbound,string>{
+    const state=&mut self._state;
+    if state.phase!=RtcSignalPhase.Invited{return Err("RTC signaling answer requires an accepted offer");}
+    if offerGeneration!=state.remoteOfferGeneration{return Err("RTC signaling answer refers to a stale remote offer");}
+    _authNow(state,nowMs)?;
+    const envelope=_makeEnvelope(state,SignalKind.Answer,sdp,nowMs,lifetimeMs)?;
+    state.outstandingOffer=false;state.offerGeneration=u64(0);
+    state.phase=RtcSignalPhase.Negotiating;
+    return Ok(new RtcSignalOutbound {envelope:envelope,generation:offerGeneration,version:state.remoteVersion,epoch:state.endpointEpoch});
+}
+
+/// Accepts an Answer only for the exact locally outstanding offer generation.
+/// An answer for an older renegotiation is ignored by generation, not by
+/// arrival order.
+export fn RtcSignalSession.acceptAnswer(self:&mut Self,envelope:&SignalEnvelope,generation:u64,remoteEpoch:u64,nowMs:int):Result<RtcSignalOutcome,string>{
+    const state=&mut self._state;
+    if _terminal(state.phase){return Err("RTC signaling session is not active");}
+    if envelope.kind!=SignalKind.Answer{return Err("RTC signaling expected an answer envelope");}
+    if remoteEpoch==u64(0){return Err("RTC signaling transport epoch must be positive");}
+    if state.remoteEndpointEpoch!=u64(0)&&remoteEpoch<state.remoteEndpointEpoch{
+        return Ok(new RtcSignalOutcome {action:RtcSignalAction.HandoffRequired,generation:state.offerGeneration,version:state.localVersion,detail:"answer belongs to a stale transport epoch"});
+    }
+    if !state.outstandingOffer||generation!=state.offerGeneration{
+        return Ok(new RtcSignalOutcome {action:RtcSignalAction.Ignored,generation:state.offerGeneration,version:state.localVersion,detail:"answer belongs to a stale offer generation"});
+    }
+    const delivery=_accept(state,envelope,nowMs)?;
+    if !delivery.deliver{
+        state.receiver=clone(delivery.state);
+        return Ok(new RtcSignalOutcome {action:RtcSignalAction.Ignored,generation:state.offerGeneration,version:state.localVersion,detail:"duplicate or stale answer"});
+    }
+    state.receiver=clone(delivery.state);state.remoteEndpointEpoch=remoteEpoch;state.outstandingOffer=false;state.phase=RtcSignalPhase.Connected;
+    return Ok(new RtcSignalOutcome {action:RtcSignalAction.Accepted,generation:generation,version:state.localVersion,detail:"answer accepted"});
+}
+
+export fn RtcSignalSession.acceptCandidate(self:&mut Self,envelope:&SignalEnvelope,remoteEpoch:u64,nowMs:int):Result<RtcSignalOutcome,string>{
+    const state=&mut self._state;
+    if _terminal(state.phase){return Err("RTC signaling session is not active");}
+    if envelope.kind!=SignalKind.Candidate{return Err("RTC signaling expected a candidate envelope");}
+    if state.remoteEndpointEpoch==u64(0)||remoteEpoch!=state.remoteEndpointEpoch{
+        return Ok(new RtcSignalOutcome {action:RtcSignalAction.HandoffRequired,generation:state.remoteOfferGeneration,version:state.remoteVersion,detail:"candidate belongs to another transport epoch"});
+    }
+    if state.receiver.seenCandidates.length>=state.maxCandidates{return Err("RTC signaling candidate limit reached");}
+    const delivery=_accept(state,envelope,nowMs)?;
+    state.receiver=clone(delivery.state);
+    if !delivery.deliver{
+        return Ok(new RtcSignalOutcome {action:RtcSignalAction.Ignored,generation:state.remoteOfferGeneration,version:state.remoteVersion,detail:"duplicate candidate"});
+    }
+    return Ok(new RtcSignalOutcome {action:RtcSignalAction.Accepted,generation:state.remoteOfferGeneration,version:state.remoteVersion,detail:"candidate accepted"});
+}
+
+export fn RtcSignalSession.endCandidates(self:&mut Self,envelope:&SignalEnvelope,remoteEpoch:u64,nowMs:int):Result<RtcSignalOutcome,string>{
+    const state=&mut self._state;
+    if envelope.kind!=SignalKind.EndCandidates{return Err("RTC signaling expected end-of-candidates");}
+    if state.remoteEndpointEpoch==u64(0)||remoteEpoch!=state.remoteEndpointEpoch{
+        return Ok(new RtcSignalOutcome {action:RtcSignalAction.HandoffRequired,generation:state.remoteOfferGeneration,version:state.remoteVersion,detail:"end-of-candidates belongs to another transport epoch"});
+    }
+    const delivery=_accept(state,envelope,nowMs)?;
+    state.receiver=clone(delivery.state);
+    if !delivery.deliver{return Ok(new RtcSignalOutcome {action:RtcSignalAction.Ignored,generation:state.remoteOfferGeneration,version:state.remoteVersion,detail:"duplicate end-of-candidates"});}
+    return Ok(new RtcSignalOutcome {action:RtcSignalAction.Accepted,generation:state.remoteOfferGeneration,version:state.remoteVersion,detail:"end-of-candidates accepted"});
+}
+
+export fn RtcSignalSession.hangup(self:&mut Self,envelope:&SignalEnvelope,nowMs:int):Result<RtcSignalOutcome,string>{
+    const state=&mut self._state;
+    if envelope.kind!=SignalKind.Hangup{return Err("RTC signaling expected a hangup envelope");}
+    const delivery=_accept(state,envelope,nowMs)?;
+    state.receiver=clone(delivery.state);
+    if !delivery.deliver{return Ok(new RtcSignalOutcome {action:RtcSignalAction.Ignored,generation:state.offerGeneration,version:state.localVersion,detail:"duplicate hangup"});}
+    state.phase=RtcSignalPhase.Closing;state.outstandingOffer=false;
+    return Ok(new RtcSignalOutcome {action:RtcSignalAction.Accepted,generation:state.offerGeneration,version:state.localVersion,detail:"hangup accepted"});
+}
+
+/// Network handoff invalidates old local candidates and requires a fresh ICE
+/// restart/renegotiation. The sequence cursor survives so old envelopes remain
+/// duplicates; only candidate dedup/end-of-candidates state is reset.
+export fn RtcSignalSession.beginHandoff(self:&mut Self,endpoint:&string,nowMs:int):Result<RtcHandoffPlan,string>{
+    const state=&mut self._state;
+    if _terminal(state.phase){return Err("RTC signaling session is not active");}
+    if !_id(endpoint){return Err("RTC signaling handoff endpoint is invalid");}
+    _authNow(state,nowMs)?;
+    if state.endpointEpoch==u64(18446744073709551615){return Err("RTC signaling endpoint epoch space is exhausted");}
+    state.endpointEpoch+=u64(1);state.endpoint=endpoint;
+    state.receiver.seenCandidates=[];state.receiver.candidatesEnded=false;
+    state.outstandingOffer=false;state.offerGeneration=u64(0);
+    if state.phase==RtcSignalPhase.Connected{state.phase=RtcSignalPhase.Renegotiating;}
+    return Ok(new RtcHandoffPlan {epoch:state.endpointEpoch,endpoint:endpoint,renegotiate:true,iceRestart:true});
+}
+
+export fn RtcSignalSession.acceptRemoteHandoff(self:&mut Self,epoch:u64,endpoint:&string):Result<null,string>{
+    const state=&mut self._state;
+    if _terminal(state.phase){return Err("RTC signaling session is not active");}
+    if epoch==u64(0)||!_id(endpoint){return Err("RTC signaling remote handoff identity is invalid");}
+    if epoch<state.remoteEndpointEpoch{return Err("RTC signaling remote handoff epoch moved backwards");}
+    state.remoteEndpointEpoch=epoch;state.receiver.seenCandidates=[];state.receiver.candidatesEnded=false;
+    return Ok(null);
+}
+
+/// Closes the session without inventing a signaling envelope. A host that wants
+/// a remote hangup sends one before calling close.
+/// Marks the native transport connected after a callee answer or a handoff.
+export fn RtcSignalSession.markConnected(self:&mut Self,nowMs:int):Result<null,string>{
+    const state=&mut self._state;
+    _authNow(state,nowMs)?;
+    if state.phase!=RtcSignalPhase.Negotiating&&state.phase!=RtcSignalPhase.Renegotiating{
+        return Err("RTC signaling transport cannot connect in this phase");
+    }
+    state.phase=RtcSignalPhase.Connected;return Ok(null);
+}
+
+export fn RtcSignalSession.close(self:&mut Self):bool{
+    if self._state.closed{return false;}
+    self._state.closed=true;self._state.phase=RtcSignalPhase.Closed;self._state.outstandingOffer=false;
+    self._state.receiver.seenCandidates=[];return true;
+}
+
+export fn RtcSignalSession.checkExpiry(self:&mut Self,nowMs:int):bool{
+    const state=&mut self._state;
+    if state.closed||state.phase==RtcSignalPhase.Closed{return false;}
+    if nowMs>=state.authExpiresAtMs||nowMs>=state.expiresAtMs{
+        state.phase=RtcSignalPhase.Failed;state.outstandingOffer=false;return true;
+    }
+    return false;
+}
+
+/// Builds a bounded ICE profile. RelayOnly forces a valid, nonexpired TURN
+/// grant; All may use a valid grant or direct candidates; Direct never carries
+/// a credential. The caller must not retain the password after building its
+/// native configuration.
+export fn rtcIceProfile(mode:RtcIceMode,turn:RtcTurnGrant|null,nowSeconds:u64):Result<RtcIceProfile,string>{
+    if mode==RtcIceMode.Direct{return Ok(new RtcIceProfile {mode:mode,turn:null,forcedRelay:false});}
+    match &turn {
+        grant:RtcTurnGrant=>{
+            if !_turnValid(grant,nowSeconds){return Err("RTC TURN grant is expired or malformed");}
+            return Ok(new RtcIceProfile {mode:mode,turn:clone(grant),forcedRelay:mode==RtcIceMode.RelayOnly});
+        },
+        null=>{
+            if mode==RtcIceMode.RelayOnly{return Err("relay-only ICE requires a valid short-lived TURN grant");}
+            return Ok(new RtcIceProfile {mode:mode,turn:null,forcedRelay:false});
+        }
+    }
+}
+
+export fn RtcTurnGrant.expiresInSeconds(self:&Self,nowSeconds:u64):Result<u64,string>{
+    if self.expiresAtSeconds<=nowSeconds{return Err("RTC TURN grant has expired");}
+    return Ok(self.expiresAtSeconds-nowSeconds);
+}

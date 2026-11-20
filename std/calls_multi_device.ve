@@ -1,0 +1,302 @@
+// Server-side multi-device invitation coordination above the per-device
+// reducer. It owns token generations, first-answer arbitration, terminal
+// outbox events, expiry and deterministic invitation payloads. Network push
+// delivery and the client reducer remain separate adapters.
+import {clone} from "std/memory";
+import {Json,JsonEntry,stringify,integer,number} from "std/json";
+import {toString} from "std/text";
+
+const _MAX_ID:int=96;
+const _MAX_DEVICES:int=16;
+const _MAX_CALLS:int=256;
+const _MAX_OUTBOX:int=1024;
+const _MAX_INVITATION_MS:u64=300000;
+
+export enum MultiDeviceCallStatus {Pending,Answered,Declined,Ended,Expired}
+export enum MultiDeviceOutcome {Accepted,Replay,AlreadyAnswered,Ended,Expired,Conflict,Unknown}
+export enum MultiDeviceReason {Ring,StopRinging,AnsweredElsewhere,DeclinedElsewhere,Ended,Expired}
+export struct MultiDeviceCall {
+    callId:string;
+    callerDevice:string;
+    status:MultiDeviceCallStatus;
+    winnerDevice:string|null;
+    createdAtMs:u64;
+    expiresAtMs:u64;
+    invitationId:string;
+}
+export struct MultiDeviceDevice {
+    deviceId:string;
+    tokenGeneration:u64;
+    revoked:bool;
+}
+export struct MultiDeviceDelivery {
+    deviceId:string;
+    callId:string;
+    sequence:int;
+    reason:MultiDeviceReason;
+    tokenGeneration:u64;
+    invitation:string;
+}
+export struct MultiDeviceDecision {
+    outcome:MultiDeviceOutcome;
+    call:MultiDeviceCall|null;
+    queued:int;
+}
+struct _Call {
+    id:string;
+    caller:string;
+    status:MultiDeviceCallStatus;
+    winner:string|null;
+    created:u64;
+    expires:u64;
+    devices:string[];
+}
+struct _Device {id:string;generation:u64;revoked:bool;}
+struct _Outbox {device:string;call:string;sequence:int;reason:MultiDeviceReason;generation:u64;invitation:string;issuedAt:u64;}
+
+fn _id(value:&string):bool=>value.length>0&&value.length<=_MAX_ID&&value.indexOf("\0")<0;
+fn _terminal(status:MultiDeviceCallStatus):bool=>status==MultiDeviceCallStatus.Declined||status==MultiDeviceCallStatus.Ended||status==MultiDeviceCallStatus.Expired;
+fn _callIndex(calls:&_Call[],id:&string):int{
+    let index=0;while index<calls.length{if calls[index].id==id{return index;}index+=1;}return -1;
+}
+fn _deviceIndex(devices:&_Device[],id:&string):int{
+    let index=0;while index<devices.length{if devices[index].id==id{return index;}index+=1;}return -1;
+}
+fn _winnerIs(value:string|null,device:&string):bool{match &value{winner:string=>{return winner==device;},null=>{return false;}}}
+fn _contains(values:&string[],wanted:&string):bool{
+    let index=0;while index<values.length{if values[index]==wanted{return true;}index+=1;}return false;
+}
+fn _public(call:&_Call):MultiDeviceCall=>new MultiDeviceCall {callId:call.id,callerDevice:call.caller,status:call.status,
+    winnerDevice:match &call.winner{value:string=>clone(value),null=>null},createdAtMs:call.created,
+    expiresAtMs:call.expires,invitationId:call.id};
+fn _kind(reason:MultiDeviceReason):string{
+    match reason{
+        MultiDeviceReason.Ring=>{return "incoming";},
+        MultiDeviceReason.StopRinging=>{return "answeredElsewhere";},
+        MultiDeviceReason.AnsweredElsewhere=>{return "answeredElsewhere";},
+        MultiDeviceReason.DeclinedElsewhere=>{return "declinedElsewhere";},
+        MultiDeviceReason.Ended=>{return "ended";},
+        MultiDeviceReason.Expired=>{return "expired";},
+    }
+}
+fn _invitation(call:&_Call,target:&string,sequence:int,reason:MultiDeviceReason):Result<string,string>{
+    const fields:JsonEntry[]=[
+        new JsonEntry {key:"version",value:integer(1)},
+        new JsonEntry {key:"eventId",value:Json.String("e:"+toString(sequence))},
+        new JsonEntry {key:"invitationId",value:Json.String(call.id)},
+        new JsonEntry {key:"callId",value:Json.String(call.id)},
+        new JsonEntry {key:"senderDeviceId",value:Json.String(call.caller)},
+        new JsonEntry {key:"targetDeviceId",value:Json.String(target)},
+        new JsonEntry {key:"sequence",value:integer(sequence)},
+        new JsonEntry {key:"issuedAtMs",value:number(toString(call.created))?},
+        new JsonEntry {key:"expiresAtMs",value:number(toString(call.expires))?},
+        new JsonEntry {key:"kind",value:Json.String(_kind(reason))},
+    ];
+    return stringify(Json.Object(fields));
+}
+
+export struct CallMultiDeviceCoordinator {
+    private _devices:_Device[];
+    private _calls:_Call[];
+    private _outbox:_Outbox[];
+    private _nextDeviceGeneration:u64;
+    private _nextSequence:int;
+}
+export fn CallMultiDeviceCoordinator.make():Self=>new Self {_devices:[],_calls:[],_outbox:[],
+    _nextDeviceGeneration:u64(1),_nextSequence:1};
+export fn CallMultiDeviceCoordinator.devices(self:&Self):MultiDeviceDevice[]{
+    let result:MultiDeviceDevice[]=[];let index=0;
+    while index<self._devices.length{result.push(new MultiDeviceDevice {deviceId:self._devices[index].id,
+        tokenGeneration:self._devices[index].generation,revoked:self._devices[index].revoked});index+=1;}
+    return result;
+}
+export fn CallMultiDeviceCoordinator.calls(self:&Self):MultiDeviceCall[]{
+    let result:MultiDeviceCall[]=[];let index=0;
+    while index<self._calls.length{result.push(_public(&self._calls[index]));index+=1;}return result;
+}
+export fn CallMultiDeviceCoordinator.outboxDepth(self:&Self):int=>self._outbox.length;
+
+/// Registers a device token identity. Re-registering the same ID advances its
+/// token generation and prunes deliveries that addressed the prior token.
+export fn CallMultiDeviceCoordinator.registerDevice(self:&mut Self,deviceId:&string):Result<MultiDeviceDevice,string>{
+    if !_id(deviceId){return Err("multi-device id is invalid");}
+    if self._devices.length>=256{return Err("multi-device registry capacity exhausted");}
+    if self._nextDeviceGeneration==u64(18446744073709551615){return Err("multi-device token generation space exhausted");}
+    const generation=self._nextDeviceGeneration;self._nextDeviceGeneration+=u64(1);
+    const index=_deviceIndex(&self._devices,deviceId);
+    if index>=0{
+        const old=self._devices[index].generation;
+        self._devices[index].generation=generation;self._devices[index].revoked=false;
+        let out=self._outbox.length-1;
+        while out>=0{
+            if self._outbox[out].device==deviceId&&self._outbox[out].generation==old{self._outbox.splice(out,1);}
+            out-=1;
+        }
+    }else{
+        self._devices.push(new _Device {id:clone(deviceId),generation:generation,revoked:false});
+    }
+    return Ok(new MultiDeviceDevice {deviceId:deviceId,tokenGeneration:generation,revoked:false});
+}
+export fn CallMultiDeviceCoordinator.revokeDevice(self:&mut Self,deviceId:&string):Result<bool,string>{
+    const index=_deviceIndex(&self._devices,deviceId);
+    if index<0{return Err("multi-device id is not registered");}
+    if self._devices[index].revoked{return Ok(false);}
+    self._devices[index].revoked=true;
+    let out=self._outbox.length-1;
+    while out>=0{if self._outbox[out].device==deviceId{self._outbox.splice(out,1);}out-=1;}
+    return Ok(true);
+}
+fn _queue(self:&mut CallMultiDeviceCoordinator,call:&_Call,target:&string,reason:MultiDeviceReason):Result<null,string>{
+    if self._outbox.length>=_MAX_OUTBOX{return Err("multi-device outbox capacity exhausted");}
+    if self._nextSequence==2147483647{return Err("multi-device sequence space exhausted");}
+    const sequence=self._nextSequence;self._nextSequence+=1;
+    const invitation=_invitation(call,target,sequence,reason)?;
+    const targetIndex=_deviceIndex(&self._devices,target);
+    if targetIndex<0{return Err("multi-device target is not registered");}
+    const generation=self._devices[targetIndex].generation;
+    self._outbox.push(new _Outbox {device:clone(target),call:clone(call.id),sequence:sequence,reason:reason,
+        generation:generation,invitation:invitation,issuedAt:call.created});
+    return Ok(null);
+}
+export fn CallMultiDeviceCoordinator.open(self:&mut Self,callId:&string,callerDevice:&string,
+    devices:&string[],nowMs:u64,expiresAtMs:u64):Result<MultiDeviceCall,string>{
+    if !_id(callId)||!_id(callerDevice){return Err("multi-device call identity is invalid");}
+    if devices.length<1||devices.length>_MAX_DEVICES{return Err("multi-device recipient count must be in 1..16");}
+    if self._calls.length>=_MAX_CALLS{return Err("multi-device call capacity exhausted");}
+    if _callIndex(&self._calls,callId)>=0{return Err("multi-device call already exists");}
+    if expiresAtMs<=nowMs||expiresAtMs-nowMs>_MAX_INVITATION_MS{return Err("multi-device expiry must be in (now, now+5m]");}
+    let unique:string[]=[];
+    let index=0;
+    while index<devices.length{
+        if !_id(&devices[index])||devices[index]==callerDevice{return Err("multi-device recipient is invalid");}
+        if _contains(&unique,&devices[index]){return Err("multi-device recipient is duplicated");}
+        if _deviceIndex(&self._devices,&devices[index])<0{return Err("multi-device recipient is not registered");}
+        if self._devices[_deviceIndex(&self._devices,&devices[index])].revoked{return Err("multi-device recipient is revoked");}
+        unique.push(devices[index]);index+=1;
+    }
+    const call=new _Call {id:clone(callId),caller:clone(callerDevice),status:MultiDeviceCallStatus.Pending,
+        winner:null,created:nowMs,expires:expiresAtMs,devices:unique};
+    index=0;
+    while index<call.devices.length{_queue(self,&call,&call.devices[index],MultiDeviceReason.Ring)?;index+=1;}
+    self._calls.push(call);
+    return Ok(_public(&self._calls[self._calls.length-1]));
+}
+fn _token(self:&CallMultiDeviceCoordinator,deviceId:&string,generation:u64):bool{
+    const index=_deviceIndex(&self._devices,deviceId);
+    return index>=0&&!self._devices[index].revoked&&self._devices[index].generation==generation;
+}
+fn _stopOthers(self:&mut CallMultiDeviceCoordinator,call:&_Call,winner:&string,reason:MultiDeviceReason):Result<int,string>{
+    let queued=0;let index=0;
+    while index<call.devices.length{
+        if call.devices[index]!=winner{
+            _queue(self,call,&call.devices[index],reason)?;queued+=1;
+        }
+        index+=1;
+    }
+    return Ok(queued);
+}
+/// First authenticated answer wins. A replay from the winner is idempotent;
+/// a competing device receives AlreadyAnswered without a second ringing event.
+export fn CallMultiDeviceCoordinator.answer(self:&mut Self,callId:&string,deviceId:&string,
+    tokenGeneration:u64,nowMs:u64):Result<MultiDeviceDecision,string>{
+    if !_token(self,deviceId,tokenGeneration){return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Conflict,call:null,queued:0});}
+    const index=_callIndex(&self._calls,callId);
+    if index<0{return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Unknown,call:null,queued:0});}
+    if nowMs>=self._calls[index].expires&&self._calls[index].status==MultiDeviceCallStatus.Pending{
+        self._calls[index].status=MultiDeviceCallStatus.Expired;
+        const call=clone(self._calls[index]);const queued=_stopOthers(self,&call,"",MultiDeviceReason.Expired)?;
+        return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Expired,call:_public(&self._calls[index]),queued:queued});
+    }
+    if self._calls[index].status==MultiDeviceCallStatus.Answered{
+        if _winnerIs(self._calls[index].winner,deviceId){
+            return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Replay,call:_public(&self._calls[index]),queued:0});
+        }
+        return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.AlreadyAnswered,call:_public(&self._calls[index]),queued:0});
+    }
+    if self._calls[index].status==MultiDeviceCallStatus.Expired{
+        return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Expired,call:_public(&self._calls[index]),queued:0});
+    }
+    if self._calls[index].status!=MultiDeviceCallStatus.Pending{
+        return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Ended,call:_public(&self._calls[index]),queued:0});
+    }
+    self._calls[index].status=MultiDeviceCallStatus.Answered;self._calls[index].winner=clone(deviceId);
+    const call=clone(self._calls[index]);
+    const queued=_stopOthers(self,&call,deviceId,MultiDeviceReason.StopRinging)?;
+    return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Accepted,call:_public(&self._calls[index]),queued:queued});
+}
+export fn CallMultiDeviceCoordinator.decline(self:&mut Self,callId:&string,deviceId:&string,
+    tokenGeneration:u64):Result<MultiDeviceDecision,string>{
+    if !_token(self,deviceId,tokenGeneration){return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Conflict,call:null,queued:0});}
+    const index=_callIndex(&self._calls,callId);
+    if index<0{return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Unknown,call:null,queued:0});}
+    if self._calls[index].status==MultiDeviceCallStatus.Declined{return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Replay,call:_public(&self._calls[index]),queued:0});}
+    if self._calls[index].status!=MultiDeviceCallStatus.Pending{return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Ended,call:_public(&self._calls[index]),queued:0});}
+    self._calls[index].status=MultiDeviceCallStatus.Declined;
+    const call=clone(self._calls[index]);
+    const queued=_stopOthers(self,&call,deviceId,MultiDeviceReason.DeclinedElsewhere)?;
+    return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Accepted,call:_public(&self._calls[index]),queued:queued});
+}
+/// The caller or the winning device may hang up. Whichever terminal transition
+/// happens first wins; a later hangup is Replay for the same device or Ended.
+export fn CallMultiDeviceCoordinator.hangup(self:&mut Self,callId:&string,deviceId:&string,
+    tokenGeneration:u64):Result<MultiDeviceDecision,string>{
+    if !_token(self,deviceId,tokenGeneration){return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Conflict,call:null,queued:0});}
+    const index=_callIndex(&self._calls,callId);
+    if index<0{return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Unknown,call:null,queued:0});}
+    if _terminal(self._calls[index].status){
+        if self._calls[index].status==MultiDeviceCallStatus.Ended{return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Replay,call:_public(&self._calls[index]),queued:0});}
+        return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Ended,call:_public(&self._calls[index]),queued:0});
+    }
+    if deviceId!=self._calls[index].caller&&!_winnerIs(self._calls[index].winner,deviceId){
+        return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Conflict,call:_public(&self._calls[index]),queued:0});
+    }
+    self._calls[index].status=MultiDeviceCallStatus.Ended;
+    const snapshot=clone(self._calls[index]);
+    let queued=0;let i=0;
+    while i<snapshot.devices.length{
+        if snapshot.devices[i]!=deviceId{_queue(self,&snapshot,&snapshot.devices[i],MultiDeviceReason.Ended)?;queued+=1;}
+        i+=1;
+    }
+    return Ok(new MultiDeviceDecision {outcome:MultiDeviceOutcome.Accepted,call:_public(&self._calls[index]),queued:queued});
+}
+export fn CallMultiDeviceCoordinator.expire(self:&mut Self,nowMs:u64):Result<int,string>{
+    let expired=0;let index=0;
+    while index<self._calls.length{
+        if self._calls[index].status==MultiDeviceCallStatus.Pending&&self._calls[index].expires<=nowMs{
+            self._calls[index].status=MultiDeviceCallStatus.Expired;
+            const call=clone(self._calls[index]);
+            _stopOthers(self,&call,"",MultiDeviceReason.Expired)?;expired+=1;
+        }
+        index+=1;
+    }
+    return Ok(expired);
+}
+export fn CallMultiDeviceCoordinator.pendingDeliveries(self:&Self,deviceId:&string):MultiDeviceDelivery[]{
+    let result:MultiDeviceDelivery[]=[];const index=_deviceIndex(&self._devices,deviceId);
+    if index<0||self._devices[index].revoked{return result;}
+    const generation=self._devices[index].generation;
+    let out=0;
+    while out<self._outbox.length{
+        const entry=&self._outbox[out];
+        if entry.device==deviceId&&entry.generation==generation{
+            result.push(new MultiDeviceDelivery {deviceId:entry.device,callId:entry.call,sequence:entry.sequence,
+                reason:entry.reason,tokenGeneration:entry.generation,invitation:entry.invitation});
+        }
+        out+=1;
+    }
+    return result;
+}
+export fn CallMultiDeviceCoordinator.ack(self:&mut Self,deviceId:&string,sequence:int):Result<bool,string>{
+    if sequence<1{return Err("multi-device delivery sequence must be positive");}
+    let index=0;
+    while index<self._outbox.length{
+        if self._outbox[index].device==deviceId&&self._outbox[index].sequence==sequence{
+            self._outbox.splice(index,1);return Ok(true);
+        }
+        index+=1;
+    }
+    return Ok(false);
+}
+export fn CallMultiDeviceCoordinator.close(self:&mut Self):int{
+    let released=self._outbox.length;self._devices=[];self._calls=[];self._outbox=[];return released;
+}

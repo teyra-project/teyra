@@ -4,6 +4,7 @@
     import {Pointer, fromAddress, nullPointer} from "std/ffi";
     import {allocate, release, fill, offset, loadU64, storeU64, atomicLoadAligned} from "std/raw";
     import {clone, read, share, write} from "std/memory";
+    import {Map} from "std/maps";
     import {Future, ownFuture, sleep} from "std/tasks";
     import {NativeLease} from "std/ffi/resource";
 
@@ -273,5 +274,159 @@
         worker.join()?;
         return result;
     }
+    }
+
+    // A bounded pool of the existing compiler-checked scalar workers. The pool
+    // owns admission, FIFO queueing, cancellation and deterministic join; the
+    // native worker trampoline still executes only a checked scalar leaf.
+    export enum WorkerTicketState { Pending, Ready(u64), Cancelled, Failed(string) }
+    struct _Ticket { entry:ScalarWorkerEntry; input:u64; state:WorkerTicketState; }
+    struct _RunningEntry { ticket:int; worker:ScalarWorker; cancelled:bool; }
+    struct _PoolState {
+        limit:int; queueLimit:int; closed:bool; next:int;
+        tickets:Map<int,WorkerTicket>; queue:Map<int,bool>; running:_RunningEntry[];
+    }
+    export struct WorkerTicket {private _id:int;private _state:Shared<_Ticket>;}
+    export struct WorkerPool {private _state:Shared<_PoolState>;}
+    export fn WorkerPool.make(limit:int,queueLimit:int):Result<WorkerPool,string> {
+        if limit<1||limit>16{return Err("worker pool size must be 1..16");}
+        if queueLimit<0||queueLimit>1024{return Err("worker pool queue limit must be 0..1024");}
+        return Ok(new WorkerPool{_state:share(new _PoolState{
+            limit:limit,queueLimit:queueLimit,closed:false,next:1,
+            tickets:Map<int,WorkerTicket>.make(),queue:Map<int,bool>.make(),running:[]
+        })});
+    }
+    export fn WorkerTicket.id(self:&Self):int=>self._id;
+    export fn WorkerTicket.state(self:&Self):WorkerTicketState=>read(self._state,state=>clone<WorkerTicketState>(state.state));
+    export fn WorkerTicket.pending(self:&Self):bool=>read(self._state,state=>match &state.state{WorkerTicketState.Pending=>true,_=>false});
+    fn _setTicket(ticket:&WorkerTicket,value:WorkerTicketState){write(ticket._state,state=>{state.state=clone<WorkerTicketState>(value);});}
+    fn _setTicketById(state:&mut _PoolState,id:int,value:WorkerTicketState){
+        match state.tickets.get(id){ticket:WorkerTicket=>{_setTicket(ticket,clone<WorkerTicketState>(value));},null=>{}}
+    }
+    fn _setTicketInPool(pool:&Shared<_PoolState>,id:int,value:WorkerTicketState){
+        write(pool,state=>{match state.tickets.get(id){ticket:WorkerTicket=>{_setTicket(ticket,clone<WorkerTicketState>(value));},null=>{}}});
+    }
+    fn _nextQueued(queue:&Map<int,bool>):int {
+        let best=-1;const keys=queue.keys();let i=0;
+        while i<keys.length{if best<0||keys[i]<best{best=keys[i];}i+=1;}return best;
+    }
+    fn _admitQueued(state:&mut _PoolState):int {
+        let completed=0;
+        while state.running.length<state.limit&&state.queue.size()>0 {
+            const id=_nextQueued(state.queue);if id<0{break;}
+            state.queue.delete(id);
+            match state.tickets.get(id) {
+                null=>{continue;},
+                ticket:WorkerTicket=>{
+                    const entry=read(ticket._state,value=>clone<ScalarWorkerEntry>(value.entry));
+                    const input=read(ticket._state,value=>value.input);
+                    match _startScalarWorker(entry,input,null){
+                        Ok(worker)=>{state.running.push(new _RunningEntry{ticket:id,worker:worker,cancelled:false});},
+                        Err(message)=>{_setTicket(ticket,WorkerTicketState.Failed(message));state.tickets.delete(id);completed+=1;}
+                    }
+                }
+            }
+        }
+        return completed;
+    }
+    export fn WorkerPool.submit(self:&Self,entry:ScalarWorkerEntry,input:u64):Result<WorkerTicket,string> {
+        return write(self._state,(state:&mut _PoolState):Result<WorkerTicket,string>=>{
+            if state.closed{return Err("worker pool is closed");}
+            if state.running.length>=state.limit&&state.queue.size()>=state.queueLimit{return Err("worker pool queue is full");}
+            if state.next==2147483647{return Err("worker pool ticket space exhausted");}
+            const id=state.next;state.next+=1;
+            const ticket=new WorkerTicket{_id:id,_state:share(new _Ticket{entry:clone(entry),input:input,state:WorkerTicketState.Pending})};
+            state.tickets.set(id,clone(ticket));
+            if state.running.length<state.limit {
+                match _startScalarWorker(clone(entry),input,null){
+                    Ok(worker)=>{state.running.push(new _RunningEntry{ticket:id,worker:worker,cancelled:false});},
+                    Err(message)=>{_setTicket(ticket,WorkerTicketState.Failed(message));state.tickets.delete(id);return Err(message);}
+                }
+            } else {state.queue.set(id,true);}
+            return Ok(ticket);
+        });
+    }
+    export fn WorkerPool.poll(self:&Self):int {
+        return write(self._state,(state:&mut _PoolState):int=>{
+            let completed=0;let next:_RunningEntry[]=[];let i=0;
+            while i<state.running.length {
+                const entry=clone<_RunningEntry>(state.running[i]);
+                match entry.worker.poll() {
+                    Ok(value)=>{match value{
+                        WorkerPoll.Ready(result)=>{
+                            if entry.cancelled{_setTicketById(state,entry.ticket,WorkerTicketState.Cancelled);}
+                            else{_setTicketById(state,entry.ticket,WorkerTicketState.Ready(result));}
+                            state.tickets.delete(entry.ticket);completed+=1;
+                        },
+                        WorkerPoll.Cancelled=>{_setTicketById(state,entry.ticket,WorkerTicketState.Cancelled);state.tickets.delete(entry.ticket);completed+=1;},
+                        WorkerPoll.Pending=>{next.push(entry);}
+                    }},
+                    Err(message)=>{_setTicketById(state,entry.ticket,WorkerTicketState.Failed(message));state.tickets.delete(entry.ticket);completed+=1;}
+                }
+                i+=1;
+            }
+            state.running=next;completed+=_admitQueued(state);return completed;
+        });
+    }
+    export fn WorkerPool.cancel(self:&Self,ticket:&WorkerTicket):bool {
+        return write(self._state,(state:&mut _PoolState):bool=>{
+            match state.tickets.get(ticket._id) {
+                null=>{return false;},
+                current:WorkerTicket=>{
+                    match current.state(){WorkerTicketState.Pending=>{},_=>{return false;}}
+                    if state.queue.has(ticket._id){state.queue.delete(ticket._id);_setTicket(current,WorkerTicketState.Cancelled);state.tickets.delete(ticket._id);return true;}
+                    let i=0;
+                    while i<state.running.length {
+                        if state.running[i].ticket==ticket._id {
+                            let entry=clone<_RunningEntry>(state.running[i]);entry.cancelled=true;entry.worker.cancel();state.running[i]=entry;
+                            _setTicket(current,WorkerTicketState.Cancelled);return true;
+                        }
+                        i+=1;
+                    }
+                    return false;
+                }
+            }
+        });
+    }
+    export fn WorkerPool.active(self:&Self):int=>read(self._state,state=>state.running.length);
+    export fn WorkerPool.queued(self:&Self):int=>read(self._state,state=>state.queue.size());
+    export fn WorkerPool.closed(self:&Self):bool=>read(self._state,state=>state.closed);
+    struct _ShutdownPlan {running:_RunningEntry[];queued:int[];alreadyClosed:bool;}
+    export fn WorkerPool.shutdown(self:&Self):Result<null,string> {
+        const plan=write(self._state,(state:&mut _PoolState):_ShutdownPlan=>{
+            if state.closed{return new _ShutdownPlan{running:[],queued:[],alreadyClosed:true};}
+            const queued=state.queue.keys();
+            const running=clone<_RunningEntry[]>(state.running);
+            state.closed=true;state.running=[];state.queue=Map<int,bool>.make();
+            return new _ShutdownPlan{running:running,queued:queued,alreadyClosed:false};
+        });
+        if plan.alreadyClosed{return Ok(null);}
+        let i=0;
+        while i<plan.queued.length {
+            _setTicketInPool(self._state,plan.queued[i],WorkerTicketState.Cancelled);
+            write(self._state,state=>{state.tickets.delete(plan.queued[i]);});
+            i+=1;
+        }
+        let failure:string|null=null;i=0;
+        while i<plan.running.length {
+            const entry=clone<_RunningEntry>(plan.running[i]);
+            _setTicketInPool(self._state,entry.ticket,WorkerTicketState.Cancelled);
+            entry.worker.cancel();
+            match entry.worker.join(){Ok(_)=>{},Err(message)=>{if failure==null{failure=message;}}}
+            write(self._state,state=>{state.tickets.delete(entry.ticket);});
+            i+=1;
+        }
+        match failure{message:string=>{return Err(message);},null=>{return Ok(null);}}
+    }
+    export async fn WorkerPool.awaitTicket(pool:WorkerPool,ticket:WorkerTicket):Result<u64,string> {
+        while true {
+            pool.poll();
+            match ticket.state() {
+                WorkerTicketState.Ready(value)=>{return Ok(value);},
+                WorkerTicketState.Cancelled=>{return Err("worker ticket was cancelled");},
+                WorkerTicketState.Failed(message)=>{return Err(message);},
+                WorkerTicketState.Pending=>{await ownFuture(sleep(1));}
+            }
+        }
     }
 }

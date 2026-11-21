@@ -19,9 +19,17 @@ static int process_android_spawnp(pid_t *child_out,char *const argv[],char *cons
     if(pipe2(channel,O_CLOEXEC)) {
         int error=errno;free(storage);return error;
     }
+    /* Snapshot the descriptor bound before fork. The child may only call
+       async-signal-safe functions, so it closes unrelated descriptors with a
+       bounded loop instead of walking /proc or resolving libc state. */
+    long max_descriptor=sysconf(_SC_OPEN_MAX);
+    if(max_descriptor<0 || max_descriptor>65536) max_descriptor=65536;
     pid_t child=fork();
     if(child==0) {
         close(channel[0]);
+        for(int descriptor=3;descriptor<max_descriptor;descriptor++) {
+            if(descriptor!=channel[1]) close(descriptor);
+        }
         int error=ENOENT,denied=0;const char *cursor=path;
         for(;;) {
             const char *file=argv[0];

@@ -1,0 +1,195 @@
+// Active health probing for the trusted discovery catalog. The monitor owns
+// check timing and status; the application performs the transport-level probe
+// and reports each result against the returned ticket.
+import {ServiceEndpoint,ServiceRegistration} from "std/service/discovery";
+import {share,read,write,clone} from "std/memory";
+
+export enum HealthState {Unknown,Healthy,Suspended,Unhealthy,Expired,Retired}
+export struct HealthPolicy {
+    intervalMs:i64=1000;
+    timeoutMs:i64=500;
+    failures:int=3;
+    successes:int=1;
+    maxBackoffMs:i64=30000;
+}
+export fn validateHealthPolicy(policy:&HealthPolicy):Result<null,string>{
+    if policy.intervalMs<1||policy.intervalMs>3600000{return Err("health interval must be in 1..3600000 ms");}
+    if policy.timeoutMs<1||policy.timeoutMs>policy.intervalMs{return Err("health timeout must be in 1..interval ms");}
+    if policy.failures<1||policy.failures>100||policy.successes<1||policy.successes>100{return Err("health thresholds must be in 1..100");}
+    if policy.maxBackoffMs<policy.intervalMs||policy.maxBackoffMs>86400000{return Err("health max backoff must be interval..86400000 ms");}
+    return Ok(null);
+}
+export struct HealthKey {tenant:string;service:string;version:int;instance:string;}
+export struct HealthProbe {
+    ticket:u64;
+    tenant:string;
+    service:string;
+    version:int;
+    instance:string;
+    revision:u64;
+    deadlineMs:i64;
+}
+export struct HealthRecord {
+    key:HealthKey;
+    revision:u64;
+    expiresAt:i64;
+    status:HealthState;
+    failures:int;
+    successes:int;
+    attempts:int;
+    nextProbeMs:i64;
+    inFlight:u64;
+    changedAtMs:i64;
+}
+struct _Record {
+    key:HealthKey;
+    revision:u64;
+    expiresAt:i64;
+    status:HealthState=HealthState.Unknown;
+    failures:int=0;
+    successes:int=0;
+    attempts:int=0;
+    nextProbeMs:i64=0;
+    inFlight:u64=0;
+    changedAtMs:i64=0;
+}
+struct _HealthState {records:_Record[];limit:int;nextTicket:u64=1;closed:bool=false;}
+export struct HealthMonitor {private _state:Shared<_HealthState>;}
+fn _keyMatches(a:&HealthKey,b:&HealthKey):bool=>a.tenant==b.tenant&&a.service==b.service&&a.version==b.version&&a.instance==b.instance;
+fn _find(state:&_HealthState,key:&HealthKey):int{
+    for(let i=0;i<state.records.length;i+=1){if _keyMatches(&state.records[i].key,key){return i;}}
+    return -1;
+}
+fn _keyValid(key:&HealthKey):bool=>
+    key.tenant.length>0&&key.tenant.length<=256&&key.service.length>0&&key.service.length<=256&&key.version>=1&&key.instance.length>0&&key.instance.length<=256&&key.instance.indexOf("\0",0)<0;
+export fn healthMonitor(limit:int):Result<HealthMonitor,string>{
+    if limit<1||limit>1024{return Err("health monitor limit must be in 1..1024");}
+    return Ok(new HealthMonitor{_state:share(new _HealthState{records:[],limit:limit})});
+}
+// Tracking a newer revision resets the status and schedules an immediate
+// probe. Repeating the same revision is idempotent; an older revision fails.
+export fn HealthMonitor.track(self:&Self,endpoint:&ServiceEndpoint,now:i64):Result<bool,string>{
+    if now<i64(0){return Err("health time must be nonnegative");}
+    const key=new HealthKey{tenant:clone(endpoint.registration.tenant),service:clone(endpoint.registration.service),
+        version:endpoint.registration.version,instance:clone(endpoint.registration.instance)};
+    if !_keyValid(&key)||endpoint.revision==u64(0){return Err("health endpoint identity is invalid");}
+    if endpoint.registration.expiresAt<=now{return Err("health endpoint is already expired");}
+    return write(self._state,(state:&mut _HealthState):Result<bool,string>=>{
+        if state.closed{return Err("health monitor is closed");}
+        const index=_find(state,&key);
+        if index<0{
+            if state.records.length>=state.limit{return Err("health monitor limit exceeded");}
+            state.records.push(new _Record{key:clone(key),revision:endpoint.revision,expiresAt:endpoint.registration.expiresAt,
+                status:HealthState.Unknown,nextProbeMs:now,changedAtMs:now});
+            return Ok(true);
+        }
+        const record=&mut state.records[index];
+        if endpoint.revision<record.revision{return Err("health endpoint revision is stale");}
+        if endpoint.revision==record.revision&&endpoint.registration.expiresAt==record.expiresAt{return Ok(false);}
+        record.revision=endpoint.revision;record.expiresAt=endpoint.registration.expiresAt;record.status=HealthState.Unknown;
+        record.failures=0;record.successes=0;record.attempts=0;record.inFlight=u64(0);record.nextProbeMs=now;record.changedAtMs=now;
+        return Ok(true);
+    });
+}
+export fn HealthMonitor.nextDeadline(self:&Self):i64|null{
+    return read(self._state,state=>{
+        let found:i64|null=null;
+        for(let i=0;i<state.records.length;i+=1){
+            const record=&state.records[i];
+            if record.status==HealthState.Retired||record.inFlight!=u64(0){continue;}
+            match found{value:i64=>{if record.nextProbeMs<value{found=record.nextProbeMs;}},null=>{found=record.nextProbeMs;}}
+        }
+        return clone(found);
+    });
+}
+// Begin every due probe, at most one per endpoint. A probe stays in flight
+// until complete or until a newer revision retires it.
+export fn HealthMonitor.begin(self:&Self,now:i64,policy:&HealthPolicy):Result<HealthProbe[],string>{
+    validateHealthPolicy(policy)?;
+    if now<i64(0){return Err("health time must be nonnegative");}
+    return write(self._state,(state:&mut _HealthState):Result<HealthProbe[],string>=>{
+        if state.closed{return Err("health monitor is closed");}
+        let probes:HealthProbe[]=[];
+        for(let i=0;i<state.records.length;i+=1){
+            if state.records[i].status==HealthState.Retired{continue;}
+            if now>=state.records[i].expiresAt{
+                state.records[i].status=HealthState.Expired;state.records[i].inFlight=u64(0);state.records[i].changedAtMs=now;
+                continue;
+            }
+            if state.records[i].inFlight!=u64(0)||state.records[i].nextProbeMs>now{continue;}
+            if state.nextTicket==u64(18446744073709551615){return Err("health probe ticket space exhausted");}
+            const ticket=state.nextTicket;state.nextTicket+=u64(1);
+            state.records[i].inFlight=ticket;state.records[i].attempts+=1;state.records[i].nextProbeMs=now+policy.intervalMs;
+            probes.push(new HealthProbe{ticket:ticket,tenant:clone(state.records[i].key.tenant),service:clone(state.records[i].key.service),
+                version:state.records[i].key.version,instance:clone(state.records[i].key.instance),revision:state.records[i].revision,
+                deadlineMs:now+policy.timeoutMs});
+        }
+        return Ok(probes);
+    });
+}
+fn _backoff(policy:&HealthPolicy,failures:int):i64{
+    let value=policy.intervalMs;
+    let i=1;while i<failures&&value<policy.maxBackoffMs{value*=i64(2);i+=1;}
+    if value>policy.maxBackoffMs{value=policy.maxBackoffMs;}
+    return value;
+}
+// A stale or foreign ticket changes nothing. A successful probe returns the
+// endpoint to Healthy after the configured success streak; failures move
+// through Suspended to Unhealthy with bounded exponential backoff.
+export fn HealthMonitor.complete(self:&Self,probe:&HealthProbe,healthy:bool,now:i64,policy:&HealthPolicy):Result<HealthState,string>{
+    validateHealthPolicy(policy)?;
+    if now<i64(0){return Err("health time must be nonnegative");}
+    return write(self._state,(state:&mut _HealthState):Result<HealthState,string>=>{
+        if state.closed{return Err("health monitor is closed");}
+        const key=new HealthKey{tenant:clone(probe.tenant),service:clone(probe.service),version:probe.version,instance:clone(probe.instance)};
+        const index=_find(state,&key);
+        if index<0{return Err("health probe endpoint is not tracked");}
+        const record=&mut state.records[index];
+        if record.inFlight!=probe.ticket||record.revision!=probe.revision{return Ok(record.status);}
+        record.inFlight=u64(0);
+        if healthy{
+            record.successes+=1;record.failures=0;
+            if record.status!=HealthState.Healthy&&record.successes>=policy.successes{
+                record.status=HealthState.Healthy;record.changedAtMs=now;
+            }
+            record.nextProbeMs=now+policy.intervalMs;
+        }else{
+            record.successes=0;record.failures+=1;
+            if record.failures>=policy.failures{record.status=HealthState.Unhealthy;}
+            else{record.status=HealthState.Suspended;}
+            record.changedAtMs=now;
+            record.nextProbeMs=now+_backoff(policy,record.failures);
+        }
+        return Ok(record.status);
+    });
+}
+// Routing availability requires a successful probe. Unknown, suspended,
+// unhealthy and expired endpoints stay in discovery for diagnosis but are not
+// selected by the monitor.
+export fn HealthMonitor.available(self:&Self,key:&HealthKey,now:i64):bool{
+    return read(self._state,state=>{
+        const index=_find(state,key);if index<0{return false;}
+        const record=&state.records[index];
+        return record.status==HealthState.Healthy&&now<record.expiresAt;
+    });
+}
+export fn HealthMonitor.record(self:&Self,key:&HealthKey):HealthRecord|null{
+    return read(self._state,state=>{
+        const index=_find(state,key);if index<0{return null;}
+        const record=&state.records[index];
+        return new HealthRecord{key:clone(record.key),revision:record.revision,expiresAt:record.expiresAt,status:record.status,
+            failures:record.failures,successes:record.successes,attempts:record.attempts,nextProbeMs:record.nextProbeMs,
+            inFlight:record.inFlight,changedAtMs:record.changedAtMs};
+    });
+}
+export fn HealthMonitor.untrack(self:&Self,key:&HealthKey):Result<bool,string>{
+    return write(self._state,(state:&mut _HealthState):Result<bool,string>=>{
+        const index=_find(state,key);if index<0{return Ok(false);}
+        state.records.splice(index,1);return Ok(true);
+    });
+}
+export fn HealthMonitor.close(self:&Self):Result<int,string>{
+    return Ok(write(self._state,state=>{if state.closed{return 0;}const count=state.records.length;state.closed=true;state.records=[];return count;}));
+}
+export fn healthKey(endpoint:&ServiceEndpoint):HealthKey=>new HealthKey{tenant:clone(endpoint.registration.tenant),
+    service:clone(endpoint.registration.service),version:endpoint.registration.version,instance:clone(endpoint.registration.instance)};

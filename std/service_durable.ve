@@ -1,9 +1,10 @@
 @cfg(os == "macos" || os == "linux" || os == "ios") {
 // Local durable service mailboxes. One dedicated on-disk SQLite connection per handle.
 // Only a successful, FULL-synchronous WAL commit returns a receipt to the caller.
-import {SqliteConnection,SqliteStep,open,prepare,bind,step,finalize,close} from "std/db/sqlite";
+import {SqliteConnection,SqliteStatement,SqliteStep,open,prepare,bind,step,finalize,close} from "std/db/sqlite";
 import {SqlValue,SqlParameter,DbError} from "std/db/core";
-import {clone} from "std/memory";
+import {CompiledQuery} from "std/db/query";
+import {clone,share,read,write} from "std/memory";
 import {toString} from "std/text";
 
 export enum DurableMailbox { Outbox, Inbox }
@@ -222,10 +223,110 @@ fn _prune(db:&SqliteConnection,now:i64):Result<i64,DurableError>{
     return _one(db,"SELECT changes()",&none);
 }
 
+// Explicit mailbox helpers keep inbox requests, outbox events and stored
+// replies distinguishable at call sites without duplicating journal state.
+export fn DurableJournal.submitInbox(self:&Self,request:&DurableRequest,now:i64):Result<DurableReceipt,DurableError>=>self.submit(DurableMailbox.Inbox,request,now);
+export fn DurableJournal.submitOutbox(self:&Self,event:&DurableRequest,now:i64):Result<DurableReceipt,DurableError>=>self.submit(DurableMailbox.Outbox,event,now);
+export fn DurableJournal.nextInbox(self:&Self,now:i64):Result<DurableRequest|null,DurableError>=>self.nextPending(DurableMailbox.Inbox,now);
+export fn DurableJournal.nextOutbox(self:&Self,now:i64):Result<DurableRequest|null,DurableError>=>self.nextPending(DurableMailbox.Outbox,now);
+fn _depth(db:&SqliteConnection,box:DurableMailbox):Result<int,DurableError>{
+    const args=[SqlValue.I64(_box(box))];
+    const count=_one(db,"SELECT count(*) FROM veyra_service_calls_v1 WHERE box=? AND state=0",&args)?;
+    if count<0||count>2147483647{return Err(DurableError.Corrupt);}
+    return Ok(int(count));
+}
+export fn DurableJournal.depth(self:&Self,box:DurableMailbox):Result<int,DurableError>{
+    _begin(&self._db)?;return _seal<int>(&self._db,_depth(&self._db,box));
+}
+// An outbox event is acknowledged only after its external effect succeeded. The
+// empty reply is an explicit marker; inbox replies must use finish/finishBusiness.
+export fn DurableJournal.acknowledgeOutbox(self:&Self,id:&DurableId,now:i64):Result<DurableReceipt,DurableError>{
+    const empty:u8[]=[];const edits:DurableEdit[]=[];
+    return self.finish(DurableMailbox.Outbox,id,now,false,&empty,&edits);
+}
+export fn DurableReceipt.replyBytes(self:&Self):u8[]=>clone(self.reply);
+
 // Enforce a database file allocation ceiling on this handle. WAL growth is separate.
 export fn DurableJournal.limitPages(self:&Self,maxPages:int):Result<null,DurableError>{
     if maxPages<1||maxPages>1048576{return Err(DurableError.Invalid);}
     const none:SqlValue[]=[];const n=_one(&self._db,"PRAGMA max_page_count="+toString(maxPages),&none)?;
     if n!=i64(maxPages){return Err(DurableError.Invalid);}return Ok(null);
 }
+
+export struct DurableUnitOfWork {
+    private _db:SqliteConnection;
+    private _statements:Shared<int>;
+}
+
+fn _uowStatement(db:&SqliteConnection,sql:&string,values:&SqlParameter[]):Result<SqliteStatement,DurableError>{
+    if sql.length==0||sql.length>1048576{return Err(DurableError.Invalid);}
+    const statement=match prepare(db,sql){Ok(value)=>{value},Err(e)=>{return Err(DurableError.Storage(e));}};
+    match bind(&statement,values){Ok(_)=>{},Err(e)=>{const ignored=finalize(&statement);return Err(DurableError.Storage(e));}}
+    return Ok(statement);
+}
+
+// Business SQL executes on the journal's own SQLite connection inside the
+// caller-visible transaction. Only one statement per call is accepted.
+export fn DurableUnitOfWork.execute(self:&Self,sql:&string,parameters:&SqlParameter[]):Result<i64,DurableError>{
+    if read(self._statements,value=>value)>=64{return Err(DurableError.Invalid);}
+    const statement=_uowStatement(&self._db,sql,parameters)?;
+    defer{const ignored=finalize(&statement);}
+    match step(&statement){
+        Ok(result)=>{match result{SqliteStep.Done=>{},SqliteStep.Row(_)=>{return Err(DurableError.Invalid);}}},
+        Err(e)=>{return Err(DurableError.Storage(e));}
+    }
+    write(self._statements,value=>{value+=1;});
+    const none:SqlValue[]=[];return _one(&self._db,"SELECT changes()",&none);
+}
+
+// Compiled ORM/db mutations share the exact transaction and parameter values.
+export fn DurableUnitOfWork.executeCompiled(self:&Self,query:&CompiledQuery):Result<i64,DurableError>{
+    return self.execute(&query.sql,&query.parameters);
+}
+
+// Recovery diagnostics may read bounded rows in the same transaction. The
+// caller owns the returned copies; no SQLite row handle escapes.
+export fn DurableUnitOfWork.query(self:&Self,sql:&string,parameters:&SqlParameter[],maxRows:int):Result<SqlValue[][],DurableError>{
+    if read(self._statements,value=>value)>=64||maxRows<0||maxRows>256{return Err(DurableError.Invalid);}
+    const statement=_uowStatement(&self._db,sql,parameters)?;
+    defer{const ignored=finalize(&statement);}
+    let rows:SqlValue[][]=[];
+    while rows.length<maxRows{
+        match step(&statement){
+            Ok(result)=>{match result{
+                SqliteStep.Row(row)=>{rows.push(clone(row.values));},
+                SqliteStep.Done=>{write(self._statements,value=>{value+=1;});return Ok(rows);}
+            }},
+            Err(e)=>{return Err(DurableError.Storage(e));}
+        }
+    }
+    return Err(DurableError.Invalid);
+}
+
+fn _finishBusiness(j:&DurableJournal,id:&DurableId,now:i64,reply:&u8[],event:&(DurableRequest|null),body:&fn(&DurableUnitOfWork):Result<null,DurableError>):Result<DurableReceipt,DurableError>{
+    const current=_status(&j._db,DurableMailbox.Inbox,id,now)?;
+    if current.phase!=DurablePhase.Pending{return Ok(current);}
+    let unit=new DurableUnitOfWork{_db:clone(j._db),_statements:share(0)};
+    body(&unit)?;
+    const edits:DurableEdit[]=[];
+    return _finish(j,DurableMailbox.Inbox,id,now,false,reply,&edits,event);
+}
+
+// One transaction spans the business callback, optional outbox event and the
+// stored inbox reply. A callback or outbox refusal rolls the business SQL back
+// with the journal update. A replay returns the committed receipt without
+// invoking the business callback again.
+export fn DurableJournal.finishBusiness(self:&Self,id:&DurableId,now:i64,reply:&u8[],event:&(DurableRequest|null),body:&fn(&DurableUnitOfWork):Result<null,DurableError>):Result<DurableReceipt,DurableError>{
+    const edits:DurableEdit[]=[];
+    _validateEffects(DurableMailbox.Inbox,id,now,false,reply,&edits)?;
+    match &event{
+        next:DurableRequest=>{
+            if !_requestValid(next)||next.id.tenant!=id.tenant||next.deadline<=now{return Err(DurableError.Invalid);}
+        },
+        null=>{}
+    }
+    _begin(&self._db)?;
+    return _seal<DurableReceipt>(&self._db,_finishBusiness(self,id,now,reply,event,body));
+}
+
 }

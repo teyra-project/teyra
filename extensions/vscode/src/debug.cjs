@@ -24,16 +24,25 @@ async function nativeAdapter({backend = 'lldb', configured, trusted, platform = 
   throw new Error('Install ' + name + ' or set the absolute adapter executable in your Veyra debug configuration.');
 }
 
+async function nativeAdapterWithViews(options) {
+  const native = await nativeAdapter(options);
+  return {
+    command: process.execPath,
+    args: [path.join(__dirname, 'dap-views.cjs'), native.command, ...native.args],
+    options: {env: {...process.env, ELECTRON_RUN_AS_NODE: '1'}}
+  };
+}
+
 function registerDebug(vscode) {
   return vscode.debug.registerDebugAdapterDescriptorFactory('veyra', {
     async createDebugAdapterDescriptor(session) {
-      const result = await nativeAdapter({
+      const result = await nativeAdapterWithViews({
         backend: session.configuration.backend,
         configured: session.configuration.adapterPath,
         trusted: vscode.workspace.isTrusted
       });
-      return new vscode.DebugAdapterExecutable(result.command, result.args);
+      return new vscode.DebugAdapterExecutable(result.command, result.args, result.options);
     }
   });
 }
-module.exports = {nativeAdapter, registerDebug};
+module.exports = {nativeAdapter, nativeAdapterWithViews, registerDebug};

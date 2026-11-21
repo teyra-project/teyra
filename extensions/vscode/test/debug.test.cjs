@@ -2,7 +2,7 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const {nativeAdapter} = require('../src/debug.cjs');
+const {nativeAdapter,nativeAdapterWithViews} = require('../src/debug.cjs');
 const {contributes} = require('../package.json');
 
 test('debug launch contributes Veyra source breakpoints and backend-neutral parameters', () => {
@@ -22,4 +22,16 @@ test('launch requires trust and an executable, and preserves separate GDB argume
   });
   assert.deepEqual(await nativeAdapter(values), {command:process.execPath,args:[]});
   await assert.rejects(nativeAdapter({trusted:true, searchPath:'.', platform:'linux'}), /Install lldb-dap/);
+});
+
+test('debug views stay behind the native adapter and launch the read-only proxy', async () => {
+  const values = {configured:process.execPath, trusted:true, backend:'lldb'};
+  const native = await nativeAdapter(values);
+  const views = await nativeAdapterWithViews(values);
+  assert.equal(views.command, process.execPath);
+  assert.match(views.args[0], /dap-views\.cjs$/);
+  assert.equal(views.args[1], native.command);
+  assert.deepEqual(views.args.slice(2), native.args);
+  assert.equal(views.options.env.ELECTRON_RUN_AS_NODE, '1');
+  await assert.rejects(nativeAdapterWithViews({...values, trusted:false}), /trusted/);
 });

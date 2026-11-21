@@ -3,7 +3,7 @@
 # a large RAM reserve. Usage: tools/agent-build-pool.sh ./bin/veyra build ...
 set -u
 root=/private/tmp/veyra-compiler-build-pool
-slots=1
+slots=2
 acquired=""
 while [[ -z "$acquired" ]]; do
   for i in $(seq 1 "$slots"); do

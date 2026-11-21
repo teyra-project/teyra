@@ -10,8 +10,9 @@
 // threads or extension modules may still exist.
 import {Pointer,fromAddress,nullPointer,utf8,free,readUtf8,readUtf16Units,utf16,readBytes,bytes as packedBytes} from "std/ffi";
 import {share,read,write,clone} from "std/memory";
-import {allocate,release,loadU64,storeU64,offset} from "std/raw";
+import {allocate,release,loadU64,storeU64,offset,atomicCompareExchangeAligned,atomicStoreAligned,offsetUnsigned} from "std/raw";
 import {Json,stringify} from "std/json";
+import {RetainedCallbackGeneration,RetainedCallbackAdmission} from "std/retained_callback_registration";
 
 export enum PythonValue {
     Null,
@@ -39,6 +40,7 @@ struct _Symbols {
     tupleNew:u64; tupleSetItem:u64; callObject:u64;
     dictSetItemString:u64; dictGetItemString:u64;
     none:u64; boolType:u64; longType:u64; floatType:u64; unicodeType:u64; bytesType:u64;
+    restoreThread:u64; newInterpreter:u64; endInterpreter:u64;
 }
 
 struct _PythonState {
@@ -47,6 +49,31 @@ struct _PythonState {
     globals:u64;
     symbols:_Symbols;
     freeThreaded:bool;
+    mainThread:u64;
+    lock:Pointer;
+    subinterpreters:int;
+    pins:int;
+}
+struct _SubState {
+    phase:_Phase;
+    thread:u64;
+    globals:u64;
+}
+export struct PythonInterpreter {
+    private _state:Shared<_SubState>;
+    private _engine:Shared<_PythonState>;
+}
+export struct PythonGenerationPin {
+    private _engine:Shared<_PythonState>;
+    private _admission:RetainedCallbackAdmission;
+    private _active:Shared<bool>;
+}
+export fn PythonGenerationPin.active(self:&Self):bool=>read(self._active,value=>value);
+export fn PythonGenerationPin.close(self:&Self):bool{
+    if !write(self._active,value=>{const previous=value;value=false;return previous;}){return false;}
+    const released=self._admission.release();
+    write(self._engine,value=>{if value.pins>0{value.pins-=1;}});
+    return released;
 }
 
 export struct PythonEngine { private _state: Shared<_PythonState>; }
@@ -112,6 +139,14 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
     }
 
     fn _function(address:u64):Pointer => unsafe fromAddress(address);
+    // A free-threaded build has no GIL to serialize Veyra calls. The host must
+    // serialize them itself; this spinlock is released on every Result path.
+    unsafe fn _lock(state:&_PythonState){
+        while atomicCompareExchangeAligned(offsetUnsigned(&state.lock,0),0,1)!=0{}
+    }
+    unsafe fn _unlock(state:&_PythonState){
+        atomicStoreAligned(offsetUnsigned(&state.lock,0),0);
+    }
 
     fn _emptySymbols():_Symbols => new _Symbols{
         isInitialized:0,initialize:0,finalize:0,saveThread:0,gilEnsure:0,gilRelease:0,runSimple:0,
@@ -119,7 +154,8 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
         decref:0,longAsLongLong:0,longFromLongLong:0,floatAsDouble:0,floatFromDouble:0,boolFromLong:0,
         unicodeAsEncodedString:0,unicodeFromKindAndData:0,bytesAsStringAndSize:0,bytesFromStringAndSize:0,
         importModule:0,getAttrString:0,objectType:0,tupleNew:0,tupleSetItem:0,callObject:0,
-        dictSetItemString:0,dictGetItemString:0,none:0,boolType:0,longType:0,floatType:0,unicodeType:0,bytesType:0
+        dictSetItemString:0,dictGetItemString:0,none:0,boolType:0,longType:0,floatType:0,unicodeType:0,bytesType:0,
+        restoreThread:0,newInterpreter:0,endInterpreter:0
     };
 
     fn _symbol(handle:&Pointer,name:&string):Result<u64,string>{
@@ -130,6 +166,15 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
         const value=_librarySymbol(handle,unsafe fromAddress(address));
         if value.isNull(){return Err("required Python symbol is missing: "+name);}
         return Ok(value.address());
+    }
+    fn _symbolOptional(handle:&Pointer,name:&string):u64{
+        match utf8(name){
+            Ok(encoded)=>{const address=encoded.address();defer {unsafe free(unsafe fromAddress(address));}
+                const value=_librarySymbol(handle,unsafe fromAddress(address));
+                if value.isNull(){return u64(0);}
+                return value.address();},
+            Err(_)=>{return u64(0);}
+        }
     }
 
     fn _resolve(handle:&Pointer):Result<_Symbols,string>{
@@ -172,6 +217,9 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
         s.floatType=_symbol(handle,"PyFloat_Type")?;
         s.unicodeType=_symbol(handle,"PyUnicode_Type")?;
         s.bytesType=_symbol(handle,"PyBytes_Type")?;
+        s.restoreThread=_symbolOptional(handle,"PyEval_RestoreThread");
+        s.newInterpreter=_symbolOptional(handle,"Py_NewInterpreter");
+        s.endInterpreter=_symbolOptional(handle,"Py_EndInterpreter");
         return Ok(s);
     }
 
@@ -316,8 +364,12 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
         if globals.isNull(){write(_owner,value=>{value=0;});return Err("CPython __main__ dictionary is unavailable");}
         const thread=unsafe _p0(_function(symbols.saveThread));
         if thread.isNull(){write(_owner,value=>{value=0;});return Err("CPython GIL release failed");}
+        const lock=unsafe allocate(u64(8));
+        if lock.isNull(){write(_owner,value=>{value=0;});return Err("cannot allocate the Python serializer lock");}
+        unsafe storeU64(lock,u64(0));
         const engine=new PythonEngine{_state:share(new _PythonState{
-            phase:_Phase.Ready,library:handle.address(),globals:globals.address(),symbols:symbols,freeThreaded:false
+            phase:_Phase.Ready,library:handle.address(),globals:globals.address(),symbols:symbols,
+            freeThreaded:false,mainThread:thread.address(),lock:lock,subinterpreters:0,pins:0
         })};
         match engine.eval("__import__('sys')._is_gil_enabled() if hasattr(__import__('sys'),'_is_gil_enabled') else True"){
             Ok(value)=>{match value {PythonValue.Boolean(enabled)=>{write(engine._state,state=>{state.freeThreaded=!enabled;});},_=>{}};},
@@ -326,15 +378,210 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
         return Ok(engine);
     }
 
+    @cfg(os == "macos") {
+        fn _platformCandidates():string[]=>[
+            "/opt/homebrew/opt/python@3.15/Frameworks/Python.framework/Versions/3.15/lib/libpython3.15.dylib",
+            "/opt/homebrew/opt/python@3.14/Frameworks/Python.framework/Versions/3.14/lib/libpython3.14.dylib",
+            "/opt/homebrew/Frameworks/Python.framework/Versions/3.15/lib/libpython3.15.dylib",
+            "/Library/Frameworks/Python.framework/Versions/3.15/lib/libpython3.15.dylib",
+            "libpython3.15.dylib",
+            "libpython3.14.dylib"
+        ];
+    }
+    @cfg(os == "linux") {
+        fn _platformCandidates():string[]=>[
+            "libpython3.15.so.1.0","libpython3.15.so","libpython3.14.so.1.0","libpython3.14.so",
+            "libpython3.13.so.1.0","libpython3.13.so","libpython3.12.so.1.0","libpython3.12.so"
+        ];
+    }
+    @cfg(os == "windows") {
+        fn _platformCandidates():string[]=>["python315.dll","python314.dll","python313.dll","python312.dll"];
+    }
+    export fn pythonLibraryCandidates():string[]=>_platformCandidates();
+    /// Probes the target-specific standard library names, then reopens the
+    /// selected path through the normal symbol resolution path. Absent
+    /// candidates fail closed with the checked list rather than guessing.
+    export fn openPythonDefault():Result<PythonEngine,string>{
+        const candidates=pythonLibraryCandidates();
+        let index=0;
+        while index<candidates.length{
+            const candidate=candidates[index];
+            const handle=_openLibrary(&candidate);
+            if !handle.isNull(){
+                const ignored=_closeLibrary(clone(handle));
+                return openPython(&candidate);
+            }
+            index+=1;
+        }
+        return Err("no standard libpython candidate is available for this target");
+    }
     export fn PythonEngine.ready(self:&Self):bool=>read(self._state,state=>state.phase==_Phase.Ready);
     export fn PythonEngine.closed(self:&Self):bool=>read(self._state,state=>state.phase==_Phase.Closed);
     /// True when libpython reports a free-threaded build. Such a build does not
     /// serialize eval through the GIL; the host must serialize calls itself.
     export fn PythonEngine.freeThreaded(self:&Self):bool=>read(self._state,state=>state.freeThreaded);
 
+    unsafe fn _mainDictionary(symbols:&_Symbols):Result<u64,string>{
+        const name=utf8("__main__")?;
+        const address=name.address();
+        defer { free(unsafe fromAddress(address)); }
+        const module=_p1(_function(symbols.importAddModule),unsafe fromAddress(address));
+        if module.isNull(){return Err("CPython subinterpreter __main__ module is unavailable");}
+        const globals=_p1(_function(symbols.moduleGetDict),module);
+        if globals.isNull(){return Err("CPython subinterpreter __main__ dictionary is unavailable");}
+        return Ok(globals.address());
+    }
+    /// Creates an isolated CPython subinterpreter on the owner thread. The
+    /// engine keeps a live-interpreter count so close cannot finalize CPython
+    /// while a subinterpreter still owns code or extension state.
+    export fn PythonEngine.newInterpreter(self:&Self):Result<PythonInterpreter,string>{
+        const state=read(self._state,value=>clone(value));
+        if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        if state.symbols.newInterpreter==0||state.symbols.endInterpreter==0||state.symbols.restoreThread==0{
+            return Err("this libpython does not expose the subinterpreter API");
+        }
+        if state.freeThreaded{unsafe _lock(&state);}
+        defer { if state.freeThreaded{unsafe _unlock(&state);} }
+        unsafe _voidP1(_function(state.symbols.restoreThread),unsafe fromAddress(state.mainThread));
+        const thread=unsafe _p0(_function(state.symbols.newInterpreter));
+        if thread.isNull(){
+            const saved=unsafe _p0(_function(state.symbols.saveThread));
+            write(self._state,value=>{value.mainThread=saved.address();});
+            return Err("Py_NewInterpreter failed");
+        }
+        const globals=match unsafe _mainDictionary(&state.symbols){
+            Ok(value)=>value,
+            Err(message)=>{
+                unsafe _voidP1(_function(state.symbols.endInterpreter),thread);
+                const saved=unsafe _p0(_function(state.symbols.saveThread));
+                write(self._state,value=>{value.mainThread=saved.address();});
+                return Err(message);
+            }
+        };
+        const saved=unsafe _p0(_function(state.symbols.saveThread));
+        unsafe _voidP1(_function(state.symbols.restoreThread),unsafe fromAddress(state.mainThread));
+        const main=unsafe _p0(_function(state.symbols.saveThread));
+        write(self._state,value=>{value.mainThread=main.address();value.subinterpreters+=1;});
+        return Ok(new PythonInterpreter{_state:share(new _SubState{
+            phase:_Phase.Ready,thread:saved.address(),globals:globals
+        }),_engine:clone(self._state)});
+    }
+    export fn PythonInterpreter.ready(self:&Self):bool=>read(self._state,value=>value.phase==_Phase.Ready);
+    export fn PythonInterpreter.closed(self:&Self):bool=>read(self._state,value=>value.phase==_Phase.Closed);
+    export fn PythonInterpreter.exec(self:&Self,source:&string):Result<null,string>{
+        const sub=read(self._state,value=>clone(value));
+        if sub.phase!=_Phase.Ready{return Err("Python subinterpreter is closed");}
+        if source.length>4194304{return Err("Python source exceeds4 Mi UTF-16 units");}
+        const state=read(self._engine,value=>clone(value));
+        if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        const code=utf8(source)?;
+        const address=code.address();
+        defer { unsafe free(unsafe fromAddress(address)); }
+        if state.freeThreaded{unsafe _lock(&state);}
+        defer { if state.freeThreaded{unsafe _unlock(&state);} }
+        unsafe _voidP1(_function(state.symbols.restoreThread),unsafe fromAddress(sub.thread));
+        defer { const saved=unsafe _p0(_function(state.symbols.saveThread));write(self._state,value=>{value.thread=saved.address();}); }
+        const status=unsafe _iPP(_function(state.symbols.runSimple),unsafe fromAddress(address),nullPointer());
+        if status!=0{return Err("Python subinterpreter exec failed: "+unsafe _lastError(&state));}
+        return Ok(null);
+    }
+    export fn PythonInterpreter.eval(self:&Self,expression:&string):Result<PythonValue,string>{
+        const sub=read(self._state,value=>clone(value));
+        if sub.phase!=_Phase.Ready{return Err("Python subinterpreter is closed");}
+        if expression.length>1048576{return Err("Python expression exceeds1 Mi UTF-16 units");}
+        const state=read(self._engine,value=>clone(value));
+        if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        const wrapper=_evalWrapper(expression)?;
+        const code=utf8(wrapper)?;
+        const address=code.address();
+        defer { unsafe free(unsafe fromAddress(address)); }
+        if state.freeThreaded{unsafe _lock(&state);}
+        defer { if state.freeThreaded{unsafe _unlock(&state);} }
+        unsafe _voidP1(_function(state.symbols.restoreThread),unsafe fromAddress(sub.thread));
+        defer { const saved=unsafe _p0(_function(state.symbols.saveThread));write(self._state,value=>{value.thread=saved.address();}); }
+        const status=unsafe _iPP(_function(state.symbols.runSimple),unsafe fromAddress(address),nullPointer());
+        if status!=0{return Err("Python subinterpreter eval failed: "+unsafe _lastError(&state));}
+        const key=utf8(_evalResult)?;
+        const value=unsafe _p2(_function(state.symbols.dictGetItemString),unsafe fromAddress(sub.globals),clone(key));
+        unsafe free(key);
+        if value.isNull(){return Err("Python subinterpreter eval produced no result");}
+        return unsafe _pyTo(&state,value);
+    }
+    export fn PythonInterpreter.callGlobal(self:&Self,function:&string,arguments:&PythonValue[]):Result<PythonValue,string>{
+        const sub=read(self._state,value=>clone(value));
+        if sub.phase!=_Phase.Ready{return Err("Python subinterpreter is closed");}
+        const state=read(self._engine,value=>clone(value));
+        if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        const functionName=utf8(function)?;
+        const functionAddress=functionName.address();
+        defer { unsafe free(unsafe fromAddress(functionAddress)); }
+        if state.freeThreaded{unsafe _lock(&state);}
+        defer { if state.freeThreaded{unsafe _unlock(&state);} }
+        unsafe _voidP1(_function(state.symbols.restoreThread),unsafe fromAddress(sub.thread));
+        defer { const saved=unsafe _p0(_function(state.symbols.saveThread));write(self._state,value=>{value.thread=saved.address();}); }
+        const callable=unsafe _p2(_function(state.symbols.dictGetItemString),unsafe fromAddress(sub.globals),unsafe fromAddress(functionAddress));
+        if callable.isNull(){return Err("Python subinterpreter function is not defined: "+function);}
+        let tuple=nullPointer();
+        if arguments.length!=0{
+            tuple=unsafe _pI64(_function(state.symbols.tupleNew),i64(arguments.length));
+            if tuple.isNull(){return Err("cannot create Python subinterpreter argument tuple");}
+            defer { unsafe _voidP1(_function(state.symbols.decref),clone(tuple)); }
+            let index=0;
+            while index<arguments.length{
+                const object=unsafe _pyFrom(&state,&arguments[index])?;
+                if unsafe _iPI64P(_function(state.symbols.tupleSetItem),clone(tuple),i64(index),clone(object))!=0{
+                    unsafe _voidP1(_function(state.symbols.decref),object);
+                    return Err("cannot fill Python subinterpreter argument tuple");
+                }
+                index+=1;
+            }
+        }
+        const result=unsafe _p2(_function(state.symbols.callObject),clone(callable),clone(tuple));
+        if result.isNull(){return Err("Python subinterpreter call failed: "+unsafe _lastError(&state));}
+        defer { unsafe _voidP1(_function(state.symbols.decref),clone(result)); }
+        return unsafe _pyTo(&state,clone(result));
+    }
+    /// Ends the subinterpreter on the owner thread. The engine's live count is
+    /// decremented only after Py_EndInterpreter returns.
+    export fn PythonInterpreter.close(self:&Self):bool{
+        const previous=write(self._state,(sub:&mut _SubState):_SubState|null=>{
+            if sub.phase!=_Phase.Ready{return null;}
+            sub.phase=_Phase.Closed;return clone(sub);
+        });
+        match previous{
+            sub:_SubState=>{
+                const state=read(self._engine,value=>clone(value));
+                if state.symbols.endInterpreter==0{return false;}
+                if state.freeThreaded{unsafe _lock(&state);}
+                defer { if state.freeThreaded{unsafe _unlock(&state);} }
+                unsafe _voidP1(_function(state.symbols.restoreThread),unsafe fromAddress(sub.thread));
+                unsafe _voidP1(_function(state.symbols.endInterpreter),unsafe fromAddress(sub.thread));
+                unsafe _voidP1(_function(state.symbols.restoreThread),unsafe fromAddress(state.mainThread));
+                const main=unsafe _p0(_function(state.symbols.saveThread));
+                write(self._engine,value=>{value.mainThread=main.address();if value.subinterpreters>0{value.subinterpreters-=1;}});
+                return true;
+            },
+            null=>{return false;}
+        }
+    }
+    export fn PythonEngine.liveInterpreters(self:&Self):int=>read(self._state,value=>value.subinterpreters);
+    export fn PythonEngine.pinCount(self:&Self):int=>read(self._state,value=>value.pins);
+    /// Binds one Python callback/generation lifetime to a retained-callback
+    /// generation. close() is idempotent; a retiring generation rejects new
+    /// pins and the engine refuses finalization while a pin is live.
+    export fn PythonEngine.pinGeneration(self:&Self,generation:&RetainedCallbackGeneration):Result<PythonGenerationPin,string>{
+        const state=read(self._state,value=>clone(value));
+        if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        if state.pins>=4096{return Err("Python generation pin capacity exceeded");}
+        const admission=generation.admit()?;
+        write(self._state,value=>{value.pins+=1;});
+        return Ok(new PythonGenerationPin{_engine:clone(self._state),_admission:admission,_active:share(true)});
+    }
     export fn PythonEngine.exec(self:&Self,source:&string):Result<null,string>{
         const state=read(self._state,value=>clone(value));
         if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        if state.freeThreaded{unsafe _lock(&state);}
+        defer { if state.freeThreaded{unsafe _unlock(&state);} }
         if source.length>4194304{return Err("Python source exceeds4 Mi UTF-16 units");}
         const code=utf8(source)?;
         const address=code.address();
@@ -349,6 +596,8 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
     export fn PythonEngine.eval(self:&Self,expression:&string):Result<PythonValue,string>{
         const state=read(self._state,value=>clone(value));
         if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        if state.freeThreaded{unsafe _lock(&state);}
+        defer { if state.freeThreaded{unsafe _unlock(&state);} }
         if expression.length>1048576{return Err("Python expression exceeds1 Mi UTF-16 units");}
         const wrapper=_evalWrapper(expression)?;
         const code=utf8(wrapper)?;
@@ -368,6 +617,8 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
     export fn PythonEngine.setGlobal(self:&Self,name:&string,value:PythonValue):Result<null,string>{
         const state=read(self._state,value=>clone(value));
         if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        if state.freeThreaded{unsafe _lock(&state);}
+        defer { if state.freeThreaded{unsafe _unlock(&state);} }
         if name.length==0||name.length>256{return Err("Python global name must contain 1..256 units");}
         const key=utf8(name)?;
         const address=key.address();
@@ -384,6 +635,8 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
     export fn PythonEngine.getGlobal(self:&Self,name:&string):Result<PythonValue,string>{
         const state=read(self._state,value=>clone(value));
         if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        if state.freeThreaded{unsafe _lock(&state);}
+        defer { if state.freeThreaded{unsafe _unlock(&state);} }
         if name.length==0||name.length>256{return Err("Python global name must contain 1..256 units");}
         const key=utf8(name)?;
         const address=key.address();
@@ -398,6 +651,8 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
     export fn PythonEngine.callGlobal(self:&Self,function:&string,arguments:&PythonValue[]):Result<PythonValue,string>{
         const state=read(self._state,value=>clone(value));
         if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        if state.freeThreaded{unsafe _lock(&state);}
+        defer { if state.freeThreaded{unsafe _unlock(&state);} }
         const functionName=utf8(function)?;
         const functionAddress=functionName.address();
         defer { unsafe free(unsafe fromAddress(functionAddress)); }
@@ -429,6 +684,8 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
     export fn PythonEngine.call(self:&Self,module:&string,function:&string,arguments:&PythonValue[]):Result<PythonValue,string>{
         const state=read(self._state,value=>clone(value));
         if state.phase!=_Phase.Ready{return Err("Python engine is closed");}
+        if state.freeThreaded{unsafe _lock(&state);}
+        defer { if state.freeThreaded{unsafe _unlock(&state);} }
         const moduleName=utf8(module)?;
         const functionName=utf8(function)?;
         const moduleAddress=moduleName.address();
@@ -465,7 +722,7 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
 
     export fn PythonEngine.close(self:&Self):bool{
         const previous=write(self._state,(state:&mut _PythonState):_PythonState|null=>{
-            if state.phase!=_Phase.Ready{return null;}
+            if state.phase!=_Phase.Ready||state.pins!=0||state.subinterpreters!=0{return null;}
             state.phase=_Phase.Closed;
             return clone(state);
         });
@@ -473,6 +730,7 @@ import native fn _pF64(address:Pointer,a:f64):Pointer from "pointer";
             state:_PythonState => {
                 unsafe _i0(_function(state.symbols.gilEnsure));
                 unsafe _i0(_function(state.symbols.finalize));
+                if !state.lock.isNull(){unsafe release(clone(state.lock));}
                 write(_owner,value=>{value=0;});
                 return true;
             },

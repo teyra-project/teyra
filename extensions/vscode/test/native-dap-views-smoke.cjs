@@ -84,6 +84,9 @@ async function run([backend, program, source, line]) {
     assert.match(byName.flags?.value || '', /false/);
     assert.match(byName.nested?.value || '', /array@0x[0-9a-f]+/);
     assert.match(byName.rows?.value || '', /length=2/);
+    if (byName.rows) assert.match(byName.rows.value, /count=7/);
+    if (byName.settled) assert.match(byName.settled.value, /Future<int> \(ready: 42\)/);
+    if (byName.waiting) assert.match(byName.waiting.value, /Future<int> \(pending\)/);
     await request('continue', {threadId:stopped.threadId});
     await event('terminated');
     console.log(JSON.stringify({backend, program, line:frame.line, views:{

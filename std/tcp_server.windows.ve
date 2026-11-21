@@ -1,0 +1,247 @@
+@cfg(os=="windows"&&(arch=="x86_64"||arch=="aarch64")){
+// Bounded HTTP/1 TCP server facade for checked Windows targets. Sockets and
+// readiness come from the shared Winsock adapter; TLS uses the pinned OpenSSL 3
+// provider. HTTP/2 streaming is intentionally absent from this slice and fails
+// closed through the ordinary method-not-found surface rather than pretending
+// to serialize frames.
+import {share,read,write,clone,replace} from "std/memory";
+import {utf8 as encodeUtf8} from "std/text";
+import {Future,ownFuture} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {IoLoop} from "std/io_loop";
+import {HttpHeader,HttpRequest,RequestParser,RequestLimits} from "std/http1_request";
+import {encodeHttp1ResponseHeaders} from "std/http1/stream";
+import {ByteStream,OwnedByteStream} from "std/net/stream";
+import {WindowsAcceptedSocket,WindowsTcpListener,listenWindowsTcp} from "std/net";
+import {TlsServerContext,newTlsServerContext,acceptTlsByteStream as acceptTlsStream,TlsServerProtocol,ClientCertificatePolicy} from "std/server/tls";
+import {ownWindowsAcceptedSocket} from "std/server/socket";
+
+const _MAX_BODY=33554432;
+const _READ_CHUNK=16384;
+const _DEADLINE_2=u64(30000000000);
+
+export struct HttpResponseHeader{name:string;value:string;}
+export struct HttpServeStats{accepted:u64;completed:u64;failed:u64;}
+export struct HttpResponse{status:int;body:u8[];headers:HttpResponseHeader[]=[];}
+export struct HttpResponseChunk{body:u8[];final:bool;}
+export struct HttpStreamResponse{status:int;next:fn():Result<HttpResponseChunk,string>;headers:HttpResponseHeader[]=[];}
+struct _ListenerState{listener:WindowsTcpListener;port:int;closed:bool;active:bool;tls:TlsServerContext|null;}
+export struct TcpListener{private _state:Shared<_ListenerState>;}
+
+fn _decimal(value:int):string{
+    if value<=0{return "0";}
+    let digits="";let remaining=value;
+    while remaining>0{
+        const digit=remaining%10;let character="0";
+        if digit==1{character="1";}else if digit==2{character="2";}else if digit==3{character="3";}else if digit==4{character="4";}
+        else if digit==5{character="5";}else if digit==6{character="6";}else if digit==7{character="7";}else if digit==8{character="8";}else if digit==9{character="9";}
+        digits=character+digits;remaining=remaining/10;
+    }
+    return digits;
+}
+export fn TcpListener.bindIpv4(address:&string,port:int):Result<Self,string>=>_bind(address,port,null);
+export fn TcpListener.bindTlsIpv4(address:&string,port:int,certificatePath:&string,privateKeyPath:&string):Result<Self,string>{
+    const context=newTlsServerContext(certificatePath,privateKeyPath,TlsServerProtocol.Http1,ClientCertificatePolicy.None,null)?;
+    return _bind(address,port,context);
+}
+fn _bind(address:&string,port:int,context:TlsServerContext|null):Result<TcpListener,string>{
+    if port<0||port>65535{return Err("TCP port is outside 0..65535");}
+    const listener=listenWindowsTcp(address,port,16)?;
+    return Ok(new TcpListener{_state:share(new _ListenerState{listener:listener,port:listener.port(),closed:false,active:false,tls:context})});
+}
+export fn TcpListener.localPort(self:&Self):int=>read(self._state,state=>state.port);
+export fn TcpListener.close(self:&Self):bool=>write(self._state,state=>{
+    if state.closed||state.active{return false;}
+    state.closed=true;
+    const closed=state.listener.close();
+    match &state.tls{context:TlsServerContext=>{context.close();},null=>{}}
+    return closed;
+});
+export fn TcpListener.shutdown(self:&Self):bool=>write(self._state,state=>{
+    if state.closed{return false;}
+    state.closed=true;state.active=false;
+    const closed=state.listener.close();
+    match &state.tls{context:TlsServerContext=>{context.close();},null=>{}}
+    return closed;
+});
+fn _claim(state:&Shared<_ListenerState>):bool=>write(state,value=>{
+    if value.closed||value.active{return false;}
+    value.active=true;return true;
+});
+fn _release(state:&Shared<_ListenerState>){write(state,value=>{value.active=false;});}
+fn _open(state:&Shared<_ListenerState>):bool=>read(state,value=>!value.closed);
+async fn _accept(state:Shared<_ListenerState>,deadline:u64):Result<OwnedByteStream,string>{
+    if !_open(&state){return Err("listener stopped");}
+    const socket=(await ownFuture(read(state,value=>value.listener.accept(deadline))))?;
+    const context=read(state,value=>clone(value.tls));
+    match context{selected:TlsServerContext=>{return await ownFuture(acceptTlsStream(&selected,socket,deadline));},null=>{return unsafe ownWindowsAcceptedSocket(socket);}}
+}
+fn _applicationHeaders(headers:&HttpResponseHeader[]):Result<HttpHeader[],string>{
+    let result:HttpHeader[]=[];let i=0;
+    while i<headers.length{
+        result.push(new HttpHeader{name:clone(headers[i].name),value:clone(headers[i].value)});i+=1;
+    }
+    return Ok(result);
+}
+fn _bufferedResponseHead(response:&HttpResponse,keepAlive:bool):Result<u8[],string>{
+    if response.status<200||response.status>599{return Err("HTTP response status must be in 200..599");}
+    if response.body.length>_MAX_BODY{return Err("HTTP response body exceeds 32 MiB");}
+    const statusForbidsBody=response.status==204||response.status==205||response.status==304;
+    if statusForbidsBody&&response.body.length>0{return Err("HTTP status forbids response content");}
+    const applicationHeaders=encodeHttp1ResponseHeaders(_applicationHeaders(&response.headers)?)?;
+    let contentLength="";
+    if response.status!=204&&response.status!=304{contentLength="Content-Length: "+_decimal(response.body.length)+"\r\n";}
+    let connection="close";if keepAlive{connection="keep-alive";}
+    const head="HTTP/1.1 "+_decimal(response.status)+" Response\r\n"+applicationHeaders+contentLength+"Connection: "+connection+"\r\n\r\n";
+    return encodeUtf8(&head);
+}
+async fn _writeResponse(stream:&ByteStream,response:HttpResponse,headRequest:bool,keepAlive:bool,deadline:u64):Result<null,string>{
+    const head=_bufferedResponseHead(&response,keepAlive)?;
+    (await ownFuture(stream.writeAll(head,deadline)))?;
+    if !headRequest&&response.body.length>0{const body=replace(response.body,[]);(await ownFuture(stream.writeAll(body,deadline)))?;}
+    return Ok(null);
+}
+async fn _writeStream(stream:&ByteStream,response:HttpStreamResponse,headRequest:bool,deadline:u64):Result<null,string>{
+    const statusForbidsBody=response.status==204||response.status==205||response.status==304;
+    if response.status<200||response.status>599{return Err("HTTP response status must be in 200..599");}
+    const applicationHeaders=encodeHttp1ResponseHeaders(_applicationHeaders(&response.headers)?)?;
+    const head="HTTP/1.1 "+_decimal(response.status)+" Response\r\n"+applicationHeaders+"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    (await ownFuture(stream.writeAll(encodeUtf8(&head)?,deadline)))?;
+    if headRequest{return Ok(null);}
+    while true{
+        const chunk=response.next()?;
+        if chunk.body.length>0{
+            const prefix=_decimal(chunk.body.length)+"\r\n";
+            (await ownFuture(stream.writeAll(encodeUtf8(&prefix)?,deadline)))?;
+            (await ownFuture(stream.writeAll(clone(chunk.body),deadline)))?;
+            (await ownFuture(stream.writeAll(encodeUtf8("\r\n")?,deadline)))?;
+        }
+        if chunk.final{return await ownFuture(stream.writeAll(encodeUtf8("0\r\n\r\n")?,deadline));}
+    }
+}
+struct _RequestRead{parser:RequestParser;request:HttpRequest|null;}
+async fn _readRequest(stream:&ByteStream,parser:RequestParser,deadline:u64):Result<_RequestRead,string>{
+    let current=parser;
+    while true{
+        match current.next()?{request:HttpRequest=>{return Ok(new _RequestRead{parser:current,request:request});},null=>{}}
+        const bytes=(await ownFuture(stream.read(_READ_CHUNK,deadline)))?;
+        if bytes.length==0{current.finish()?;return Ok(new _RequestRead{parser:current,request:null});}
+        current.feed(&bytes)?;
+    }
+}
+async fn _serveOne(state:Shared<_ListenerState>,handler:fn(&HttpRequest):Result<HttpResponse,string>,streamResponse:fn(&HttpRequest):Result<HttpStreamResponse,string>|null,keepAlive:bool,maxRequests:int):Result<HttpRequest,string>{
+    if !_claim(&state){return Err("TCP listener is closed or already serving");}
+    defer{_release(state);}
+    const deadline=monotonicNanos()+_DEADLINE_2;
+    const accepted=(await ownFuture(_accept(clone(state),deadline)))?;
+    defer{accepted.lifetime().close();}
+    const stream=accepted.stream();
+    let parser=RequestParser.make(RequestLimits.defaults());
+    if maxRequests>0{
+        let served=0;
+        while served<maxRequests{
+            const read=(await ownFuture(_readRequest(&stream,parser,deadline)))?;
+            parser=read.parser;const request=read.request;
+            match request{value:HttpRequest=>{
+                const headRequest=value.method=="HEAD";
+                match &streamResponse{writer:fn(&HttpRequest):Result<HttpStreamResponse,string>=>{
+                    const response=writer(&value)?;(await ownFuture(_writeStream(&stream,response,headRequest,deadline)))?;
+                },null=>{
+                    const response=handler(&value)?;(await ownFuture(_writeResponse(&stream,response,headRequest,keepAlive,deadline)))?;
+                }}
+                served+=1;
+                if !keepAlive||!value.keepAlive{return Ok(value);}
+            },null=>{return Err("HTTP connection closed before a complete request");}}
+        }
+        return Err("HTTP keep-alive request limit reached");
+    }
+    const read=(await ownFuture(_readRequest(&stream,parser,deadline)))?;
+    const request=read.request;
+    match request{value:HttpRequest=>{
+        const headRequest=value.method=="HEAD";
+        match &streamResponse{writer:fn(&HttpRequest):Result<HttpStreamResponse,string>=>{
+            const response=writer(&value)?;(await ownFuture(_writeStream(&stream,response,headRequest,deadline)))?;
+        },null=>{
+            const response=handler(&value)?;(await ownFuture(_writeResponse(&stream,response,headRequest,false,deadline)))?;
+        }}
+        return Ok(value);
+    },null=>{return Err("HTTP connection closed before a complete request");}}
+}
+
+async fn _serveStatic(state:Shared<_ListenerState>,status:int,body:u8[]):Result<HttpRequest,string>{
+    if !_claim(&state){return Err("TCP listener is closed or already serving");}
+    defer{_release(state);}
+    const deadline=monotonicNanos()+_DEADLINE_2;
+    const accepted=(await ownFuture(_accept(clone(state),deadline)))?;
+    defer{accepted.lifetime().close();}
+    const stream=accepted.stream();
+    const parser=RequestParser.make(RequestLimits.defaults());
+    const read=(await ownFuture(_readRequest(&stream,parser,deadline)))?;
+    match read.request{value:HttpRequest=>{
+        (await ownFuture(_writeResponse(&stream,new HttpResponse{status:status,body:body},value.method=="HEAD",false,deadline)))?;
+        return Ok(value);
+    },null=>{return Err("HTTP connection closed before a complete request");}}
+}
+
+export fn TcpListener.serveOneWith(self:&Self,loop:&IoLoop,handler:fn(&HttpRequest):Result<HttpResponse,string>):Future<Result<HttpRequest,string>>{
+    const state=clone(self._state);return _serveOne(state,handler,null,false,0);
+}
+export fn TcpListener.serveOne(self:&Self,loop:&IoLoop,status:int,body:&u8[]):Future<Result<HttpRequest,string>>{
+    return _serveStatic(clone(self._state),status,clone(body));
+}
+export fn TcpListener.serveWith(self:&Self,loop:&IoLoop,handler:fn(&HttpRequest):Result<HttpResponse,string>):Future<Result<HttpServeStats,string>>{
+    return _serveLoop(clone(self._state),handler,64,new HttpServeStats{accepted:u64(0),completed:u64(0),failed:u64(0)});
+}
+export fn TcpListener.serveConnectionsWith(self:&Self,loop:&IoLoop,maxConnections:int,handler:fn(&HttpRequest):Result<HttpResponse,string>):Future<Result<HttpServeStats,string>>{
+    if maxConnections<1||maxConnections>1024{return Future<Result<HttpServeStats,string>>.ready(Err("connection limit must be in 1..1024"));}
+    return _serveLoop(clone(self._state),handler,maxConnections,new HttpServeStats{accepted:u64(0),completed:u64(0),failed:u64(0)});
+}
+async fn _serveLoop(state:Shared<_ListenerState>,handler:fn(&HttpRequest):Result<HttpResponse,string>,limit:int,initial:HttpServeStats):Result<HttpServeStats,string>{
+    let stats=initial;
+    while stats.accepted<u64(limit){
+        if !_open(&state){break;}
+        const result=await ownFuture(_serveOne(clone(state),handler,null,false,1));
+        match result{Ok(_)=>{stats.accepted+=u64(1);stats.completed+=u64(1);},Err(message)=>{
+            if !_open(&state){break;}
+            stats.failed+=u64(1);return Err(message);
+        }}
+    }
+    return Ok(stats);
+}
+export fn TcpListener.serveKeepAliveWith(self:&Self,loop:&IoLoop,maxRequests:int,handler:fn(&HttpRequest):Result<HttpResponse,string>):Future<Result<int,string>>{
+    if maxRequests<1||maxRequests>1024{return Future<Result<int,string>>.ready(Err("keep-alive limit must be in 1..1024"));}
+    return _keepAlive(clone(self._state),handler,maxRequests);
+}
+async fn _keepAlive(state:Shared<_ListenerState>,handler:fn(&HttpRequest):Result<HttpResponse,string>,maxRequests:int):Result<int,string>{
+    if !_claim(&state){return Err("TCP listener is closed or already serving");}
+    defer{_release(state);}
+    const deadline=monotonicNanos()+_DEADLINE_2;
+    const accepted=(await ownFuture(_accept(clone(state),deadline)))?;
+    defer{accepted.lifetime().close();}
+    const stream=accepted.stream();
+    let parser=RequestParser.make(RequestLimits.defaults());let count=0;
+    while count<maxRequests{
+        const read=(await ownFuture(_readRequest(&stream,parser,deadline)))?;
+        parser=read.parser;
+        match read.request{value:HttpRequest=>{
+            const response=handler(&value)?;
+            (await ownFuture(_writeResponse(&stream,response,value.method=="HEAD",true,deadline)))?;
+            count+=1;if !value.keepAlive{break;}
+        },null=>{return Err("HTTP connection closed before a complete request");}}
+    }
+    return Ok(count);
+}
+export fn TcpListener.serveOneStreamWith(self:&Self,loop:&IoLoop,handler:fn(&HttpRequest):Result<HttpStreamResponse,string>):Future<Result<HttpRequest,string>>{
+    const state=clone(self._state);
+    return _serveOne(state,request=>Err("stream handler is not configured"),handler,false,0);
+}
+export fn TcpListener.acceptTlsByteStream(self:&Self,context:&TlsServerContext,loop:&IoLoop,deadlineNanos:u64):Future<Result<OwnedByteStream,string>>{
+    const state=clone(self._state);
+    return _acceptTls(state,context,deadlineNanos);
+}
+async fn _acceptTls(state:Shared<_ListenerState>,context:&TlsServerContext,deadline:u64):Result<OwnedByteStream,string>{
+    if !_open(&state){return Err("listener stopped");}
+    const socket=(await ownFuture(read(state,value=>value.listener.accept(deadline))))?;
+    return await ownFuture(acceptTlsStream(context,socket,deadline));
+}
+}

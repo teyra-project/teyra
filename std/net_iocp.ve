@@ -1,0 +1,206 @@
+// Completion-based TCP connect for checked Windows targets.
+//
+// The socket is created with WSA_FLAG_OVERLAPPED, associated with a private
+// owner-thread IOCP and connected through ConnectEx. Completion is dequeued by
+// the owning async task; cancellation issues CancelIoEx and drains the single
+// owned completion packet before any buffer, OVERLAPPED or socket is released.
+@cfg(os=="windows"&&(arch=="x86_64"||arch=="aarch64")) {
+import {Pointer,fromAddress,nullPointer,bytes as packedBytes,free} from "std/ffi";
+import {allocate,release,fill,storeU16,storeU32,storeU64,loadU16,loadU32,loadU64} from "std/raw";
+import {share,read,write} from "std/memory";
+import {sleep,ownFuture} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {toString} from "std/text";
+
+const _INVALID_SOCKET=u64(18446744073709551615);
+const _INVALID_HANDLE=u64(18446744073709551615);
+const _ERROR_IO_PENDING=997;
+const _WAIT_TIMEOUT=258;
+const _SIO_GET_EXTENSION_FUNCTION_POINTER=u32(3355443206); // 0xC8000006
+const _SO_UPDATE_CONNECT_CONTEXT=0x7010;
+const _MAX_LINGER_PACKETS=64;
+
+import native fn _wsaStart(version:u16,data:Pointer):int from "ws2_32.dll" as "WSAStartup";
+import native fn _wsaEnd():int from "ws2_32.dll" as "WSACleanup";
+import native fn _wsaError():int from "ws2_32.dll" as "WSAGetLastError";
+import native fn _socket(family:int,kind:int,protocol:int,info:Pointer,group:u32,flags:u32):u64 from "ws2_32.dll" as "WSASocketW";
+import native fn _closeSocket(socket:u64):int from "ws2_32.dll" as "closesocket";
+import native fn _bind(socket:u64,address:Pointer,length:int):int from "ws2_32.dll" as "bind";
+import native fn _control(socket:u64,command:int,value:&mut u32):int from "ws2_32.dll" as "ioctlsocket";
+import native fn _setOption(socket:u64,level:int,name:int,value:Pointer,length:int):int from "ws2_32.dll" as "setsockopt";
+import native fn _ioctl(socket:u64,code:u32,input:Pointer,inputLength:u32,output:Pointer,outputLength:u32,transferred:&mut u32,overlapped:Pointer,completion:Pointer):int from "ws2_32.dll" as "WSAIoctl";
+import native fn _connectEx(function:Pointer,socket:u64,address:Pointer,length:int,buffer:Pointer,bufferLength:u32,sent:&mut u32,overlapped:Pointer):int from "pointer" as "ConnectEx";
+import native fn _createPort(file:Pointer,existing:Pointer,key:u64,threads:u32):Pointer from "kernel32.dll" as "CreateIoCompletionPort";
+import native fn _dequeue(port:Pointer,bytes:&mut u32,key:&mut u64,overlap:&mut Pointer,milliseconds:u32):int from "kernel32.dll" as "GetQueuedCompletionStatus";
+import native fn _cancel(file:Pointer,overlapped:Pointer):int from "kernel32.dll" as "CancelIoEx";
+import native fn _closeHandle(handle:Pointer):int from "kernel32.dll" as "CloseHandle";
+import native fn _error():u32 from "kernel32.dll" as "GetLastError";
+
+fn _valid(socket:u64):bool=>socket!=_INVALID_SOCKET;
+fn _message(operation:&string,code:int):string=>operation+" failed (Windows "+toString(code)+")";
+fn _connectError(code:int):string {
+    if code==10061{return "TCP connect failed (connection refused)";}
+    if code==10060{return "TCP connect failed (timed out)";}
+    if code==10051{return "TCP connect failed (network unreachable)";}
+    if code==10065{return "TCP connect failed (host unreachable)";}
+    if code==10049{return "TCP connect failed (address unavailable)";}
+    return _message("ConnectEx",code);
+}
+unsafe fn _start():bool {
+    // Win64 WSADATA is 408 bytes and begins with the negotiated wVersion.
+    const data=allocate(u64(408));
+    if data.isNull(){return false;}
+    const address=data.address();defer{release(fromAddress(address));}
+    if _wsaStart(u16(514),fromAddress(address))!=0{return false;}
+    if loadU16(fromAddress(address))!=u16(514){_wsaEnd();return false;}
+    // Cold native symbol resolution must not replace a socket status.
+    _wsaError();return true;
+}
+unsafe fn _begin(family:int):u64 {
+    const socket=_socket(family,1,6,nullPointer(),u32(0),u32(129));
+    if !_valid(socket){return socket;}
+    let mode=u32(1);
+    if _control(socket,-2147195266,mode)!=0{_closeSocket(socket);return _INVALID_SOCKET;}
+    return socket;
+}
+fn _addressLength(family:int):int{if family==2{return 16;}if family==23{return 28;}return 0;}
+unsafe fn _bindAny(socket:u64,family:int):Result<null,string>{
+    const length=_addressLength(family);
+    if length==0{return Err("ConnectEx requires an IPv4 or IPv6 address family");}
+    const storage=allocate(u64(length));
+    if storage.isNull(){return Err("cannot allocate ConnectEx bind address");}
+    const address=storage.address();defer{release(fromAddress(address));}
+    fill(fromAddress(address),u8(0),length);storeU16(fromAddress(address),u16(family));
+    if _bind(socket,fromAddress(address),length)!=0{return Err(_message("bind ConnectEx socket",_wsaError()));}
+    return Ok(null);
+}
+unsafe fn _connectPointer(socket:u64):Result<Pointer,string>{
+    // WSAID_CONNECTEX = {25A207B9-DDF3-4660-8E58-76E9C0C6BCE8}
+    const guid=packedBytes([u8(185),u8(7),u8(162),u8(37),u8(243),u8(221),u8(96),u8(70),u8(142),u8(88),u8(118),u8(233),u8(192),u8(198),u8(188),u8(232)]);
+    const guidAddress=guid.address();defer{free(fromAddress(guidAddress));}
+    const slot=allocate(u64(8));
+    if slot.isNull(){return Err("cannot allocate ConnectEx function pointer");}
+    const slotAddress=slot.address();defer{release(fromAddress(slotAddress));}
+    storeU64(fromAddress(slotAddress),u64(0));
+    let transferred=u32(0);
+    if _ioctl(socket,_SIO_GET_EXTENSION_FUNCTION_POINTER,fromAddress(guidAddress),u32(16),fromAddress(slotAddress),u32(8),transferred,nullPointer(),nullPointer())!=0{
+        return Err(_message("resolve ConnectEx",_wsaError()));
+    }
+    if transferred!=u32(8){return Err("ConnectEx provider returned an incomplete function pointer");}
+    const pointer=fromAddress(loadU64(fromAddress(slotAddress)));
+    if pointer.isNull(){return Err("ConnectEx provider returned a null function pointer");}
+    return Ok(pointer);
+}
+unsafe fn _associate(socket:u64,port:u64):Result<null,string>{
+    const associated=_createPort(fromAddress(socket),fromAddress(port),socket,u32(0));
+    if associated.isNull(){return Err(_message("associate ConnectEx socket",_error()));}
+    return Ok(null);
+}
+// A single private port means one packet at a time, but linger still drains a
+// bounded number so a stale packet can never be mistaken for this operation.
+unsafe fn _drain(port:u64,overlapped:u64):bool {
+    let index=0;
+    while index<_MAX_LINGER_PACKETS{
+        let bytes=u32(0);let key=u64(0);let packet=nullPointer();
+        const ok=_dequeue(fromAddress(port),bytes,key,packet,u32(100));
+        if !packet.isNull(){
+            if packet.address()==overlapped{return true;}
+            index+=1;continue;
+        }
+        if ok==0&&_error()==u32(_WAIT_TIMEOUT){continue;}
+        return false;
+    }
+    return false;
+}
+async fn _awaitCompletion(port:u64,overlapped:u64,deadline:u64):Result<null,string>{
+    while true{
+        if monotonicNanos()>=deadline{return Err("TCP connect deadline exceeded");}
+        let bytes=u32(0);let key=u64(0);let packet=nullPointer();
+        const ok=_dequeue(fromAddress(port),bytes,key,packet,u32(0));
+        if !packet.isNull(){
+            if ok==0{return Err(_connectError(int(_error())));}
+            return Ok(null);
+        }
+        if ok==0&&_error()!=u32(_WAIT_TIMEOUT){return Err(_message("dequeue ConnectEx completion",_error()));}
+        // No packet yet: the owner task yields instead of blocking the executor.
+        await sleep(0);
+    }
+}
+// The caller owns the returned SOCKET and must release it with closeSocket or
+// transfer it into std/net/tcp. All failure paths close the socket, port,
+// OVERLAPPED and resolver buffers and balance WSAStartup.
+export async fn connectSocket(address:&u8[],family:int,deadline:u64):Result<u64,string>{
+    const length=_addressLength(family);
+    if length==0{return Err("ConnectEx requires an IPv4 or IPv6 address family");}
+    if address.length!=length{return Err("ConnectEx address length does not match its family");}
+    if monotonicNanos()>=deadline{return Err("TCP connect deadline exceeded");}
+    if !(unsafe _start()){return Err("cannot initialize Winsock");}
+    const started=share(true);
+    defer{if read(started,value=>value){unsafe _wsaEnd();}}
+    const socket=unsafe _begin(family);
+    if !_valid(socket){return Err("cannot open overlapped TCP socket");}
+    const socketOwner=share(true);
+    defer{if read(socketOwner,value=>value){unsafe _closeSocket(socket);}}
+    const function=unsafe _connectPointer(socket)?;
+    (unsafe _bindAny(socket,family))?;
+    const port=unsafe _createPort(fromAddress(_INVALID_HANDLE),nullPointer(),u64(0),u32(1));
+    if port.isNull(){return Err(_message("CreateIoCompletionPort",unsafe _error()));}
+    const portAddress=port.address();
+    const portOwner=share(true);
+    defer{if read(portOwner,value=>value){unsafe _closeHandle(fromAddress(portAddress));}}
+    (unsafe _associate(socket,portAddress))?;
+    // The kernel reads the packed address during ConnectEx. Register its
+    // cleanup before the cancellation guard so cancellation drains first.
+    const native=unsafe packedBytes(address);
+    const nativeAddress=native.address();
+    defer{unsafe free(fromAddress(nativeAddress));}
+    // Win64 OVERLAPPED is 32 bytes. Bytes-transferred stays outside it.
+    const overlapped=unsafe allocate(u64(40));
+    if overlapped.isNull(){return Err("cannot allocate ConnectEx OVERLAPPED");}
+    const overlappedAddress=overlapped.address();
+    unsafe fill(fromAddress(overlappedAddress),u8(0),40);
+    const pending=share(false);
+    defer{
+        if read(pending,value=>value){
+            unsafe _cancel(fromAddress(socket),fromAddress(overlappedAddress));
+            // CancelIoEx only requests cancellation. The owned packet must be
+            // dequeued before its OVERLAPPED or the port can be released.
+            if !(unsafe _drain(portAddress,overlappedAddress)){
+                // Without a terminal packet the kernel may still write into
+                // this OVERLAPPED. Fail closed instead of freeing live native
+                // storage; panic exits without unwinding.
+                panic("ConnectEx cancellation did not reach a terminal packet");
+            }
+        }
+        unsafe release(fromAddress(overlappedAddress));
+    }
+    unsafe storeU32(fromAddress(overlappedAddress+32),u32(0));
+    const status=unsafe _connectEx(function,socket,fromAddress(nativeAddress),length,nullPointer(),u32(0),fromAddress(overlappedAddress+32),fromAddress(overlappedAddress));
+    if status==0{
+        const code=unsafe _wsaError();
+        if code!=_ERROR_IO_PENDING&&code!=10035&&code!=10036{return Err(_connectError(code));}
+        write(pending,value=>{value=true;});
+    }
+    (await ownFuture(_awaitCompletion(portAddress,overlappedAddress,deadline)))?;
+    write(pending,value=>{value=false;});
+    // Recommended after ConnectEx so later socket APIs observe the context.
+    unsafe _setOption(socket,65535,_SO_UPDATE_CONNECT_CONTEXT,nullPointer(),0);
+    unsafe _closeHandle(fromAddress(portAddress));write(portOwner,value=>{value=false;});
+    write(socketOwner,value=>{value=false;});
+    write(started,value=>{value=false;});
+    return Ok(socket);
+}
+// Releases a SOCKET returned by connectSocket. The caller must not use it
+// after this call. Ownership is not implicitly transferred.
+export fn closeSocket(socket:u64){
+    if _valid(socket){unsafe _closeSocket(socket);}
+    unsafe _wsaEnd();
+}
+}
+// Unsupported Windows architectures keep the same checked surface and fail
+// closed before touching a socket or provider.
+@cfg(os=="windows"&&arch!="x86_64"&&arch!="aarch64") {
+import {Future} from "std/tasks";
+export async fn connectSocket(address:&u8[],family:int,deadline:u64):Result<u64,string>=>Err("IOCP ConnectEx requires a checked Windows 64-bit ABI");
+export fn closeSocket(socket:u64){}
+}

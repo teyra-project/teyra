@@ -8,17 +8,30 @@ import {Map} from "std/maps";
 import {share,read,write,clone,replace,downgrade,upgrade} from "std/memory";
 
 export enum HmrPhase {Staging,Active,Retiring,Retired,Failed}
+export enum HmrSwitchState {Staged,Committed,RolledBack}
 export struct HmrLimits {maxGenerations:int;maxCallbacks:int;maxServices:int;maxTasks:int;}
 export struct HmrGeneration {private _state:Shared<_Generation>;}
-struct _Service {resource:NativeResource;}
+struct _Service {resource:NativeResource;remove:(fn():void)|null;}
+// A closure pin names checked code that may still be invoked: a closure body,
+// descriptor table or host adapter. It is a lifecycle lease, not a native
+// address, and blocks retirement until the owner releases it.
+struct _ClosurePin {name:string;specialization:u64;descriptor:u64;}
 struct _Generation {
     id:u64;phase:HmrPhase;state:DevStateGeneration;
-    callbacks:Map<u64,bool>;services:Map<u64,_Service>;nextCallback:u64;nextService:u64;
+    callbacks:Map<u64,bool>;services:Map<u64,_Service>;closures:Map<u64,_ClosurePin>;nextCallback:u64;nextService:u64;nextClosure:u64;
     tasks:Map<u64,u64>;nextTask:u64;maxCallbacks:int;maxServices:int;maxTasks:int;
 }
 struct _Host {generations:Map<u64,HmrGeneration>;active:u64;limits:HmrLimits;taskOwners:Map<u64,u64>;closed:bool;}
 export struct HmrHost {private _state:Shared<_Host>;}
 export struct HmrLease {private _state:Shared<_Generation>;private _pin:u64;private _active:Shared<bool>;}
+struct _StagedSwitch {
+    host:Shared<_Host>;from:HmrGeneration;to:HmrGeneration;result:DevTransferResult;
+    oldPin:u64;newPin:u64;state:HmrSwitchState;
+}
+// A staged switch keeps both generations pinned after data migration but
+// before activation. Commit is the only place that changes the active
+// generation; rollback always leaves the previous generation active.
+export struct HmrStagedSwitch {private _owner:Shared<_StagedSwitch>;private _active:Shared<bool>;}
 
 fn _id(value:u64):bool=>value>0&&value<u64(9223372036854775808);
 fn _limits(value:&HmrLimits):Result<null,string>{
@@ -31,7 +44,7 @@ fn _limits(value:&HmrLimits):Result<null,string>{
 fn _generation(id:u64,descriptors:&DevTransferDescriptor[],limits:&HmrLimits):Result<HmrGeneration,string>{
     if !_id(id){return Err("HMR generation id must be nonzero and below 2^63");}
     const state=makeGeneration(id,descriptors)?;
-    return Ok(new HmrGeneration{_state:share(new _Generation{id:id,phase:HmrPhase.Staging,state:state,callbacks:Map<u64,bool>.make(),services:Map<u64,_Service>.make(),nextCallback:1,nextService:1,tasks:Map<u64,u64>.make(),nextTask:1,maxCallbacks:limits.maxCallbacks,maxServices:limits.maxServices,maxTasks:limits.maxTasks})});
+    return Ok(new HmrGeneration{_state:share(new _Generation{id:id,phase:HmrPhase.Staging,state:state,callbacks:Map<u64,bool>.make(),services:Map<u64,_Service>.make(),closures:Map<u64,_ClosurePin>.make(),nextCallback:1,nextService:1,nextClosure:1,tasks:Map<u64,u64>.make(),nextTask:1,maxCallbacks:limits.maxCallbacks,maxServices:limits.maxServices,maxTasks:limits.maxTasks})});
 }
 export fn makeHost(limits:HmrLimits):Result<HmrHost,string>{
     _limits(&limits)?;
@@ -55,6 +68,7 @@ export fn HmrGeneration.id(self:&Self):u64=>read(self._state,state=>state.id);
 export fn HmrGeneration.phase(self:&Self):HmrPhase=>read(self._state,state=>state.phase);
 export fn HmrGeneration.pinCount(self:&Self):int=>read(self._state,state=>state.state.pinCount());
 export fn HmrGeneration.callbackCount(self:&Self):int=>read(self._state,state=>state.callbacks.size());
+export fn HmrGeneration.closureCount(self:&Self):int=>read(self._state,state=>state.closures.size());
 export fn HmrGeneration.serviceCount(self:&Self):int=>read(self._state,state=>state.services.size());
 // A task pin ties an executor task to the generation whose code it may call.
 // The host rejects two generations owning one task id; release is idempotent
@@ -112,6 +126,20 @@ export fn HmrGeneration.releaseTask(self:&Self,task:u64,token:u64):Result<bool,s
 export fn HmrGeneration.invalidateCallbacks(self:&Self):int{
     return write(self._state,state=>{const count=state.callbacks.size();state.callbacks.clear();return count;});
 }
+export fn HmrGeneration.pinClosure(self:&Self,name:&string,specialization:u64,descriptor:u64):Result<u64,string>{
+    if name.length==0||name.length>256||name.indexOf("\0",0)>=0{return Err("HMR closure pin name must contain 1..256 units without NUL");}
+    if specialization==0||descriptor==0{return Err("HMR closure pin requires nonzero specialization and descriptor identities");}
+    return write(self._state,(state:&mut _Generation):Result<u64,string>=>{
+        if !_open(state.phase){return Err("HMR generation cannot issue a closure pin");}
+        if state.closures.size()>=state.maxCallbacks||state.nextClosure==u64(18446744073709551615){return Err("HMR closure pin capacity exhausted");}
+        const id=state.nextClosure;state.nextClosure+=1;
+        state.closures.set(id,new _ClosurePin{name:clone(name),specialization:specialization,descriptor:descriptor});return Ok(id);
+    });
+}
+export fn HmrGeneration.releaseClosure(self:&Self,token:u64):Result<bool,string>{
+    if token==0{return Err("HMR closure pin token must be nonzero");}
+    return Ok(write(self._state,state=>state.closures.remove(token)!=null));
+}
 fn _serviceClosed(weak:&Weak<_Generation>,id:u64){
     match upgrade(weak){state:Shared<_Generation>=>{write(state,value=>{value.services.remove(id);});},null=>{}}
 }
@@ -121,12 +149,17 @@ export fn HmrGeneration.trackService(self:&Self,resource:&NativeResource):Result
     const id=write(self._state,(state:&mut _Generation):Result<u64,string>=>{
         if !_open(state.phase){return Err("HMR generation cannot admit a service");}
         if state.services.size()>=state.maxServices||state.nextService==u64(18446744073709551615){return Err("HMR service capacity exhausted");}
-        const id=state.nextService;state.nextService+=1;state.services.set(id,new _Service{resource:clone(resource)});return Ok(id);
+        const id=state.nextService;state.nextService+=1;state.services.set(id,new _Service{resource:clone(resource),remove:null});return Ok(id);
     })?;
-    match resource.onClosed(()=>_serviceClosed(weak,id)){
-        Ok(_)=>{return Ok(id);},
+    const remove=match resource.onClosed(()=>_serviceClosed(weak,id)){
+        Ok(action)=>action,
         Err(error)=>{write(self._state,state=>{state.services.remove(id);});return Err(error);}
-    }
+    };
+    const retained=write(self._state,state=>{
+        match state.services.get(id){entry:_Service=>{let next=entry;next.remove=clone(remove);state.services.set(id,next);return true;},null=>{return false;}}
+    });
+    if !retained{remove();}
+    return Ok(id);
 }
 export fn HmrGeneration.closeServices(self:&Self):Result<int,string>{
     const services=read(self._state,state=>{
@@ -166,11 +199,46 @@ export fn HmrHost.releaseTask(self:&Self,generation:&HmrGeneration,task:u64,toke
     }
     return Ok(released);
 }
+// Move one host-owned service lease to another resident generation without
+// closing it. The old close callback is detached and an equivalent lease is
+// registered against the receiving generation. Any failure restores the
+// original entry and ownership callback.
+export fn HmrHost.transferService(self:&Self,from:&HmrGeneration,to:&HmrGeneration,token:u64):Result<u64,string>{
+    if token==0{return Err("HMR service token must be nonzero");}
+    if read(from._state,state=>state.id)==read(to._state,state=>state.id){return Err("HMR service transfer requires two generations");}
+    const detached=write(from._state,(state:&mut _Generation):Result<_Service,string>=>{
+        if !_open(state.phase){return Err("HMR source generation cannot release a service");}
+        match state.services.remove(token){found:_Service=>{return Ok(found);},null=>{return Err("HMR service token is not resident in the source generation");}}
+    });
+    let service=match detached{Ok(value)=>value,Err(error)=>{return Err(clone<string>(error));}};
+    const oldRemove=replace(service.remove,null);
+    const oldResource=clone(service.resource);
+    const restore=()=>{write(from._state,state=>{state.services.set(token,new _Service{resource:clone<NativeResource>(oldResource),remove:clone(oldRemove)});});};
+    const weak=downgrade(to._state);
+    const attached=write(to._state,(state:&mut _Generation):Result<u64,string>=>{
+        if !_open(state.phase){return Err("HMR target generation cannot admit a service");}
+        if state.services.size()>=state.maxServices||state.nextService==u64(18446744073709551615){return Err("HMR target service capacity exhausted");}
+        const id=state.nextService;state.nextService+=1;state.services.set(id,new _Service{resource:clone<NativeResource>(oldResource),remove:null});return Ok(id);
+    });
+    const id=match attached{Ok(value)=>value,Err(error)=>{restore();return Err(clone<string>(error));}};
+    const remove=match oldResource.onClosed(()=>_serviceClosed(weak,id)){
+        Ok(action)=>action,
+        Err(error)=>{write(to._state,state=>{state.services.remove(id);});restore();return Err(error);}
+    };
+    const retained=write(to._state,state=>{
+        match state.services.get(id){entry:_Service=>{let next=entry;next.remove=clone(remove);state.services.set(id,next);return true;},null=>{return false;}}
+    });
+    if !retained{remove();restore();return Err("HMR transferred service disappeared during admission");}
+    match oldRemove{action:fn():void=>{action();},null=>{}}
+    return Ok(id);
+}
 export fn HmrGeneration.retire(self:&Self):Result<null,string>{
     const callbacks=read(self._state,state=>state.callbacks.size());
     if callbacks!=0{return Err("HMR generation still has retained callbacks");}
     const tasks=read(self._state,state=>state.tasks.size());
     if tasks!=0{return Err("HMR generation still has pinned tasks");}
+    const closures=read(self._state,state=>state.closures.size());
+    if closures!=0{return Err("HMR generation still has live closure pins");}
     const pins=read(self._state,state=>state.state.pinCount());
     if pins!=0{return Err("HMR generation still has live pins");}
     (self.closeServices())?;
@@ -191,16 +259,64 @@ fn _activate(host:&Shared<_Host>,id:u64):Result<null,string>{
     });
 }
 export fn HmrHost.activate(self:&Self,generation:&HmrGeneration):Result<null,string>=>_activate(self._state,generation.id());
-// A switch pins the old generation while migrating into the new catalog. A
-// failed migration leaves the old generation active and releases both pins.
+// A staged switch pins both generations and runs data migration without
+// changing the active generation. The caller commits only after every
+// host-owned service has been handed over and async work has drained.
+export fn HmrHost.stageSwitch(self:&Self,from:&HmrGeneration,to:&HmrGeneration,snapshot:&DevStateSnapshot,
+    mode:DevTransferMode,migrate:&fn(&DevStateEntry,&DevTransferDescriptor):Result<DevStateValue,string>):Result<HmrStagedSwitch,string>{
+    if from.id()==to.id(){return Err("HMR switch requires two different generations");}
+    if from.pinCount()!=0{return Err("HMR switch requires the previous generation drained of async frames and leases");}
+    const oldPin=from.pin()?;
+    const newPin=match to.pin(){Ok(value)=>value,Err(error)=>{match from.release(oldPin){Ok(_)=>{},Err(_)=>{}};return Err(error);}};
+    const result=_genTransfer(to,snapshot,mode,migrate);
+    const value=match result{Ok(found)=>found,Err(error)=>{match from.release(oldPin){Ok(_)=>{},Err(_)=>{}};match to.release(newPin){Ok(_)=>{},Err(_)=>{}};return Err(clone<string>(error));}};
+    return Ok(new HmrStagedSwitch{_owner:share(new _StagedSwitch{host:clone(self._state),from:clone(from),to:clone(to),result:value,oldPin:oldPin,newPin:newPin,state:HmrSwitchState.Staged}),_active:share(true)});
+}
+// A switch pins the previous generation while migrating into the new catalog.
+// A failed migration leaves the previous generation active and releases both
+// pins. It is stage+commit with no caller-visible intermediate state.
 export fn HmrHost.switchTo(self:&Self,from:&HmrGeneration,to:&HmrGeneration,snapshot:&DevStateSnapshot,
     mode:DevTransferMode,migrate:&fn(&DevStateEntry,&DevTransferDescriptor):Result<DevStateValue,string>):Result<DevTransferResult,string>{
-    if from.id()==to.id(){return Err("HMR switch requires two different generations");}
-    const oldPin=from.pin()?;
-    const newPin=to.pin()?;
-    defer {match from.release(oldPin){Ok(_)=>{},Err(_)=>{}};match to.release(newPin){Ok(_)=>{},Err(_)=>{}};}
-    const result=_genTransfer(to,snapshot,mode,migrate);
-    match &result{Ok(value)=>{self.activate(to)?;return Ok(clone<DevTransferResult>(value));},Err(error)=>{return Err(clone<string>(error));}}
+    const staged=self.stageSwitch(from,to,snapshot,mode,migrate)?;
+    return staged.commit();
+}
+export fn HmrStagedSwitch.state(self:&Self):HmrSwitchState=>read(self._owner,owner=>owner.state);
+export fn HmrStagedSwitch.preview(self:&Self):DevTransferResult=>read(self._owner,owner=>clone<DevTransferResult>(owner.result));
+export fn HmrStagedSwitch.commit(self:&Self):Result<DevTransferResult,string>{
+    const action=read(self._owner,owner=>new _SwitchAction{host:clone(owner.host),from:clone(owner.from),to:clone(owner.to),result:clone<DevTransferResult>(owner.result),oldPin:owner.oldPin,newPin:owner.newPin});
+    const owner=clone(self._owner);
+    if !write(self._active,active=>replace(active,false)){return Err("HMR staged switch was already consumed");}
+    const previous=read(owner,state=>state.state);
+    if previous!=HmrSwitchState.Staged{return Err("HMR staged switch is not pending");}
+    const result=_activate(action.host,action.to.id());
+    match fromResult(result){
+        Ok(_)=>{},
+        Err(error)=>{
+            _releasePins(action);
+            write(owner,state=>{state.state=HmrSwitchState.RolledBack;});
+            return Err(clone<string>(error));
+        },
+    }
+    _releasePins(action);
+    write(owner,state=>{state.state=HmrSwitchState.Committed;});
+    return Ok(clone<DevTransferResult>(action.result));
+}
+export fn HmrStagedSwitch.rollback(self:&Self,reason:&string):Result<null,string>{
+    if reason.length==0||reason.length>4096{return Err("HMR rollback reason must contain 1..4096 units");}
+    const owner=clone(self._owner);
+    if !write(self._active,active=>replace(active,false)){return Err("HMR staged switch was already consumed");}
+    const previous=read(owner,state=>state.state);
+    if previous!=HmrSwitchState.Staged{return Err("HMR staged switch is not pending");}
+    const action=read(owner,value=>new _SwitchAction{host:clone(value.host),from:clone(value.from),to:clone(value.to),result:clone<DevTransferResult>(value.result),oldPin:value.oldPin,newPin:value.newPin});
+    _releasePins(action);
+    write(owner,state=>{state.state=HmrSwitchState.RolledBack;});
+    return Ok(null);
+}
+struct _SwitchAction {host:Shared<_Host>;from:HmrGeneration;to:HmrGeneration;result:DevTransferResult;oldPin:u64;newPin:u64;}
+fn fromResult(value:Result<null,string>):Result<null,string>=>value;
+fn _releasePins(action:&_SwitchAction){
+    match action.from.release(action.oldPin){Ok(_)=>{},Err(_)=>{}};
+    match action.to.release(action.newPin){Ok(_)=>{},Err(_)=>{}};
 }
 fn _genTransfer(self:&HmrGeneration,snapshot:&DevStateSnapshot,mode:DevTransferMode,
     migrate:&fn(&DevStateEntry,&DevTransferDescriptor):Result<DevStateValue,string>):Result<DevTransferResult,string>{

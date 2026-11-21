@@ -1,0 +1,296 @@
+// Linux systemd user timer registration over the real systemd D-Bus manager.
+// A transient service unit and a transient timer unit are started with
+// org.freedesktop.systemd1.Manager.StartTransientUnit; cancellation stops both
+// units. Network/power constraints and expiry deadlines are not expressible in
+// this adapter and fail closed. The scheduled work runs as a new process with
+// --veyra-background <id>, so no in-process callback is fabricated.
+@cfg(os == "linux") {
+    import {Pointer, fromAddress, nullPointer, utf8, free, readUtf8} from "std/ffi";
+    import {allocate, release, offset, fill, storeU32, storeU64, loadU32, loadU64} from "std/raw";
+    import {codeUnitAt} from "std/text";
+    import {clone, share, read, write} from "std/memory";
+    import {Map} from "std/maps";
+    import {executablePath} from "std/platform";
+    import {BackgroundNativeAdapter, BackgroundNativeRegistration} from "std/system/background/native";
+    import {BackgroundNetwork, BackgroundPower} from "std/system/background";
+    import native fn _open(path: Pointer, flags: int): Pointer from "c" as "dlopen";
+    import native fn _symbol(handle: Pointer, name: Pointer): Pointer from "libdl.so.2" as "dlsym";
+    import native fn _callSync(function: Pointer, connection: Pointer, destination: Pointer, path: Pointer,
+        interfaceName: Pointer, method: Pointer, parameters: Pointer, replyType: Pointer, flags: u32,
+        timeout: i32, cancellable: Pointer, error: Pointer): Pointer from "pointer";
+    import native fn _errorFree(function: Pointer, error: Pointer): void from "pointer";
+    import native fn _busGet(function: Pointer, busType: int, cancellable: Pointer, error: Pointer): Pointer from "pointer";
+    import native fn _newParsed(function: Pointer, format: Pointer): Pointer from "pointer";
+    import native fn _variantUnref(function: Pointer, value: Pointer): void from "pointer";
+    import native fn _objectUnref(function: Pointer, value: Pointer): void from "pointer";
+
+    const _gioName = "libgio-2.0.so.0";
+    struct _LinuxBackground {
+        token: u64;
+        identifier: string;
+        registration: BackgroundNativeRegistration;
+        serviceName: string;
+        timerName: string;
+        active: bool;
+        suspended: bool;
+    }
+    const _registrations: Shared<Map<u64, _LinuxBackground>> = share(Map<u64, _LinuxBackground>.make());
+    const _nextToken: Shared<u64> = share(u64(1));
+    const _gioHandle: Shared<u64> = share(u64(0));
+    const _symbols: Shared<Map<string, u64>> = share(Map<string, u64>.make());
+
+    fn _loadGio(): Result<null, string> {
+        if read(_gioHandle, value => value) != 0 { return Ok(null); }
+        const path = utf8(_gioName)?;
+        const address = path.address();
+        defer { unsafe free(fromAddress(address)); }
+        const handle = unsafe _open(unsafe fromAddress(address), 2);
+        if handle.isNull() { return Err("GIO is unavailable: cannot open libgio-2.0.so.0"); }
+        write(_gioHandle, value => { value = handle.address(); });
+        return Ok(null);
+    }
+    fn _fn(name: &string): Result<Pointer, string> {
+        const cached = read(_symbols, values => values.get(name));
+        match cached { value: u64 => { return Ok(unsafe fromAddress(value)); }, null => {} }
+        _loadGio()?;
+        const handle = read(_gioHandle, value => value);
+        const text = utf8(name)?;
+        const address = text.address();
+        defer { unsafe free(fromAddress(address)); }
+        const value = unsafe _symbol(unsafe fromAddress(handle), unsafe fromAddress(address));
+        if value.isNull() { return Err("GIO does not export " + name); }
+        write(_symbols, values => { values.set(clone(name), value.address()); });
+        return Ok(value);
+    }
+    fn _errorFrame(): Pointer {
+        const frame = unsafe allocate(u64(8));
+        unsafe storeU64(frame, u64(0));
+        return frame;
+    }
+    fn _takeError(frame: Pointer): string {
+        const address = unsafe loadU64(frame);
+        if address == 0 { return "GIO returned an error without a message"; }
+        const error = unsafe fromAddress(address);
+        const message = unsafe loadU64(unsafe offset(&error, 8));
+        let text = "GIO returned an error without a message";
+        if message != 0 {
+            const pointer = unsafe fromAddress(message);
+            text = match unsafe readUtf8(&pointer, 4096) {Ok(value) => value, Err(_) => text};
+        }
+        match _fn("g_error_free") {Ok(function) => { unsafe unsafe _errorFree(function, error); }, Err(_) => {}}
+        return text;
+    }
+    fn _text(value: &string): Result<Pointer, string> => utf8(value);
+    fn _freeText(value: Pointer) { if !value.isNull() { unsafe free(fromAddress(value.address())); } }
+    fn _escape(value: &string): string {
+        let output = "";
+        let index = 0;
+        while index < value.length {
+            const unit = match codeUnitAt(value, index) {Ok(item) => int(item), Err(_) => 0};
+            if unit == 92 { output += "\\\\"; }
+            else if unit == 39 { output += "\\'"; }
+            else if unit == 10 { output += "\\n"; }
+            else if unit == 9 { output += "\\t"; }
+            else if unit < 32 { output += " "; }
+            else { output += value.slice(index, index + 1); }
+            index += 1;
+        }
+        return output;
+    }
+    fn _micros(seconds: int): string {
+        if seconds <= 0 { return "60000000"; }
+        let value = i64(seconds) * i64(1000000);
+        return _i64Text(value);
+    }
+    fn _i64Text(value: i64): string {
+        if value == i64(0) { return "0"; }
+        let digits = "";
+        let remaining = value;
+        while remaining > i64(0) {
+            const digit = int(remaining % i64(10));
+            digits = match digit {0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9"} + digits;
+            remaining = remaining / i64(10);
+        }
+        return digits;
+    }
+    fn _serviceText(registration: &BackgroundNativeRegistration, executable: &string): string {
+        return "@(ssa(sv)) ('veyra-" + _escape(&registration.identifier) + ".service', 'replace', [" +
+            "('Description', <'Veyra background " + _escape(&registration.identifier) + "'>), " +
+            "('Type', <'oneshot'>), " +
+            "('ExecStart', <@a(sasbttttuii) [('" + _escape(executable) + "', ['" + _escape(executable) + "', '--veyra-background', '" +
+            _escape(&registration.identifier) + "'], false, uint64 0, uint64 0, uint64 0, uint64 0, uint32 0, int32 0, int32 0)])>" +
+            "])";
+    }
+    fn _timerText(registration: &BackgroundNativeRegistration): string {
+        let repetition = "";
+        if registration.repeats && registration.intervalSeconds > 0 {
+            repetition = ", ('OnUnitActiveSec', <uint64 " + _micros(registration.intervalSeconds) + ">)";
+        }
+        return "@(ssa(sv)) ('veyra-" + _escape(&registration.identifier) + ".timer', 'replace', [" +
+            "('Description', <'Veyra timer " + _escape(&registration.identifier) + "'>), " +
+            "('OnActiveSec', <uint64 " + _micros(registration.intervalSeconds) + ">), " +
+            "('Unit', <'veyra-" + _escape(&registration.identifier) + ".service'>)" +
+            repetition + "])";
+    }
+    fn _call(connection: Pointer, method: &string, parameters: &string): Result<Pointer, string> {
+        const destination = _text("org.freedesktop.systemd1")?;
+        const path = _text("/org/freedesktop/systemd1")?;
+        const interfaceName = _text("org.freedesktop.systemd1.Manager")?;
+        const methodText = _text(method)?;
+        const parametersText = _text(parameters)?;
+        const callFunction = _fn("g_variant_new_parsed")?;
+        const callParameters = unsafe _newParsed(callFunction, fromAddress(parametersText.address()));
+        if callParameters.isNull() {
+            _freeText(destination); _freeText(path); _freeText(interfaceName); _freeText(methodText); _freeText(parametersText);
+            return Err("GIO rejected the systemd unit descriptor");
+        }
+        const errorFrame = _errorFrame();
+        const callFunctionSync = _fn("g_dbus_connection_call_sync")?;
+        const reply = unsafe _callSync(callFunctionSync, connection, fromAddress(destination.address()), fromAddress(path.address()),
+            fromAddress(interfaceName.address()), fromAddress(methodText.address()), callParameters, nullPointer(),
+            u32(0), 5000, nullPointer(), clone(errorFrame));
+        _freeText(destination); _freeText(path); _freeText(interfaceName); _freeText(methodText); _freeText(parametersText);
+        if reply.isNull() {
+            const error = _takeError(clone(errorFrame));
+            unsafe release(errorFrame);
+            return Err(error);
+        }
+        unsafe release(errorFrame);
+        return Ok(reply);
+    }
+    fn _startUnit(connection: Pointer, text: &string): Result<null, string> {
+        const reply = _call(connection, "StartTransientUnit", text)?;
+        match _fn("g_variant_unref") {Ok(function) => { unsafe _variantUnref(function, reply); }, Err(_) => {}}
+        return Ok(null);
+    }
+    fn _stopUnit(connection: Pointer, name: &string): Result<null, string> {
+        const parameters = "@(ss) ('" + _escape(name) + "', 'replace')";
+        const reply = _call(connection, "StopUnit", parameters)?;
+        match _fn("g_variant_unref") {Ok(function) => { unsafe _variantUnref(function, reply); }, Err(_) => {}}
+        return Ok(null);
+    }
+    fn _install(registration: &BackgroundNativeRegistration, callback: &fn(): void): Result<u64, string> {
+        if registration.network != BackgroundNetwork.Any { return Err("systemd transient timers cannot express a network constraint"); }
+        if registration.power != BackgroundPower.Any { return Err("systemd transient timers cannot express a power constraint"); }
+        if registration.deadlineMillis != null { return Err("systemd transient timers cannot express an expiry deadline"); }
+        const executable = executablePath()?;
+        const errorFrame = _errorFrame();
+        const busFunction = _fn("g_bus_get_sync")?;
+        const bus = unsafe _busGet(busFunction, 1, nullPointer(), clone(errorFrame));
+        if bus.isNull() {
+            const error = _takeError(clone(errorFrame));
+            unsafe release(errorFrame);
+            return Err("the systemd user session bus is unavailable: " + error);
+        }
+        unsafe release(errorFrame);
+        const service = _serviceText(registration, &executable);
+        const timer = _timerText(registration);
+        match _startUnit(unsafe fromAddress(bus.address()), &service) {
+            Ok(_) => {},
+            Err(error) => { match _fn("g_object_unref") {Ok(function) => { unsafe _objectUnref(function, unsafe fromAddress(bus.address())); }, Err(_) => {}} return Err("systemd service unit start failed: " + error); },
+        }
+        match _startUnit(unsafe fromAddress(bus.address()), &timer) {
+            Ok(_) => {},
+            Err(error) => {
+                match _stopUnit(unsafe fromAddress(bus.address()), "veyra-" + registration.identifier + ".service") {Ok(_) => {}, Err(_) => {}}
+                match _fn("g_object_unref") {Ok(function) => { unsafe _objectUnref(function, unsafe fromAddress(bus.address())); }, Err(_) => {}}
+                return Err("systemd timer unit start failed: " + error);
+            },
+        }
+        const token = read(_nextToken, value => value);
+        if token == u64(0) { return Err("systemd timer token space is exhausted"); }
+        write(_nextToken, value => { value = token + u64(1); });
+        write(_registrations, values => {
+            values.set(token, new _LinuxBackground {
+                token: token, identifier: clone(registration.identifier), registration: clone(registration),
+                serviceName: "veyra-" + registration.identifier + ".service",
+                timerName: "veyra-" + registration.identifier + ".timer",
+                active: true, suspended: false
+            });
+        });
+        match _fn("g_object_unref") {Ok(function) => { unsafe _objectUnref(function, unsafe fromAddress(bus.address())); }, Err(_) => {}}
+        return Ok(token);
+    }
+    fn _remove(token: u64): Result<null, string> {
+        const entry = write(_registrations, values => values.remove(&token));
+        match entry {
+            value: _LinuxBackground => {
+                const errorFrame = _errorFrame();
+                const busFunction = _fn("g_bus_get_sync")?;
+                const bus = unsafe _busGet(busFunction, 1, nullPointer(), clone(errorFrame));
+                if bus.isNull() {
+                    const error = _takeError(clone(errorFrame));
+                    unsafe release(errorFrame);
+                    return Err("the systemd user session bus is unavailable: " + error);
+                }
+                unsafe release(errorFrame);
+                match _stopUnit(unsafe fromAddress(bus.address()), &value.timerName) {Ok(_) => {}, Err(_) => {}}
+                match _stopUnit(unsafe fromAddress(bus.address()), &value.serviceName) {Ok(_) => {}, Err(_) => {}}
+                match _fn("g_object_unref") {Ok(function) => { unsafe _objectUnref(function, unsafe fromAddress(bus.address())); }, Err(_) => {}}
+                return Ok(null);
+            }, null => { return Err("systemd timer registration is unavailable"); },
+        }
+    }
+    fn _suspend(token: u64): Result<bool, string> {
+        const entry = read(_registrations, values => values.get(&token));
+        match entry {
+            value: _LinuxBackground => {
+                if value.suspended { return Ok(false); }
+                const errorFrame = _errorFrame();
+                const busFunction = _fn("g_bus_get_sync")?;
+                const bus = unsafe _busGet(busFunction, 1, nullPointer(), clone(errorFrame));
+                if bus.isNull() { const error = _takeError(clone(errorFrame)); unsafe release(errorFrame); return Err(error); }
+                unsafe release(errorFrame);
+                const stopped = _stopUnit(unsafe fromAddress(bus.address()), &value.timerName);
+                match _fn("g_object_unref") {Ok(function) => { unsafe _objectUnref(function, unsafe fromAddress(bus.address())); }, Err(_) => {}}
+                stopped?;
+                write(_registrations, values => {
+                    const current = values.get(&token);
+                    match current { item: _LinuxBackground => { item.suspended = true; item.active = false; values.set(token, item); }, null => {} }
+                });
+                return Ok(true);
+            }, null => { return Err("systemd timer registration is unavailable"); },
+        }
+    }
+    fn _resume(token: u64): Result<bool, string> {
+        const entry = read(_registrations, values => values.get(&token));
+        match entry {
+            value: _LinuxBackground => {
+                if !value.suspended { return Ok(false); }
+                const executable = executablePath()?;
+                const errorFrame = _errorFrame();
+                const busFunction = _fn("g_bus_get_sync")?;
+                const bus = unsafe _busGet(busFunction, 1, nullPointer(), clone(errorFrame));
+                if bus.isNull() { const error = _takeError(clone(errorFrame)); unsafe release(errorFrame); return Err(error); }
+                unsafe release(errorFrame);
+                const service = _serviceText(&value.registration, &executable);
+                const timer = _timerText(&value.registration);
+                _startUnit(unsafe fromAddress(bus.address()), &service)?;
+                _startUnit(unsafe fromAddress(bus.address()), &timer)?;
+                match _fn("g_object_unref") {Ok(function) => { unsafe _objectUnref(function, unsafe fromAddress(bus.address())); }, Err(_) => {}}
+                write(_registrations, values => {
+                    const current = values.get(&token);
+                    match current { item: _LinuxBackground => { item.suspended = false; item.active = true; values.set(token, item); }, null => {} }
+                });
+                return Ok(true);
+            }, null => { return Err("systemd timer registration is unavailable"); },
+        }
+    }
+    export fn linuxBackgroundNativeAdapter(): BackgroundNativeAdapter => new BackgroundNativeAdapter {
+        install: (registration, callback) => _install(registration, callback),
+        remove: token => _remove(token),
+        suspend: token => _suspend(token),
+        resume: token => _resume(token),
+        pump: () => 0
+    };
+}
+@cfg(os != "linux") {
+    import {BackgroundNativeAdapter} from "std/system/background/native";
+    export fn linuxBackgroundNativeAdapter(): BackgroundNativeAdapter => new BackgroundNativeAdapter {
+        install: (registration, callback) => Err("systemd user timers are unavailable on this target"),
+        remove: token => Err("systemd user timers are unavailable on this target"),
+        suspend: token => Err("systemd user timers are unavailable on this target"),
+        resume: token => Err("systemd user timers are unavailable on this target"),
+        pump: () => 0
+    };
+}

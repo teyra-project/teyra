@@ -1,0 +1,698 @@
+// Public namespace: std/system/links.
+// Inbound deep links, app actions and global shortcuts. Registration is
+// validated before any native call, cold-start deliveries are queued until the
+// application asks for them, warm deliveries preserve order, universal/app
+// links require an explicit verified association, and shortcut conflicts are
+// rejected before a native hotkey is installed. Native registration is
+// injected so the state machine is testable without touching user input,
+// LaunchServices, a window manager or a mobile intent queue.
+import { clone, share, read, write } from "std/memory";
+import { Map } from "std/maps";
+import { codeUnitAt, indexOf, slice, startsWith, toLowerCase } from "std/text";
+
+export const MAX_LINK_QUEUE: int = 64;
+export const MAX_LINK_RECENT: int = 64;
+export const MAX_REGISTERED_SCHEMES: int = 32;
+export const MAX_ASSOCIATION_HOSTS: int = 64;
+export const MAX_ACTIONS: int = 128;
+export const MAX_SHORTCUTS: int = 128;
+export const MAX_LINK_LENGTH: int = 8192;
+
+export enum LinkKind { CustomScheme, Universal, AppLink }
+export enum AssociationState { Unverified, Verified, Rejected }
+export enum LinkFailure {
+    InvalidRegistration, InvalidURL, SchemeNotRegistered, AssociationUnverified,
+    AssociationRejected, QueueFull, DuplicateColdStart, Closed, Backend,
+    InvalidShortcut, ShortcutConflict, ShortcutNotRegistered, ActionUnknown,
+    NativeUnavailable
+}
+export struct LinkError { kind: LinkFailure; message: string; }
+export struct LinkRegistration {
+    schemes: string[];
+    universalHosts: string[];
+    appLinkHosts: string[];
+}
+export struct InboundLink { url: string; coldStart: bool; }
+export struct LinkDelivery { kind: LinkKind; url: string; coldStart: bool; }
+export struct LinkBackend {
+    // Registers one custom URL scheme with the operating system. Implementations
+    // must fail closed when runtime registration is impossible (for example a
+    // macOS app that does not declare CFBundleURLTypes in its bundle).
+    registerScheme: fn(&string): Result<null, string>;
+    unregisterScheme: fn(&string): Result<null, string>;
+    // Installs/validates universal-link (Apple associated domains) or Android
+    // app-link hosts. The implementation must verify the signed association;
+    // recording a host without verification is not success.
+    installAssociations: fn(&string[], &string[]): Result<null, string>;
+}
+
+fn _failure(kind: LinkFailure, message: &string): LinkError => new LinkError { kind: kind, message: message };
+fn _unit(value: &string, index: int): int => match codeUnitAt(value, index) { Ok(unit) => int(unit), Err(_) => -1 };
+fn _visible(value: &string, minimum: int, maximum: int): bool {
+    if value.length < minimum || value.length > maximum { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        if unit < 32 || unit == 127 { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn _letter(unit: int): bool => (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122);
+fn _digit(unit: int): bool => unit >= 48 && unit <= 57;
+fn _schemeCharacter(unit: int): bool => _letter(unit) || _digit(unit) || unit == 43 || unit == 45 || unit == 46;
+fn _validScheme(value: &string): bool {
+    if value.length < 2 || value.length > 32 || !_letter(_unit(value, 0)) { return false; }
+    let index = 1;
+    while index < value.length {
+        if !_schemeCharacter(_unit(value, index)) { return false; }
+        index += 1;
+    }
+    const lower = toLowerCase(value);
+    return lower != "http" && lower != "https" && lower != "mailto" && lower != "file";
+}
+fn _validHost(value: &string): bool {
+    let host = value;
+    if startsWith(host, "*.") { host = slice(host, 2, host.length); }
+    if host.length < 1 || host.length > 253 { return false; }
+    let labelLength = 0;
+    let index = 0;
+    while index < host.length {
+        const unit = _unit(host, index);
+        if unit == 46 {
+            if labelLength == 0 { return false; }
+            labelLength = 0;
+        } else if _letter(unit) || _digit(unit) || unit == 45 {
+            labelLength += 1;
+            if labelLength > 63 { return false; }
+        } else {
+            return false;
+        }
+        index += 1;
+    }
+    return labelLength > 0 && !startsWith(host, "-");
+}
+fn _unique(values: &string[]): bool {
+    let seen = Map<string, bool>.make();
+    let index = 0;
+    while index < values.length {
+        const key = toLowerCase(values[index]);
+        if seen.has(key) { return false; }
+        seen.set(key, true);
+        index += 1;
+    }
+    return true;
+}
+export fn validateLinkRegistration(value: &LinkRegistration): Result<null, string> {
+    if value.schemes.length > MAX_REGISTERED_SCHEMES || value.universalHosts.length > MAX_ASSOCIATION_HOSTS || value.appLinkHosts.length > MAX_ASSOCIATION_HOSTS {
+        return Err("link registration exceeds its bounded entry count");
+    }
+    let index = 0;
+    while index < value.schemes.length {
+        if !_validScheme(value.schemes[index]) { return Err("custom URL scheme must be 2..32 ASCII units and must not shadow http, https, mailto or file"); }
+        index += 1;
+    }
+    if !_unique(&value.schemes) { return Err("custom URL schemes must be unique"); }
+    index = 0;
+    while index < value.universalHosts.length {
+        if !_validHost(value.universalHosts[index]) { return Err("universal-link host must be a DNS name or a leading *.<domain> wildcard"); }
+        index += 1;
+    }
+    if !_unique(&value.universalHosts) { return Err("universal-link hosts must be unique"); }
+    index = 0;
+    while index < value.appLinkHosts.length {
+        if !_validHost(value.appLinkHosts[index]) { return Err("app-link host must be a DNS name or a leading *.<domain> wildcard"); }
+        index += 1;
+    }
+    if !_unique(&value.appLinkHosts) { return Err("app-link hosts must be unique"); }
+    return Ok(null);
+}
+struct _ParsedLink { kind: LinkKind; scheme: string; host: string; }
+fn _parseURL(value: &string): Result<_ParsedLink, LinkError> {
+    if value.length < 1 || value.length > MAX_LINK_LENGTH { return Err(_failure(LinkFailure.InvalidURL, "deep link must contain 1..8192 UTF-16 units")); }
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        if unit < 33 || unit > 126 || unit == 92 {
+            return Err(_failure(LinkFailure.InvalidURL, "deep link must be printable ASCII without spaces or backslashes"));
+        }
+        if unit == 37 {
+            if index + 2 >= value.length { return Err(_failure(LinkFailure.InvalidURL, "deep link has a malformed percent escape")); }
+            const high = _unit(value, index + 1);
+            const low = _unit(value, index + 2);
+            if !_hex(high) || !_hex(low) { return Err(_failure(LinkFailure.InvalidURL, "deep link has a malformed percent escape")); }
+            index += 2;
+        }
+        index += 1;
+    }
+    const colon = indexOf(value, ":", 0);
+    if colon < 2 || colon > 32 || !_letter(_unit(value, 0)) {
+        return Err(_failure(LinkFailure.InvalidURL, "deep link must be absolute and start with a scheme"));
+    }
+    index = 1;
+    while index < colon {
+        if !_schemeCharacter(_unit(value, index)) { return Err(_failure(LinkFailure.InvalidURL, "deep link has an invalid scheme")); }
+        index += 1;
+    }
+    const scheme = toLowerCase(slice(value, 0, colon));
+    if scheme == "http" || scheme == "https" {
+        if colon + 2 >= value.length || slice(value, colon + 1, colon + 3) != "//" {
+            return Err(_failure(LinkFailure.InvalidURL, "HTTP(S) deep links require an absolute authority"));
+        }
+        let authorityEnd = value.length;
+        index = colon + 3;
+        while index < value.length {
+            const unit = _unit(value, index);
+            if unit == 47 || unit == 63 || unit == 35 { authorityEnd = index; break; }
+            index += 1;
+        }
+        const authority = slice(value, colon + 3, authorityEnd);
+        if authority.length == 0 || indexOf(authority, "@", 0) >= 0 {
+            return Err(_failure(LinkFailure.InvalidURL, "HTTP(S) deep link requires a host and rejects user information"));
+        }
+        if authority.length > 253 { return Err(_failure(LinkFailure.InvalidURL, "HTTP(S) authority exceeds its bound")); }
+        return Ok(new _ParsedLink { kind: LinkKind.Universal, scheme: scheme, host: toLowerCase(authority) });
+    }
+    return Ok(new _ParsedLink { kind: LinkKind.CustomScheme, scheme: scheme, host: "" });
+}
+fn _hex(unit: int): bool => (unit >= 48 && unit <= 57) || (unit >= 65 && unit <= 70) || (unit >= 97 && unit <= 102);
+fn _matchesHost(patterns: &string[], host: &string): bool {
+    let index = 0;
+    while index < patterns.length {
+        const pattern = toLowerCase(patterns[index]);
+        if pattern == host { return true; }
+        if startsWith(pattern, "*.") && host.length > pattern.length - 1 {
+            if slice(host, host.length - (pattern.length - 1), host.length) == slice(pattern, 1, pattern.length) { return true; }
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _contains(values: &string[], value: &string): bool {
+    let index = 0;
+    while index < values.length {
+        if toLowerCase(values[index]) == value { return true; }
+        index += 1;
+    }
+    return false;
+}
+struct _LinkCell {
+    registration: LinkRegistration;
+    backend: LinkBackend;
+    universalVerified: Map<string, bool>;
+    appLinkVerified: Map<string, bool>;
+    cold: InboundLink[];
+    warm: LinkDelivery[];
+    recent: string[];
+    registered: bool;
+    coldConsumed: bool;
+    closed: bool;
+}
+export struct LinkRouter { private _state: Shared<_LinkCell>; }
+
+fn _snapshot(state: &Shared<_LinkCell>): _LinkCell => read(state, current => new _LinkCell {
+    registration: new LinkRegistration {
+        schemes: clone(current.registration.schemes),
+        universalHosts: clone(current.registration.universalHosts),
+        appLinkHosts: clone(current.registration.appLinkHosts)
+    },
+    backend: clone(current.backend),
+    universalVerified: clone(current.universalVerified),
+    appLinkVerified: clone(current.appLinkVerified),
+    cold: clone(current.cold), warm: clone(current.warm), recent: clone(current.recent),
+    registered: current.registered, coldConsumed: current.coldConsumed, closed: current.closed
+});
+export fn openLinkRouter(registration: LinkRegistration, backend: LinkBackend): Result<LinkRouter, string> {
+    validateLinkRegistration(&registration)?;
+    return Ok(new LinkRouter {
+        _state: share(new _LinkCell {
+            registration: registration, backend: backend,
+            universalVerified: Map<string, bool>.make(), appLinkVerified: Map<string, bool>.make(),
+            cold: [], warm: [], recent: [], registered: false, coldConsumed: false, closed: false
+        })
+    });
+}
+export fn LinkRouter.register(self: &Self): Result<null, string> {
+    const current = _snapshot(self._state);
+    if current.closed { return Err("link router is closed"); }
+    if current.registered { return Ok(null); }
+    let installed = 0;
+    while installed < current.registration.schemes.length {
+        match current.backend.registerScheme(&current.registration.schemes[installed]) {
+            Ok(_) => { installed += 1; },
+            Err(message) => {
+                let rollback = installed;
+                while rollback > 0 {
+                    rollback -= 1;
+                    const ignored = current.backend.unregisterScheme(&current.registration.schemes[rollback]);
+                }
+                return Err("native URL scheme registration failed: " + message);
+            }
+        }
+    }
+    match current.backend.installAssociations(&current.registration.universalHosts, &current.registration.appLinkHosts) {
+        Ok(_) => {},
+        Err(message) => {
+            let rollback = installed;
+            while rollback > 0 {
+                rollback -= 1;
+                const ignored = current.backend.unregisterScheme(&current.registration.schemes[rollback]);
+            }
+            return Err("native association installation failed: " + message);
+        }
+    }
+    return write(self._state, value => {
+        if value.closed { return Err("link router was closed during registration"); }
+        value.registered = true;
+        return Ok(null);
+    });
+}
+export fn LinkRouter.verifyAssociation(self: &Self, kind: LinkKind, host: &string, verified: bool): Result<null, string> {
+    if kind == LinkKind.CustomScheme { return Err("a custom scheme does not use a verified association"); }
+    if !_validHost(host) { return Err("association host is invalid"); }
+    const lower = toLowerCase(host);
+    return write(self._state, value => {
+        if value.closed { return Err("link router is closed"); }
+        let allowed = false;
+        if kind == LinkKind.Universal { allowed = _matchesHost(&value.registration.universalHosts, lower); }
+        else { allowed = _matchesHost(&value.registration.appLinkHosts, lower); }
+        if !allowed { return Err("association host is not part of the link registration"); }
+        if kind == LinkKind.Universal { value.universalVerified.set(lower, verified); } else { value.appLinkVerified.set(lower, verified); }
+        return Ok(null);
+    });
+}
+export fn LinkRouter.associationState(self: &Self, kind: LinkKind, host: &string): AssociationState {
+    const lower = toLowerCase(host);
+    return read(self._state, value => {
+        let verified: bool | null = null;
+        if kind == LinkKind.AppLink { verified = value.appLinkVerified.get(lower); }
+        else { verified = value.universalVerified.get(lower); }
+        match verified {
+            current: bool => { if current { return AssociationState.Verified; } return AssociationState.Rejected; },
+            null => { return AssociationState.Unverified; }
+        }
+    });
+}
+fn _recentlySeen(values: &string[], url: &string): bool {
+    let index = 0;
+    while index < values.length {
+        if values[index] == url { return true; }
+        index += 1;
+    }
+    return false;
+}
+fn _remember(values: &string[], url: &string): string[] {
+    let result = clone(values);
+    result.push(clone(url));
+    while result.length > MAX_LINK_RECENT { result.splice(0, 1); }
+    return result;
+}
+export fn LinkRouter.receive(self: &Self, url: &string, coldStart: bool): Result<LinkDelivery, LinkError> {
+    const current = _snapshot(self._state);
+    if current.closed { return Err(_failure(LinkFailure.Closed, "link router is closed")); }
+    if !current.registered { return Err(_failure(LinkFailure.Backend, "link router is not registered with the operating system")); }
+    const parsed = _parseURL(url)?;
+    let kind = parsed.kind;
+    if kind == LinkKind.CustomScheme {
+        if !_contains(&current.registration.schemes, parsed.scheme) {
+            return Err(_failure(LinkFailure.SchemeNotRegistered, "custom scheme is not registered by this application"));
+        }
+    } else {
+        if _matchesHost(&current.registration.universalHosts, parsed.host) {
+            kind = LinkKind.Universal;
+        } else if _matchesHost(&current.registration.appLinkHosts, parsed.host) {
+            kind = LinkKind.AppLink;
+        } else {
+            return Err(_failure(LinkFailure.SchemeNotRegistered, "web host is not registered for universal or app links"));
+        }
+        let association: bool | null = null;
+        if kind == LinkKind.AppLink { association = current.appLinkVerified.get(parsed.host); }
+        else { association = current.universalVerified.get(parsed.host); }
+        match association {
+            verified: bool => {
+                if !verified { return Err(_failure(LinkFailure.AssociationRejected, "the operating system rejected the web association for this host")); }
+            },
+            null => { return Err(_failure(LinkFailure.AssociationUnverified, "web association has not been verified by the operating system")); }
+        }
+    }
+    if coldStart {
+        if current.coldConsumed { return Err(_failure(LinkFailure.DuplicateColdStart, "a cold-start link was already consumed by this process")); }
+        if _recentlySeen(&current.recent, url) { return Err(_failure(LinkFailure.DuplicateColdStart, "cold-start link was already queued")); }
+        if current.cold.length >= MAX_LINK_QUEUE { return Err(_failure(LinkFailure.QueueFull, "cold-start link queue is full")); }
+        write(self._state, value => {
+            value.cold.push(new InboundLink { url: clone(url), coldStart: true });
+            value.recent = _remember(value.recent, url);
+        });
+    } else {
+        if current.warm.length >= MAX_LINK_QUEUE { return Err(_failure(LinkFailure.QueueFull, "warm link queue is full")); }
+        write(self._state, value => {
+            value.warm.push(new LinkDelivery { kind: kind, url: clone(url), coldStart: false });
+        });
+    }
+    return Ok(new LinkDelivery { kind: kind, url: clone(url), coldStart: coldStart });
+}
+export fn LinkRouter.takeColdStart(self: &Self): InboundLink[] {
+    return write(self._state, value => {
+        const result = clone(value.cold);
+        value.cold = [];
+        if result.length > 0 { value.coldConsumed = true; }
+        return result;
+    });
+}
+export fn LinkRouter.drainWarm(self: &Self): LinkDelivery[] {
+    return write(self._state, value => {
+        const result = clone(value.warm);
+        value.warm = [];
+        return result;
+    });
+}
+export fn LinkRouter.pendingColdStart(self: &Self): int => read(self._state, value => value.cold.length);
+export fn LinkRouter.pendingWarm(self: &Self): int => read(self._state, value => value.warm.length);
+export fn LinkRouter.close(self: &Self): Result<null, string> {
+    const current = _snapshot(self._state);
+    if current.closed { return Ok(null); }
+    write(self._state, value => {
+        value.closed = true;
+        value.cold = [];
+        value.warm = [];
+    });
+    let index = current.registration.schemes.length;
+    while index > 0 {
+        index -= 1;
+        match current.backend.unregisterScheme(&current.registration.schemes[index]) {
+            Ok(_) => {}, Err(message) => { return Err("native URL scheme unregistration failed: " + message); }
+        }
+    }
+    return Ok(null);
+}
+
+// ---- Actions and shortcuts -------------------------------------------------
+
+export enum ShortcutModifier { Command, Control, Alt, Shift, Function }
+export struct Shortcut { id: string; key: string; modifiers: ShortcutModifier[]; }
+export struct AppAction { id: string; title: string; shortcut: Shortcut | null; }
+export struct ShortcutRegistration { id: string; nativeId: u64; }
+export struct ShortcutBackend {
+    // platformId is a caller-provided non-zero value carried back on dispatch.
+    register: fn(&Shortcut, u64): Result<null, string>;
+    unregister: fn(u64): Result<null, string>;
+}
+struct _ShortcutCell {
+    actions: AppAction[];
+    backend: ShortcutBackend;
+    registered: ShortcutRegistration[];
+    nextNative: u64;
+    lastAction: string;
+    closed: bool;
+}
+export struct ShortcutRegistry { private _state: Shared<_ShortcutCell>; }
+struct _CanonicalKey { key: string; order: int; }
+fn _keyOrder(key: &string): int {
+    const lower = toLowerCase(key);
+    if lower == "space" { return 1000; }
+    if lower == "escape" { return 1001; }
+    if lower == "return" || lower == "enter" { return 1002; }
+    if lower == "tab" { return 1003; }
+    if lower == "backspace" || lower == "delete" { return 1004; }
+    if lower == "left" { return 1010; }
+    if lower == "right" { return 1011; }
+    if lower == "up" { return 1012; }
+    if lower == "down" { return 1013; }
+    if lower == "home" { return 1020; }
+    if lower == "end" { return 1021; }
+    if lower == "pageup" { return 1022; }
+    if lower == "pagedown" { return 1023; }
+    if startsWith(lower, "f") && lower.length >= 2 && lower.length <= 3 {
+        let value = 0;
+        let index = 1;
+        while index < lower.length {
+            const unit = _unit(lower, index);
+            if !_digit(unit) { return 0; }
+            value = value * 10 + unit - 48;
+            index += 1;
+        }
+        if value >= 1 && value <= 24 { return 1100 + value; }
+    }
+    if lower.length == 1 {
+        const unit = _unit(lower, 0);
+        if _unitLower(unit) || _digit(unit) { return unit; }
+    }
+    return 0;
+}
+fn _unitLower(unit: int): bool => unit >= 97 && unit <= 122;
+fn _canonicalKey(key: &string): Result<_CanonicalKey, string> {
+    if !_visible(key, 1, 32) { return Err("shortcut key must contain 1..32 visible ASCII units"); }
+    const order = _keyOrder(key);
+    if order == 0 { return Err("shortcut key is not a supported letter, digit, function key or named key"); }
+    let canonical = toLowerCase(key);
+    return Ok(new _CanonicalKey { key: canonical, order: order });
+}
+fn _modifierOrder(value: ShortcutModifier): int {
+    return match value {
+        ShortcutModifier.Command => 1, ShortcutModifier.Control => 2, ShortcutModifier.Alt => 3,
+        ShortcutModifier.Shift => 4, ShortcutModifier.Function => 5
+    };
+}
+fn _canonicalShortcut(value: &Shortcut): Result<string, string> {
+    const key = _canonicalKey(&value.key)?;
+    let seen = Map<int, bool>.make();
+    let orders: int[] = [];
+    let index = 0;
+    while index < value.modifiers.length {
+        const order = _modifierOrder(value.modifiers[index]);
+        if seen.has(order) { return Err("shortcut modifiers must be unique"); }
+        if value.modifiers[index] == ShortcutModifier.Function { return Err("the Function modifier is not supported by native hotkey registration"); }
+        seen.set(order, true);
+        orders.push(order);
+        index += 1;
+    }
+    let indexA = 0;
+    while indexA < orders.length {
+        let indexB = indexA + 1;
+        while indexB < orders.length {
+            if orders[indexB] < orders[indexA] {
+                const swap = orders[indexA]; orders[indexA] = orders[indexB]; orders[indexB] = swap;
+            }
+            indexB += 1;
+        }
+        indexA += 1;
+    }
+    let result = "";
+    index = 0;
+    while index < orders.length {
+        result += toStringOrder(orders[index]);
+        result += "+";
+        index += 1;
+    }
+    if orders.length == 0 && key.order < 1100 { return Err("a global shortcut for a letter or digit requires at least one modifier"); }
+    return Ok(result + key.key);
+}
+fn toStringOrder(value: int): string {
+    if value == 1 { return "cmd"; }
+    if value == 2 { return "ctrl"; }
+    if value == 3 { return "alt"; }
+    if value == 4 { return "shift"; }
+    return "fn";
+}
+fn _validateActions(actions: &AppAction[]): Result<null, string> {
+    if actions.length > MAX_ACTIONS { return Err("application action list exceeds128 entries"); }
+    let ids = Map<string, bool>.make();
+    let shortcuts = Map<string, bool>.make();
+    let index = 0;
+    let shortcutCount = 0;
+    while index < actions.length {
+        const action = &actions[index];
+        if !_visible(&action.id, 1, 128) { return Err("action ID must contain 1..128 visible ASCII units"); }
+        if !_visible(&action.title, 1, 256) { return Err("action title must contain 1..256 visible ASCII units"); }
+        if ids.has(action.id) { return Err("application action IDs must be unique"); }
+        ids.set(clone(action.id), true);
+        match &action.shortcut {
+            shortcut: Shortcut => {
+                shortcutCount += 1;
+                if shortcutCount > MAX_SHORTCUTS { return Err("shortcut list exceeds128 entries"); }
+                if shortcut.id != action.id { return Err("shortcut ID must equal its action ID"); }
+                const canonical = _canonicalShortcut(&shortcut)?;
+                if shortcuts.has(canonical) { return Err("two actions use the same shortcut: " + canonical); }
+                shortcuts.set(canonical, true);
+            }, null => {}
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+export fn openShortcutRegistry(actions: AppAction[], backend: ShortcutBackend): Result<ShortcutRegistry, string> {
+    _validateActions(&actions)?;
+    return Ok(new ShortcutRegistry {
+        _state: share(new _ShortcutCell {
+            actions: actions, backend: backend, registered: [], nextNative: u64(1), lastAction: "", closed: false
+        })
+    });
+}
+fn _shortcutFor(actions: &AppAction[], id: &string): Shortcut | null {
+    let index = 0;
+    while index < actions.length {
+        if actions[index].id == id {
+            match &actions[index].shortcut { value: Shortcut => { return clone(value); }, null => { return null; } }
+        }
+        index += 1;
+    }
+    return null;
+}
+export fn ShortcutRegistry.register(self: &Self): Result<null, string> {
+    const current = read(self._state, value => new _ShortcutCell {
+        actions: clone(value.actions), backend: clone(value.backend),
+        registered: clone(value.registered), nextNative: value.nextNative,
+        lastAction: clone(value.lastAction), closed: value.closed
+    });
+    if current.closed { return Err("shortcut registry is closed"); }
+    if current.registered.length > 0 { return Ok(null); }
+    let installed: ShortcutRegistration[] = [];
+    let index = 0;
+    while index < current.actions.length {
+        match &current.actions[index].shortcut {
+            shortcut: Shortcut => {
+                const nativeId = current.nextNative + u64(installed.length);
+                match current.backend.register(&shortcut, nativeId) {
+                    Ok(_) => { installed.push(new ShortcutRegistration { id: clone(shortcut.id), nativeId: nativeId }); },
+                    Err(message) => {
+                        let rollback = installed.length;
+                        while rollback > 0 {
+                            rollback -= 1;
+                            const ignored = current.backend.unregister(installed[rollback].nativeId);
+                        }
+                        return Err("native shortcut registration failed: " + message);
+                    }
+                }
+            }, null => {}
+        }
+        index += 1;
+    }
+    return write(self._state, value => {
+        if value.closed { return Err("shortcut registry was closed during registration"); }
+        value.registered = clone(installed);
+        value.nextNative += u64(installed.length);
+        return Ok(null);
+    });
+}
+export fn ShortcutRegistry.dispatch(self: &Self, id: &string): Result<AppAction, string> {
+    const current = read(self._state, value => new _ShortcutCell {
+        actions: clone(value.actions), backend: clone(value.backend),
+        registered: clone(value.registered), nextNative: value.nextNative,
+        lastAction: clone(value.lastAction), closed: value.closed
+    });
+    if current.closed { return Err("shortcut registry is closed"); }
+    let index = 0;
+    while index < current.actions.length {
+        if current.actions[index].id == id {
+            const shortcut = _shortcutFor(&current.actions, id);
+            match shortcut {
+                value: Shortcut => {
+                    let found = false;
+                    let scan = 0;
+                    while scan < current.registered.length {
+                        if current.registered[scan].id == id { found = true; break; }
+                        scan += 1;
+                    }
+                    if !found { return Err("shortcut is not registered with the operating system"); }
+                }, null => {}
+            }
+            write(self._state, value => { value.lastAction = clone(id); });
+            return Ok(clone(current.actions[index]));
+        }
+        index += 1;
+    }
+    return Err("application action is unknown: " + id);
+}
+export fn ShortcutRegistry.unregister(self: &Self): Result<null, string> {
+    const current = read(self._state, value => new _ShortcutCell {
+        actions: clone(value.actions), backend: clone(value.backend),
+        registered: clone(value.registered), nextNative: value.nextNative,
+        lastAction: clone(value.lastAction), closed: value.closed
+    });
+    let index = current.registered.length;
+    while index > 0 {
+        index -= 1;
+        match current.backend.unregister(current.registered[index].nativeId) {
+            Ok(_) => {}, Err(message) => { return Err("native shortcut unregistration failed: " + message); }
+        }
+    }
+    return write(self._state, value => { value.registered = []; return Ok(null); });
+}
+export fn ShortcutRegistry.lastAction(self: &Self): string => read(self._state, value => clone(value.lastAction));
+export fn ShortcutRegistry.registeredCount(self: &Self): int => read(self._state, value => value.registered.length);
+export fn ShortcutRegistry.actionForNative(self: &Self, nativeId: u64): string | null {
+    return read(self._state, value => {
+        let index = 0;
+        while index < value.registered.length {
+            if value.registered[index].nativeId == nativeId { return clone(value.registered[index].id); }
+            index += 1;
+        }
+        return null;
+    });
+}
+export fn ShortcutRegistry.nativeIdFor(self: &Self, id: &string): u64 {
+    return read(self._state, value => {
+        let index = 0;
+        while index < value.registered.length {
+            if value.registered[index].id == id { return value.registered[index].nativeId; }
+            index += 1;
+        }
+        return u64(0);
+    });
+}
+export fn ShortcutRegistry.close(self: &Self): Result<null, string> {
+    const closed = read(self._state, value => value.closed);
+    if closed { return Ok(null); }
+    const stopped = self.unregister()?;
+    write(self._state, value => { value.closed = true; });
+    return Ok(null);
+}
+
+// ---- Platform support ------------------------------------------------------
+
+export struct LinkPlatformSupport {
+    target: string;
+    inboundURLSchemes: bool;
+    coldStartDelivery: bool;
+    universalLinks: bool;
+    appLinks: bool;
+    appActions: bool;
+    globalHotkeys: bool;
+    mobileShortcuts: bool;
+    reason: string;
+}
+@cfg(os == "macos") {
+    export fn linkPlatformSupport(): LinkPlatformSupport => new LinkPlatformSupport {
+        target: "macos", inboundURLSchemes: true, coldStartDelivery: true, universalLinks: true, appLinks: false,
+        appActions: true, globalHotkeys: true, mobileShortcuts: false,
+        reason: "AppleEvent URL intake, NSUserActivity/associated-domain verification and Carbon global hotkeys; scheme/association registration still requires a signed bundle manifest."
+    };
+}
+@cfg(os == "windows") {
+    export fn linkPlatformSupport(): LinkPlatformSupport => new LinkPlatformSupport {
+        target: "windows", inboundURLSchemes: true, coldStartDelivery: true, universalLinks: false, appLinks: false,
+        appActions: true, globalHotkeys: true, mobileShortcuts: false,
+        reason: "HKCU URL-scheme registration, command-line intake and RegisterHotKey; packaged-app URI activation requires a signed MSIX identity."
+    };
+}
+@cfg(os == "linux") {
+    export fn linkPlatformSupport(): LinkPlatformSupport => new LinkPlatformSupport {
+        target: "linux", inboundURLSchemes: true, coldStartDelivery: true, universalLinks: false, appLinks: false,
+        appActions: true, globalHotkeys: true, mobileShortcuts: false,
+        reason: "XDG desktop-entry scheme registration, command-line intake and X11 key grabs; Wayland global shortcuts require a compositor portal."
+    };
+}
+@cfg(os == "ios") {
+    export fn linkPlatformSupport(): LinkPlatformSupport => new LinkPlatformSupport {
+        target: "ios", inboundURLSchemes: true, coldStartDelivery: true, universalLinks: true, appLinks: false,
+        appActions: true, globalHotkeys: false, mobileShortcuts: true,
+        reason: "Host-delivered scene open URLs, NSUserActivity browsing-web intake and dynamic UIApplication shortcut items; Info.plist declarations and a signed associated-domains entitlement are prerequisites."
+    };
+}
+@cfg(os == "android") {
+    export fn linkPlatformSupport(): LinkPlatformSupport => new LinkPlatformSupport {
+        target: "android", inboundURLSchemes: true, coldStartDelivery: true, universalLinks: false, appLinks: true,
+        appActions: true, globalHotkeys: false, mobileShortcuts: true,
+        reason: "Activity intent intake and DomainVerificationManager checks plus dynamic ShortcutManager items; manifest intent filters and a verified signing certificate are prerequisites."
+    };
+}

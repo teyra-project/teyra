@@ -5,7 +5,7 @@ set -euo pipefail
 device="${1:?supply a booted simulator UDID}"
 app="${2:?absolute path to the freshly built VeyraMobile.app}"
 out="${3:?new absolute receipt directory}"
-bundle=dev.veyra.mobile.hostprobe
+bundle="$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
 case "$app:$out" in /*:/*) ;; *) exit 2 ;; esac
 [[ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" == "$bundle" ]]
 mkdir "$out"

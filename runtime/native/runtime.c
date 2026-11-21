@@ -47,9 +47,10 @@ __attribute__((unused)) static void vr_free_external(void *allocation) { free(al
 #endif
 
 typedef struct { size_t len; uint16_t *data; } VStr;
-/* The payload caches a seed-independent fingerprint of long contents; zero
-   means unknown. Writes reset it before the unique payload changes. */
-typedef struct { _Atomic size_t references; _Atomic uint64_t fingerprint; } VStrPayload;
+/* The payload owns the immutable UTF-16 contents and an atomic shared count.
+   String hashing and equality are Veyra code in std/hash; the runtime keeps
+   no cached fingerprint or second key state. */
+typedef struct { _Atomic size_t references; } VStrPayload;
 typedef void (*VClone)(void *, const void *, void *);
 typedef void (*VDrop)(void *, void *);
 /* Null clone and drop callbacks mark elements copied bitwise without cleanup. */
@@ -121,7 +122,7 @@ static uint16_t *str_payload_new(size_t length) {
     size_t units=length?length:1;
     if(units>(SIZE_MAX-sizeof(VStrPayload))/sizeof(uint16_t))vr_fail(4);
     VStrPayload *payload=allocate(1,sizeof(VStrPayload)+units*sizeof(uint16_t));
-    atomic_init(&payload->references,1);atomic_init(&payload->fingerprint,0);
+    atomic_init(&payload->references,1);
     return (uint16_t *)(payload+1);
 }
 static int str_payload_try_retain(const uint16_t *data) {
@@ -357,46 +358,16 @@ void vr_hash_seed(void *output) {
     block[16]=1;const uint64_t k1=sip24((HashInput){block,1,0,0,17},hash_seed_base[0],hash_seed_base[1]);
     memcpy(output,&k0,8);memcpy((unsigned char *)output+8,&k1,8);
 }
-/* Long string keys hash a cached 64-bit fingerprint of their contents with
-   the map's own seed. The fingerprint key is secret and fixed for the process
-   lineage, so payloads inherited across fork keep valid cached values. */
-static _Atomic int hash_fingerprint_state; /* 0 empty, 1 filling, 2 ready */
-static uint64_t hash_fingerprint_key[2];
-static void hash_fingerprint_ready(void) {
-    for(;;){
-        int state=atomic_load_explicit(&hash_fingerprint_state,memory_order_acquire);
-        if(state==2)return;
-        if(state==0 && atomic_compare_exchange_weak_explicit(&hash_fingerprint_state,&state,1,memory_order_acquire,memory_order_relaxed)){
-            unsigned char bytes[16];hash_system_seed(bytes);
-            memcpy(&hash_fingerprint_key[0],bytes,8);memcpy(&hash_fingerprint_key[1],bytes+8,8);
-            atomic_store_explicit(&hash_fingerprint_state,2,memory_order_release);return;
-        }
-    }
-}
-static uint64_t str_fingerprint(const VStr *s) {
-    VStrPayload *payload=str_payload(s->data);
-    uint64_t cached=atomic_load_explicit(&payload->fingerprint,memory_order_relaxed);
-    if(cached)return cached;
-    hash_fingerprint_ready();
-    uint64_t print=sip24((HashInput){(const unsigned char *)s->data,1,1,0,s->len*2},hash_fingerprint_key[0],hash_fingerprint_key[1]);
-    if(!print)print=1;
-    atomic_store_explicit(&payload->fingerprint,print,memory_order_relaxed);
-    return print;
-}
 enum { HASH_RAW=0,HASH_F32=1,HASH_F64=2,HASH_STRING=3,HASH_BOOL=4,HASH_NULL=5,HASH_HANDLE=6 };
-#define HASH_STRING_DIRECT_UNITS 16
 int32_t vr_str_eq(const VStr *a, const VStr *b);
 static int hash_big_endian(void){const uint16_t one=1;return *(const unsigned char *)&one==0;}
+/* Retained as the fail-closed native fallback for a direct hashPrimitive call.
+   Ordinary string keys hash in std/hash and never reach this branch. */
 uint64_t vr_hash_key(const void *value,int32_t kind,int32_t width,uint64_t k0,uint64_t k1) {
     unsigned char boolean;uint32_t f32;uint64_t f64;uintptr_t handle;
     HashInput in={(const unsigned char *)value,1,0,hash_big_endian(),(size_t)width};
     if(kind==HASH_STRING){
         const VStr *s=*(const VStr *const *)value;
-        if(s->len>HASH_STRING_DIRECT_UNITS){
-            unsigned char block[16];const uint64_t print=str_fingerprint(s),length=(uint64_t)s->len;
-            memcpy(block,&print,8);memcpy(block+8,&length,8);
-            return sip24((HashInput){block,1,0,0,16},k0,k1);
-        }
         in=(HashInput){(const unsigned char *)s->data,1,1,0,s->len*2};
     }
     else if(kind==HASH_NULL)in.length=0;
@@ -446,16 +417,10 @@ VStr *vr_str_concat(const VStr *a, const VStr *b) {
     return s;
 }
 int32_t vr_str_len(const VStr *s) { if (s->len > INT32_MAX) vr_fail(1); return (int32_t)s->len; }
-/* Shared payloads are equal without comparing units. Known different
-   fingerprints prove inequality; equal fingerprints still compare units. */
+/* Shared payloads are equal without comparing units. */
 int32_t vr_str_eq(const VStr *a, const VStr *b) {
     if(a->len!=b->len)return 0;
     if(!a->len || a->data==b->data)return 1;
-    if(a->len>HASH_STRING_DIRECT_UNITS){
-        const uint64_t left=atomic_load_explicit(&str_payload(a->data)->fingerprint,memory_order_relaxed);
-        const uint64_t right=atomic_load_explicit(&str_payload(b->data)->fingerprint,memory_order_relaxed);
-        if(left && right && left!=right)return 0;
-    }
     return memcmp(a->data,b->data,a->len*sizeof(uint16_t))==0;
 }
 int32_t vr_str_eq_units(const VStr *text, const uint16_t *units, uint64_t length) { return text->len == length && (!length || memcmp(text->data,units,(size_t)length*sizeof(uint16_t)) == 0); }
@@ -507,7 +472,6 @@ void vr_str_set_code_unit(VStr *s, int32_t i, int32_t unit) {
     if (i < 0 || (size_t)i >= s->len) vr_fail(3);
     if (unit < 0 || unit > UINT16_MAX) vr_fail(6);
     str_ensure_unique(s);
-    atomic_store_explicit(&str_payload(s->data)->fingerprint,0,memory_order_relaxed);
     s->data[i] = (uint16_t)unit;
 }
 void vr_str_set(VStr *s, int32_t i, const VStr *value) {
@@ -515,7 +479,6 @@ void vr_str_set(VStr *s, int32_t i, const VStr *value) {
     if (value->len != 1) vr_fail(6);
     uint16_t unit=value->data[0];
     str_ensure_unique(s);
-    atomic_store_explicit(&str_payload(s->data)->fingerprint,0,memory_order_relaxed);
     s->data[i] = unit;
 }
 VArr *vr_arr_new(const void *data, size_t len, size_t width, VClone clone, VDrop drop) {

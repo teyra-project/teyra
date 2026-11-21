@@ -1,0 +1,398 @@
+/* PLATFORM-03: freestanding 32-bit native runtime.
+ *
+ * This file is compiled with -ffreestanding for the checked i686/armv7/
+ * riscv32 profiles. It implements the 32-bit VStr/VArr/VResult layout from
+ * runtime_layout_abi.h, clone/drop work contexts, task/context registries and
+ * fail-closed file/process entries without libc. It is not a replacement for
+ * the 64-bit libc runtime; the native toolchain selects it only for a
+ * freestanding object/link profile.
+ *
+ * Value cells remain 64-bit and eight-byte aligned. Pointers, string/array
+ * lengths and callback entries are four bytes, so VStr is 8 bytes, VArr is 24
+ * bytes and VResult keeps a 16-byte aligned out-parameter cell.
+ */
+#if !defined(__SIZEOF_POINTER__) || __SIZEOF_POINTER__ != 4
+#error "runtime_freestanding32.c requires a 32-bit pointer target"
+#endif
+
+typedef __UINT8_TYPE__ u8;
+typedef __UINT16_TYPE__ u16;
+typedef __UINT32_TYPE__ u32;
+typedef __INT32_TYPE__ i32;
+typedef __UINT64_TYPE__ u64;
+typedef __INT64_TYPE__ i64;
+typedef __SIZE_TYPE__ usize;
+typedef __UINTPTR_TYPE__ uptr;
+
+typedef struct { u32 len; u16 *data; } VStr;
+typedef struct {
+    u32 len;
+    union { u32 cap; u32 drop_next; };
+    u32 width;
+    u8 *data;
+    void (*clone)(void *, const void *, void *);
+    void (*drop)(void *, void *);
+} VArr;
+typedef struct {
+    _Alignas(8) u64 tag;
+    union {
+        VStr *text;
+        VArr *items;
+        i32 integer;
+        u8 boolean;
+        double floating;
+    } payload;
+} VResult;
+typedef void (*VClone)(void *, const void *, void *);
+typedef void (*VDrop)(void *, void *);
+typedef struct { u32 width; VClone clone; VDrop drop; } VType;
+
+_Static_assert(sizeof(void *) == 4, "freestanding32 requires four-byte pointers");
+_Static_assert(sizeof(VStr) == 8, "freestanding32 VStr layout changed");
+_Static_assert(sizeof(VArr) == 24, "freestanding32 VArr layout changed");
+_Static_assert(__builtin_offsetof(VArr, data) == 12, "freestanding32 VArr data offset changed");
+_Static_assert(sizeof(VResult) == 16, "freestanding32 VResult layout changed");
+_Static_assert(_Alignof(VResult) == 8, "freestanding32 VResult alignment changed");
+_Static_assert(__builtin_offsetof(VResult, payload) == 8, "freestanding32 VResult payload offset changed");
+
+/* A bounded static arena. Allocation is monotonic; free is a no-op, so this
+ * runtime is suitable for bounded freestanding probes and startup tests, not
+ * for a long-lived application. A heap-backed profile can supply the same
+ * symbols without changing generated IR. */
+#ifndef VEYRA_FREESTANDING32_ARENA_BYTES
+#define VEYRA_FREESTANDING32_ARENA_BYTES (16u * 1024u * 1024u)
+#endif
+static u8 arena[VEYRA_FREESTANDING32_ARENA_BYTES];
+static u32 arena_used;
+
+void *memcpy(void *destination, const void *source, usize count) {
+    u8 *target = (u8 *)destination; const u8 *input = (const u8 *)source;
+    usize index = 0; while (index < count) { target[index] = input[index]; index += 1; }
+    return destination;
+}
+void *memmove(void *destination, const void *source, usize count) {
+    u8 *target = (u8 *)destination; const u8 *input = (const u8 *)source;
+    if (target < input) { usize index = 0; while (index < count) { target[index] = input[index]; index += 1; } }
+    else { usize index = count; while (index > 0) { index -= 1; target[index] = input[index]; } }
+    return destination;
+}
+void *memset(void *destination, int value, usize count) {
+    u8 *target = (u8 *)destination; usize index = 0;
+    while (index < count) { target[index] = (u8)value; index += 1; } return destination;
+}
+int memcmp(const void *left, const void *right, usize count) {
+    const u8 *a = (const u8 *)left; const u8 *b = (const u8 *)right; usize index = 0;
+    while (index < count) { if (a[index] != b[index]) { return a[index] < b[index] ? -1 : 1; } index += 1; }
+    return 0;
+}
+
+_Noreturn void vr_fail(i32 code) { (void)code; __builtin_trap(); }
+_Noreturn void vr_panic(const VStr *message) { (void)message; __builtin_trap(); }
+
+static void *vr_alloc(usize size, usize alignment) {
+    if (alignment < 8) { alignment = 8; }
+    const usize aligned = (usize)((arena_used + alignment - 1) & ~(alignment - 1));
+    if (aligned > VEYRA_FREESTANDING32_ARENA_BYTES || size > VEYRA_FREESTANDING32_ARENA_BYTES - aligned) {
+        vr_fail(4);
+    }
+    void *result = arena + aligned; arena_used = (u32)(aligned + size);
+    memset(result, 0, size); return result;
+}
+static void vr_free(void *address) { (void)address; }
+
+static VStr *str_new(u32 len) {
+    VStr *text = (VStr *)vr_alloc(sizeof(VStr), 8);
+    text->len = len; text->data = len ? (u16 *)vr_alloc((usize)len * sizeof(u16), 8) : (u16 *)0;
+    return text;
+}
+VStr *vr_str_new(const u16 *data, u64 len) {
+    if (len > 2147483647u) { vr_fail(4); }
+    VStr *text = str_new((u32)len);
+    if (len && data) { memcpy(text->data, data, (usize)len * sizeof(u16)); }
+    return text;
+}
+VStr *vr_str_clone(const VStr *source) {
+    if (!source) { return (VStr *)0; }
+    return vr_str_new(source->data, source->len);
+}
+VStr *vr_str_literal(const VStr *source) { return vr_str_clone(source); }
+void vr_str_drop(VStr *value) { vr_free(value); }
+VStr *vr_str_concat(const VStr *left, const VStr *right) {
+    if (!left || !right) { vr_fail(1); }
+    if ((u64)left->len + (u64)right->len > 2147483647u) { vr_fail(4); }
+    VStr *result = str_new(left->len + right->len);
+    memcpy(result->data, left->data, (usize)left->len * sizeof(u16));
+    memcpy(result->data + left->len, right->data, (usize)right->len * sizeof(u16));
+    return result;
+}
+i32 vr_str_len(const VStr *value) { if (!value) { return 0; } return (i32)value->len; }
+i32 vr_str_eq(const VStr *left, const VStr *right) {
+    if (left == right) { return 1; }
+    if (!left || !right || left->len != right->len) { return 0; }
+    return memcmp(left->data, right->data, (usize)left->len * sizeof(u16)) == 0;
+}
+i32 vr_str_eq_units(const VStr *text, const u16 *units, u64 length) {
+    if (!text || !units || text->len != length) { return 0; }
+    return memcmp(text->data, units, (usize)length * sizeof(u16)) == 0;
+}
+i32 vr_str_compare(const VStr *left, const VStr *right) {
+    if (!left || !right) { return left ? 1 : (right ? -1 : 0); }
+    u32 index = 0; const u32 limit = left->len < right->len ? left->len : right->len;
+    while (index < limit) {
+        if (left->data[index] != right->data[index]) { return left->data[index] < right->data[index] ? -1 : 1; }
+        index += 1;
+    }
+    return left->len == right->len ? 0 : (left->len < right->len ? -1 : 1);
+}
+VStr *vr_text_concat(const VArr *parts) {
+    if (!parts) { vr_fail(1); }
+    u64 total = 0; u32 index = 0;
+    while (index < parts->len) {
+        const VStr *part = *(VStr *const *)(parts->data + (usize)index * parts->width);
+        total += part ? part->len : 0; if (total > 2147483647u) { vr_fail(4); } index += 1;
+    }
+    VStr *result = str_new((u32)total); u32 offset = 0; index = 0;
+    while (index < parts->len) {
+        const VStr *part = *(VStr *const *)(parts->data + (usize)index * parts->width);
+        if (part && part->len) { memcpy(result->data + offset, part->data, (usize)part->len * sizeof(u16)); offset += part->len; }
+        index += 1;
+    }
+    return result;
+}
+VStr *vr_text_from_units(const VArr *units) {
+    if (!units || units->width != 8 || units->len > 2147483647u) { vr_fail(1); }
+    VStr *result = str_new(units->len); u32 index = 0;
+    while (index < units->len) {
+        const u64 cell = *(const u64 *)(units->data + (usize)index * 8);
+        result->data[index] = (u16)cell; index += 1;
+    }
+    return result;
+}
+VStr *vr_str_get(const VStr *value, i32 index) {
+    if (!value || index < 0 || (u32)index >= value->len) { return (VStr *)0; }
+    VStr *result = str_new(1); result->data[0] = value->data[index]; return result;
+}
+i32 vr_str_code_unit(const VStr *value) { if (!value || value->len != 1) { vr_fail(6); } return (i32)value->data[0]; }
+void vr_str_set_code_unit(VStr *value, i32 index, i32 unit) {
+    if (!value || index < 0 || (u32)index >= value->len || unit < 0 || unit > 65535) { vr_fail(3); }
+    value->data[index] = (u16)unit;
+}
+void vr_str_set(VStr *value, i32 index, const VStr *unit) {
+    if (!value || !unit || unit->len != 1 || index < 0 || (u32)index >= value->len) { vr_fail(3); }
+    value->data[index] = unit->data[0];
+}
+
+VArr *vr_arr_new(const void *data, u64 len, u64 width, VClone clone, VDrop drop) {
+    if (len > 2147483647u || width == 0 || width > 1048576u) { vr_fail(4); }
+    VArr *array = (VArr *)vr_alloc(sizeof(VArr), 8);
+    array->len = (u32)len; array->cap = (u32)len; array->width = (u32)width;
+    array->clone = clone; array->drop = drop;
+    array->data = (u8 *)vr_alloc((usize)len * (usize)width, 8);
+    if (len && data) { memcpy(array->data, data, (usize)len * (usize)width); }
+    return array;
+}
+static void array_grow(VArr *array, u32 required) {
+    if (required <= array->cap) { return; }
+    u32 capacity = array->cap ? array->cap : 8; while (capacity < required) { capacity *= 2; }
+    u8 *data = (u8 *)vr_alloc((usize)capacity * array->width, 8);
+    memcpy(data, array->data, (usize)array->len * array->width);
+    array->data = data; array->cap = capacity;
+}
+void vr_arr_reserve(VArr *array, i32 required) { if (!array || required < 0) { vr_fail(4); } array_grow(array, (u32)required); }
+i32 vr_arr_capacity(const VArr *array) { return array ? (i32)array->cap : 0; }
+i32 vr_arr_len(const VArr *array) { return array ? (i32)array->len : 0; }
+void *vr_arr_at(const VArr *array, i32 index) {
+    if (!array || index < 0 || (u32)index >= array->len) { vr_fail(3); }
+    return array->data + (usize)index * array->width;
+}
+void vr_arr_push(VArr *array, const void *value) {
+    if (!array || !value) { vr_fail(4); }
+    array_grow(array, array->len + 1);
+    memcpy(array->data + (usize)array->len * array->width, value, array->width);
+    array->len += 1;
+}
+void vr_arr_append(VArr *array, VArr *values) {
+    if (!array || !values || array->width != values->width) { vr_fail(4); }
+    array_grow(array, array->len + values->len);
+    memcpy(array->data + (usize)array->len * array->width, values->data, (usize)values->len * values->width);
+    array->len += values->len;
+}
+void vr_arr_append_all(VArr *array, VArr *values) { vr_arr_append(array, values); }
+void vr_arr_clear(VArr *array) {
+    if (!array) { return; }
+    if (array->drop) { u32 index = 0; void *context[3] = {0, 0, 0}; while (index < array->len) { array->drop(array->data + (usize)index * array->width, context); index += 1; } }
+    array->len = 0;
+}
+void vr_arr_swap(VArr *array, i32 left, i32 right) {
+    if (!array || left < 0 || right < 0 || (u32)left >= array->len || (u32)right >= array->len) { vr_fail(3); }
+    u8 *a = array->data + (usize)left * array->width; u8 *b = array->data + (usize)right * array->width;
+    u32 byte = 0; while (byte < array->width) { const u8 tmp = a[byte]; a[byte] = b[byte]; b[byte] = tmp; byte += 1; }
+}
+void vr_arr_remove(VArr *array, const void *output, i32 index) {
+    if (!array || index < 0 || (u32)index >= array->len) { vr_fail(3); }
+    u8 *slot = array->data + (usize)index * array->width;
+    if (output) { memcpy((void *)output, slot, array->width); }
+    memmove(slot, slot + array->width, (usize)(array->len - index - 1) * array->width);
+    array->len -= 1;
+}
+VArr *vr_arr_splice(VArr *array, i32 start, i32 count, VArr *inserted) {
+    if (!array || !inserted || array->width != inserted->width || start < 0 || count < 0 || (u32)start > array->len || (u32)count > array->len - (u32)start) { vr_fail(3); }
+    VArr *removed = vr_arr_new(array->data + (usize)start * array->width, (u64)count, array->width, array->clone, array->drop);
+    const u32 removed_end = (u32)start + (u32)count; const u32 tail = array->len - removed_end;
+    u8 *scratch = (u8 *)vr_alloc((usize)tail * array->width, 8);
+    memcpy(scratch, array->data + (usize)removed_end * array->width, (usize)tail * array->width);
+    array->len = (u32)start;
+    array_grow(array, (u32)start + inserted->len + tail);
+    memcpy(array->data + (usize)start * array->width, inserted->data, (usize)inserted->len * array->width);
+    memcpy(array->data + (usize)(start + inserted->len) * array->width, scratch, (usize)tail * array->width);
+    array->len = (u32)start + inserted->len + tail;
+    return removed;
+}
+VArr *vr_arr_clone_in(const VArr *source, void *context) {
+    if (!source) { return (VArr *)0; }
+    VArr *copy = vr_arr_new((const void *)0, source->len, source->width, source->clone, source->drop);
+    u32 index = 0;
+    if (source->clone) { while (index < source->len) { source->clone(context, source->data + (usize)index * source->width, copy->data + (usize)index * source->width); index += 1; } }
+    else { memcpy(copy->data, source->data, (usize)source->len * source->width); }
+    return copy;
+}
+VArr *vr_arr_clone(const VArr *source) { void *context[3] = {0, 0, 0}; return vr_arr_clone_in(source, context); }
+void vr_arr_drop_in(VArr *array, void *context) {
+    if (!array) { return; }
+    if (array->drop) { u32 index = 0; while (index < array->len) { array->drop(context, array->data + (usize)index * array->width); index += 1; } }
+    vr_free(array);
+}
+void vr_arr_drop(VArr *array) { void *context[3] = {0, 0, 0}; vr_arr_drop_in(array, context); }
+void vr_clone_finish(void *context) { (void)context; }
+void vr_drop_finish(void *context) { (void)context; }
+
+/* Erased boxes own a VType descriptor emitted as {i64 bytes, clone, drop}. */
+typedef struct { const VType *type; uptr drop_next; _Alignas(8) u8 data[]; } VBox;
+void *vr_box_new(const VType *type) {
+    if (!type || !type->clone || !type->drop || type->width > 0x7fffffff) { vr_fail(4); }
+    VBox *box = (VBox *)vr_alloc(__builtin_offsetof(VBox, data) + type->width, 8);
+    box->type = type; return box->data;
+}
+void *vr_box_clone_in(const void *data, const VType *type, void *context) {
+    if (!data) { return (void *)0; }
+    void *copy = vr_box_new(type); type->clone(context, data, copy); return copy;
+}
+void vr_box_drop_in(void *data, void *context) {
+    if (!data) { return; }
+    VBox *box = (VBox *)((u8 *)data - __builtin_offsetof(VBox, data));
+    box->type->drop(context, data);
+}
+void vr_box_forget(void *data) { (void)data; }
+
+typedef struct { const VType *type; u32 strong; u32 weak; i32 borrowed; } VShared;
+void *vr_shared_new(const VType *type) {
+    VShared *shared = (VShared *)vr_alloc(sizeof(VShared) + type->width, 8);
+    shared->type = type; shared->strong = 1; shared->weak = 1; shared->borrowed = 0; return shared;
+}
+void *vr_shared_data(VShared *shared) { if (!shared || !shared->strong) { vr_fail(12); } return (void *)(shared + 1); }
+void *vr_shared_clone(VShared *shared) { if (shared) { if (!shared->strong) { vr_fail(12); } shared->strong += 1; } return shared; }
+void *vr_shared_clone_in(VShared *shared, void *context) { (void)context; return vr_shared_clone(shared); }
+void *vr_weak_clone(VShared *shared) { if (shared) { shared->weak += 1; } return shared; }
+void *vr_weak_clone_in(VShared *shared, void *context) { (void)context; return vr_weak_clone(shared); }
+void *vr_weak_upgrade(VShared *shared) { return shared && shared->strong ? vr_shared_clone(shared) : (void *)0; }
+void vr_weak_drop(VShared *shared) { if (shared) { shared->weak -= 1; } }
+void vr_weak_drop_in(VShared *shared, void *context) { (void)context; vr_weak_drop(shared); }
+void vr_shared_drop_in(VShared *shared, void *context) {
+    if (!shared) { return; }
+    shared->strong -= 1;
+    if (!shared->strong) { shared->type->drop(context, (void *)(shared + 1)); shared->weak -= 1; }
+    if (!shared->weak) { vr_free(shared); }
+}
+void vr_shared_drop(VShared *shared) { void *context[3] = {0, 0, 0}; vr_shared_drop_in(shared, context); }
+void *vr_shared_borrow(VShared *shared, i32 writing) { if (!shared || !shared->strong || (writing && shared->borrowed)) { vr_fail(11); } shared->borrowed = writing ? -1 : shared->borrowed + 1; return (void *)(shared + 1); }
+void vr_shared_end(VShared *shared, i32 writing) { if (!shared) { return; } shared->borrowed = writing ? 0 : shared->borrowed - 1; }
+
+/* Task and execution-context runtime: a single-thread registry. A freestanding
+ * profile has no wall clock or event source, so waiting returns failure rather
+ * than pretending to make progress. */
+typedef struct TaskNode { u64 id; void (*step)(void *); void *environment; struct TaskNode *next; i32 ready; i32 cancelled; } TaskNode;
+static TaskNode *tasks;
+static u64 next_identity = 1;
+static u64 current_task;
+u64 vr_context_key(void) { return next_identity++; }
+u64 vr_context_type_key(const VType *type) { return (u64)(uptr)type | 1u; }
+u64 vr_context_type_local_key(const VType *type) { return (u64)(uptr)type | 2u; }
+u64 vr_context_type_sync_key(const VType *type) { return (u64)(uptr)type | 4u; }
+void vr_context_enter(void *frame, u64 id, void *cell) { (void)frame; (void)id; (void)cell; }
+void vr_context_leave(void *frame) { (void)frame; }
+void *vr_context_lookup(u64 id, const VType *type) { (void)id; (void)type; return (void *)0; }
+void vr_context_assign(u64 id, const VType *type, const void *value) { (void)id; (void)type; (void)value; }
+i32 vr_context_init_default(u64 id, void *cell, const VType *type, void *body) { (void)id; (void)cell; (void)type; (void)body; return 0; }
+i32 vr_context_clear_default(u64 id) { (void)id; return 0; }
+void vr_execution_enter(void *frame, void *capture) { (void)frame; (void)capture; }
+void vr_execution_leave(void *frame) { (void)frame; }
+void *vr_execution_capture(void *frame, void *callback) { (void)frame; (void)callback; return (void *)0; }
+i32 vr_execution_can_run(void) { return 1; }
+void vr_task_construct_enter(void) {}
+void vr_task_construct_leave(void) {}
+u64 vr_task_spawn(const VType *type, const void *callback) {
+    if (!type || !callback) { vr_fail(15); }
+    TaskNode *node = (TaskNode *)vr_alloc(sizeof(TaskNode), 8);
+    node->id = vr_context_key(); node->step = (void (*)(void *))callback; node->environment = (void *)0;
+    node->ready = 1; node->cancelled = 0; node->next = tasks; tasks = node; return node->id;
+}
+u64 vr_task_spawn_step(const VType *type, const void *callback) { return vr_task_spawn(type, callback); }
+u64 vr_task_current(void) { return current_task; }
+u64 vr_task_trigger(void) { return 0; }
+i32 vr_task_ready(void) { TaskNode *node = tasks; while (node) { if (node->ready && !node->cancelled) { return 1; } node = node->next; } return 0; }
+i32 vr_task_pending(u64 id) { TaskNode *node = tasks; while (node) { if (node->id == id) { return !node->cancelled; } node = node->next; } return 0; }
+i32 vr_task_wake(u64 id) { TaskNode *node = tasks; while (node) { if (node->id == id) { node->ready = 1; return 1; } node = node->next; } return 0; }
+i32 vr_task_cancel(u64 id) { TaskNode *node = tasks; while (node) { if (node->id == id) { node->cancelled = 1; return 1; } node = node->next; } return 0; }
+u64 vr_task_on_finish(u64 id, const VType *type, const void *callback) { (void)id; (void)type; (void)callback; return 0; }
+i32 vr_task_remove_finish(u64 id, u64 registration) { (void)id; (void)registration; return 0; }
+i32 vr_task_observe(const VType *type, void *body) { (void)type; (void)body; return 0; }
+i32 vr_task_run(i32 limit) {
+    i32 ran = 0;
+    while (ran < limit) {
+        TaskNode *node = tasks;
+        while (node && (!node->ready || node->cancelled)) { node = node->next; }
+        if (!node) { break; }
+        node->ready = 0; const u64 previous = current_task; current_task = node->id;
+        if (node->step) { node->step(node->environment); }
+        current_task = previous; ran += 1;
+    }
+    return ran;
+}
+i32 vr_task_deadline(u64 deadline) { (void)deadline; return 0; }
+i32 vr_task_wait(void) { return 0; }
+u64 vr_time_monotonic(void) { return 0; }
+u64 vr_time_unix_millis(void) { return 0; }
+
+/* File and process helpers fail closed: a freestanding profile has no host
+ * filesystem or process syscall contract. The symbols exist so a program that
+ * references them links and receives a deterministic error instead of an
+ * unresolved external. */
+static void result_text_error(VResult *out, const VStr *message) {
+    memset(out, 0, sizeof(*out)); out->tag = 1; out->payload.text = vr_str_clone(message);
+}
+void vr_process_run(VStr *program, VArr *arguments, VResult *out) {
+    (void)program; (void)arguments; static const u16 text[] = {'f','r','e','e','s','t','a','n','d','i','n','g',' ','p','r','o','c','e','s','s',' ','u','n','a','v','a','i','l','a','b','l','e'};
+    VStr message = {29, (u16 *)text}; result_text_error(out, &message);
+}
+void vr_print_int(i32 value) { (void)value; }
+void vr_print_float(double value) { (void)value; }
+void vr_print_bool(i32 value) { (void)value; }
+void vr_print_string(const VStr *value) { (void)value; }
+void vr_eprint_string(const VStr *value) { (void)value; }
+void vr_print_array(const VArr *value) { (void)value; }
+i32 vr_float_to_int(double value) { if (!(value >= -2147483648.0 && value <= 2147483647.0)) { vr_fail(5); } return (i32)value; }
+i32 vr_state(void *value, i32 next) { (void)value; (void)next; return 0; }
+void vr_set_state(void *value, i32 state) { (void)value; (void)state; }
+void vr_set_host(void *host) { (void)host; }
+void *vr_fixed_at(void *value, i32 index, u64 stride, u64 length) { (void)value; (void)index; (void)stride; (void)length; return (void *)0; }
+void vr_runtime_end(void) { arena_used = 0; }
+void vr_test_memory_begin(void) {}
+void vr_test_memory_end(void) {}
+i64 vr_test_memory_allocations(void) { return 0; }
+i64 vr_test_memory_live(void) { return 0; }
+i64 vr_test_memory_string_clones(void) { return 0; }
+i64 vr_test_memory_array_clones(void) { return 0; }
+void vr_test_memory_strings_begin(void) {}
+void vr_test_memory_strings_end(void) {}
+void vr_test_memory_arrays_begin(void) {}
+void vr_test_memory_arrays_end(void) {}

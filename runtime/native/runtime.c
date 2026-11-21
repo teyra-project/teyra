@@ -434,23 +434,6 @@ int32_t vr_str_compare(const VStr *a,const VStr *b) {
 }
 /* A storage primitive for a collection of UTF-16 fragments. The library
    chooses the fragments; this routine allocates and fills one result buffer. */
-VStr *vr_text_concat(const VArr *parts) {
-    size_t length=0;
-    for(size_t i=0;i<parts->len;i++) {
-        const VStr *part=*(VStr *const *)(parts->data+i*parts->width);
-        if(part->len > SIZE_MAX-length) vr_fail(4);
-        length+=part->len;
-    }
-    VStr *result=str_new_with_length(length);
-    size_t at=0;
-    for(size_t i=0;i<parts->len;i++) {
-        const VStr *part=*(VStr *const *)(parts->data+i*parts->width);
-        if(part->len) memcpy(result->data+at,part->data,part->len*sizeof(uint16_t));
-        at+=part->len;
-    }
-    return result;
-}
-/* Read-only u16[] uses ordinary eight-byte native array cells. */
 VStr *vr_text_from_units(const VArr *units) {
     if(!units || units->width!=8 || units->len>INT32_MAX)vr_fail(5);
     VStr *result=str_new_with_length(units->len);
@@ -1143,25 +1126,7 @@ static void array_reserve(VArr *a,size_t capacity) {
     }
     a->data=data;a->cap=next;
 }
-/* Append a checked UTF-16 range to a Veyra u16[] in one reserve operation.
-   Each element occupies an eight-byte runtime cell; the uint16_t payload is
-   native-endian at the beginning of the cell and the remaining bytes are zero. */
-void vr_text_builder_append_range(VArr *units,const VStr *text,int32_t start,int32_t end) {
-    if(!units || !text || units->width!=8 || units->len>INT32_MAX) vr_fail(4);
-    if(start<0 || end<start || (size_t)end>text->len) vr_fail(3);
-    size_t count=(size_t)(end-start);
-    if(count>(size_t)INT32_MAX-units->len) vr_fail(4);
-    if(count && !text->data) vr_fail(4);
-    size_t old_len=units->len;
-    size_t new_len=old_len+count;
-    if(count) array_reserve(units,new_len);
-    for(size_t i=0;i<count;i++) {
-        unsigned char *cell=units->data+(old_len+i)*units->width;
-        memset(cell,0,units->width);
-        memcpy(cell,&text->data[(size_t)start+i],sizeof(uint16_t));
-    }
-    units->len=new_len;
-}
+/* Array elements use ordinary eight-byte native cells. */
 void vr_arr_append_all(VArr *a,VArr *insert) {
     if(a==insert || a->width!=insert->width || insert->len>INT32_MAX-a->len) vr_fail(4);
     size_t length=a->len+insert->len;
@@ -1255,6 +1220,19 @@ void vr_set_state(const VStr *key,int32_t value) {
     for(State *s=states;s;s=s->next) if(vr_str_eq(key,s->key)) {s->value=value;return;}
     vr_state(key,value);
 }
+/* Managed worker transfer keeps the runtime allocation/refcount boundary as a
+   typed pointer move. Veyra owns the value before take and after restore; the
+   native word is never a second owner and is stored only in an atomic slot. */
+uint64_t vr_text_take(VStr *value) {return (uint64_t)(uintptr_t)value;}
+VStr *vr_text_restore(uint64_t word) {return (VStr *)(uintptr_t)word;}
+uint64_t vr_string_array_take(VArr *value) {return (uint64_t)(uintptr_t)value;}
+VArr *vr_string_array_restore(uint64_t word) {return (VArr *)(uintptr_t)word;}
+/* A managed worker leaves no generation-local runtime state behind. The
+   per-thread string header cache is released before the native thread exits. */
+void vr_managed_thread_exit(void) {
+    if(context_head || task_current || task_running || dispatch_running || dispatch_head || task_all)vr_fail(15);
+    string_header_finish();
+}
 void vr_runtime_end(void) { if(ui_runtime_cleanup){ui_runtime_cleanup();ui_runtime_cleanup=NULL;} task_finish(); if(dispatch_running || dispatch_head || dispatch_tail)vr_fail(19);context_finish(); while(states) {State *s=states;states=s->next;vr_str_drop(s->key);free(s);} string_header_finish(); }
 
 /* Stable out-pointer ABI: all present Result payloads occupy one 8-byte word. */
@@ -1343,28 +1321,9 @@ void vr_code_unit(VResult *out,const VStr *s,int32_t index) {
     if(index<0 || (size_t)index>=s->len) {result_error(out,"code unit index out of bounds");return;}
     out->tag=1;out->payload.integer=s->data[index];
 }
-void vr_from_unit(VResult *out,int32_t value) {
-    memset(out,0,sizeof(*out));
-    if(value<0 || value>65535){result_error(out,"code unit must be between 0 and 65535");return;}
-    uint16_t unit=(uint16_t)value;out->tag=1;out->payload.text=vr_str_new(&unit,1);
-}
 static size_t slice_index(int32_t i,size_t len) {
     if(i>=0) return (size_t)i<len?(size_t)i:len;
     size_t magnitude=(size_t)(-(int64_t)i);return magnitude>len?0:len-magnitude;
-}
-VStr *vr_slice(const VStr *s,int32_t start,int32_t end) {
-    size_t a=slice_index(start,s->len),b=slice_index(end,s->len);
-    return vr_str_new(s->data+a,b>a?b-a:0);
-}
-int32_t vr_index_of(const VStr *s,const VStr *needle,int32_t start) {
-    size_t at=start<0?0:(size_t)start;if(at>s->len) at=s->len;
-    if(needle->len>s->len-at) return -1;
-    for(size_t i=at;i<=s->len-needle->len;i++) {
-        if(!needle->len || memcmp(s->data+i,needle->data,needle->len*sizeof(uint16_t))==0) {
-            if(i>INT32_MAX) vr_fail(1);return (int32_t)i;
-        }
-    }
-    return -1;
 }
 VStr *vr_int_string(int32_t value) {
     uint16_t units[11];size_t at=11;uint32_t magnitude=value<0?0u-(uint32_t)value:(uint32_t)value;

@@ -1,0 +1,335 @@
+// Native frame-pacing sources for the animation platform matrix.
+//
+// Every source is a pull API: the host calls next() and receives the display
+// timestamp of one compositor/display callback, then feeds that timestamp to
+// std/ui_animation_perf.FramePacer. The module does not create a hidden event
+// loop or claim a verified trace; macOS AppKit remains the only live-traced
+// backend in this repository.
+//
+// Sources:
+// - Windows: DwmFlush with a high-resolution waitable-timer fallback, QPC time.
+// - Linux: Wayland wl_surface frame callbacks with the callback time.
+// - Android: AChoreographer_postFrameCallback64 and its frameTimeNanos.
+// - iOS: CADisplayLink timestamp delivered through an exported target method.
+// - macOS: the AppKit display link is owned by the window service; callers use
+//   its Frame event instead of a second display link.
+import {RefreshProfile,FramePacer,framePacer,AnimationFrameBackend} from "./ui_animation_perf";
+import {utf8 as textUtf8} from "std/text";
+
+export const NATIVE_FRAME_SOURCE_VERSION:int=1;
+export struct NativeFrameTick {timestampMicros:i64;backend:AnimationFrameBackend;sequence:u64;intervalMicros:int;}
+export fn tickFromTimestamp(timestampMicros:i64,backend:AnimationFrameBackend,sequence:u64):Result<NativeFrameTick,string>{
+    if timestampMicros<0{return Err("display timestamp must be nonnegative");}
+    return Ok(new NativeFrameTick{timestampMicros:timestampMicros,backend:backend,sequence:sequence,intervalMicros:0});
+}
+
+@cfg(os=="windows"){
+    import {Pointer,fromAddress,nullPointer} from "std/ffi";
+    import {addressOf} from "std/raw";
+    import {clone} from "std/memory";
+    import native fn _dwmFlush():i32 from "dwmapi.dll" as "DwmFlush";
+    import native fn _queryCounter(value:&mut i64):u8 from "kernel32.dll" as "QueryPerformanceCounter";
+    import native fn _queryFrequency(value:&mut i64):u8 from "kernel32.dll" as "QueryPerformanceFrequency";
+    import native fn _createTimer(name:Pointer,flags:u32,access:u32):u64 from "kernel32.dll" as "CreateWaitableTimerExW";
+    import native fn _setTimer(timer:u64,due:Pointer,period:i32,state:u64,flags:u32):u8 from "kernel32.dll" as "SetWaitableTimer";
+    import native fn _waitTimer(timer:u64,milliseconds:u32):u32 from "kernel32.dll" as "WaitForSingleObject";
+    import native fn _closeHandle(handle:u64):u8 from "kernel32.dll" as "CloseHandle";
+    export struct NativeFrameSource {private _intervalMicros:int;private _sequence:u64;private _timer:u64;private _frequency:i64;private _started:bool;private _lastMicros:i64;}
+    export fn nativeFrameSource(profile:RefreshProfile):Result<NativeFrameSource,string>{
+        const pacer=framePacer(profile)?;
+        let frequency:i64=0;
+        if unsafe _queryFrequency(frequency)==u8(0){return Err("QueryPerformanceFrequency failed");}
+        if frequency<=i64(0){return Err("QueryPerformanceFrequency returned a non-positive rate");}
+        return Ok(new NativeFrameSource{_intervalMicros:pacer.targetMicros(),_sequence:u64(0),_timer:u64(0),_frequency:frequency,_started:false,_lastMicros:i64(0)});
+    }
+    export fn NativeFrameSource.backend(self:&Self):AnimationFrameBackend=>AnimationFrameBackend.DwmComposition;
+    export fn NativeFrameSource.next(self:&mut Self,timeoutMillis:int):Result<NativeFrameTick|null,string>{
+        if timeoutMillis<0||timeoutMillis>60000{return Err("frame-source timeout must be 0..60000 ms");}
+        let composed=unsafe _dwmFlush();
+        if composed<0{
+            if self._timer==u64(0){
+                self._timer=unsafe _createTimer(unsafe nullPointer(),u32(2),u32(2031619)); // HIGH_RESOLUTION | TIMER_ALL_ACCESS
+                if self._timer==u64(0){return Err("CreateWaitableTimerExW failed and DwmFlush is unavailable");}
+            }
+            let due:i64= -i64(self._intervalMicros)*i64(10);
+            let dueValue=due;
+            if unsafe _setTimer(clone(self._timer),unsafe addressOf(dueValue),0,u64(0),u32(0))==u8(0){return Err("SetWaitableTimer failed");}
+            let wait=timeoutMillis;
+            if wait==0{wait=1;}
+            const status=unsafe _waitTimer(clone(self._timer),u32(wait));
+            if status!=u32(0)&&status!=u32(258){return Err("waitable frame timer failed");}
+        }
+        let counter:i64=0;
+        if unsafe _queryCounter(counter)==u8(0){return Err("QueryPerformanceCounter failed");}
+        const micros=i64((counter*i64(1000000))/self._frequency);
+        let interval=0;
+        if self._started&&micros>=self._lastMicros{interval=int(micros-self._lastMicros);}
+        if micros>self._lastMicros{self._lastMicros=micros;}
+        self._started=true;self._sequence+=u64(1);
+        return Ok(new NativeFrameTick{timestampMicros:micros,backend:AnimationFrameBackend.DwmComposition,sequence:self._sequence,intervalMicros:interval});
+    }
+    export fn NativeFrameSource.close(self:&mut Self):bool{
+        if self._timer!=u64(0){const _ignored=unsafe _closeHandle(self._timer);self._timer=u64(0);}
+        self._started=false;
+        return true;
+    }
+}
+@cfg(os=="linux"){
+    import {Pointer,fromAddress,nullPointer,utf8,free,readUtf8,bytes as packedBytes} from "std/ffi";
+    import {allocate,release,offset,storeU64,loadU64} from "std/raw";
+    import {share,read,write,clone} from "std/memory";
+    import native fn _dlopen(path:Pointer,flags:int):Pointer from "c" as "dlopen";
+    import native fn _dlsym(handle:Pointer,name:Pointer):Pointer from "c" as "dlsym";
+    import native fn _marshal(proxy:Pointer,opcode:u32,interfaceName:Pointer,version:u32,flags:u32,unused:u64):Pointer from "pointer";
+    import native fn _displayConnect(name:Pointer):Pointer from "libwayland-client.so.0" as "wl_display_connect";
+    import native fn _displayDisconnect(display:Pointer):void from "libwayland-client.so.0" as "wl_display_disconnect";
+    import native fn _getRegistry(display:Pointer):Pointer from "libwayland-client.so.0" as "wl_display_get_registry";
+    import native fn _roundtrip(display:Pointer):int from "libwayland-client.so.0" as "wl_display_roundtrip";
+    import native fn _dispatch(display:Pointer):int from "libwayland-client.so.0" as "wl_display_dispatch";
+    import native fn _proxyAddListener(proxy:Pointer,listener:Pointer,data:Pointer):int from "libwayland-client.so.0" as "wl_proxy_add_listener";
+    import native fn _proxyDestroy(proxy:Pointer):void from "libwayland-client.so.0" as "wl_proxy_destroy";
+    import native fn _registryBind(registry:Pointer,name:u32,interfaceName:Pointer,version:u32):Pointer from "libwayland-client.so.0" as "wl_registry_bind";
+    import native fn _usleep(microseconds:u32):int from "c" as "usleep";
+    struct _WaylandFrame {compositorName:u32;compositorVersion:u32;done:bool;timestampMillis:u32;}
+    const _wayland:Shared<_WaylandFrame>=share(new _WaylandFrame{compositorName:u32(0),compositorVersion:u32(0),done:false,timestampMillis:u32(0)});
+    fn _symbol(name:&string):Result<Pointer,string>{
+        const encoded=textUtf8(name)?;
+        const nativeName=packedBytes(&encoded);
+        const value=unsafe _dlsym(unsafe fromAddress(0),clone(nativeName));
+        unsafe free(nativeName);
+        if value.isNull(){return Err("Wayland client does not export "+name);}
+        return Ok(value);
+    }
+    export native fn ui_animation_wayland_global(data:Pointer,registry:Pointer,name:u32,interfaceName:Pointer,version:u32){
+        const text=match unsafe readUtf8(&interfaceName,128){Ok(value)=>value,Err(_)=>{return;}};
+        if text=="wl_compositor"{write(_wayland,(state:&mut _WaylandFrame)=>{if state.compositorName==u32(0){state.compositorName=name;state.compositorVersion=version;}});}
+    }
+    export native fn ui_animation_wayland_global_remove(data:Pointer,registry:Pointer,name:u32){}
+    export native fn ui_animation_wayland_frame_done(data:Pointer,callback:Pointer,timeMillis:u32){
+        write(_wayland,(state:&mut _WaylandFrame)=>{state.done=true;state.timestampMillis=timeMillis;});
+    }
+    fn _listener(symbols:string[]):Result<Pointer,string>{
+        const frame=unsafe allocate(u64(symbols.length*8));
+        const address=frame.address();
+        for(let index=0;index<symbols.length;index+=1){
+            const value=_symbol(symbols[index])?;
+            unsafe storeU64(offset(fromAddress(address),i64(index*8)),value.address());
+        }
+        return Ok(frame);
+    }
+    export struct NativeFrameSource {private _display:Pointer;private _surface:Pointer;private _callback:Pointer;private _sequence:u64;private _intervalMicros:int;private _lastMillis:u32;private _started:bool;private _closed:bool;}
+    export fn nativeFrameSource(profile:RefreshProfile):Result<NativeFrameSource,string>{
+        const pacer=framePacer(profile)?;
+        write(_wayland,(state:&mut _WaylandFrame)=>{state.compositorName=u32(0);state.compositorVersion=u32(0);state.done=false;state.timestampMillis=u32(0);});
+        const display=unsafe _displayConnect(unsafe nullPointer());
+        if display.isNull(){return Err("Wayland compositor connection failed");}
+        const registry=unsafe _getRegistry(clone(display));
+        if registry.isNull(){unsafe _displayDisconnect(display);return Err("wl_display_get_registry failed");}
+        const listener=_listener(["ui_animation_wayland_global","ui_animation_wayland_global_remove"])?;
+        const listenerAddress=listener.address();
+        if unsafe _proxyAddListener(clone(registry),clone(listener),unsafe nullPointer())!=0{unsafe release(fromAddress(listenerAddress));unsafe _proxyDestroy(registry);unsafe _displayDisconnect(display);return Err("wl_registry_add_listener failed");}
+        if unsafe _roundtrip(clone(display))<0{unsafe release(fromAddress(listenerAddress));unsafe _proxyDestroy(registry);unsafe _displayDisconnect(display);return Err("Wayland registry roundtrip failed");}
+        unsafe release(fromAddress(listenerAddress));
+        const name=read(_wayland,state=>state.compositorName);
+        let version=read(_wayland,state=>state.compositorVersion);
+        if name==u32(0){unsafe _proxyDestroy(registry);unsafe _displayDisconnect(display);return Err("Wayland registry has no wl_compositor");}
+        if version>4{version=u32(4);}
+        const compositor=unsafe _registryBind(clone(registry),name,_symbol("wl_compositor_interface")?,version);
+        unsafe _proxyDestroy(registry);
+        if compositor.isNull(){unsafe _displayDisconnect(display);return Err("wl_registry_bind(wl_compositor) failed");}
+        const surface=unsafe _marshal(clone(compositor),u32(0),_symbol("wl_surface_interface")?,u32(1),u32(0),u64(0));
+        if surface.isNull(){unsafe _proxyDestroy(compositor);unsafe _displayDisconnect(display);return Err("wl_compositor.create_surface failed");}
+        return Ok(new NativeFrameSource{_display:display,_surface:surface,_callback:unsafe nullPointer(),_sequence:u64(0),_intervalMicros:pacer.targetMicros(),_lastMillis:u32(0),_started:false,_closed:false});
+    }
+    export fn NativeFrameSource.backend(self:&Self):AnimationFrameBackend=>AnimationFrameBackend.WaylandFrameCallback;
+    export fn NativeFrameSource.next(self:&mut Self,timeoutMillis:int):Result<NativeFrameTick|null,string>{
+        if self._closed{return Err("Wayland frame source is closed");}
+        if timeoutMillis<0||timeoutMillis>60000{return Err("frame-source timeout must be 0..60000 ms");}
+        write(_wayland,(state:&mut _WaylandFrame)=>{state.done=false;});
+        const callback=unsafe _marshal(clone(self._surface),u32(3),_symbol("wl_callback_interface")?,u32(1),u32(0),u64(0));
+        if callback.isNull(){return Err("wl_surface.frame failed");}
+        self._callback=clone(callback);
+        const listener=_listener(["ui_animation_wayland_frame_done"])?;
+        const listenerAddress=listener.address();
+        defer {unsafe release(fromAddress(listenerAddress));}
+        if unsafe _proxyAddListener(clone(callback),clone(listener),unsafe nullPointer())!=0{return Err("wl_callback_add_listener failed");}
+        const deadline=timeoutMillis;
+        let waited=0;
+        while !read(_wayland,state=>state.done){
+            if unsafe _dispatch(clone(self._display))<0{return Err("wl_display_dispatch failed");}
+            waited+=1;
+            if waited>deadline{unsafe _usleep(u32(1000));}
+            if waited>deadline*2+2{return Ok(null);}
+        }
+        const millis=read(_wayland,state=>state.timestampMillis);
+        let interval=0;
+        if self._started&&millis>=self._lastMillis{interval=int(millis-self._lastMillis)*1000;}
+        if millis>self._lastMillis{self._lastMillis=millis;}
+        self._started=true;self._sequence+=u64(1);
+        return Ok(new NativeFrameTick{timestampMicros:i64(millis)*i64(1000),backend:AnimationFrameBackend.WaylandFrameCallback,sequence:self._sequence,intervalMicros:interval});
+    }
+    export fn NativeFrameSource.close(self:&mut Self):bool{
+        if self._closed{return false;}
+        self._closed=true;
+        if !self._callback.isNull(){const callback=clone(self._callback);self._callback=unsafe nullPointer();unsafe _proxyDestroy(callback);}
+        if !self._surface.isNull(){const surface=clone(self._surface);self._surface=unsafe nullPointer();unsafe _proxyDestroy(surface);}
+        if !self._display.isNull(){const display=clone(self._display);self._display=unsafe nullPointer();unsafe _displayDisconnect(display);}
+        return true;
+    }
+}
+@cfg(os=="android"){
+    import {Pointer,fromAddress,nullPointer,free,bytes as packedBytes} from "std/ffi";
+    import {share,read,write,clone} from "std/memory";
+    import native fn _dlsym(handle:Pointer,name:Pointer):Pointer from "libdl.so" as "dlsym";
+    import native fn _getChoreographer():Pointer from "libandroid.so" as "AChoreographer_getInstance";
+    import native fn _postFrame(choreographer:Pointer,callback:Pointer,data:Pointer):void from "libandroid.so" as "AChoreographer_postFrameCallback64";
+    import native fn _usleep(microseconds:u32):int from "c" as "usleep";
+    struct _ChoreographerState {timestampNanos:i64;sequence:u64;}
+    const _choreographer:Shared<_ChoreographerState>=share(new _ChoreographerState{timestampNanos:i64(0),sequence:u64(0)});
+    export native fn ui_animation_choreographer_tick(frameTimeNanos:i64,data:Pointer){
+        write(_choreographer,(state:&mut _ChoreographerState)=>{state.timestampNanos=frameTimeNanos;state.sequence+=u64(1);});
+    }
+    fn _callback():Result<Pointer,string>{
+        const encoded=textUtf8("ui_animation_choreographer_tick")?;
+        const nativeName=packedBytes(&encoded);
+        const value=unsafe _dlsym(unsafe fromAddress(0),clone(nativeName));
+        unsafe free(nativeName);
+        if value.isNull(){return Err("AChoreographer callback symbol is unavailable");}
+        return Ok(value);
+    }
+    export struct NativeFrameSource {private _choreographer:Pointer;private _callback:Pointer;private _sequence:u64;private _intervalMicros:int;private _lastMicros:i64;private _started:bool;}
+    export fn nativeFrameSource(profile:RefreshProfile):Result<NativeFrameSource,string>{
+        const pacer=framePacer(profile)?;
+        const choreographer=unsafe _getChoreographer();
+        if choreographer.isNull(){return Err("AChoreographer_getInstance failed");}
+        return Ok(new NativeFrameSource{_choreographer:choreographer,_callback:_callback()?,_sequence:u64(0),_intervalMicros:pacer.targetMicros(),_lastMicros:i64(0),_started:false});
+    }
+    export fn NativeFrameSource.backend(self:&Self):AnimationFrameBackend=>AnimationFrameBackend.Choreographer;
+    export fn NativeFrameSource.next(self:&mut Self,timeoutMillis:int):Result<NativeFrameTick|null,string>{
+        if timeoutMillis<0||timeoutMillis>60000{return Err("frame-source timeout must be 0..60000 ms");}
+        const before=read(_choreographer,state=>state.sequence);
+        unsafe _postFrame(clone(self._choreographer),clone(self._callback),unsafe nullPointer());
+        let waited=0;
+        while read(_choreographer,state=>state.sequence)==before{
+            if waited>timeoutMillis*2+2{return Ok(null);}
+            const _ignored=unsafe _usleep(u32(500));
+            waited+=1;
+        }
+        const nanos=read(_choreographer,state=>state.timestampNanos);
+        const micros=nanos/i64(1000);
+        let interval=0;
+        if self._started&&micros>=self._lastMicros{interval=int(micros-self._lastMicros);}
+        if micros>self._lastMicros{self._lastMicros=micros;}
+        self._started=true;self._sequence+=u64(1);
+        return Ok(new NativeFrameTick{timestampMicros:micros,backend:AnimationFrameBackend.Choreographer,sequence:self._sequence,intervalMicros:interval});
+    }
+    export fn NativeFrameSource.close(self:&mut Self):bool{return true;}
+}
+@cfg(os=="ios"){
+    import {Pointer,fromAddress,nullPointer,free,bytes as packedBytes} from "std/ffi";
+    import {share,read,write,clone} from "std/memory";
+    import {loadU64} from "std/raw";
+    import native fn _dlsym(handle:Pointer,name:Pointer):Pointer from "c" as "dlsym";
+    import native fn _class(name:Pointer):Pointer from "/usr/lib/libobjc.A.dylib" as "objc_getClass";
+    import native fn _selector(name:Pointer):Pointer from "/usr/lib/libobjc.A.dylib" as "sel_registerName";
+    import native fn _allocatePair(base:Pointer,name:Pointer,extra:u64):Pointer from "/usr/lib/libobjc.A.dylib" as "objc_allocateClassPair";
+    import native fn _addMethod(class:Pointer,selector:Pointer,implementation:Pointer,types:Pointer):u8 from "/usr/lib/libobjc.A.dylib" as "class_addMethod";
+    import native fn _registerPair(class:Pointer):void from "/usr/lib/libobjc.A.dylib" as "objc_registerClassPair";
+    import native fn _sendObject(receiver:Pointer,name:Pointer):Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+    import native fn _sendObject2(receiver:Pointer,name:Pointer,first:Pointer,second:Pointer):Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+    import native fn _sendVoid2(receiver:Pointer,name:Pointer,first:Pointer,second:Pointer):void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+    import native fn _sendVoidInt(receiver:Pointer,name:Pointer,value:int):void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+    import native fn _sendDouble(receiver:Pointer,name:Pointer):f64 from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+    import native fn _runLoopRun(mode:Pointer,seconds:f64,returnAfterSource:u8):i32 from "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation" as "CFRunLoopRunInMode";
+    struct _IOSDisplayState {timestampMicros:i64;sequence:u64;active:bool;}
+    const _iosDisplay:Shared<_IOSDisplayState>=share(new _IOSDisplayState{timestampMicros:i64(0),sequence:u64(0),active:false});
+    export native fn ui_animation_display_link_tick(receiver:Pointer,selector:Pointer,link:Pointer){
+        const encoded=textUtf8("timestamp")?;
+        const nativeName=packedBytes(&encoded);
+        const ms=unsafe _sendDouble(clone(link),unsafe _selector(fromAddress(nativeName)));
+        unsafe free(nativeName);
+        write(_iosDisplay,(state:&mut _IOSDisplayState)=>{state.timestampMicros=i64(ms*1000000.0);state.sequence+=u64(1);});
+    }
+    export struct NativeFrameSource {private _link:Pointer;private _target:Pointer;private _sequence:u64;private _intervalMicros:int;private _lastMicros:i64;private _started:bool;private _closed:bool;}
+    fn _cstring(value:&string):Result<Pointer,string>{
+        const encoded=textUtf8(value)?;
+        return Ok(packedBytes(&encoded));
+    }
+    export fn nativeFrameSource(profile:RefreshProfile):Result<NativeFrameSource,string>{
+        const pacer=framePacer(profile)?;
+        const objectClass=unsafe _class(match _cstring("NSObject"){Ok(value)=>value,Err(_)=>{return Err("NSObject class resolution failed");}});
+        if objectClass.isNull(){return Err("NSObject is unavailable");}
+        const className=match _cstring("VeyraAnimationFrameTarget"){Ok(value)=>value,Err(_)=>{return Err("target class name is invalid");}};
+        const selector=match _cstring("veyraTick:"){Ok(value)=>value,Err(_)=>{return Err("target selector is invalid");}};
+        const types=match _cstring("v@:@"){Ok(value)=>value,Err(_)=>{return Err("target signature is invalid");}};
+        const callback=match _dlsymSymbol("ui_animation_display_link_tick"){Ok(value)=>value,Err(error)=>{return Err(error);}};
+        const targetClass=unsafe _allocatePair(clone(objectClass),clone(className),u64(0));
+        if targetClass.isNull(){return Err("objc_allocateClassPair failed");}
+        if unsafe _addMethod(clone(targetClass),clone(selector),clone(callback),clone(types))==u8(0){return Err("class_addMethod failed");}
+        unsafe _registerPair(clone(targetClass));
+        const allocSelector=match _cstring("alloc"){Ok(value)=>value,Err(_)=>{return Err("alloc selector is invalid");}};
+        const initSelector=match _cstring("init"){Ok(value)=>value,Err(_)=>{return Err("init selector is invalid");}};
+        const allocated=unsafe _sendObject(clone(targetClass),clone(allocSelector));
+        const target=unsafe _sendObject(clone(allocated),clone(initSelector));
+        if target.isNull(){return Err("NSObject target creation failed");}
+        const displayLinkClass=unsafe _class(match _cstring("CADisplayLink"){Ok(value)=>value,Err(_)=>{return Err("CADisplayLink class resolution failed");}});
+        if displayLinkClass.isNull(){return Err("CADisplayLink is unavailable");}
+        const factory=match _cstring("displayLinkWithTarget:selector:"){Ok(value)=>value,Err(_)=>{return Err("CADisplayLink factory selector is invalid");}};
+        const link=unsafe _sendObject2(clone(displayLinkClass),clone(factory),clone(target),clone(selector));
+        if link.isNull(){return Err("CADisplayLink creation failed");}
+        let rate=60;if pacer.targetMicros()<=8333{rate=120;}
+        const setRate=match _cstring("setPreferredFramesPerSecond:"){Ok(value)=>value,Err(_)=>{return Err("CADisplayLink rate selector is invalid");}};
+        unsafe _sendVoidInt(clone(link),clone(setRate),rate);
+        write(_iosDisplay,(state:&mut _IOSDisplayState)=>{state.active=true;state.sequence=u64(0);});
+        return Ok(new NativeFrameSource{_link:link,_target:target,_sequence:u64(0),_intervalMicros:pacer.targetMicros(),_lastMicros:i64(0),_started:false,_closed:false});
+    }
+    fn _dlsymSymbol(name:&string):Result<Pointer,string>{
+        const encoded=textUtf8(name)?;
+        const nativeName=packedBytes(&encoded);
+        const value=unsafe _dlsym(unsafe fromAddress(0),clone(nativeName));
+        unsafe free(nativeName);
+        if value.isNull(){return Err("display-link callback symbol is unavailable");}
+        return Ok(value);
+    }
+    export fn NativeFrameSource.backend(self:&Self):AnimationFrameBackend=>AnimationFrameBackend.CADisplayLink;
+    export fn NativeFrameSource.next(self:&mut Self,timeoutMillis:int):Result<NativeFrameTick|null,string>{
+        if timeoutMillis<0||timeoutMillis>60000{return Err("frame-source timeout must be 0..60000 ms");}
+        const before=read(_iosDisplay,state=>state.sequence);
+        let waited=0;
+        while read(_iosDisplay,state=>state.sequence)==before{
+            if waited>timeoutMillis{return Ok(null);}
+            const mode=match _cstring("kCFRunLoopDefaultMode"){Ok(value)=>value,Err(_)=>unsafe nullPointer()};
+            const modeValue=match _dlsymSymbol("kCFRunLoopDefaultMode"){Ok(value)=>unsafe fromAddress(unsafe loadU64(value)),Err(_)=>unsafe nullPointer()};
+            const _ignored=unsafe _runLoopRun(modeValue,0.01,u8(1));
+            waited+=10;
+        }
+        const micros=read(_iosDisplay,state=>state.timestampMicros);
+        let interval=0;
+        if self._started&&micros>=self._lastMicros{interval=int(micros-self._lastMicros);}
+        if micros>self._lastMicros{self._lastMicros=micros;}
+        self._started=true;self._sequence+=u64(1);
+        return Ok(new NativeFrameTick{timestampMicros:micros,backend:AnimationFrameBackend.CADisplayLink,sequence:self._sequence,intervalMicros:interval});
+    }
+    export fn NativeFrameSource.close(self:&mut Self):bool{
+        if self._closed{return false;}
+        self._closed=true;
+        write(_iosDisplay,(state:&mut _IOSDisplayState)=>{state.active=false;});
+        const invalidate=match _cstring("invalidate"){Ok(value)=>value,Err(_)=>unsafe nullPointer()};
+        if !self._link.isNull(){unsafe _sendVoid2(clone(self._link),clone(invalidate),unsafe nullPointer(),unsafe nullPointer());}
+        return true;
+    }
+}
+@cfg(os=="macos"){
+    export struct NativeFrameSource {private _closed:bool;}
+    export fn nativeFrameSource(profile:RefreshProfile):Result<NativeFrameSource,string>=>Err("macOS frame pacing uses the AppKit display link in the window service; use its Frame event");
+    export fn NativeFrameSource.backend(self:&Self):AnimationFrameBackend=>AnimationFrameBackend.AppKitDisplayLink;
+    export fn NativeFrameSource.next(self:&mut Self,timeoutMillis:int):Result<NativeFrameTick|null,string>=>Err("macOS has no second display link");
+    export fn NativeFrameSource.close(self:&mut Self):bool{return false;}
+}
+@cfg(os!="windows"&&os!="linux"&&os!="android"&&os!="ios"&&os!="macos"){
+    export struct NativeFrameSource {private _closed:bool;}
+    export fn nativeFrameSource(profile:RefreshProfile):Result<NativeFrameSource,string>=>Err("this target has no display-linked frame source");
+    export fn NativeFrameSource.backend(self:&Self):AnimationFrameBackend=>AnimationFrameBackend.Unsupported;
+    export fn NativeFrameSource.next(self:&mut Self,timeoutMillis:int):Result<NativeFrameTick|null,string>=>Err("this target has no display-linked frame source");
+    export fn NativeFrameSource.close(self:&mut Self):bool{return false;}
+}

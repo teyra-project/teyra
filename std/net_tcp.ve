@@ -420,9 +420,13 @@ export unsafe fn tcpWriteDescriptorUntil(fd:int,bytes:&u8[],deadline:u64):Result
 @cfg(os=="windows" && arch=="x86_64") {
 import {Pointer, fromAddress, nullPointer, bytes as packedBytes, utf8 as packedUtf8, readBytes, free} from "std/ffi";
 import {loadI32, loadU16, loadU64, storeI32, storeU32, storeU64, fill} from "std/raw";
-import {share, read, write} from "std/memory";
-import {toString, codeUnitAt} from "std/text";
+import {share, read, write, clone} from "std/memory";
+import {toString, codeUnitAt, toLowerCase} from "std/text";
 import {monotonicNanos} from "std/time";
+import {Future, ownFuture} from "std/tasks";
+import {NativeResource,ownNativeResource} from "std/ffi/resource";
+import {NativeWaitHandle,NativeWaitResult,waitNative} from "std/io/windows_wait";
+import {resolve as resolveDns} from "std/net/dns";
 import native fn _alloc(size:u64):Pointer from "c" as "malloc";
 import native fn _wsaStart(version:u16,data:Pointer):int from "ws2_32.dll" as "WSAStartup";
 import native fn _wsaEnd():int from "ws2_32.dll" as "WSACleanup";
@@ -437,6 +441,10 @@ import native fn _winRecv(socket:u64,data:Pointer,count:int,flags:int):int from 
 import native fn _select(count:int,readSet:Pointer,writeSet:Pointer,exceptSet:Pointer,timeout:Pointer):int from "ws2_32.dll" as "select";
 import native fn _resolve(node:Pointer,service:Pointer,hints:Pointer,result:&mut u64):int from "ws2_32.dll" as "getaddrinfo";
 import native fn _releaseResolved(list:Pointer):void from "ws2_32.dll" as "freeaddrinfo";
+import native fn _winCreateEvent():Pointer from "ws2_32.dll" as "WSACreateEvent";
+import native fn _winCloseEvent(event:Pointer):int from "ws2_32.dll" as "WSACloseEvent";
+import native fn _winEventSelect(socket:u64,event:Pointer,events:int):int from "ws2_32.dll" as "WSAEventSelect";
+import native fn _winEventRecord(socket:u64,event:Pointer,events:Pointer):int from "ws2_32.dll" as "WSAEnumNetworkEvents";
 type _Descriptor=u64;
 struct _SocketState {fd:_Descriptor;}
 export struct TcpSocket {private state:Shared<_SocketState>;}
@@ -550,6 +558,119 @@ fn _hostValid(host:&string):bool{
     }
     return true;
 }
+struct _TcpAddress{family:int;bytes:u8[];}
+fn _inet6(address:&u8[],port:int):u8[]{
+    let bytes:u8[]=[23,0,u8(port/256),u8(port%256),0,0,0,0];bytes.pushAll(address);
+    while bytes.length<28{bytes.push(0);}return bytes;
+}
+async fn _tcpAddressesAsync(host:string,port:int,deadline:u64):Result<_TcpAddress[],string>{
+    const now=monotonicNanos();
+    if now>=deadline{return Err("TCP connect deadline exceeded");}
+    if toLowerCase(host)=="localhost"{
+        return Ok([
+            new _TcpAddress{family:2,bytes:_inet4([127,0,0,1],port)},
+            new _TcpAddress{family:23,bytes:_inet6([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],port)}
+        ]);
+    }
+    const remaining=int((deadline-now+u64(999999))/u64(1000000));
+    const resolved=match await ownFuture(resolveDns(host,port,remaining)){
+        Ok(value)=>value,
+        Err(_)=>{return Err("cannot resolve TCP endpoint");}
+    };
+    if monotonicNanos()>=deadline{return Err("TCP connect deadline exceeded");}
+    let result:_TcpAddress[]=[];let i=0;
+    while i<resolved.length{
+        const family=resolved[i].family;const bytes=clone<u8[]>(resolved[i].socketAddress);
+        if (family==2&&bytes.length==16)||(family==23&&bytes.length==28){
+            result.push(new _TcpAddress{family:family,bytes:bytes});
+        }
+        i+=1;
+    }
+    if result.length==0{return Err("TCP resolver returned no usable addresses");}
+    return Ok(result);
+}
+fn _remainingConnectMillis(deadline:u64):Result<int,string>{
+    const now=monotonicNanos();
+    if now>=deadline{return Err("TCP connect deadline exceeded");}
+    const remaining=deadline-now;
+    let millis=remaining/u64(1000000);
+    if remaining%u64(1000000)!=u64(0){millis+=u64(1);}
+    if millis>u64(2147483647){millis=u64(2147483647);}
+    return Ok(int(millis));
+}
+fn _disposeConnectEvent(event:Pointer){unsafe _winCloseEvent(event);}
+async fn _connectAddressAsync(address:_TcpAddress,deadline:u64):Result<_Descriptor,string>{
+    if !(unsafe _startWinsock()){return Err("cannot initialize Winsock");}
+    const socket=unsafe _beginSocket(address.family);
+    if !_socketValid(socket){unsafe _wsaEnd();return Err("cannot open TCP socket");}
+    const retained=share(false);
+    defer{if !read(retained,value=>value){unsafe _winClose(socket);unsafe _wsaEnd();}}
+    const event=unsafe _winCreateEvent();
+    if event.isNull(){return Err("cannot create TCP connect readiness event");}
+    const eventAddress=event.address();
+    const resource=match unsafe ownNativeResource(event,_disposeConnectEvent){
+        Ok(value)=>value,
+        Err(_)=>{_disposeConnectEvent(unsafe fromAddress(eventAddress));return Err("cannot own TCP connect readiness event");}
+    };
+    defer{unsafe _winEventSelect(socket,nullPointer(),0);resource.close();}
+    // FD_CONNECT and FD_CLOSE are the only transitions this one-shot wait owns.
+    if unsafe _winEventSelect(socket,unsafe fromAddress(eventAddress),48)!=0{
+        return Err(_ioError("TCP connect readiness registration",unsafe _wsaError()));
+    }
+    const packed=packedBytes(address.bytes);const native=packed.address();
+    defer{unsafe free(unsafe fromAddress(native));}
+    const status=unsafe _winConnect(socket,unsafe fromAddress(native),address.bytes.length);
+    if status!=0{
+        const code=unsafe _wsaError();
+        if !_wouldBlock(code){return Err(_ioError("TCP connect",code));}
+        const remaining=match _remainingConnectMillis(deadline){Ok(value)=>value,Err(message)=>{return Err(message);}};
+        const wait=match unsafe waitNative(resource,remaining){Ok(value)=>value,Err(_)=>{return Err("cannot register TCP connect readiness");}};
+        defer{wait.cancel();}
+        const outcome=await ownFuture(wait.future());
+        wait.cancel();
+        if outcome==NativeWaitResult.TimedOut{return Err("TCP connect deadline exceeded");}
+        if outcome!=NativeWaitResult.Signaled{return Err("TCP connect readiness failed");}
+        const record=unsafe _alloc(u64(44)).address();
+        if record==0{return Err("cannot allocate TCP connect event record");}
+        defer{unsafe free(unsafe fromAddress(record));}
+        unsafe fill(unsafe fromAddress(record),u8(0),44);
+        if unsafe _winEventRecord(socket,unsafe fromAddress(eventAddress),unsafe fromAddress(record))!=0{
+            return Err(_ioError("TCP connect event inspection",unsafe _wsaError()));
+        }
+        const flags=unsafe loadI32(unsafe fromAddress(record));
+        const connectError=unsafe loadI32(unsafe fromAddress(record+20));
+        const closeError=unsafe loadI32(unsafe fromAddress(record+24));
+        if (flags&16)!=0&&connectError!=0{return Err(_ioError("TCP connect",connectError));}
+        if (flags&32)!=0{
+            if closeError!=0{return Err(_ioError("TCP connect",closeError));}
+            return Err("TCP peer closed during connect");
+        }
+        if (flags&16)==0{return Err("TCP connect readiness reported no connect transition");}
+        let error=0;let size=4;
+        if unsafe _winOption(socket,65535,4103,error,size)!=0||size!=4||error!=0{return Err(_ioError("TCP connect",error));}
+    }
+    if monotonicNanos()>=deadline{return Err("TCP connect deadline exceeded");}
+    write(retained,value=>{value=true;});
+    return Ok(socket);
+}
+async fn _connectTcpAsync(host:string,port:int,deadline:u64):Result<TcpSocket,string>{
+    const addresses=(await ownFuture(_tcpAddressesAsync(host,port,deadline)))?;
+    let i=0;
+    while i<addresses.length{
+        if monotonicNanos()>=deadline{return Err("TCP connect deadline exceeded");}
+        const address=clone<_TcpAddress>(addresses[i]);i+=1;
+        match await ownFuture(_connectAddressAsync(address,deadline)){
+            Ok(fd)=>{return Ok(new TcpSocket{state:share(new _SocketState{fd:fd})});},
+            Err(_)=>{}
+        }
+    }
+    return Err("cannot connect to TCP endpoint");
+}
+export fn connectTcpAsyncUntil(host:&string,port:int,deadline:u64):Future<Result<TcpSocket,string>>{
+    if port<1||port>65535||!_hostValid(host){return Future.ready(Err("TCP endpoint outside bounds"));}
+    if monotonicNanos()>=deadline{return Future.ready(Err("TCP connect deadline exceeded"));}
+    return _connectTcpAsync(host,port,deadline);
+}
 export fn connectTcp(host:&string,port:int):Result<TcpSocket,string>{
     if port<1||port>65535||!_hostValid(host){return Err("TCP endpoint outside bounds");}
     const fd=unsafe _open(host,port)?;
@@ -634,10 +755,12 @@ export unsafe fn tcpWriteDescriptorUntil(fd:_Descriptor,bytes:&u8[],deadline:u64
 // Unsupported Windows architectures fail closed with the same checked surface.
 @cfg(os=="windows" && arch!="x86_64") {
 import {share} from "std/memory";
+import {Future} from "std/tasks";
 export struct TcpSocket {private state:Shared<int>;}
 export struct TcpRead {bytes:u8[]; wouldBlock:bool; eof:bool;}
 fn _unsupported<T>():Result<T,string>=>Err("Windows TCP adapter requires the checked x86-64 ABI");
 export fn connectTcp(host:&string,port:int):Result<TcpSocket,string>=>_unsupported<TcpSocket>();
+export fn connectTcpAsyncUntil(host:&string,port:int,deadline:u64):Future<Result<TcpSocket,string>>=>Future.ready(_unsupported<TcpSocket>());
 export fn connectTcpIPv4Until(host:&string,port:int,deadline:u64):Result<TcpSocket,string>=>_unsupported<TcpSocket>();
 export unsafe fn takeTcpDescriptor(socket:&move TcpSocket):Result<u64,string>=>_unsupported<u64>();
 export fn closeTcp(socket:&mut TcpSocket){}

@@ -1,0 +1,760 @@
+// Host package runtime: signed bundle plans, entitlement policy, extension
+// process supervision and receiver delivery. The module owns deterministic
+// metadata and lifecycle state; native signing, entitlement enforcement and
+// process launch still belong to the installed package host.
+import {clone, read, share, write} from "std/memory";
+import {codeUnitAt, lastIndexOf, replaceAll, slice} from "std/text";
+import {
+    HostCapability, HostManifest, HostRole, HostTarget, validateHostManifest
+} from "std/system/host";
+
+export const MAX_HOST_BUNDLE_PATH: int = 4096;
+export const MAX_HOST_PLIST_BYTES: int = 65536;
+export const MAX_RECEIVER_DELIVERY_BYTES: int = 65536;
+export const MAX_RECEIVER_QUEUE: int = 256;
+export const MAX_RECEIVER_RETRIES: int = 8;
+export const MAX_RECEIVER_BACKOFF_MILLIS: i64 = 60000;
+
+export enum HostBundleKind { MacApplication, MacExtension, WindowsExecutable, LinuxApplication, IosApplication, AndroidPackage }
+export enum HostPackageMode { Development, Distribution }
+
+export struct HostBundleLayout {
+    kind: HostBundleKind;
+    bundlePath: string;
+    executablePath: string;
+    infoPlistPath: string | null;
+    entitlementsPath: string | null;
+}
+export struct HostExtensionPlan {
+    identifier: string;
+    layout: HostBundleLayout;
+    infoPlist: string;
+    entitlements: string;
+}
+export struct HostBundlePlan {
+    layout: HostBundleLayout;
+    infoPlist: string;
+    entitlements: string;
+    extensions: HostExtensionPlan[];
+}
+export enum HostPackageFailure {
+    InvalidManifest, InvalidPath, InvalidSigning, MissingEntitlement, ForbiddenEntitlement, UnsupportedLayout, PlanTooLarge
+}
+export struct HostPackageError { kind: HostPackageFailure; message: string; }
+fn packageError(kind: HostPackageFailure, message: string): HostPackageError => new HostPackageError {kind: kind, message: message};
+
+fn unitAt(value: &string, index: int): int {
+    let found = -1;
+    match codeUnitAt(value, index) {
+        Ok(unit) => { found = int(unit); }, Err(_) => { found = -1; },
+    }
+    return found;
+}
+fn identifierText(value: &string): bool {
+    if value.length < 1 || value.length > 128 { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = unitAt(value, index);
+        if !(unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 || unit == 45 || unit == 46 || unit == 95) { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn bundlePath(value: &string): bool {
+    if value.length < 1 || value.length > MAX_HOST_BUNDLE_PATH || value.indexOf("\0") >= 0 { return false; }
+    if value == "." || value == ".." { return false; }
+    if value.indexOf("../") >= 0 || value.indexOf("/../") >= 0 || value.endsWith("/..") { return false; }
+    return true;
+}
+fn lastSegment(value: &string): string {
+    const index = lastIndexOf(value, ".");
+    if index < 0 || index + 1 >= value.length { return clone(value); }
+    return slice(value, index + 1, value.length);
+}
+fn xmlEscape(value: &string): Result<string, HostPackageError> {
+    if value.length > MAX_HOST_PLIST_BYTES / 2 { return Err(packageError(HostPackageFailure.PlanTooLarge, "plist value exceeds its bound")); }
+    let text = replaceAll(value, "&", "&amp;");
+    text = replaceAll(text, "<", "&lt;");
+    text = replaceAll(text, ">", "&gt;");
+    text = replaceAll(text, "\"", "&quot;");
+    text = replaceAll(text, "'", "&apos;");
+    return Ok(text);
+}
+fn plistStringLine(tag: &string, value: &string): Result<string, HostPackageError> {
+    const escaped = xmlEscape(value)?;
+    return Ok("<" + tag + ">" + escaped + "</" + tag + ">\n");
+}
+fn plistKey(key: &string): Result<string, HostPackageError> => plistStringLine("key", key);
+fn plistStringEntry(key: &string, value: &string): Result<string, HostPackageError> {
+    const name = plistKey(key)?;
+    return Ok(name + plistStringLine("string", value)?);
+}
+fn plistBooleanEntry(key: &string, value: bool): Result<string, HostPackageError> {
+    const name = plistKey(key)?;
+    if value { return Ok(name + "<true/>\n"); }
+    return Ok(name + "<false/>\n");
+}
+fn plistHeader(): string => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n";
+
+fn packageType(role: HostRole): string => match role {
+    HostRole.App => "APPL", HostRole.Extension => "XPC!", _ => "BNDL",
+};
+fn layoutKind(target: HostTarget, role: HostRole): HostBundleKind => match target {
+    HostTarget.Macos => { if role == HostRole.Extension { return HostBundleKind.MacExtension; } return HostBundleKind.MacApplication; },
+    HostTarget.Windows => HostBundleKind.WindowsExecutable, HostTarget.Linux => HostBundleKind.LinuxApplication,
+    HostTarget.Ios => HostBundleKind.IosApplication, HostTarget.Android => HostBundleKind.AndroidPackage,
+};
+fn appleLayout(target: HostTarget, role: HostRole, root: &string, applicationId: &string): Result<HostBundleLayout, HostPackageError> {
+    const executableName = lastSegment(applicationId);
+    if role == HostRole.Extension {
+        const bundle = root + "/PlugIns/" + applicationId + ".appex";
+        return Ok(new HostBundleLayout {
+            kind: HostBundleKind.MacExtension, bundlePath: bundle, executablePath: bundle + "/Contents/MacOS/" + executableName,
+            infoPlistPath: bundle + "/Contents/Info.plist", entitlementsPath: bundle + "/Contents/" + executableName + ".entitlements"
+        });
+    }
+    const bundle = root + "/" + applicationId + ".app";
+    return Ok(new HostBundleLayout {
+        kind: layoutKind(target, role), bundlePath: bundle, executablePath: bundle + "/Contents/MacOS/" + executableName,
+        infoPlistPath: bundle + "/Contents/Info.plist", entitlementsPath: bundle + "/Contents/" + executableName + ".entitlements"
+    });
+}
+export fn hostBundleLayout(target: HostTarget, role: HostRole, applicationId: &string, root: &string): Result<HostBundleLayout, HostPackageError> {
+    if !identifierText(applicationId) { return Err(packageError(HostPackageFailure.InvalidManifest, "host application ID is not a bounded identifier")); }
+    if !bundlePath(root) { return Err(packageError(HostPackageFailure.InvalidPath, "host bundle root is invalid")); }
+    if target == HostTarget.Macos || target == HostTarget.Ios {
+        return appleLayout(target, role, root, applicationId);
+    }
+    if target == HostTarget.Android {
+        return Ok(new HostBundleLayout {
+            kind: HostBundleKind.AndroidPackage, bundlePath: root + "/" + applicationId + ".apk", executablePath: root + "/" + applicationId + ".apk",
+            infoPlistPath: null, entitlementsPath: null
+        });
+    }
+    const directory = root + "/" + applicationId;
+    return Ok(new HostBundleLayout {
+        kind: layoutKind(target, role), bundlePath: directory, executablePath: directory + "/" + lastSegment(applicationId),
+        infoPlistPath: null, entitlementsPath: null
+    });
+}
+
+// Info.plist is generated for Apple package layouts. Windows, Linux and
+// Android hosts receive their platform descriptor from the package host.
+export fn hostInfoPlist(manifest: &HostManifest, role: HostRole, executableName: &string): Result<string, HostPackageError> {
+    if !identifierText(executableName) { return Err(packageError(HostPackageFailure.InvalidPath, "host executable name is not a bounded identifier")); }
+    let output = plistHeader() + "<dict>\n";
+    output += plistStringEntry("CFBundleIdentifier", &manifest.applicationId)?;
+    output += plistStringEntry("CFBundleName", &manifest.displayName)?;
+    output += plistStringEntry("CFBundleDisplayName", &manifest.displayName)?;
+    output += plistStringEntry("CFBundleExecutable", executableName)?;
+    output += plistStringEntry("CFBundleVersion", &manifest.build)?;
+    output += plistStringEntry("CFBundleShortVersionString", &manifest.version)?;
+    output += plistStringEntry("CFBundlePackageType", packageType(role))?;
+    match manifest.minimumOs {
+        value: string => { output += plistStringEntry("LSMinimumSystemVersion", &value)?; }, null => {},
+    }
+    output += plistBooleanEntry("LSBackgroundOnly", role == HostRole.BackgroundService)?;
+    if manifest.urlSchemes.length > 0 {
+        output += plistKey("CFBundleURLTypes")? + "<array>\n<dict>\n";
+        output += plistStringEntry("CFBundleURLName", &manifest.applicationId)?;
+        output += plistKey("CFBundleURLSchemes")? + "<array>\n";
+        let index = 0;
+        while index < manifest.urlSchemes.length {
+            output += plistStringLine("string", &manifest.urlSchemes[index].scheme)?;
+            index += 1;
+        }
+        output += "</array>\n</dict>\n</array>\n";
+    }
+    if manifest.fileAssociations.length > 0 {
+        output += plistKey("CFBundleDocumentTypes")? + "<array>\n<dict>\n";
+        output += plistKey("CFBundleTypeExtensions")? + "<array>\n";
+        let index = 0;
+        while index < manifest.fileAssociations.length {
+            output += plistStringLine("string", &manifest.fileAssociations[index].extension)?;
+            index += 1;
+        }
+        output += "</array>\n" + plistKey("CFBundleTypeContentTypes")? + "<array>\n";
+        index = 0;
+        while index < manifest.fileAssociations.length {
+            output += plistStringLine("string", &manifest.fileAssociations[index].contentType)?;
+            index += 1;
+        }
+        output += "</array>\n</dict>\n</array>\n";
+    }
+    if role == HostRole.Extension {
+        output += plistKey("NSExtension")? + "<dict>\n";
+        output += plistKey("NSExtensionPointIdentifier")? + "<string>com.apple.generated-host-extension</string>\n";
+        output += plistKey("NSExtensionPrincipalClass")? + "<string>$(PRODUCT_MODULE_NAME).HostExtension</string>\n";
+        output += "</dict>\n";
+    }
+    output += "</dict>\n</plist>\n";
+    if output.length > MAX_HOST_PLIST_BYTES { return Err(packageError(HostPackageFailure.PlanTooLarge, "generated Info.plist exceeds 64 KiB")); }
+    return Ok(output);
+}
+
+fn entitlementEntry(key: &string, value: &string | null): Result<string, HostPackageError> {
+    const name = plistKey(key)?;
+    match value {
+        text: string => {
+            if text == "true" { return Ok(name + "<true/>\n"); }
+            if text == "false" { return Ok(name + "<false/>\n"); }
+            return Ok(name + plistStringLine("string", &text)?);
+        }, null => { return Ok(name + "<true/>\n"); },
+    }
+}
+export fn hostEntitlementsPlist(manifest: &HostManifest): Result<string, HostPackageError> {
+    let output = plistHeader() + "<dict>\n";
+    let index = 0;
+    while index < manifest.entitlements.length {
+        output += entitlementEntry(&manifest.entitlements[index].key, manifest.entitlements[index].value)?;
+        index += 1;
+    }
+    output += "</dict>\n</plist>\n";
+    if output.length > MAX_HOST_PLIST_BYTES { return Err(packageError(HostPackageFailure.PlanTooLarge, "generated entitlements exceed 64 KiB")); }
+    return Ok(output);
+}
+
+fn hasCapability(manifest: &HostManifest, capability: HostCapability): bool {
+    let index = 0;
+    while index < manifest.capabilities.length {
+        if manifest.capabilities[index] == capability { return true; }
+        index += 1;
+    }
+    return false;
+}
+fn entitlementPresent(manifest: &HostManifest, key: &string): bool {
+    let index = 0;
+    while index < manifest.entitlements.length {
+        if manifest.entitlements[index].key == key { return true; }
+        index += 1;
+    }
+    return false;
+}
+fn entitlementIsTrue(manifest: &HostManifest, key: &string): bool {
+    let index = 0;
+    while index < manifest.entitlements.length {
+        if manifest.entitlements[index].key == key {
+            match manifest.entitlements[index].value {
+                text: string => { return text == "true" || text == "1"; }, null => { return true; },
+            }
+        }
+        index += 1;
+    }
+    return false;
+}
+// Distribution packages are sandboxed on Apple platforms and an APNs-enabled
+// package must declare its environment. The policy never invents an
+// entitlement: it rejects a manifest whose declared package scope cannot
+// satisfy the requested capability.
+export fn validateHostEntitlementPolicy(manifest: &HostManifest, mode: HostPackageMode): Result<null, HostPackageError> {
+    if mode == HostPackageMode.Distribution && (manifest.target == HostTarget.Macos || manifest.target == HostTarget.Ios) {
+        if !entitlementPresent(manifest, "com.apple.security.app-sandbox") || !entitlementIsTrue(manifest, "com.apple.security.app-sandbox") {
+            return Err(packageError(HostPackageFailure.MissingEntitlement, "distribution Apple package needs an enabled com.apple.security.app-sandbox entitlement"));
+        }
+        let index = 0;
+        while index < manifest.entitlements.length {
+            const key = &manifest.entitlements[index].key;
+            const appleKey = key.startsWith("com.apple.") || key.startsWith("com.apple.developer.") ||
+                key == "aps-environment" || key == "application-identifier" || key == "get-task-allow" ||
+                key == "keychain-access-groups" || key == "com.apple.developer.team-identifier";
+            if !appleKey {
+                return Err(packageError(HostPackageFailure.ForbiddenEntitlement, "distribution Apple entitlement is not an Apple entitlement: " + key));
+            }
+            index += 1;
+        }
+    }
+    if hasCapability(manifest, HostCapability.Push) && (manifest.target == HostTarget.Macos || manifest.target == HostTarget.Ios) {
+        if !entitlementPresent(manifest, "aps-environment") {
+            return Err(packageError(HostPackageFailure.MissingEntitlement, "push host needs an aps-environment entitlement"));
+        }
+    }
+    if mode == HostPackageMode.Distribution && hasCapability(manifest, HostCapability.Widgets) && (manifest.target == HostTarget.Macos || manifest.target == HostTarget.Ios) {
+        if !entitlementPresent(manifest, "com.apple.security.application-groups") {
+            return Err(packageError(HostPackageFailure.MissingEntitlement, "widget host needs a shared application group"));
+        }
+    }
+    return Ok(null);
+}
+
+export enum HostSigningKind { Unsigned, AdHoc, DeveloperId, AppStore }
+export struct HostSigningDescriptor {
+    kind: HostSigningKind;
+    bundleIdentifier: string;
+    teamIdentifier: string | null = null;
+    entitlementsSha256: string | null = null;
+    hardenedRuntime: bool = false;
+    notarized: bool = false;
+    provisioningProfile: string | null = null;
+}
+fn teamIdentifier(value: &string | null): bool {
+    match value {
+        text: string => {
+            if text.length != 10 { return false; }
+            let index = 0;
+            while index < text.length {
+                const unit = unitAt(&text, index);
+                if !(unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90) { return false; }
+                index += 1;
+            }
+            return true;
+        }, null => false,
+    }
+    return false;
+}
+fn sha256Text(value: &string | null): bool {
+    match value {
+        text: string => {
+            if text.length != 64 { return false; }
+            let index = 0;
+            while index < text.length {
+                const unit = unitAt(&text, index);
+                if !(unit >= 48 && unit <= 57 || unit >= 97 && unit <= 102) { return false; }
+                index += 1;
+            }
+            return true;
+        }, null => false,
+    }
+    return false;
+}
+fn profile(value: &string | null): bool {
+    match value { text: string => { return text.length > 0 && text.length <= 128; }, null => { return false; } }
+}
+export fn validateHostSigning(manifest: &HostManifest, signing: &HostSigningDescriptor, mode: HostPackageMode): Result<null, HostPackageError> {
+    if signing.bundleIdentifier != manifest.applicationId {
+        return Err(packageError(HostPackageFailure.InvalidSigning, "signing bundle identifier does not match the host manifest"));
+    }
+    if signing.kind == HostSigningKind.Unsigned {
+        if mode == HostPackageMode.Distribution { return Err(packageError(HostPackageFailure.InvalidSigning, "distribution package must be signed")); }
+        if manifest.entitlements.length > 0 { return Err(packageError(HostPackageFailure.InvalidSigning, "unsigned development package cannot carry entitlements")); }
+        return Ok(null);
+    }
+    if signing.kind == HostSigningKind.AdHoc {
+        if mode == HostPackageMode.Distribution { return Err(packageError(HostPackageFailure.InvalidSigning, "ad-hoc signing is development-only")); }
+        return Ok(null);
+    }
+    if !teamIdentifier(&signing.teamIdentifier) { return Err(packageError(HostPackageFailure.InvalidSigning, "signing team identifier must contain 10 uppercase alphanumerics")); }
+    if !sha256Text(&signing.entitlementsSha256) { return Err(packageError(HostPackageFailure.InvalidSigning, "signed package needs the SHA-256 of its entitlements")); }
+    if signing.kind == HostSigningKind.DeveloperId {
+        if !signing.hardenedRuntime { return Err(packageError(HostPackageFailure.InvalidSigning, "Developer ID package needs the hardened runtime")); }
+        if mode == HostPackageMode.Distribution && !signing.notarized { return Err(packageError(HostPackageFailure.InvalidSigning, "distribution Developer ID package must be notarized")); }
+        return Ok(null);
+    }
+    if !profile(&signing.provisioningProfile) { return Err(packageError(HostPackageFailure.InvalidSigning, "App Store package needs a provisioning profile")); }
+    return Ok(null);
+}
+
+export fn hostBundlePlan(manifest: &HostManifest, mode: HostPackageMode, root: &string, executableName: &string): Result<HostBundlePlan, HostPackageError> {
+    match validateHostManifest(manifest) {
+        Ok(_) => {}, Err(message) => { return Err(packageError(HostPackageFailure.InvalidManifest, message)); },
+    }
+    validateHostEntitlementPolicy(manifest, mode)?;
+    const layout = hostBundleLayout(manifest.target, manifest.role, &manifest.applicationId, root)?;
+    if layout.kind == HostBundleKind.WindowsExecutable || layout.kind == HostBundleKind.LinuxApplication || layout.kind == HostBundleKind.AndroidPackage {
+        return Ok(new HostBundlePlan {layout: layout, infoPlist: "", entitlements: "", extensions: []});
+    }
+    const infoPlist = hostInfoPlist(manifest, manifest.role, executableName)?;
+    const entitlements = hostEntitlementsPlist(manifest)?;
+    let extensions: HostExtensionPlan[] = [];
+    if manifest.role != HostRole.Extension {
+        let index = 0;
+        while index < manifest.extensions.length {
+            const extension = &manifest.extensions[index];
+            const extensionLayout = appleLayout(manifest.target, HostRole.Extension, root, &extension.identifier)?;
+            const extensionPlist = hostInfoPlist(manifest, HostRole.Extension, lastSegment(&extension.identifier))?;
+            let extensionEntitlements = plistHeader() + "<dict>\n";
+            let entitlementIndex = 0;
+            while entitlementIndex < extension.entitlements.length {
+                extensionEntitlements += entitlementEntry(&extension.entitlements[entitlementIndex].key, extension.entitlements[entitlementIndex].value)?;
+                entitlementIndex += 1;
+            }
+            extensionEntitlements += "</dict>\n</plist>\n";
+            extensions.push(new HostExtensionPlan {
+                identifier: clone(extension.identifier), layout: extensionLayout, infoPlist: extensionPlist, entitlements: extensionEntitlements
+            });
+            index += 1;
+        }
+    }
+    return Ok(new HostBundlePlan {layout: layout, infoPlist: infoPlist, entitlements: entitlements, extensions: extensions});
+}
+
+// Native extension process port. A backend either starts a real extension
+// process and retains its identity or fails closed; no in-process fallback is
+// reported as a separate process.
+export struct HostExtensionHost {
+    start: fn(&string, &string, &string): Result<u64, string>;
+    stop: fn(u64): Result<null, string>;
+}
+export fn unsupportedHostExtensionHost(): HostExtensionHost => new HostExtensionHost {
+    start: (identifier, executable, point) => Err("extension process host is not installed"),
+    stop: token => Err("extension process host is not installed")
+};
+export enum HostExtensionState { Stopped, Starting, Running, Failed }
+export struct HostExtensionSnapshot {
+    identifier: string;
+    state: HostExtensionState;
+    token: u64;
+    generation: u64;
+    lastError: string | null;
+}
+struct _ProcessCell {
+    identifier: string;
+    state: HostExtensionState;
+    token: u64;
+    generation: u64;
+    lastError: string | null;
+}
+struct _SupervisorCell {
+    active: bool;
+    generation: u64;
+    processes: _ProcessCell[];
+}
+export struct HostExtensionSupervisor {
+    private _manifest: HostManifest;
+    private _host: HostExtensionHost;
+    private _state: Shared<_SupervisorCell>;
+}
+fn declaredExtension(manifest: &HostManifest, identifier: &string): bool {
+    let index = 0;
+    while index < manifest.extensions.length {
+        if manifest.extensions[index].identifier == identifier { return true; }
+        index += 1;
+    }
+    return false;
+}
+fn processSnapshot(cell: &_ProcessCell): HostExtensionSnapshot => new HostExtensionSnapshot {
+    identifier: clone(cell.identifier), state: cell.state, token: cell.token, generation: cell.generation, lastError: clone(cell.lastError)
+};
+export fn hostExtensionSupervisor(manifest: &HostManifest, host: HostExtensionHost): Result<HostExtensionSupervisor, string> {
+    validateHostManifest(manifest)?;
+    return Ok(new HostExtensionSupervisor {
+        _manifest: clone(manifest), _host: host, _state: share(new _SupervisorCell {active: true, generation: u64(0), processes: []})
+    });
+}
+export fn HostExtensionSupervisor.start(self: &Self, identifier: &string): Result<HostExtensionSnapshot, string> {
+    if !declaredExtension(&self._manifest, identifier) { return Err("extension identifier is not declared by the host manifest"); }
+    let executable = "";
+    let point = "";
+    let index = 0;
+    while index < self._manifest.extensions.length {
+        if self._manifest.extensions[index].identifier == identifier {
+            executable = lastSegment(&self._manifest.extensions[index].identifier);
+            point = clone(self._manifest.extensions[index].extensionPoint);
+            break;
+        }
+        index += 1;
+    }
+    const already = write(self._state, (cell: &mut _SupervisorCell): Result<bool, string> => {
+        if !cell.active { return Err("host extension supervisor is closed"); }
+        let scan = 0;
+        while scan < cell.processes.length {
+            if cell.processes[scan].identifier == identifier {
+                if cell.processes[scan].state == HostExtensionState.Running || cell.processes[scan].state == HostExtensionState.Starting {
+                    return Err("extension process is already active");
+                }
+                return Ok(false);
+            }
+            scan += 1;
+        }
+        return Ok(true);
+    });
+    match already {
+        Err(error) => { return Err(error); }, Ok(_) => {},
+    }
+    match self._host.start(identifier, &executable, &point) {
+        Ok(token) => {
+            return write(self._state, (cell: &mut _SupervisorCell): Result<HostExtensionSnapshot, string> => {
+                cell.generation += u64(1);
+                let found = false;
+                let scan = 0;
+                while scan < cell.processes.length {
+                    if cell.processes[scan].identifier == identifier {
+                        cell.processes[scan].state = HostExtensionState.Running;
+                        cell.processes[scan].token = token;
+                        cell.processes[scan].generation = cell.generation;
+                        cell.processes[scan].lastError = null;
+                        found = true;
+                        break;
+                    }
+                    scan += 1;
+                }
+                if !found {
+                    const generation = cell.generation;
+                    cell.processes.push(new _ProcessCell {
+                        identifier: clone(identifier), state: HostExtensionState.Running, token: token, generation: generation, lastError: null
+                    });
+                }
+                return Ok(processSnapshot(&cell.processes[cell.processes.length - 1]));
+            });
+        }, Err(error) => {
+            write(self._state, (cell: &mut _SupervisorCell): null => {
+                let found = false;
+                let scan = 0;
+                while scan < cell.processes.length {
+                    if cell.processes[scan].identifier == identifier {
+                        cell.processes[scan].state = HostExtensionState.Failed;
+                        cell.processes[scan].token = u64(0);
+                        cell.processes[scan].lastError = clone(error);
+                        found = true;
+                        break;
+                    }
+                    scan += 1;
+                }
+                if !found {
+                    const generation = cell.generation;
+                    cell.processes.push(new _ProcessCell {
+                        identifier: clone(identifier), state: HostExtensionState.Failed, token: u64(0), generation: generation, lastError: clone(error)
+                    });
+                }
+                return null;
+            });
+            return Err(error);
+        }
+    }
+}
+fn stopCell(self: &HostExtensionSupervisor, identifier: &string): Result<bool, string> {
+    const token = read(self._state, (cell: &_SupervisorCell): u64 => {
+        let index = 0;
+        while index < cell.processes.length {
+            if cell.processes[index].identifier == identifier && cell.processes[index].state == HostExtensionState.Running {
+                return cell.processes[index].token;
+            }
+            index += 1;
+        }
+        return u64(0);
+    });
+    if token == u64(0) { return Ok(false); }
+    self._host.stop(token)?;
+    write(self._state, (cell: &mut _SupervisorCell): null => {
+        let index = 0;
+        while index < cell.processes.length {
+            if cell.processes[index].identifier == identifier {
+                cell.processes[index].state = HostExtensionState.Stopped;
+                cell.processes[index].token = u64(0);
+                break;
+            }
+            index += 1;
+        }
+        return null;
+    });
+    return Ok(true);
+}
+export fn HostExtensionSupervisor.stop(self: &Self, identifier: &string): Result<bool, string> => stopCell(self, identifier);
+export fn HostExtensionSupervisor.restart(self: &Self, identifier: &string): Result<HostExtensionSnapshot, string> {
+    match stopCell(self, identifier) {
+        Ok(_) => {}, Err(error) => { return Err(error); },
+    }
+    return self.start(identifier);
+}
+export fn HostExtensionSupervisor.activeCount(self: &Self): int {
+    return read(self._state, (cell: &_SupervisorCell): int => {
+        let count = 0;
+        let index = 0;
+        while index < cell.processes.length {
+            if cell.processes[index].state == HostExtensionState.Running { count += 1; }
+            index += 1;
+        }
+        return count;
+    });
+}
+export fn HostExtensionSupervisor.snapshot(self: &Self, identifier: &string): HostExtensionSnapshot | null {
+    return read(self._state, (cell: &_SupervisorCell): HostExtensionSnapshot | null => {
+        let index = 0;
+        while index < cell.processes.length {
+            if cell.processes[index].identifier == identifier { return processSnapshot(&cell.processes[index]); }
+            index += 1;
+        }
+        return null;
+    });
+}
+export fn HostExtensionSupervisor.close(self: &Self): Result<int, string> {
+    const tokens = write(self._state, (cell: &mut _SupervisorCell): u64[] => {
+        if !cell.active { return []; }
+        cell.active = false;
+        let values: u64[] = [];
+        let index = 0;
+        while index < cell.processes.length {
+            if cell.processes[index].state == HostExtensionState.Running {
+                values.push(cell.processes[index].token);
+                cell.processes[index].state = HostExtensionState.Stopped;
+                cell.processes[index].token = u64(0);
+            }
+            index += 1;
+        }
+        return values;
+    });
+    let stopped = 0;
+    let index = 0;
+    let firstError: string | null = null;
+    while index < tokens.length {
+        match self._host.stop(tokens[index]) {
+            Ok(_) => { stopped += 1; }, Err(error) => { if firstError == null { firstError = clone(error); } },
+        }
+        index += 1;
+    }
+    match firstError {
+        error: string => { return Err(error); }, null => { return Ok(stopped); },
+    }
+}
+
+export enum ReceiverDeliveryState { Pending, InFlight, Delivered, Failed, DeadLetter }
+export struct HostReceiverDelivery {
+    deliveryId: string;
+    receiverId: string;
+    payload: string;
+    attempts: int;
+    state: ReceiverDeliveryState;
+    nextAttemptMillis: i64;
+}
+export struct HostReceiverPort {
+    deliver: fn(&HostReceiverDelivery): Result<null, string>;
+}
+export fn unsupportedHostReceiverPort(): HostReceiverPort => new HostReceiverPort {
+    deliver: delivery => Err("receiver delivery host is not installed")
+};
+export struct ReceiverDispatchBatch {
+    delivered: int;
+    failed: int;
+    deadLettered: int;
+    pending: int;
+}
+struct _ReceiverCell {
+    active: bool;
+    maximumRetries: int;
+    deliveries: HostReceiverDelivery[];
+}
+export struct HostReceiverDispatcher {
+    private _state: Shared<_ReceiverCell>;
+}
+export fn hostReceiverDispatcher(maximumRetries: int): Result<HostReceiverDispatcher, string> {
+    if maximumRetries < 0 || maximumRetries > MAX_RECEIVER_RETRIES { return Err("receiver retry bound must be between 0 and 8"); }
+    return Ok(new HostReceiverDispatcher {_state: share(new _ReceiverCell {active: true, maximumRetries: maximumRetries, deliveries: []})});
+}
+export fn HostReceiverDispatcher.enqueue(self: &Self, deliveryId: &string, receiverId: &string, payload: &string, nowMillis: i64): Result<bool, string> {
+    if !identifierText(deliveryId) || !identifierText(receiverId) { return Err("receiver delivery and receiver IDs must be bounded identifiers"); }
+    if payload.length > MAX_RECEIVER_DELIVERY_BYTES { return Err("receiver payload exceeds 64 KiB"); }
+    if nowMillis < 0 { return Err("receiver delivery time must be nonnegative"); }
+    return write(self._state, (cell: &mut _ReceiverCell): Result<bool, string> => {
+        if !cell.active { return Err("receiver dispatcher is closed"); }
+        let index = 0;
+        while index < cell.deliveries.length {
+            if cell.deliveries[index].deliveryId == deliveryId { return Ok(false); }
+            index += 1;
+        }
+        if cell.deliveries.length >= MAX_RECEIVER_QUEUE { return Err("receiver queue is full"); }
+        cell.deliveries.push(new HostReceiverDelivery {
+            deliveryId: clone(deliveryId), receiverId: clone(receiverId), payload: clone(payload), attempts: 0,
+            state: ReceiverDeliveryState.Pending, nextAttemptMillis: nowMillis
+        });
+        return Ok(true);
+    });
+}
+fn retryDelay(attempts: int): i64 {
+    let delay: i64 = 1000;
+    let index = 1;
+    while index < attempts && delay < MAX_RECEIVER_BACKOFF_MILLIS { delay *= 2; index += 1; }
+    if delay > MAX_RECEIVER_BACKOFF_MILLIS { delay = MAX_RECEIVER_BACKOFF_MILLIS; }
+    return delay;
+}
+// Due deliveries run in insertion order. A successful delivery is removed
+// from the queue; a failure schedules bounded exponential backoff, and an
+// exhausted delivery remains visible as a dead letter.
+export fn HostReceiverDispatcher.dispatch(self: &Self, port: HostReceiverPort, nowMillis: i64, maximum: int): Result<ReceiverDispatchBatch, string> {
+    if nowMillis < 0 { return Err("receiver dispatch time must be nonnegative"); }
+    if maximum < 0 || maximum > MAX_RECEIVER_QUEUE { return Err("receiver dispatch bound is invalid"); }
+    const due = read(self._state, (cell: &_ReceiverCell): Result<HostReceiverDelivery[], string> => {
+        if !cell.active { return Err("receiver dispatcher is closed"); }
+        let values: HostReceiverDelivery[] = [];
+        let index = 0;
+        while index < cell.deliveries.length && values.length < maximum {
+            const delivery = &cell.deliveries[index];
+            if delivery.state == ReceiverDeliveryState.Pending && delivery.nextAttemptMillis <= nowMillis {
+                values.push(clone(cell.deliveries[index]));
+            }
+            index += 1;
+        }
+        return Ok(values);
+    });
+    const dueValues = match due { Ok(values) => values, Err(error) => { return Err(error); } };
+    let delivered = 0;
+    let failed = 0;
+    let dead = 0;
+    let index = 0;
+    while index < dueValues.length {
+        const delivery = &dueValues[index];
+        match port.deliver(delivery) {
+            Ok(_) => {
+                write(self._state, (cell: &mut _ReceiverCell): null => {
+                    let scan = 0;
+                    while scan < cell.deliveries.length {
+                        if cell.deliveries[scan].deliveryId == delivery.deliveryId {
+                            cell.deliveries.splice(scan, 1);
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    return null;
+                });
+                delivered += 1;
+            }, Err(error) => {
+                const deadLettered = write(self._state, (cell: &mut _ReceiverCell): bool => {
+                    let scan = 0;
+                    while scan < cell.deliveries.length {
+                        if cell.deliveries[scan].deliveryId == delivery.deliveryId {
+                            cell.deliveries[scan].attempts += 1;
+                            if cell.deliveries[scan].attempts > cell.maximumRetries {
+                                cell.deliveries[scan].state = ReceiverDeliveryState.DeadLetter;
+                                return true;
+                            }
+                            cell.deliveries[scan].state = ReceiverDeliveryState.Pending;
+                            cell.deliveries[scan].nextAttemptMillis = nowMillis + retryDelay(cell.deliveries[scan].attempts);
+                            return false;
+                        }
+                        scan += 1;
+                    }
+                    return false;
+                });
+                if deadLettered { dead += 1; } else { failed += 1; }
+            }
+        }
+        index += 1;
+    }
+    return Ok(read(self._state, (cell: &_ReceiverCell): ReceiverDispatchBatch => new ReceiverDispatchBatch {
+        delivered: delivered, failed: failed, deadLettered: dead, pending: pendingCount(cell)
+    }));
+}
+fn pendingCount(cell: &_ReceiverCell): int {
+    let count = 0;
+    let index = 0;
+    while index < cell.deliveries.length {
+        if cell.deliveries[index].state == ReceiverDeliveryState.Pending { count += 1; }
+        index += 1;
+    }
+    return count;
+}
+export fn HostReceiverDispatcher.pending(self: &Self): HostReceiverDelivery[] => read(self._state, (cell: &_ReceiverCell): HostReceiverDelivery[] => {
+    let values: HostReceiverDelivery[] = [];
+    let index = 0;
+    while index < cell.deliveries.length {
+        if cell.deliveries[index].state == ReceiverDeliveryState.Pending { values.push(clone(cell.deliveries[index])); }
+        index += 1;
+    }
+    return values;
+});
+export fn HostReceiverDispatcher.deadLetters(self: &Self): HostReceiverDelivery[] => read(self._state, (cell: &_ReceiverCell): HostReceiverDelivery[] => {
+    let values: HostReceiverDelivery[] = [];
+    let index = 0;
+    while index < cell.deliveries.length {
+        if cell.deliveries[index].state == ReceiverDeliveryState.DeadLetter { values.push(clone(cell.deliveries[index])); }
+        index += 1;
+    }
+    return values;
+});
+export fn HostReceiverDispatcher.close(self: &Self): Result<int, string> {
+    return Ok(write(self._state, (cell: &mut _ReceiverCell): int => {
+        if !cell.active { return 0; }
+        cell.active = false;
+        const count = cell.deliveries.length;
+        cell.deliveries = [];
+        return count;
+    }));
+}

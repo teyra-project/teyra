@@ -9,6 +9,7 @@ extern int32_t ui_ime_candidate_rect(double, double, double, double, double, dou
 extern int32_t ui_ax_bridge_available(void);
 extern int32_t ui_ax_bridge_version(void);
 extern int32_t ui_ax_abi_version(void);
+extern int32_t ui_backdrop_blur(double, double, double, double, double);
 
 static int same(double left, double right) { return left > right - 0.001 && left < right + 0.001; }
 int main(void) {
@@ -27,6 +28,7 @@ int main(void) {
     static const uint8_t text[] = "alpha";
     double metrics[6] = {0};
     if (ui_caret_metrics(text, sizeof(text) - 1, 100, 12, 2, metrics) != 0) wrong += 1;
+    if (ui_backdrop_blur(0, 0, 10, 10, 8) != 0) wrong += 1;
     if (ui_ime_candidate_rect(0, 0, 1, 1, 0, 0, 300, 200, 400, 80, 4, candidate) != 0) wrong += 1;
     if (wrong != 0) {
         fprintf(stderr, "bridge exports probe failed: %d\n", wrong);

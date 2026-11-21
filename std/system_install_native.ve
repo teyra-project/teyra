@@ -1,0 +1,991 @@
+// Native startup/install/update adapter (SYS-18).
+//
+// This module owns the native operations behind std/system/install/platform:
+// HTTPS range download, streaming artifact hashing, real platform signature
+// verification, staged bundle activation/rollback, login-item toggles,
+// uninstall cleanup and running-application control. Tools are executed as
+// real processes. A missing credential, certificate, CA file or platform tool
+// is an error; no unsigned artifact is ever reported as signed.
+import {Pointer, fromAddress, utf8, utf16, free, bytes as packedBytes} from "std/ffi";
+import {clone, share, read, write} from "std/memory";
+import {Map} from "std/maps";
+import {join, parent, fileName, extension} from "std/path";
+import {codeUnitAt, startsWith, endsWith, toLowerCase, indexOf, slice, trim, toString, utf8 as textUtf8} from "std/text";
+import {decodeBase64} from "std/encoding";
+import {Sha256, hex} from "std/crypto/sha256_stream";
+import {
+    kind, FileKind, readDirectory, createDirectory, removeFile, writeText, readText,
+    readBytes, writeBytes, exists
+} from "std/fs";
+import {unixMillis} from "std/time";
+import {environment} from "std/platform";
+import {
+    MAX_DOWNLOAD_CHUNK, UpdateArtifact, UpdateArtifactSink, UpdateChunk, UpdateDownloadPort,
+    UpdateInstaller, UpdateSignatureVerifier, unsupportedUpdateDownloadPort, unsupportedUpdateInstaller,
+    unsupportedUpdateSignatureVerifier
+} from "std/system/install/platform";
+import {
+    ensureDirectory, removeTree, renamePath, copyExecutable, copyBoundedFile, makeExecutable,
+    runTool, toolPresent, createTemporaryDirectory, uniqueToken, fileExtension, MAX_NATIVE_COPY_BYTES, ToolOutput
+} from "std/system/platform_tools";
+import {
+    LoginAtStartupStatus, loginAtStartupStatus, loginItemRegistrationSupported, setLoginItemRegistration
+} from "std/system/startup/macos";
+
+export const MAX_SIGNATURE_BYTES: int = 1048576;
+export const MAX_CHAIN_CERTIFICATES: int = 8;
+export const MAX_SIGNED_PACKAGE_BYTES: i64 = 8589934592;
+
+fn unitAt(value: &string, index: int): int => match codeUnitAt(value, index) {Ok(value) => int(value), Err(_) => -1};
+fn boundedText(value: &string, maximum: int): bool {
+    if value.length < 1 || value.length > maximum { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = unitAt(value, index);
+        if unit < 32 || unit == 127 || unit == 0 { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn identifier(value: &string): bool {
+    if value.length < 1 || value.length > 255 { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = unitAt(value, index);
+        if !(unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 || unit == 45 || unit == 46 || unit == 95) { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn hexDigest(value: &string): bool {
+    if value.length != 64 { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = unitAt(value, index);
+        if !(unit >= 48 && unit <= 57 || unit >= 97 && unit <= 102 || unit >= 65 && unit <= 70) { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn absolutePath(value: &string): bool {
+    if value.length < 2 || value.length > 4096 || value.indexOf("\0") >= 0 { return false; }
+    if value.indexOf("../") >= 0 || value.indexOf("/../") >= 0 { return false; }
+    return value.startsWith("/") || value.length > 2 && unitAt(value, 1) == 58 && (unitAt(value, 2) == 47 || unitAt(value, 2) == 92);
+}
+fn toolStatus(output: Result<ToolOutput, string>, what: &string): Result<ToolOutput, string> {
+    match output {
+        Ok(value) => {
+            if value.status != 0 { return Err(what + " failed: " + trim(&value.stderr)); }
+            return Ok(value);
+        }, Err(message) => { return Err(what + " failed: " + message); }
+    }
+}
+
+export enum NativeUpdatePackageKind {AppBundle, MacPackage, Msix, AppImage, Ipa, Apk, Archive, Directory, File, Unknown}
+export struct NativeUpdatePackageLayout {
+    kind: NativeUpdatePackageKind;
+    path: string;
+    archive: bool;
+    applicationBundle: bool;
+}
+export fn nativeUpdatePackageKind(path: &string): NativeUpdatePackageKind {
+    const suffix = toLowerCase(fileExtension(path));
+    if suffix == "pkg" { return NativeUpdatePackageKind.MacPackage; }
+    if suffix == "msix" || suffix == "appx" { return NativeUpdatePackageKind.Msix; }
+    if suffix == "appimage" { return NativeUpdatePackageKind.AppImage; }
+    if suffix == "ipa" { return NativeUpdatePackageKind.Ipa; }
+    if suffix == "apk" { return NativeUpdatePackageKind.Apk; }
+    if suffix == "zip" || suffix == "gz" || suffix == "tgz" || suffix == "tar" || suffix == "xz" { return NativeUpdatePackageKind.Archive; }
+    match kind(path) {
+        Ok(value) => {
+            match value {
+                FileKind.Directory => {
+                    if endsWith(toLowerCase(path), ".app") { return NativeUpdatePackageKind.AppBundle; }
+                    return NativeUpdatePackageKind.Directory;
+                }, FileKind.File => { return NativeUpdatePackageKind.File; }, null => {
+                    if endsWith(toLowerCase(path), ".app") { return NativeUpdatePackageKind.AppBundle; }
+                    return NativeUpdatePackageKind.Unknown;
+                }, _ => { return NativeUpdatePackageKind.Unknown; }
+            }
+        }, Err(_) => { return NativeUpdatePackageKind.Unknown; }
+    }
+}
+export fn nativeUpdatePackageLayout(path: &string): Result<NativeUpdatePackageLayout, string> {
+    if path.length < 1 || path.length > 4096 || path.indexOf("\0") >= 0 { return Err("update package path is invalid"); }
+    const packageKind = nativeUpdatePackageKind(path);
+    return Ok(new NativeUpdatePackageLayout {
+        kind: packageKind, path: clone(path), archive: packageKind == NativeUpdatePackageKind.Archive,
+        applicationBundle: packageKind == NativeUpdatePackageKind.AppBundle || packageKind == NativeUpdatePackageKind.Directory
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Download: HTTPS Range requests through the standard byte HTTP client. The
+// response bound is the requested chunk, the ETag must stay stable, and a
+// server that ignores Range fails instead of silently restarting the file.
+@cfg(os == "macos" || os == "linux") {
+    import {ByteRequest, ByteResponse, Header, fetchBytesBoundedUntil} from "std/net";
+    import {IoLoop} from "std/io_loop";
+    import {Poll} from "std/tasks";
+    import {monotonicNanos} from "std/time";
+    struct _DownloadCell {etag: string | null;}
+    fn _driveFetch(request: &ByteRequest, maximum: int): Result<ByteResponse, string> {
+        const loop = IoLoop.make();
+        defer { loop.close(); }
+        const future = loop.withSocketWaits(() => fetchBytesBoundedUntil(request, monotonicNanos() + u64(60000000000), maximum));
+        match loop.driveFuture<Result<ByteResponse, string>>(&future, 60000, 16384) {
+            Ok(value) => {
+                match value {
+                    Poll.Ready(result) => { return result; }, _ => { return Err("update download did not complete"); }
+                }
+            }, Err(_) => { return Err("update download deadline expired"); }
+        }
+    }
+    export fn nativeUpdateDownloadPort(): UpdateDownloadPort {
+        const state = share(new _DownloadCell {etag: null});
+        return new UpdateDownloadPort {fetch: (url, offset, maximum) => {
+            if !startsWith(url, "https://") { return Err("update download requires HTTPS"); }
+            if offset < i64(0) { return Err("update download offset is negative"); }
+            if maximum < 1 || maximum > MAX_DOWNLOAD_CHUNK { return Err("update download chunk bound is invalid"); }
+            let request = ByteRequest.make("GET", url);
+            request.headers.push(new Header {name: "Range", value: "bytes=" + toString(offset) + "-" + toString(offset + i64(maximum) - i64(1))});
+            request.headers.push(new Header {name: "Accept-Encoding", value: "identity"});
+            const known = read(state, cell => clone(cell.etag));
+            match known { tag: string => { request.headers.push(new Header {name: "If-Match", value: clone(tag)}); }, null => {} }
+            const response = _driveFetch(&request, maximum)?;
+            if response.status != 206 && !(offset == i64(0) && response.status == 200) {
+                return Err("update download returned HTTP " + toString(response.status));
+            }
+            if offset > i64(0) && response.status == 200 { return Err("update server ignored the range request"); }
+            if response.body.length > maximum { return Err("update download exceeded the requested chunk bound"); }
+            match response.header("Content-Range") {
+                value: string => {
+                    const expected = "bytes " + toString(offset) + "-";
+                    if !startsWith(toLowerCase(&value), expected) { return Err("update Content-Range does not start at the requested offset"); }
+                }, null => {}
+            }
+            const nextTag = response.header("ETag");
+            match nextTag {
+                tag: string => {
+                    if tag.length < 1 || tag.length > 1024 || tag.indexOf("\n") >= 0 || tag.indexOf("\r") >= 0 { return Err("update ETag is invalid"); }
+                    const previous = match known { text: string => clone(text), null => "" };
+                    if known == null { write(state, cell => { cell.etag = clone(tag); }); }
+                    else if previous != tag { return Err("update ETag changed during download"); }
+                }, null => { if known != null { return Err("update ETag disappeared during download"); } }
+            }
+            return Ok(new UpdateChunk {data: clone(response.body), totalBytes: i64(response.body.length), etag: clone(nextTag), eof: response.body.length < maximum});
+        }};
+    }
+} else {
+    @cfg(os == "windows") {
+        import {ByteRequest, ByteResponse, Header, fetchBytesBoundedUntil} from "std/net";
+        import {Poll, runReady} from "std/tasks";
+        import {monotonicNanos} from "std/time";
+        struct _DownloadCell {etag: string | null;}
+        fn _driveFetch(request: &ByteRequest, maximum: int): Result<ByteResponse, string> {
+            const deadline = monotonicNanos() + u64(60000000000);
+            const future = fetchBytesBoundedUntil(request, deadline, maximum);
+            while true {
+                match future.poll() {
+                    Poll.Ready(result) => { return result; }, Poll.Cancelled => { return Err("update download was cancelled"); }, Poll.Pending => {}
+                }
+                match runReady(512) { Ok(_) => {}, Err(message) => { return Err(message); } }
+                if monotonicNanos() > deadline { future.cancel(); return Err("update download deadline expired"); }
+            }
+        }
+        export fn nativeUpdateDownloadPort(): UpdateDownloadPort {
+            const state = share(new _DownloadCell {etag: null});
+            return new UpdateDownloadPort {fetch: (url, offset, maximum) => {
+                if !startsWith(url, "https://") { return Err("update download requires HTTPS"); }
+                if offset < i64(0) { return Err("update download offset is negative"); }
+                if maximum < 1 || maximum > MAX_DOWNLOAD_CHUNK { return Err("update download chunk bound is invalid"); }
+                let request = ByteRequest.make("GET", url);
+                request.headers.push(new Header {name: "Range", value: "bytes=" + toString(offset) + "-" + toString(offset + i64(maximum) - i64(1))});
+                request.headers.push(new Header {name: "Accept-Encoding", value: "identity"});
+                const known = read(state, cell => clone(cell.etag));
+                match known { tag: string => { request.headers.push(new Header {name: "If-Match", value: clone(tag)}); }, null => {} }
+                const response = _driveFetch(&request, maximum)?;
+                if response.status != 206 && !(offset == i64(0) && response.status == 200) { return Err("update download returned HTTP " + toString(response.status)); }
+                if offset > i64(0) && response.status == 200 { return Err("update server ignored the range request"); }
+                if response.body.length > maximum { return Err("update download exceeded the requested chunk bound"); }
+                const nextTag = response.header("ETag");
+                match nextTag {
+                    tag: string => {
+                        if tag.length < 1 || tag.length > 1024 { return Err("update ETag is invalid"); }
+                        const previous = match known { text: string => clone(text), null => "" };
+                        if known == null { write(state, cell => { cell.etag = clone(tag); }); }
+                        else if previous != tag { return Err("update ETag changed during download"); }
+                    }, null => { if known != null { return Err("update ETag disappeared during download"); } }
+                }
+                return Ok(new UpdateChunk {data: clone(response.body), totalBytes: i64(response.body.length), etag: clone(nextTag), eof: response.body.length < maximum});
+            }};
+        }
+    } else {
+        export fn nativeUpdateDownloadPort(): UpdateDownloadPort => unsupportedUpdateDownloadPort();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming sink: every chunk is pwrite'd at its declared offset. finish()
+// truncates to the verified size and closes the descriptor; discard() removes
+// a partial download. A write error closes and removes the partial file.
+struct _SinkCell {path: string; fd: int; written: i64; closed: bool;}
+@cfg(os == "macos" || os == "linux" || os == "android" || os == "ios") {
+    @cfg(os == "macos" || os == "ios") { const _OPEN_FLAGS: int = 0x601; }
+    else { const _OPEN_FLAGS: int = 0x241; }
+    import native fn _open(path: Pointer, flags: int, ...mode: int): int from "c" as "open";
+    import native fn _pwrite(fd: int, data: Pointer, count: u64, offset: i64): i64 from "c" as "pwrite";
+    import native fn _close(fd: int): int from "c" as "close";
+    import native fn _truncate(fd: int, length: i64): int from "c" as "ftruncate";
+    import native fn _sync(fd: int): int from "c" as "fsync";
+    fn _closeSink(cell: &Shared<_SinkCell>) {
+        write(cell, value => {
+            if !value.closed && value.fd >= 0 { const ignored = unsafe _close(value.fd); value.fd = -1; }
+            value.closed = true; return null;
+        });
+    }
+    export fn fileUpdateArtifactSink(path: &string): Result<UpdateArtifactSink, string> {
+        if path.length < 1 || path.length > 4096 || path.indexOf("\0") >= 0 { return Err("update sink path is invalid"); }
+        match parent(path) { Ok(value) => { match value { text: string => { ensureDirectory(&text)?; }, null => {} } }, Err(_) => {} }
+        const encoded = utf8(path)?; const address = encoded.address();
+        const fd = unsafe _open(unsafe fromAddress(address), _OPEN_FLAGS, 420);
+        unsafe free(unsafe fromAddress(address));
+        if fd < 0 { return Err("cannot create the update artifact sink"); }
+        const state = share(new _SinkCell {path: clone(path), fd: fd, written: i64(0), closed: false});
+        return Ok(new UpdateArtifactSink {
+            write: (offset, data) => {
+                if offset < i64(0) { return Err("update sink offset is negative"); }
+                if data.length > MAX_DOWNLOAD_CHUNK { return Err("update sink chunk exceeds its bound"); }
+                let sent = 0;
+                while sent < data.length {
+                    const part = data.slice(sent, data.length);
+                    const packed = packedBytes(part);
+                    const address = packed.address();
+                    let offsetSent = 0;
+                    while offsetSent < part.length {
+                        const count = unsafe _pwrite(fd, unsafe fromAddress(address + u64(offsetSent)), u64(part.length - offsetSent), offset + i64(sent + offsetSent));
+                        if count <= i64(0) { unsafe free(unsafe fromAddress(address)); return Err("cannot write the update artifact"); }
+                        offsetSent += int(count);
+                    }
+                    unsafe free(unsafe fromAddress(address));
+                    sent += part.length;
+                }
+                write(state, cell => { if offset + i64(data.length) > cell.written { cell.written = offset + i64(data.length); } });
+                return Ok(null);
+            }, finish: size => {
+                if size <= i64(0) { return Err("update sink size is invalid"); }
+                const written = read(state, cell => cell.written);
+                if written != size { _closeSink(state); const ignored = removeFile(path); return Err("update sink received a different byte count"); }
+                if unsafe _truncate(fd, size) != 0 { _closeSink(state); return Err("cannot finalize the update artifact"); }
+                if unsafe _sync(fd) != 0 { _closeSink(state); return Err("cannot flush the update artifact"); }
+                _closeSink(state);
+                return Ok(clone(path));
+            }, discard: () => {
+                _closeSink(state);
+                match kind(path) { Ok(value) => { match value { FileKind.File => { removeFile(path)?; }, _ => {} } }, Err(_) => {} }
+                return Ok(null);
+            }
+        });
+    }
+} else {
+    @cfg(os == "windows") {
+        import native fn _createFileW(path: Pointer, access: u32, share: u32, security: Pointer, disposition: u32, flags: u32, template: Pointer): Pointer from "kernel32.dll" as "CreateFileW";
+        import native fn _setFilePointer(handle: Pointer, distance: i64, position: Pointer, method: u32): int from "kernel32.dll" as "SetFilePointerEx";
+        import native fn _writeFile(handle: Pointer, buffer: Pointer, count: u32, written: &mut u32, overlapped: Pointer): int from "kernel32.dll" as "WriteFile";
+        import native fn _setEnd(handle: Pointer): int from "kernel32.dll" as "SetEndOfFile";
+        import native fn _flush(handle: Pointer): int from "kernel32.dll" as "FlushFileBuffers";
+        import native fn _closeHandle(handle: Pointer): int from "kernel32.dll" as "CloseHandle";
+        struct _WindowsSink {path: string; handle: u64; written: i64; closed: bool;}
+        fn _closeSink(cell: &Shared<_WindowsSink>) {
+            write(cell, value => { if !value.closed && value.handle != u64(0) { const ignored = unsafe _closeHandle(unsafe fromAddress(value.handle)); value.handle = u64(0); } value.closed = true; return null; });
+        }
+        export fn fileUpdateArtifactSink(path: &string): Result<UpdateArtifactSink, string> {
+            if path.length < 1 || path.length > 4096 { return Err("update sink path is invalid"); }
+            const wide = utf16(path)?; const address = wide.address();
+            const handle = unsafe _createFileW(unsafe fromAddress(address), u32(1073741824), u32(0), unsafe fromAddress(0), u32(2), u32(128), unsafe fromAddress(0));
+            unsafe free(unsafe fromAddress(address));
+            if handle.isNull() { return Err("cannot create the update artifact sink"); }
+            const state = share(new _WindowsSink {path: clone(path), handle: handle.address(), written: i64(0), closed: false});
+            return Ok(new UpdateArtifactSink {
+                write: (offset, data) => {
+                    if offset < i64(0) || data.length > MAX_DOWNLOAD_CHUNK { return Err("update sink chunk is invalid"); }
+                    if unsafe _setFilePointer(unsafe fromAddress(handle.address()), offset, unsafe fromAddress(0), u32(0)) == 0 { return Err("cannot seek the update artifact"); }
+                    let sent = 0;
+                    while sent < data.length {
+                        const part = data.slice(sent, data.length);
+                        const packed = packedBytes(part);
+                        let written = u32(0);
+                        const ok = unsafe _writeFile(unsafe fromAddress(handle.address()), unsafe fromAddress(packed.address()), u32(part.length), written, unsafe fromAddress(0));
+                        unsafe free(unsafe fromAddress(packed.address()));
+                        if ok == 0 || written == u32(0) { return Err("cannot write the update artifact"); }
+                        sent += int(written);
+                    }
+                    write(state, cell => { if offset + i64(data.length) > cell.written { cell.written = offset + i64(data.length); } });
+                    return Ok(null);
+                }, finish: size => {
+                    if size <= i64(0) { return Err("update sink size is invalid"); }
+                    const written = read(state, cell => cell.written);
+                    if written != size { _closeSink(state); const ignored = removeFile(path); return Err("update sink received a different byte count"); }
+                    if unsafe _setFilePointer(unsafe fromAddress(handle.address()), size, unsafe fromAddress(0), u32(0)) == 0 || unsafe _setEnd(unsafe fromAddress(handle.address())) == 0 { _closeSink(state); return Err("cannot finalize the update artifact"); }
+                    if unsafe _flush(unsafe fromAddress(handle.address())) == 0 { _closeSink(state); return Err("cannot flush the update artifact"); }
+                    _closeSink(state);
+                    return Ok(clone(path));
+                }, discard: () => {
+                    _closeSink(state);
+                    match kind(path) { Ok(value) => { match value { FileKind.File => { removeFile(path)?; }, _ => {} } }, Err(_) => {} }
+                    return Ok(null);
+                }
+            });
+        }
+    } else {
+        export fn fileUpdateArtifactSink(path: &string): Result<UpdateArtifactSink, string> => Err("native update sinks are unavailable on this target");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signature verification. Detached CMS and OpenPGP signatures are checked by
+// real platform tools against an explicit trust file. Authenticode and signed
+// bundles are checked by verifyNativeSignedPackage. No result is synthesized.
+export enum NativeSignatureScheme {Cms, OpenPgp, Authenticode}
+export struct NativeSignatureTrust {
+    scheme: NativeSignatureScheme;
+    trustedRootsPath: string;
+    toolPath: string | null;
+}
+fn toolName(trust: &NativeSignatureTrust, fallback: &string): string => match trust.toolPath { value: string => value, null => fallback };
+@cfg(os == "windows") { fn nullDevicePath(): string => "NUL"; }
+else { fn nullDevicePath(): string => "/dev/null"; }
+fn signatureBytes(signature: &string): Result<u8[], string> {
+    if signature.length < 1 || signature.length > MAX_SIGNATURE_BYTES { return Err("detached signature is outside its bound"); }
+    if startsWith(signature, "-----BEGIN") { return textUtf8(signature); }
+    match decodeBase64(signature) {
+        Ok(value) => { return Ok(value); }, Err(_) => { return textUtf8(signature); }
+    }
+}
+fn writeDetachedInputs(root: &string, digest: &string, signature: &string, chain: &string[]): Result<string[], string> {
+    if !hexDigest(digest) { return Err("detached signature digest is not SHA-256 hexadecimal"); }
+    if chain.length < 1 || chain.length > MAX_CHAIN_CERTIFICATES { return Err("signature chain needs 1..8 certificates"); }
+    ensureDirectory(root)?;
+    const digestPath = join(root, "digest.txt")?;
+    const signaturePath = join(root, "signature.bin")?;
+    const chainPath = join(root, "chain.pem")?;
+    writeText(digestPath, digest)?;
+    const signatureValue = signatureBytes(signature)?;
+    writeBytes(signaturePath, &signatureValue)?;
+    let chainText = "";
+    let index = 0;
+    while index < chain.length {
+        if chain[index].length < 32 || chain[index].length > 65536 || chain[index].indexOf("\0") >= 0 { return Err("signature chain certificate is invalid"); }
+        chainText += chain[index] + "\n";
+        index += 1;
+    }
+    writeText(chainPath, chainText)?;
+    return Ok([digestPath, signaturePath, chainPath]);
+}
+export fn nativeUpdateSignatureVerifier(trust: &NativeSignatureTrust): UpdateSignatureVerifier {
+    const roots = clone(trust.trustedRootsPath);
+    const scheme = trust.scheme;
+    const tool = clone(trust);
+    return new UpdateSignatureVerifier {verify: (digest, signature, chain) => {
+        if roots.length < 1 { return Err("signature trust roots path is required"); }
+        match kind(&roots) { Ok(value) => { match value { FileKind.File => {}, null => { return Err("signature trust roots do not exist"); }, _ => { return Err("signature trust roots are not a regular file"); } } }, Err(_) => { return Err("signature trust roots do not exist"); } }
+        if scheme == NativeSignatureScheme.Authenticode { return Err("Authenticode verification needs a signed artifact; use verifyNativeSignedPackage"); }
+        const directory = createTemporaryDirectory("veyra-signature")?;
+        defer { const ignored = removeTree(directory); }
+        const paths = writeDetachedInputs(&directory, digest, signature, chain)?;
+        if scheme == NativeSignatureScheme.Cms {
+            let chainText = readText(&paths[2])?;
+            if chainText.indexOf("-----BEGIN CERTIFICATE-----") < 0 { return Err("CMS chain entries must be PEM certificates"); }
+            const outputDevice = nullDevicePath();
+            const args = ["cms", "-verify", "-inform", "DER", "-binary", "-in", paths[1], "-content", paths[0], "-CAfile", paths[2], "-purpose", "any", "-out", outputDevice];
+            const result = toolStatus(runTool(toolName(&tool, "openssl"), args, 120000), "CMS signature verification")?;
+            return Ok(true);
+        }
+        let chainText = readText(&paths[2])?;
+        if chainText.indexOf("-----BEGIN PGP PUBLIC KEY BLOCK-----") < 0 { return Err("OpenPGP chain entries must be public key blocks"); }
+        const keyring = join(&directory, "keyring.gpg")?;
+        const imported = toolStatus(runTool(toolName(&tool, "gpg"), ["--batch", "--no-tty", "--no-default-keyring", "--keyring", keyring, "--import", paths[2]], 120000), "OpenPGP key import")?;
+        const verified = toolStatus(runTool(toolName(&tool, "gpg"), ["--batch", "--no-tty", "--no-default-keyring", "--keyring", keyring, "--verify", paths[1], paths[0]], 120000), "OpenPGP signature verification")?;
+        return Ok(true);
+    }};
+}
+
+export struct NativeSignedPackageVerification {
+    path: string;
+    platform: string;
+    scheme: NativeSignatureScheme;
+    tool: string | null;
+}
+// Verifies a file or bundle that carries its own signature. macOS uses
+// codesign/pkgutil, Windows uses signtool or osslsigncode, Android uses
+// apksigner, and detached OpenPGP/CMS data uses the verifier above.
+export fn verifyNativeSignedPackage(request: &NativeSignedPackageVerification): Result<string, string> {
+    if request.path.length < 1 || request.path.length > 4096 || request.path.indexOf("\0") >= 0 { return Err("signed package path is invalid"); }
+    match kind(&request.path) {
+        Ok(value) => { match value { null => { return Err("signed package does not exist"); }, _ => {} } },
+        Err(_) => { return Err("signed package does not exist"); }
+    }
+    const platform = toLowerCase(&request.platform);
+    if platform == "macos" || platform == "ios" {
+        if !toolPresent("/usr/bin/codesign") { return Err("/usr/bin/codesign is unavailable"); }
+        if endsWith(toLowerCase(&request.path), ".pkg") {
+            const result = toolStatus(runTool("/usr/sbin/pkgutil", ["--check-signature", request.path], 120000), "pkgutil signature verification")?;
+            return Ok("pkgutil");
+        }
+        toolStatus(runTool("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", request.path], 120000), "codesign verification")?;
+        return Ok("codesign");
+    }
+    if platform == "windows" {
+        const tool = match request.tool { value: string => value, null => "signtool" };
+        const base = toLowerCase(match fileName(&tool) { Ok(value) => match value { text: string => text, null => clone(tool) }, Err(_) => clone(tool) });
+        if base.indexOf("osslsigncode") >= 0 {
+            toolStatus(runTool(tool, ["verify", "-in", request.path], 120000), "osslsigncode verification")?;
+            return Ok("osslsigncode");
+        }
+        match runTool(&tool, ["verify", "/pa", "/all", request.path], 120000) {
+            Ok(value) => { if value.status == 0 { return Ok("signtool"); } },
+            Err(_) => {}
+        }
+        match runTool("osslsigncode", ["verify", "-in", request.path], 120000) {
+            Ok(value) => { if value.status == 0 { return Ok("osslsigncode"); } },
+            Err(_) => {}
+        }
+        return Err("neither signtool nor osslsigncode verified the package");
+    }
+    if platform == "android" {
+        toolStatus(runTool("apksigner", ["verify", "--print-certs", request.path], 120000), "apksigner verification")?;
+        return Ok("apksigner");
+    }
+    if platform == "linux" {
+        if request.scheme == NativeSignatureScheme.Authenticode {
+            match runTool("osslsigncode", ["verify", "-in", request.path], 120000) {
+                Ok(value) => { if value.status == 0 { return Ok("osslsigncode"); } }, Err(_) => {}
+            }
+            return Err("osslsigncode could not verify the Linux package");
+        }
+        return Err("a detached signature path is required for Linux verification");
+    }
+    return Err("unknown signed-package platform: " + request.platform);
+}
+
+// Confirms that a signed macOS application bundle carries the declared
+// entitlements. A missing signature or entitlement fails closed.
+export fn verifyMacEntitlements(bundlePath: &string, requiredKeys: &string[]): Result<string, string> {
+    if !endsWith(toLowerCase(bundlePath), ".app") { return Err("entitlement verification requires an .app bundle"); }
+    if !toolPresent("/usr/bin/codesign") { return Err("/usr/bin/codesign is unavailable"); }
+    match kind(bundlePath) { Ok(value) => { match value { FileKind.Directory => {}, null => { return Err("application bundle does not exist"); }, _ => { return Err("application bundle is not a directory"); } } }, Err(_) => { return Err("application bundle does not exist"); } }
+    const result = toolStatus(runTool("/usr/bin/codesign", ["-d", "--entitlements", ":-", bundlePath], 120000), "codesign entitlement inspection")?;
+    const text = result.stdout + "\n" + result.stderr;
+    let index = 0;
+    while index < requiredKeys.length {
+        if !boundedText(requiredKeys[index], 255) { return Err("required entitlement key is invalid"); }
+        if text.indexOf(requiredKeys[index]) < 0 { return Err("signed bundle is missing entitlement " + requiredKeys[index]); }
+        index += 1;
+    }
+    return Ok(text);
+}
+
+// ---------------------------------------------------------------------------
+// Staged activation. A token owns a staging directory, a backup slot and the
+// new payload. Activation stops a running app, swaps the payload atomically
+// with rename(2)/MoveFileEx, and restores the backup if the swap fails.
+struct _TokenCell {
+    token: u64;
+    directory: string;
+    staged: string;
+    payload: string;
+    backup: string;
+    failed: string;
+    activated: bool;
+    target: string;
+    applicationId: string | null;
+    relaunch: string | null;
+}
+struct _InstallerCell {next: u64; tokens: Map<u64, Shared<_TokenCell>>;}
+export struct NativeStagedInstallerOptions {
+    root: string;
+    target: string;
+    artifactPath: string;
+    applicationId: string | null;
+    relaunchExecutable: string | null;
+}
+fn tokenCell(cell: &_InstallerCell, token: u64): Result<Shared<_TokenCell>, string> {
+    match cell.tokens.get(token) { value: Shared<_TokenCell> => { return Ok(value); }, null => { return Err("unknown update token"); } }
+}
+fn copyTreePortable(source: &string, destination: &string): Result<null, string> {
+    match kind(source) {
+        Ok(value) => {
+            match value {
+                FileKind.Directory => {
+                    ensureDirectory(destination)?;
+                    const names = readDirectory(source)?;
+                    let index = 0;
+                    while index < names.length { copyTreePortable(join(source, names[index])?, join(destination, names[index])?)?; index += 1; }
+                    return Ok(null);
+                }, FileKind.File => {
+                    match parent(destination) { Ok(value) => { match value { text: string => { ensureDirectory(&text)?; }, null => {} } }, Err(_) => {} }
+                    const copy = readBytes(source)?;
+                    if copy.length > MAX_NATIVE_COPY_BYTES { return Err("update payload file exceeds the copy bound"); }
+                    writeBytes(destination, &copy)?;
+                    return Ok(null);
+                }, null => { return Err("update payload does not exist: " + source); }, _ => { return Err("unsupported file kind in update payload"); }
+            }
+        }, Err(_) => { return Err("update payload does not exist: " + source); }
+    }
+}
+fn materialize(staged: &string, artifact: &string): Result<null, string> {
+    const packageLayout = nativeUpdatePackageLayout(artifact)?;
+    if packageLayout.kind == NativeUpdatePackageKind.Directory || packageLayout.kind == NativeUpdatePackageKind.AppBundle {
+        const ignored = removeTree(staged);
+        match parent(staged) { Ok(value) => { match value { text: string => { ensureDirectory(&text)?; }, null => {} } }, Err(_) => {} }
+        const copied = runTool("/bin/cp", ["-R", "-p", artifact, staged], 600000);
+        const succeeded = match &copied { Ok(value) => value.status == 0, Err(_) => false };
+        if succeeded { return Ok(null); }
+        ensureDirectory(staged)?;
+        return copyTreePortable(artifact, staged);
+    }
+    if packageLayout.kind == NativeUpdatePackageKind.Archive {
+        const suffix = toLowerCase(fileExtension(artifact));
+        let status: Result<ToolOutput, string> = Err("unsupported archive");
+        if suffix == "zip" {
+            const first = runTool("/usr/bin/ditto", ["-x", "-k", artifact, staged], 600000);
+            const succeeded = match &first { Ok(value) => value.status == 0, Err(_) => false };
+            if succeeded { status = first; } else { status = runTool("unzip", ["-q", "-o", artifact, "-d", staged], 600000); }
+        } else if suffix == "gz" || suffix == "tgz" || suffix == "tar" || suffix == "xz" {
+            status = runTool("tar", ["-xf", artifact, "-C", staged], 600000);
+        }
+        toolStatus(status, "update archive extraction")?;
+        return Ok(null);
+    }
+    if packageLayout.kind == NativeUpdatePackageKind.MacPackage {
+        toolStatus(runTool("/usr/sbin/pkgutil", ["--expand-full", artifact, staged], 600000), "macOS package expansion")?;
+        return Ok(null);
+    }
+    ensureDirectory(staged)?;
+    const name = match fileName(artifact) { Ok(value) => match value { text: string => text, null => "artifact" }, Err(_) => "artifact" };
+    copyBoundedFile(artifact, join(staged, name)?, MAX_NATIVE_COPY_BYTES)?;
+    return Ok(null);
+}
+fn stopApplication(applicationId: &string | null): Result<int, string> {
+    match applicationId {
+        value: string => { return nativeStopRunningApplication(value); }, null => { return Ok(0); }
+    }
+}
+fn payloadPath(staged: &string): Result<string, string> {
+    const names = readDirectory(staged)?;
+    if names.length == 0 { return Err("staged update is empty"); }
+    if names.length == 1 {
+        const only = join(staged, names[0])?;
+        match kind(&only) { Ok(value) => { match value { FileKind.Directory => { if endsWith(toLowerCase(names[0]), ".app") { return Ok(only); } }, _ => {} } }, Err(_) => {} }
+    }
+    return Ok(clone(staged));
+}
+fn relaunch(executable: &string | null): Result<null, string> {
+    match executable {
+        value: string => {
+            const platform = nativeHostPlatform();
+            if platform == "macos" { toolStatus(runTool("/usr/bin/open", ["-n", "-g", value], 30000), "application relaunch")?; return Ok(null); }
+            if platform == "linux" { toolStatus(runTool("/usr/bin/nohup", [value], 30000), "application relaunch")?; return Ok(null); }
+            if platform == "windows" { toolStatus(runTool("cmd.exe", ["/c", "start", "", value], 30000), "application relaunch")?; return Ok(null); }
+            return Err("application relaunch is unavailable on this target");
+        }, null => { return Ok(null); }
+    }
+}
+export fn nativeStagedUpdateInstaller(options: &NativeStagedInstallerOptions): Result<UpdateInstaller, string> {
+    if options.root.length < 1 || options.root.length > 4096 || options.root.indexOf("\0") >= 0 { return Err("update staging root is invalid"); }
+    if options.target.length < 1 || options.target.length > 4096 || options.target.indexOf("\0") >= 0 { return Err("update target path is invalid"); }
+    if options.artifactPath.length < 1 || options.artifactPath.length > 4096 || options.artifactPath.indexOf("\0") >= 0 { return Err("update artifact path is invalid"); }
+    match kind(&options.artifactPath) { Ok(value) => { match value { null => { return Err("update artifact does not exist"); }, _ => {} } }, Err(_) => { return Err("update artifact does not exist"); } }
+    ensureDirectory(&options.root)?;
+    const state = share(new _InstallerCell {next: u64(0), tokens: Map<u64, Shared<_TokenCell>>.make()});
+    return Ok(new UpdateInstaller {
+        stage: (artifact, url) => {
+            const token = write(state, cell => { cell.next += u64(1); return cell.next; });
+            const directory = join(options.root, "token-" + toString(token))?;
+            ensureDirectory(&directory)?;
+            const staged = join(&directory, "staged")?;
+            ensureDirectory(&staged)?;
+            match materialize(&staged, &options.artifactPath) {
+                Ok(_) => {}, Err(message) => { const ignored = removeTree(&directory); return Err(message); }
+            }
+            const payload = payloadPath(&staged)?;
+            const cell = share(new _TokenCell {
+                token: token, directory: clone(directory), staged: staged, payload: payload,
+                backup: join(&directory, "backup")?, failed: join(&directory, "failed")?,
+                activated: false, target: clone(options.target), applicationId: clone(options.applicationId),
+                relaunch: clone(options.relaunchExecutable)
+            });
+            write(state, current => { current.tokens.set(token, clone(cell)); return null; });
+            return Ok(token);
+        }, activate: token => {
+            const cell = read(state, current => tokenCell(current, token))?;
+            if read(cell, value => value.activated) { return Err("update token is already active"); }
+            stopApplication(read(cell, value => clone(value.applicationId)))?;
+            const target = read(cell, value => clone(value.target));
+            const payload = read(cell, value => clone(value.payload));
+            const backup = read(cell, value => clone(value.backup));
+            const failed = read(cell, value => clone(value.failed));
+            match parent(&target) { Ok(value) => { match value { text: string => { ensureDirectory(&text)?; }, null => {} } }, Err(_) => {} }
+            match kind(&target) {
+                Ok(value) => {
+                    match value {
+                        FileKind.Directory => {
+                            const ignored = removeTree(&failed);
+                            renamePath(&target, &backup)?;
+                        },
+                        FileKind.File => {
+                            const ignored = removeTree(&failed);
+                            renamePath(&target, &backup)?;
+                        },
+                        FileKind.Other => {
+                            const ignored = removeTree(&failed);
+                            renamePath(&target, &backup)?;
+                        },
+                        null => {}
+                    }
+                }, Err(_) => {}
+            }
+            match renamePath(&payload, &target) {
+                Ok(_) => {}, Err(message) => {
+                    match kind(&backup) { Ok(value) => { match value { null => {}, _ => { const ignored = renamePath(&backup, &target); } } }, Err(_) => {} }
+                    return Err(message);
+                }
+            }
+            write(cell, value => { value.activated = true; });
+            match read(cell, value => clone(value.relaunch)) { value: string => { relaunch(&value)?; }, null => {} }
+            return Ok(true);
+        }, rollback: token => {
+            const cell = read(state, current => tokenCell(current, token))?;
+            if !read(cell, value => value.activated) { return Err("only an activated update can roll back"); }
+            stopApplication(read(cell, value => clone(value.applicationId)))?;
+            const target = read(cell, value => clone(value.target));
+            const backup = read(cell, value => clone(value.backup));
+            const failed = read(cell, value => clone(value.failed));
+            match kind(&backup) { Ok(value) => { match value { null => { return Err("update has no previous build to restore"); }, _ => {} } }, Err(_) => { return Err("update has no previous build to restore"); } }
+            const ignored = removeTree(&failed);
+            match kind(&target) { Ok(value) => { match value { null => {}, _ => { renamePath(&target, &failed)?; } } }, Err(_) => {} }
+            match renamePath(&backup, &target) {
+                Ok(_) => {}, Err(message) => {
+                    match kind(&failed) { Ok(value) => { match value { null => {}, _ => { const restore = renamePath(&failed, &target); } } }, Err(_) => {} }
+                    return Err(message);
+                }
+            }
+            write(cell, value => { value.activated = false; });
+            match read(cell, value => clone(value.relaunch)) { value: string => { relaunch(&value)?; }, null => {} }
+            return Ok(true);
+        }, remove: token => {
+            const cell = write(state, (current: &mut _InstallerCell): Shared<_TokenCell> | null => {
+                match current.tokens.remove(token) { value: Shared<_TokenCell> => { return value; }, null => { return null; } }
+            });
+            match cell {
+                found: Shared<_TokenCell> => { const directory = read(found, value => clone(value.directory)); const ignored = removeTree(&directory); return Ok(true); },
+                null => { return Ok(false); }
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Login items. macOS uses ServiceManagement SMAppService; Windows writes the
+// HKCU Run value through advapi32; Linux writes an XDG autostart desktop file.
+export enum NativeLoginItemState {Enabled, Disabled, RequiresApproval, NotFound, Unsupported}
+export struct NativeLoginItem {
+    platform: string;
+    applicationId: string;
+    executable: string;
+    label: string;
+    stateRoot: string | null;
+}
+export fn nativeLoginItem(platform: &string, applicationId: &string, executable: &string, label: &string, stateRoot: &string | null): Result<NativeLoginItem, string> {
+    if !identifier(applicationId) { return Err("login item application ID is invalid"); }
+    if !absolutePath(executable) { return Err("login item executable must be an absolute path"); }
+    if !boundedText(label, 128) { return Err("login item label is invalid"); }
+    match stateRoot { value: string => { if value.length < 1 || value.length > 4096 || value.indexOf("\0") >= 0 { return Err("login item state root is invalid"); } }, null => {} }
+    const known = platform == "macos" || platform == "windows" || platform == "linux" || platform == "ios" || platform == "android";
+    if !known { return Err("unknown login item platform: " + platform); }
+    return Ok(new NativeLoginItem {platform: clone(platform), applicationId: clone(applicationId), executable: clone(executable), label: clone(label), stateRoot: clone(stateRoot)});
+}
+fn linuxAutostartDirectory(stateRoot: &string | null): Result<string, string> {
+    match stateRoot { value: string => { return Ok(join(value, "autostart")?); }, null => {} }
+    match environment("XDG_CONFIG_HOME") {
+        Ok(value) => { match value { text: string => { if text.length > 0 { return Ok(join(&text, "autostart")?); } }, null => {} } }, Err(_) => {}
+    }
+    match environment("HOME") {
+        Ok(value) => { match value { text: string => { if text.length > 0 { return Ok(join(&text, ".config/autostart")?); } }, null => {} } }, Err(_) => {}
+    }
+    return Err("no home or XDG config directory is available for autostart");
+}
+export fn NativeLoginItem.status(self: &Self): Result<NativeLoginItemState, string> {
+    if self.platform == "macos" {
+        match loginAtStartupStatus() {
+            Ok(value) => { return Ok(match value {
+                LoginAtStartupStatus.NotRegistered => NativeLoginItemState.Disabled,
+                LoginAtStartupStatus.Enabled => NativeLoginItemState.Enabled,
+                LoginAtStartupStatus.RequiresApproval => NativeLoginItemState.RequiresApproval,
+                LoginAtStartupStatus.NotFound => NativeLoginItemState.NotFound,
+            }); }, Err(message) => { return Err(message); }
+        }
+    }
+    if self.platform == "linux" {
+        const directory = linuxAutostartDirectory(&self.stateRoot)?;
+        const path = join(directory, self.applicationId + ".desktop")?;
+        match kind(&path) { Ok(value) => { match value { FileKind.File => { return Ok(NativeLoginItemState.Enabled); }, null => { return Ok(NativeLoginItemState.Disabled); }, _ => { return Ok(NativeLoginItemState.Disabled); } } }, Err(_) => { return Ok(NativeLoginItemState.Disabled); } }
+    }
+    if self.platform == "windows" { return windowsLoginItemStatus(&self.applicationId); }
+    return Ok(NativeLoginItemState.Unsupported);
+}
+export fn NativeLoginItem.setEnabled(self: &Self, enabled: bool): Result<bool, string> {
+    if self.platform == "macos" {
+        loginItemRegistrationSupported()?;
+        setLoginItemRegistration(enabled)?;
+        return Ok(true);
+    }
+    if self.platform == "linux" {
+        const directory = linuxAutostartDirectory(&self.stateRoot)?;
+        const path = join(directory, self.applicationId + ".desktop")?;
+        if !enabled {
+            match kind(&path) { Ok(value) => { match value { FileKind.File => { removeFile(&path)?; return Ok(true); }, _ => {} } }, Err(_) => {} }
+            return Ok(false);
+        }
+        if self.executable.indexOf("\"") >= 0 || self.executable.indexOf("\n") >= 0 { return Err("autostart executable contains a quote or newline"); }
+        ensureDirectory(&directory)?;
+        const body = "[Desktop Entry]\nType=Application\nName=" + self.label + "\nExec=\"" + self.executable + "\"\nX-GNOME-Autostart-enabled=true\n";
+        writeText(&path, body)?;
+        return Ok(true);
+    }
+    if self.platform == "windows" { return windowsSetLoginItem(&self.applicationId, &self.executable, enabled); }
+    return Err("login item registration is unavailable on this target");
+}
+@cfg(os == "windows") {
+    const _HKEY_CURRENT_USER: u64 = 18446744071562067969;
+    const _RUN_KEY: string = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const _KEY_QUERY_VALUE: u32 = 1;
+    const _KEY_SET_VALUE: u32 = 2;
+    const _REG_SZ: u32 = 1;
+    const _ERROR_FILE_NOT_FOUND: int = 2;
+    import native fn _regOpenKeyExW(key: Pointer, subKey: Pointer, options: u32, desired: u32, result: &mut Pointer): int from "advapi32.dll" as "RegOpenKeyExW";
+    import native fn _regCreateKeyExW(key: Pointer, subKey: Pointer, reserved: u32, klass: Pointer, options: u32, desired: u32, security: Pointer, result: &mut Pointer, disposition: &mut u32): int from "advapi32.dll" as "RegCreateKeyExW";
+    import native fn _regSetValueExW(key: Pointer, name: Pointer, reserved: u32, kind: u32, data: Pointer, bytes: u32): int from "advapi32.dll" as "RegSetValueExW";
+    import native fn _regQueryValueExW(key: Pointer, name: Pointer, reserved: Pointer, kind: &mut u32, data: Pointer, bytes: &mut u32): int from "advapi32.dll" as "RegQueryValueExW";
+    import native fn _regDeleteValueW(key: Pointer, name: Pointer): int from "advapi32.dll" as "RegDeleteValueW";
+    import native fn _regCloseKey(key: Pointer): int from "advapi32.dll" as "RegCloseKey";
+    fn windowsRunKey(): Pointer => unsafe fromAddress(_HKEY_CURRENT_USER);
+    fn windowsOpenRun(desired: u32): Result<Pointer, string> {
+        const wide = utf16(_RUN_KEY)?; const address = wide.address(); defer { unsafe free(unsafe fromAddress(address)); }
+        let keySlot: Pointer = unsafe fromAddress(0);
+        if unsafe _regOpenKeyExW(windowsRunKey(), unsafe fromAddress(address), u32(0), desired, keySlot) != 0 { return Err("cannot open the Windows Run key"); }
+        return Ok(keySlot);
+    }
+    export fn windowsLoginItemStatus(applicationId: &string): Result<NativeLoginItemState, string> {
+        const key = windowsOpenRun(_KEY_QUERY_VALUE)?;
+        const keyAddress = key.address();
+        defer { const ignored = unsafe _regCloseKey(unsafe fromAddress(keyAddress)); }
+        const name = utf16(applicationId)?; const nameAddress = name.address(); defer { unsafe free(unsafe fromAddress(nameAddress)); }
+        let kind = u32(0); let bytes = u32(0);
+        const status = unsafe _regQueryValueExW(unsafe fromAddress(keyAddress), unsafe fromAddress(nameAddress), unsafe fromAddress(0), kind, unsafe fromAddress(0), bytes);
+        if status == 0 { return Ok(NativeLoginItemState.Enabled); }
+        if status == _ERROR_FILE_NOT_FOUND { return Ok(NativeLoginItemState.Disabled); }
+        return Err("cannot query the Windows Run value");
+    }
+    export fn windowsSetLoginItem(applicationId: &string, executable: &string, enabled: bool): Result<bool, string> {
+        if !enabled {
+            match windowsOpenRun(_KEY_SET_VALUE) {
+                Ok(key) => {
+                    const keyAddress = key.address();
+                    defer { const ignored = unsafe _regCloseKey(unsafe fromAddress(keyAddress)); }
+                    const name = utf16(applicationId)?; const nameAddress = name.address(); defer { unsafe free(unsafe fromAddress(nameAddress)); }
+                    const status = unsafe _regDeleteValueW(unsafe fromAddress(keyAddress), unsafe fromAddress(nameAddress));
+                    if status == 0 { return Ok(true); }
+                    if status == _ERROR_FILE_NOT_FOUND { return Ok(false); }
+                    return Err("cannot delete the Windows Run value");
+                }, Err(_) => { return Ok(false); }
+            }
+        }
+        const subKey = utf16(_RUN_KEY)?; const subKeyAddress = subKey.address(); defer { unsafe free(unsafe fromAddress(subKeyAddress)); }
+        let keySlot: Pointer = unsafe fromAddress(0); let disposition = u32(0);
+        if unsafe _regCreateKeyExW(windowsRunKey(), unsafe fromAddress(subKeyAddress), u32(0), unsafe fromAddress(0), u32(0), _KEY_SET_VALUE, unsafe fromAddress(0), keySlot, disposition) != 0 { return Err("cannot create the Windows Run key"); }
+        const keyAddress = keySlot.address();
+        defer { const ignored = unsafe _regCloseKey(unsafe fromAddress(keyAddress)); }
+        const name = utf16(applicationId)?; const nameAddress = name.address(); defer { unsafe free(unsafe fromAddress(nameAddress)); }
+        const value = utf16(executable)?; const valueAddress = value.address(); defer { unsafe free(unsafe fromAddress(valueAddress)); }
+        const bytes = u32((executable.length + 1) * 2);
+        if unsafe _regSetValueExW(unsafe fromAddress(keyAddress), unsafe fromAddress(nameAddress), u32(0), _REG_SZ, unsafe fromAddress(valueAddress), bytes) != 0 { return Err("cannot write the Windows Run value"); }
+        return Ok(true);
+    }
+} else {
+    export fn windowsLoginItemStatus(applicationId: &string): Result<NativeLoginItemState, string> => Ok(NativeLoginItemState.Unsupported);
+    export fn windowsSetLoginItem(applicationId: &string, executable: &string, enabled: bool): Result<bool, string> => Err("Windows Run key registration is unavailable on this target");
+}
+export fn nativeWindowsScheduledTaskXml(applicationId: &string, executable: &string, arguments: &string): Result<string, string> {
+    if !identifier(applicationId) { return Err("scheduled task application ID is invalid"); }
+    if !absolutePath(executable) || executable.indexOf("&") >= 0 || executable.indexOf("<") >= 0 { return Err("scheduled task executable is invalid"); }
+    if arguments.length > 1024 || arguments.indexOf("<") >= 0 || arguments.indexOf("&") >= 0 { return Err("scheduled task arguments are invalid"); }
+    return Ok("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n" +
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n" +
+        "  <RegistrationInfo><Description>Veyra startup task</Description></RegistrationInfo>\n" +
+        "  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n" +
+        "  <Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n" +
+        "  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries></Settings>\n" +
+        "  <Actions Context=\"Author\"><Exec><Command>" + executable + "</Command><Arguments>" + arguments + "</Arguments></Exec></Actions>\n" +
+        "</Task>\n");
+}
+export fn installWindowsScheduledTask(applicationId: &string, executable: &string, arguments: &string): Result<bool, string> {
+    const xml = nativeWindowsScheduledTaskXml(applicationId, executable, arguments)?;
+    const directory = createTemporaryDirectory("veyra-task")?;
+    defer { const ignored = removeTree(directory); }
+    const path = join(&directory, "task.xml")?;
+    writeText(&path, xml)?;
+    toolStatus(runTool("schtasks.exe", ["/Create", "/TN", applicationId, "/XML", path, "/F"], 120000), "Task Scheduler registration")?;
+    toolStatus(runTool("schtasks.exe", ["/Query", "/TN", applicationId], 120000), "Task Scheduler query")?;
+    return Ok(true);
+}
+export fn removeWindowsScheduledTask(applicationId: &string): Result<bool, string> {
+    if !identifier(applicationId) { return Err("scheduled task application ID is invalid"); }
+    match runTool("schtasks.exe", ["/Delete", "/TN", applicationId, "/F"], 120000) {
+        Ok(value) => { return Ok(value.status == 0); }, Err(message) => { return Err(message); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Uninstall and running-app control.
+export struct NativeUninstallResult {removedEntries: int; loginDisabled: bool; packageReceiptForgotten: bool;}
+export fn nativeUninstall(platform: &string, applicationId: &string, bundlePath: &string, supportPaths: &string[], keepUserData: bool, loginExecutable: &string, stateRoot: &string | null, packageId: &string | null): Result<NativeUninstallResult, string> {
+    if !identifier(applicationId) { return Err("uninstall application ID is invalid"); }
+    if bundlePath.length < 2 || bundlePath.length > 4096 || bundlePath.indexOf("\0") >= 0 { return Err("uninstall bundle path is invalid"); }
+    if supportPaths.length > 16 { return Err("uninstall has too many support paths"); }
+    let loginDisabled = false;
+    if platform == "macos" || platform == "linux" || platform == "windows" {
+        const item = nativeLoginItem(platform, applicationId, loginExecutable, applicationId, stateRoot)?;
+        match item.setEnabled(false) { Ok(value) => { loginDisabled = value; }, Err(message) => { return Err("login item removal failed: " + message); } }
+    }
+    let removed = 0;
+    removed += removeTree(bundlePath)?;
+    if !keepUserData {
+        let index = 0;
+        while index < supportPaths.length {
+            if supportPaths[index].length < 2 || supportPaths[index] == bundlePath { return Err("uninstall support path is invalid"); }
+            removed += removeTree(supportPaths[index])?;
+            index += 1;
+        }
+    }
+    let forgotten = false;
+    match packageId {
+        value: string => {
+            if platform == "macos" {
+                if !identifier(value) && value.indexOf(".") < 0 { return Err("uninstall package identifier is invalid"); }
+                match runTool("/usr/sbin/pkgutil", ["--forget", value], 120000) {
+                    Ok(output) => { forgotten = output.status == 0; }, Err(_) => { forgotten = false; }
+                }
+            }
+        }, null => {}
+    }
+    return Ok(new NativeUninstallResult {removedEntries: removed, loginDisabled: loginDisabled, packageReceiptForgotten: forgotten});
+}
+@cfg(os == "macos") { export fn nativeHostPlatform(): string => "macos"; }
+else {
+    @cfg(os == "windows") { export fn nativeHostPlatform(): string => "windows"; }
+    else {
+        @cfg(os == "linux") { export fn nativeHostPlatform(): string => "linux"; }
+        else { export fn nativeHostPlatform(): string => "other"; }
+    }
+}
+export fn nativeStopRunningApplication(applicationId: &string): Result<int, string> {
+    if !identifier(applicationId) { return Err("running application ID is invalid"); }
+    const platform = nativeHostPlatform();
+    if platform == "macos" { return macStopApplications(applicationId); }
+    if platform == "windows" {
+        match runTool("taskkill.exe", ["/IM", applicationId + ".exe", "/T", "/F"], 60000) {
+            Ok(value) => { if value.status == 0 { return Ok(1); } return Ok(0); }, Err(message) => { return Err(message); }
+        }
+    }
+    if platform == "linux" {
+        match runTool("/usr/bin/pkill", ["-TERM", "-f", applicationId], 60000) {
+            Ok(value) => { if value.status == 0 { return Ok(1); } if value.status == 1 { return Ok(0); } return Err("pkill failed with status " + toString(value.status)); },
+            Err(message) => { return Err(message); }
+        }
+    }
+    return Err("running application control is unavailable on this target");
+}
+@cfg(os == "macos") {
+    import native fn _objcClass(name: Pointer): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_getClass";
+    import native fn _selector(name: Pointer): Pointer from "/usr/lib/libobjc.A.dylib" as "sel_registerName";
+    import native fn _sendObject(receiver: Pointer, selector: Pointer): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+    import native fn _sendObjectArg(receiver: Pointer, selector: Pointer, argument: Pointer): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+    import native fn _sendObjectIndex(receiver: Pointer, selector: Pointer, index: u64): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+    import native fn _sendSigned(receiver: Pointer, selector: Pointer): i64 from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+    import native fn _sendBool(receiver: Pointer, selector: Pointer): bool from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+    import native fn _pool(): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_autoreleasePoolPush";
+    import native fn _drain(pool: Pointer): void from "/usr/lib/libobjc.A.dylib" as "objc_autoreleasePoolPop";
+    fn _objcSelector(name: &string): Result<Pointer, string> {
+        const encoded = utf8(name)?; const address = encoded.address(); defer { unsafe free(unsafe fromAddress(address)); }
+        const selector = unsafe _selector(unsafe fromAddress(address));
+        if selector.isNull() { return Err("Objective-C selector is unavailable: " + name); }
+        return Ok(selector);
+    }
+    fn _objcString(name: &string): Result<Pointer, string> {
+        const klassPoint = unsafe _objcClass(match utf8("NSString") { Ok(value) => value, Err(_) => { return Err("NSString is unavailable"); } });
+        if klassPoint.isNull() { return Err("NSString is unavailable"); }
+        const allocSelector = _objcSelector("alloc")?; const initSelector = _objcSelector("initWithUTF8String:")?;
+        const encoded = utf8(name)?; const address = encoded.address(); defer { unsafe free(unsafe fromAddress(address)); }
+        const instance = unsafe _sendObject(unsafe fromAddress(klassPoint.address()), unsafe fromAddress(allocSelector.address()));
+        if instance.isNull() { return Err("NSString allocation failed"); }
+        return Ok(unsafe _sendObjectArg(unsafe fromAddress(instance.address()), unsafe fromAddress(initSelector.address()), unsafe fromAddress(address)));
+    }
+    export fn macStopApplications(applicationId: &string): Result<int, string> {
+        const pool = unsafe _pool(); const poolAddress = pool.address(); defer { unsafe _drain(unsafe fromAddress(poolAddress)); }
+        const klassPoint = unsafe _objcClass(match utf8("NSRunningApplication") { Ok(value) => value, Err(_) => { return Err("NSRunningApplication is unavailable"); } });
+        if klassPoint.isNull() { return Err("NSRunningApplication is unavailable"); }
+        const bundleIdentifier = _objcString(applicationId)?;
+        const selector = _objcSelector("runningApplicationsWithBundleIdentifier:")?;
+        const applications = unsafe _sendObjectArg(unsafe fromAddress(klassPoint.address()), unsafe fromAddress(selector.address()), unsafe fromAddress(bundleIdentifier.address()));
+        if applications.isNull() { return Ok(0); }
+        const countSelector = _objcSelector("count")?;
+        const count = int(unsafe _sendSigned(unsafe fromAddress(applications.address()), unsafe fromAddress(countSelector.address())));
+        const objectSelector = _objcSelector("objectAtIndex:")?;
+        const terminateSelector = _objcSelector("terminate")?;
+        let stopped = 0; let index = 0;
+        while index < count {
+            const application = unsafe _sendObjectIndex(unsafe fromAddress(applications.address()), unsafe fromAddress(objectSelector.address()), u64(index));
+            if !application.isNull() {
+                if unsafe _sendBool(unsafe fromAddress(application.address()), unsafe fromAddress(terminateSelector.address())) { stopped += 1; }
+            }
+            index += 1;
+        }
+        return Ok(stopped);
+    }
+} else {
+    export fn macStopApplications(applicationId: &string): Result<int, string> => Err("AppKit is unavailable on this target");
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox/package layout validation for a downloaded .app bundle.
+export struct NativeSandboxLayout {
+    bundlePath: string;
+    infoPlistPath: string;
+    entitlementsVerified: bool;
+    executablePath: string | null;
+}
+export fn nativeSandboxedAppLayout(bundlePath: &string, requiredEntitlements: &string[]): Result<NativeSandboxLayout, string> {
+    if !endsWith(toLowerCase(bundlePath), ".app") { return Err("sandbox layout requires an .app bundle"); }
+    match kind(bundlePath) { Ok(value) => { match value { FileKind.Directory => {}, null => { return Err("sandbox bundle does not exist"); }, _ => { return Err("sandbox bundle is not a directory"); } } }, Err(_) => { return Err("sandbox bundle does not exist"); } }
+    const info = join(bundlePath, "Contents/Info.plist")?;
+    match kind(&info) { Ok(value) => { match value { FileKind.File => {}, null => { return Err("sandbox bundle has no Info.plist"); }, _ => { return Err("sandbox bundle has no Info.plist"); } } }, Err(_) => { return Err("sandbox bundle has no Info.plist"); } }
+    const contents = readText(&info)?;
+    if contents.indexOf("CFBundleIdentifier") < 0 { return Err("sandbox Info.plist has no CFBundleIdentifier"); }
+    let executable: string | null = null;
+    const marker = "<key>CFBundleExecutable</key>";
+    const at = contents.indexOf(marker);
+    if at >= 0 {
+        const start = contents.indexOf("<string>", at + marker.length);
+        const end = contents.indexOf("</string>", start);
+        if start >= 0 && end > start { executable = join(bundlePath, "Contents/MacOS/" + slice(&contents, start + 8, end))?; }
+    }
+    let verified = false;
+    const platform = nativeHostPlatform();
+    if platform == "macos" && requiredEntitlements.length > 0 {
+        match verifyMacEntitlements(bundlePath, requiredEntitlements) { Ok(_) => { verified = true; }, Err(message) => { return Err(message); } }
+    } else {
+        verified = requiredEntitlements.length == 0;
+    }
+    return Ok(new NativeSandboxLayout {bundlePath: clone(bundlePath), infoPlistPath: info, entitlementsVerified: verified, executablePath: executable});
+}

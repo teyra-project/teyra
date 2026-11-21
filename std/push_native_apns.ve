@@ -1,0 +1,249 @@
+// APNs HTTP/2 transport over an ALPN-negotiated TLS byte stream. Request
+// headers are HPACK-encoded literals, the response is decoded through the
+// checked HPACK decoder and a non-2xx response is returned to the caller for
+// classification; no provider acceptance is inferred from a connection.
+import {clone} from "std/memory";
+import {codeUnitAt, fromUtf8} from "std/text";
+import {Pointer, fromAddress, utf8, readBytes, free} from "std/ffi";
+import {Future} from "std/tasks";
+import {H2Frame, H2Frames, H2FrameParser, H2Limits, newH2FrameParser, defaultH2Limits, encodeH2ClientPreface, encodeH2Frame, feedH2FrameParser} from "std/http2/frame";
+import {HpackHeader, HpackDecoder, createHpackDecoder} from "std/http2/hpack";
+import {PushRequestPlan, PushTransportResponse} from "std/push/provider";
+import {PushProviderKind} from "std/push/core";
+import {monotonicNanos} from "std/time";
+
+export const APNS_DEFAULT_PORT: int = 443;
+export const APNS_MAX_RESPONSE: int = 65536;
+
+export struct ApnsHttp2Target {
+    host: string;
+    path: string;
+    port: int;
+}
+export fn apnsHttp2Target(url: &string): Result<ApnsHttp2Target, string> {
+    if url.length < 8 || !url.startsWith("https://") { return Err("APNs request URL must be HTTPS"); }
+    let rest = url.slice(8, url.length);
+    const slash = rest.indexOf("/");
+    let authority = rest;
+    let path = "/";
+    if slash >= 0 {
+        authority = rest.slice(0, slash);
+        path = rest.slice(slash, rest.length);
+    }
+    if authority.length < 1 || authority.length > 255 { return Err("APNs request authority is invalid"); }
+    if authority.indexOf("@") >= 0 || authority.indexOf(" ") >= 0 { return Err("APNs request authority is invalid"); }
+    let host = authority;
+    let port = APNS_DEFAULT_PORT;
+    const colon = authority.indexOf(":");
+    if colon >= 0 {
+        host = authority.slice(0, colon);
+        const rawPort = authority.slice(colon + 1, authority.length);
+        let value = 0;
+        let index = 0;
+        while index < rawPort.length {
+            const unit = match codeUnitAt(rawPort, index) { Ok(value) => int(value), Err(_) => -1 };
+            if unit < 48 || unit > 57 { return Err("APNs port is not numeric"); }
+            value = value * 10 + unit - 48;
+            index += 1;
+        }
+        if value < 1 || value > 65535 { return Err("APNs port is out of range"); }
+        port = value;
+    }
+    if host.length < 1 || path.length < 1 || path.length > 2048 { return Err("APNs target is out of range"); }
+    return Ok(new ApnsHttp2Target {host: host, path: path, port: port});
+}
+fn _ascii(value: &string): u8[] {
+    let output: u8[] = [];
+    let index = 0;
+    while index < value.length {
+        const unit = match codeUnitAt(value, index) { Ok(value) => int(value), Err(_) => 0 };
+        if unit < 32 || unit > 126 { output.push(u8(63)); } else { output.push(u8(unit)); }
+        index += 1;
+    }
+    return output;
+}
+fn _hpackInteger(output: &mut u8[], value: int, prefix: int): Result<null, string> {
+    if value < 0 || prefix < 1 || prefix > 7 { return Err("invalid HPACK integer"); }
+    const mask = (1 << prefix) - 1;
+    if value < mask { output.push(u8((0 << prefix) | value)); return Ok(null); }
+    output.push(u8((0 << prefix) | mask));
+    let remaining = value - mask;
+    while remaining >= 128 { output.push(u8((remaining % 128) + 128)); remaining = remaining / 128; }
+    output.push(u8(remaining));
+    return Ok(null);
+}
+fn _hpackString(output: &mut u8[], value: &u8[]): Result<null, string> {
+    if value.length > 8192 { return Err("APNs header value exceeds 8192 bytes"); }
+    _hpackInteger(output, value.length, 7)?;
+    output.pushAll(clone(value));
+    return Ok(null);
+}
+fn _header(name: &string, value: &string): HpackHeader => new HpackHeader {name: _ascii(name), value: _ascii(value), neverIndexed: false};
+// APNs requires pseudo-headers first. Authorization and provider headers are
+// copied from the checked request plan, never reconstructed from content.
+export fn apnsHttp2HeaderBlock(plan: &PushRequestPlan): Result<u8[], string> {
+    if plan.provider != PushProviderKind.Apns { return Err("APNs transport received a non-APNs request plan"); }
+    if plan.method != "POST" { return Err("APNs request method must be POST"); }
+    const target = apnsHttp2Target(&plan.url)?;
+    let headers: HpackHeader[] = [
+        _header(":method", "POST"), _header(":scheme", "https"), _header(":authority", &target.host), _header(":path", &target.path)
+    ];
+    let index = 0;
+    while index < plan.headers.length {
+        const name = &plan.headers[index].name;
+        if name.length == 0 || name.length > 256 || name.startsWith(":") { return Err("APNs regular header is invalid"); }
+        headers.push(_header(name, &plan.headers[index].value));
+        index += 1;
+    }
+    let block: u8[] = [];
+    let blockRef = &mut block;
+    index = 0;
+    while index < headers.length {
+        const name = &headers[index].name;
+        const value = &headers[index].value;
+        blockRef.push(u8(0));
+        _hpackString(blockRef, name)?;
+        _hpackString(blockRef, value)?;
+        index += 1;
+    }
+    if block.length > 65535 { return Err("APNs header block exceeds 64 KiB"); }
+    return Ok(block);
+}
+export fn apnsHttp2RequestBody(plan: &PushRequestPlan): Result<u8[], string> {
+    if plan.body.length > 4096 { return Err("APNs request body exceeds 4 KiB"); }
+    const text = utf8(&plan.body)?;
+    const address = text.address();
+    defer { unsafe free(fromAddress(address)); }
+    return unsafe readBytes(fromAddress(address), plan.body.length);
+}
+export struct ApnsHttp2Availability {
+    transport: bool;
+    alpn: bool;
+    reason: string;
+}
+export fn apnsHttp2Availability(): ApnsHttp2Availability {
+    return new ApnsHttp2Availability {
+        transport: _desktopTransportAvailable(), alpn: _desktopTransportAvailable(),
+        reason: match _desktopTransportAvailable() { true => "ALPN h2 TLS stream is compiled for this target", false => "APNs HTTP/2 transport requires a desktop TLS byte-stream target" }
+    };
+}
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+    import {TlsClientOptions, connectByteStreamUntil} from "std/net";
+    import {OwnedByteStream, ByteStreamTlsInfo} from "std/net/stream";
+    fn _desktopTransportAvailable(): bool => true;
+    fn _appendFrame(output: &mut u8[], frame: &H2Frame): Result<null, string> {
+        const limits = defaultH2Limits();
+        const bytes = encodeH2Frame(frame, &limits)?;
+        output.pushAll(bytes);
+        return Ok(null);
+    }
+    fn _statusValue(headers: &HpackHeader[]): int {
+        let index = 0;
+        while index < headers.length {
+            const header = &headers[index];
+            if header.name.length == 7 {
+                const wanted = [58, 115, 116, 97, 116, 117, 115];
+                let same = true;
+                let at = 0;
+                while at < 7 { if int(header.name[at]) != wanted[at] { same = false; break; } at += 1; }
+                if same {
+                    let value = 0;
+                    let valueIndex = 0;
+                    while valueIndex < header.value.length {
+                        const digit = int(header.value[valueIndex]);
+                        if digit < 48 || digit > 57 { return 0; }
+                        value = value * 10 + digit - 48;
+                        valueIndex += 1;
+                    }
+                    return value;
+                }
+            }
+            index += 1;
+        }
+        return 0;
+    }
+    fn _hasEndStream(flags: u8): bool => (flags & u8(1)) != u8(0);
+    export async fn sendApnsHttp2(request: PushRequestPlan, deadlineNanos: u64): Result<PushTransportResponse, string> {
+        if request.provider != PushProviderKind.Apns { return Err("APNs transport received a non-APNs request plan"); }
+        const target = apnsHttp2Target(&request.url)?;
+        if deadlineNanos <= monotonicNanos() { return Err("APNs HTTP/2 deadline expired before connect"); }
+        const headers = apnsHttp2HeaderBlock(&request)?;
+        let options = TlsClientOptions.make();
+        options.alpn = ["h2"];
+        const owned = (await connectByteStreamUntil(&target.host, target.port, options, deadlineNanos))?;
+        defer { owned.stream().close(); }
+        const info = owned.stream().info();
+        match &info.tls {
+            tls: ByteStreamTlsInfo => {
+                if tls.negotiatedAlpn != "h2" { return Err("APNs TLS peer did not negotiate HTTP/2"); }
+            }, null => { return Err("APNs connection is not TLS"); }
+        }
+        const limits = defaultH2Limits();
+        let wire: u8[] = encodeH2ClientPreface(&limits)?;
+        let wireRef = &mut wire;
+        _appendFrame(wireRef, new H2Frame {typeId: 1, flags: u8(4), streamId: 1, payload: headers})?;
+        let body = apnsHttp2RequestBody(&request)?;
+        if body.length > 0 {
+            if body.length > 16384 {
+                let at = 0;
+                while at < body.length {
+                    let end = body.length;
+                    if at + 16384 < body.length { end = at + 16384; }
+                    let chunk: u8[] = [];
+                    let cursor = at;
+                    while cursor < end { chunk.push(body[cursor]); cursor += 1; }
+                    const final = end == body.length;
+                    let frameFlags = u8(0);
+                    if final { frameFlags = u8(1); }
+                    _appendFrame(wireRef, new H2Frame {typeId: 0, flags: frameFlags, streamId: 1, payload: chunk})?;
+                    at = end;
+                }
+            } else {
+                _appendFrame(wireRef, new H2Frame {typeId: 0, flags: u8(1), streamId: 1, payload: body})?;
+            }
+        }
+        (await owned.stream().writeAll(wire, deadlineNanos))?;
+        let parser = newH2FrameParser(&limits)?;
+        let parserRef = &mut parser;
+        let decoder = createHpackDecoder(0)?;
+        let status = 0;
+        let responseBody: u8[] = [];
+        let done = false;
+        while !done {
+            if monotonicNanos() >= deadlineNanos { return Err("APNs HTTP/2 response deadline expired"); }
+            const bytes = (await owned.stream().read(65536, deadlineNanos))?;
+            if bytes.length == 0 { return Err("APNs HTTP/2 peer closed before END_STREAM"); }
+            const frames = feedH2FrameParser(parserRef, &bytes)?;
+            let index = 0;
+            while index < frames.values.length {
+                const frame = &frames.values[index];
+                if frame.streamId == 1 {
+                    if frame.typeId == 1 {
+                        const headers = decoder.decodeHeaderBlock(&frame.payload)?;
+                        const parsed = _statusValue(&headers);
+                        if parsed > 0 { status = parsed; }
+                        if _hasEndStream(frame.flags) { done = true; }
+                    } else if frame.typeId == 0 {
+                        if responseBody.length + frame.payload.length > APNS_MAX_RESPONSE { return Err("APNs response body exceeds 64 KiB"); }
+                        responseBody.pushAll(clone(frame.payload));
+                        if _hasEndStream(frame.flags) { done = true; }
+                    } else if frame.typeId == 3 {
+                        return Err("APNs peer reset the HTTP/2 stream");
+                    }
+                } else if frame.typeId == 7 {
+                    if status == 0 { return Err("APNs peer sent GOAWAY before a response status"); }
+                    done = true;
+                }
+                index += 1;
+            }
+        }
+        if status == 0 { return Err("APNs response did not include an HTTP status"); }
+        let bodyText = "";
+        if responseBody.length > 0 { bodyText = fromUtf8(responseBody)?; }
+        return Ok(new PushTransportResponse {status: status, body: bodyText});
+    }
+}
+@cfg(os != "macos" && os != "linux" && os != "windows") {
+    fn _desktopTransportAvailable(): bool => false;
+    export async fn sendApnsHttp2(request: PushRequestPlan, deadlineNanos: u64): Result<PushTransportResponse, string> => Err("APNs HTTP/2 transport is unavailable on this target");
+}

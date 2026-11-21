@@ -23,6 +23,7 @@ extern int32_t ui_ime_candidate_apply(double, double, double, double, double, do
 extern int32_t ui_ime_candidate_backend(void);
 extern int32_t ui_ax_uia_server_pattern_handlers(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 extern int32_t ui_ax_uia_server_advised_events(void);
+extern int32_t ui_ax_uia_server_raise_event(uint64_t, int32_t);
 
 static int same(double left, double right) { return left > right - 0.001 && left < right + 0.001; }
 int main(void) {
@@ -51,6 +52,7 @@ int main(void) {
     if (ui_ax_uia_dispatch_get_object(1, 0, -25) != 0) wrong += 1;
     if (ui_ax_uia_server_pattern_handlers(0, 0, 0, 0, 0) != 1) wrong += 1;
     if (ui_ax_uia_server_advised_events() != 0) wrong += 1;
+    if (ui_ax_uia_server_raise_event(1, 20005) != 0) wrong += 1;
     if (ui_caret_lines_required(text, sizeof(text) - 1, 100, 12) != -1) wrong += 1;
     if (ui_caret_lines(text, sizeof(text) - 1, 100, 12, candidate, sizeof(candidate)) != -1) wrong += 1;
     if (ui_ime_candidate_apply(0, 0, 1, 1, 300, 200, 4) != -1) wrong += 1;

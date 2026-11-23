@@ -8,13 +8,13 @@ slot="$work_root/native-slot-$slot_name.lock"
 if ! mkdir "$slot" 2>/dev/null; then echo "native slot $slot_name is busy" >&2; exit 90; fi
 printf 'task=DB08-HISTORY-LIVE slot=%s pid=%s\n' "$slot_name" "$$" > "$slot/owner"
 umask 077
-tmp="$(mktemp -d /private/tmp/db08-history-live.XXXXXX)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-history-live.XXXXXX")"
 probe="$task_dir/.history-live-probe"
 logs="$task_dir/logs"
 port=27892
 server_pid=""
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="/private/tmp/veyra-centrifugo-db07/centrifugo"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
 client="$probe/out/centrifugo-history-live"
 mkdir -p "$logs"
 : > "$logs/db08-history-live.trace"

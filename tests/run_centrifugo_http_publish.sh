@@ -6,7 +6,7 @@ slot="$work_root/native-slot-F.lock"
 if ! mkdir "$slot" 2>/dev/null; then echo "native slot F is busy" >&2; exit 90; fi
 printf 'task=DB08-SERVER-PUBLISH slot=F pid=%s\n' "$$" > "$slot/owner"
 umask 077
-tmp="$(mktemp -d /private/tmp/db08-http-publish.XXXXXX)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-http-publish.XXXXXX")"
 logs="$task_dir/logs"
 mkdir -p "$logs"
 port=27896
@@ -14,7 +14,7 @@ server_pid=""
 api_key=""
 trace="$logs/db08-server-publish-runner.trace"
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="/private/tmp/veyra-centrifugo-db07/centrifugo"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
 probe="$task_dir/.http-publish-probe"
 client="$probe/out/centrifugo-http-publish"
 cleanup() {

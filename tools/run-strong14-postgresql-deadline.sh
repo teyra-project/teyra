@@ -4,6 +4,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 wave=$(cd "$repo/../.." && pwd -P)
 profile=${1:-deadline}
 case "$profile" in deadline|pool) ;; *) echo 'expected deadline or pool profile';exit 1;; esac
+tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
 bundle=$repo/build/strong14-pg-$profile
 mkdir -p "$bundle"
 cp "$repo/tests/fixtures/postgresql-$profile-manifest.json" "$bundle/manifest.json"
@@ -23,13 +24,13 @@ cleanup(){
  if test -n "$pid"; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi
  if test -n "$db"; then
   cp "$db/postgres.log" "$repo/logs/strong14-data/pg-deadline-server-$$.txt" 2>/dev/null || true
-  case "$db" in /private/tmp/strong14-owned-pgd.??????) rm -rf -- "$db";; esac
+  case "$db" in "$tmp_root"/strong14-owned-pgd.??????) rm -rf -- "$db";; esac
  fi
  rm -f "$lease/owner";rmdir "$lease";exit "$rc"
 }
 trap cleanup EXIT
 if /usr/bin/nc -z -w1 127.0.0.1 55473; then echo 'private fixture port occupied'; exit 3; fi
-db=$(mktemp -d /private/tmp/strong14-owned-pgd.XXXXXX)
+db=$(mktemp -d "$tmp_root/strong14-owned-pgd.XXXXXX")
 pg=/opt/homebrew/opt/postgresql@14/bin
 export VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1
 export DYLD_LIBRARY_PATH=/opt/homebrew/opt/postgresql@14/lib/postgresql@14

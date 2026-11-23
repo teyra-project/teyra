@@ -3,7 +3,8 @@
 set -eu
 peer=${1:?peer binary}; output=${2:?output directory}
 mkdir -p "$output"
-owned=$(mktemp -d /private/tmp/veyra-deployment.XXXXXX);chmod 700 "$owned"
+tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
+owned=$(mktemp -d "$tmp_root/veyra-deployment.XXXXXX");chmod 700 "$owned"
 echo "$owned" > "$output/owned.path"
 pids=
 cleanup(){

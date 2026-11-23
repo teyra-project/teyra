@@ -1,9 +1,14 @@
-#!/opt/local/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-client=/private/tmp/root011-tls-peer/peer-client
-cert=/private/tmp/root011-tls-peer/server.pem
-key=/private/tmp/root011-tls-peer/server.key
+# VEYRA_TLS_PEER_ROOT holds the prebuilt peer client and test PEM pair.
+# VEYRA_OPENSSL and VEYRA_GTIMEOUT select the host TLS tools.
+peer_root=${VEYRA_TLS_PEER_ROOT:-/tmp/root011-tls-peer}
+client="$peer_root/peer-client"
+cert="$peer_root/server.pem"
+key="$peer_root/server.key"
+openssl_bin=${VEYRA_OPENSSL:-openssl}
+timeout_bin=${VEYRA_GTIMEOUT:-gtimeout}
 logdir=${1:?expected log directory}
 selected=${2:-all}
 pin=2CFCC93C55EDDE4D6FC7ED9E36C07536AF2643A8177B2F971196D3656B7EC207
@@ -29,7 +34,7 @@ run_case(){
   exec 9<>"$server_fifo"
   local alpn_args=()
   if [[ "$alpn" == yes ]]; then alpn_args=(-alpn h2); fi
-  /opt/local/bin/gtimeout 20s /opt/local/bin/openssl s_server \
+  "$timeout_bin" 20s "$openssl_bin" s_server \
     -accept 127.0.0.1:50941 -cert "$cert" -key "$key" -naccept 1 \
     "${alpn_args[@]}" -ign_eof -state -msg <&9 > "$slog" 2>&1 &
   server_pid=$!
@@ -41,7 +46,7 @@ run_case(){
   done
   if [[ $ready -ne 1 ]]; then echo "${label}: server did not bind"; cat "$slog"; return 20; fi
   set +e
-  /opt/local/bin/gtimeout 10s "$client" "$mode" "$host" "$case_pin" "$cert" > "$clog" 2>&1
+  "$timeout_bin" 10s "$client" "$mode" "$host" "$case_pin" "$cert" > "$clog" 2>&1
   client_rc=$?
   wait "$server_pid" 2>/dev/null
   server_rc=$?

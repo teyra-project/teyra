@@ -5,12 +5,13 @@ worker=${1:?worker binary}; output=${2:?output directory}
 pg=${PG_BIN:-/opt/homebrew/opt/postgresql@14/bin}
 export DYLD_LIBRARY_PATH=${PG_LIB:-/opt/homebrew/opt/postgresql@14/lib/postgresql@14}
 mkdir -p "$output"
-cluster=$(mktemp -d /private/tmp/veyra-replicated.XXXXXX)
+tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
+cluster=$(mktemp -d "$tmp_root/veyra-replicated.XXXXXX")
 cleanup(){
  for node in s2 s1 primary; do
   if test -f "$cluster/$node/postmaster.pid"; then "$pg/pg_ctl" -D "$cluster/$node" -m immediate -w -t 10 stop >> "$output/cleanup.log" 2>&1 || true; fi
  done
- case "$cluster" in /private/tmp/veyra-replicated.??????) rm -rf -- "$cluster";; esac
+ case "$cluster" in "$tmp_root"/veyra-replicated.??????) rm -rf -- "$cluster";; esac
 }
 trap cleanup EXIT
 export PGHOST=127.0.0.1 PGUSER=veyra PGDATABASE=postgres PGCONNECT_TIMEOUT=2

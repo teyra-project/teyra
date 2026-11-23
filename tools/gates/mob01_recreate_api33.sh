@@ -3,7 +3,7 @@ set -euo pipefail
 
 task_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work_root="$(cd "$task_root/../.." && pwd)"
-sdk="/path/to/local-workspace/Library/Android/sdk"
+sdk=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}
 ndk="$sdk/ndk/27.1.12297006"
 compiler="${VEYRA:-$work_root/verify-pipeline-010-attempt-3/generation-2}"
 clang="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android33-clang"
@@ -21,7 +21,7 @@ slot="${VEYRA_NATIVE_SLOT:-H}"
 [[ "$slot" =~ ^[A-H]$ ]] || { printf 'invalid heavy native slot\n' >&2; exit 64; }
 lock="$work_root/native-slot-$slot.lock"
 
-tmp="$(mktemp -d /private/tmp/mob01-recreate-api33.XXXXXX)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/mob01-recreate-api33.XXXXXX")"
 emulator_pid=""
 started_device=0
 

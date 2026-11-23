@@ -8,11 +8,11 @@ fi
 
 build_root="$1"
 wheel="$2"
-archive="/private/tmp/thorvg-v1.1.2.tar.gz"
+archive="${THORVG_ARCHIVE:-/tmp/thorvg-v1.1.2.tar.gz}"
 expected_archive="cd466f4abf2522a6dcdc1a69a75d04a214b7163c89731fb8481eceaa6cb73842"
 expected_wheel="930bc7542cbd9f57009e182fd014eba48cf1a0180a7b9006d2d32d8f168d8b02"
-toolchain="/private/tmp/thorvg-package-toolchain/meson-1.12.1"
-python="/opt/local/bin/python3.14"
+toolchain="${MESON_TOOLCHAIN:-/tmp/thorvg-package-toolchain/meson-1.12.1}"
+python="${PYTHON_BIN:-python3}"
 meson_version="1.12.1"
 
 if [[ -e "$build_root" ]]; then
@@ -39,7 +39,8 @@ echo "network access blocked by ThorVG source build" >&2
 exit 97
 GUARD
 chmod 755 "$build_root/no-network/curl-bin/curl"
-export PATH="$build_root/no-network/curl-bin:/opt/local/bin:/usr/bin:/bin"
+tool_bin=${THORVG_TOOL_BIN_DIR:-/usr/local/bin}
+export PATH="$build_root/no-network/curl-bin:$tool_bin:/usr/bin:/bin"
 export CC=/usr/bin/clang
 export CXX=/usr/bin/clang++
 /usr/bin/tar -xzf "$archive" -C "$build_root/source"
@@ -63,7 +64,8 @@ PYTHONPATH="$toolchain" "$python" -m mesonbuild.mesonmain setup "$build_dir" "$s
   -Dstatic=false \
   -Dfile=false \
   -Dextra=
-/opt/local/bin/ninja -C "$build_dir" -j 1
+ninja_bin=${NINJA_BIN:-ninja}
+"$ninja_bin" -C "$build_dir" -j 1
 
 library="$build_dir/src/libthorvg-1.1.dylib"
 if [[ ! -f "$library" ]]; then
@@ -87,11 +89,11 @@ fi
   echo "meson_license=Apache-2.0"
   echo "meson_wheel_license_sha256=$(/usr/bin/shasum -a 256 "$toolchain/meson-1.12.1.dist-info/licenses/COPYING" | /usr/bin/awk '{print $1}')"
   echo "python=$python ($($python --version 2>&1))"
-  echo "ninja_version=$(/opt/local/bin/ninja --version)"
+  echo "ninja_version=$("$ninja_bin" --version)"
   echo "clang_version=$(/usr/bin/clang --version | /usr/bin/head -n 1)"
   echo "meson_setup=--buildtype=release --default-library=shared -Dengines=cpu -Dpartial=true -Dloaders=svg,lottie -Dthreads=true -Dsimd=false -Dbindings=capi -Dtools= -Dtests=false -Dstatic=false -Dfile=false -Dextra="
   echo "network=blocked using task-local curl guard in PATH"
-  echo "build_command=/opt/local/bin/ninja -C $build_dir -j 1"
+  echo "build_command=$ninja_bin -C $build_dir -j 1"
   echo "install_step=omitted to preserve @rpath install name; gate stages build-tree dylib plus archived headers/license"
   echo "built_library=$library"
   echo "built_library_sha256=$(/usr/bin/shasum -a 256 "$library" | /usr/bin/awk '{print $1}')"

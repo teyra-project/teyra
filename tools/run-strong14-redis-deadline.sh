@@ -2,6 +2,7 @@
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 wave=$(cd "$repo/../.." && pwd -P)
+tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
 bundle=$repo/build/strong14-redis-deadline
 mkdir -p "$bundle"
 cp "$repo/tests/fixtures/redis-deadline-manifest.json" "$bundle/manifest.json"
@@ -20,16 +21,16 @@ cleanup(){
  if test -n "$pid"; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi
  if test -n "$db"; then
   cp "$db/redis.log" "$repo/logs/strong14-data/redis-deadline-server-$$.txt" 2>/dev/null || true
-  case "$db" in /private/tmp/strong14-owned-rd.??????) rm -rf -- "$db";; esac
+  case "$db" in "$tmp_root"/strong14-owned-rd.??????) rm -rf -- "$db";; esac
  fi
  rm -f "$lease/owner";rmdir "$lease";exit "$rc"
 }
 trap cleanup EXIT
-redis=/private/tmp/resp03-redis-cache/redis-8.10.3/src/redis-server
+redis=${REDIS_SERVER:-/tmp/resp03-redis-cache/redis-8.10.3/src/redis-server}
 expected=0ae0fb617e1a2ef0190f88098d55e87b9f847630b6db1e36499c4d6a69c5fe08
 test "$(shasum -a 256 "$redis" | awk '{print $1}')" = "$expected"
 if /usr/bin/nc -z -w1 127.0.0.1 56381; then echo 'private fixture port occupied'; exit 3; fi
-db=$(mktemp -d /private/tmp/strong14-owned-rd.XXXXXX)
+db=$(mktemp -d "$tmp_root/strong14-owned-rd.XXXXXX")
 export VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1
 "$redis" --bind 127.0.0.1 --port 56381 --protected-mode yes --dir "$db" --save "" --appendonly no --daemonize no --io-threads 1 --maxmemory 64mb --logfile "$db/redis.log" >"$db/stdout" 2>&1 &
 pid=$!

@@ -5,7 +5,7 @@ set -euo pipefail
 server=$1; client=$2; out=$3; mode=$4; grpcurl=${5:-}
 case "$mode" in tls|mutual|no-cert|untrusted) ;; *) exit 64;; esac
 fixture_dir=$(cd "$(dirname "$0")" && pwd)
-timeout_bin=${TIMEOUT_BIN:-/opt/local/bin/gtimeout}
+timeout_bin=${TIMEOUT_BIN:-gtimeout}
 ossl=${OPENSSL_BIN:-openssl}
 mkdir -p "$out"; umask 077
 creds=$(mktemp -d "${TMPDIR:-/tmp}/veyra-grpc-test.XXXXXXXX")

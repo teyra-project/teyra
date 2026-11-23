@@ -1,8 +1,12 @@
-#!/opt/local/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
-client=/private/tmp/root011-tls-peer/peer-client
-cert=/private/tmp/root011-tls-peer/server.pem
-key=/private/tmp/root011-tls-peer/server.key
+# VEYRA_TLS_PEER_ROOT holds the prebuilt peer client and test PEM pair.
+# VEYRA_OPENSSL selects the OpenSSL CLI used to host the test server.
+peer_root=${VEYRA_TLS_PEER_ROOT:-/tmp/root011-tls-peer}
+client="$peer_root/peer-client"
+cert="$peer_root/server.pem"
+key="$peer_root/server.key"
+openssl_bin=${VEYRA_OPENSSL:-openssl}
 logdir=${1:?expected log directory}
 selected=${2:-all}
 pin=2CFCC93C55EDDE4D6FC7ED9E36C07536AF2643A8177B2F971196D3656B7EC207
@@ -16,9 +20,9 @@ run_case(){
   label="$1"; mode="$2"; host="$3"; alpn="$4"
   slog="$logdir/server-${label}.log"; clog="$logdir/client-${label}.log"
   if [[ "$alpn" == yes ]]; then
-    /opt/local/bin/openssl s_server -accept 127.0.0.1:50941 -cert "$cert" -key "$key" -naccept 1 -alpn h2 -ign_eof -state -msg >"$slog" 2>&1 &
+    "$openssl_bin" s_server -accept 127.0.0.1:50941 -cert "$cert" -key "$key" -naccept 1 -alpn h2 -ign_eof -state -msg >"$slog" 2>&1 &
   else
-    /opt/local/bin/openssl s_server -accept 127.0.0.1:50941 -cert "$cert" -key "$key" -naccept 1 -ign_eof -state -msg >"$slog" 2>&1 &
+    "$openssl_bin" s_server -accept 127.0.0.1:50941 -cert "$cert" -key "$key" -naccept 1 -ign_eof -state -msg >"$slog" 2>&1 &
   fi
   server_pid=$!
   ready=0; attempt=0

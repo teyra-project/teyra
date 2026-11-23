@@ -2,7 +2,7 @@
 # Three-slot build pool: allow up to three compiler builds while preserving
 # a large RAM reserve. Usage: tools/agent-build-pool.sh ./bin/veyra build ...
 set -u
-root=/private/tmp/veyra-compiler-build-pool
+root=${VEYRA_AGENT_BUILD_POOL:-/tmp/veyra-compiler-build-pool}
 slots=2
 acquired=""
 while [[ -z "$acquired" ]]; do

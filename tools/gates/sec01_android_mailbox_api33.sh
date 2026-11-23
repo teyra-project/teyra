@@ -3,7 +3,7 @@ set -euo pipefail
 
 task_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work_root="$(cd "$task_root/../.." && pwd)"
-sdk="/path/to/local-workspace/Library/Android/sdk"
+sdk=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}
 ndk="$sdk/ndk/27.1.12297006"
 compiler="$work_root/verify-pipeline-009-attempt-2/generation-1"
 clang="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android21-clang"
@@ -19,7 +19,7 @@ device="emulator-5554"
 package="dev.veyra.mob01host"
 lock="$work_root/native-slot-B.lock"
 
-tmp="$(mktemp -d /private/tmp/sec01-mailbox-api33.XXXXXX)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/sec01-mailbox-api33.XXXXXX")"
 emulator_pid=""
 started_device=0
 

@@ -9,9 +9,9 @@ fi
 veyra_bin="$1"
 task_root="$2"
 out_root="$3"
-archive="/private/tmp/thorvg-v1.1.2.tar.gz"
-source_tree="/private/tmp/thorvg-src-1.1.2"
-local_library="${THORVG_LIBRARY_PATH:-/private/tmp/thorvg-build-1.1.2/src/libthorvg-1.1.dylib}"
+archive="${THORVG_ARCHIVE:-/tmp/thorvg-v1.1.2.tar.gz}"
+source_tree="${THORVG_SOURCE_TREE:-/tmp/thorvg-src-1.1.2}"
+local_library="${THORVG_LIBRARY_PATH:-/tmp/thorvg-build-1.1.2/src/libthorvg-1.1.dylib}"
 expected_archive="cd466f4abf2522a6dcdc1a69a75d04a214b7163c89731fb8481eceaa6cb73842"
 expected_library="${THORVG_EXPECTED_LIBRARY_SHA256:-e2ed31bdf7fd88168ec9fb99e8584a0fcc9fc538da56a4858ea3ae7334041bd6}"
 
@@ -35,7 +35,8 @@ echo "network access blocked by ThorVG package gate" >&2
 exit 97
 GUARD
 chmod 755 "$out_root/no-network/curl-bin/curl"
-export PATH="$out_root/no-network/curl-bin:/opt/local/bin:/usr/bin:/bin"
+tool_bin=${THORVG_TOOL_BIN_DIR:-/usr/local/bin}
+export PATH="$out_root/no-network/curl-bin:$tool_bin:/usr/bin:/bin"
 
 archive_hash="$(/usr/bin/shasum -a 256 "$archive" | /usr/bin/awk '{print $1}')"
 library_hash="$(/usr/bin/shasum -a 256 "$local_library" | /usr/bin/awk '{print $1}')"
@@ -107,7 +108,7 @@ receipt="$out_root/receipt.txt"
   echo "compiler_sha256=$compiler_hash"
   echo "compiler_version_output=$($veyra_bin --version 2>&1 | /usr/bin/tr '\n' ' ')"
   echo "clang_version_output=$(/usr/bin/clang --version 2>&1 | /usr/bin/head -n 1)"
-  echo "ninja_version=$(/opt/local/bin/ninja --version)"
+  echo "ninja_version=$(${NINJA_BIN:-ninja} --version)"
   echo "source_archive_extraction=byte-identical to $source_tree (diff -qr exit 0)"
   echo "source_pin=ThorVG v1.1.2 tag b004a77"
   echo "source_license=MIT; package/licenses/LICENSE"

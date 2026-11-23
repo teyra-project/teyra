@@ -10,11 +10,11 @@ if ! mkdir "$slot" 2>/dev/null; then
 fi
 printf 'task=DB-08-RECOVERY-POSITION pid=%s\n' "$$" > "$slot/owner"
 
-tmp="$(mktemp -d /private/tmp/db08-recovery.XXXXXX)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-recovery.XXXXXX")"
 server_pid=""
 port=27882
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="/private/tmp/veyra-centrifugo-db07/centrifugo"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
 client="$task_dir/.recover-probe/out/recovery-client"
 logs="$task_dir/logs"
 

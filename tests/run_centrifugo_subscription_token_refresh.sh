@@ -11,11 +11,11 @@ fi
 printf 'task=DB-08-SUBSCRIPTION-TOKEN-REFRESH slot=F pid=%s\n' "$$" > "$slot/owner"
 
 umask 077
-tmp="$(mktemp -d /private/tmp/db08-subscription-token.XXXXXX)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-subscription-token.XXXXXX")"
 server_pid=""
 port=27882
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="/private/tmp/veyra-centrifugo-db07/centrifugo"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
 client="$task_dir/.subauth-probe/out/subscription-token-client"
 logs="$task_dir/logs"
 secret=""

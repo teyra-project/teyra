@@ -8,7 +8,7 @@ slot="$work_root/native-slot-$slot_name.lock"
 if ! mkdir "$slot" 2>/dev/null; then echo "native slot $slot_name is busy" >&2; exit 90; fi
 printf 'task=DB08-PUSH-DELIVERY slot=%s pid=%s\n' "$slot_name" "$$" > "$slot/owner"
 umask 077
-tmp="$(mktemp -d /private/tmp/db08-push-peer.XXXXXX)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-push-peer.XXXXXX")"
 probe="$task_dir/.push-probe"
 logs="$task_dir/logs"
 mode="${1:-mock}"

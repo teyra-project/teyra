@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('node:fs/promises');
 const fsNative = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const {createHash} = require('node:crypto');
 const {runTests} = require('@vscode/test-electron');
@@ -29,7 +30,7 @@ async function main() {
   const artifacts = await fs.mkdtemp(path.join(logs, 'ontype-vscode-host-'));
   // Keep Electron's Unix socket paths short. Preserve the workspace and all
   // logs/report metadata outside the short-lived OS-owned profile directories.
-  const isolation = await fs.mkdtemp('/private/tmp/vsc-');
+  const isolation = await fs.mkdtemp(path.join(os.tmpdir(), 'vsc-'));
   const workspace = path.join(isolation, 'workspace');
   const profile = path.join(isolation, 'profile');
   const extensions = path.join(isolation, 'extensions');

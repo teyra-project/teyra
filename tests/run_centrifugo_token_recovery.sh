@@ -7,11 +7,11 @@ slot="$work_root/native-slot-F.lock"
 if ! mkdir "$slot" 2>/dev/null; then echo "native slot F is busy" >&2; exit 90; fi
 printf 'task=DB08-TOKEN-RECOVERY slot=F pid=%s\n' "$$" > "$slot/owner"
 umask 077
-tmp="$(mktemp -d /private/tmp/db08-token-recovery.XXXXXX)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-token-recovery.XXXXXX")"
 server_pid=""
 port=27883
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="/private/tmp/veyra-centrifugo-db07/centrifugo"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
 probe="$task_dir/.tokenrecover-probe"
 client="$probe/out/token-recovery"
 logs="$task_dir/logs"

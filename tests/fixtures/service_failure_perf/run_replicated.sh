@@ -6,7 +6,8 @@ peer=${1:?peer binary}; output=${2:?output directory}
 pg=${PG_BIN:-/opt/homebrew/opt/postgresql@16/bin}
 export DYLD_LIBRARY_PATH=${PG_LIB:-/opt/homebrew/opt/postgresql@16/lib}
 mkdir -p "$output"
-cluster=$(mktemp -d /private/tmp/veyra-replicated.XXXXXX);chmod 700 "$cluster"
+tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
+cluster=$(mktemp -d "$tmp_root/veyra-replicated.XXXXXX");chmod 700 "$cluster"
 pid=
 cleanup(){
     local result=$? stopped=true
@@ -14,7 +15,7 @@ cleanup(){
     set +e
     if test -n "$pid";then kill -TERM "$pid" 2>/dev/null || true;wait "$pid" 2>/dev/null || true;fi
     for node in s2 s1 primary;do if test -f "$cluster/$node/postmaster.pid";then "$pg/pg_ctl" -D "$cluster/$node" -m immediate -w -t 10 stop >> "$output/cleanup.log" 2>&1 || stopped=false;fi;done
-    if test "$stopped" = true;then case "$cluster" in /private/tmp/veyra-replicated.??????) rm -rf -- "$cluster";;esac;fi
+    if test "$stopped" = true;then case "$cluster" in "$tmp_root"/veyra-replicated.??????) rm -rf -- "$cluster";;esac;fi
     printf '{"cleanup_complete":%s,"owned_path":"%s"}\n' "$stopped" "$cluster" > "$output/cleanup.json"
     if test "$stopped" != true;then result=86;fi
     exit "$result"

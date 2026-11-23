@@ -1,11 +1,16 @@
-#!/opt/local/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 logdir=${1:?usage: run_vyra_open_stdin.sh <log-directory>}
 port=50941
-client=/private/tmp/root011-tls-peer/peer-client
-cert=/private/tmp/root011-tls-peer/server.pem
-key=/private/tmp/root011-tls-peer/server.key
+# VEYRA_TLS_PEER_ROOT holds the prebuilt peer client and test PEM pair.
+# VEYRA_OPENSSL and VEYRA_GTIMEOUT select the host TLS tools.
+peer_root=${VEYRA_TLS_PEER_ROOT:-/tmp/root011-tls-peer}
+client="$peer_root/peer-client"
+cert="$peer_root/server.pem"
+key="$peer_root/server.key"
+openssl_bin=${VEYRA_OPENSSL:-openssl}
+timeout_bin=${VEYRA_GTIMEOUT:-gtimeout}
 pin=2CFCC93C55EDDE4D6FC7ED9E36C07536AF2643A8177B2F971196D3656B7EC207
 fifo="$logdir/server.stdin"
 server_pid=''
@@ -21,8 +26,8 @@ cleanup(){
 }
 trap cleanup EXIT
 
-shasum -a 256 /opt/local/bin/openssl "$client" "$cert" "$key" > "$logdir/inputs.sha256"
-/opt/local/bin/gtimeout 20s /opt/local/bin/openssl s_server \
+shasum -a 256 "$(command -v "$openssl_bin")" "$client" "$cert" "$key" > "$logdir/inputs.sha256"
+"$timeout_bin" 20s "$openssl_bin" s_server \
   -accept "127.0.0.1:$port" -cert "$cert" -key "$key" -naccept 1 \
   -alpn h2 -ign_eof -state -msg <&9 > "$logdir/server.log" 2>&1 &
 server_pid=$!
@@ -38,7 +43,7 @@ done
 if [[ $ready -ne 1 ]]; then echo 'server_bind=failed' > "$logdir/result.txt"; cat "$logdir/server.log"; exit 20; fi
 
 set +e
-/opt/local/bin/gtimeout 10s "$client" success grpc-tls.test "$pin" "$cert" \
+"$timeout_bin" 10s "$client" success grpc-tls.test "$pin" "$cert" \
   > "$logdir/client.log" 2>&1
 client_rc=$?
 wait "$server_pid"

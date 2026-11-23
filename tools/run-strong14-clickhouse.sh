@@ -2,6 +2,7 @@
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 wave=$(cd "$repo/../.." && pwd -P)
+tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
 bundle=$repo/build/strong14-clickhouse
 mkdir -p "$bundle"
 cp "$repo/tests/fixtures/clickhouse/typed-manifest.json" "$bundle/full.json"
@@ -25,20 +26,20 @@ cleanup(){
  if test -n "$db"; then
   cp "$db/stderr.log" "$receipt-stderr.txt" 2>/dev/null || true
   cp "$db/clickhouse-server.err.log" "$receipt-errors.txt" 2>/dev/null || true
-  case "$db" in /private/tmp/strong14-owned-ch.??????) rm -rf -- "$db";; esac
+  case "$db" in "$tmp_root"/strong14-owned-ch.??????) rm -rf -- "$db";; esac
  fi
  rm -f "$lease/owner"
  rmdir "$lease"
  exit "$rc"
 }
 trap cleanup EXIT
-ch=/private/tmp/veyra-clickhouse-db06/clickhouse
+ch=${CLICKHOUSE_BIN:-/tmp/veyra-clickhouse-db06/clickhouse}
 expected=1b9d2e49aa14f280776da744df25a7d5852488fb4ba147bd902326e54bc7ecb6
 test "$(shasum -a 256 "$ch" | awk '{print $1}')" = "$expected"
 port=$((58000 + RANDOM % 1000))
 tcp_port=$((port + 1000))
 if /usr/bin/nc -z -w1 127.0.0.1 "$port" || /usr/bin/nc -z -w1 127.0.0.1 "$tcp_port"; then echo 'private fixture port occupied'; exit 3; fi
-db=$(mktemp -d /private/tmp/strong14-owned-ch.XXXXXX)
+db=$(mktemp -d "$tmp_root/strong14-owned-ch.XXXXXX")
 sed -e "s|@BASE@|$db|g" -e "s|<http_port>8123</http_port>|<http_port>$port</http_port>|" -e "s|<tcp_port>9000</tcp_port>|<tcp_port>$tcp_port</tcp_port>|" "$repo/tests/fixtures/clickhouse/config.xml.in" > "$db/config.xml"
 sed -e 's|<max_threads>2</max_threads>|<max_threads>1</max_threads>|' "$repo/tests/fixtures/clickhouse/users.xml" > "$db/users.xml"
 export VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 CLICKHOUSE_WATCHDOG_ENABLE=0

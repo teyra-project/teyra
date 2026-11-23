@@ -62,7 +62,9 @@ _Static_assert(__builtin_offsetof(VResult, payload) == 8, "freestanding32 VResul
 #ifndef VEYRA_FREESTANDING32_ARENA_BYTES
 #define VEYRA_FREESTANDING32_ARENA_BYTES (16u * 1024u * 1024u)
 #endif
+#if VEYRA_FREESTANDING32_ARENA_BYTES > 0
 static u8 arena[VEYRA_FREESTANDING32_ARENA_BYTES];
+#endif
 static u32 arena_used;
 
 void *memcpy(void *destination, const void *source, usize count) {
@@ -86,10 +88,163 @@ int memcmp(const void *left, const void *right, usize count) {
     return 0;
 }
 
+/* Serial console, debug-exit and freestanding traps. The kernel/embedded
+ * profile startup uses COM1 for the boot marker and panic report; QEMU's
+ * isa-debug-exit device turns the exit code into a host process status
+ * (code << 1) | 1. The hosted object/link probe still compiles without a
+ * profile macro and keeps its original __builtin_trap failure path. */
+#define VEYRA_COM1 0x3F8u
+#define VEYRA_EXIT_PANIC 70
+/* Stable KERNEL-01 trap codes. Allocator/Box/Arena sites 20, 23 and 25 are
+ * reserved here and start firing when the allocator slice lands. */
+#define VEYRA_TRAP_ALLOC_STATE 20
+#define VEYRA_TRAP_ALLOC_UNINITIALIZED 21
+#define VEYRA_TRAP_KERNEL_RETURNED 22
+#define VEYRA_TRAP_ARENA_CLOSED 23
+#define VEYRA_TRAP_BOOT_INVALID 24
+#define VEYRA_TRAP_BOX_INVALID 25
+#define VEYRA_TRAP_INVALID_ARGUMENT 26
+
+static void serial_putc(char value) {
+#if defined(__i386__)
+    u8 status;
+    do { __asm__ volatile ("inb %1, %0" : "=a"(status) : "Nd"((u16)(VEYRA_COM1 + 5u)) : "memory"); }
+    while ((status & 0x20u) == 0);
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)value), "Nd"((u16)VEYRA_COM1) : "memory");
+#else
+    (void)value;
+#endif
+}
+void vr_serial_init(void) {
+#if defined(__i386__)
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x00), "Nd"((u16)(VEYRA_COM1 + 1u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x80), "Nd"((u16)(VEYRA_COM1 + 3u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x03), "Nd"((u16)(VEYRA_COM1 + 0u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x00), "Nd"((u16)(VEYRA_COM1 + 1u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x03), "Nd"((u16)(VEYRA_COM1 + 3u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0xC7), "Nd"((u16)(VEYRA_COM1 + 2u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x0B), "Nd"((u16)(VEYRA_COM1 + 4u)) : "memory");
+#endif
+}
+void vr_serial_write(const char *text) {
+    if (!text) { return; }
+    while (*text) { serial_putc(*text); text += 1; }
+}
+#if defined(VEYRA_FREESTANDING_PROFILE)
+static void serial_write_decimal(i32 value) {
+    char buffer[12];
+    u32 at = 12u;
+    u32 magnitude = value < 0 ? 0u - (u32)value : (u32)value;
+    do { buffer[--at] = (char)('0' + (magnitude % 10u)); magnitude /= 10u; } while (magnitude != 0u);
+    if (value < 0) { buffer[--at] = '-'; }
+    while (at < 12u) { serial_putc(buffer[at]); at += 1u; }
+}
+static void serial_write_code_point(u32 code) {
+    if (code < 0x80u) { serial_putc((char)code); }
+    else if (code < 0x800u) { serial_putc((char)(0xC0u | (code >> 6))); serial_putc((char)(0x80u | (code & 63u))); }
+    else if (code < 0x10000u) { serial_putc((char)(0xE0u | (code >> 12))); serial_putc((char)(0x80u | ((code >> 6) & 63u))); serial_putc((char)(0x80u | (code & 63u))); }
+    else { serial_putc((char)(0xF0u | (code >> 18))); serial_putc((char)(0x80u | ((code >> 12) & 63u))); serial_putc((char)(0x80u | ((code >> 6) & 63u))); serial_putc((char)(0x80u | (code & 63u))); }
+}
+static void serial_write_utf16(const VStr *text) {
+    if (!text) { return; }
+    u32 index = 0;
+    while (index < text->len) {
+        u32 code = text->data[index];
+        if (code >= 0xD800u && code <= 0xDBFFu && index + 1u < text->len && text->data[index + 1u] >= 0xDC00u && text->data[index + 1u] <= 0xDFFFu) {
+            code = 0x10000u + ((code - 0xD800u) << 10) + (text->data[index + 1u] - 0xDC00u);
+            index += 1u;
+        } else if (code >= 0xD800u && code <= 0xDFFFu) { code = 0xFFFDu; }
+        serial_write_code_point(code);
+        index += 1u;
+    }
+}
+static void vr_debug_exit(i32 code) {
+#if defined(__i386__)
+    __asm__ volatile ("outl %0, %1" : : "a"((u32)(((u32)code << 1) | 1u)), "Nd"((u16)0xF4u) : "memory");
+#else
+    (void)code;
+#endif
+}
+static __attribute__((noreturn)) void vr_halt(void) {
+#if defined(__i386__)
+    for (;;) { __asm__ volatile ("cli; hlt" ::: "memory"); }
+#elif defined(__arm__)
+    for (;;) { __asm__ volatile ("wfi"); }
+#elif defined(__riscv)
+    for (;;) { __asm__ volatile ("wfi"); }
+#else
+    for (;;) {}
+#endif
+}
+_Noreturn void vr_fail(i32 code) {
+    vr_serial_write("VEYRA-FAIL ");
+    serial_write_decimal(code);
+    vr_serial_write("\n");
+    vr_debug_exit(code);
+    vr_halt();
+}
+_Noreturn void vr_panic(const VStr *message) {
+    vr_serial_write("VEYRA-PANIC ");
+    serial_write_utf16(message);
+    vr_serial_write("\n");
+    vr_debug_exit(VEYRA_EXIT_PANIC);
+    vr_halt();
+}
+_Noreturn void vr_kernel_returned(void) {
+    vr_serial_write("VEYRA-KERNEL-RETURNED\n");
+    vr_debug_exit(VEYRA_TRAP_KERNEL_RETURNED);
+    vr_halt();
+}
+_Noreturn void vr_boot_invalid(void) {
+    vr_serial_write("VEYRA-BOOT-INVALID\n");
+    vr_debug_exit(VEYRA_TRAP_BOOT_INVALID);
+    vr_halt();
+}
+_Noreturn void vr_kernel_exit(i32 code) {
+    if (code < 0 || code > 126) { vr_fail(VEYRA_TRAP_INVALID_ARGUMENT); }
+    vr_debug_exit(code);
+    vr_halt();
+}
+_Noreturn void vr_kernel_halt(void) { vr_halt(); }
+#else
 _Noreturn void vr_fail(i32 code) { (void)code; __builtin_trap(); }
 _Noreturn void vr_panic(const VStr *message) { (void)message; __builtin_trap(); }
+#endif
+
+/* Freestanding 64-bit division helpers. libgcc/compiler-rt are not linked;
+ * these use only 32-bit-safe shifts and comparisons so they cannot recurse
+ * through the very helpers they define. */
+static u64 vr_udivmod64(u64 numerator, u64 denominator, u64 *remainder) {
+    if (denominator == 0) { vr_fail(6); }
+    u64 quotient = 0; u64 rest = 0; u32 index = 0;
+    while (index < 64u) {
+        quotient <<= 1;
+        rest = (rest << 1) | (numerator >> 63);
+        numerator <<= 1;
+        if (rest >= denominator) { rest -= denominator; quotient |= 1; }
+        index += 1u;
+    }
+    if (remainder) { *remainder = rest; }
+    return quotient;
+}
+u64 __udivmoddi4(u64 numerator, u64 denominator, u64 *remainder) { return vr_udivmod64(numerator, denominator, remainder); }
+u64 __udivdi3(u64 numerator, u64 denominator) { return vr_udivmod64(numerator, denominator, (u64 *)0); }
+u64 __umoddi3(u64 numerator, u64 denominator) { u64 remainder = 0; vr_udivmod64(numerator, denominator, &remainder); return remainder; }
+static u64 vr_magnitude64(i64 value) { return value < 0 ? (u64)0 - (u64)value : (u64)value; }
+i64 __divdi3(i64 numerator, i64 denominator) {
+    const u64 quotient = vr_udivmod64(vr_magnitude64(numerator), vr_magnitude64(denominator), (u64 *)0);
+    return ((numerator < 0) != (denominator < 0)) ? (i64)((u64)0 - quotient) : (i64)quotient;
+}
+i64 __moddi3(i64 numerator, i64 denominator) {
+    u64 remainder = 0;
+    vr_udivmod64(vr_magnitude64(numerator), vr_magnitude64(denominator), &remainder);
+    return numerator < 0 ? (i64)((u64)0 - remainder) : (i64)remainder;
+}
 
 static void *vr_alloc(usize size, usize alignment) {
+#if VEYRA_FREESTANDING32_ARENA_BYTES == 0
+    (void)size; (void)alignment; vr_fail(VEYRA_TRAP_ALLOC_UNINITIALIZED);
+#else
     if (alignment < 8) { alignment = 8; }
     const usize aligned = (usize)((arena_used + alignment - 1) & ~(alignment - 1));
     if (aligned > VEYRA_FREESTANDING32_ARENA_BYTES || size > VEYRA_FREESTANDING32_ARENA_BYTES - aligned) {
@@ -97,6 +252,7 @@ static void *vr_alloc(usize size, usize alignment) {
     }
     void *result = arena + aligned; arena_used = (u32)(aligned + size);
     memset(result, 0, size); return result;
+#endif
 }
 static void vr_free(void *address) { (void)address; }
 

@@ -59,6 +59,11 @@ run_suite protobuf \
     --manifest tests/conformance/protobuf/manifest.json \
     --receipt "$receipt_dir/protobuf.json"
 
+run_suite sql-plan \
+    "$veyra" run tools/sql_plan_conformance.ve -- \
+    --manifest tests/conformance/sql-plan/manifest.json \
+    --receipt "$receipt_dir/sql-plan.json"
+
 run_suite unicode \
     "$veyra" run tools/unicode_conformance.ve -- \
     --manifest tests/conformance/unicode-manifest.json \

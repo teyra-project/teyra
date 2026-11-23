@@ -7,17 +7,20 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
 
-./bin/veyra check tools/zero_cost/run.ve
+# Use the built compiler under test when VEYRA is set; otherwise use the seed.
+compiler="${VEYRA:-$root/bin/veyra}"
+
+"$compiler" check tools/zero_cost/run.ve
 for fixture in tools/zero_cost/fixtures/*/*.ve; do
-    ./bin/veyra check "$fixture"
+    "$compiler" check "$fixture"
 done
 
 work="$root/.build/zero-cost-smoke"
 rm -rf "$work"
 mkdir -p "$work"
 
-./bin/veyra run tools/zero_cost/run.ve -- \
-    --compiler "$root/bin/veyra" \
+"$compiler" run tools/zero_cost/run.ve -- \
+    --compiler "$compiler" \
     --work "$work" \
     --manifest tools/zero_cost/cases.json
 

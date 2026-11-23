@@ -1,7 +1,7 @@
 # Compiler fuzz corpus
 
 This directory holds the bounded input corpus and the notes for
-`tools/compiler_fuzz.ve`. The harness treats `bin/veyra check` as a black box:
+`tools/compiler_fuzz.ve`. The harness treats the selected compiler's `check` as a black box:
 it spawns the compiler for each unmutated seed and each mutation, with a
 per-case timeout, and classifies the result.
 
@@ -81,15 +81,23 @@ acceptance but is not a failure, because the mutation oracle is unknown.
 ./bin/veyra run tools/compiler_fuzz.ve -- --iterations 100 --seed 1 --json
 ./bin/veyra run tools/compiler_fuzz.ve -- --iterations 200 --seed 7 \
   --timeout-ms 15000 --keep-failures
+./bin/veyra run tools/compiler_fuzz.ve -- --iterations 100 --seed 1 \
+  --timeout-ms 30000 --compiler "$PWD/build/veyra-current"
 ```
+
+A compiler built from source is considerably slower than the pinned seed.
+Use at least `--timeout-ms 30000` for a source build to avoid classifying normal
+checks as hangs.
 
 Options:
 
 - `--iterations N` (default 100, must be positive)
 - `--seed N` (default 1, decimal u64)
 - `--timeout-ms N` (default 10000)
-- `--root PATH` (default `.`; compiler is `PATH/bin/veyra`, corpus is
+- `--root PATH` (default `.`; compiler defaults to `PATH/bin/veyra`, corpus is
   `PATH/tests/fuzz/corpus`)
+- `--compiler PATH` (optional; use a compiler built from current source instead
+  of `PATH/bin/veyra`)
 - `--json` (one deterministic JSON object on stdout)
 - `--keep-failures` (keep only failure artifacts under the work directory;
   the directory is printed when a failure is kept)

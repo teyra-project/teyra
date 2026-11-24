@@ -112,10 +112,14 @@ static int test_clear_and_triangle(vg_metal_device device, vg_metal_queue queue)
     CHECK(vg_metal_library_has_function(library, "missing_vertex", 14) == 0);
 
     uint32_t color_format = VG_METAL_FORMAT_RGBA8_UNORM;
+    vg_metal_pipeline_options pipeline_options;
+    memset(&pipeline_options, 0, sizeof(pipeline_options));
+    pipeline_options.write_mask = VG_METAL_COLOR_WRITE_ALL;
+    pipeline_options.depth_compare = VG_METAL_DEPTH_COMPARE_ALWAYS;
     CHECK_STATUS(vg_metal_pipeline_create(
                      device, library, "triangle_vertex", 15, "triangle_fragment", 17,
-                     NULL, 0, NULL, 0, &color_format, 1, 0, 1, NULL, "triangle", 8,
-                     &pipeline),
+                     NULL, 0, NULL, 0, &color_format, 1, 0, 1, &pipeline_options,
+                     "triangle", 8, &pipeline),
                  VG_METAL_OK);
     CHECK(pipeline != NULL);
 

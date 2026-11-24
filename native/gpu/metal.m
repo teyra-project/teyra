@@ -619,6 +619,23 @@ static BOOL vg_valid_compare(uint32_t compare) {
     return compare <= VG_METAL_DEPTH_COMPARE_ALWAYS;
 }
 
+static MTLColorWriteMask vg_color_write_mask(uint32_t mask) {
+    MTLColorWriteMask result = MTLColorWriteMaskNone;
+    if ((mask & VG_METAL_COLOR_WRITE_RED) != 0) {
+        result |= MTLColorWriteMaskRed;
+    }
+    if ((mask & VG_METAL_COLOR_WRITE_GREEN) != 0) {
+        result |= MTLColorWriteMaskGreen;
+    }
+    if ((mask & VG_METAL_COLOR_WRITE_BLUE) != 0) {
+        result |= MTLColorWriteMaskBlue;
+    }
+    if ((mask & VG_METAL_COLOR_WRITE_ALPHA) != 0) {
+        result |= MTLColorWriteMaskAlpha;
+    }
+    return result;
+}
+
 static MTLSamplerMinMagFilter vg_sampler_filter(uint32_t filter) {
     return filter == VG_METAL_SAMPLER_FILTER_LINEAR
                ? MTLSamplerMinMagFilterLinear
@@ -2494,9 +2511,7 @@ vg_metal_status vg_metal_pipeline_create(
             }
             attachment.writeMask = options == NULL
                                        ? MTLColorWriteMaskAll
-                                       : (MTLColorWriteMask)(options->write_mask == 0
-                                                                 ? 0
-                                                                 : options->write_mask);
+                                       : vg_color_write_mask(options->write_mask);
         }
         NSError *error = nil;
         id<MTLRenderPipelineState> pipeline =

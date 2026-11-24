@@ -57,6 +57,16 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 
 - Relocatable, unsigned compiler install bundle with deterministic staging,
   verification, tamper detection and safe uninstall.
+- Single compiler version source in `compiler/version.ve`; `--version`, the
+  usage banner, the LLVM `DICompileUnit` producer, the ownership graph
+  generator and release tests derive from it. A drift test fails when a second
+  literal appears.
+- Reproducible `.tar.gz` packaging with sorted file and directory entries,
+  fixed mtime/uid/gid/mode, relative archive paths and a name-free gzip header;
+  two packaging runs over identical inputs are byte-identical.
+- Artifact leakage gate with typed findings for absolute home/build paths,
+  private key material and credential-looking tokens. Packaging and manifest
+  generation fail closed, and planted leaks are covered by tests.
 - All 526 conformance cases pass on a generation-3 compiler built from the
   746-module tree.
 - Deterministic std gap audit (`tools/std_gap_audit.py`) and refreshed

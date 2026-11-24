@@ -1,0 +1,539 @@
+// PROVISIONAL Metal provider layer.
+//
+// This module predates the portable `std/gpu` core. It owns only the bounded
+// native provider lifecycle and error/capability mapping; it deliberately does
+// not define a portable Gpu, Buffer, Texture, Frame or Rhi type. When
+// `std/gpu/internal/rhi.ve` lands, replace the device/queue façade here with
+// the RHI implementation and map MetalError to GpuError.
+//
+// The shim is loaded dynamically so a missing or incompatible
+// libveyra_metal.dylib fails closed with an error instead of aborting the
+// process at link or load time. Search order:
+//   1. VEYRA_METAL_LIBRARY
+//   2. <executable directory>/libveyra_metal.dylib
+//   3. <executable directory>/../lib/libveyra_metal.dylib
+//   4. libveyra_metal.dylib on the platform loader search path
+//
+// The provider is not cached globally. The owner creates one provider, keeps
+// it open while devices and queues are alive, then closes it after destroying
+// them. No hidden thread, global and no allocator state is created here.
+
+import { Pointer, fromAddress, nullPointer, utf8 as utf8Path, bytes as packedBytes, readUtf8, free as freePacked } from "std/ffi";
+import { utf8 as utf8Bytes } from "std/text";
+import { environment, executablePath } from "std/platform";
+import { join, parent } from "std/path";
+
+const _ABI_VERSION: u32 = 1;
+const _MAX_PATH_BYTES: int = 4096;
+const _MAX_LABEL_BYTES: int = 255;
+const _MAX_ERROR_BYTES: int = 512;
+
+export enum MetalErrorKind {
+    Unavailable,
+    AbiMismatch,
+    SymbolMissing,
+    InvalidPath,
+    InvalidArgument,
+    InvalidState,
+    Unsupported,
+    LimitExceeded,
+    OutOfMemory,
+    DeviceLost,
+    ShaderInvalid,
+    PipelineInvalid,
+    Timeout,
+    Internal,
+    SurfaceLost
+}
+
+export struct MetalError {
+    kind: MetalErrorKind;
+    rule: string;
+    message: string;
+    nativeStatus: int = 0;
+}
+
+struct _Symbols {
+    library: u64;
+    abiVersion: u64;
+    availability: u64;
+    deviceCreate: u64;
+    deviceDestroy: u64;
+    deviceName: u64;
+    deviceNameLength: u64;
+    deviceMaxBuffer: u64;
+    deviceMaxThreads: u64;
+    deviceUnified: u64;
+    deviceSupportsSamples: u64;
+    deviceWaitIdle: u64;
+    queueCreate: u64;
+    queueDestroy: u64;
+    queueWaitIdle: u64;
+    lastError: u64;
+    lastErrorLength: u64;
+}
+
+fn _error(kind: MetalErrorKind, rule: &string, message: &string): MetalError =>
+    new MetalError { kind: kind, rule: rule, message: message };
+
+fn _statusKind(status: int): MetalErrorKind {
+    if status == 1 { return MetalErrorKind.InvalidArgument; }
+    if status == 2 { return MetalErrorKind.InvalidState; }
+    if status == 3 { return MetalErrorKind.Unsupported; }
+    if status == 4 { return MetalErrorKind.LimitExceeded; }
+    if status == 5 { return MetalErrorKind.OutOfMemory; }
+    if status == 6 { return MetalErrorKind.DeviceLost; }
+    if status == 7 { return MetalErrorKind.ShaderInvalid; }
+    if status == 8 { return MetalErrorKind.PipelineInvalid; }
+    if status == 9 { return MetalErrorKind.Timeout; }
+    if status == 10 { return MetalErrorKind.Internal; }
+    if status == 11 { return MetalErrorKind.Unavailable; }
+    if status == 12 { return MetalErrorKind.SurfaceLost; }
+    return MetalErrorKind.Internal;
+}
+
+export fn metalStatusKind(status: int): MetalErrorKind => _statusKind(status);
+
+export fn metalStatusName(status: int): string {
+    if status == 0 { return "Ok"; }
+    if status == 1 { return "InvalidArgument"; }
+    if status == 2 { return "InvalidState"; }
+    if status == 3 { return "Unsupported"; }
+    if status == 4 { return "LimitExceeded"; }
+    if status == 5 { return "OutOfMemory"; }
+    if status == 6 { return "DeviceLost"; }
+    if status == 7 { return "ShaderInvalid"; }
+    if status == 8 { return "PipelineInvalid"; }
+    if status == 9 { return "Timeout"; }
+    if status == 10 { return "Internal"; }
+    if status == 11 { return "Unavailable"; }
+    if status == 12 { return "SurfaceLost"; }
+    return "Unknown";
+}
+
+fn _readLastErrorText(lastErrorFunction: u64, lengthFunction: u64): string {
+    if lastErrorFunction == 0 { return "Metal shim reported an error"; }
+    const pointer = unsafe _lastError(unsafe fromAddress(lastErrorFunction));
+    if pointer.isNull() { return "Metal shim reported an error"; }
+    let limit = _MAX_ERROR_BYTES;
+    if lengthFunction != 0 {
+        const declared = unsafe _lastErrorLength(unsafe fromAddress(lengthFunction));
+        if declared > u32(0) && declared < u32(_MAX_ERROR_BYTES) {
+            limit = int(declared) + 1;
+        }
+    }
+    match unsafe readUtf8(&pointer, limit) {
+        Ok(text) => {
+            if text.length > 0 { return text; }
+        }, Err(_) => {}
+    }
+    return "Metal shim reported an error";
+}
+
+fn _nativeError(symbols: &_Symbols, status: int, rule: &string): MetalError =>
+    new MetalError {
+        kind: _statusKind(status),
+        rule: rule,
+        message: _readLastErrorText(symbols.lastError, symbols.lastErrorLength),
+        nativeStatus: status
+    };
+
+@cfg(os == "macos" || os == "ios") {
+    import native fn _dlopen(path: Pointer, flags: int): Pointer from "c" as "dlopen";
+    import native fn _dlsym(handle: Pointer, name: Pointer): Pointer from "c" as "dlsym";
+    import native fn _dlclose(handle: Pointer): int from "c" as "dlclose";
+
+    fn _openLibrary(path: &string): u64 {
+        if path.length < 1 || path.length > _MAX_PATH_BYTES { return 0; }
+        const encoded = match utf8Path(path) {
+            Ok(value) => value,
+            Err(_) => { return 0; }
+        };
+        const address = encoded.address();
+        defer { unsafe freePacked(unsafe fromAddress(address)); }
+        const handle = unsafe _dlopen(unsafe fromAddress(address), 2);
+        return handle.address();
+    }
+
+    fn _symbolAddress(handle: u64, name: &string): u64 {
+        if name.length == 0 { return 0; }
+        const encoded = match utf8Path(name) {
+            Ok(value) => value,
+            Err(_) => { return 0; }
+        };
+        const address = encoded.address();
+        defer { unsafe freePacked(unsafe fromAddress(address)); }
+        const found = unsafe _dlsym(unsafe fromAddress(handle), unsafe fromAddress(address));
+        return found.address();
+    }
+
+    fn _closeLibrary(handle: u64) {
+        const ignored = unsafe _dlclose(unsafe fromAddress(handle));
+    }
+} else {
+    fn _openLibrary(path: &string): u64 {
+        return 0;
+    }
+    fn _symbolAddress(handle: u64, name: &string): u64 {
+        return 0;
+    }
+    fn _closeLibrary(handle: u64) {}
+}
+
+import native fn _abiVersion(function: Pointer): u32 from "pointer";
+import native fn _availability(function: Pointer): int from "pointer";
+import native fn _deviceCreate(function: Pointer, outDevice: &mut u64): int from "pointer";
+import native fn _deviceDestroy(function: Pointer, device: Pointer): void from "pointer";
+import native fn _deviceName(function: Pointer, device: Pointer): Pointer from "pointer";
+import native fn _deviceNameLength(function: Pointer, device: Pointer): u32 from "pointer";
+import native fn _deviceMaxBuffer(function: Pointer, device: Pointer): u64 from "pointer";
+import native fn _deviceMaxThreads(function: Pointer, device: Pointer): u32 from "pointer";
+import native fn _deviceUnified(function: Pointer, device: Pointer): u32 from "pointer";
+import native fn _deviceSupportsSamples(function: Pointer, device: Pointer, count: u32): u32 from "pointer";
+import native fn _deviceWaitIdle(function: Pointer, device: Pointer): int from "pointer";
+import native fn _queueCreate(function: Pointer, device: Pointer, label: Pointer, labelLength: u32, outQueue: &mut u64): int from "pointer";
+import native fn _queueDestroy(function: Pointer, queue: Pointer): void from "pointer";
+import native fn _queueWaitIdle(function: Pointer, queue: Pointer): int from "pointer";
+import native fn _lastError(function: Pointer): Pointer from "pointer";
+import native fn _lastErrorLength(function: Pointer): u32 from "pointer";
+
+fn _require(missing: &mut string, value: u64, name: &string) {
+    if value == 0 && missing.length == 0 {
+        missing = name;
+    }
+}
+
+fn _symbols(handle: u64): _Symbols => new _Symbols {
+    library: handle,
+    abiVersion: _symbolAddress(handle, "vg_metal_abi_version"),
+    availability: _symbolAddress(handle, "vg_metal_availability"),
+    deviceCreate: _symbolAddress(handle, "vg_metal_device_create"),
+    deviceDestroy: _symbolAddress(handle, "vg_metal_device_destroy"),
+    deviceName: _symbolAddress(handle, "vg_metal_device_name"),
+    deviceNameLength: _symbolAddress(handle, "vg_metal_device_name_length"),
+    deviceMaxBuffer: _symbolAddress(handle, "vg_metal_device_max_buffer_length"),
+    deviceMaxThreads: _symbolAddress(handle, "vg_metal_device_max_threads_per_threadgroup"),
+    deviceUnified: _symbolAddress(handle, "vg_metal_device_has_unified_memory"),
+    deviceSupportsSamples: _symbolAddress(handle, "vg_metal_device_supports_sample_count"),
+    deviceWaitIdle: _symbolAddress(handle, "vg_metal_device_wait_idle"),
+    queueCreate: _symbolAddress(handle, "vg_metal_queue_create"),
+    queueDestroy: _symbolAddress(handle, "vg_metal_queue_destroy"),
+    queueWaitIdle: _symbolAddress(handle, "vg_metal_queue_wait_idle"),
+    lastError: _symbolAddress(handle, "vg_metal_last_error"),
+    lastErrorLength: _symbolAddress(handle, "vg_metal_last_error_length")
+};
+
+export struct MetalProvider {
+    private _symbols: _Symbols;
+    private _abi: u32;
+}
+
+export fn MetalProvider.isOpen(self: &Self): bool => self._symbols.library != 0;
+
+export fn MetalProvider.abiVersion(self: &Self): u32 => self._abi;
+
+export fn MetalProvider.lastError(self: &Self): string =>
+    _readLastErrorText(self._symbols.lastError, self._symbols.lastErrorLength);
+
+export fn MetalProvider.createDevice(self: &Self): Result<MetalDevice, MetalError> {
+    if !self.isOpen() {
+        return Err(_error(MetalErrorKind.Unavailable, "gpu.metal.provider.closed",
+                          "Metal provider is not open"));
+    }
+    let device: u64 = 0;
+    const deviceRef = &mut device;
+    const status = unsafe _deviceCreate(unsafe fromAddress(self._symbols.deviceCreate),
+                                        deviceRef);
+    if status != 0 {
+        return Err(_nativeError(&self._symbols, status, "gpu.metal.device.create"));
+    }
+    if device == 0 {
+        return Err(_error(MetalErrorKind.Internal, "gpu.metal.device.create",
+                          "Metal shim returned a null device"));
+    }
+    const nameLength = unsafe _deviceNameLength(
+        unsafe fromAddress(self._symbols.deviceNameLength), unsafe fromAddress(device));
+    let name = "Metal device";
+    if nameLength > 0 && nameLength <= 255 {
+        const namePointer = unsafe _deviceName(
+            unsafe fromAddress(self._symbols.deviceName), unsafe fromAddress(device));
+        if !namePointer.isNull() {
+            match unsafe readUtf8(&namePointer, int(nameLength) + 1) {
+                Ok(text) => { if text.length > 0 { name = text; } },
+                Err(_) => {}
+            }
+        }
+    }
+    return Ok(new MetalDevice {
+        _handle: device,
+        _name: name,
+        _maxBufferBytes: unsafe _deviceMaxBuffer(
+            unsafe fromAddress(self._symbols.deviceMaxBuffer), unsafe fromAddress(device)),
+        _maxThreadsPerThreadgroup: unsafe _deviceMaxThreads(
+            unsafe fromAddress(self._symbols.deviceMaxThreads), unsafe fromAddress(device)),
+        _unifiedMemory: unsafe _deviceUnified(
+            unsafe fromAddress(self._symbols.deviceUnified), unsafe fromAddress(device)) != 0,
+        _deviceDestroy: self._symbols.deviceDestroy,
+        _deviceWaitIdle: self._symbols.deviceWaitIdle,
+        _deviceSupportsSamples: self._symbols.deviceSupportsSamples,
+        _queueCreate: self._symbols.queueCreate,
+        _queueDestroy: self._symbols.queueDestroy,
+        _queueWaitIdle: self._symbols.queueWaitIdle,
+        _lastError: self._symbols.lastError,
+        _lastErrorLength: self._symbols.lastErrorLength
+    });
+}
+
+export fn MetalProvider.close(self: &mut Self) {
+    if self._symbols.library != 0 {
+        _closeLibrary(self._symbols.library);
+        self._symbols.library = 0;
+        self._abi = 0;
+    }
+}
+
+export struct MetalQueue {
+    private _handle: u64;
+    private _destroy: u64;
+    private _waitIdle: u64;
+    private _lastError: u64;
+    private _lastErrorLength: u64;
+}
+
+export fn MetalQueue.isOpen(self: &Self): bool => self._handle != 0;
+
+export fn MetalQueue.waitIdle(self: &Self): Result<null, MetalError> {
+    if self._handle == 0 {
+        return Err(_error(MetalErrorKind.Unavailable, "gpu.metal.queue.closed",
+                          "Metal queue is closed"));
+    }
+    const status = unsafe _queueWaitIdle(unsafe fromAddress(self._waitIdle),
+                                         unsafe fromAddress(self._handle));
+    if status != 0 {
+        return Err(new MetalError {
+            kind: _statusKind(status),
+            rule: "gpu.metal.queue.waitIdle",
+            message: _readLastErrorText(self._lastError, self._lastErrorLength),
+            nativeStatus: status
+        });
+    }
+    return Ok(null);
+}
+
+export fn MetalQueue.destroy(self: &mut Self) {
+    if self._handle != 0 {
+        unsafe _queueDestroy(unsafe fromAddress(self._destroy),
+                             unsafe fromAddress(self._handle));
+        self._handle = 0;
+    }
+}
+
+export struct MetalDevice {
+    private _handle: u64;
+    private _name: string;
+    private _maxBufferBytes: u64;
+    private _maxThreadsPerThreadgroup: u32;
+    private _unifiedMemory: bool;
+    private _deviceDestroy: u64;
+    private _deviceWaitIdle: u64;
+    private _deviceSupportsSamples: u64;
+    private _queueCreate: u64;
+    private _queueDestroy: u64;
+    private _queueWaitIdle: u64;
+    private _lastError: u64;
+    private _lastErrorLength: u64;
+}
+
+export fn MetalDevice.isOpen(self: &Self): bool => self._handle != 0;
+
+export fn MetalDevice.name(self: &Self): string => self._name;
+
+export fn MetalDevice.maxBufferBytes(self: &Self): u64 => self._maxBufferBytes;
+
+export fn MetalDevice.maxThreadsPerThreadgroup(self: &Self): u32 => self._maxThreadsPerThreadgroup;
+
+export fn MetalDevice.unifiedMemory(self: &Self): bool => self._unifiedMemory;
+
+export fn MetalDevice.supportsSampleCount(self: &Self, count: int): bool {
+    if !self.isOpen() || (count != 1 && count != 2 && count != 4 && count != 8) {
+        return false;
+    }
+    return unsafe _deviceSupportsSamples(
+        unsafe fromAddress(self._deviceSupportsSamples),
+        unsafe fromAddress(self._handle), u32(count)) != 0;
+}
+
+export fn MetalDevice.waitIdle(self: &Self): Result<null, MetalError> {
+    if !self.isOpen() {
+        return Err(_error(MetalErrorKind.Unavailable, "gpu.metal.device.closed",
+                          "Metal device is closed"));
+    }
+    const status = unsafe _deviceWaitIdle(unsafe fromAddress(self._deviceWaitIdle),
+                                          unsafe fromAddress(self._handle));
+    if status != 0 {
+        return Err(new MetalError {
+            kind: _statusKind(status),
+            rule: "gpu.metal.device.waitIdle",
+            message: _readLastErrorText(self._lastError, self._lastErrorLength),
+            nativeStatus: status
+        });
+    }
+    return Ok(null);
+}
+
+export fn MetalDevice.createQueue(self: &Self, label: &string): Result<MetalQueue, MetalError> {
+    if !self.isOpen() {
+        return Err(_error(MetalErrorKind.Unavailable, "gpu.metal.device.closed",
+                          "Metal device is closed"));
+    }
+    if label.length > _MAX_LABEL_BYTES {
+        return Err(_error(MetalErrorKind.LimitExceeded, "gpu.metal.queue.label",
+                          "Metal queue label exceeds 255 bytes"));
+    }
+    const encoded = match utf8Bytes(label) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(_error(MetalErrorKind.InvalidArgument, "gpu.metal.queue.label",
+                              "Metal queue label is not valid UTF-8"));
+        }
+    };
+    const packed = packedBytes(&encoded);
+    const packedAddress = packed.address();
+    defer { unsafe freePacked(unsafe fromAddress(packedAddress)); }
+    let queue: u64 = 0;
+    const queueRef = &mut queue;
+    const status = unsafe _queueCreate(
+        unsafe fromAddress(self._queueCreate), unsafe fromAddress(self._handle),
+        unsafe fromAddress(packedAddress), u32(encoded.length), queueRef);
+    if status != 0 {
+        return Err(new MetalError {
+            kind: _statusKind(status),
+            rule: "gpu.metal.queue.create",
+            message: _readLastErrorText(self._lastError, self._lastErrorLength),
+            nativeStatus: status
+        });
+    }
+    if queue == 0 {
+        return Err(_error(MetalErrorKind.Internal, "gpu.metal.queue.create",
+                          "Metal shim returned a null queue"));
+    }
+    return Ok(new MetalQueue {
+        _handle: queue,
+        _destroy: self._queueDestroy,
+        _waitIdle: self._queueWaitIdle,
+        _lastError: self._lastError,
+        _lastErrorLength: self._lastErrorLength
+    });
+}
+
+export fn MetalDevice.destroy(self: &mut Self) {
+    if self._handle != 0 {
+        unsafe _deviceDestroy(unsafe fromAddress(self._deviceDestroy),
+                              unsafe fromAddress(self._handle));
+        self._handle = 0;
+    }
+}
+
+export fn openMetalProviderAt(path: &string): Result<MetalProvider, MetalError> {
+    if path.length < 1 || path.length > _MAX_PATH_BYTES {
+        return Err(_error(MetalErrorKind.InvalidPath, "gpu.metal.provider.path",
+                          "Metal provider path must be 1..4096 bytes"));
+    }
+    const handle = _openLibrary(path);
+    if handle == 0 {
+        return Err(_error(MetalErrorKind.Unavailable, "gpu.metal.provider.unavailable",
+                          "cannot load the Metal shim from " + path));
+    }
+    const symbols = _symbols(handle);
+    let missing = "";
+    const missingRef = &mut missing;
+    _require(missingRef, symbols.abiVersion, "vg_metal_abi_version");
+    _require(missingRef, symbols.availability, "vg_metal_availability");
+    _require(missingRef, symbols.deviceCreate, "vg_metal_device_create");
+    _require(missingRef, symbols.deviceDestroy, "vg_metal_device_destroy");
+    _require(missingRef, symbols.deviceName, "vg_metal_device_name");
+    _require(missingRef, symbols.deviceNameLength, "vg_metal_device_name_length");
+    _require(missingRef, symbols.deviceMaxBuffer, "vg_metal_device_max_buffer_length");
+    _require(missingRef, symbols.deviceMaxThreads, "vg_metal_device_max_threads_per_threadgroup");
+    _require(missingRef, symbols.deviceUnified, "vg_metal_device_has_unified_memory");
+    _require(missingRef, symbols.deviceSupportsSamples, "vg_metal_device_supports_sample_count");
+    _require(missingRef, symbols.deviceWaitIdle, "vg_metal_device_wait_idle");
+    _require(missingRef, symbols.queueCreate, "vg_metal_queue_create");
+    _require(missingRef, symbols.queueDestroy, "vg_metal_queue_destroy");
+    _require(missingRef, symbols.queueWaitIdle, "vg_metal_queue_wait_idle");
+    _require(missingRef, symbols.lastError, "vg_metal_last_error");
+    _require(missingRef, symbols.lastErrorLength, "vg_metal_last_error_length");
+    if missing.length != 0 {
+        _closeLibrary(handle);
+        return Err(_error(MetalErrorKind.SymbolMissing, "gpu.metal.provider.symbols",
+                          "Metal shim is missing " + missing));
+    }
+    const abi = unsafe _abiVersion(unsafe fromAddress(symbols.abiVersion));
+    if abi != _ABI_VERSION {
+        _closeLibrary(handle);
+        return Err(_error(MetalErrorKind.AbiMismatch, "gpu.metal.provider.abi",
+                          "Metal shim ABI " + abi.toString() + " does not match " + _ABI_VERSION.toString()));
+    }
+    const status = unsafe _availability(unsafe fromAddress(symbols.availability));
+    if status != 0 {
+        const message = _readLastErrorText(symbols.lastError, symbols.lastErrorLength);
+        _closeLibrary(handle);
+        return Err(new MetalError {
+            kind: _statusKind(status),
+            rule: "gpu.metal.provider.availability",
+            message: message,
+            nativeStatus: status
+        });
+    }
+    return Ok(new MetalProvider { _symbols: symbols, _abi: abi });
+}
+
+fn _candidates(): string[] {
+    let names: string[] = [];
+    match environment("VEYRA_METAL_LIBRARY") {
+        Ok(value) => {
+            match value {
+                text: string => {
+                    if text.length > 0 { names.push(text); }
+                }, null => {}
+            }
+        }, Err(_) => {}
+    }
+    match executablePath() {
+        Ok(executable) => {
+            match parent(&executable) {
+                Ok(folder) => {
+                    match folder {
+                        text: string => {
+                            match join(&text, "libveyra_metal.dylib") {
+                                Ok(path) => { names.push(path); }, Err(_) => {}
+                            }
+                            match join(&text, "../lib/libveyra_metal.dylib") {
+                                Ok(path) => { names.push(path); }, Err(_) => {}
+                            }
+                        }, null => {}
+                    }
+                }, Err(_) => {}
+            }
+        }, Err(_) => {}
+    }
+    names.push("libveyra_metal.dylib");
+    return names;
+}
+
+export fn openMetalProvider(): Result<MetalProvider, MetalError> {
+    const names = _candidates();
+    let last = _error(MetalErrorKind.Unavailable, "gpu.metal.provider.unavailable",
+                      "Metal shim library is not available");
+    let index = 0;
+    while index < names.length {
+        if names[index].length > 0 && names[index].length <= _MAX_PATH_BYTES {
+            match openMetalProviderAt(&names[index]) {
+                Ok(provider) => { return Ok(provider); },
+                Err(error) => { last = error; }
+            }
+        }
+        index += 1;
+    }
+    return Err(last);
+}

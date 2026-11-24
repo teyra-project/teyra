@@ -107,6 +107,7 @@ typedef struct vg_metal_pipeline {
     id<MTLRenderPipelineState> pipeline;
     id<MTLDepthStencilState> depth_stencil;
     uint32_t color_count;
+    uint32_t color_formats[VG_METAL_MAX_COLOR_ATTACHMENTS];
     uint32_t depth_format;
     uint32_t sample_count;
     uint32_t has_depth_bias;
@@ -158,6 +159,7 @@ typedef struct vg_metal_command_buffer {
     vg_metal_pipeline_impl *pipeline;
     uint32_t in_pass;
     uint32_t pass_color_count;
+    uint32_t pass_color_formats[VG_METAL_MAX_COLOR_ATTACHMENTS];
     uint32_t pass_sample_count;
     uint32_t pass_depth_format;
     uint32_t committed;
@@ -2525,6 +2527,9 @@ vg_metal_status vg_metal_pipeline_create(
         result->pipeline = pipeline;
         result->depth_stencil = depth_stencil;
         result->color_count = color_format_count;
+        for (uint32_t index = 0; index < color_format_count; index += 1) {
+            result->color_formats[index] = copied_colors[index];
+        }
         result->depth_format = depth_format;
         result->sample_count = sample_count;
         if (options != NULL &&
@@ -3095,6 +3100,9 @@ vg_metal_status vg_metal_command_buffer_create(vg_metal_queue queue_handle,
         result->pipeline = NULL;
         result->in_pass = 0;
         result->pass_color_count = 0;
+        for (uint32_t index = 0; index < VG_METAL_MAX_COLOR_ATTACHMENTS; index += 1) {
+            result->pass_color_formats[index] = 0;
+        }
         result->pass_sample_count = 0;
         result->pass_depth_format = 0;
         result->committed = 0;
@@ -3222,6 +3230,9 @@ vg_metal_status vg_metal_command_buffer_begin_render_pass(
         command->pipeline = NULL;
         command->in_pass = 1;
         command->pass_color_count = pass->color_count;
+        for (uint32_t index = 0; index < pass->color_count; index += 1) {
+            command->pass_color_formats[index] = pass->colors[index].texture->format;
+        }
         command->pass_sample_count = vg_render_pass_sample_count(pass);
         command->pass_depth_format = pass->depth_set != 0 ? pass->depth->format : 0;
         /* Render pass wrappers are not ObjC objects. The pass must outlive the
@@ -3250,6 +3261,9 @@ vg_metal_status vg_metal_command_buffer_end_render_pass(
     command->pipeline = NULL;
     command->in_pass = 0;
     command->pass_color_count = 0;
+    for (uint32_t index = 0; index < VG_METAL_MAX_COLOR_ATTACHMENTS; index += 1) {
+        command->pass_color_formats[index] = 0;
+    }
     command->pass_sample_count = 0;
     command->pass_depth_format = 0;
     return vg_succeed();
@@ -3593,9 +3607,18 @@ vg_metal_status vg_metal_command_buffer_set_pipeline(
                        "pipeline sample count %u does not match the pass sample count %u",
                        pipeline->sample_count, command->pass_sample_count);
     }
-    if ((pipeline->depth_format != 0) != (command->pass_depth_format != 0)) {
+    if (pipeline->depth_format != command->pass_depth_format) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
-                       "pipeline depth attachment does not match the render pass");
+                       "pipeline depth format %u does not match the pass format %u",
+                       pipeline->depth_format, command->pass_depth_format);
+    }
+    for (uint32_t index = 0; index < pipeline->color_count; index += 1) {
+        if (pipeline->color_formats[index] != command->pass_color_formats[index]) {
+            return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
+                           "pipeline color format %u at %u does not match the pass format %u",
+                           pipeline->color_formats[index], index,
+                           command->pass_color_formats[index]);
+        }
     }
     @autoreleasepool {
         [command->encoder setRenderPipelineState:pipeline->pipeline];

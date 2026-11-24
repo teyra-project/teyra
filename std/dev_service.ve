@@ -1,0 +1,1049 @@
+// Developer-service supervision model.
+//
+// The supervisor is an explicit control-plane state machine, not a process
+// launcher and not a second service runtime. Process start/stop, the clock and
+// readiness probes are injected; `tick` performs bounded work in the caller's
+// event loop, so this module creates no hidden thread and owns no timer.
+// Readiness thresholds and probe backoff reuse std/service/discovery/health;
+// restart delays reuse std/resilience.BackoffPolicy.
+import {
+    BackoffPolicy
+}
+from "std/resilience";
+import {
+    HealthKey, HealthMonitor, HealthPolicy, HealthProbe, HealthRecord, HealthState, healthKey, healthMonitor, validateHealthPolicy
+}
+from "std/service/discovery/health";
+import {
+    ServiceEndpoint, ServiceRegistration
+}
+from "std/service/discovery";
+import {
+    ServiceTarget
+}
+from "std/service/runtime";
+import {
+    clone
+}
+from "std/memory";
+import {
+    codeUnitAt, slice, toString
+}
+from "std/text";
+const _MAX_SERVICES: int = 256;
+const _MAX_LOG_ENTRIES: int = 65536;
+const _MAX_LOG_UNITS: int = 1048576;
+const _MAX_RESTARTS: int = 4096;
+const _MAX_STARTUP_MS: i64 = 300000;
+const _MAX_STOP_MS: i64 = 60000;
+const _MAX_ARGUMENTS: int = 256;
+const _MAX_ENVIRONMENT: int = 128;
+const _HEALTH_HORIZON_MS: i64 = 315360000000;
+const _MAX_I64: i64 = 9223372036768375807;
+export enum DevServiceErrorKind {
+    InvalidSpec, InvalidLimit, DuplicateService, UnknownService, Capacity, InvalidState, ClockRegression, StartFailed, StopFailed, ProbeFailed, LogTooLarge, Closed
+}
+export struct DevServiceError {
+    kind: DevServiceErrorKind;
+    service: string;
+    message: string;
+}
+fn _error(kind: DevServiceErrorKind, service:&string, message:&string): DevServiceError => new DevServiceError {
+    kind: kind, service: clone(service), message: clone(message)
+};
+fn _limit(service:&string, message:&string): DevServiceError => _error(DevServiceErrorKind.InvalidLimit, service, message);
+fn _bounded(value:&string): string {
+    if value.length>4096 {
+        return slice(value, 0, 4096);
+    }
+    return clone(value);
+}
+fn _unit(text:&string, index: int): int => match codeUnitAt(text, index) {
+    Ok(value) => {
+        return value;
+    }, Err(_) => {
+        return - 1;
+    }
+};
+fn _name(value:&string): bool {
+    if value.length == 0 || value.length>128 {
+        return false;
+    }
+    let index = 0;
+    while index<value.length {
+        const unit = _unit(value, index);
+        if !(unit>=65 && unit <= 90 || unit>=97 && unit <= 122 || unit>=48 && unit <= 57 || unit == 95 || unit == 45 || unit == 46) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _text(value:&string, maximum: int): bool => value.length>0 && value.length <= maximum &&!value.includes("\0");
+fn _environment(value:&string): bool {
+    if !_text(value, 4096) {
+        return false;
+    }
+    const separator = value.indexOf("=", 0);
+    if separator<1 {
+        return false;
+    }
+    let index = 0;
+    while index<separator {
+        const unit = _unit(value, index);
+        if !(unit>=65 && unit <= 90 || unit>=97 && unit <= 122 || unit>=48 && unit <= 57 || unit == 95) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+export enum DevLogLevel {
+    Debug, Info, Warn, Error
+}
+export struct DevLogEntry {
+    sequence: u64;
+    atMs: i64;
+    level: DevLogLevel;
+    text: string;
+}
+export struct DevLogAppend {
+    sequence: u64;
+    dropped: u64;
+    entries: int;
+    units: int;
+}
+export struct DevLogRing {
+    private _entries: DevLogEntry[];
+    private _units: int;
+    private _dropped: u64;
+    private _next: u64;
+    private _maxEntries: int;
+    private _maxUnits: int;
+}
+export fn makeDevLogRing(maxEntries: int, maxUnits: int): Result<DevLogRing, DevServiceError>{
+    if maxEntries<1 || maxEntries>_MAX_LOG_ENTRIES {
+        return Err(_limit("", "log entry limit must be in 1..65536"));
+    }
+    if maxUnits<1 || maxUnits>_MAX_LOG_UNITS {
+        return Err(_limit("", "log unit limit must be in 1..1048576"));
+    }
+    return Ok(new DevLogRing {
+        _entries: [], _units: 0, _dropped: u64(0), _next: u64(1), _maxEntries: maxEntries, _maxUnits: maxUnits
+    });
+}
+fn _logText(value:&string): bool {
+    return value.length <= _MAX_LOG_UNITS &&!value.includes("\0");
+}
+export fn DevLogRing.append(self:&mut Self, atMs: i64, level: DevLogLevel, text:&string): Result<DevLogAppend, DevServiceError>{
+    if atMs<0 || atMs>_MAX_I64 {
+        return Err(_error(DevServiceErrorKind.InvalidState, "", "log time is outside its bound"));
+    }
+    if !_logText(text) || text.length>self._maxUnits {
+        return Err(_error(DevServiceErrorKind.LogTooLarge, "", "log entry exceeds the ring capacity"));
+    }
+    if self._next == u64(18446744073709551615) {
+        return Err(_limit("", "log sequence space is exhausted"));
+    }
+    while self._entries.length>=self._maxEntries || self._units + text.length>self._maxUnits {
+        const removedUnits = self._entries[0].text.length;
+        self._entries.splice(0, 1);
+        self._units -= removedUnits;
+        self._dropped += u64(1);
+    }
+    const sequence = self._next;
+    self._next += u64(1);
+    self._entries.push(new DevLogEntry {
+        sequence: sequence, atMs: atMs, level: level, text: clone(text)
+    });
+    self._units += text.length;
+    return Ok(new DevLogAppend {
+        sequence: sequence, dropped: self._dropped, entries: self._entries.length, units: self._units
+    });
+}
+// The newest limit entries in chronological order; a nonpositive limit returns
+// an empty snapshot.
+export fn DevLogRing.entries(self:&Self, limit: int): DevLogEntry[] {
+    let result: DevLogEntry[] = [];
+    if limit <= 0 {
+        return result;
+    }
+    let start = self._entries.length - limit;
+    if start<0 {
+        start = 0;
+    }
+    while start<self._entries.length {
+        result.push(clone(self._entries[start]));
+        start += 1;
+    }
+    return result;
+}
+export fn DevLogRing.count(self:&Self): int => self._entries.length;
+export fn DevLogRing.units(self:&Self): int => self._units;
+export fn DevLogRing.dropped(self:&Self): u64 => self._dropped;
+export fn DevLogRing.capacity(self:&Self): int => self._maxEntries;
+export fn DevLogRing.clear(self:&mut Self): int {
+    const removed = self._entries.length;
+    self._entries = [];
+    self._units = 0;
+    return removed;
+}
+export enum DevServiceReadiness {
+    Immediate, Probe
+}
+export enum DevServiceRestart {
+    Never, OnFailure, Always
+}
+export enum DevServiceState {
+    Stopped, Starting, Ready, Degraded, Backoff, Failed, Closed
+}
+export struct DevServiceSpec {
+    name: string;
+    program: string;
+    arguments: string[];
+    directory: string;
+    environment: string[];
+    readiness: DevServiceReadiness;
+    restart: DevServiceRestart;
+    maxRestarts: int;
+    backoff: BackoffPolicy;
+    health: HealthPolicy;
+    startupGraceMs: i64;
+    stopGraceMs: i64;
+}
+fn _specError(service:&string, message:&string): DevServiceError => _error(DevServiceErrorKind.InvalidSpec, service, message);
+fn _validateSpec(value:&DevServiceSpec, limits:&DevServiceLimits): Result<null, DevServiceError>{
+    if !_name(&value.name) {
+        return Err(_specError(&value.name, "service name must be a bounded ASCII identifier"));
+    }
+    if !_text(&value.program, 4096) {
+        return Err(_specError(&value.name, "service program is empty, overlong or contains NUL"));
+    }
+    if !_text(&value.directory, 4096) {
+        return Err(_specError(&value.name, "service directory is empty, overlong or contains NUL"));
+    }
+    if value.arguments.length>_MAX_ARGUMENTS {
+        return Err(_limit(&value.name, "service argument count exceeds 256"));
+    }
+    let index = 0;
+    while index<value.arguments.length {
+        if !_text(&value.arguments[index], 4096) || value.arguments[index].includes("\0") {
+            return Err(_specError(&value.name, "service argument is empty, overlong or contains NUL"));
+        }
+        index += 1;
+    }
+    if value.environment.length>_MAX_ENVIRONMENT {
+        return Err(_limit(&value.name, "service environment count exceeds 128"));
+    }
+    index = 0;
+    while index<value.environment.length {
+        if !_environment(&value.environment[index]) {
+            return Err(_specError(&value.name, "service environment entry must be KEY=VALUE"));
+        }
+        index += 1;
+    }
+    if value.maxRestarts<0 || value.maxRestarts>limits.maxRestarts {
+        return Err(_limit(&value.name, "service restart budget is outside its limit"));
+    }
+    if value.startupGraceMs<0 || value.startupGraceMs>_MAX_STARTUP_MS {
+        return Err(_limit(&value.name, "service startup grace must be in 0..300000 ms"));
+    }
+    if value.stopGraceMs<0 || value.stopGraceMs>_MAX_STOP_MS {
+        return Err(_limit(&value.name, "service stop grace must be in 0..60000 ms"));
+    }
+    match validateHealthPolicy(&value.health) {
+        Ok(_) => {}, Err(message) => {
+            return Err(_specError(&value.name, message));
+        }
+    }
+    match BackoffPolicy.make(value.backoff.baseDelayMs, value.backoff.maxDelayMs, value.backoff.multiplier, value.backoff.jitterPercent, value.backoff.seed) {
+        Ok(_) => {}, Err(_) => {
+            return Err(_specError(&value.name, "service backoff policy is invalid"));
+        }
+    }
+    return Ok(null);
+}
+export struct DevServiceLimits {
+    maxServices: int = 64;
+    maxLogEntries: int = 1024;
+    maxLogUnits: int = 262144;
+    maxRestarts: int = 1024;
+}
+export fn defaultDevServiceLimits(): DevServiceLimits => new DevServiceLimits {};
+export fn validateDevServiceLimits(value:&DevServiceLimits): Result<null, DevServiceError>{
+    if value.maxServices<1 || value.maxServices>_MAX_SERVICES {
+        return Err(_limit("", "service limit must be in 1..256"));
+    }
+    if value.maxLogEntries<1 || value.maxLogEntries>_MAX_LOG_ENTRIES {
+        return Err(_limit("", "log entry limit must be in 1..65536"));
+    }
+    if value.maxLogUnits<1 || value.maxLogUnits>_MAX_LOG_UNITS {
+        return Err(_limit("", "log unit limit must be in 1..1048576"));
+    }
+    if value.maxRestarts<0 || value.maxRestarts>_MAX_RESTARTS {
+        return Err(_limit("", "restart limit must be in 0..4096"));
+    }
+    return Ok(null);
+}
+export interface DevServiceProcessHost {
+    start(self:&mut Self, spec:&DevServiceSpec, attempt: int): Result<u64, DevServiceError>;
+    stop(self:&mut Self, handle: u64, graceMs: i64): Result<null, DevServiceError>;
+}
+export interface DevServiceClock {
+    nowMs(self:&mut Self): i64;
+}
+export struct DevServiceProbeResult {
+    ready: bool;
+    detail: string;
+}
+export interface DevServiceProbeTransport {
+    probe(self:&mut Self, spec:&DevServiceSpec, probe:&HealthProbe): Result<DevServiceProbeResult, DevServiceError>;
+}
+struct _Child {
+    spec: DevServiceSpec;
+    state: DevServiceState;
+    handle: u64;
+    attempts: int;
+    starts: int;
+    stops: int;
+    exits: int;
+    restarts: int;
+    nextRestartMs: i64;
+    startupDeadlineMs: i64;
+    lastError: string | null;
+    logs: DevLogRing;
+    health: HealthMonitor;
+    key: HealthKey | null;
+    tracked: bool;
+}
+struct _State {
+    children: _Child[];
+    closed: bool;
+    lastNow: i64;
+    nextRevision: u64;
+}
+export struct DevServiceStatus {
+    name: string;
+    state: DevServiceState;
+    handle: u64;
+    attempts: int;
+    starts: int;
+    stops: int;
+    exits: int;
+    restarts: int;
+    nextRestartMs: i64 | null;
+    startupDeadlineMs: i64 | null;
+    ready: bool;
+    health: HealthState;
+    lastError: string | null;
+    logs: int;
+    droppedLogs: u64;
+}
+export struct DevServiceStartReport {
+    started: int;
+    failed: int;
+    ready: int;
+    pending: int;
+}
+export struct DevServiceTickReport {
+    started: int;
+    probes: int;
+    restarts: int;
+    failed: int;
+    ready: int;
+    pending: int;
+}
+export struct DevServiceSupervisor {
+    private _state: _State;
+    private _clock: dyn DevServiceClock;
+    private _process: dyn DevServiceProcessHost;
+    private _transport: dyn DevServiceProbeTransport;
+    private _limits: DevServiceLimits;
+}
+fn _childIndex(state:&_State, name:&string): int {
+    let index = 0;
+    while index<state.children.length {
+        if state.children[index].spec.name == name {
+            return index;
+        }
+        index += 1;
+    }
+    return - 1;
+}
+fn _endpoint(spec:&DevServiceSpec, revision: u64, now: i64): ServiceEndpoint => new ServiceEndpoint {
+    registration: new ServiceRegistration {
+        tenant: "dev", service: clone(spec.name), version: 1, instance: "service", target: ServiceTarget.NamedPipe("dev-service"), expiresAt: now + _HEALTH_HORIZON_MS
+    }, revision: revision
+};
+export fn makeDevServiceSupervisor(clock: dyn DevServiceClock, process: dyn DevServiceProcessHost, transport: dyn DevServiceProbeTransport, limits:&DevServiceLimits): Result<DevServiceSupervisor, DevServiceError>{
+    validateDevServiceLimits(limits)?;
+    return Ok(new DevServiceSupervisor {
+        _state: new _State {
+            children: [], closed: false, lastNow: - 1, nextRevision: u64(1)
+        }, _clock: clock, _process: process, _transport: transport, _limits: clone(limits)
+    });
+}
+fn DevServiceSupervisor._now(self:&mut Self): Result<i64, DevServiceError>{
+    const now = self._clock.nowMs();
+    if now<0 || now>_MAX_I64 - _HEALTH_HORIZON_MS {
+        return Err(_error(DevServiceErrorKind.ClockRegression, "", "clock is outside the supported range"));
+    }
+    if self._state.lastNow>=0 && now<self._state.lastNow {
+        return Err(_error(DevServiceErrorKind.ClockRegression, "", "clock moved backwards"));
+    }
+    self._state.lastNow = now;
+    return Ok(now);
+}
+fn _setError(child:&mut _Child, message:&string) {
+    child.lastError = _bounded(message);
+}
+export fn DevServiceSupervisor.add(self:&mut Self, spec:&DevServiceSpec): Result<null, DevServiceError>{
+    if self._state.closed {
+        return Err(_error(DevServiceErrorKind.Closed, spec.name, "supervisor is closed"));
+    }
+    _validateSpec(spec,&self._limits)?;
+    if _childIndex(&self._state,&spec.name)>=0 {
+        return Err(_error(DevServiceErrorKind.DuplicateService, spec.name, "service name is already registered"));
+    }
+    if self._state.children.length>=self._limits.maxServices {
+        return Err(_error(DevServiceErrorKind.Capacity, spec.name, "service capacity is exhausted"));
+    }
+    const logs = match makeDevLogRing(self._limits.maxLogEntries, self._limits.maxLogUnits) {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(error);
+        }
+    };
+    const health = match healthMonitor(1) {
+        Ok(value) => {
+            value
+        }, Err(message) => {
+            return Err(_error(DevServiceErrorKind.InvalidSpec, spec.name, message));
+        }
+    };
+    const key = new HealthKey {
+        tenant: "dev", service: clone(spec.name), version: 1, instance: "service"
+    };
+    self._state.children.push(new _Child {
+        spec: clone(spec), state: DevServiceState.Stopped, handle: u64(0), attempts: 0, starts: 0, stops: 0, exits: 0, restarts: 0, nextRestartMs: 0, startupDeadlineMs: 0, lastError: null, logs: logs, health: health, key: key, tracked: false
+    });
+    return Ok(null);
+}
+fn _untrack(child:&mut _Child) {
+    if !child.tracked {
+        return;
+    }
+    match clone(child.key) {
+        key: HealthKey => {
+            const monitor = clone(child.health);
+            match monitor.untrack(&key) {
+                Ok(_) => {}, Err(_) => {}
+            }
+        }, null => {}
+    }
+    child.tracked = false;
+}
+fn _schedule(child:&mut _Child, now: i64, reason:&string): bool {
+    if child.spec.restart == DevServiceRestart.Never || child.restarts>=child.spec.maxRestarts {
+        child.state = DevServiceState.Failed;
+        child.nextRestartMs = 0;
+        _setError(child, reason);
+        return false;
+    }
+    child.restarts += 1;
+    const delay = child.spec.backoff.delayMs(child.restarts);
+    child.state = DevServiceState.Backoff;
+    let next = now;
+    if delay>0 {
+        const amount = i64(delay);
+        if now>_MAX_I64 - amount {
+            next = _MAX_I64;
+        } else {
+            next = now + amount;
+        }
+    }
+    child.nextRestartMs = next;
+    _setError(child, reason);
+    return true;
+}
+fn DevServiceSupervisor._stopHandle(self:&mut Self, index: int, reason:&string) -> Result<bool, DevServiceError>{
+    const spec = clone(self._state.children[index].spec);
+    const handle = self._state.children[index].handle;
+    if handle != u64(0) {
+        match self._process.stop(handle, spec.stopGraceMs) {
+            Ok(_) => {}, Err(error) => {
+                const child =&mut self._state.children[index];
+                child.state = DevServiceState.Failed;
+                child.handle = u64(0);
+                child.nextRestartMs = 0;
+                _untrack(child);
+                _setError(child, "stop failed: " + _bounded(error.message));
+                return Ok(false);
+            }
+        }
+        const child =&mut self._state.children[index];
+        child.handle = u64(0);
+        child.stops += 1;
+    }
+    return Ok(true);
+}
+fn DevServiceSupervisor._fail(self:&mut Self, index: int, now: i64, reason:&string) -> Result<bool, DevServiceError>{
+    (self._stopHandle(index, reason))?;
+    const child =&mut self._state.children[index];
+    if child.state == DevServiceState.Failed {
+        _untrack(child);
+        return Ok(false);
+    }
+    _untrack(child);
+    return Ok(_schedule(child, now, reason));
+}
+fn DevServiceSupervisor._launch(self:&mut Self, index: int, now: i64) -> Result<DevServiceState, DevServiceError>{
+    const spec = clone(self._state.children[index].spec);
+    const attempt = self._state.children[index].attempts + 1;
+    match self._process.start(&spec, attempt) {
+        Ok(handle) => {
+            if handle == u64(0) {
+                const failed =&mut self._state.children[index];
+                failed.attempts = attempt;
+                _setError(failed, "process host returned a zero handle");
+                const scheduled = _schedule(failed, now, "process host returned a zero handle");
+                if scheduled {
+                    return Ok(DevServiceState.Backoff);
+                }
+                return Ok(DevServiceState.Failed);
+            }
+            const child =&mut self._state.children[index];
+            child.attempts = attempt;
+            child.starts += 1;
+            child.handle = handle;
+            child.nextRestartMs = 0;
+            child.lastError = null;
+            if spec.readiness == DevServiceReadiness.Immediate {
+                child.state = DevServiceState.Ready;
+                child.startupDeadlineMs = 0;
+                return Ok(DevServiceState.Ready);
+            }
+            child.state = DevServiceState.Starting;
+            let deadline = now + spec.startupGraceMs;
+            if now>_MAX_I64 - spec.startupGraceMs {
+                deadline = _MAX_I64;
+            }
+            child.startupDeadlineMs = deadline;
+            let revision = self._state.nextRevision;
+            if revision == u64(18446744073709551615) {
+                match self._process.stop(handle, spec.stopGraceMs) {
+                    Ok(_) => {
+                        const after =&mut self._state.children[index];
+                        after.stops += 1;
+                    }, Err(_) => {}
+                }
+                const after =&mut self._state.children[index];
+                after.state = DevServiceState.Failed;
+                after.handle = u64(0);
+                return Err(_limit(&spec.name, "health revision space is exhausted"));
+            }
+            self._state.nextRevision = revision + u64(1);
+            const endpoint = _endpoint(&spec, revision, now);
+            const monitor = clone(child.health);
+            match monitor.track(&endpoint, now) {
+                Ok(_) => {
+                    child.tracked = true;
+                    child.key = healthKey(&endpoint);
+                    return Ok(DevServiceState.Starting);
+                }, Err(message) => {
+                    match self._process.stop(handle, spec.stopGraceMs) {
+                        Ok(_) => {}, Err(_) => {}
+                    }
+                    const after =&mut self._state.children[index];
+                    after.state = DevServiceState.Failed;
+                    after.handle = u64(0);
+                    after.stops += 1;
+                    _setError(after, message);
+                    return Ok(DevServiceState.Failed);
+                }
+            }
+        }, Err(error) => {
+            const child =&mut self._state.children[index];
+            child.attempts = attempt;
+            _setError(child, _bounded(error.message));
+            const scheduled = _schedule(child, now, error.message);
+            if scheduled {
+                return Ok(DevServiceState.Backoff);
+            }
+            return Ok(DevServiceState.Failed);
+        }
+    }
+}
+fn DevServiceSupervisor._restartDue(self:&mut Self, index: int, now: i64) -> Result<DevServiceState, DevServiceError>{
+    const state = match self._launch(index, now) {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(error);
+        }
+    };
+    return Ok(state);
+}
+fn _stateOpen(state: DevServiceState): bool => state == DevServiceState.Stopped || state == DevServiceState.Starting || state == DevServiceState.Ready || state == DevServiceState.Degraded || state == DevServiceState.Backoff || state == DevServiceState.Failed;
+export fn DevServiceSupervisor.size(self:&Self): int => self._state.children.length;
+export fn DevServiceSupervisor.names(self:&Self): string[] {
+    let result: string[] = [];
+    let index = 0;
+    while index<self._state.children.length {
+        result.push(clone(self._state.children[index].spec.name));
+        index += 1;
+    }
+    return result;
+}
+export fn DevServiceSupervisor.stateOf(self:&Self, name:&string): DevServiceState | null {
+    const index = _childIndex(&self._state, name);
+    if index<0 {
+        return null;
+    }
+    return self._state.children[index].state;
+}
+export fn DevServiceSupervisor.ready(self:&Self, name:&string): bool {
+    const index = _childIndex(&self._state, name);
+    return index>=0 && self._state.children[index].state == DevServiceState.Ready;
+}
+export fn DevServiceSupervisor.lastError(self:&Self, name:&string): string | null {
+    const index = _childIndex(&self._state, name);
+    if index<0 {
+        return null;
+    }
+    return clone(self._state.children[index].lastError);
+}
+export fn DevServiceSupervisor.status(self:&Self, name:&string): DevServiceStatus | null {
+    const index = _childIndex(&self._state, name);
+    if index<0 {
+        return null;
+    }
+    const child =&self._state.children[index];
+    let health = HealthState.Unknown;
+    if child.tracked {
+        match clone(child.key) {
+            key: HealthKey => {
+                match child.health.record(&key) {
+                    record: HealthRecord => {
+                        health = record.status;
+                    }, null => {}
+                }
+            }, null => {}
+        }
+    }
+    let nextRestartMs: i64 | null = null;
+    if child.state == DevServiceState.Backoff {
+        nextRestartMs = child.nextRestartMs;
+    }
+    let startupDeadlineMs: i64 | null = null;
+    if child.state == DevServiceState.Starting {
+        startupDeadlineMs = child.startupDeadlineMs;
+    }
+    return new DevServiceStatus {
+        name: clone(child.spec.name), state: child.state, handle: child.handle, attempts: child.attempts, starts: child.starts, stops: child.stops, exits: child.exits, restarts: child.restarts, nextRestartMs: nextRestartMs, startupDeadlineMs: startupDeadlineMs, ready: child.state == DevServiceState.Ready, health: health, lastError: clone(child.lastError), logs: child.logs.count(), droppedLogs: child.logs.dropped()
+    };
+}
+export fn DevServiceSupervisor.nextDeadlineMs(self:&Self): i64 | null {
+    if self._state.closed {
+        return null;
+    }
+    let found: i64 | null = null;
+    let index = 0;
+    while index<self._state.children.length {
+        const child =&self._state.children[index];
+        let candidate: i64 | null = null;
+        if child.state == DevServiceState.Backoff {
+            candidate = child.nextRestartMs;
+        } else if child.state == DevServiceState.Starting || child.state == DevServiceState.Ready || child.state == DevServiceState.Degraded {
+            if child.state == DevServiceState.Starting {
+                candidate = child.startupDeadlineMs;
+            }
+            if child.tracked {
+                match child.health.nextDeadline() {
+                    value: i64 => {
+                        match candidate {
+                            current: i64 => {
+                                if value<current {
+                                    candidate = value;
+                                }
+                            }, null => {
+                                candidate = value;
+                            }
+                        }
+                    }, null => {}
+                }
+            }
+        }
+        match candidate {
+            value: i64 => {
+                match found {
+                    current: i64 => {
+                        if value<current {
+                            found = value;
+                        }
+                    }, null => {
+                        found = value;
+                    }
+                }
+            }, null => {}
+        }
+        index += 1;
+    }
+    return clone(found);
+}
+fn _countReady(state:&_State): int {
+    let count = 0;
+    let index = 0;
+    while index<state.children.length {
+        if state.children[index].state == DevServiceState.Ready {
+            count += 1;
+        }
+        index += 1;
+    }
+    return count;
+}
+fn _countPending(state:&_State): int {
+    let count = 0;
+    let index = 0;
+    while index<state.children.length {
+        if state.children[index].state == DevServiceState.Backoff {
+            count += 1;
+        }
+        index += 1;
+    }
+    return count;
+}
+export fn DevServiceSupervisor.start(self:&mut Self, name:&string): Result<DevServiceState, DevServiceError>{
+    if self._state.closed {
+        return Err(_error(DevServiceErrorKind.Closed, name, "supervisor is closed"));
+    }
+    const index = _childIndex(&self._state, name);
+    if index<0 {
+        return Err(_error(DevServiceErrorKind.UnknownService, name, "service is not registered"));
+    }
+    if self._state.children[index].state != DevServiceState.Stopped {
+        return Err(_error(DevServiceErrorKind.InvalidState, name, "service is not stopped"));
+    }
+    const now = self._now()?;
+    return self._launch(index, now);
+}
+export fn DevServiceSupervisor.startAll(self:&mut Self): Result<DevServiceStartReport, DevServiceError>{
+    if self._state.closed {
+        return Err(_error(DevServiceErrorKind.Closed, "", "supervisor is closed"));
+    }
+    const now = self._now()?;
+    let started = 0;
+    let failed = 0;
+    let index = 0;
+    while index<self._state.children.length {
+        if self._state.children[index].state == DevServiceState.Stopped {
+            const state = self._launch(index, now)?;
+            if state == DevServiceState.Starting || state == DevServiceState.Ready {
+                started += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        index += 1;
+    }
+    return Ok(new DevServiceStartReport {
+        started: started, failed: failed, ready: _countReady(&self._state), pending: _countPending(&self._state)
+    });
+}
+export fn DevServiceSupervisor.stop(self:&mut Self, name:&string): Result<bool, DevServiceError>{
+    if self._state.closed {
+        return Err(_error(DevServiceErrorKind.Closed, name, "supervisor is closed"));
+    }
+    const index = _childIndex(&self._state, name);
+    if index<0 {
+        return Err(_error(DevServiceErrorKind.UnknownService, name, "service is not registered"));
+    }
+    const previous = self._state.children[index].state;
+    if previous == DevServiceState.Stopped {
+        return Ok(false);
+    }
+    if previous == DevServiceState.Failed {
+        const failed =&mut self._state.children[index];
+        failed.state = DevServiceState.Stopped;
+        failed.nextRestartMs = 0;
+        failed.startupDeadlineMs = 0;
+        failed.restarts = 0;
+        failed.lastError = null;
+        return Ok(true);
+    }
+    const now = self._now()?;
+    const stopped = self._stopHandle(index, "stopped by caller")?;
+    if !stopped {
+        return Ok(true);
+    }
+    const child =&mut self._state.children[index];
+    _untrack(child);
+    child.state = DevServiceState.Stopped;
+    child.nextRestartMs = 0;
+    child.startupDeadlineMs = 0;
+    child.restarts = 0;
+    child.lastError = null;
+    return Ok(true);
+}
+export fn DevServiceSupervisor.reportExit(self:&mut Self, name:&string, status: int): Result<bool, DevServiceError>{
+    if self._state.closed {
+        return Err(_error(DevServiceErrorKind.Closed, name, "supervisor is closed"));
+    }
+    const index = _childIndex(&self._state, name);
+    if index<0 {
+        return Err(_error(DevServiceErrorKind.UnknownService, name, "service is not registered"));
+    }
+    const current = self._state.children[index].state;
+    if current != DevServiceState.Starting && current != DevServiceState.Ready && current != DevServiceState.Degraded {
+        return Ok(false);
+    }
+    const now = self._now()?;
+    const child =&mut self._state.children[index];
+    child.exits += 1;
+    child.handle = u64(0);
+    child.startupDeadlineMs = 0;
+    _untrack(child);
+    if status == 0 && child.spec.restart != DevServiceRestart.Always {
+        child.state = DevServiceState.Stopped;
+        child.nextRestartMs = 0;
+        child.restarts = 0;
+        child.lastError = null;
+        return Ok(true);
+    }
+    let reason = "service exited cleanly";
+    if status != 0 {
+        reason = "service exited with status " + toString(status);
+    }
+    _schedule(child, now, reason);
+    return Ok(true);
+}
+struct _ProbeCounts {
+    probes: int;
+    restarts: int;
+    failed: int;
+}
+fn DevServiceSupervisor._probeProcess(self:&mut Self, index: int, now: i64): _ProbeCounts {
+    let counts = new _ProbeCounts {
+        probes: 0, restarts: 0, failed: 0
+    };
+    if !self._state.children[index].tracked {
+        return counts;
+    }
+    const monitor = clone(self._state.children[index].health);
+    const policy = clone(self._state.children[index].spec.health);
+    const spec = clone(self._state.children[index].spec);
+    const probes = match monitor.begin(now,&policy) {
+        Ok(value) => {
+            value
+        }, Err(message) => {
+            const failed =&mut self._state.children[index];
+            _setError(failed, message);
+            return counts;
+        }
+    };
+    let probeIndex = 0;
+    while probeIndex<probes.length {
+        const probe =&probes[probeIndex];
+        let ready = false;
+        let detail = "";
+        match self._transport.probe(&spec, probe) {
+            Ok(result) => {
+                ready = result.ready;
+                detail = result.detail;
+            }, Err(error) => {
+                detail = _bounded(error.message);
+            }
+        }
+        counts.probes += 1;
+        const completed = match monitor.complete(probe, ready, now,&policy) {
+            Ok(value) => {
+                value
+            }, Err(message) => {
+                const failed =&mut self._state.children[index];
+                _setError(failed, message);
+                return counts;
+            }
+        };
+        const key = match clone(self._state.children[index].key) {
+            value: HealthKey => {
+                value
+            }, null => {
+                return counts;
+            }
+        };
+        if completed == HealthState.Healthy {
+            if self._state.children[index].state == DevServiceState.Starting || self._state.children[index].state == DevServiceState.Degraded {
+                self._state.children[index].state = DevServiceState.Ready;
+                self._state.children[index].startupDeadlineMs = 0;
+                self._state.children[index].lastError = null;
+            }
+        } else if completed == HealthState.Suspended {
+            if self._state.children[index].state == DevServiceState.Starting || self._state.children[index].state == DevServiceState.Ready {
+                self._state.children[index].state = DevServiceState.Degraded;
+            }
+            if detail.length>0 {
+                const degraded =&mut self._state.children[index];
+                _setError(degraded, detail);
+            }
+        } else if completed == HealthState.Unhealthy || completed == HealthState.Expired {
+            let reason = "readiness probe failed";
+            if detail.length>0 {
+                reason = detail;
+            }
+            const scheduled = match self._fail(index, now, reason) {
+                Ok(value) => {
+                    value
+                }, Err(error) => {
+                    counts.failed += 1;
+                    const stopped =&mut self._state.children[index];
+                    _setError(stopped, error.message);
+                    return counts;
+                }
+            };
+            if scheduled {
+                counts.restarts += 1;
+            } else {
+                counts.failed += 1;
+            }
+            return counts;
+        }
+        probeIndex += 1;
+    }
+    return counts;
+}
+fn DevServiceSupervisor._startupDeadlines(self:&mut Self, now: i64): _ProbeCounts {
+    let counts = new _ProbeCounts {
+        probes: 0, restarts: 0, failed: 0
+    };
+    let index = 0;
+    while index<self._state.children.length {
+        if (self._state.children[index].state == DevServiceState.Starting || self._state.children[index].state == DevServiceState.Degraded) && self._state.children[index].startupDeadlineMs <= now {
+            const scheduled = match self._fail(index, now, "readiness deadline exceeded") {
+                Ok(value) => {
+                    value
+                }, Err(_) => {
+                    false
+                }
+            };
+            if scheduled {
+                counts.restarts += 1;
+            } else {
+                counts.failed += 1;
+            }
+        }
+        index += 1;
+    }
+    return counts;
+}
+export fn DevServiceSupervisor.tick(self:&mut Self): Result<DevServiceTickReport, DevServiceError>{
+    if self._state.closed {
+        return Err(_error(DevServiceErrorKind.Closed, "", "supervisor is closed"));
+    }
+    const now = self._now()?;
+    let report = new DevServiceTickReport {
+        started: 0, probes: 0, restarts: 0, failed: 0, ready: 0, pending: 0
+    };
+    let index = 0;
+    while index<self._state.children.length {
+        if self._state.children[index].state == DevServiceState.Backoff && self._state.children[index].nextRestartMs <= now {
+            const state = match self._launch(index, now) {
+                Ok(value) => {
+                    value
+                }, Err(error) => {
+                    report.failed += 1;
+                    index += 1;
+                    continue;
+                }
+            };
+            if state == DevServiceState.Starting || state == DevServiceState.Ready {
+                report.started += 1;
+            } else if state == DevServiceState.Backoff {
+                report.restarts += 1;
+            } else {
+                report.failed += 1;
+            }
+        }
+        index += 1;
+    }
+    index = 0;
+    while index<self._state.children.length {
+        if self._state.children[index].tracked {
+            const counts = self._probeProcess(index, now);
+            report.probes += counts.probes;
+            report.restarts += counts.restarts;
+            report.failed += counts.failed;
+        }
+        index += 1;
+    }
+    const deadlines = self._startupDeadlines(now);
+    report.restarts += deadlines.restarts;
+    report.failed += deadlines.failed;
+    report.ready = _countReady(&self._state);
+    report.pending = _countPending(&self._state);
+    return Ok(report);
+}
+export fn DevServiceSupervisor.shutdown(self:&mut Self): Result<int, DevServiceError>{
+    if self._state.closed {
+        return Ok(0);
+    }
+    const now = self._now()?;
+    let stopped = 0;
+    let index = 0;
+    let failure: DevServiceError | null = null;
+    while index<self._state.children.length {
+        const state = self._state.children[index].state;
+        if state == DevServiceState.Starting || state == DevServiceState.Ready || state == DevServiceState.Degraded {
+            const result = self._stopHandle(index, "supervisor shutdown");
+            match result {
+                Ok(value) => {
+                    if value {
+                        stopped += 1;
+                    }
+                }, Err(error) => {
+                    if failure == null {
+                        failure = clone(error);
+                    }
+                }
+            }
+        }
+        const child =&mut self._state.children[index];
+        _untrack(child);
+        child.state = DevServiceState.Closed;
+        child.nextRestartMs = 0;
+        child.startupDeadlineMs = 0;
+        index += 1;
+    }
+    self._state.closed = true;
+    match failure {
+        value: DevServiceError => {
+            return Err(value);
+        }, null => {}
+    }
+    return Ok(stopped);
+}
+export fn DevServiceSupervisor.log(self:&mut Self, name:&string, level: DevLogLevel, text:&string): Result<DevLogAppend, DevServiceError>{
+    if self._state.closed {
+        return Err(_error(DevServiceErrorKind.Closed, name, "supervisor is closed"));
+    }
+    const index = _childIndex(&self._state, name);
+    if index<0 {
+        return Err(_error(DevServiceErrorKind.UnknownService, name, "service is not registered"));
+    }
+    const now = self._now()?;
+    return self._state.children[index].logs.append(now, level, text);
+}
+export fn DevServiceSupervisor.logs(self:&Self, name:&string, limit: int): Result<DevLogEntry[], DevServiceError>{
+    const index = _childIndex(&self._state, name);
+    if index<0 {
+        return Err(_error(DevServiceErrorKind.UnknownService, name, "service is not registered"));
+    }
+    return Ok(self._state.children[index].logs.entries(limit));
+}
+export fn DevServiceSupervisor.clearLogs(self:&mut Self, name:&string): Result<int, DevServiceError>{
+    const index = _childIndex(&self._state, name);
+    if index<0 {
+        return Err(_error(DevServiceErrorKind.UnknownService, name, "service is not registered"));
+    }
+    return Ok(self._state.children[index].logs.clear());
+}

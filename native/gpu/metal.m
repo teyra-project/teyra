@@ -2431,6 +2431,18 @@ vg_metal_status vg_metal_pipeline_create(
             return vg_fail(VG_METAL_ERROR_PIPELINE_INVALID,
                            "fragment function '%s' was not found", fragment_name);
         }
+        if (vertex.functionType != MTLFunctionTypeVertex) {
+            [fragment release];
+            [vertex release];
+            return vg_fail(VG_METAL_ERROR_PIPELINE_INVALID,
+                           "function '%s' is not a vertex function", vertex_name);
+        }
+        if (fragment.functionType != MTLFunctionTypeFragment) {
+            [fragment release];
+            [vertex release];
+            return vg_fail(VG_METAL_ERROR_PIPELINE_INVALID,
+                           "function '%s' is not a fragment function", fragment_name);
+        }
         MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
         descriptor.vertexFunction = vertex;
         descriptor.fragmentFunction = fragment;
@@ -2650,6 +2662,11 @@ vg_metal_status vg_metal_compute_pipeline_create(
         if (metal_function == nil) {
             return vg_fail(VG_METAL_ERROR_PIPELINE_INVALID,
                            "compute function '%s' was not found", function_name);
+        }
+        if (metal_function.functionType != MTLFunctionTypeKernel) {
+            [metal_function release];
+            return vg_fail(VG_METAL_ERROR_PIPELINE_INVALID,
+                           "function '%s' is not a compute kernel", function_name);
         }
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline =

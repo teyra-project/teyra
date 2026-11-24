@@ -285,6 +285,13 @@ static int test_pipeline_failure(vg_metal_device device) {
     CHECK(pipeline == NULL);
     CHECK(vg_metal_last_error_length() != 0);
 
+    CHECK_STATUS(vg_metal_pipeline_create(
+                     device, library, "triangle_vertex", 15, "triangle_vertex", 15,
+                     NULL, 0, NULL, 0, &color_format, 1, 0, 1, NULL, NULL, 0,
+                     &pipeline),
+                 VG_METAL_ERROR_PIPELINE_INVALID);
+    CHECK(pipeline == NULL);
+
     attributes[0].location = 0;
     attributes[0].format = VG_METAL_VERTEX_FORMAT_FLOAT2;
     attributes[0].offset = 0;
@@ -525,6 +532,9 @@ static const char *const kComputeSource =
     "kernel void add_one(device uint *values [[buffer(0)]],\n"
     "        uint gid [[thread_position_in_grid]]) {\n"
     "    if (gid < 16) { values[gid] += 1; }\n"
+    "}\n"
+    "vertex float4 compute_vertex(uint vid [[vertex_id]]) {\n"
+    "    return float4(0.0, 0.0, 0.0, 1.0);\n"
     "}\n";
 
 static int test_compute(vg_metal_device device, vg_metal_queue queue) {
@@ -546,6 +556,10 @@ static int test_compute(vg_metal_device device, vg_metal_queue queue) {
           vg_metal_compute_pipeline_thread_execution_width(pipeline));
     CHECK_STATUS(vg_metal_compute_pipeline_create(
                      device, library, "missing_kernel", 14, NULL, 0, &missing),
+                 VG_METAL_ERROR_PIPELINE_INVALID);
+    CHECK(missing == NULL);
+    CHECK_STATUS(vg_metal_compute_pipeline_create(
+                     device, library, "compute_vertex", 14, NULL, 0, &missing),
                  VG_METAL_ERROR_PIPELINE_INVALID);
     CHECK(missing == NULL);
 

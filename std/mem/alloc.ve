@@ -1,0 +1,293 @@
+// Bounded, type-erased allocation over a caller-owned byte region.
+//
+// This module is the hosted half of the canonical allocator surface. It does
+// not expose an ambient allocator: `FixedAllocator.open` consumes an explicit
+// `AllocatorCapability`, and every block records the domain that issued it.
+// Allocation is bounded by `AllocatorLimits`; failure is a typed `AllocError`
+// and never aborts.
+//
+// The implementation uses a `u8[]` region and a bump cursor. `release` retires
+// a handle and returns its slot to the block table, but the byte region is not
+// compacted or reclaimed: use `std/mem/arena` for deterministic bulk reset and
+// reuse. The kernel/embedded `Allocation`/`PageAllocator` builtins remain the
+// freestanding implementation; `std` (and therefore this module) is rejected by
+// the kernel and embedded profiles.
+//
+// `Block` is deliberately type-erased: it carries an offset, a size and an
+// alignment, not a `T` and not an address. Typed storage belongs to the caller
+// (or to `std/mem/checked` for byte views). A release is not linear in the type
+// system; a stale or copied block is rejected at runtime by generation.
+import { share, read, write, writeWith } from "std/memory";
+
+export const MAX_ALLOCATOR_BYTES: int = 16777216;
+export const MAX_ALLOCATOR_BLOCKS: int = 65536;
+export const MAX_ALLOCATOR_ALIGN: int = 4096;
+
+export enum AllocErrorKind {
+    InvalidCapacity,
+    InvalidSize,
+    InvalidAlignment,
+    InvalidLimit,
+    CapacityExceeded,
+    BlockLimit,
+    OutOfBounds,
+    StaleBlock,
+    ForeignDomain,
+    NotInitialized,
+}
+
+// Stable rule ids and numeric limits only. No field contains user data.
+export struct AllocError {
+    kind: AllocErrorKind;
+    rule: string;
+    limit: int;
+    requested: int;
+}
+
+fn _error(kind: AllocErrorKind, rule: &string, limit: int, requested: int): AllocError =>
+    new AllocError { kind: kind, rule: rule, limit: limit, requested: requested };
+
+fn _invalidCapacity(requested: int): AllocError =>
+    _error(AllocErrorKind.InvalidCapacity, "mem.alloc.capacity", MAX_ALLOCATOR_BYTES, requested);
+fn _invalidSize(requested: int): AllocError =>
+    _error(AllocErrorKind.InvalidSize, "mem.alloc.size", 0, requested);
+fn _invalidAlignment(requested: int): AllocError =>
+    _error(AllocErrorKind.InvalidAlignment, "mem.alloc.alignment", MAX_ALLOCATOR_ALIGN, requested);
+fn _invalidLimit(limit: int, requested: int): AllocError =>
+    _error(AllocErrorKind.InvalidLimit, "mem.alloc.limit", limit, requested);
+fn _capacity(limit: int, requested: int): AllocError =>
+    _error(AllocErrorKind.CapacityExceeded, "mem.alloc.exhausted", limit, requested);
+fn _blockLimit(limit: int, requested: int): AllocError =>
+    _error(AllocErrorKind.BlockLimit, "mem.alloc.blocks", limit, requested);
+fn _bounds(limit: int, requested: int): AllocError =>
+    _error(AllocErrorKind.OutOfBounds, "mem.alloc.bounds", limit, requested);
+fn _stale(limit: int, requested: int): AllocError =>
+    _error(AllocErrorKind.StaleBlock, "mem.alloc.stale", limit, requested);
+fn _foreign(limit: int, requested: int): AllocError =>
+    _error(AllocErrorKind.ForeignDomain, "mem.alloc.domain", limit, requested);
+fn _uninitialized(): AllocError =>
+    _error(AllocErrorKind.NotInitialized, "mem.alloc.init", 0, 0);
+
+// A domain is an opaque allocation authority. This slice records identity; the
+// compiler does not yet tag handles with a domain or prove capability use.
+export struct DomainId {
+    private _value: u64;
+}
+export fn DomainId.of(value: u64): DomainId => new DomainId { _value: value };
+export fn DomainId.value(self: &Self): u64 => self._value;
+export fn DomainId.same(self: &Self, other: &DomainId): bool => self._value == other._value;
+
+// A capability is the explicit right to open an allocator. `open` moves it, so
+// the ordinary source cannot reuse the same value without an explicit copy;
+// the compiler does not implement linear capabilities, so copies remain
+// possible and are a documented limitation, not a guarantee.
+export struct AllocatorCapability {
+    private _domain: DomainId;
+    private _token: u64;
+}
+export fn AllocatorCapability.issue(domain: &DomainId, token: u64): AllocatorCapability =>
+    new AllocatorCapability { _domain: new DomainId { _value: domain._value }, _token: token };
+export fn AllocatorCapability.domain(self: &Self): DomainId =>
+    new DomainId { _value: self._domain._value };
+export fn AllocatorCapability.authorizes(self: &Self, domain: &DomainId): bool =>
+    self._domain._value == domain._value;
+
+// Capacity is in bytes. `maxBlock` and `maxAlign` bound a single request, and
+// `maxBlocks` bounds the number of simultaneously live handles.
+export struct AllocatorLimits {
+    capacity: int;
+    maxBlock: int;
+    maxAlign: int;
+    maxBlocks: int;
+}
+fn _powerOfTwo(value: int): bool => value > 0 && (value & (value - 1)) == 0;
+export fn AllocatorLimits.make(capacity: int, maxBlock: int, maxAlign: int, maxBlocks: int): Result<AllocatorLimits, AllocError> {
+    if capacity <= 0 || capacity > MAX_ALLOCATOR_BYTES { return Err(_invalidCapacity(capacity)); }
+    if maxBlock <= 0 || maxBlock > capacity { return Err(_invalidSize(maxBlock)); }
+    if maxAlign <= 0 || maxAlign > MAX_ALLOCATOR_ALIGN || !_powerOfTwo(maxAlign) { return Err(_invalidAlignment(maxAlign)); }
+    if maxBlocks <= 0 || maxBlocks > MAX_ALLOCATOR_BLOCKS || maxBlocks > capacity { return Err(_invalidLimit(MAX_ALLOCATOR_BLOCKS, maxBlocks)); }
+    return Ok(new AllocatorLimits { capacity: capacity, maxBlock: maxBlock, maxAlign: maxAlign, maxBlocks: maxBlocks });
+}
+
+// Type-erased block metadata. Fields are private so a caller cannot forge an
+// offset, size or generation.
+export struct Block {
+    private _offset: int;
+    private _size: int;
+    private _align: int;
+    private _domain: DomainId;
+    private _slot: int;
+    private _generation: u64;
+}
+export fn Block.offset(self: &Self): int => self._offset;
+export fn Block.size(self: &Self): int => self._size;
+export fn Block.align(self: &Self): int => self._align;
+export fn Block.domain(self: &Self): DomainId => new DomainId { _value: self._domain._value };
+export fn Block.generation(self: &Self): u64 => self._generation;
+export fn Block.isAlignedTo(self: &Self, align: int): bool => align > 0 && self._offset % align == 0;
+export fn Block.sameAs(self: &Self, other: &Block): bool =>
+    self._slot == other._slot && self._generation == other._generation && self._domain._value == other._domain._value;
+
+// The allocator contract. Implementations are ordinary structs; a generic
+// bound `<A: Allocator>` is the value model and `dyn Allocator` is the erased
+// form. This slice does not add runtime dispatch beyond the language's `dyn`.
+export interface Allocator {
+    allocate(self: &Self, size: int, align: int): Result<Block, AllocError>;
+    release(self: &Self, block: Block): Result<null, AllocError>;
+}
+
+struct AllocatorState {
+    bytes: u8[];
+    cursor: int;
+    used: int;
+    slots: u64[];
+    freeSlots: int[];
+    serial: u64;
+    domain: u64;
+    token: u64;
+    capacity: int;
+    maxBlock: int;
+    maxAlign: int;
+    maxBlocks: int;
+    liveBlocks: int;
+    allocations: u64;
+    releases: u64;
+}
+
+export struct FixedAllocator {
+    state: Shared<AllocatorState>;
+}
+
+fn _alignUp(value: int, align: int): int | null {
+    if align <= 1 { return value; }
+    const remainder = value % align;
+    if remainder == 0 { return value; }
+    const add = align - remainder;
+    if value > 2147483647 - add { return null; }
+    return value + add;
+}
+
+fn _validateRequest(state: &AllocatorState, size: int, align: int): AllocError | null {
+    if size <= 0 { return _invalidSize(size); }
+    if align <= 0 || align > state.maxAlign || !_powerOfTwo(align) { return _invalidAlignment(align); }
+    if size > state.maxBlock { return _capacity(state.maxBlock, size); }
+    return null;
+}
+
+export fn FixedAllocator.open(capability: &move AllocatorCapability, limits: AllocatorLimits): Result<FixedAllocator, AllocError> {
+    if limits.capacity <= 0 || limits.capacity > MAX_ALLOCATOR_BYTES { return Err(_invalidCapacity(limits.capacity)); }
+    let bytes: u8[] = [];
+    bytes.reserve(limits.capacity);
+    let index = 0;
+    while index < limits.capacity { bytes.push(u8(0)); index += 1; }
+    let slots: u64[] = [];
+    slots.reserve(limits.maxBlocks);
+    let freeSlots: int[] = [];
+    freeSlots.reserve(limits.maxBlocks);
+    index = limits.maxBlocks - 1;
+    while index >= 0 {
+        slots.push(u64(0));
+        freeSlots.push(index);
+        index -= 1;
+    }
+    const domain = capability._domain._value;
+    const token = capability._token;
+    return Ok(new FixedAllocator { state: share(new AllocatorState {
+        bytes: bytes, cursor: 0, used: 0, slots: slots, freeSlots: freeSlots, serial: u64(0),
+        domain: domain, token: token, capacity: limits.capacity, maxBlock: limits.maxBlock,
+        maxAlign: limits.maxAlign, maxBlocks: limits.maxBlocks, liveBlocks: 0,
+        allocations: u64(0), releases: u64(0),
+    }) });
+}
+
+struct AllocRequest { size: int; align: int; }
+
+fn _allocateRequest(state: &mut AllocatorState, request: &AllocRequest): Result<Block, AllocError> {
+    const size = request.size;
+    const align = request.align;
+    const invalid = _validateRequest(state, size, align);
+    match invalid { error: AllocError => { return Err(error); }, null => {} }
+    if state.freeSlots.length == 0 { return Err(_blockLimit(state.maxBlocks, state.liveBlocks + 1)); }
+    const aligned = match _alignUp(state.cursor, align) { value: int => value, null => { return Err(_capacity(state.capacity, size)); } };
+    if aligned > state.capacity || size > state.capacity - aligned { return Err(_capacity(state.capacity, size)); }
+    const slot = state.freeSlots[state.freeSlots.length - 1];
+    state.freeSlots.pop();
+    state.serial += 1;
+    const generation = state.serial;
+    state.slots[slot] = generation;
+    state.cursor = aligned + size;
+    state.used += size;
+    state.liveBlocks += 1;
+    state.allocations += 1;
+    return Ok(new Block {
+        _offset: aligned, _size: size, _align: align,
+        _domain: new DomainId { _value: state.domain }, _slot: slot, _generation: generation,
+    });
+}
+
+export fn FixedAllocator.allocate(self: &Self, size: int, align: int): Result<Block, AllocError> {
+    return writeWith(self.state, new AllocRequest { size: size, align: align }, _allocateRequest);
+}
+
+fn _checkBlock(state: &AllocatorState, block: &Block): AllocError | null {
+    if block._domain._value != state.domain { return _foreign(int(state.domain), int(block._domain._value)); }
+    if block._slot < 0 || block._slot >= state.slots.length { return _stale(state.slots.length, block._slot); }
+    if block._generation == u64(0) || state.slots[block._slot] != block._generation { return _stale(int(state.serial), int(block._generation)); }
+    if block._offset < 0 || block._size <= 0 || block._offset > state.capacity || block._size > state.capacity - block._offset {
+        return _bounds(state.capacity, block._offset + block._size);
+    }
+    return null;
+}
+
+export fn FixedAllocator.release(self: &Self, block: Block): Result<null, AllocError> {
+    return write(self.state, state => {
+        const invalid = _checkBlock(state, &block);
+        match invalid { error: AllocError => { return Err(error); }, null => {} }
+        state.slots[block._slot] = u64(0);
+        state.freeSlots.push(block._slot);
+        state.used -= block._size;
+        state.liveBlocks -= 1;
+        state.releases += 1;
+        return Ok(null);
+    });
+}
+
+export fn FixedAllocator.isLive(self: &Self, block: &Block): bool =>
+    read(self.state, state => {
+        const invalid = _checkBlock(state, block);
+        match invalid { error: AllocError => { return false; }, null => { return true; } }
+    });
+
+export fn FixedAllocator.readByte(self: &Self, block: &Block, index: int): Result<u8, AllocError> {
+    if index < 0 || index >= block._size { return Err(_bounds(block._size, index)); }
+    return read(self.state, state => {
+        const invalid = _checkBlock(state, block);
+        match invalid { error: AllocError => { return Err(error); }, null => {} }
+        return Ok(state.bytes[block._offset + index]);
+    });
+}
+
+export fn FixedAllocator.writeByte(self: &Self, block: &Block, index: int, value: u8): Result<null, AllocError> {
+    if index < 0 || index >= block._size { return Err(_bounds(block._size, index)); }
+    return write(self.state, state => {
+        const invalid = _checkBlock(state, block);
+        match invalid { error: AllocError => { return Err(error); }, null => {} }
+        state.bytes[block._offset + index] = value;
+        return Ok(null);
+    });
+}
+
+export fn FixedAllocator.domain(self: &Self): DomainId => read(self.state, state => new DomainId { _value: state.domain });
+export fn FixedAllocator.capacity(self: &Self): int => read(self.state, state => state.capacity);
+export fn FixedAllocator.used(self: &Self): int => read(self.state, state => state.used);
+export fn FixedAllocator.liveBlocks(self: &Self): int => read(self.state, state => state.liveBlocks);
+export fn FixedAllocator.blocksExhausted(self: &Self): bool => read(self.state, state => state.freeSlots.length == 0);
+// True when no live block exists. The cursor is not reused, so this does not
+// imply that the whole region is available again.
+export fn FixedAllocator.isEmpty(self: &Self): bool => read(self.state, state => state.liveBlocks == 0);
+
+// Value-model helpers for a concrete allocator without `dyn`.
+export fn allocate<A: Allocator>(allocator: &A, size: int, align: int): Result<Block, AllocError> =>
+    allocator.allocate(size, align);
+export fn release<A: Allocator>(allocator: &A, block: Block): Result<null, AllocError> =>
+    allocator.release(block);

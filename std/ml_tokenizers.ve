@@ -1,0 +1,805 @@
+// In-memory byte-pair-encoding tokenizers. This module owns no model files,
+// native library, network client, or download path.
+//
+// A model is a JSON object with this exact shape:
+//
+// {
+//   "version": 1,
+//   "vocab": { "<token>": 0, ... },
+//   "merges": ["a b", "ab c"],
+//   "special": { "bos": "<s>", "eos": "</s>", "pad": "<pad>", "unk": "<unk>" },
+//   "byteFallback": false
+// }
+//
+// `version` and `merges` are optional; `version` must be 1 when present.
+// `byteFallback` is optional and defaults to false. All four special fields are
+// required and each names an existing vocabulary token. Vocabulary keys are
+// tokens and values are non-negative ids below `limits.maxVocab`. When byte
+// fallback is enabled, every byte token `<0x00>`..`<0xFF>` (uppercase hex) must
+// also exist in the vocabulary.
+//
+// Encoding is rank-based BPE. The input is first split into special tokens
+// (leftmost, then longest, then lowest id) and ordinary runs. An ordinary run
+// starts as one symbol per Unicode scalar. A scalar with a vocabulary token is
+// one symbol; otherwise byte fallback emits its UTF-8 byte tokens, or the
+// unknown token is used. While two adjacent symbols form a merge, the
+// available merge with the lowest rank is applied; ties take the leftmost
+// pair. A multi-character vocabulary token is therefore reachable through
+// merges, not by longest-match lookup alone. Decoding concatenates token bytes
+// and applies the strict or replacement UTF-8 policy. Special ids are skipped
+// by default.
+//
+// Errors carry stable `tokenizer.*` rule ids and never include vocabulary
+// tokens, model bytes, input text, or output bytes.
+import {
+    TextBuilder, charAt, codeUnitAt, fromUtf8, fromUtf8Lossy, slice, split, startsWith, utf8
+}
+from "std/text";
+import {
+    clone
+}
+from "std/memory";
+import {
+    Map
+}
+from "std/maps";
+import {
+    Json, JsonEntry, parse as parseJson
+}
+from "std/json";
+export enum TokenizerErrorKind {
+    InvalidJson, InvalidLimits, DuplicateToken, DuplicateId, InvalidUnicode, InvalidMerge, DuplicateMerge, MissingToken, MissingSpecial, UnknownToken, UnknownId, LimitExceeded, InvalidOptions, InvalidPadding, DecodeInvalidUtf8, RequiredSpecial, NotSpecial, InvalidToken
+}
+export struct TokenizerError {
+    kind: TokenizerErrorKind;
+    rule: string;
+    message: string;
+}
+export struct TokenizerLimits {
+    maxModelBytes: int = 16777216;
+    maxVocab: int = 65536;
+    maxMerges: int = 262144;
+    maxTokenLength: int = 256;
+    maxInputLength: int = 1048576;
+    maxOutputTokens: int = 1048576;
+    maxSpecialTokens: int = 64;
+}
+export struct TokenizerSpecialIds {
+    bos: int;
+    eos: int;
+    pad: int;
+    unk: int;
+}
+export enum TokenizerPaddingSide {
+    Left, Right
+}
+export enum TokenizerInvalidUtf8Policy {
+    Replacement, Strict
+}
+export struct TokenizerEncodeOptions {
+    addBos: bool = false;
+    addEos: bool = false;
+    maxTokens: int = 0;
+    padTo: int = 0;
+    paddingSide: TokenizerPaddingSide = TokenizerPaddingSide.Right;
+}
+export struct TokenizerDecodeOptions {
+    skipSpecialTokens: bool = true;
+    invalidUtf8: TokenizerInvalidUtf8Policy = TokenizerInvalidUtf8Policy.Replacement;
+}
+export struct Tokenizer {
+    private _ids: Map<string, int>;
+    private _tokens: string[];
+    private _vocabSize: int;
+    private _mergeRanks: Map<string, int>;
+    private _specials: TokenizerSpecialIds;
+    private _baseSpecialIds: int[];
+    private _specialIds: Map<int, bool>;
+    private _added: string[];
+    private _addedIds: int[];
+    private _byteFallback: bool;
+    private _byteTokens: string[];
+    private _byteIds: int[];
+    private _byteValues: Map<string, int>;
+    private _limits: TokenizerLimits;
+}
+struct _VocabEntry {
+    token: string;
+    id: int;
+}
+struct _Vocab {
+    ids: Map<string, int>;
+    tokens: string[];
+    size: int;
+}
+const _HEX_DIGITS: string = "0123456789ABCDEF";
+fn _error(kind: TokenizerErrorKind, rule: &string, message: &string): TokenizerError => new TokenizerError {
+    kind: kind, rule: rule, message: message
+};
+fn _invalidJson(): TokenizerError => _error(TokenizerErrorKind.InvalidJson, "tokenizer.invalid_json", "tokenizer model is not valid JSON");
+fn _invalidLimits(): TokenizerError => _error(TokenizerErrorKind.InvalidLimits, "tokenizer.invalid_limits", "tokenizer limits are outside their supported range");
+fn _invalidField(): TokenizerError => _error(TokenizerErrorKind.InvalidJson, "tokenizer.invalid_field_type", "tokenizer model field has the wrong JSON type");
+fn _modelTooLarge(): TokenizerError => _error(TokenizerErrorKind.LimitExceeded, "tokenizer.model_too_large", "tokenizer model exceeds the byte limit");
+fn _invalidModelUnicode(): TokenizerError => _error(TokenizerErrorKind.InvalidUnicode, "tokenizer.invalid_model_unicode", "tokenizer model is not well-formed Unicode");
+fn _vocabTooLarge(): TokenizerError => _error(TokenizerErrorKind.LimitExceeded, "tokenizer.vocab_too_large", "tokenizer vocabulary exceeds the entry limit");
+fn _emptyToken(): TokenizerError => _error(TokenizerErrorKind.InvalidToken, "tokenizer.empty_token", "tokenizer vocabulary contains an empty token");
+fn _duplicateToken(): TokenizerError => _error(TokenizerErrorKind.DuplicateToken, "tokenizer.duplicate_token", "tokenizer vocabulary contains a duplicate token");
+fn _duplicateId(): TokenizerError => _error(TokenizerErrorKind.DuplicateId, "tokenizer.duplicate_id", "tokenizer vocabulary contains a duplicate id");
+fn _tokenTooLong(): TokenizerError => _error(TokenizerErrorKind.LimitExceeded, "tokenizer.token_too_long", "tokenizer token exceeds the byte limit");
+fn _invalidTokenUnicode(): TokenizerError => _error(TokenizerErrorKind.InvalidUnicode, "tokenizer.invalid_token_unicode", "tokenizer vocabulary token is not well-formed Unicode");
+fn _idOutOfRange(): TokenizerError => _error(TokenizerErrorKind.LimitExceeded, "tokenizer.id_out_of_range", "tokenizer vocabulary id is outside the supported range");
+fn _mergeTooLarge(): TokenizerError => _error(TokenizerErrorKind.LimitExceeded, "tokenizer.merge_too_large", "tokenizer merge table exceeds the entry limit");
+fn _invalidMerge(): TokenizerError => _error(TokenizerErrorKind.InvalidMerge, "tokenizer.merge_invalid", "tokenizer merge is not two tokens separated by one space");
+fn _duplicateMerge(): TokenizerError => _error(TokenizerErrorKind.DuplicateMerge, "tokenizer.duplicate_merge", "tokenizer merge table contains a duplicate pair");
+fn _mergeTokenMissing(): TokenizerError => _error(TokenizerErrorKind.MissingToken, "tokenizer.merge_token_missing", "tokenizer merge refers to a token outside the vocabulary");
+fn _specialMissing(): TokenizerError => _error(TokenizerErrorKind.MissingSpecial, "tokenizer.special_missing", "tokenizer model has no special-token object");
+fn _specialFieldMissing(): TokenizerError => _error(TokenizerErrorKind.MissingSpecial, "tokenizer.special_field_missing", "tokenizer model is missing a required special-token field");
+fn _specialTokenMissing(): TokenizerError => _error(TokenizerErrorKind.MissingSpecial, "tokenizer.special_token_missing", "tokenizer special token is absent from the vocabulary");
+fn _specialLimit(): TokenizerError => _error(TokenizerErrorKind.LimitExceeded, "tokenizer.special_limit", "tokenizer special-token count exceeds the limit");
+fn _byteTokenMissing(): TokenizerError => _error(TokenizerErrorKind.MissingToken, "tokenizer.byte_token_missing", "tokenizer byte fallback needs every byte token");
+fn _unknownToken(): TokenizerError => _error(TokenizerErrorKind.UnknownToken, "tokenizer.unknown_token", "tokenizer token is absent from the vocabulary");
+fn _requiredSpecial(): TokenizerError => _error(TokenizerErrorKind.RequiredSpecial, "tokenizer.required_special", "tokenizer required special token cannot be removed");
+fn _notSpecial(): TokenizerError => _error(TokenizerErrorKind.NotSpecial, "tokenizer.not_special", "tokenizer token is not an added special token");
+fn _inputTooLong(): TokenizerError => _error(TokenizerErrorKind.LimitExceeded, "tokenizer.input_too_long", "tokenizer input exceeds the byte limit");
+fn _inputInvalidUnicode(): TokenizerError => _error(TokenizerErrorKind.InvalidUnicode, "tokenizer.input_invalid_unicode", "tokenizer input is not well-formed Unicode");
+fn _outputTooLong(): TokenizerError => _error(TokenizerErrorKind.LimitExceeded, "tokenizer.output_too_long", "tokenizer output exceeds the byte limit");
+fn _tooManyIds(): TokenizerError => _error(TokenizerErrorKind.LimitExceeded, "tokenizer.too_many_ids", "tokenizer id sequence exceeds the token limit");
+fn _unknownId(): TokenizerError => _error(TokenizerErrorKind.UnknownId, "tokenizer.unknown_id", "tokenizer id is absent from the vocabulary");
+fn _invalidUtf8(): TokenizerError => _error(TokenizerErrorKind.DecodeInvalidUtf8, "tokenizer.invalid_utf8", "tokenizer decoded bytes are not valid UTF-8");
+fn _invalidPadding(): TokenizerError => _error(TokenizerErrorKind.InvalidPadding, "tokenizer.invalid_padding", "tokenizer padding target is below the encoded length");
+fn _invalidOptions(): TokenizerError => _error(TokenizerErrorKind.InvalidOptions, "tokenizer.invalid_options", "tokenizer options are outside their supported range");
+fn _encodeInconsistent(): TokenizerError => _error(TokenizerErrorKind.MissingToken, "tokenizer.encode_inconsistent", "tokenizer encoded symbol has no vocabulary id");
+fn _duplicateField(): TokenizerError => _error(TokenizerErrorKind.InvalidJson, "tokenizer.duplicate_field", "tokenizer model contains a duplicate field");
+fn _unknownField(): TokenizerError => _error(TokenizerErrorKind.InvalidJson, "tokenizer.unknown_model_field", "tokenizer model contains an unknown field");
+fn _versionUnsupported(): TokenizerError => _error(TokenizerErrorKind.InvalidJson, "tokenizer.version_unsupported", "tokenizer model version is not supported");
+fn _unit(text: &string, index: int): int {
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        }
+    }
+}
+fn _scalarWidth(text: &string, index: int): int {
+    const unit = _unit(text, index);
+    if unit >= 55296 && unit < 56320 && index + 1 < text.length {
+        const next = _unit(text, index + 1);
+        if next >= 56320 && next < 57344 {
+            return 2;
+        }
+    }
+    return 1;
+}
+fn _validLimits(limits: &TokenizerLimits): bool => limits.maxModelBytes >= 1 && limits.maxModelBytes <= 67108864 && limits.maxVocab >= 1 && limits.maxVocab <= 1048576 && limits.maxMerges >= 0 && limits.maxMerges <= 1048576 && limits.maxTokenLength >= 1 && limits.maxTokenLength <= 65536 && limits.maxInputLength >= 1 && limits.maxInputLength <= 16777216 && limits.maxOutputTokens >= 1 && limits.maxOutputTokens <= 16777216 && limits.maxSpecialTokens >= 4 && limits.maxSpecialTokens <= 4096;
+fn _tokenBytes(token: &string, limits: &TokenizerLimits): Result<int, TokenizerError> {
+    if token.length == 0 {
+        return Err(_emptyToken());
+    }
+    match utf8(token) {
+        Ok(bytes) => {
+            if bytes.length > limits.maxTokenLength {
+                return Err(_tokenTooLong());
+            }
+            return Ok(bytes.length);
+        }, Err(_) => {
+            return Err(_invalidTokenUnicode());
+        }
+    }
+}
+fn _makeByteTokens(): string[] {
+    let result: string[] = [];
+    result.reserve(256);
+    let value = 0;
+    while value < 256 {
+        result.push("<0x" + charAt(_HEX_DIGITS, value / 16) + charAt(_HEX_DIGITS, value % 16) + ">");
+        value += 1;
+    }
+    return result;
+}
+fn _parseVocab(value: &Json, limits: &TokenizerLimits): Result<_Vocab, TokenizerError> {
+    match &value {
+        Json.Object(entries) => {
+            if entries.length > limits.maxVocab {
+                return Err(_vocabTooLarge());
+            }
+            let ids = Map<string, int>.make();
+            ids.reserve(entries.length);
+            let seenIds = Map<int, bool>.make();
+            seenIds.reserve(entries.length);
+            let parsed: _VocabEntry[] = [];
+            parsed.reserve(entries.length);
+            let maximum = - 1;
+            let index = 0;
+            while index < entries.length {
+                const token = entries[index].key;
+                const id = match entries[index].value.asInt() {
+                    Ok(value) => {
+                        value
+                    }, Err(_) => {
+                        return Err(_invalidField());
+                    }
+                };
+                if id < 0 || id >= limits.maxVocab {
+                    return Err(_idOutOfRange());
+                }
+                _tokenBytes(&token, limits)?;
+                if ids.has(&token) {
+                    return Err(_duplicateToken());
+                }
+                if seenIds.has(&id) {
+                    return Err(_duplicateId());
+                }
+                ids.set(clone(token), id);
+                seenIds.set(id, true);
+                parsed.push(new _VocabEntry {
+                    token: clone(token), id: id
+                });
+                if id > maximum {
+                    maximum = id;
+                }
+                index += 1;
+            }
+            let tokens: string[] = [];
+            let slot = 0;
+            while slot <= maximum {
+                tokens.push("");
+                slot += 1;
+            }
+            index = 0;
+            while index < parsed.length {
+                tokens[parsed[index].id] = parsed[index].token;
+                index += 1;
+            }
+            return Ok(new _Vocab {
+                ids: ids, tokens: tokens, size: entries.length
+            });
+        }, _ => {
+            return Err(_invalidField());
+        }
+    }
+}
+fn _parseMerges(value: &Json, vocab: &_Vocab, limits: &TokenizerLimits): Result<Map<string, int>, TokenizerError> {
+    let ranks = Map<string, int>.make();
+    match &value {
+        Json.Null() => {
+            return Ok(ranks);
+        }, Json.Array(items) => {
+            if items.length > limits.maxMerges {
+                return Err(_mergeTooLarge());
+            }
+            ranks.reserve(items.length);
+            let index = 0;
+            while index < items.length {
+                match &items[index] {
+                    Json.String(raw) => {
+                        const parts = split(raw, " ");
+                        if parts.length != 2 || parts[0].length == 0 || parts[1].length == 0 {
+                            return Err(_invalidMerge());
+                        }
+                        _tokenBytes(&parts[0], limits)?;
+                        _tokenBytes(&parts[1], limits)?;
+                        const merged = parts[0] + parts[1];
+                        _tokenBytes(&merged, limits)?;
+                        if !vocab.ids.has(&parts[0]) || !vocab.ids.has(&parts[1]) || !vocab.ids.has(&merged) {
+                            return Err(_mergeTokenMissing());
+                        }
+                        if ranks.has(raw) {
+                            return Err(_duplicateMerge());
+                        }
+                        ranks.set(clone(raw), index);
+                    }, _ => {
+                        return Err(_invalidMerge());
+                    }
+                }
+                index += 1;
+            }
+            return Ok(ranks);
+        }, _ => {
+            return Err(_invalidField());
+        }
+    }
+}
+fn _specialId(vocab: &_Vocab, token: &string): Result<int, TokenizerError> {
+    match vocab.ids.get(token) {
+        id: int => {
+            return Ok(id);
+        }, null => {
+            return Err(_specialTokenMissing());
+        }
+    }
+}
+fn _parseSpecialTokens(value: &Json, vocab: &_Vocab, limits: &TokenizerLimits): Result<TokenizerSpecialIds, TokenizerError> {
+    match &value {
+        Json.Object(entries) => {
+            let bos = "";
+            let eos = "";
+            let pad = "";
+            let unk = "";
+            let sawBos = false;
+            let sawEos = false;
+            let sawPad = false;
+            let sawUnk = false;
+            let index = 0;
+            while index < entries.length {
+                const key = entries[index].key;
+                let token = "";
+                match &entries[index].value {
+                    Json.String(text) => {
+                        token = clone(text);
+                    }, _ => {
+                        return Err(_invalidField());
+                    }
+                }
+                if key == "bos" {
+                    if sawBos {
+                        return Err(_duplicateField());
+                    }
+                    bos = token;
+                    sawBos = true;
+                } else if key == "eos" {
+                    if sawEos {
+                        return Err(_duplicateField());
+                    }
+                    eos = token;
+                    sawEos = true;
+                } else if key == "pad" {
+                    if sawPad {
+                        return Err(_duplicateField());
+                    }
+                    pad = token;
+                    sawPad = true;
+                } else if key == "unk" {
+                    if sawUnk {
+                        return Err(_duplicateField());
+                    }
+                    unk = token;
+                    sawUnk = true;
+                } else {
+                    return Err(_unknownField());
+                }
+                index += 1;
+            }
+            if !sawBos || !sawEos || !sawPad || !sawUnk {
+                return Err(_specialFieldMissing());
+            }
+            _tokenBytes(&bos, limits)?;
+            _tokenBytes(&eos, limits)?;
+            _tokenBytes(&pad, limits)?;
+            _tokenBytes(&unk, limits)?;
+            return Ok(new TokenizerSpecialIds {
+                bos: _specialId(vocab, &bos)?, eos: _specialId(vocab, &eos)?, pad: _specialId(vocab, &pad)?, unk: _specialId(vocab, &unk)?
+            });
+        }, _ => {
+            return Err(_specialMissing());
+        }
+    }
+}
+fn _parseRoot(root: &Json, limits: &TokenizerLimits): Result<Tokenizer, TokenizerError> {
+    match &root {
+        Json.Object(entries) => {
+            let seen = Map<string, bool>.make();
+            seen.reserve(entries.length);
+            let index = 0;
+            while index < entries.length {
+                const key = entries[index].key;
+                if key != "version" && key != "vocab" && key != "merges" && key != "special" && key != "byteFallback" {
+                    return Err(_unknownField());
+                }
+                if seen.has(&key) {
+                    return Err(_duplicateField());
+                }
+                seen.set(clone(key), true);
+                index += 1;
+            }
+            const versionValue = root.fieldOrNull("version");
+            match &versionValue {
+                Json.Null() => {}, Json.Number(_) => {
+                    match versionValue.asInt() {
+                        Ok(version) => {
+                            if version != 1 {
+                                return Err(_versionUnsupported());
+                            }
+                        }, Err(_) => {
+                            return Err(_invalidField());
+                        }
+                    }
+                }, _ => {
+                    return Err(_invalidField());
+                }
+            }
+            const byteFallbackValue = root.fieldOrNull("byteFallback");
+            let byteFallback = false;
+            match &byteFallbackValue {
+                Json.Null() => {}, Json.Boolean(flag) => {
+                    byteFallback = flag;
+                }, _ => {
+                    return Err(_invalidField());
+                }
+            }
+            const vocabValue = root.fieldOrNull("vocab");
+            const vocab = _parseVocab(&vocabValue, limits)?;
+            const specialValue = root.fieldOrNull("special");
+            const specials = _parseSpecialTokens(&specialValue, &vocab, limits)?;
+            const mergeValue = root.fieldOrNull("merges");
+            const merges = _parseMerges(&mergeValue, &vocab, limits)?;
+            const byteTokens = _makeByteTokens();
+            let byteIds: int[] = [];
+            let byteValues = Map<string, int>.make();
+            if byteFallback {
+                byteIds.reserve(256);
+                byteValues.reserve(256);
+                let value = 0;
+                while value < 256 {
+                    const byteToken = byteTokens[value];
+                    match vocab.ids.get(&byteToken) {
+                        id: int => {
+                            byteIds.push(id);
+                            byteValues.set(clone(byteToken), value);
+                        }, null => {
+                            return Err(_byteTokenMissing());
+                        }
+                    }
+                    value += 1;
+                }
+            }
+            let baseSpecialIds: int[] = [specials.bos, specials.eos, specials.pad, specials.unk];
+            let specialIds = Map<int, bool>.make();
+            let specialIndex = 0;
+            while specialIndex < baseSpecialIds.length {
+                specialIds.set(baseSpecialIds[specialIndex], true);
+                specialIndex += 1;
+            }
+            return Ok(new Tokenizer {
+                _ids: clone(vocab.ids), _tokens: clone(vocab.tokens), _vocabSize: vocab.size, _mergeRanks: merges, _specials: specials, _baseSpecialIds: baseSpecialIds, _specialIds: specialIds, _added: [], _addedIds: [], _byteFallback: byteFallback, _byteTokens: byteTokens, _byteIds: byteIds, _byteValues: byteValues, _limits: clone(limits)
+            });
+        }, _ => {
+            return Err(_invalidJson());
+        }
+    }
+}
+export fn defaultLimits(): TokenizerLimits => new TokenizerLimits {};
+export fn defaultEncodeOptions(): TokenizerEncodeOptions => new TokenizerEncodeOptions {};
+export fn defaultDecodeOptions(): TokenizerDecodeOptions => new TokenizerDecodeOptions {};
+export fn parseTokenizerJson(text: &string): Result<Tokenizer, TokenizerError> {
+    let limits = new TokenizerLimits {};
+    return parseTokenizerJsonBounded(text, &limits);
+}
+export fn parseTokenizerJsonBounded(text: &string, limits: &TokenizerLimits): Result<Tokenizer, TokenizerError> {
+    if !_validLimits(limits) {
+        return Err(_invalidLimits());
+    }
+    match utf8(text) {
+        Ok(bytes) => {
+            if bytes.length > limits.maxModelBytes {
+                return Err(_modelTooLarge());
+            }
+        }, Err(_) => {
+            return Err(_invalidModelUnicode());
+        }
+    }
+    const root = match parseJson(text) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_invalidJson());
+        }
+    };
+    return _parseRoot(&root, limits);
+}
+export fn Tokenizer.vocabSize(self: &Self): int => self._vocabSize;
+export fn Tokenizer.mergeCount(self: &Self): int => self._mergeRanks.size();
+export fn Tokenizer.byteFallback(self: &Self): bool => self._byteFallback;
+export fn Tokenizer.limits(self: &Self): TokenizerLimits => clone(self._limits);
+export fn Tokenizer.specialIds(self: &Self): TokenizerSpecialIds => clone(self._specials);
+export fn Tokenizer.tokenId(self: &Self, token: &string): int | null {
+    match self._ids.get(token) {
+        value: int => {
+            return value;
+        }, null => {
+            return null;
+        }
+    }
+}
+export fn Tokenizer.tokenText(self: &Self, id: int): string | null {
+    if id < 0 || id >= self._tokens.length || self._tokens[id].length == 0 {
+        return null;
+    }
+    return clone(self._tokens[id]);
+}
+export fn Tokenizer.isSpecialId(self: &Self, id: int): bool {
+    if id < 0 || id >= self._tokens.length || self._tokens[id].length == 0 {
+        return false;
+    }
+    return self._specialIds.has(&id);
+}
+export fn Tokenizer.isSpecialToken(self: &Self, token: &string): bool {
+    match self._ids.get(token) {
+        value: int => {
+            return self.isSpecialId(value);
+        }, null => {
+            return false;
+        }
+    }
+}
+export fn Tokenizer.addSpecialToken(self: &mut Self, token: &string): Result<int, TokenizerError> {
+    _tokenBytes(token, &self._limits)?;
+    let id = - 1;
+    match self._ids.get(token) {
+        value: int => {
+            id = value;
+        }, null => {
+            return Err(_unknownToken());
+        }
+    }
+    if self._specialIds.has(&id) {
+        return Ok(id);
+    }
+    if self._baseSpecialIds.length + self._addedIds.length >= self._limits.maxSpecialTokens {
+        return Err(_specialLimit());
+    }
+    self._specialIds.set(id, true);
+    self._added.push(clone(token));
+    self._addedIds.push(id);
+    return Ok(id);
+}
+export fn Tokenizer.removeSpecialToken(self: &mut Self, token: &string): Result<null, TokenizerError> {
+    _tokenBytes(token, &self._limits)?;
+    let id = - 1;
+    match self._ids.get(token) {
+        value: int => {
+            id = value;
+        }, null => {
+            return Err(_unknownToken());
+        }
+    }
+    if id == self._specials.bos || id == self._specials.eos || id == self._specials.pad || id == self._specials.unk {
+        return Err(_requiredSpecial());
+    }
+    let index = 0;
+    while index < self._addedIds.length {
+        if self._addedIds[index] == id {
+            self._added.splice(index, 1);
+            self._addedIds.splice(index, 1);
+            self._specialIds.remove(&id);
+            return Ok(null);
+        }
+        index += 1;
+    }
+    return Err(_notSpecial());
+}
+fn _specialMatch(self: &Tokenizer, text: &string, index: int): int {
+    let bestId = - 1;
+    let bestLength = - 1;
+    let cursor = 0;
+    while cursor < self._baseSpecialIds.length + self._addedIds.length {
+        let id = - 1;
+        if cursor < self._baseSpecialIds.length {
+            id = self._baseSpecialIds[cursor];
+        } else {
+            id = self._addedIds[cursor - self._baseSpecialIds.length];
+        }
+        const token = self._tokens[id];
+        if token.length > bestLength && index + token.length <= text.length && startsWith(text, &token, index) {
+            bestId = id;
+            bestLength = token.length;
+        }
+        cursor += 1;
+    }
+    return bestId;
+}
+fn _pushByteValues(self: &Tokenizer, bytes: &u8[], output: &mut u8[]) -> Result<null, TokenizerError> {
+    let index = 0;
+    while index < bytes.length {
+        output.push(bytes[index]);
+        if output.length > self._limits.maxInputLength {
+            return Err(_outputTooLong());
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _encodeRun(self: &Tokenizer, text: &string, start: int, end: int, output: &mut int[]) -> Result<null, TokenizerError> {
+    let symbols: string[] = [];
+    let index = start;
+    while index < end {
+        const width = _scalarWidth(text, index);
+        const scalar = slice(text, index, index + width);
+        index += width;
+        if self._ids.has(&scalar) {
+            symbols.push(scalar);
+        } else if self._byteFallback {
+            const bytes = match utf8(&scalar) {
+                Ok(value) => {
+                    value
+                }, Err(_) => {
+                    return Err(_inputInvalidUnicode());
+                }
+            };
+            let byteIndex = 0;
+            while byteIndex < bytes.length {
+                symbols.push(clone(self._byteTokens[int(bytes[byteIndex])]));
+                byteIndex += 1;
+            }
+        } else {
+            symbols.push(clone(self._tokens[self._specials.unk]));
+        }
+    }
+    while symbols.length > 1 {
+        let bestRank = - 1;
+        let bestIndex = - 1;
+        let pairIndex = 0;
+        while pairIndex + 1 < symbols.length {
+            const key = symbols[pairIndex] + " " + symbols[pairIndex + 1];
+            match self._mergeRanks.get(&key) {
+                rank: int => {
+                    if bestIndex < 0 || rank < bestRank {
+                        bestRank = rank;
+                        bestIndex = pairIndex;
+                    }
+                }, null => {}
+            }
+            pairIndex += 1;
+        }
+        if bestIndex < 0 {
+            break;
+        }
+        symbols[bestIndex] = symbols[bestIndex] + symbols[bestIndex + 1];
+        symbols.splice(bestIndex + 1, 1);
+    }
+    index = 0;
+    while index < symbols.length {
+        match self._ids.get(&symbols[index]) {
+            id: int => {
+                output.push(id);
+            }, null => {
+                return Err(_encodeInconsistent());
+            }
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _encodeBody(self: &Tokenizer, text: &string): Result<int[], TokenizerError> {
+    let output: int[] = [];
+    let runStart = 0;
+    let index = 0;
+    while index < text.length {
+        const matched = _specialMatch(self, text, index);
+        if matched >= 0 {
+            _encodeRun(self, text, runStart, index, output)?;
+            output.push(matched);
+            index += self._tokens[matched].length;
+            runStart = index;
+        } else {
+            index += _scalarWidth(text, index);
+        }
+    }
+    _encodeRun(self, text, runStart, text.length, output)?;
+    return Ok(output);
+}
+export fn Tokenizer.encode(self: &Self, text: &string): Result<int[], TokenizerError> {
+    let options = new TokenizerEncodeOptions {};
+    return self.encodeWithOptions(text, &options);
+}
+export fn Tokenizer.encodeWithOptions(self: &Self, text: &string, options: &TokenizerEncodeOptions): Result<int[], TokenizerError> {
+    if options.maxTokens < 0 || options.maxTokens > self._limits.maxOutputTokens || options.padTo < 0 || options.padTo > self._limits.maxOutputTokens {
+        return Err(_invalidOptions());
+    }
+    const bytes = match utf8(text) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_inputInvalidUnicode());
+        }
+    };
+    if bytes.length > self._limits.maxInputLength {
+        return Err(_inputTooLong());
+    }
+    const body = self._encodeBody(text)?;
+    let ids: int[] = [];
+    ids.reserve(body.length + 2);
+    if options.addBos {
+        ids.push(self._specials.bos);
+    }
+    let index = 0;
+    while index < body.length {
+        ids.push(body[index]);
+        index += 1;
+    }
+    if options.addEos {
+        ids.push(self._specials.eos);
+    }
+    if options.maxTokens > 0 && ids.length > options.maxTokens {
+        const removeCount = ids.length - options.maxTokens;
+        ids.splice(options.maxTokens, removeCount);
+    }
+    if ids.length > self._limits.maxOutputTokens {
+        return Err(_outputTooLong());
+    }
+    if options.padTo > 0 {
+        if options.padTo < ids.length {
+            return Err(_invalidPadding());
+        }
+        const amount = options.padTo - ids.length;
+        if options.paddingSide == TokenizerPaddingSide.Left {
+            let padded: int[] = [];
+            padded.reserve(options.padTo);
+            let padIndex = 0;
+            while padIndex < amount {
+                padded.push(self._specials.pad);
+                padIndex += 1;
+            }
+            padIndex = 0;
+            while padIndex < ids.length {
+                padded.push(ids[padIndex]);
+                padIndex += 1;
+            }
+            return Ok(padded);
+        }
+        let padIndex = 0;
+        while padIndex < amount {
+            ids.push(self._specials.pad);
+            padIndex += 1;
+        }
+    }
+    return Ok(ids);
+}
+export fn Tokenizer.decode(self: &Self, ids: &int[]): Result<string, TokenizerError> {
+    let options = new TokenizerDecodeOptions {};
+    return self.decodeWithOptions(ids, &options);
+}
+export fn Tokenizer.decodeWithOptions(self: &Self, ids: &int[], options: &TokenizerDecodeOptions): Result<string, TokenizerError> {
+    if ids.length > self._limits.maxOutputTokens {
+        return Err(_tooManyIds());
+    }
+    let bytes: u8[] = [];
+    bytes.reserve(ids.length * 4);
+    let index = 0;
+    while index < ids.length {
+        const id = ids[index];
+        if id < 0 || id >= self._tokens.length || self._tokens[id].length == 0 {
+            return Err(_unknownId());
+        }
+        if options.skipSpecialTokens && self._specialIds.has(&id) {
+            index += 1;
+            continue;
+        }
+        const token = self._tokens[id];
+        let matchedByte = - 1;
+        if self._byteFallback {
+            match self._byteValues.get(&token) {
+                value: int => {
+                    matchedByte = value;
+                }, null => {}
+            }
+        }
+        if matchedByte >= 0 {
+            bytes.push(u8(matchedByte));
+            if bytes.length > self._limits.maxInputLength {
+                return Err(_outputTooLong());
+            }
+            index += 1;
+            continue;
+        }
+        const tokenBytes = match utf8(&token) {
+            Ok(value) => {
+                value
+            }, Err(_) => {
+                return Err(_invalidUtf8());
+            }
+        };
+        _pushByteValues(self, &tokenBytes, bytes)?;
+        index += 1;
+    }
+    match fromUtf8(&bytes) {
+        Ok(text) => {
+            return Ok(text);
+        }, Err(_) => {
+            if options.invalidUtf8 == TokenizerInvalidUtf8Policy.Strict {
+                return Err(_invalidUtf8());
+            }
+            return Ok(fromUtf8Lossy(&bytes));
+        }
+    }
+}

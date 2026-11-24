@@ -1,0 +1,840 @@
+// Bounded POP3 retrieval client for the `std/mail` family. The module owns
+// command serialization, status-line parsing, scan listings, UID listings,
+// multiline retrieval, dot-stuffing and a small state machine. It does not open
+// sockets, resolve names, start TLS, compute APOP digests or talk to a server by
+// itself: callers inject a `Pop3Transport` that is already connected to a POP3
+// service (usually through a caller-managed TLS stream).
+//
+// The transport contract is deliberately narrow. `connect` attaches or confirms
+// the caller-provided stream, `send` accepts one complete command including its
+// trailing CRLF, and `readLine` returns one complete response line including its
+// trailing CRLF. Tests and future adapters script this contract directly.
+//
+// Every input is bounded: 512 units per command or response line, 998 units per
+// retrieved message line, 65536 message lines, 2097152 stuffed message units,
+// 1048576 unstuffed message units, 255 units per credential argument, 128 units
+// per unique-id and 100000 scan-listing entries. CRLF is mandatory and NUL or a
+// bare CR/LF is rejected rather than repaired.
+//
+// Errors carry a stable `mail.pop3.*` rule id and a fixed message. They never
+// contain a credential, a command payload, a response body, a retrieved message
+// or a unique-id. Server status text is returned only in successful
+// `Pop3Response` values; failed commands use fixed diagnostics.
+import {
+    TextBuilder, codeUnitAt, endsWith, indexOf, slice, startsWith
+}
+from "std/text";
+import {
+    clone
+}
+from "std/memory";
+
+/// Maximum command or response line size in UTF-16 code units.
+export const POP3_MAX_LINE_UNITS: int = 512;
+/// Maximum retrieved message line size in UTF-16 code units.
+export const POP3_MAX_MESSAGE_LINE_UNITS: int = 998;
+/// Maximum lines in one multiline response.
+export const POP3_MAX_MESSAGE_LINES: int = 65536;
+/// Maximum dot-stuffed message size in UTF-16 code units.
+export const POP3_MAX_STUFFED_UNITS: int = 2097152;
+/// Maximum retrieved message size in UTF-16 code units.
+export const POP3_MAX_MESSAGE_UNITS: int = 1048576;
+/// Maximum credential or APOP identity size in UTF-16 code units.
+export const POP3_MAX_ARGUMENT_UNITS: int = 255;
+/// Maximum unique-id size in UTF-16 code units.
+export const POP3_MAX_UID_UNITS: int = 128;
+/// Maximum entries in one LIST or UIDL response.
+export const POP3_MAX_LIST_ENTRIES: int = 100000;
+export enum Pop3ErrorKind {
+    InvalidCommand, InvalidArgument, InvalidResponse, UnexpectedResponse, AuthenticationFailure, ServerError, InvalidData, InvalidCrlf, LimitExceeded, TransportFailure, PrimitiveFailure, Unsupported
+}
+export struct Pop3Error {
+    kind: Pop3ErrorKind;
+    rule: string;
+    message: string;
+}
+export enum Pop3Status {
+    Positive, Negative
+}
+export enum Pop3Phase {
+    Authorization, Transaction, Closed
+}
+export enum Pop3CommandKind {
+    User, Pass, Apop, Stat, List, Uidl, Retr, Dele, Noop, Rset, Quit
+}
+export struct Pop3Command {
+    kind: Pop3CommandKind;
+    argument: string;
+    extra: string;
+    number: int;
+}
+export struct Pop3Response {
+    status: Pop3Status;
+    text: string;
+}
+export struct Pop3Session {
+    phase: Pop3Phase;
+    greeting: string;
+}
+export struct Pop3Stat {
+    count: int;
+    size: int;
+}
+export struct Pop3Listing {
+    number: int;
+    size: int;
+}
+export struct Pop3Uid {
+    number: int;
+    uid: string;
+}
+export struct Pop3Message {
+    number: int;
+    data: string;
+}
+
+/// Caller-owned POP3 transport. Implementations must already have a connected
+/// stream; `connect` is an idempotent attachment check. `readLine` returns one
+/// complete line including its CRLF; `send` receives one complete command
+/// including its CRLF.
+export interface Pop3Transport {
+    connect(self: &mut Self): Result<null, Pop3Error>;
+    send(self: &mut Self, data: &string): Result<null, Pop3Error>;
+    readLine(self: &mut Self): Result<string, Pop3Error>;
+}
+fn _error(kind: Pop3ErrorKind, rule: &string, message: &string): Pop3Error => new Pop3Error {
+    kind: kind, rule: rule, message: message
+};
+fn _limit(rule: &string, message: &string): Pop3Error => _error(Pop3ErrorKind.LimitExceeded, rule, message);
+fn _unit(text: &string, index: int): int {
+    if index < 0 || index >= text.length {
+        return - 1;
+    }
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        }
+    }
+}
+fn _isSpace(unit: int): bool => unit == 32 || unit == 9;
+fn _crlfValid(text: &string): bool {
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit == 13 {
+            if index + 1 >= text.length || _unit(text, index + 1) != 10 {
+                return false;
+            }
+            index += 2;
+        } else if unit == 10 || unit == 0 {
+            return false;
+        } else {
+            index += 1;
+        }
+    }
+    return true;
+}
+fn _upper(unit: int): int {
+    if unit >= 97 && unit <= 122 {
+        return unit - 32;
+    }
+    return unit;
+}
+fn _asciiDigit(unit: int): bool => unit >= 48 && unit <= 57;
+fn _asciiHex(unit: int): bool {
+    if _asciiDigit(unit) {
+        return true;
+    }
+    const lower = _upper(unit);
+    return lower >= 65 && lower <= 70;
+}
+fn _validDecimalText(text: &string): bool {
+    if text.length < 1 || text.length > 10 {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        if !_asciiDigit(_unit(text, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _parsePositive(text: &string, rule: &string): Result<int, Pop3Error> {
+    if !_validDecimalText(text) {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 numeric field is not a bounded decimal"));
+    }
+    let value = 0;
+    let index = 0;
+    while index < text.length {
+        const digit = _unit(text, index) - 48;
+        if value > (2147483647 - digit) / 10 {
+            return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 numeric field exceeds the signed 32-bit range"));
+        }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    if value < 1 {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 numeric field must be positive"));
+    }
+    return Ok(value);
+}
+fn _parseNonNegative(text: &string, rule: &string): Result<int, Pop3Error> {
+    if !_validDecimalText(text) {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 numeric field is not a bounded decimal"));
+    }
+    let value = 0;
+    let index = 0;
+    while index < text.length {
+        const digit = _unit(text, index) - 48;
+        if value > (2147483647 - digit) / 10 {
+            return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 numeric field exceeds the signed 32-bit range"));
+        }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    return Ok(value);
+}
+fn _validCredential(text: &string): bool {
+    if text.length < 1 || text.length > POP3_MAX_ARGUMENT_UNITS {
+        return false;
+    }
+    if _isSpace(_unit(text, 0)) || _isSpace(_unit(text, text.length - 1)) {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 32 || unit > 126 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validApopIdentity(text: &string): bool => _validCredential(text);
+fn _validApopDigest(text: &string): bool {
+    if text.length != 32 {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        if !_asciiHex(_unit(text, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validUid(text: &string): bool {
+    if text.length < 1 || text.length > POP3_MAX_UID_UNITS {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 33 || unit > 126 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validNumber(number: int): bool => number >= 1 && number <= 2147483647;
+fn _commandName(kind: Pop3CommandKind): string => match kind {
+    Pop3CommandKind.User => "USER", Pop3CommandKind.Pass => "PASS", Pop3CommandKind.Apop => "APOP", Pop3CommandKind.Stat => "STAT", Pop3CommandKind.List => "LIST", Pop3CommandKind.Uidl => "UIDL", Pop3CommandKind.Retr => "RETR", Pop3CommandKind.Dele => "DELE", Pop3CommandKind.Noop => "NOOP", Pop3CommandKind.Rset => "RSET", Pop3CommandKind.Quit => "QUIT"
+};
+fn _emptyCommand(kind: Pop3CommandKind): Pop3Command => new Pop3Command {
+    kind: kind, argument: "", extra: "", number: - 1
+};
+export fn pop3UserCommand(name: &string): Pop3Command => new Pop3Command {
+    kind: Pop3CommandKind.User, argument: clone(name), extra: "", number: - 1
+};
+export fn pop3PassCommand(password: &string): Pop3Command => new Pop3Command {
+    kind: Pop3CommandKind.Pass, argument: clone(password), extra: "", number: - 1
+};
+export fn pop3ApopCommand(identity: &string, digest: &string): Pop3Command => new Pop3Command {
+    kind: Pop3CommandKind.Apop, argument: clone(identity), extra: clone(digest), number: - 1
+};
+export fn pop3StatCommand(): Pop3Command => _emptyCommand(Pop3CommandKind.Stat);
+export fn pop3ListCommand(): Pop3Command => _emptyCommand(Pop3CommandKind.List);
+export fn pop3ListMessageCommand(number: int): Pop3Command => new Pop3Command {
+    kind: Pop3CommandKind.List, argument: "", extra: "", number: number
+};
+export fn pop3UidlCommand(): Pop3Command => _emptyCommand(Pop3CommandKind.Uidl);
+export fn pop3UidlMessageCommand(number: int): Pop3Command => new Pop3Command {
+    kind: Pop3CommandKind.Uidl, argument: "", extra: "", number: number
+};
+export fn pop3RetrCommand(number: int): Pop3Command => new Pop3Command {
+    kind: Pop3CommandKind.Retr, argument: "", extra: "", number: number
+};
+export fn pop3DeleCommand(number: int): Pop3Command => new Pop3Command {
+    kind: Pop3CommandKind.Dele, argument: "", extra: "", number: number
+};
+export fn pop3NoopCommand(): Pop3Command => _emptyCommand(Pop3CommandKind.Noop);
+export fn pop3RsetCommand(): Pop3Command => _emptyCommand(Pop3CommandKind.Rset);
+export fn pop3QuitCommand(): Pop3Command => _emptyCommand(Pop3CommandKind.Quit);
+fn _numberSuffix(number: int, rule: &string): Result<string, Pop3Error> {
+    if !_validNumber(number) {
+        return Err(_error(Pop3ErrorKind.InvalidArgument, rule, "POP3 message number must be within 1 to 2147483647"));
+    }
+    return Ok(" " + number.toString());
+}
+export fn serializePop3Command(command: &Pop3Command): Result<string, Pop3Error> {
+    let text = _commandName(command.kind);
+    match command.kind {
+        Pop3CommandKind.User => {
+            if !_validCredential(&command.argument) || command.extra.length != 0 || command.number != - 1 {
+                return Err(_error(Pop3ErrorKind.InvalidArgument, "mail.pop3.command.user", "USER argument is not a bounded printable credential"));
+            }
+            text += " " + command.argument;
+        }, Pop3CommandKind.Pass => {
+            if !_validCredential(&command.argument) || command.extra.length != 0 || command.number != - 1 {
+                return Err(_error(Pop3ErrorKind.InvalidArgument, "mail.pop3.command.pass", "PASS argument is not a bounded printable credential"));
+            }
+            text += " " + command.argument;
+        }, Pop3CommandKind.Apop => {
+            if !_validApopIdentity(&command.argument) || !_validApopDigest(&command.extra) || command.number != - 1 {
+                return Err(_error(Pop3ErrorKind.InvalidArgument, "mail.pop3.command.apop", "APOP requires a bounded identity and a 32-digit hexadecimal digest"));
+            }
+            text += " " + command.argument + " " + command.extra;
+        }, Pop3CommandKind.Stat => {
+            if command.argument.length != 0 || command.extra.length != 0 || command.number != - 1 {
+                return Err(_error(Pop3ErrorKind.InvalidCommand, "mail.pop3.command.argument", "POP3 command does not take an argument"));
+            }
+        }, Pop3CommandKind.Noop => {
+            if command.argument.length != 0 || command.extra.length != 0 || command.number != - 1 {
+                return Err(_error(Pop3ErrorKind.InvalidCommand, "mail.pop3.command.argument", "POP3 command does not take an argument"));
+            }
+        }, Pop3CommandKind.Rset => {
+            if command.argument.length != 0 || command.extra.length != 0 || command.number != - 1 {
+                return Err(_error(Pop3ErrorKind.InvalidCommand, "mail.pop3.command.argument", "POP3 command does not take an argument"));
+            }
+        }, Pop3CommandKind.Quit => {
+            if command.argument.length != 0 || command.extra.length != 0 || command.number != - 1 {
+                return Err(_error(Pop3ErrorKind.InvalidCommand, "mail.pop3.command.argument", "POP3 command does not take an argument"));
+            }
+        }, Pop3CommandKind.List => {
+            if command.argument.length != 0 || command.extra.length != 0 {
+                return Err(_error(Pop3ErrorKind.InvalidCommand, "mail.pop3.command.argument", "LIST only accepts an optional message number"));
+            }
+            if command.number != - 1 {
+                text += _numberSuffix(command.number, "mail.pop3.command.number")?;
+            }
+        }, Pop3CommandKind.Uidl => {
+            if command.argument.length != 0 || command.extra.length != 0 {
+                return Err(_error(Pop3ErrorKind.InvalidCommand, "mail.pop3.command.argument", "UIDL only accepts an optional message number"));
+            }
+            if command.number != - 1 {
+                text += _numberSuffix(command.number, "mail.pop3.command.number")?;
+            }
+        }, Pop3CommandKind.Retr => {
+            if command.argument.length != 0 || command.extra.length != 0 {
+                return Err(_error(Pop3ErrorKind.InvalidCommand, "mail.pop3.command.argument", "POP3 command only accepts a message number"));
+            }
+            text += _numberSuffix(command.number, "mail.pop3.command.number")?;
+        }, Pop3CommandKind.Dele => {
+            if command.argument.length != 0 || command.extra.length != 0 {
+                return Err(_error(Pop3ErrorKind.InvalidCommand, "mail.pop3.command.argument", "POP3 command only accepts a message number"));
+            }
+            text += _numberSuffix(command.number, "mail.pop3.command.number")?;
+        },
+    }
+    if text.length + 2 > POP3_MAX_LINE_UNITS {
+        return Err(_limit("mail.pop3.command.limit", "POP3 command exceeds the 512-unit line limit"));
+    }
+    return Ok(text + "\r\n");
+}
+fn _lineBody(text: &string, rule: &string, maxUnits: int): Result<string, Pop3Error> {
+    if text.length < 2 || text.length > maxUnits + 2 {
+        return Err(_limit(rule, "POP3 line exceeds its size limit"));
+    }
+    if !_crlfValid(text) || !endsWith(text, "\r\n") {
+        return Err(_error(Pop3ErrorKind.InvalidCrlf, rule, "POP3 line must end with CRLF and contain no bare line break"));
+    }
+    let index = 0;
+    while index < text.length - 2 {
+        const unit = _unit(text, index);
+        if unit == 0 || unit == 13 || unit == 10 {
+            return Err(_error(Pop3ErrorKind.InvalidCrlf, rule, "POP3 line contains an embedded line break"));
+        }
+        index += 1;
+    }
+    return Ok(slice(text, 0, text.length - 2));
+}
+fn _textField(text: &string, rule: &string, maxUnits: int): Result<string, Pop3Error> {
+    if text.length > maxUnits {
+        return Err(_limit(rule, "POP3 response text exceeds its size limit"));
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit == 0 || unit == 13 || unit == 10 {
+            return Err(_error(Pop3ErrorKind.InvalidCrlf, rule, "POP3 response text contains an embedded line break"));
+        }
+        index += 1;
+    }
+    return Ok(text);
+}
+export fn parsePop3ResponseLine(text: &string): Result<Pop3Response, Pop3Error> {
+    const line = _lineBody(text, "mail.pop3.response.line", POP3_MAX_LINE_UNITS)?;
+    if startsWith(&line, "+OK") {
+        if line.length > 3 && _unit(&line, 3) != 32 {
+            return Err(_error(Pop3ErrorKind.InvalidResponse, "mail.pop3.response.status", "POP3 status indicator is not followed by a space"));
+        }
+        let statusText = "";
+        if line.length > 4 {
+            statusText = slice(&line, 4, line.length);
+        }
+        if !_statusTextValid(&statusText) {
+            return Err(_error(Pop3ErrorKind.InvalidResponse, "mail.pop3.response.text", "POP3 response text contains a control character"));
+        }
+        return Ok(new Pop3Response {
+            status: Pop3Status.Positive, text: statusText
+        });
+    }
+    if startsWith(&line, "-ERR") {
+        if line.length > 4 && _unit(&line, 4) != 32 {
+            return Err(_error(Pop3ErrorKind.InvalidResponse, "mail.pop3.response.status", "POP3 status indicator is not followed by a space"));
+        }
+        let statusText = "";
+        if line.length > 5 {
+            statusText = slice(&line, 5, line.length);
+        }
+        if !_statusTextValid(&statusText) {
+            return Err(_error(Pop3ErrorKind.InvalidResponse, "mail.pop3.response.text", "POP3 response text contains a control character"));
+        }
+        return Ok(new Pop3Response {
+            status: Pop3Status.Negative, text: statusText
+        });
+    }
+    return Err(_error(Pop3ErrorKind.InvalidResponse, "mail.pop3.response.status", "POP3 response must begin with +OK or -ERR"));
+}
+fn _statusTextValid(text: &string): bool {
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit == 0 || unit == 13 || unit == 10 || unit == 127 || unit < 32 && unit != 9 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+export fn Pop3Response.isOk(self: &Self): bool => self.status == Pop3Status.Positive;
+fn _splitPair(text: &string, rule: &string): Result<int[], Pop3Error> {
+    let values: int[] = [];
+    let index = 0;
+    while index < text.length {
+        while index < text.length && _isSpace(_unit(text, index)) {
+            index += 1;
+        }
+        if index >= text.length {
+            break;
+        }
+        const start = index;
+        while index < text.length && !_isSpace(_unit(text, index)) {
+            index += 1;
+        }
+        values.push(_parseNonNegative(slice(text, start, index), rule)?);
+        if values.length > 2 {
+            return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 response contains more fields than expected"));
+        }
+    }
+    return Ok(values);
+}
+fn _listingLine(line: &string, rule: &string): Result<Pop3Listing, Pop3Error> {
+    const body = _lineBody(line, rule, POP3_MAX_LINE_UNITS)?;
+    const values = _splitPair(&body, rule)?;
+    if values.length != 2 {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 scan listing must contain a message number and size"));
+    }
+    if values[0] < 1 {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 scan listing message number must be positive"));
+    }
+    return Ok(new Pop3Listing {
+        number: values[0], size: values[1]
+    });
+}
+fn _uidLine(line: &string, rule: &string): Result<Pop3Uid, Pop3Error> {
+    const body = _lineBody(line, rule, POP3_MAX_LINE_UNITS)?;
+    let split = - 1;
+    let index = 0;
+    while index < body.length {
+        if _isSpace(_unit(&body, index)) {
+            split = index;
+            break;
+        }
+        index += 1;
+    }
+    if split < 1 {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 UID listing must contain a message number and unique-id"));
+    }
+    const number = _parsePositive(slice(&body, 0, split), rule)?;
+    let start = split;
+    while start < body.length && _isSpace(_unit(&body, start)) {
+        start += 1;
+    }
+    if start >= body.length {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 UID listing is missing its unique-id"));
+    }
+    const uid = slice(&body, start, body.length);
+    if !_validUid(&uid) {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, rule, "POP3 unique-id is not bounded printable text"));
+    }
+    return Ok(new Pop3Uid {
+        number: number, uid: uid
+    });
+}
+fn _dotStuff(text: &string): Result<string, Pop3Error> {
+    if text.length > POP3_MAX_MESSAGE_UNITS {
+        return Err(_limit("mail.pop3.message.limit", "POP3 message exceeds the 1048576-unit limit"));
+    }
+    if !_crlfValid(text) {
+        return Err(_error(Pop3ErrorKind.InvalidCrlf, "mail.pop3.message.crlf", "POP3 message contains a bare line break"));
+    }
+    if text.length == 0 {
+        return Ok("");
+    }
+    let normalized = text;
+    if !endsWith(&normalized, "\r\n") {
+        normalized += "\r\n";
+    }
+    let builder = TextBuilder.make();
+    let start = 0;
+    let lines = 0;
+    while start < normalized.length {
+        let end = indexOf(&normalized, "\r\n", start);
+        if end < 0 {
+            end = normalized.length;
+        }
+        const line = slice(&normalized, start, end);
+        if line.length > POP3_MAX_MESSAGE_LINE_UNITS {
+            return Err(_limit("mail.pop3.message.line-limit", "POP3 message line exceeds the 998-unit limit"));
+        }
+        lines += 1;
+        if lines > POP3_MAX_MESSAGE_LINES {
+            return Err(_limit("mail.pop3.message.lines", "POP3 message exceeds the 65536-line limit"));
+        }
+        if line.length > 0 && _unit(&line, 0) == 46 {
+            builder.append(".");
+        }
+        builder.append(&line);
+        builder.append("\r\n");
+        if builder.length() > POP3_MAX_STUFFED_UNITS {
+            return Err(_limit("mail.pop3.message.stuffed-limit", "dot-stuffed message exceeds its size limit"));
+        }
+        start = end + 2;
+    }
+    return Ok(builder.finish());
+}
+fn _dotUnstuff(text: &string): Result<string, Pop3Error> {
+    if text.length > POP3_MAX_STUFFED_UNITS {
+        return Err(_limit("mail.pop3.message.stuffed-limit", "dot-stuffed message exceeds its size limit"));
+    }
+    if !_crlfValid(text) {
+        return Err(_error(Pop3ErrorKind.InvalidCrlf, "mail.pop3.message.crlf", "POP3 message contains a bare line break"));
+    }
+    if text.length == 0 {
+        return Ok("");
+    }
+    if !endsWith(text, "\r\n") {
+        return Err(_error(Pop3ErrorKind.InvalidData, "mail.pop3.message.termination", "POP3 message must end with CRLF"));
+    }
+    let builder = TextBuilder.make();
+    let start = 0;
+    let lines = 0;
+    while start < text.length {
+        let end = indexOf(text, "\r\n", start);
+        if end < 0 {
+            end = text.length;
+        }
+        const line = slice(text, start, end);
+        if line.length > POP3_MAX_MESSAGE_LINE_UNITS {
+            return Err(_limit("mail.pop3.message.line-limit", "POP3 message line exceeds the 998-unit limit"));
+        }
+        lines += 1;
+        if lines > POP3_MAX_MESSAGE_LINES {
+            return Err(_limit("mail.pop3.message.lines", "POP3 message exceeds the 65536-line limit"));
+        }
+        if line.length > 0 && _unit(&line, 0) == 46 {
+            if line.length < 2 || _unit(&line, 1) != 46 {
+                return Err(_error(Pop3ErrorKind.InvalidData, "mail.pop3.message.dot", "POP3 message has an unstuffed leading dot"));
+            }
+            builder.append(slice(&line, 1, line.length));
+        } else {
+            builder.append(&line);
+        }
+        builder.append("\r\n");
+        if builder.length() > POP3_MAX_MESSAGE_UNITS {
+            return Err(_limit("mail.pop3.message.limit", "unstuffed message exceeds the 1048576-unit limit"));
+        }
+        start = end + 2;
+    }
+    return Ok(builder.finish());
+}
+export fn pop3StuffMessage(data: &string): Result<string, Pop3Error> => _dotStuff(data);
+export fn pop3UnstuffMessage(data: &string): Result<string, Pop3Error> => _dotUnstuff(data);
+fn _readLine<T: Pop3Transport>(transport: &mut T, rule: &string, maxUnits: int): Result<string, Pop3Error> {
+    const line = transport.readLine()?;
+    if line.length > maxUnits + 2 {
+        return Err(_limit(rule, "POP3 line exceeds its size limit"));
+    }
+    if line.length < 2 || !_crlfValid(&line) || !endsWith(&line, "\r\n") {
+        return Err(_error(Pop3ErrorKind.InvalidCrlf, rule, "POP3 line must end with CRLF and contain no bare line break"));
+    }
+    return Ok(line);
+}
+fn _readResponse<T: Pop3Transport>(transport: &mut T): Result<Pop3Response, Pop3Error> {
+    const line = _readLine(transport, "mail.pop3.response.line", POP3_MAX_LINE_UNITS)?;
+    return parsePop3ResponseLine(&line);
+}
+fn _send<T: Pop3Transport>(transport: &mut T, command: &Pop3Command): Result<Pop3Response, Pop3Error> {
+    const wire = serializePop3Command(command)?;
+    transport.send(&wire)?;
+    return _readResponse(transport);
+}
+fn _requireOk(response: &Pop3Response, kind: Pop3ErrorKind, rule: &string, message: &string): Result<null, Pop3Error> {
+    if response.status != Pop3Status.Positive {
+        return Err(_error(kind, rule, message));
+    }
+    return Ok(null);
+}
+fn _requirePhase(session: &Pop3Session, phase: Pop3Phase, rule: &string): Result<null, Pop3Error> {
+    if session.phase != phase {
+        return Err(_error(Pop3ErrorKind.UnexpectedResponse, rule, "POP3 command is not valid in the current session phase"));
+    }
+    return Ok(null);
+}
+fn _readMultiline<T: Pop3Transport>(transport: &mut T, maxLines: int, maxUnits: int, maxLineUnits: int, lineRule: &string): Result<string[], Pop3Error> {
+    let lines: string[] = [];
+    let units = 0;
+    while true {
+        const line = _readLine(transport, lineRule, maxLineUnits)?;
+        if line == ".\r\n" {
+            return Ok(lines);
+        }
+        if lines.length >= maxLines {
+            return Err(_limit("mail.pop3.message.lines", "POP3 multiline response exceeds its line limit"));
+        }
+        units += line.length;
+        if units > maxUnits {
+            return Err(_limit("mail.pop3.message.stuffed-limit", "POP3 multiline response exceeds its size limit"));
+        }
+        lines.push(line);
+    }
+}
+export fn pop3Connect<T: Pop3Transport>(transport: &mut T): Result<Pop3Session, Pop3Error> {
+    transport.connect()?;
+    const response = _readResponse(transport)?;
+    if response.status != Pop3Status.Positive {
+        return Err(_error(Pop3ErrorKind.UnexpectedResponse, "mail.pop3.greeting", "POP3 server did not send a positive greeting"));
+    }
+    return Ok(new Pop3Session {
+        phase: Pop3Phase.Authorization, greeting: response.text
+    });
+}
+export fn pop3Login<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T, user: &string, password: &string): Result<null, Pop3Error> {
+    _requirePhase(session, Pop3Phase.Authorization, "mail.pop3.auth.state")?;
+    const userCommand = pop3UserCommand(user);
+    const userResponse = _send(transport, &userCommand)?;
+    _requireOk(&userResponse, Pop3ErrorKind.AuthenticationFailure, "mail.pop3.auth.user", "POP3 server did not accept the USER command")?;
+    const passCommand = pop3PassCommand(password);
+    const passResponse = _send(transport, &passCommand)?;
+    _requireOk(&passResponse, Pop3ErrorKind.AuthenticationFailure, "mail.pop3.auth.pass", "POP3 server did not accept the PASS command")?;
+    session.phase = Pop3Phase.Transaction;
+    return Ok(null);
+}
+export fn pop3Apop<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T, identity: &string, digest: &string): Result<null, Pop3Error> {
+    _requirePhase(session, Pop3Phase.Authorization, "mail.pop3.auth.state")?;
+    const command = pop3ApopCommand(identity, digest);
+    const response = _send(transport, &command)?;
+    _requireOk(&response, Pop3ErrorKind.AuthenticationFailure, "mail.pop3.auth.apop", "POP3 server did not accept the APOP command")?;
+    session.phase = Pop3Phase.Transaction;
+    return Ok(null);
+}
+export fn pop3Stat<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T): Result<Pop3Stat, Pop3Error> {
+    _requirePhase(session, Pop3Phase.Transaction, "mail.pop3.state")?;
+    const response = _send(transport, pop3StatCommand())?;
+    _requireOk(&response, Pop3ErrorKind.ServerError, "mail.pop3.stat", "POP3 server rejected STAT")?;
+    const values = _splitPair(&response.text, "mail.pop3.stat")?;
+    if values.length != 2 {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, "mail.pop3.stat", "POP3 STAT response must contain a count and size"));
+    }
+    return Ok(new Pop3Stat {
+        count: values[0], size: values[1]
+    });
+}
+export fn pop3List<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T): Result<Pop3Listing[], Pop3Error> {
+    _requirePhase(session, Pop3Phase.Transaction, "mail.pop3.state")?;
+    const response = _send(transport, pop3ListCommand())?;
+    _requireOk(&response, Pop3ErrorKind.ServerError, "mail.pop3.list", "POP3 server rejected LIST")?;
+    const lines = _readMultiline(transport, POP3_MAX_LIST_ENTRIES, POP3_MAX_STUFFED_UNITS, POP3_MAX_LINE_UNITS, "mail.pop3.list.line")?;
+    if lines.length > POP3_MAX_LIST_ENTRIES {
+        return Err(_limit("mail.pop3.list.entries", "POP3 LIST response exceeds its entry limit"));
+    }
+    let result: Pop3Listing[] = [];
+    let index = 0;
+    while index < lines.length {
+        result.push(_listingLine(&lines[index], "mail.pop3.list.line")?);
+        index += 1;
+    }
+    return Ok(result);
+}
+export fn pop3ListMessage<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T, number: int): Result<Pop3Listing, Pop3Error> {
+    _requirePhase(session, Pop3Phase.Transaction, "mail.pop3.state")?;
+    const response = _send(transport, pop3ListMessageCommand(number))?;
+    _requireOk(&response, Pop3ErrorKind.ServerError, "mail.pop3.list.number", "POP3 server rejected LIST for the message number")?;
+    const body = _textField(&response.text, "mail.pop3.list.number", POP3_MAX_LINE_UNITS)?;
+    const values = _splitPair(&body, "mail.pop3.list.number")?;
+    if values.length != 2 {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, "mail.pop3.list.number", "POP3 LIST response must contain a message number and size"));
+    }
+    if values[0] != number {
+        return Err(_error(Pop3ErrorKind.UnexpectedResponse, "mail.pop3.list.number", "POP3 LIST response names a different message"));
+    }
+    return Ok(new Pop3Listing {
+        number: values[0], size: values[1]
+    });
+}
+export fn pop3Uidl<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T): Result<Pop3Uid[], Pop3Error> {
+    _requirePhase(session, Pop3Phase.Transaction, "mail.pop3.state")?;
+    const response = _send(transport, pop3UidlCommand())?;
+    _requireOk(&response, Pop3ErrorKind.ServerError, "mail.pop3.uidl", "POP3 server rejected UIDL")?;
+    const lines = _readMultiline(transport, POP3_MAX_LIST_ENTRIES, POP3_MAX_STUFFED_UNITS, POP3_MAX_LINE_UNITS, "mail.pop3.uidl.line")?;
+    let result: Pop3Uid[] = [];
+    let index = 0;
+    while index < lines.length {
+        result.push(_uidLine(&lines[index], "mail.pop3.uidl.line")?);
+        index += 1;
+    }
+    return Ok(result);
+}
+export fn pop3UidlMessage<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T, number: int): Result<Pop3Uid, Pop3Error> {
+    _requirePhase(session, Pop3Phase.Transaction, "mail.pop3.state")?;
+    const response = _send(transport, pop3UidlMessageCommand(number))?;
+    _requireOk(&response, Pop3ErrorKind.ServerError, "mail.pop3.uidl.number", "POP3 server rejected UIDL for the message number")?;
+    const body = _textField(&response.text, "mail.pop3.uidl.number", POP3_MAX_LINE_UNITS)?;
+    let split = - 1;
+    let index = 0;
+    while index < body.length {
+        if _isSpace(_unit(&body, index)) {
+            split = index;
+            break;
+        }
+        index += 1;
+    }
+    if split < 1 {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, "mail.pop3.uidl.number", "POP3 UIDL response must contain a message number and unique-id"));
+    }
+    const parsedNumber = _parsePositive(slice(&body, 0, split), "mail.pop3.uidl.number")?;
+    if parsedNumber != number {
+        return Err(_error(Pop3ErrorKind.UnexpectedResponse, "mail.pop3.uidl.number", "POP3 UIDL response names a different message"));
+    }
+    let start = split;
+    while start < body.length && _isSpace(_unit(&body, start)) {
+        start += 1;
+    }
+    if start >= body.length {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, "mail.pop3.uidl.number", "POP3 UIDL response is missing its unique-id"));
+    }
+    const uid = slice(&body, start, body.length);
+    if !_validUid(&uid) {
+        return Err(_error(Pop3ErrorKind.InvalidResponse, "mail.pop3.uidl.number", "POP3 unique-id is not bounded printable text"));
+    }
+    return Ok(new Pop3Uid {
+        number: parsedNumber, uid: uid
+    });
+}
+export fn pop3Retr<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T, number: int): Result<Pop3Message, Pop3Error> {
+    _requirePhase(session, Pop3Phase.Transaction, "mail.pop3.state")?;
+    const response = _send(transport, pop3RetrCommand(number))?;
+    _requireOk(&response, Pop3ErrorKind.ServerError, "mail.pop3.retr", "POP3 server rejected RETR")?;
+    const lines = _readMultiline(transport, POP3_MAX_MESSAGE_LINES, POP3_MAX_STUFFED_UNITS, POP3_MAX_MESSAGE_LINE_UNITS, "mail.pop3.retr.line")?;
+    let stuffed = TextBuilder.make();
+    let index = 0;
+    while index < lines.length {
+        const line = &lines[index];
+        if line.length > POP3_MAX_MESSAGE_LINE_UNITS + 2 {
+            return Err(_limit("mail.pop3.message.line-limit", "POP3 message line exceeds the 998-unit limit"));
+        }
+        if line.length > 0 && _unit(line, 0) == 46 {
+            if line.length < 2 || _unit(line, 1) != 46 {
+                return Err(_error(Pop3ErrorKind.InvalidData, "mail.pop3.message.dot", "POP3 message has an unstuffed leading dot"));
+            }
+        }
+        stuffed.append(line);
+        if stuffed.length() > POP3_MAX_STUFFED_UNITS {
+            return Err(_limit("mail.pop3.message.stuffed-limit", "dot-stuffed message exceeds its size limit"));
+        }
+        index += 1;
+    }
+    const stuffedText = stuffed.finish();
+    const data = _dotUnstuff(&stuffedText)?;
+    return Ok(new Pop3Message {
+        number: number, data: data
+    });
+}
+export fn pop3Dele<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T, number: int): Result<null, Pop3Error> {
+    _requirePhase(session, Pop3Phase.Transaction, "mail.pop3.state")?;
+    const response = _send(transport, pop3DeleCommand(number))?;
+    _requireOk(&response, Pop3ErrorKind.ServerError, "mail.pop3.dele", "POP3 server rejected DELE")?;
+    return Ok(null);
+}
+export fn pop3Noop<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T): Result<null, Pop3Error> {
+    _requirePhase(session, Pop3Phase.Transaction, "mail.pop3.state")?;
+    const response = _send(transport, pop3NoopCommand())?;
+    _requireOk(&response, Pop3ErrorKind.ServerError, "mail.pop3.noop", "POP3 server rejected NOOP")?;
+    return Ok(null);
+}
+export fn pop3Rset<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T): Result<null, Pop3Error> {
+    _requirePhase(session, Pop3Phase.Transaction, "mail.pop3.state")?;
+    const response = _send(transport, pop3RsetCommand())?;
+    _requireOk(&response, Pop3ErrorKind.ServerError, "mail.pop3.rset", "POP3 server rejected RSET")?;
+    return Ok(null);
+}
+export fn pop3Quit<T: Pop3Transport>(session: &mut Pop3Session, transport: &mut T): Result<null, Pop3Error> {
+    if session.phase == Pop3Phase.Closed {
+        return Err(_error(Pop3ErrorKind.UnexpectedResponse, "mail.pop3.state", "POP3 session is already closed"));
+    }
+    const response = _send(transport, pop3QuitCommand())?;
+    session.phase = Pop3Phase.Closed;
+    _requireOk(&response, Pop3ErrorKind.ServerError, "mail.pop3.quit", "POP3 server rejected QUIT")?;
+    return Ok(null);
+}
+export fn redactPop3Command(command: &Pop3Command): string {
+    match command.kind {
+        Pop3CommandKind.User => {
+            return "USER <redacted>\r\n";
+        }, Pop3CommandKind.Pass => {
+            return "PASS <redacted>\r\n";
+        }, Pop3CommandKind.Apop => {
+            return "APOP <redacted>\r\n";
+        }, Pop3CommandKind.List => {
+            if command.number != - 1 {
+                return "LIST " + command.number.toString() + "\r\n";
+            }
+            return "LIST\r\n";
+        }, Pop3CommandKind.Uidl => {
+            if command.number != - 1 {
+                return "UIDL " + command.number.toString() + "\r\n";
+            }
+            return "UIDL\r\n";
+        }, Pop3CommandKind.Retr => {
+            return "RETR <number>\r\n";
+        }, Pop3CommandKind.Dele => {
+            return "DELE <number>\r\n";
+        }, Pop3CommandKind.Stat => {
+            return "STAT\r\n";
+        }, Pop3CommandKind.Noop => {
+            return "NOOP\r\n";
+        }, Pop3CommandKind.Rset => {
+            return "RSET\r\n";
+        }, Pop3CommandKind.Quit => {
+            return "QUIT\r\n";
+        },
+    }
+}

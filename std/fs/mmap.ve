@@ -1,0 +1,450 @@
+// Bounded read-only and read-write memory mappings with explicit ownership.
+//
+// A mapping is a shared handle with a fixed byte range. Reads copy bytes into
+// owned arrays; writes copy caller bytes into the mapped range. Neither method
+// exposes a native pointer, so a closed mapping cannot be dereferenced through
+// this API. `flush` asks the operating system to write dirty pages, `close`
+// flushes a writable mapping, unmaps it, and makes every later operation fail.
+//
+// `offset` and `length` are validated against the current regular-file size
+// before any mapping call. `length == -1` requests the rest of the file;
+// `length == 0` is a legal empty mapping and is the only result for an empty
+// file. A zero-length mapping owns no native address.
+//
+// The mapping length is capped by MMAP_MAX_BYTES. The file must be a regular
+// file; directories, symlinks in the final component, devices and other
+// special files fail closed. Closing the descriptor after `mmap` is intentional:
+// the mapping remains valid, but callers should not expect the file to be
+// replaceable while a mapping is live. The range reflects the size at open;
+// the caller must not truncate or replace the file through another handle while
+// the mapping exists, because the operating system may then fault on access.
+//
+// Supported targets: macOS, Linux and Windows. Other targets fail closed.
+import {
+    Pointer, fromAddress, nullPointer, bytes as packedBytes, free, readBytes, utf16, utf8
+}
+from "std/ffi";
+import {
+    addressOf, allocate, copy, loadU16, loadU32, loadU64, offset, release
+}
+from "std/raw";
+import {
+    share, read, write, clone
+}
+from "std/memory";
+import {
+    toString
+}
+from "std/text";
+
+/// Maximum bytes in one mapping.
+export const MMAP_MAX_BYTES: int = 1073741824;
+
+/// Access requested for a mapping.
+export enum MmapMode {
+    ReadOnly, ReadWrite
+}
+
+/// Byte range and access mode. Empty offset/length means the whole file.
+export struct MmapOptions {
+    mode: MmapMode = MmapMode.ReadOnly;
+    offset: int = 0;
+    length: int = - 1;
+}
+struct _MappingState {
+    address: Pointer;
+    length: int;
+    skew: int;
+    capacity: int;
+    writable: bool;
+    closed: bool;
+}
+
+
+/// A mapping handle. Copies share close state, so close runs once.
+export struct MappedFile {
+    private _state: Shared<_MappingState>;
+}
+const _MMAP_MAX_INT: int = 2147483647;
+const _MMAP_FAILED: u64 = u64(18446744073709551615);
+const _MMAP_REGULAR: int = 32768;
+fn _validateOptions(options: &MmapOptions): Result<null, string> {
+    if options.offset < 0 {
+        return Err("memory mapping offset must not be negative");
+    }
+    if options.length < - 1 {
+        return Err("memory mapping length must be -1 or nonnegative");
+    }
+    if options.length > MMAP_MAX_BYTES {
+        return Err("memory mapping length exceeds the byte limit");
+    }
+    if options.length >= 0 && options.offset > _MMAP_MAX_INT - options.length {
+        return Err("memory mapping range exceeds the native integer range");
+    }
+    return Ok(null);
+}
+fn _mappingLength(size: u64, options: &MmapOptions): Result<int, string> {
+    if size > u64(_MMAP_MAX_INT) {
+        return Err("mapped file size exceeds the native integer range");
+    }
+    if u64(options.offset) > size {
+        return Err("memory mapping offset starts beyond end of file");
+    }
+    const remaining = size - u64(options.offset);
+    if options.length < 0 {
+        if remaining > u64(MMAP_MAX_BYTES) {
+            return Err("memory mapping length exceeds the byte limit");
+        }
+        return Ok(int(remaining));
+    }
+    if u64(options.length) > remaining {
+        return Err("memory mapping length exceeds file size");
+    }
+    return Ok(options.length);
+}
+fn _range(value: &_MappingState, start: int, length: int): Result<null, string> {
+    if start < 0 || length < 0 {
+        return Err("memory mapping range must be nonnegative");
+    }
+    if start > value.length || length > value.length - start {
+        return Err("memory mapping range is out of bounds");
+    }
+    return Ok(null);
+}
+
+/// Fixed mapped length. Safe to read after close; no native access occurs.
+export fn MappedFile.length(self: &Self): int => read(self._state, value => value.length);
+
+/// True when the mapping was opened read-write.
+export fn MappedFile.writable(self: &Self): bool => read(self._state, value => value.writable);
+
+/// True after close.
+export fn MappedFile.closed(self: &Self): bool => read(self._state, value => value.closed);
+
+/// Copies a bounded range into a new owned byte array. The state lock is held
+/// across the copy, so a concurrent close cannot unmap the range first.
+export fn MappedFile.read(self: &Self, start: int, length: int): Result<u8[], string> {
+    return read(self._state, (value: &_MappingState): Result<u8[], string> => {
+        if value.closed {
+            return Err("memory mapping is closed");
+        }
+        _range(value, start, length)?; if length == 0 {
+            return Ok([]);
+        }
+        return unsafe readBytes(fromAddress(value.address.address() + u64(value.skew + start)), length);
+    });
+}
+
+/// Copies caller bytes into a read-write mapping. Writes never grow the file.
+export fn MappedFile.write(self: &Self, start: int, values: &u8[]): Result<bool, string> {
+    return write(self._state, (value: &mut _MappingState): Result<bool, string> => {
+        if value.closed {
+            return Err("memory mapping is closed");
+        }
+        if !value.writable {
+            return Err("memory mapping is read-only");
+        }
+        _range(value, start, values.length)?; if values.length == 0 {
+            return Ok(true);
+        }
+        const packed = packedBytes(values); const packedAddress = packed.address(); defer {
+            unsafe free(fromAddress(packedAddress));
+        }
+        unsafe copy(offset(&value.address, i64(value.skew + start)), fromAddress(packedAddress), u64(values.length)); return Ok(true);
+    });
+}
+
+/// Requests that dirty pages be written. Read-only and empty mappings succeed
+/// without a native call. A closed mapping fails.
+export fn MappedFile.flush(self: &Self): Result<bool, string> {
+    return read(self._state, (value: &_MappingState): Result<bool, string> => {
+        if value.closed {
+            return Err("memory mapping is closed");
+        }
+        if value.capacity == 0 || !value.writable {
+            return Ok(true);
+        }
+        return _flushNative(&value.address, value.capacity);
+    });
+}
+
+/// Flushes a writable mapping, unmaps it, and marks the handle closed. Returns
+/// false when another alias already closed it. A native flush or unmap error is
+/// reported after the handle becomes closed.
+export fn MappedFile.close(self: &Self): Result<bool, string> {
+    return write(self._state, (value: &mut _MappingState): Result<bool, string> => {
+        if value.closed {
+            return Ok(false);
+        }
+        value.closed = true; let failure = ""; if value.writable && value.capacity > 0 {
+            match _flushNative(&value.address, value.capacity) {
+                Ok(_) => {}, Err(error) => {
+                    failure = error;
+                }
+            }
+        }
+        if value.capacity > 0 {
+            match _unmapNative(&value.address, value.capacity) {
+                Ok(_) => {}, Err(error) => {
+                    if failure == "" {
+                        failure = error;
+                    } else {
+                        failure = failure + "; " + error;
+                    }
+                }
+            }
+        }
+        if failure != "" {
+            return Err(failure);
+        }
+        return Ok(true);
+    });
+}
+@cfg(os == "macos" || os == "linux") {
+    import native fn _mmapOpen(path: Pointer, flags: int, ... mode: int): int from "c" as "open";
+    import native fn _mmapClose(descriptor: int): int from "c" as "close";
+    import native fn _mmapNative(address: Pointer, length: u64, protection: int, flags: int, descriptor: int, position: i64): Pointer from "c" as "mmap";
+    import native fn _mmapUnmap(address: Pointer, length: u64): int from "c" as "munmap";
+    import native fn _mmapSync(address: Pointer, length: u64, flags: int): int from "c" as "msync";
+    import native fn _mmapPageSize(): int from "c" as "getpagesize";
+    @cfg(os == "macos") {
+        @cfg(arch == "x86_64") {
+            import native fn _mmapStat(descriptor: int, info: Pointer): int from "c" as "fstat$INODE64";
+        } else {
+            import native fn _mmapStat(descriptor: int, info: Pointer): int from "c" as "fstat";
+        }
+        import native fn _mmapErrno(): Pointer from "c" as "__error";
+        const _MMAP_OPEN_READ: int = 0x1000104; // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+        const _MMAP_OPEN_WRITE: int = 0x1000106; // O_RDWR plus the same flags
+        const _MMAP_STAT_SIZE: u64 = 144;
+        const _MMAP_MODE_OFFSET: i64 = 4;
+        const _MMAP_MODE_WIDTH: int = 2;
+        const _MMAP_SIZE_OFFSET: i64 = 96;
+    } else {
+        import native fn _mmapStat(descriptor: int, info: Pointer): int from "c" as "fstat";
+        import native fn _mmapErrno(): Pointer from "c" as "__errno_location";
+        const _MMAP_OPEN_READ: int = 0xA0800; // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+        const _MMAP_OPEN_WRITE: int = 0xA0802; // O_RDWR plus the same flags
+        @cfg(arch == "aarch64") {
+            const _MMAP_STAT_SIZE: u64 = 128;
+            const _MMAP_MODE_OFFSET: i64 = 16;
+            const _MMAP_MODE_WIDTH: int = 4;
+        } else {
+            const _MMAP_STAT_SIZE: u64 = 144;
+            const _MMAP_MODE_OFFSET: i64 = 24;
+            const _MMAP_MODE_WIDTH: int = 4;
+        }
+        const _MMAP_SIZE_OFFSET: i64 = 48;
+    }
+    fn _mmapError(action: &string): string {
+        const code = unsafe loadU32(fromAddress(_mmapErrno().address()));
+        return action + " (errno=" + toString(int(code)) + ")";
+    }
+    unsafe fn _modeOf(storage: &Pointer): int {
+        if _MMAP_MODE_WIDTH == 2 {
+            return int(loadU16(offset(storage, _MMAP_MODE_OFFSET)));
+        }
+        return int(loadU32(offset(storage, _MMAP_MODE_OFFSET)));
+    }
+    fn _openMapping(path: &string, options: &MmapOptions): Result<MappedFile, string> {
+        _validateOptions(options)?;
+        const packed = utf8(path)?;
+        const pathAddress = packed.address();
+        defer {
+            unsafe free(fromAddress(pathAddress));
+        }
+        let flags = _MMAP_OPEN_READ;
+        if options.mode == MmapMode.ReadWrite {
+            flags = _MMAP_OPEN_WRITE;
+        }
+        const descriptor = unsafe _mmapOpen(fromAddress(pathAddress), flags, 0);
+        if descriptor < 0 {
+            return Err(_mmapError("cannot open file for memory mapping"));
+        }
+        let descriptorOpen = true;
+        defer {
+            if descriptorOpen {
+                const ignored = unsafe _mmapClose(descriptor);
+            }
+        }
+        const info = unsafe allocate(_MMAP_STAT_SIZE);
+        const infoAddress = info.address();
+        defer {
+            unsafe release(fromAddress(infoAddress));
+        }
+        if unsafe _mmapStat(descriptor, fromAddress(infoAddress)) != 0 {
+            return Err(_mmapError("cannot inspect memory-mapped file"));
+        }
+        const mode = unsafe _modeOf(fromAddress(infoAddress));
+        if (mode & 61440) != _MMAP_REGULAR {
+            return Err("memory mapping requires a regular file");
+        }
+        const size = unsafe loadU64(unsafe offset(fromAddress(infoAddress), _MMAP_SIZE_OFFSET));
+        const length = _mappingLength(size, options)?;
+        if length == 0 {
+            return Ok(new MappedFile {
+                _state: share(new _MappingState {
+                    address: nullPointer(), length: 0, skew: 0, capacity: 0, writable: options.mode == MmapMode.ReadWrite, closed: false
+                })
+            });
+        }
+        const pageSize = u64(unsafe _mmapPageSize());
+        if pageSize == u64(0) {
+            return Err("cannot read the memory page size");
+        }
+        const requestOffset = u64(options.offset);
+        const skew = int(requestOffset % pageSize);
+        const alignedOffset = requestOffset - u64(skew);
+        const capacity = skew + length;
+        let protection = 1; // PROT_READ
+        let mappingFlags = 2; // MAP_PRIVATE
+        if options.mode == MmapMode.ReadWrite {
+            protection = 3;
+            mappingFlags = 1;
+        }
+        const address = unsafe _mmapNative(nullPointer(), u64(capacity), protection, mappingFlags, descriptor, i64(alignedOffset));
+        if address.address() == _MMAP_FAILED {
+            return Err(_mmapError("cannot create memory mapping"));
+        }
+        if unsafe _mmapClose(descriptor) != 0 {
+            const ignored = unsafe _mmapUnmap(address, u64(capacity));
+            return Err(_mmapError("cannot close mapped file descriptor"));
+        }
+        descriptorOpen = false;
+        return Ok(new MappedFile {
+            _state: share(new _MappingState {
+                address: address, length: length, skew: skew, capacity: capacity, writable: options.mode == MmapMode.ReadWrite, closed: false
+            })
+        });
+    }
+    fn _flushNative(address: &Pointer, length: int): Result<bool, string> {
+        // MS_SYNC asks for a synchronous write of dirty pages.
+        if unsafe _mmapSync(clone(address), u64(length), 16) != 0 {
+            return Err(_mmapError("cannot flush memory mapping"));
+        }
+        return Ok(true);
+    }
+    fn _unmapNative(address: &Pointer, length: int): Result<bool, string> {
+        if unsafe _mmapUnmap(clone(address), u64(length)) != 0 {
+            return Err("cannot release memory mapping");
+        }
+        return Ok(true);
+    }
+}
+@cfg(os == "windows") {
+    import native fn _mapCreateFileW(path: Pointer, access: u32, sharing: u32, security: Pointer, creation: u32, attributes: u32, template: u64): u64 from "kernel32.dll" as "CreateFileW";
+    import native fn _mapCloseHandle(handle: u64): int from "kernel32.dll" as "CloseHandle";
+    import native fn _mapGetSize(handle: u64, size: Pointer): int from "kernel32.dll" as "GetFileSizeEx";
+    import native fn _mapGetInfo(handle: u64, info: Pointer): int from "kernel32.dll" as "GetFileInformationByHandle";
+    import native fn _mapCreateMapping(handle: u64, security: Pointer, protection: u32, high: u32, low: u32, name: Pointer): u64 from "kernel32.dll" as "CreateFileMappingW";
+    import native fn _mapView(mapping: u64, access: u32, high: u32, low: u32, length: u64): Pointer from "kernel32.dll" as "MapViewOfFile";
+    import native fn _mapUnview(address: Pointer): int from "kernel32.dll" as "UnmapViewOfFile";
+    import native fn _mapFlushView(address: Pointer, length: u64): int from "kernel32.dll" as "FlushViewOfFile";
+    const _MAP_INVALID_HANDLE: u64 = u64(18446744073709551615);
+    const _MAP_FILE_ATTRIBUTE_DIRECTORY: u32 = u32(16);
+    const _MAP_FILE_ATTRIBUTE_REPARSE_POINT: u32 = u32(1024);
+    // MapViewOfFile requires offsets aligned to the 64 KiB allocation
+    // granularity on supported Windows releases.
+    const _MAP_GRANULARITY: u64 = u64(65536);
+    fn _openMapping(path: &string, options: &MmapOptions): Result<MappedFile, string> {
+        _validateOptions(options)?;
+        const wide = utf16(path)?;
+        const pathAddress = wide.address();
+        defer {
+            unsafe free(fromAddress(pathAddress));
+        }
+        let access = u32(2147483648); // GENERIC_READ
+        if options.mode == MmapMode.ReadWrite {
+            access = u32(3221225472);
+        } // GENERIC_READ | GENERIC_WRITE
+        // FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT rejects a final
+        // symbolic link or junction instead of mapping its target.
+        const handle = unsafe _mapCreateFileW(fromAddress(pathAddress), access, u32(7), nullPointer(), u32(3), u32(2097280), u64(0));
+        if handle == _MAP_INVALID_HANDLE {
+            return Err("cannot open file for memory mapping");
+        }
+        defer {
+            const ignored = unsafe _mapCloseHandle(handle);
+        }
+        const info = unsafe allocate(u64(56));
+        const infoAddress = info.address();
+        defer {
+            unsafe release(fromAddress(infoAddress));
+        }
+        if unsafe _mapGetInfo(handle, fromAddress(infoAddress)) == 0 {
+            return Err("cannot inspect memory-mapped file");
+        }
+        const attributes = unsafe loadU32(fromAddress(infoAddress));
+        if (attributes & _MAP_FILE_ATTRIBUTE_DIRECTORY) != u32(0) || (attributes & _MAP_FILE_ATTRIBUTE_REPARSE_POINT) != u32(0) {
+            return Err("memory mapping requires a regular file");
+        }
+        let size: i64 = 0;
+        if unsafe _mapGetSize(handle, unsafe addressOf(size)) == 0 || size < 0 {
+            return Err("cannot read memory-mapped file size");
+        }
+        const length = _mappingLength(u64(size), options)?;
+        if length == 0 {
+            return Ok(new MappedFile {
+                _state: share(new _MappingState {
+                    address: nullPointer(), length: 0, skew: 0, capacity: 0, writable: options.mode == MmapMode.ReadWrite, closed: false
+                })
+            });
+        }
+        const requestOffset = u64(options.offset);
+        const skew = int(requestOffset % _MAP_GRANULARITY);
+        const alignedOffset = requestOffset - u64(skew);
+        const capacity = skew + length;
+        let protection = u32(2); // PAGE_READONLY
+        let viewAccess = u32(4); // FILE_MAP_READ
+        if options.mode == MmapMode.ReadWrite {
+            protection = u32(4);
+            viewAccess = u32(6);
+        }
+        const mapping = unsafe _mapCreateMapping(handle, nullPointer(), protection, u32(0), u32(capacity), nullPointer());
+        if mapping == u64(0) {
+            return Err("cannot create memory mapping");
+        }
+        const offsetHigh = u32(alignedOffset >> 32);
+        const offsetLow = u32(alignedOffset & u64(4294967295));
+        const address = unsafe _mapView(mapping, viewAccess, offsetHigh, offsetLow, u64(capacity));
+        if address.isNull() {
+            const ignored = unsafe _mapCloseHandle(mapping);
+            return Err("cannot map file view");
+        }
+        if unsafe _mapCloseHandle(mapping) == 0 {
+            const ignored = unsafe _mapUnview(address);
+            return Err("cannot close file mapping handle");
+        }
+        return Ok(new MappedFile {
+            _state: share(new _MappingState {
+                address: address, length: length, skew: skew, capacity: capacity, writable: options.mode == MmapMode.ReadWrite, closed: false
+            })
+        });
+    }
+    fn _flushNative(address: &Pointer, length: int): Result<bool, string> {
+        if unsafe _mapFlushView(clone(address), u64(length)) == 0 {
+            return Err("cannot flush memory mapping");
+        }
+        return Ok(true);
+    }
+    fn _unmapNative(address: &Pointer, _length: int): Result<bool, string> {
+        if unsafe _mapUnview(clone(address)) == 0 {
+            return Err("cannot release memory mapping");
+        }
+        return Ok(true);
+    }
+}
+@cfg(os != "macos" && os != "linux" && os != "windows") {
+    fn _openMapping(_path: &string, _options: &MmapOptions): Result<MappedFile, string> => Err("memory mapping is unsupported on this target");
+    fn _flushNative(_address: &Pointer, _length: int): Result<bool, string> => Err("memory mapping is unsupported on this target");
+    fn _unmapNative(_address: &Pointer, _length: int): Result<bool, string> => Err("memory mapping is unsupported on this target");
+}
+
+/// Opens a read-only mapping of the whole file.
+export fn open(path: &string): Result<MappedFile, string> {
+    const options = new MmapOptions {};
+    return openWith(path, &options);
+}
+
+/// Opens a mapping with the requested mode, offset and length.
+export fn openWith(path: &string, options: &MmapOptions): Result<MappedFile, string> => _openMapping(path, options);

@@ -1,0 +1,473 @@
+// Best-effort filesystem watching implemented by bounded polling.
+//
+// This is deliberately not a kernel event-driven watcher. There is no FSEvents,
+// inotify or ReadDirectoryChangesW subscription, no hidden thread, no callback
+// and no delivery after the handle is closed. `poll` compares metadata
+// snapshots on the calling thread and returns between calls. Changes that are
+// invisible to metadata (same size and timestamp) or that happen between the
+// initial snapshot and `open` are not reported.
+//
+// Paths, directory entries, events and depth are bounded. Exceeding a bound is
+// a typed error, never a silent truncation. Event batches are sorted by path so
+// identical filesystem states produce identical orders within a process.
+//
+// Supported targets: macOS, iOS, Linux, Android and Windows. Other targets fail
+// closed.
+import {
+    Pointer, free, fromAddress, utf16, utf8
+}
+from "std/ffi";
+import {
+    allocate, loadI32, loadU16, loadU32, loadU64, offset, release
+}
+from "std/raw";
+import {
+    share, read, write, clone
+}
+from "std/memory";
+import {
+    Map
+}
+from "std/maps";
+import {
+    FileKind, kind, readDirectory
+}
+from "std/fs";
+import {
+    join
+}
+from "std/path";
+import {
+    monotonicNanos
+}
+from "std/time";
+import {
+    codeUnitAt, toString
+}
+from "std/text";
+
+/// Maximum watched roots in one handle.
+export const WATCH_MAX_PATHS: int = 64;
+/// Maximum events returned by one poll.
+export const WATCH_MAX_EVENTS: int = 4096;
+/// Maximum nodes in one snapshot.
+export const WATCH_MAX_ENTRIES: int = 65536;
+/// Maximum path length in UTF-16 units.
+export const WATCH_MAX_PATH_UNITS: int = 4096;
+/// Maximum recursive depth below each root. One includes root children.
+export const WATCH_MAX_DEPTH: int = 32;
+/// Minimum polling interval.
+export const WATCH_MIN_INTERVAL_MILLIS: int = 10;
+/// Maximum polling interval.
+export const WATCH_MAX_INTERVAL_MILLIS: int = 60000;
+/// Maximum blocking time accepted by one poll.
+export const WATCH_MAX_TIMEOUT_MILLIS: int = 3600000;
+
+/// Observable metadata change. Created and Removed refer to a path; Modified
+/// covers content, size, kind or timestamp changes.
+export enum WatchEventKind {
+    Created, Modified, Removed
+}
+export struct WatchEvent {
+    path: string;
+    kind: WatchEventKind;
+}
+export struct WatchOptions {
+    recursive: bool = false;
+    intervalMillis: int = 100;
+    maxEntries: int = 4096;
+    maxEvents: int = 256;
+    maxPathUnits: int = 4096;
+    maxDepth: int = 16;
+}
+@cfg(os == "macos" || os == "ios" || os == "linux" || os == "android" || os == "windows") {
+    struct _Node {
+        path: string;
+        kind: int;
+        size: u64;
+        seconds: u64;
+        nanos: u64;
+    }
+    struct _WatchState {
+        paths: string[];
+        options: WatchOptions;
+        baseline: Map<string, _Node>;
+        closed: bool;
+    }
+    struct _WatchPlan {
+        paths: string[];
+        options: WatchOptions;
+        baseline: Map<string, _Node>;
+    }
+
+    /// Polling handle. Copies share close and baseline state.
+    export struct Watcher {
+        private _state: Shared<_WatchState>;
+    }
+    @cfg(os == "macos" || os == "ios") {
+        @cfg(arch == "x86_64") {
+            import native fn _watchStat(path: Pointer, info: Pointer): int from "c" as "lstat$INODE64";
+        } else {
+            import native fn _watchStat(path: Pointer, info: Pointer): int from "c" as "lstat";
+        }
+        import native fn _watchErrno(): Pointer from "c" as "__error";
+        const _WATCH_STAT_SIZE: u64 = 144;
+        const _WATCH_MODE_OFFSET: i64 = 4;
+        const _WATCH_MODE_WIDTH: int = 2;
+        const _WATCH_SIZE_OFFSET: i64 = 96;
+        const _WATCH_MTIME_OFFSET: i64 = 48;
+    }
+    @cfg(os == "linux") {
+        import native fn _watchStat(path: Pointer, info: Pointer): int from "c" as "lstat";
+        import native fn _watchErrno(): Pointer from "c" as "__errno_location";
+        @cfg(arch == "aarch64") {
+            const _WATCH_STAT_SIZE: u64 = 128;
+            const _WATCH_MODE_OFFSET: i64 = 16;
+            const _WATCH_MODE_WIDTH: int = 4;
+        } else {
+            const _WATCH_STAT_SIZE: u64 = 144;
+            const _WATCH_MODE_OFFSET: i64 = 24;
+            const _WATCH_MODE_WIDTH: int = 4;
+        }
+        const _WATCH_SIZE_OFFSET: i64 = 48;
+        const _WATCH_MTIME_OFFSET: i64 = 88;
+    }
+    @cfg(os == "android") {
+        import native fn _watchStat(path: Pointer, info: Pointer): int from "c" as "lstat";
+        import native fn _watchErrno(): Pointer from "c" as "__errno";
+        @cfg(arch == "aarch64") {
+            const _WATCH_STAT_SIZE: u64 = 128;
+            const _WATCH_MODE_OFFSET: i64 = 16;
+            const _WATCH_MODE_WIDTH: int = 4;
+        } else {
+            const _WATCH_STAT_SIZE: u64 = 144;
+            const _WATCH_MODE_OFFSET: i64 = 24;
+            const _WATCH_MODE_WIDTH: int = 4;
+        }
+        const _WATCH_SIZE_OFFSET: i64 = 48;
+        const _WATCH_MTIME_OFFSET: i64 = 88;
+    }
+    fn _kindOfMode(mode: int): int {
+        if (mode & 61440) == 32768 {
+            return 1;
+        }
+        if (mode & 61440) == 16384 {
+            return 2;
+        }
+        return 3;
+    }
+    @cfg(os != "windows") {
+        unsafe fn _statNode(path: &string): Result<_Node | null, string> {
+            const packed = utf8(path)?;
+            const pathAddress = packed.address();
+            defer {
+                free(fromAddress(pathAddress));
+            }
+            const storage = allocate(_WATCH_STAT_SIZE);
+            const storageAddress = storage.address();
+            defer {
+                release(fromAddress(storageAddress));
+            }
+            if _watchStat(fromAddress(pathAddress), fromAddress(storageAddress)) != 0 {
+                const error = loadI32(fromAddress(_watchErrno().address()));
+                if error == 2 || error == 20 {
+                    return Ok(null);
+                }
+                return Err("cannot inspect watch path (errno=" + toString(error) + ")");
+            }
+            let mode = 0;
+            if _WATCH_MODE_WIDTH == 2 {
+                mode = int(loadU16(offset(fromAddress(storageAddress), _WATCH_MODE_OFFSET)));
+            } else {
+                mode = int(loadU32(offset(fromAddress(storageAddress), _WATCH_MODE_OFFSET)));
+            }
+            const time = offset(fromAddress(storageAddress), _WATCH_MTIME_OFFSET);
+            return Ok(new _Node {
+                path: clone(path), kind: _kindOfMode(mode), size: loadU64(offset(fromAddress(storageAddress), _WATCH_SIZE_OFFSET)), seconds: loadU64(time), nanos: loadU64(offset(time, 8))
+            });
+        }
+    }
+    @cfg(os == "windows") {
+        import native fn _watchAttributes(path: Pointer, level: u32, data: Pointer): int from "kernel32.dll" as "GetFileAttributesExW";
+        import native fn _watchLastError(): u32 from "kernel32.dll" as "GetLastError";
+        const _WATCH_DATA_BYTES: u64 = 40;
+        const _WATCH_ATTRIBUTE_DIRECTORY: u32 = u32(16);
+        const _WATCH_ATTRIBUTE_REPARSE: u32 = u32(1024);
+        unsafe fn _statNode(path: &string): Result<_Node | null, string> {
+            const wide = utf16(path)?;
+            const pathAddress = wide.address();
+            defer {
+                free(fromAddress(pathAddress));
+            }
+            const storage = allocate(_WATCH_DATA_BYTES);
+            const storageAddress = storage.address();
+            defer {
+                release(fromAddress(storageAddress));
+            }
+            if _watchAttributes(fromAddress(pathAddress), u32(0), fromAddress(storageAddress)) == 0 {
+                const error = _watchLastError();
+                if error == u32(2) || error == u32(3) {
+                    return Ok(null);
+                }
+                return Err("cannot inspect watch path (win32=" + toString(int(error)) + ")");
+            }
+            const attributes = loadU32(fromAddress(storageAddress));
+            if (attributes & _WATCH_ATTRIBUTE_REPARSE) != u32(0) {
+                return Ok(new _Node {
+                    path: clone(path), kind: 3, size: u64(0), seconds: u64(0), nanos: u64(0)
+                });
+            }
+            let nodeKind = 1;
+            if (attributes & _WATCH_ATTRIBUTE_DIRECTORY) != u32(0) {
+                nodeKind = 2;
+            }
+            const high = loadU32(offset(fromAddress(storageAddress), 28));
+            const low = loadU32(offset(fromAddress(storageAddress), 32));
+            const timeHigh = loadU32(offset(fromAddress(storageAddress), 24));
+            const timeLow = loadU32(offset(fromAddress(storageAddress), 20));
+            const ticks = (u64(timeHigh) << 32) | u64(timeLow);
+            return Ok(new _Node {
+                path: clone(path), kind: nodeKind, size: (u64(high) << 32) | u64(low), seconds: ticks / u64(10000000), nanos: (ticks % u64(10000000)) * u64(100)
+            });
+        }
+    }
+    @cfg(os == "windows") {
+        import native fn _watchSleep(milliseconds: u32): void from "kernel32.dll" as "Sleep";
+        fn _sleepMillis(milliseconds: int) {
+            unsafe _watchSleep(u32(milliseconds));
+        }
+    }
+    @cfg(os != "windows") {
+        import native fn _watchUsleep(microseconds: u32): int from "c" as "usleep";
+        fn _sleepMillis(milliseconds: int) {
+            const ignored = unsafe _watchUsleep(u32(milliseconds * 1000));
+        }
+    }
+    fn _validateOptions(options: &WatchOptions): Result<null, string> {
+        if options.intervalMillis < WATCH_MIN_INTERVAL_MILLIS || options.intervalMillis > WATCH_MAX_INTERVAL_MILLIS {
+            return Err("watch interval is outside its bounds");
+        }
+        if options.maxEntries < 1 || options.maxEntries > WATCH_MAX_ENTRIES {
+            return Err("watch entry bound is outside its bounds");
+        }
+        if options.maxEvents < 1 || options.maxEvents > WATCH_MAX_EVENTS {
+            return Err("watch event bound is outside its bounds");
+        }
+        if options.maxPathUnits < 1 || options.maxPathUnits > WATCH_MAX_PATH_UNITS {
+            return Err("watch path bound is outside its bounds");
+        }
+        if options.maxDepth < 1 || options.maxDepth > WATCH_MAX_DEPTH {
+            return Err("watch depth bound is outside its bounds");
+        }
+        return Ok(null);
+    }
+    fn _validatePath(path: &string, options: &WatchOptions): Result<null, string> {
+        if path.length == 0 {
+            return Err("watch path must not be empty");
+        }
+        if path.length > options.maxPathUnits {
+            return Err("watch path exceeds its length limit");
+        }
+        let index = 0;
+        while index < path.length {
+            if codeUnitAt(path, index)? == 0 {
+                return Err("watch path must not contain NUL");
+            }
+            index += 1;
+        }
+        match kind(path)? {
+            FileKind.File => {
+                return Ok(null);
+            }, FileKind.Directory => {
+                return Ok(null);
+            }, null => {
+                return Err("watch path does not exist");
+            }, _ => {
+                return Err("watch path must be a regular file or directory");
+            }
+        }
+    }
+    fn _collect(path: &string, depth: int, options: &WatchOptions, nodes: &mut Map<string, _Node>, count: &mut int): Result<null, string> {
+        if depth > options.maxDepth {
+            return Err("watch tree exceeds its depth limit");
+        }
+        const found = unsafe _statNode(path)?;
+        match found {
+            null => {
+                return Ok(null);
+            }, node: _Node => {
+                const directory = node.kind == 2;
+                if !nodes.has(&node.path) {
+                    if count >= options.maxEntries {
+                        return Err("watch snapshot exceeds its entry limit");
+                    }
+                    nodes.set(clone(node.path), node);
+                    count += 1;
+                }
+                if directory && (depth == 0 || options.recursive) {
+                    const entries = readDirectory(path)?;
+                    if depth >= options.maxDepth && entries.length > 0 {
+                        return Err("watch tree exceeds its depth limit");
+                    }
+                    let index = 0;
+                    while index < entries.length {
+                        const child = join(path, &entries[index])?;
+                        _collect(&child, depth + 1, options, nodes, count)?;
+                        index += 1;
+                    }
+                }
+            }
+        }
+        return Ok(null);
+    }
+    fn _snapshot(paths: &string[], options: &WatchOptions): Result<Map<string, _Node>, string> {
+        let nodes = Map<string, _Node>.make();
+        let count = 0;
+        let index = 0;
+        while index < paths.length {
+            _collect(&paths[index], 0, options, nodes, count)?;
+            index += 1;
+        }
+        return Ok(nodes);
+    }
+    fn _sameNode(first: &_Node, second: &_Node): bool => first.kind == second.kind && first.size == second.size && first.seconds == second.seconds && first.nanos == second.nanos;
+    fn _compareEvents(first: &WatchEvent, second: &WatchEvent): int {
+        if first.path < second.path {
+            return - 1;
+        }
+        if second.path < first.path {
+            return 1;
+        }
+        return 0;
+    }
+    fn _diff(before: &Map<string, _Node>, after: &Map<string, _Node>, limit: int): Result<WatchEvent[], string> {
+        let events: WatchEvent[] = [];
+        const current = after.entries();
+        let index = 0;
+        while index < current.length {
+            const entry = clone(current[index]);
+            match before.get(&entry.key) {
+                null => {
+                    events.push(new WatchEvent {
+                        path: clone(entry.key), kind: WatchEventKind.Created
+                    });
+                }, previous: _Node => {
+                    if !_sameNode(&previous, &entry.value) {
+                        events.push(new WatchEvent {
+                            path: clone(entry.key), kind: WatchEventKind.Modified
+                        });
+                    }
+                }
+            }
+            index += 1;
+        }
+        const original = before.entries();
+        index = 0;
+        while index < original.length {
+            if !after.has(&original[index].key) {
+                events.push(new WatchEvent {
+                    path: clone(original[index].key), kind: WatchEventKind.Removed
+                });
+            }
+            index += 1;
+        }
+        if events.length > limit {
+            return Err("watch event batch exceeds its limit");
+        }
+        events.sort(_compareEvents);
+        return Ok(events);
+    }
+
+    /// Opens one or more existing file/directory roots and records a baseline.
+    export fn open(paths: &string[], options: &WatchOptions): Result<Watcher, string> {
+        _validateOptions(options)?;
+        if paths.length == 0 {
+            return Err("watch requires at least one path");
+        }
+        if paths.length > WATCH_MAX_PATHS {
+            return Err("watch path count exceeds its limit");
+        }
+        let index = 0;
+        while index < paths.length {
+            _validatePath(&paths[index], options)?;
+            index += 1;
+        }
+        const baseline = _snapshot(paths, options)?;
+        return Ok(new Watcher {
+            _state: share(new _WatchState {
+                paths: clone(paths), options: clone(options), baseline: baseline, closed: false
+            })
+        });
+    }
+
+    /// Waits up to `timeoutMillis` for a metadata change and returns a sorted
+    /// batch. A timeout returns an empty batch. This blocks only the caller.
+    export fn Watcher.poll(self: &Self, timeoutMillis: int): Result<WatchEvent[], string> {
+        if timeoutMillis < 0 || timeoutMillis > WATCH_MAX_TIMEOUT_MILLIS {
+            return Err("watch timeout is outside its bounds");
+        }
+        const plan = read(self._state, (value: &_WatchState): _WatchPlan | null => {
+            if value.closed {
+                return null;
+            }
+            return new _WatchPlan {
+                paths: clone(value.paths), options: clone(value.options), baseline: clone(value.baseline)
+            };
+        });
+        match plan {
+            null => {
+                return Err("watcher is closed");
+            }, current: _WatchPlan => {
+                const deadline = monotonicNanos() + u64(timeoutMillis) * u64(1000000);
+                while true {
+                    const after = _snapshot(&current.paths, &current.options)?;
+                    const events = _diff(&current.baseline, &after, current.options.maxEvents)?;
+                    if events.length > 0 {
+                        write(self._state, (value: &mut _WatchState) => {
+                            if !value.closed {
+                                value.baseline = clone(after);
+                            }
+                        });
+                        return Ok(events);
+                    }
+                    const now = monotonicNanos();
+                    if now >= deadline {
+                        return Ok([]);
+                    }
+                    const remainingNanos = deadline - now;
+                    const remainingMillis = remainingNanos / u64(1000000);
+                    let sleepMillis = current.options.intervalMillis;
+                    if remainingMillis < u64(sleepMillis) {
+                        sleepMillis = 1;
+                        if remainingMillis > u64(0) {
+                            sleepMillis = int(remainingMillis);
+                        }
+                    }
+                    _sleepMillis(sleepMillis);
+                }
+            }
+        }
+    }
+
+    /// Releases the polling handle. Safe to call more than once.
+    export fn Watcher.close(self: &Self): bool {
+        return write(self._state, (value: &mut _WatchState): bool => {
+            if value.closed {
+                return false;
+            }
+            value.closed = true; value.baseline.clear(); return true;
+        });
+    }
+    export fn Watcher.closed(self: &Self): bool => read(self._state, value => value.closed);
+    export fn Watcher.paths(self: &Self): string[] => read(self._state, value => clone(value.paths));
+}
+@cfg(os != "macos" && os != "ios" && os != "linux" && os != "android" && os != "windows") {
+    export struct Watcher {
+        private _closed: bool;
+    }
+    export fn open(_paths: &string[], _options: &WatchOptions): Result<Watcher, string> => Err("filesystem watching is unsupported on this target");
+    export fn Watcher.poll(_self: &Self, _timeoutMillis: int): Result<WatchEvent[], string> => Err("filesystem watching is unsupported on this target");
+    export fn Watcher.close(_self: &Self): bool => false;
+    export fn Watcher.closed(_self: &Self): bool => true;
+    export fn Watcher.paths(_self: &Self): string[] => [];
+}

@@ -1,0 +1,936 @@
+// Bounded in-memory ZIP reader/writer.
+//
+// Reading accepts exactly one classic ZIP archive: one end-of-central-
+// directory record at the end of the buffer, a central directory that ends
+// exactly there, and local records that tile [0, centralDirectoryStart)
+// without gaps or overlaps. ZIP64, multi-disk, encryption, data descriptors,
+// unsupported methods and non-UTF-8 entry names are rejected rather than
+// interpreted. Names must be valid UTF-8, relative, free of backslashes,
+// colons, control characters, empty segments, "." and ".."; a trailing slash
+// marks a directory. Entry data is never written to the filesystem.
+//
+// Reading is lazy: parse validates every header, size, path and layout, while
+// readEntry/copyBytes decompress one stored or raw-deflate entry and verify
+// its CRC32 and exact uncompressed size. std/compress/zlib owns the raw
+// DEFLATE provider; ZIP framing and checksum policy stay in this module.
+//
+// Writing is deterministic: no ambient clock, no random values and no
+// platform extra fields. Callers supply each DOS timestamp explicitly; the
+// default is 1980-01-01 00:00:00. Entries are emitted in caller order by
+// default or sorted by name when ZipWriteOptions.sorted is set. UTF-8 names,
+// CRC32, stored/raw-deflate methods and the central directory are always
+// written by this module. Deflate payloads are deterministic for the pinned
+// zlib provider; choose Stored when provider-independent bytes are required.
+// No ZIP64 or encryption output is produced.
+import {
+    fromUtf8, utf8
+}
+from "std/text";
+import {
+    clone
+}
+from "std/memory";
+import {
+    Map
+}
+from "std/maps";
+import {
+    sortBy
+}
+from "std/collections";
+import {
+    DeflateOptions, ZlibError, ZlibErrorKind, ZlibLimits, ZlibStrategy, crc32, deflateWithOptionsBounded, inflate
+}
+from "std/compress/zlib";
+export enum ZipCompressionMethod {
+    Stored, Deflate
+}
+export enum ZipErrorKind {
+    InvalidOptions, LimitExceeded, Malformed, Unsupported, DuplicateName, InvalidPath, Checksum, Compression, NotFound
+}
+export struct ZipError {
+    kind: ZipErrorKind;
+    rule: string;
+    message: string;
+}
+// Raw MS-DOS date/time fields as stored by ZIP. date = ((year - 1980) << 9) |
+// (month << 5) | day; time = (hour << 11) | (minute << 5) | (second / 2).
+export struct ZipTimestamp {
+    date: u16 = 33;
+    time: u16 = 0;
+}
+export struct ZipLimits {
+    maxBytes: int = 67108864;
+    maxEntries: int = 4096;
+    maxEntryBytes: int = 16777216;
+    maxTotalUncompressedBytes: int = 67108864;
+    maxNameBytes: int = 255;
+    maxCommentBytes: int = 4096;
+    maxExtraBytes: int = 4096;
+    maxCompressionRatio: int = 4096;
+}
+// Parsed entry metadata. Data is accessed through ZipArchive readEntry and
+// copyBytes; private fields keep the parsed layout out of the public surface.
+export struct ZipEntry {
+    name: string;
+    method: ZipCompressionMethod;
+    crc32: u32;
+    compressedSize: int;
+    uncompressedSize: int;
+    isDirectory: bool;
+    timestamp: ZipTimestamp;
+    private _index: int;
+    private _dataOffset: int;
+    private _dataLength: int;
+}
+export struct ZipArchive {
+    private _bytes: u8[];
+    private _entries: ZipEntry[];
+    private _limits: ZipLimits;
+}
+// Writer input. A trailing slash marks a directory; directory entries must
+// carry no data and are always stored. `level` applies to Deflate entries.
+export struct ZipWriteEntry {
+    name: string;
+    data: u8[] = [];
+    method: ZipCompressionMethod = ZipCompressionMethod.Deflate;
+    timestamp: ZipTimestamp = new ZipTimestamp {};
+    level: int = 6;
+}
+export struct ZipWriteOptions {
+    sorted: bool = false;
+}
+export struct ZipWriter {
+    private _entries: ZipWriteEntry[];
+    private _options: ZipWriteOptions;
+    private _limits: ZipLimits;
+    private _names: Map<string, bool>;
+    private _totalUncompressed: u64;
+}
+struct _DecodedName {
+    name: string;
+    isDirectory: bool;
+}
+struct _LocalInfo {
+    dataStart: int;
+    dataEnd: int;
+}
+struct _Span {
+    start: int;
+    end: int;
+}
+struct _OrderedEntry {
+    name: string;
+    index: int;
+}
+struct _PreparedEntry {
+    nameBytes: u8[];
+    method: ZipCompressionMethod;
+    timestamp: ZipTimestamp;
+    crc: u32;
+    compressedSize: int;
+    uncompressedSize: int;
+    localOffset: int;
+    isDirectory: bool;
+}
+const _LOCAL_SIGNATURE: u32 = 67324752;
+const _CENTRAL_SIGNATURE: u32 = 33639248;
+const _EOCD_SIGNATURE: u32 = 101010256;
+const _EOCD_BYTES: int = 22;
+const _LOCAL_FIXED_BYTES: int = 30;
+const _CENTRAL_FIXED_BYTES: int = 46;
+const _MAX_EOCD_SEARCH: int = 65557;
+const _VERSION: int = 20;
+const _UTF8_FLAG: int = 2048;
+const _UNSUPPORTED_FLAGS: int = 63481;
+const _METHOD_STORED: int = 0;
+const _METHOD_DEFLATE: int = 8;
+const _MAX_BYTES: int = 268435456;
+const _MAX_ENTRIES: int = 65534;
+const _MAX_ENTRY_BYTES: int = 134217728;
+const _MAX_TOTAL_UNCOMPRESSED_BYTES: int = 536870912;
+const _MAX_NAME_BYTES: int = 65535;
+const _MAX_COMMENT_BYTES: int = 65535;
+const _MAX_EXTRA_BYTES: int = 65535;
+const _MAX_COMPRESSION_RATIO: int = 1048576;
+const _U32_MAX: u32 = 4294967295;
+export fn defaultLimits(): ZipLimits => new ZipLimits {};
+export fn defaultWriteOptions(): ZipWriteOptions => new ZipWriteOptions {};
+fn _error(kind: ZipErrorKind, rule: &string, message: &string): ZipError => new ZipError {
+    kind: kind, rule: rule, message: message
+};
+fn _optionsError(rule: &string, message: &string): ZipError => _error(ZipErrorKind.InvalidOptions, rule, message);
+fn _limitError(rule: &string, message: &string): ZipError => _error(ZipErrorKind.LimitExceeded, rule, message);
+fn _malformedError(rule: &string, message: &string): ZipError => _error(ZipErrorKind.Malformed, rule, message);
+fn _unsupportedError(rule: &string, message: &string): ZipError => _error(ZipErrorKind.Unsupported, rule, message);
+fn _pathError(rule: &string, message: &string): ZipError => _error(ZipErrorKind.InvalidPath, rule, message);
+fn _checksumError(rule: &string, message: &string): ZipError => _error(ZipErrorKind.Checksum, rule, message);
+fn _compressionError(rule: &string, message: &string): ZipError => _error(ZipErrorKind.Compression, rule, message);
+fn _notFoundError(): ZipError => _error(ZipErrorKind.NotFound, "zip.entry.not-found", "zip entry is not present in this archive");
+fn _validLimits(limits: &ZipLimits): bool => limits.maxBytes>=1 && limits.maxBytes <= _MAX_BYTES && limits.maxEntries>=1 && limits.maxEntries <= _MAX_ENTRIES && limits.maxEntryBytes>=1 && limits.maxEntryBytes <= _MAX_ENTRY_BYTES && limits.maxTotalUncompressedBytes>=1 && limits.maxTotalUncompressedBytes <= _MAX_TOTAL_UNCOMPRESSED_BYTES && limits.maxNameBytes>=1 && limits.maxNameBytes <= _MAX_NAME_BYTES && limits.maxCommentBytes>=0 && limits.maxCommentBytes <= _MAX_COMMENT_BYTES && limits.maxExtraBytes>=0 && limits.maxExtraBytes <= _MAX_EXTRA_BYTES && limits.maxCompressionRatio>=1 && limits.maxCompressionRatio <= _MAX_COMPRESSION_RATIO;
+fn _u16(bytes: &u8[], at: int): int => int(bytes[at]) | int(bytes[at + 1]) * 256;
+fn _u32(bytes: &u8[], at: int): u32 => u32(bytes[at]) | u32(bytes[at + 1]) * u32(256) | u32(bytes[at + 2]) * u32(65536) | u32(bytes[at + 3]) * u32(16777216);
+fn _sameBytes(left: &u8[], right: &u8[]): bool {
+    if left.length != right.length {
+        return false;
+    }
+    let index = 0;
+    while index<left.length {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _copyRange(bytes: &u8[], start: int, end: int): u8[] {
+    let result: u8[] = [];
+    result.reserve(end - start);
+    let index = start;
+    while index<end {
+        result.push(bytes[index]);
+        index += 1;
+    }
+    return result;
+}
+fn _fits(output: &u8[], bytes: &u8[], limit: int): bool => bytes.length <= limit - output.length;
+fn _limitOutputError(): ZipError => _limitError("zip.limit.bytes", "zip archive exceeds the configured byte limit");
+fn _appendLe16(output: &mut u8[], value: int) {
+    output.push(u8(value & 255));
+    output.push(u8((value >> 8) & 255));
+}
+fn _appendLe32(output: &mut u8[], value: int) {
+    output.push(u8(value & 255));
+    output.push(u8((value >> 8) & 255));
+    output.push(u8((value >> 16) & 255));
+    output.push(u8((value >> 24) & 255));
+}
+fn _appendLe32U32(output: &mut u8[], value: u32) {
+    output.push(u8(value & u32(255)));
+    output.push(u8((value >> 8) & u32(255)));
+    output.push(u8((value >> 16) & u32(255)));
+    output.push(u8((value >> 24) & u32(255)));
+}
+fn _checkSegment(bytes: &u8[], start: int, end: int): Result<null, ZipError> {
+    if end - start == 1 && bytes[start] == u8(46) {
+        return Err(_pathError("zip.name.current", "zip entry path contains a current-directory segment"));
+    }
+    if end - start == 2 && bytes[start] == u8(46) && bytes[start + 1] == u8(46) {
+        return Err(_pathError("zip.name.parent", "zip entry path contains a parent-directory segment"));
+    }
+    return Ok(null);
+}
+// Returns whether the name is a directory. The name must be relative, valid
+// UTF-8 bytes supplied by the caller, free of backslashes, colons and control
+// characters, and free of empty, "." and ".." segments.
+fn _checkNameBytes(bytes: &u8[], limits: &ZipLimits): Result<bool, ZipError> {
+    if bytes.length == 0 {
+        return Err(_pathError("zip.name.empty", "zip entry path is empty"));
+    }
+    if bytes.length>limits.maxNameBytes {
+        return Err(_limitError("zip.limit.name", "zip entry name exceeds the configured byte limit"));
+    }
+    if bytes[0] == u8(47) {
+        return Err(_pathError("zip.name.absolute", "zip entry path must be relative"));
+    }
+    let index = 0;
+    while index<bytes.length {
+        const value = int(bytes[index]);
+        if value == 92 {
+            return Err(_pathError("zip.name.backslash", "zip entry path must not contain backslashes"));
+        }
+        if value == 58 {
+            return Err(_pathError("zip.name.colon", "zip entry path must not contain a colon"));
+        }
+        if value<32 || value == 127 {
+            return Err(_pathError("zip.name.control", "zip entry path contains a control character"));
+        }
+        index += 1;
+    }
+    const isDirectory = bytes[bytes.length - 1] == u8(47);
+    let start = 0;
+    index = 0;
+    while index<bytes.length {
+        if bytes[index] == u8(47) {
+            if index == start {
+                return Err(_pathError("zip.name.empty-segment", "zip entry path contains an empty segment"));
+            }
+            _checkSegment(bytes, start, index)?;
+            start = index + 1;
+        }
+        index += 1;
+    }
+    if !isDirectory {
+        _checkSegment(bytes, start, bytes.length)?;
+    }
+    return Ok(isDirectory);
+}
+fn _decodeName(bytes: &u8[], flags: int, limits: &ZipLimits): Result<_DecodedName, ZipError> {
+    const isDirectory = _checkNameBytes(bytes, limits)?;
+    if (flags & _UTF8_FLAG) == 0 {
+        let index = 0;
+        while index<bytes.length {
+            if int(bytes[index])>=128 {
+                return Err(_pathError("zip.name.utf8-flag", "zip entry name requires the UTF-8 flag"));
+            }
+            index += 1;
+        }
+    }
+    const name = match fromUtf8(bytes) {
+        Ok(value) => value, Err(_) => {
+            return Err(_pathError("zip.name.utf8", "zip entry name is not valid UTF-8"));
+        },
+    };
+    return Ok(new _DecodedName {
+        name: name, isDirectory: isDirectory
+    });
+}
+fn _validateExtra(bytes: &u8[], start: int, length: int, limits: &ZipLimits): Result<null, ZipError> {
+    if length>limits.maxExtraBytes {
+        return Err(_limitError("zip.limit.extra", "zip extra field exceeds the configured byte limit"));
+    }
+    const end = start + length;
+    let at = start;
+    while at<end {
+        if end - at<4 {
+            return Err(_malformedError("zip.extra.truncated", "zip extra field header is truncated"));
+        }
+        const identifier = _u16(bytes, at);
+        const size = _u16(bytes, at + 2);
+        at += 4;
+        if size>end - at {
+            return Err(_malformedError("zip.extra.truncated", "zip extra field data is truncated"));
+        }
+        if identifier == 1 {
+            return Err(_unsupportedError("zip.zip64.unsupported", "zip ZIP64 extra fields are not supported"));
+        }
+        at += size;
+    }
+    return Ok(null);
+}
+fn _daysInMonth(year: int, month: int): int {
+    if month == 2 {
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+            return 29;
+        }
+        return 28;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    return 31;
+}
+fn _validTimestamp(timestamp: &ZipTimestamp): bool {
+    const date = int(timestamp.date);
+    const time = int(timestamp.time);
+    const year = 1980 + ((date >> 9) & 127);
+    const month = (date >> 5) & 15;
+    const day = date & 31;
+    const hour = (time >> 11) & 31;
+    const minute = (time >> 5) & 63;
+    const second = (time & 31) * 2;
+    if month<1 || month>12 {
+        return false;
+    }
+    if day<1 || day>_daysInMonth(year, month) {
+        return false;
+    }
+    return hour <= 23 && minute <= 59 && second <= 58;
+}
+fn _methodValue(method: ZipCompressionMethod): int {
+    match method {
+        ZipCompressionMethod.Stored => {
+            return _METHOD_STORED;
+        }, ZipCompressionMethod.Deflate => {
+            return _METHOD_DEFLATE;
+        }
+    }
+}
+fn _spanCompare(left: &_Span, right: &_Span): int {
+    if left.start<right.start {
+        return - 1;
+    }
+    if left.start>right.start {
+        return 1;
+    }
+    if left.end<right.end {
+        return - 1;
+    }
+    if left.end>right.end {
+        return 1;
+    }
+    return 0;
+}
+fn _orderCompare(left: &_OrderedEntry, right: &_OrderedEntry): int {
+    if left.name<right.name {
+        return - 1;
+    }
+    if left.name>right.name {
+        return 1;
+    }
+    if left.index<right.index {
+        return - 1;
+    }
+    if left.index>right.index {
+        return 1;
+    }
+    return 0;
+}
+fn _findEocd(bytes: &u8[], limits: &ZipLimits): Result<int, ZipError> {
+    if bytes.length<_EOCD_BYTES {
+        return Err(_malformedError("zip.eocd.truncated", "zip end of central directory record is truncated"));
+    }
+    let lowest = 0;
+    if bytes.length>_MAX_EOCD_SEARCH {
+        lowest = bytes.length - _MAX_EOCD_SEARCH;
+    }
+    let at = bytes.length - _EOCD_BYTES;
+    while at>=lowest {
+        if _u32(bytes, at) == _EOCD_SIGNATURE {
+            const commentLength = _u16(bytes, at + 20);
+            if at + _EOCD_BYTES + commentLength == bytes.length {
+                if commentLength>limits.maxCommentBytes {
+                    return Err(_limitError("zip.limit.comment", "zip archive comment exceeds the configured byte limit"));
+                }
+                return Ok(at);
+            }
+        }
+        at -= 1;
+    }
+    // Distinguish a complete record followed by trailing bytes from a record
+    // cut short. The exact-end pass above has already failed.
+    at = bytes.length - _EOCD_BYTES;
+    while at>=lowest {
+        if _u32(bytes, at) == _EOCD_SIGNATURE {
+            const commentLength = _u16(bytes, at + 20);
+            if at + _EOCD_BYTES + commentLength<bytes.length {
+                return Err(_malformedError("zip.eocd.trailing", "zip end of central directory record is followed by trailing data"));
+            }
+        }
+        at -= 1;
+    }
+    return Err(_malformedError("zip.eocd.missing", "zip end of central directory record is missing or truncated"));
+}
+fn _parseLocal(bytes: &u8[], localOffset: int, centralStart: int, nameBytes: &u8[], flags: int, method: int, crc: u32, compressedSize: u32, uncompressedSize: u32, limits: &ZipLimits): Result<_LocalInfo, ZipError> {
+    if localOffset<0 || localOffset + _LOCAL_FIXED_BYTES>centralStart {
+        return Err(_malformedError("zip.local.truncated", "zip local header is truncated"));
+    }
+    if _u32(bytes, localOffset) != _LOCAL_SIGNATURE {
+        return Err(_malformedError("zip.local.signature", "zip local header signature is invalid"));
+    }
+    const localFlags = _u16(bytes, localOffset + 6);
+    const localMethod = _u16(bytes, localOffset + 8);
+    const localCrc = _u32(bytes, localOffset + 14);
+    const localCompressed = _u32(bytes, localOffset + 18);
+    const localUncompressed = _u32(bytes, localOffset + 22);
+    if localCompressed == _U32_MAX || localUncompressed == _U32_MAX {
+        return Err(_unsupportedError("zip.zip64.unsupported", "zip ZIP64 archives are not supported"));
+    }
+    const nameLength = _u16(bytes, localOffset + 26);
+    const extraLength = _u16(bytes, localOffset + 28);
+    if localFlags != flags {
+        return Err(_malformedError("zip.local.flags", "zip local and central directory flags disagree"));
+    }
+    if localMethod != method {
+        return Err(_malformedError("zip.local.method", "zip local and central directory methods disagree"));
+    }
+    if localCrc != crc {
+        return Err(_malformedError("zip.local.crc", "zip local and central directory CRCs disagree"));
+    }
+    if localCompressed != compressedSize || localUncompressed != uncompressedSize {
+        return Err(_malformedError("zip.local.size", "zip local and central directory sizes disagree"));
+    }
+    if nameLength == 0 || nameLength>limits.maxNameBytes {
+        return Err(_malformedError("zip.local.name", "zip local header name length is invalid"));
+    }
+    if extraLength>limits.maxExtraBytes {
+        return Err(_limitError("zip.limit.extra", "zip local extra field exceeds the configured byte limit"));
+    }
+    const nameStart = localOffset + _LOCAL_FIXED_BYTES;
+    const headerEnd = nameStart + nameLength + extraLength;
+    if headerEnd>centralStart {
+        return Err(_malformedError("zip.local.truncated", "zip local header is truncated"));
+    }
+    if !_sameBytes(bytes.slice(nameStart, nameStart + nameLength), nameBytes) {
+        return Err(_malformedError("zip.local.name", "zip local and central directory names disagree"));
+    }
+    _validateExtra(bytes, nameStart + nameLength, extraLength, limits)?;
+    const dataStart = headerEnd;
+    const dataEnd = dataStart + int(compressedSize);
+    if dataEnd<dataStart || dataEnd>centralStart {
+        return Err(_malformedError("zip.local.truncated", "zip local entry data is truncated"));
+    }
+    return Ok(new _LocalInfo {
+        dataStart: dataStart, dataEnd: dataEnd
+    });
+}
+export fn ZipArchive.parse(bytes: &u8[], limits: &ZipLimits): Result<ZipArchive, ZipError> {
+    if !_validLimits(limits) {
+        return Err(_optionsError("zip.options.limits", "zip limits are outside the supported range"));
+    }
+    if bytes.length>limits.maxBytes {
+        return Err(_limitError("zip.limit.bytes", "zip archive exceeds the configured byte limit"));
+    }
+    const eocd = _findEocd(bytes, limits)?;
+    const disk = _u16(bytes, eocd + 4);
+    const centralDisk = _u16(bytes, eocd + 6);
+    if disk != 0 || centralDisk != 0 {
+        return Err(_unsupportedError("zip.eocd.disk", "zip multi-disk archives are not supported"));
+    }
+    const entriesOnDisk = _u16(bytes, eocd + 8);
+    const totalEntries = _u16(bytes, eocd + 10);
+    if entriesOnDisk != totalEntries {
+        return Err(_malformedError("zip.eocd.entries", "zip end of central directory entry counts disagree"));
+    }
+    if entriesOnDisk == 65535 || totalEntries == 65535 {
+        return Err(_unsupportedError("zip.zip64.unsupported", "zip ZIP64 archives are not supported"));
+    }
+    if totalEntries>limits.maxEntries {
+        return Err(_limitError("zip.limit.entries", "zip entry count exceeds the configured limit"));
+    }
+    const centralSize = _u32(bytes, eocd + 12);
+    const centralOffset = _u32(bytes, eocd + 16);
+    if centralSize == _U32_MAX || centralOffset == _U32_MAX {
+        return Err(_unsupportedError("zip.zip64.unsupported", "zip ZIP64 archives are not supported"));
+    }
+    if centralSize>u32(limits.maxBytes) || centralOffset>u32(limits.maxBytes) {
+        return Err(_limitError("zip.limit.bytes", "zip central directory exceeds the configured byte limit"));
+    }
+    const centralStart = int(centralOffset);
+    const centralBytes = int(centralSize);
+    if centralStart>eocd || centralBytes != eocd - centralStart {
+        return Err(_malformedError("zip.eocd.size", "zip central directory does not end at the end record"));
+    }
+    let entries: ZipEntry[] = [];
+    let spans: _Span[] = [];
+    let names = Map<string, bool>.make();
+    let totalUncompressed = u64(0);
+    let position = centralStart;
+    while entries.length<totalEntries {
+        if position + _CENTRAL_FIXED_BYTES>eocd {
+            return Err(_malformedError("zip.central.truncated", "zip central directory entry is truncated"));
+        }
+        if _u32(bytes, position) != _CENTRAL_SIGNATURE {
+            return Err(_malformedError("zip.central.signature", "zip central directory signature is invalid"));
+        }
+        const flags = _u16(bytes, position + 8);
+        const methodValue = _u16(bytes, position + 10);
+        let method = ZipCompressionMethod.Stored;
+        if methodValue == _METHOD_DEFLATE {
+            method = ZipCompressionMethod.Deflate;
+        } else if methodValue != _METHOD_STORED {
+            return Err(_unsupportedError("zip.entry.method", "zip entry compression method is not supported"));
+        }
+        if (flags & 1) != 0 {
+            return Err(_unsupportedError("zip.entry.encrypted", "zip encrypted entries are not supported"));
+        }
+        if (flags & 8) != 0 {
+            return Err(_unsupportedError("zip.entry.descriptor", "zip data descriptors are not supported"));
+        }
+        if (flags & _UNSUPPORTED_FLAGS) != 0 {
+            return Err(_unsupportedError("zip.entry.flags", "zip entry general-purpose flags are not supported"));
+        }
+        const crc = _u32(bytes, position + 16);
+        const compressed = _u32(bytes, position + 20);
+        const uncompressed = _u32(bytes, position + 24);
+        const nameLength = _u16(bytes, position + 28);
+        const extraLength = _u16(bytes, position + 30);
+        const commentLength = _u16(bytes, position + 32);
+        const diskStart = _u16(bytes, position + 34);
+        const localValue = _u32(bytes, position + 42);
+        if compressed == _U32_MAX || uncompressed == _U32_MAX || localValue == _U32_MAX || diskStart == 65535 {
+            return Err(_unsupportedError("zip.zip64.unsupported", "zip ZIP64 archives are not supported"));
+        }
+        if diskStart != 0 {
+            return Err(_unsupportedError("zip.entry.disk", "zip multi-disk entries are not supported"));
+        }
+        if nameLength == 0 {
+            return Err(_pathError("zip.name.empty", "zip entry path is empty"));
+        }
+        if nameLength>limits.maxNameBytes {
+            return Err(_limitError("zip.limit.name", "zip entry name exceeds the configured byte limit"));
+        }
+        if extraLength>limits.maxExtraBytes {
+            return Err(_limitError("zip.limit.extra", "zip extra field exceeds the configured byte limit"));
+        }
+        if commentLength>limits.maxCommentBytes {
+            return Err(_limitError("zip.limit.comment", "zip entry comment exceeds the configured byte limit"));
+        }
+        const recordEnd = position + _CENTRAL_FIXED_BYTES + nameLength + extraLength + commentLength;
+        if recordEnd>eocd {
+            return Err(_malformedError("zip.central.truncated", "zip central directory entry is truncated"));
+        }
+        if compressed>u32(limits.maxBytes) {
+            return Err(_limitError("zip.limit.entry", "zip compressed entry exceeds the configured byte limit"));
+        }
+        if uncompressed>u32(limits.maxEntryBytes) {
+            return Err(_limitError("zip.limit.entry", "zip entry exceeds the configured byte limit"));
+        }
+        if localValue>u32(limits.maxBytes) {
+            return Err(_limitError("zip.limit.bytes", "zip local header offset exceeds the configured byte limit"));
+        }
+        totalUncompressed += u64(uncompressed);
+        if totalUncompressed>u64(limits.maxTotalUncompressedBytes) {
+            return Err(_limitError("zip.limit.total", "zip uncompressed bytes exceed the configured limit"));
+        }
+        const nameStart = position + _CENTRAL_FIXED_BYTES;
+        const nameBytes = bytes.slice(nameStart, nameStart + nameLength);
+        const decoded = _decodeName(&nameBytes, flags, limits)?;
+        if names.has(decoded.name) {
+            return Err(_error(ZipErrorKind.DuplicateName, "zip.name.duplicate", "zip entry names must be unique"));
+        }
+        names.set(decoded.name, true);
+        if decoded.isDirectory && (compressed != u32(0) || uncompressed != u32(0)) {
+            return Err(_unsupportedError("zip.entry.directory-data", "zip directory entries must not carry data"));
+        }
+        _validateExtra(bytes, nameStart + nameLength, extraLength, limits)?;
+        const localOffset = int(localValue);
+        const local = _parseLocal(bytes, localOffset, centralStart, &nameBytes, flags, methodValue, crc, compressed, uncompressed, limits)?;
+        const entryIndex = entries.length;
+        entries.push(new ZipEntry {
+            name: decoded.name, method: method, crc32: crc, compressedSize: int(compressed), uncompressedSize: int(uncompressed), isDirectory: decoded.isDirectory, timestamp: new ZipTimestamp {
+                date: u16(_u16(bytes, position + 14)), time: u16(_u16(bytes, position + 12))
+            }, _index: entryIndex, _dataOffset: local.dataStart, _dataLength: local.dataEnd - local.dataStart
+        });
+        spans.push(new _Span {
+            start: localOffset, end: local.dataEnd
+        });
+        position = recordEnd;
+    }
+    if position != eocd {
+        return Err(_malformedError("zip.central.size", "zip central directory has trailing bytes"));
+    }
+    sortBy(spans, _spanCompare);
+    let expected = 0;
+    let spanIndex = 0;
+    while spanIndex<spans.length {
+        if spans[spanIndex].start != expected {
+            return Err(_malformedError("zip.local.layout", "zip local entries are not contiguous"));
+        }
+        expected = spans[spanIndex].end;
+        spanIndex += 1;
+    }
+    if expected != centralStart {
+        return Err(_malformedError("zip.local.layout", "zip local entries do not end at the central directory"));
+    }
+    return Ok(new ZipArchive {
+        _bytes: clone(bytes), _entries: entries, _limits: clone(limits)
+    });
+}
+export fn ZipArchive.entryCount(self: &Self): int => self._entries.length;
+export fn ZipArchive.entryAt(self: &Self, index: int): ZipEntry | null {
+    if index<0 || index>=self._entries.length {
+        return null;
+    }
+    return clone(self._entries[index]);
+}
+export fn ZipArchive.entryByName(self: &Self, name: &string): ZipEntry | null {
+    let index = 0;
+    while index<self._entries.length {
+        if self._entries[index].name == name {
+            return clone(self._entries[index]);
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _entryIndex(self: &ZipArchive, entry: &ZipEntry): Result<int, ZipError> {
+    if entry._index>=0 && entry._index<self._entries.length {
+        const candidate = &self._entries[entry._index];
+        if candidate.name == entry.name && candidate.compressedSize == entry.compressedSize && candidate.uncompressedSize == entry.uncompressedSize && candidate.crc32 == entry.crc32 {
+            return Ok(entry._index);
+        }
+    }
+    let index = 0;
+    while index<self._entries.length {
+        if self._entries[index].name == entry.name {
+            return Ok(index);
+        }
+        index += 1;
+    }
+    return Err(_notFoundError());
+}
+fn _inflateEntryError(error: &ZlibError): ZipError {
+    match error.kind {
+        ZlibErrorKind.ProviderUnavailable => {
+            return _compressionError("zip.compression.provider", "zip deflate entries require the native zlib provider");
+        }, ZlibErrorKind.LimitExceeded => {
+            return _limitError("zip.limit.ratio", "zip deflate entry exceeds the configured output or expansion limit");
+        }, ZlibErrorKind.InvalidInput => {
+            return _compressionError("zip.compression.data", "zip deflate entry is truncated or corrupt");
+        }, ZlibErrorKind.Truncated => {
+            return _compressionError("zip.compression.data", "zip deflate entry is truncated or corrupt");
+        }, ZlibErrorKind.Corrupt => {
+            return _compressionError("zip.compression.data", "zip deflate entry is truncated or corrupt");
+        }, ZlibErrorKind.TrailingData => {
+            return _compressionError("zip.compression.data", "zip deflate entry is truncated or corrupt");
+        }, _ => {
+            return _compressionError("zip.compression.failure", "zip deflate entry could not be decompressed");
+        }
+    }
+}
+fn _checksumProviderError(): ZipError => _compressionError("zip.checksum.provider", "zip CRC32 requires the native zlib provider");
+export fn ZipArchive.readEntry(self: &Self, entry: &ZipEntry): Result<u8[], ZipError> {
+    const index = _entryIndex(self, entry)?;
+    const stored = &self._entries[index];
+    if stored.isDirectory {
+        return Ok([]);
+    }
+    let data: u8[] = [];
+    if stored.method == ZipCompressionMethod.Stored {
+        if stored.compressedSize != stored.uncompressedSize || stored._dataLength != stored.compressedSize {
+            return Err(_malformedError("zip.compression.size", "zip stored entry sizes disagree"));
+        }
+        data = _copyRange(self._bytes, stored._dataOffset, stored._dataOffset + stored._dataLength);
+    } else {
+        const compressed = _copyRange(self._bytes, stored._dataOffset, stored._dataOffset + stored._dataLength);
+        const limits = new ZlibLimits {
+            maxInputBytes: self._limits.maxBytes, maxOutputBytes: self._limits.maxEntryBytes, maxExpansionRatio: self._limits.maxCompressionRatio
+        };
+        data = match inflate(&compressed, &limits) {
+            Ok(value) => value, Err(error) => {
+                return Err(_inflateEntryError(&error));
+            },
+        };
+    }
+    if data.length != stored.uncompressedSize {
+        return Err(_compressionError("zip.compression.size", "zip entry size does not match the central directory"));
+    }
+    const checksum = match crc32(&data) {
+        Ok(value) => value, Err(_) => {
+            return Err(_checksumProviderError());
+        },
+    };
+    if checksum != stored.crc32 {
+        return Err(_checksumError("zip.checksum.crc32", "zip entry CRC32 does not match its data"));
+    }
+    return Ok(data);
+}
+export fn ZipArchive.copyBytes(self: &Self, entry: &ZipEntry, output: &mut u8[]) -> Result<null, ZipError> {
+    const data = self.readEntry(entry)?;
+    const currentLength = output.length;
+    if data.length>2147483647 - currentLength {
+        return Err(_limitError("zip.limit.bytes", "zip copied output exceeds the supported array length"));
+    }
+    output.reserve(currentLength + data.length);
+    let index = 0;
+    while index<data.length {
+        output.push(data[index]);
+        index += 1;
+    }
+    return Ok(null);
+}
+export fn ZipWriter.make(options: &ZipWriteOptions, limits: &ZipLimits): Result<ZipWriter, ZipError> {
+    if !_validLimits(limits) {
+        return Err(_optionsError("zip.options.limits", "zip limits are outside the supported range"));
+    }
+    return Ok(new ZipWriter {
+        _entries: [], _options: clone(options), _limits: clone(limits), _names: Map<string, bool>.make(), _totalUncompressed: u64(0)
+    });
+}
+export fn ZipWriter.entryCount(self: &Self): int => self._entries.length;
+export fn ZipWriter.add(self: &mut Self, entry: &ZipWriteEntry) -> Result<null, ZipError> {
+    if self._entries.length>=self._limits.maxEntries {
+        return Err(_limitError("zip.limit.entries", "zip entry count exceeds the configured limit"));
+    }
+    const nameBytes = match utf8(entry.name) {
+        Ok(value) => value, Err(_) => {
+            return Err(_pathError("zip.name.utf8", "zip entry name is not valid UTF-8 text"));
+        },
+    };
+    const isDirectory = _checkNameBytes(&nameBytes, &self._limits)?;
+    if isDirectory && entry.data.length != 0 {
+        return Err(_unsupportedError("zip.entry.directory-data", "zip directory entries must not carry data"));
+    }
+    if entry.data.length>self._limits.maxEntryBytes {
+        return Err(_limitError("zip.limit.entry", "zip entry exceeds the configured byte limit"));
+    }
+    if u64(entry.data.length)>u64(self._limits.maxTotalUncompressedBytes) - self._totalUncompressed {
+        return Err(_limitError("zip.limit.total", "zip uncompressed bytes exceed the configured limit"));
+    }
+    if !_validTimestamp(&entry.timestamp) {
+        return Err(_optionsError("zip.timestamp.invalid", "zip entry DOS timestamp is outside the supported range"));
+    }
+    if !isDirectory && entry.method == ZipCompressionMethod.Deflate && (entry.level<0 || entry.level>9) {
+        return Err(_optionsError("zip.options.level", "zip deflate level is outside the supported range"));
+    }
+    if self._names.has(entry.name) {
+        return Err(_error(ZipErrorKind.DuplicateName, "zip.name.duplicate", "zip entry names must be unique"));
+    }
+    self._names.set(entry.name, true);
+    self._entries.push(new ZipWriteEntry {
+        name: clone(entry.name), data: clone(entry.data), method: entry.method, timestamp: clone(entry.timestamp), level: entry.level
+    });
+    self._totalUncompressed += u64(entry.data.length);
+    return Ok(null);
+}
+fn _writeCompressionError(error: &ZlibError): ZipError {
+    match error.kind {
+        ZlibErrorKind.ProviderUnavailable => {
+            return _compressionError("zip.compression.provider", "zip deflate entries require the native zlib provider");
+        }, ZlibErrorKind.LimitExceeded => {
+            return _limitError("zip.limit.output", "zip compressed entry exceeds the configured archive byte limit");
+        }, _ => {
+            return _compressionError("zip.compression.failure", "zip deflate compression failed");
+        }
+    }
+}
+fn _localHeader(nameBytes: &u8[], method: ZipCompressionMethod, timestamp: &ZipTimestamp, crc: u32, compressedSize: int, uncompressedSize: int): u8[] {
+    let header: u8[] = [];
+    let headerRef = &mut header;
+    _appendLe32(headerRef, int(_LOCAL_SIGNATURE));
+    _appendLe16(headerRef, _VERSION);
+    _appendLe16(headerRef, _UTF8_FLAG);
+    _appendLe16(headerRef, _methodValue(method));
+    _appendLe16(headerRef, int(timestamp.time));
+    _appendLe16(headerRef, int(timestamp.date));
+    _appendLe32U32(headerRef, crc);
+    _appendLe32(headerRef, compressedSize);
+    _appendLe32(headerRef, uncompressedSize);
+    _appendLe16(headerRef, nameBytes.length);
+    _appendLe16(headerRef, 0);
+    return header;
+}
+fn _centralHeader(nameBytes: &u8[], method: ZipCompressionMethod, timestamp: &ZipTimestamp, crc: u32, compressedSize: int, uncompressedSize: int, localOffset: int, isDirectory: bool): u8[] {
+    let header: u8[] = [];
+    let headerRef = &mut header;
+    _appendLe32(headerRef, int(_CENTRAL_SIGNATURE));
+    _appendLe16(headerRef, _VERSION);
+    _appendLe16(headerRef, _VERSION);
+    _appendLe16(headerRef, _UTF8_FLAG);
+    _appendLe16(headerRef, _methodValue(method));
+    _appendLe16(headerRef, int(timestamp.time));
+    _appendLe16(headerRef, int(timestamp.date));
+    _appendLe32U32(headerRef, crc);
+    _appendLe32(headerRef, compressedSize);
+    _appendLe32(headerRef, uncompressedSize);
+    _appendLe16(headerRef, nameBytes.length);
+    _appendLe16(headerRef, 0);
+    _appendLe16(headerRef, 0);
+    _appendLe16(headerRef, 0);
+    _appendLe16(headerRef, 0);
+    let externalAttributes = 0;
+    if isDirectory {
+        externalAttributes = 16;
+    }
+    _appendLe32(headerRef, externalAttributes);
+    _appendLe32(headerRef, localOffset);
+    return header;
+}
+fn _eocdRecord(entryCount: int, centralSize: int, centralOffset: int): u8[] {
+    let record: u8[] = [];
+    let recordRef = &mut record;
+    _appendLe32(recordRef, int(_EOCD_SIGNATURE));
+    _appendLe16(recordRef, 0);
+    _appendLe16(recordRef, 0);
+    _appendLe16(recordRef, entryCount);
+    _appendLe16(recordRef, entryCount);
+    _appendLe32(recordRef, centralSize);
+    _appendLe32(recordRef, centralOffset);
+    _appendLe16(recordRef, 0);
+    return record;
+}
+export fn ZipWriter.build(self: &Self): Result<u8[], ZipError> {
+    let ordered: _OrderedEntry[] = [];
+    let index = 0;
+    while index<self._entries.length {
+        ordered.push(new _OrderedEntry {
+            name: self._entries[index].name, index: index
+        });
+        index += 1;
+    }
+    if self._options.sorted {
+        sortBy(ordered, _orderCompare);
+    }
+    let output: u8[] = [];
+    let prepared: _PreparedEntry[] = [];
+    index = 0;
+    while index<ordered.length {
+        const entry = &self._entries[ordered[index].index];
+        const nameBytes = match utf8(entry.name) {
+            Ok(value) => value, Err(_) => {
+                return Err(_pathError("zip.name.utf8", "zip entry name is not valid UTF-8 text"));
+            },
+        };
+        const isDirectory = nameBytes[nameBytes.length - 1] == u8(47);
+        let method = entry.method;
+        let compressed: u8[] = [];
+        let crc = u32(0);
+        let uncompressed = entry.data.length;
+        if isDirectory {
+            method = ZipCompressionMethod.Stored;
+            uncompressed = 0;
+        } else if method == ZipCompressionMethod.Stored {
+            compressed = clone(entry.data);
+            crc = match crc32(entry.data) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_checksumProviderError());
+                },
+            };
+        } else {
+            const available = self._limits.maxBytes - output.length;
+            if available<1 {
+                return Err(_limitError("zip.limit.output", "zip archive exceeds the configured byte limit"));
+            }
+            const options = new DeflateOptions {
+                level: entry.level, windowBits: 15, strategy: ZlibStrategy.Default
+            };
+            const zlibLimits = new ZlibLimits {
+                maxInputBytes: self._limits.maxEntryBytes, maxOutputBytes: available, maxExpansionRatio: self._limits.maxCompressionRatio
+            };
+            compressed = match deflateWithOptionsBounded(entry.data, &options, &zlibLimits) {
+                Ok(value) => value, Err(error) => {
+                    return Err(_writeCompressionError(&error));
+                },
+            };
+            crc = match crc32(entry.data) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_checksumProviderError());
+                },
+            };
+        }
+        if uncompressed>2147483647 || compressed.length>2147483647 {
+            return Err(_limitError("zip.limit.entry", "zip entry exceeds the supported size range"));
+        }
+        const localOffset = output.length;
+        const header = _localHeader(&nameBytes, method, &entry.timestamp, crc, compressed.length, uncompressed);
+        if !_fits(&output, &header, self._limits.maxBytes) {
+            return Err(_limitOutputError());
+        }
+        output.pushAll(&header);
+        if !_fits(&output, &nameBytes, self._limits.maxBytes) {
+            return Err(_limitOutputError());
+        }
+        output.pushAll(&nameBytes);
+        if !_fits(&output, &compressed, self._limits.maxBytes) {
+            return Err(_limitOutputError());
+        }
+        output.pushAll(&compressed);
+        prepared.push(new _PreparedEntry {
+            nameBytes: nameBytes, method: method, timestamp: clone(entry.timestamp), crc: crc, compressedSize: compressed.length, uncompressedSize: uncompressed, localOffset: localOffset, isDirectory: isDirectory
+        });
+        index += 1;
+    }
+    const centralOffset = output.length;
+    index = 0;
+    while index<prepared.length {
+        const entry = &prepared[index];
+        const header = _centralHeader(entry.nameBytes, entry.method, &entry.timestamp, entry.crc, entry.compressedSize, entry.uncompressedSize, entry.localOffset, entry.isDirectory);
+        if !_fits(&output, &header, self._limits.maxBytes) {
+            return Err(_limitOutputError());
+        }
+        output.pushAll(&header);
+        if !_fits(&output, &entry.nameBytes, self._limits.maxBytes) {
+            return Err(_limitOutputError());
+        }
+        output.pushAll(&entry.nameBytes);
+        index += 1;
+    }
+    const centralSize = output.length - centralOffset;
+    const record = _eocdRecord(prepared.length, centralSize, centralOffset);
+    if !_fits(&output, &record, self._limits.maxBytes) {
+        return Err(_limitOutputError());
+    }
+    output.pushAll(&record);
+    return Ok(output);
+}

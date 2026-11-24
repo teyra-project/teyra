@@ -1,0 +1,371 @@
+// Bounded whole-buffer raw DEFLATE (RFC 1951) over the system zlib engine.
+//
+// This module owns only the native zlib lifetime and the byte limits around
+// it. Inputs and outputs are capped before native storage grows, truncated and
+// trailing streams are rejected, and failures are typed. No z_stream handle or
+// raw pointer escapes the module. ZIP framing (headers, CRCs, central
+// directory) lives in std/archive/zip; gzip framing lives in
+// std/compress/gzip.
+//
+// Native dependency: libz from the platform (macOS /usr/lib/libz.dylib, Linux
+// libz.so.1, Windows zlib1.dll). The module trusts zlib's documented C ABI and
+// z_stream layout for the target: 112 bytes with 64-bit uLong on macOS/Linux
+// and 88 bytes with 32-bit uLong on Windows. deflateInit2_/inflateInit2_ reject
+// a mismatched version or stream size, so an incompatible zlib fails closed.
+// zlib is part of this module's TCB; the surrounding bounds and the empty,
+// truncated, corrupt and trailing-data policies are not delegated. On targets
+// without a supported native provider every operation returns
+// zlib.provider.unavailable.
+import {
+    Pointer, fromAddress, bytes as packedBytes, readBytes, free as freePacked
+}
+from "std/ffi";
+import {
+    allocate, release, offset, loadU32, storeU32, storeU64, fill
+}
+from "std/raw";
+export enum ZlibErrorKind {
+    InvalidOptions, LimitExceeded, InvalidInput, Truncated, Corrupt, TrailingData, ProviderUnavailable, NativeFailure
+}
+export struct ZlibError {
+    kind: ZlibErrorKind;
+    rule: string;
+    message: string;
+}
+// zlib's five documented deflate strategies. The enum deliberately hides the
+// numeric ABI values.
+export enum ZlibStrategy {
+    Default, Filtered, HuffmanOnly, Rle, Fixed
+}
+// Compression is bounded by maxInputBytes and maxOutputBytes. Decompression is
+// additionally bounded by maxExpansionRatio. Defaults match gzip: 16 MiB of
+// input, 64 MiB of output and a 4096x expansion ceiling.
+export struct ZlibLimits {
+    maxInputBytes: int = 16777216;
+    maxOutputBytes: int = 67108864;
+    maxExpansionRatio: int = 4096;
+}
+// windowBits selects the raw DEFLATE window size (9..15). zlib rejects an
+// 8-bit deflate window, so the public range starts at 9. Raw streams have no
+// zlib or gzip wrapper; inflate accepts any legal raw window up to 15.
+export struct DeflateOptions {
+    level: int = 6;
+    windowBits: int = 15;
+    strategy: ZlibStrategy = ZlibStrategy.Default;
+}
+const _MAX_INPUT_BYTES: int = 67108864;
+const _MAX_OUTPUT_BYTES: int = 268435456;
+const _MAX_EXPANSION_RATIO: int = 1048576;
+const _MAX_LEVEL: int = 9;
+const _MIN_WINDOW_BITS: int = 9;
+const _MAX_WINDOW_BITS: int = 15;
+const _CHUNK_BYTES: int = 16384;
+export fn defaultLimits(): ZlibLimits => new ZlibLimits {};
+export fn defaultDeflateOptions(): DeflateOptions => new DeflateOptions {};
+fn _error(kind: ZlibErrorKind, rule: &string, message: &string): ZlibError => new ZlibError {
+    kind: kind, rule: rule, message: message
+};
+fn _optionError(rule: &string, message: &string): ZlibError => _error(ZlibErrorKind.InvalidOptions, rule, message);
+fn _limitError(rule: &string, message: &string): ZlibError => _error(ZlibErrorKind.LimitExceeded, rule, message);
+fn _inputError(rule: &string, message: &string): ZlibError => _error(ZlibErrorKind.InvalidInput, rule, message);
+fn _truncatedError(): ZlibError => _error(ZlibErrorKind.Truncated, "zlib.input.truncated", "zlib input is truncated");
+fn _corruptError(): ZlibError => _error(ZlibErrorKind.Corrupt, "zlib.input.corrupt", "zlib input is corrupt");
+fn _trailingError(): ZlibError => _error(ZlibErrorKind.TrailingData, "zlib.input.trailing", "zlib input has trailing data after the stream");
+fn _providerError(): ZlibError => _error(ZlibErrorKind.ProviderUnavailable, "zlib.provider.unavailable", "zlib provider is unavailable on this target");
+fn _initError(): ZlibError => _error(ZlibErrorKind.NativeFailure, "zlib.native.init", "zlib rejected the stream settings");
+fn _nativeError(): ZlibError => _error(ZlibErrorKind.NativeFailure, "zlib.native.failure", "zlib native operation failed");
+fn _validLimits(limits: &ZlibLimits): bool => limits.maxInputBytes>=1 && limits.maxInputBytes <= _MAX_INPUT_BYTES && limits.maxOutputBytes>=1 && limits.maxOutputBytes <= _MAX_OUTPUT_BYTES && limits.maxExpansionRatio>=1 && limits.maxExpansionRatio <= _MAX_EXPANSION_RATIO;
+fn _validOptions(options: &DeflateOptions): bool => options.level>=0 && options.level <= _MAX_LEVEL && options.windowBits>=_MIN_WINDOW_BITS && options.windowBits <= _MAX_WINDOW_BITS;
+fn _strategyValue(strategy: ZlibStrategy): int {
+    match strategy {
+        ZlibStrategy.Default => {
+            return 0;
+        }, ZlibStrategy.Filtered => {
+            return 1;
+        }, ZlibStrategy.HuffmanOnly => {
+            return 2;
+        }, ZlibStrategy.Rle => {
+            return 3;
+        }, ZlibStrategy.Fixed => {
+            return 4;
+        }
+    }
+}
+@cfg((os == "macos" || os == "linux" || os == "windows")) {
+    // z_stream offsets for the target ABI. Only the fields this module touches
+    // are named; zlib owns the rest of the zeroed native structure.
+    @cfg(os == "windows") {
+        const _Z_SIZE: int = 88;
+        const _Z_NEXT_IN: i64 = 0;
+        const _Z_AVAIL_IN: i64 = 8;
+        const _Z_NEXT_OUT: i64 = 16;
+        const _Z_AVAIL_OUT: i64 = 24;
+    } else {
+        const _Z_SIZE: int = 112;
+        const _Z_NEXT_IN: i64 = 0;
+        const _Z_AVAIL_IN: i64 = 8;
+        const _Z_NEXT_OUT: i64 = 24;
+        const _Z_AVAIL_OUT: i64 = 32;
+    }
+    @cfg(os == "macos") {
+        import native fn _zlibVersion(): Pointer from "/usr/lib/libz.dylib" as "zlibVersion";
+        import native fn _deflateInit2(stream: Pointer, level: int, method: int, windowBits: int, memoryLevel: int, strategy: int, version: Pointer, streamSize: int): int from "/usr/lib/libz.dylib" as "deflateInit2_";
+        import native fn _deflate(stream: Pointer, flush: int): int from "/usr/lib/libz.dylib" as "deflate";
+        import native fn _deflateEnd(stream: Pointer): int from "/usr/lib/libz.dylib" as "deflateEnd";
+        import native fn _deflateBound(stream: Pointer, sourceLength: u64): u64 from "/usr/lib/libz.dylib" as "deflateBound";
+        import native fn _inflateInit2(stream: Pointer, windowBits: int, version: Pointer, streamSize: int): int from "/usr/lib/libz.dylib" as "inflateInit2_";
+        import native fn _inflate(stream: Pointer, flush: int): int from "/usr/lib/libz.dylib" as "inflate";
+        import native fn _inflateEnd(stream: Pointer): int from "/usr/lib/libz.dylib" as "inflateEnd";
+        import native fn _crc32(crc: u64, data: Pointer, length: u32): u64 from "/usr/lib/libz.dylib" as "crc32";
+    } else {
+        @cfg(os == "linux") {
+            import native fn _zlibVersion(): Pointer from "libz.so.1" as "zlibVersion";
+            import native fn _deflateInit2(stream: Pointer, level: int, method: int, windowBits: int, memoryLevel: int, strategy: int, version: Pointer, streamSize: int): int from "libz.so.1" as "deflateInit2_";
+            import native fn _deflate(stream: Pointer, flush: int): int from "libz.so.1" as "deflate";
+            import native fn _deflateEnd(stream: Pointer): int from "libz.so.1" as "deflateEnd";
+            import native fn _deflateBound(stream: Pointer, sourceLength: u64): u64 from "libz.so.1" as "deflateBound";
+            import native fn _inflateInit2(stream: Pointer, windowBits: int, version: Pointer, streamSize: int): int from "libz.so.1" as "inflateInit2_";
+            import native fn _inflate(stream: Pointer, flush: int): int from "libz.so.1" as "inflate";
+            import native fn _inflateEnd(stream: Pointer): int from "libz.so.1" as "inflateEnd";
+            import native fn _crc32(crc: u64, data: Pointer, length: u32): u64 from "libz.so.1" as "crc32";
+        } else {
+            import native fn _zlibVersion(): Pointer from "zlib1.dll" as "zlibVersion";
+            import native fn _deflateInit2(stream: Pointer, level: int, method: int, windowBits: int, memoryLevel: int, strategy: int, version: Pointer, streamSize: int): int from "zlib1.dll" as "deflateInit2_";
+            import native fn _deflate(stream: Pointer, flush: int): int from "zlib1.dll" as "deflate";
+            import native fn _deflateEnd(stream: Pointer): int from "zlib1.dll" as "deflateEnd";
+            import native fn _deflateBound(stream: Pointer, sourceLength: u64): u64 from "zlib1.dll" as "deflateBound";
+            import native fn _inflateInit2(stream: Pointer, windowBits: int, version: Pointer, streamSize: int): int from "zlib1.dll" as "inflateInit2_";
+            import native fn _inflate(stream: Pointer, flush: int): int from "zlib1.dll" as "inflate";
+            import native fn _inflateEnd(stream: Pointer): int from "zlib1.dll" as "inflateEnd";
+            import native fn _crc32(crc: u64, data: Pointer, length: u32): u64 from "zlib1.dll" as "crc32";
+        }
+    }
+    export fn available(): bool {
+        const version = unsafe _zlibVersion();
+        return !version.isNull();
+    }
+    fn _nativeDeflate(input: &u8[], options: &DeflateOptions, maxOutputBytes: int): Result<u8[], ZlibError> {
+        const source = packedBytes(input);
+        const sourceAddress = source.address();
+        defer {
+            unsafe freePacked(unsafe fromAddress(sourceAddress));
+        }
+        const stream = unsafe allocate(u64(_Z_SIZE));
+        const streamAddress = stream.address();
+        unsafe fill(stream, u8(0), u64(_Z_SIZE));
+        defer {
+            unsafe release(unsafe fromAddress(streamAddress));
+        }
+        const version = unsafe _zlibVersion();
+        if version.isNull() {
+            return Err(_providerError());
+        }
+        const initialized = unsafe _deflateInit2(unsafe fromAddress(streamAddress), options.level, 8, - options.windowBits, 8, _strategyValue(options.strategy), version, _Z_SIZE);
+        if initialized != 0 {
+            return Err(_initError());
+        }
+        defer {
+            unsafe _deflateEnd(unsafe fromAddress(streamAddress));
+        }
+        let capacity = unsafe _deflateBound(unsafe fromAddress(streamAddress), u64(input.length));
+        if capacity == u64(0) {
+            return Err(_nativeError());
+        }
+        if capacity<u64(32) {
+            capacity = u64(32);
+        }
+        if capacity>u64(maxOutputBytes) {
+            capacity = u64(maxOutputBytes);
+        }
+        if capacity == u64(0) {
+            return Err(_limitError("zlib.limit.output", "zlib output exceeds the configured byte limit"));
+        }
+        const target = unsafe allocate(capacity);
+        const targetAddress = target.address();
+        defer {
+            unsafe release(unsafe fromAddress(targetAddress));
+        }
+        unsafe storeU64(unsafe offset(unsafe fromAddress(streamAddress), _Z_NEXT_IN), u64(sourceAddress));
+        unsafe storeU32(unsafe offset(unsafe fromAddress(streamAddress), _Z_AVAIL_IN), u32(input.length));
+        unsafe storeU64(unsafe offset(unsafe fromAddress(streamAddress), _Z_NEXT_OUT), u64(targetAddress));
+        unsafe storeU32(unsafe offset(unsafe fromAddress(streamAddress), _Z_AVAIL_OUT), u32(capacity));
+        // Z_FINISH is 4; a single-shot buffer must end the stream or fail.
+        const status = unsafe _deflate(unsafe fromAddress(streamAddress), 4);
+        if status != 1 {
+            if status == 0 || status == - 5 {
+                return Err(_limitError("zlib.limit.output", "zlib output exceeds the configured byte limit"));
+            }
+            return Err(_nativeError());
+        }
+        const remaining = int(unsafe loadU32(unsafe offset(unsafe fromAddress(streamAddress), _Z_AVAIL_OUT)));
+        const produced = int(capacity) - remaining;
+        match unsafe readBytes(unsafe fromAddress(targetAddress), produced) {
+            Ok(bytes) => {
+                return Ok(bytes);
+            }, Err(_) => {
+                return Err(_nativeError());
+            }
+        }
+    }
+    fn _nativeInflate(input: &u8[], limits: &ZlibLimits): Result<u8[], ZlibError> {
+        const source = packedBytes(input);
+        const sourceAddress = source.address();
+        defer {
+            unsafe freePacked(unsafe fromAddress(sourceAddress));
+        }
+        const stream = unsafe allocate(u64(_Z_SIZE));
+        const streamAddress = stream.address();
+        unsafe fill(stream, u8(0), u64(_Z_SIZE));
+        defer {
+            unsafe release(unsafe fromAddress(streamAddress));
+        }
+        const version = unsafe _zlibVersion();
+        if version.isNull() {
+            return Err(_providerError());
+        }
+        // inflateInit2 accepts any raw window up to 15.
+        const initialized = unsafe _inflateInit2(unsafe fromAddress(streamAddress), - 15, version, _Z_SIZE);
+        if initialized != 0 {
+            return Err(_initError());
+        }
+        defer {
+            unsafe _inflateEnd(unsafe fromAddress(streamAddress));
+        }
+        const target = unsafe allocate(u64(_CHUNK_BYTES));
+        const targetAddress = target.address();
+        defer {
+            unsafe release(unsafe fromAddress(targetAddress));
+        }
+        unsafe storeU64(unsafe offset(unsafe fromAddress(streamAddress), _Z_NEXT_IN), u64(sourceAddress));
+        unsafe storeU32(unsafe offset(unsafe fromAddress(streamAddress), _Z_AVAIL_IN), u32(input.length));
+        let output: u8[] = [];
+        let initial = limits.maxOutputBytes;
+        if initial>_CHUNK_BYTES {
+            initial = _CHUNK_BYTES;
+        }
+        output.reserve(initial);
+        let ended = false;
+        while !ended {
+            unsafe storeU64(unsafe offset(unsafe fromAddress(streamAddress), _Z_NEXT_OUT), u64(targetAddress));
+            unsafe storeU32(unsafe offset(unsafe fromAddress(streamAddress), _Z_AVAIL_OUT), u32(_CHUNK_BYTES));
+            const status = unsafe _inflate(unsafe fromAddress(streamAddress), 0);
+            const produced = _CHUNK_BYTES - int(unsafe loadU32(unsafe offset(unsafe fromAddress(streamAddress), _Z_AVAIL_OUT)));
+            if produced>0 {
+                if produced>limits.maxOutputBytes - output.length {
+                    return Err(_limitError("zlib.limit.output", "zlib output exceeds the configured byte limit"));
+                }
+                if u64(output.length + produced)>u64(input.length) * u64(limits.maxExpansionRatio) {
+                    return Err(_limitError("zlib.limit.expansion", "zlib output exceeds the configured expansion ratio"));
+                }
+                const chunk = match unsafe readBytes(unsafe fromAddress(targetAddress), produced) {
+                    Ok(bytes) => bytes, Err(_) => {
+                        return Err(_nativeError());
+                    },
+                };
+                let index = 0;
+                while index<produced {
+                    output.push(chunk[index]);
+                    index += 1;
+                }
+            }
+            if status == 1 {
+                ended = true;
+            } else if status == 0 {
+                if produced == 0 {
+                    return Err(_truncatedError());
+                }
+            } else if status == - 5 {
+                return Err(_truncatedError());
+            } else if status == - 3 {
+                return Err(_corruptError());
+            } else if status == 2 {
+                // A preset dictionary needs a provider contract this API does
+                // not expose; treating it as corrupt keeps callers closed.
+                return Err(_corruptError());
+            } else {
+                return Err(_nativeError());
+            }
+        }
+        if int(unsafe loadU32(unsafe offset(unsafe fromAddress(streamAddress), _Z_AVAIL_IN))) != 0 {
+            return Err(_trailingError());
+        }
+        return Ok(output);
+    }
+    fn _nativeCrc32(data: &u8[]): Result<u32, ZlibError> {
+        if data.length == 0 {
+            return Ok(u32(0));
+        }
+        if data.length>2147483647 {
+            return Err(_limitError("zlib.limit.crc", "zlib CRC32 input exceeds the native length range"));
+        }
+        const source = packedBytes(data);
+        const sourceAddress = source.address();
+        defer {
+            unsafe freePacked(unsafe fromAddress(sourceAddress));
+        }
+        const version = unsafe _zlibVersion();
+        if version.isNull() {
+            return Err(_providerError());
+        }
+        const value = unsafe _crc32(0, unsafe fromAddress(sourceAddress), u32(data.length));
+        return Ok(u32(value));
+    }
+} else {
+    export fn available(): bool => false;
+    fn _nativeDeflate(input: &u8[], options: &DeflateOptions, maxOutputBytes: int): Result<u8[], ZlibError> => Err(_providerError());
+    fn _nativeInflate(input: &u8[], limits: &ZlibLimits): Result<u8[], ZlibError> => Err(_providerError());
+    fn _nativeCrc32(data: &u8[]): Result<u32, ZlibError> => Err(_providerError());
+}
+export fn deflate(data: &u8[], level: int): Result<u8[], ZlibError> {
+    const limits = defaultLimits();
+    return deflateBounded(data, level, &limits);
+}
+export fn deflateBounded(data: &u8[], level: int, limits: &ZlibLimits): Result<u8[], ZlibError> {
+    const options = new DeflateOptions {
+        level: level, windowBits: 15, strategy: ZlibStrategy.Default
+    };
+    return deflateWithOptionsBounded(data, &options, limits);
+}
+export fn deflateWithOptions(data: &u8[], options: &DeflateOptions): Result<u8[], ZlibError> {
+    const limits = defaultLimits();
+    return deflateWithOptionsBounded(data, options, &limits);
+}
+export fn deflateWithOptionsBounded(data: &u8[], options: &DeflateOptions, limits: &ZlibLimits): Result<u8[], ZlibError> {
+    if !_validLimits(limits) {
+        return Err(_optionError("zlib.options.limits", "zlib limits are outside the supported range"));
+    }
+    if !_validOptions(options) {
+        return Err(_optionError("zlib.options.invalid", "zlib deflate options are outside the supported range"));
+    }
+    if data.length>limits.maxInputBytes {
+        return Err(_limitError("zlib.limit.input", "zlib input exceeds the configured byte limit"));
+    }
+    return _nativeDeflate(data, options, limits.maxOutputBytes);
+}
+export fn inflate(data: &u8[], limits: &ZlibLimits): Result<u8[], ZlibError> {
+    if !_validLimits(limits) {
+        return Err(_optionError("zlib.options.limits", "zlib limits are outside the supported range"));
+    }
+    if data.length>limits.maxInputBytes {
+        return Err(_limitError("zlib.limit.input", "zlib input exceeds the configured byte limit"));
+    }
+    if data.length == 0 {
+        return Err(_inputError("zlib.input.empty", "zlib input is empty"));
+    }
+    return _nativeInflate(data, limits);
+}
+// Standard CRC-32 (the IEEE 802.3 polynomial zlib uses), useful for container
+// checksums. Empty input is CRC 0.
+export fn crc32(data: &u8[]): Result<u32, ZlibError> {
+    return _nativeCrc32(data);
+}
+// CRC-32 of a half-open range. The range is validated before any native copy.
+export fn crc32Range(data: &u8[], start: int, end: int): Result<u32, ZlibError> {
+    if start<0 || end<start || end>data.length {
+        return Err(_inputError("zlib.crc.range", "zlib CRC32 range is outside the input"));
+    }
+    if start == end {
+        return Ok(u32(0));
+    }
+    return _nativeCrc32(data.slice(start, end));
+}

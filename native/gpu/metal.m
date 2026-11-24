@@ -5026,6 +5026,10 @@ vg_metal_status vg_metal_drawable_texture(vg_metal_drawable drawable_handle,
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT, "out_texture is null");
     }
     *out_texture = NULL;
+    if (drawable->presented != 0) {
+        return vg_fail(VG_METAL_ERROR_INVALID_STATE,
+                       "drawable texture is invalid after present");
+    }
     if (drawable->texture == NULL) {
         id<MTLTexture> texture = [drawable->drawable texture];
         if (texture == nil) {

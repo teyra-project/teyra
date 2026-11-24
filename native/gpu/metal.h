@@ -579,7 +579,10 @@ vg_metal_status vg_metal_heap_set_purgeable(vg_metal_heap heap, uint32_t state,
                                             uint32_t *out_previous_state);
 
 /* Presentation surfaces backed by a bare CAMetalLayer. No window is created.
-   A windowing adapter may attach its own view layer through the extension. */
+   A windowing adapter may attach its own view layer through the extension.
+   A texture obtained from vg_metal_drawable_texture is borrowed: it is valid
+   until vg_metal_drawable_present or vg_metal_drawable_destroy, whichever
+   comes first, and must not be destroyed directly. */
 vg_metal_status vg_metal_surface_create(vg_metal_device device, uint32_t width,
                                         uint32_t height, uint32_t format,
                                         vg_metal_surface *out_surface);

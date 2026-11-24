@@ -1,0 +1,765 @@
+// Server-side authentication sessions with bounded state, idle and absolute
+// expiry, rotation, subject-wide revocation and a deterministic cookie policy.
+//
+// This module owns application sessions, not transport. A session identifier is
+// exactly 32 bytes from `std/crypto/random`, encoded as unpadded base64url
+// (43 ASCII units). There is no counter, timestamp, fallback or caller-supplied
+// identifier: entropy failure is a typed error. The in-memory store holds at
+// most 4096 live records, prunes expired records lazily, and applies an explicit
+// capacity policy (`RejectNew`, `EvictOldestIdle` or `EvictOldestCreated`).
+// Ties evict the earliest inserted record. Stored values are cloned, so callers
+// cannot mutate store state through returned references.
+//
+// Time is never read from the process clock. Every lifetime decision takes a
+// caller-supplied `nowNanos` count of nanoseconds. A session has an idle
+// deadline (`lastSeen + idleTimeout`, clamped to the absolute deadline) and an
+// absolute deadline (`createdAt + absoluteLifetime`). Both are checked with
+// `now >= deadline`; `touch` refreshes only the idle deadline. A clock that
+// moves behind the last observed time fails closed with `ClockRegression`
+// instead of extending a session. `rotate` issues a new random identifier,
+// preserves the subject, metadata, creation time and absolute deadline, and
+// makes the previous identifier unusable. Callers rotate after login or a
+// privilege change; `create` is the login path.
+//
+// The optional signed-cookie mode reuses the `std/web/session` compact token
+// format instead of defining a second one. It stores the server-side record as
+// usual and binds its identifier, subject and metadata into a signed v1 token.
+// `openSigned` verifies the signature and token expiry before any store lookup,
+// then applies the store's idle and absolute checks. Token signature, expiry and
+// subject must agree with the live record. A storeless/stateless-only mode is
+// deliberately not duplicated here: `std/web/session` already owns that format
+// and its clock-independent issuance and verification.
+//
+// The cookie policy carries the name, domain, path, Secure, HttpOnly, SameSite
+// and Max-Age attributes. Rendering delegates to the `std/web/session` cookie
+// serializer, so attribute order and validation stay identical to that module.
+// The renderer never reads a clock and the policy holds an explicit Max-Age.
+//
+// Limits are exact: 4096 live records, a 30-day idle timeout, a ten-year
+// absolute lifetime, 1024 subject units, a top-level metadata object with at
+// most 128 fields, depth 32, 4096 values, 8192 units per string and 16384
+// serialized bytes. Metadata keys are unique. Error messages contain only
+// stable `auth.session.*` rule identifiers and fixed descriptions; they never
+// include session identifiers, subjects, metadata, tokens, signatures or keys.
+// This module performs no logging, networking, persistence or HTTP integration
+// beyond the cookie value itself. It is a pure reference model, not an audited
+// security provider.
+import {
+    encodeBase64Url
+}
+from "std/encoding";
+import {
+    Json, number, stringify
+}
+from "std/json";
+import {
+    codeUnitAt, isWellFormed, utf8
+}
+from "std/text";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    bytes as randomBytes
+}
+from "std/crypto/random";
+import {
+    SessionCookieOptions as WebSessionCookieOptions, SessionError as WebSessionError, SessionErrorKind as WebSessionErrorKind, SessionSameSite as WebSessionSameSite, SessionVerifyOptions as WebSessionVerifyOptions, clearCookie as webClearCookie, issue as webIssue, serializeCookie as webSerializeCookie, verify as webVerify
+}
+from "std/web/session";
+
+/// Maximum live session records retained by one in-memory store.
+export const AUTH_SESSION_MAX_ENTRIES: int = 4096;
+/// Default live-record bound for a new in-memory store.
+export const AUTH_SESSION_DEFAULT_ENTRIES: int = 1024;
+/// Exact random identifier size in bytes.
+export const AUTH_SESSION_CREDENTIAL_BYTES: int = 32;
+/// Exact unpadded base64url identifier length in UTF-16 units.
+export const AUTH_SESSION_CREDENTIAL_UNITS: int = 43;
+/// Maximum subject length in UTF-16 units.
+export const AUTH_SESSION_MAX_SUBJECT_UNITS: int = 1024;
+/// Maximum serialized metadata size in UTF-8 bytes.
+export const AUTH_SESSION_MAX_METADATA_BYTES: int = 16384;
+/// Maximum metadata JSON nesting depth.
+export const AUTH_SESSION_MAX_JSON_DEPTH: int = 32;
+/// Maximum metadata JSON values.
+export const AUTH_SESSION_MAX_JSON_VALUES: int = 4096;
+/// Maximum fields in one metadata JSON object.
+export const AUTH_SESSION_MAX_OBJECT_FIELDS: int = 128;
+/// Maximum string length in metadata in UTF-16 units.
+export const AUTH_SESSION_MAX_STRING_UNITS: int = 8192;
+/// Default idle timeout in nanoseconds (30 minutes).
+export const AUTH_SESSION_DEFAULT_IDLE_NANOS: i64 = 1800000000000;
+/// Default absolute lifetime in nanoseconds (12 hours).
+export const AUTH_SESSION_DEFAULT_ABSOLUTE_NANOS: i64 = 43200000000000;
+/// Maximum idle timeout in nanoseconds (30 days).
+export const AUTH_SESSION_MAX_IDLE_NANOS: i64 = 2592000000000000;
+/// Maximum absolute lifetime in nanoseconds (ten years).
+export const AUTH_SESSION_MAX_ABSOLUTE_NANOS: i64 = 315360000000000000;
+/// Nanoseconds in one second.
+export const AUTH_SESSION_NANOS_PER_SECOND: i64 = 1000000000;
+const _I64_MAX: u64 = 9223372036854775807;
+export enum SessionErrorKind {
+    InvalidOptions, InvalidSessionId, InvalidSubject, InvalidMetadata, LimitExceeded, EntropyUnavailable, NotFound, Expired, IdleTimeout, Capacity, ClockRegression, InvalidCookie, InvalidKey, InvalidToken, TokenExpired, SignatureMismatch, TokenMismatch
+}
+export struct SessionError {
+    kind: SessionErrorKind;
+    rule: string;
+    message: string;
+}
+export enum SessionEvictionPolicy {
+    RejectNew, EvictOldestIdle, EvictOldestCreated
+}
+export struct SessionPolicy {
+    idleTimeoutNanos: i64 = AUTH_SESSION_DEFAULT_IDLE_NANOS;
+    absoluteLifetimeNanos: i64 = AUTH_SESSION_DEFAULT_ABSOLUTE_NANOS;
+    maxEntries: int = AUTH_SESSION_DEFAULT_ENTRIES;
+    eviction: SessionEvictionPolicy = SessionEvictionPolicy.EvictOldestIdle;
+}
+export struct SessionRecord {
+    private _credential: string;
+    private _subject: string | null;
+    private _metadata: Json;
+    private _createdAtNanos: i64;
+    private _rotatedAtNanos: i64;
+    private _lastSeenNanos: i64;
+    private _idleDeadlineNanos: i64;
+    private _absoluteDeadlineNanos: i64;
+}
+export struct SignedSession {
+    session: SessionRecord;
+    token: string;
+}
+export struct SessionCookiePolicy {
+    name: string = "session";
+    domain: string | null = null;
+    path: string = "/";
+    secure: bool = true;
+    httpOnly: bool = true;
+    sameSite: WebSessionSameSite = WebSessionSameSite.Lax;
+    maxAgeSeconds: i64 | null = null;
+}
+export {
+    SessionSameSite, SessionVerifyOptions
+}
+from "std/web/session";
+struct _SessionEntry {
+    credential: string;
+    subject: string | null;
+    metadata: Json;
+    createdAtNanos: i64;
+    rotatedAtNanos: i64;
+    lastSeenNanos: i64;
+    idleDeadlineNanos: i64;
+    absoluteDeadlineNanos: i64;
+}
+struct _SessionState {
+    entries: _SessionEntry[];
+    policy: SessionPolicy;
+}
+export struct SessionStore {
+    private _state: Shared<_SessionState>;
+}
+fn _error(kind: SessionErrorKind, rule: &string, message: &string): SessionError => new SessionError {
+    kind: kind, rule: rule, message: message
+};
+fn _unit(text: &string, index: int): int {
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        },
+    }
+}
+fn _sameOptionalText(left: & (string | null), right: & (string | null)): bool {
+    match left {
+        value: string => {
+            match right {
+                other: string => {
+                    return value == other;
+                }, null => {
+                    return false;
+                },
+            }
+        }, null => {
+            return right == null;
+        },
+    }
+}
+fn _checkedAdd(value: i64, delta: i64, rule: &string): Result<i64, SessionError> {
+    if delta > 0 && value > i64(_I64_MAX - u64(delta)) {
+        return Err(_error(SessionErrorKind.InvalidOptions, rule, "session timestamp exceeds the supported range"));
+    }
+    return Ok(value + delta);
+}
+fn _nextIdleDeadline(nowNanos: i64, idleTimeoutNanos: i64, absoluteDeadlineNanos: i64): i64 {
+    if nowNanos >= absoluteDeadlineNanos {
+        return absoluteDeadlineNanos;
+    }
+    const remaining = absoluteDeadlineNanos - nowNanos;
+    if idleTimeoutNanos >= remaining {
+        return absoluteDeadlineNanos;
+    }
+    return nowNanos + idleTimeoutNanos;
+}
+fn _validateNow(nowNanos: i64): Result<null, SessionError> {
+    if nowNanos < 0 {
+        return Err(_error(SessionErrorKind.InvalidOptions, "auth.session.now.range", "session time must not be negative"));
+    }
+    return Ok(null);
+}
+fn _credentialUnit(unit: int): bool {
+    const alpha = (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122);
+    const digit = unit >= 48 && unit <= 57;
+    return alpha || digit || unit == 45 || unit == 95;
+}
+fn _validateCredential(credential: &string): Result<null, SessionError> {
+    if credential.length != AUTH_SESSION_CREDENTIAL_UNITS {
+        return Err(_error(SessionErrorKind.InvalidSessionId, "auth.session.credential.length", "session identifier must contain exactly 43 unpadded base64url units"));
+    }
+    let index = 0;
+    while index < credential.length {
+        if !_credentialUnit(_unit(credential, index)) {
+            return Err(_error(SessionErrorKind.InvalidSessionId, "auth.session.credential.characters", "session identifier contains an invalid character"));
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _validateSubjectText(subject: &string): Result<null, SessionError> {
+    if subject.length < 1 || subject.length > AUTH_SESSION_MAX_SUBJECT_UNITS {
+        return Err(_error(SessionErrorKind.InvalidSubject, "auth.session.subject.length", "session subject must contain 1 to 1024 UTF-16 units"));
+    }
+    if !isWellFormed(subject) {
+        return Err(_error(SessionErrorKind.InvalidSubject, "auth.session.subject.utf8", "session subject is not well-formed UTF-16"));
+    }
+    return Ok(null);
+}
+fn _validateSubject(subject: & (string | null)): Result<null, SessionError> {
+    match subject {
+        value: string => {
+            return _validateSubjectText(&value);
+        }, null => {},
+    }
+    return Ok(null);
+}
+fn _validateMetadata(value: &Json, depth: int, nodes: &mut int): Result<null, SessionError> {
+    if depth > AUTH_SESSION_MAX_JSON_DEPTH {
+        return Err(_error(SessionErrorKind.LimitExceeded, "auth.session.metadata.depth", "session metadata nesting exceeds the configured depth limit"));
+    }
+    nodes += 1;
+    if nodes > AUTH_SESSION_MAX_JSON_VALUES {
+        return Err(_error(SessionErrorKind.LimitExceeded, "auth.session.metadata.values", "session metadata exceeds the configured value limit"));
+    }
+    match &value {
+        Json.String(text) => {
+            if text.length > AUTH_SESSION_MAX_STRING_UNITS {
+                return Err(_error(SessionErrorKind.LimitExceeded, "auth.session.metadata.string", "session metadata string exceeds the configured unit limit"));
+            }
+            if !isWellFormed(text) {
+                return Err(_error(SessionErrorKind.InvalidMetadata, "auth.session.metadata.utf8", "session metadata string is not well-formed UTF-16"));
+            }
+        }, Json.Number(raw) => {
+            if raw.length > AUTH_SESSION_MAX_STRING_UNITS {
+                return Err(_error(SessionErrorKind.LimitExceeded, "auth.session.metadata.number", "session metadata number exceeds the configured unit limit"));
+            }
+            match number(raw) {
+                Ok(_) => {}, Err(_) => {
+                    return Err(_error(SessionErrorKind.InvalidMetadata, "auth.session.metadata.number", "session metadata number is not canonical"));
+                },
+            }
+        }, Json.Object(entries) => {
+            if entries.length > AUTH_SESSION_MAX_OBJECT_FIELDS {
+                return Err(_error(SessionErrorKind.LimitExceeded, "auth.session.metadata.fields", "session metadata object exceeds the configured field limit"));
+            }
+            let index = 0;
+            while index < entries.length {
+                if entries[index].key.length > AUTH_SESSION_MAX_STRING_UNITS {
+                    return Err(_error(SessionErrorKind.LimitExceeded, "auth.session.metadata.key", "session metadata key exceeds the configured unit limit"));
+                }
+                if !isWellFormed(&entries[index].key) {
+                    return Err(_error(SessionErrorKind.InvalidMetadata, "auth.session.metadata.utf8", "session metadata key is not well-formed UTF-16"));
+                }
+                let previous = index + 1;
+                while previous < entries.length {
+                    if entries[index].key == entries[previous].key {
+                        return Err(_error(SessionErrorKind.InvalidMetadata, "auth.session.metadata.duplicate", "session metadata contains a duplicate object key"));
+                    }
+                    previous += 1;
+                }
+                _validateMetadata(&entries[index].value, depth + 1, nodes)?;
+                index += 1;
+            }
+        }, Json.Array(items) => {
+            if items.length > AUTH_SESSION_MAX_JSON_VALUES {
+                return Err(_error(SessionErrorKind.LimitExceeded, "auth.session.metadata.values", "session metadata exceeds the configured value limit"));
+            }
+            let index = 0;
+            while index < items.length {
+                _validateMetadata(&items[index], depth + 1, nodes)?;
+                index += 1;
+            }
+        }, _ => {},
+    }
+    return Ok(null);
+}
+fn _validateMetadataRoot(value: &Json): Result<null, SessionError> {
+    match &value {
+        Json.Object(_) => {}, _ => {
+            return Err(_error(SessionErrorKind.InvalidMetadata, "auth.session.metadata.object", "session metadata must be a JSON object"));
+        },
+    }
+    let nodes = 0;
+    _validateMetadata(value, 0, nodes)?;
+    const text = match stringify(value) {
+        Ok(serialized) => {
+            serialized
+        }, Err(_) => {
+            return Err(_error(SessionErrorKind.InvalidMetadata, "auth.session.metadata.invalid", "session metadata cannot be serialized as JSON"));
+        },
+    };
+    if text.length > AUTH_SESSION_MAX_METADATA_BYTES {
+        return Err(_error(SessionErrorKind.LimitExceeded, "auth.session.metadata.size", "session metadata exceeds the 16384-byte limit"));
+    }
+    match utf8(text) {
+        Ok(bytes) => {
+            if bytes.length > AUTH_SESSION_MAX_METADATA_BYTES {
+                return Err(_error(SessionErrorKind.LimitExceeded, "auth.session.metadata.size", "session metadata exceeds the 16384-byte limit"));
+            }
+        }, Err(_) => {
+            return Err(_error(SessionErrorKind.InvalidMetadata, "auth.session.metadata.utf8", "session metadata is not well-formed UTF-16"));
+        },
+    }
+    return Ok(null);
+}
+fn _validatePolicy(policy: &SessionPolicy): Result<null, SessionError> {
+    if policy.maxEntries < 1 || policy.maxEntries > AUTH_SESSION_MAX_ENTRIES {
+        return Err(_error(SessionErrorKind.InvalidOptions, "auth.session.policy.entries", "session store capacity must be between 1 and 4096 entries"));
+    }
+    if policy.idleTimeoutNanos < 1 || policy.idleTimeoutNanos > AUTH_SESSION_MAX_IDLE_NANOS {
+        return Err(_error(SessionErrorKind.InvalidOptions, "auth.session.policy.idle", "session idle timeout must be between 1 nanosecond and 30 days"));
+    }
+    if policy.absoluteLifetimeNanos < policy.idleTimeoutNanos || policy.absoluteLifetimeNanos > AUTH_SESSION_MAX_ABSOLUTE_NANOS {
+        return Err(_error(SessionErrorKind.InvalidOptions, "auth.session.policy.absolute", "session absolute lifetime must be at least the idle timeout and at most ten years"));
+    }
+    return Ok(null);
+}
+fn _newCredential(): Result<string, SessionError> {
+    const generated = match randomBytes(AUTH_SESSION_CREDENTIAL_BYTES) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_error(SessionErrorKind.EntropyUnavailable, "auth.session.credential.random", "secure random generation failed"));
+        },
+    };
+    if generated.length != AUTH_SESSION_CREDENTIAL_BYTES {
+        return Err(_error(SessionErrorKind.EntropyUnavailable, "auth.session.credential.size", "secure random source returned the wrong identifier size"));
+    }
+    return Ok(encodeBase64Url(&generated));
+}
+fn _record(entry: &_SessionEntry): SessionRecord => new SessionRecord {
+    _credential: clone(entry.credential), _subject: clone(entry.subject), _metadata: clone(entry.metadata), _createdAtNanos: entry.createdAtNanos, _rotatedAtNanos: entry.rotatedAtNanos, _lastSeenNanos: entry.lastSeenNanos, _idleDeadlineNanos: entry.idleDeadlineNanos, _absoluteDeadlineNanos: entry.absoluteDeadlineNanos
+};
+fn _find(state: &_SessionState, credential: &string): int {
+    let index = 0;
+    while index < state.entries.length {
+        if state.entries[index].credential == credential {
+            return index;
+        }
+        index += 1;
+    }
+    return - 1;
+}
+fn _expiryError(entry: &_SessionEntry, nowNanos: i64): SessionError | null {
+    if nowNanos >= entry.absoluteDeadlineNanos {
+        return _error(SessionErrorKind.Expired, "auth.session.expired", "session has reached its absolute lifetime");
+    }
+    if nowNanos >= entry.idleDeadlineNanos {
+        return _error(SessionErrorKind.IdleTimeout, "auth.session.idle", "session has reached its idle timeout");
+    }
+    return null;
+}
+fn _pruneLocked(state: &mut _SessionState, nowNanos: i64): int {
+    let kept: _SessionEntry[] = [];
+    let removed = 0;
+    let index = 0;
+    while index < state.entries.length {
+        const entry = &state.entries[index];
+        if nowNanos >= entry.absoluteDeadlineNanos || nowNanos >= entry.idleDeadlineNanos {
+            removed += 1;
+        } else {
+            kept.push(clone(entry));
+        }
+        index += 1;
+    }
+    state.entries = kept;
+    return removed;
+}
+fn _victimLocked(state: &_SessionState): int {
+    if state.policy.eviction == SessionEvictionPolicy.RejectNew {
+        return - 1;
+    }
+    let victim = 0;
+    let index = 1;
+    while index < state.entries.length {
+        const candidate = &state.entries[index];
+        const current = &state.entries[victim];
+        let replace = false;
+        if state.policy.eviction == SessionEvictionPolicy.EvictOldestIdle {
+            if candidate.idleDeadlineNanos < current.idleDeadlineNanos {
+                replace = true;
+            } else if candidate.idleDeadlineNanos == current.idleDeadlineNanos && candidate.createdAtNanos < current.createdAtNanos {
+                replace = true;
+            }
+        } else {
+            if candidate.createdAtNanos < current.createdAtNanos {
+                replace = true;
+            } else if candidate.createdAtNanos == current.createdAtNanos && candidate.idleDeadlineNanos < current.idleDeadlineNanos {
+                replace = true;
+            }
+        }
+        if replace {
+            victim = index;
+        }
+        index += 1;
+    }
+    return victim;
+}
+fn _makeRoomLocked(state: &mut _SessionState, nowNanos: i64): Result<null, SessionError> {
+    _pruneLocked(state, nowNanos);
+    if state.entries.length < state.policy.maxEntries {
+        return Ok(null);
+    }
+    if state.policy.eviction == SessionEvictionPolicy.RejectNew {
+        return Err(_error(SessionErrorKind.Capacity, "auth.session.capacity", "session store is at its live-entry limit"));
+    }
+    const victim = _victimLocked(state);
+    if victim < 0 {
+        return Err(_error(SessionErrorKind.Capacity, "auth.session.capacity", "session store is at its live-entry limit"));
+    }
+    state.entries.splice(victim, 1);
+    return Ok(null);
+}
+fn _webError(error: &WebSessionError): SessionError {
+    let kind = SessionErrorKind.InvalidToken;
+    if error.kind == WebSessionErrorKind.Expired {
+        kind = SessionErrorKind.TokenExpired;
+    } else if error.kind == WebSessionErrorKind.SignatureMismatch {
+        kind = SessionErrorKind.SignatureMismatch;
+    } else if error.kind == WebSessionErrorKind.InvalidKey {
+        kind = SessionErrorKind.InvalidKey;
+    } else if error.kind == WebSessionErrorKind.InvalidOptions {
+        kind = SessionErrorKind.InvalidOptions;
+    } else if error.kind == WebSessionErrorKind.LimitExceeded {
+        kind = SessionErrorKind.LimitExceeded;
+    }
+    return new SessionError {
+        kind: kind, rule: clone(error.rule), message: clone(error.message)
+    };
+}
+fn _cookieError(error: &WebSessionError): SessionError => new SessionError {
+    kind: SessionErrorKind.InvalidCookie, rule: clone(error.rule), message: clone(error.message)
+};
+fn _issueToken(record: &SessionRecord, key: &u8[], nowNanos: i64): Result<string, SessionError> {
+    if nowNanos >= record._absoluteDeadlineNanos {
+        return Err(_error(SessionErrorKind.Expired, "auth.session.expired", "session has reached its absolute lifetime"));
+    }
+    const remaining = record._absoluteDeadlineNanos - nowNanos;
+    const lifetimeSeconds = (remaining + AUTH_SESSION_NANOS_PER_SECOND - 1) / AUTH_SESSION_NANOS_PER_SECOND;
+    const nowSeconds = nowNanos / AUTH_SESSION_NANOS_PER_SECOND;
+    const metadata = clone(record._metadata);
+    return match webIssue(&record._credential, clone(record._subject), &metadata, key, nowSeconds, lifetimeSeconds) {
+        Ok(token) => {
+            Ok(token)
+        }, Err(error) => {
+            Err(_webError(&error))
+        },
+    };
+}
+
+/// Creates a bounded in-memory session store. The policy is validated once and
+/// remains immutable for the life of the store.
+export fn SessionStore.make(policy: SessionPolicy): Result<SessionStore, SessionError> {
+    _validatePolicy(&policy)?;
+    return Ok(new SessionStore {
+        _state: share(new _SessionState {
+            entries: [], policy: policy
+        })
+    });
+}
+
+/// Returns a copy of the store's immutable policy.
+export fn SessionStore.policy(self: &Self): SessionPolicy => read(self._state, state => clone(state.policy));
+
+/// Returns the random identifier, 43 unpadded base64url units. This value is a
+/// bearer credential: do not log it or include it in error text.
+export fn SessionRecord.credential(self: &Self): string => clone(self._credential);
+
+/// Returns the authenticated subject, or null for an anonymous session.
+export fn SessionRecord.subject(self: &Self): string | null => clone(self._subject);
+
+/// Returns a deep copy of the bounded metadata object.
+export fn SessionRecord.metadata(self: &Self): Json => clone(self._metadata);
+
+/// Returns the nanosecond time at which this session was first created.
+export fn SessionRecord.createdAtNanos(self: &Self): i64 => self._createdAtNanos;
+
+/// Returns the nanosecond time at which the current identifier was issued.
+export fn SessionRecord.rotatedAtNanos(self: &Self): i64 => self._rotatedAtNanos;
+
+/// Returns the last nanosecond time observed by `create` or `touch`.
+export fn SessionRecord.lastSeenNanos(self: &Self): i64 => self._lastSeenNanos;
+
+/// Returns the nanosecond deadline refreshed by `touch`.
+export fn SessionRecord.idleDeadlineNanos(self: &Self): i64 => self._idleDeadlineNanos;
+
+/// Returns the nanosecond deadline fixed at creation and preserved by rotation.
+export fn SessionRecord.absoluteDeadlineNanos(self: &Self): i64 => self._absoluteDeadlineNanos;
+
+/// Creates a session at an explicit nanosecond time. Expired entries are pruned
+/// before capacity is applied; `RejectNew` fails when the store is full.
+export fn SessionStore.create(self: &Self, subject: string | null, metadata: &Json, nowNanos: i64): Result<SessionRecord, SessionError> {
+    _validateNow(nowNanos)?;
+    _validateSubject(&subject)?;
+    _validateMetadataRoot(metadata)?;
+    const policy = read(self._state, state => clone(state.policy));
+    const absoluteDeadline = _checkedAdd(nowNanos, policy.absoluteLifetimeNanos, "auth.session.policy.absolute.overflow")?;
+    const idleDeadline = _nextIdleDeadline(nowNanos, policy.idleTimeoutNanos, absoluteDeadline);
+    const credential = _newCredential()?;
+    const entry = new _SessionEntry {
+        credential: credential, subject: clone(subject), metadata: clone(metadata), createdAtNanos: nowNanos, rotatedAtNanos: nowNanos, lastSeenNanos: nowNanos, idleDeadlineNanos: idleDeadline, absoluteDeadlineNanos: absoluteDeadline
+    };
+    return write(self._state, (state): Result<SessionRecord, SessionError> => {
+        if _find(state, &entry.credential) >= 0 {
+            return Err(_error(SessionErrorKind.EntropyUnavailable, "auth.session.credential.duplicate", "secure random source returned a duplicate session identifier"));
+        }
+        _makeRoomLocked(state, nowNanos)?; state.entries.push(clone(entry)); return Ok(_record(&entry));
+    });
+}
+
+/// Reads a live session without refreshing its idle deadline. Expired or idle
+/// records are removed and reported with a typed error. A clock that moves
+/// behind `lastSeen` fails closed without changing the record.
+export fn SessionStore.get(self: &Self, credential: &string, nowNanos: i64): Result<SessionRecord, SessionError> {
+    _validateNow(nowNanos)?;
+    _validateCredential(credential)?;
+    return write(self._state, (state): Result<SessionRecord, SessionError> => {
+        const index = _find(state, credential); if index < 0 {
+            return Err(_error(SessionErrorKind.NotFound, "auth.session.not-found", "session is not present in the store"));
+        }
+        const entry = &state.entries[index]; if nowNanos < entry.lastSeenNanos {
+            return Err(_error(SessionErrorKind.ClockRegression, "auth.session.clock.regression", "session time moved behind the last observed time"));
+        }
+        const expiry = _expiryError(entry, nowNanos); match expiry {
+            error: SessionError => {
+                state.entries.splice(index, 1); return Err(error);
+            }, null => {},
+        }
+        return Ok(_record(entry));
+    });
+}
+
+/// Reads a live session and refreshes its idle deadline to
+/// `min(now + idleTimeout, absoluteDeadline)`. The absolute deadline never
+/// moves.
+export fn SessionStore.touch(self: &Self, credential: &string, nowNanos: i64): Result<SessionRecord, SessionError> {
+    _validateNow(nowNanos)?;
+    _validateCredential(credential)?;
+    return write(self._state, (state): Result<SessionRecord, SessionError> => {
+        const index = _find(state, credential); if index < 0 {
+            return Err(_error(SessionErrorKind.NotFound, "auth.session.not-found", "session is not present in the store"));
+        }
+        const entry = &state.entries[index]; if nowNanos < entry.lastSeenNanos {
+            return Err(_error(SessionErrorKind.ClockRegression, "auth.session.clock.regression", "session time moved behind the last observed time"));
+        }
+        const expiry = _expiryError(entry, nowNanos); match expiry {
+            error: SessionError => {
+                state.entries.splice(index, 1); return Err(error);
+            }, null => {},
+        }
+        const idleDeadline = _nextIdleDeadline(nowNanos, state.policy.idleTimeoutNanos, entry.absoluteDeadlineNanos); state.entries[index].lastSeenNanos = nowNanos; state.entries[index].idleDeadlineNanos = idleDeadline; return Ok(_record(&state.entries[index]));
+    });
+}
+
+/// Replaces a live session identifier with a fresh random identifier. The
+/// subject, metadata, creation time and absolute deadline are preserved; the
+/// idle deadline restarts at `nowNanos`. The previous identifier stops working
+/// immediately.
+export fn SessionStore.rotate(self: &Self, credential: &string, nowNanos: i64): Result<SessionRecord, SessionError> {
+    _validateNow(nowNanos)?;
+    _validateCredential(credential)?;
+    const replacement = _newCredential()?;
+    return write(self._state, (state): Result<SessionRecord, SessionError> => {
+        const index = _find(state, credential); if index < 0 {
+            return Err(_error(SessionErrorKind.NotFound, "auth.session.not-found", "session is not present in the store"));
+        }
+        const entry = &state.entries[index]; if nowNanos < entry.lastSeenNanos {
+            return Err(_error(SessionErrorKind.ClockRegression, "auth.session.clock.regression", "session time moved behind the last observed time"));
+        }
+        const expiry = _expiryError(entry, nowNanos); match expiry {
+            error: SessionError => {
+                state.entries.splice(index, 1); return Err(error);
+            }, null => {},
+        }
+        if _find(state, &replacement) >= 0 {
+            return Err(_error(SessionErrorKind.EntropyUnavailable, "auth.session.credential.duplicate", "secure random source returned a duplicate session identifier"));
+        }
+        const idleDeadline = _nextIdleDeadline(nowNanos, state.policy.idleTimeoutNanos, entry.absoluteDeadlineNanos); const rotated = new _SessionEntry {
+            credential: clone(replacement), subject: clone(entry.subject), metadata: clone(entry.metadata), createdAtNanos: entry.createdAtNanos, rotatedAtNanos: nowNanos, lastSeenNanos: nowNanos, idleDeadlineNanos: idleDeadline, absoluteDeadlineNanos: entry.absoluteDeadlineNanos
+        }; state.entries.splice(index, 1); state.entries.push(clone(rotated)); return Ok(_record(&rotated));
+    });
+}
+
+/// Removes one session by identifier. Returns false when the identifier is not
+/// present; an invalid identifier shape is a typed error.
+export fn SessionStore.revoke(self: &Self, credential: &string): Result<bool, SessionError> {
+    _validateCredential(credential)?;
+    return Ok(write(self._state, (state): bool => {
+        const index = _find(state, credential); if index < 0 {
+            return false;
+        }
+        state.entries.splice(index, 1); return true;
+    }));
+}
+
+/// Removes every session with the exact, case-sensitive subject and returns the
+/// number removed. An empty or oversized subject is rejected.
+export fn SessionStore.revokeSubject(self: &Self, subject: &string): Result<int, SessionError> {
+    _validateSubjectText(subject)?;
+    return Ok(write(self._state, (state): int => {
+        let kept: _SessionEntry[] = []; let removed = 0; let index = 0; while index < state.entries.length {
+            const entry = &state.entries[index]; let matches = false; match &entry.subject {
+                value: string => {
+                    if value == subject {
+                        matches = true;
+                    }
+                }, null => {},
+            }
+            if matches {
+                removed += 1;
+            } else {
+                kept.push(clone(entry));
+            }
+            index += 1;
+        }
+        state.entries = kept; return removed;
+    }));
+}
+
+/// Removes entries whose idle or absolute deadline has passed at `nowNanos`.
+export fn SessionStore.prune(self: &Self, nowNanos: i64): Result<int, SessionError> {
+    _validateNow(nowNanos)?;
+    return Ok(write(self._state, (state): int => _pruneLocked(state, nowNanos)));
+}
+
+/// Returns the number of retained records, including records whose deadline has
+/// passed but which have not been read, pruned or evicted yet.
+export fn SessionStore.count(self: &Self): int => read(self._state, state => state.entries.length);
+
+/// Removes every record and returns the number removed.
+export fn SessionStore.clear(self: &Self): int => write(self._state, (state): int => {
+    const removed = state.entries.length; state.entries = []; return removed;
+});
+
+/// Creates a live server-side session and a signed cookie token for it. The
+/// token uses the `std/web/session` v1 format. If token issuance fails, the new
+/// record is revoked before the error is returned.
+export fn SessionStore.createSigned(self: &Self, subject: string | null, metadata: &Json, key: &u8[], nowNanos: i64): Result<SignedSession, SessionError> {
+    const record = self.create(subject, metadata, nowNanos)?;
+    const token = match _issueToken(&record, key, nowNanos) {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            const credential = record.credential();
+            match self.revoke(&credential) {
+                Ok(_) => {}, Err(_) => {},
+            }
+            return Err(error);
+        },
+    };
+    return Ok(new SignedSession {
+        session: record, token: token
+    });
+}
+
+/// Verifies a signed cookie token, then reads the live server-side session at
+/// `nowNanos`. Signature and token expiry are checked before the store lookup;
+/// the token subject must match the stored subject. Token metadata is
+/// informational and is not compared with the authoritative stored metadata.
+export fn SessionStore.openSigned(self: &Self, token: &string, key: &u8[], nowNanos: i64, options: &WebSessionVerifyOptions): Result<SessionRecord, SessionError> {
+    _validateNow(nowNanos)?;
+    const nowSeconds = nowNanos / AUTH_SESSION_NANOS_PER_SECOND;
+    const verified = match webVerify(token, key, nowSeconds, options) {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(_webError(&error));
+        },
+    };
+    const credential = clone(verified.payload.sessionId);
+    const record = self.get(&credential, nowNanos)?;
+    const storedSubject = record.subject();
+    const tokenSubject = clone(verified.payload.subject);
+    if !_sameOptionalText(&storedSubject, &tokenSubject) {
+        return Err(_error(SessionErrorKind.TokenMismatch, "auth.session.token.subject", "signed session subject does not match the stored session"));
+    }
+    return Ok(record);
+}
+
+/// Verifies a signed token, rotates the server-side identifier and issues a
+/// fresh token. The previous token's identifier no longer resolves, so the old
+/// token fails with `NotFound` even while its signature is valid. If the fresh
+/// token cannot be issued, the rotated record is revoked.
+export fn SessionStore.rotateSigned(self: &Self, token: &string, key: &u8[], nowNanos: i64, options: &WebSessionVerifyOptions): Result<SignedSession, SessionError> {
+    const record = self.openSigned(token, key, nowNanos, options)?;
+    const credential = record.credential();
+    const rotated = self.rotate(&credential, nowNanos)?;
+    const replacement = match _issueToken(&rotated, key, nowNanos) {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            const revoked = rotated.credential();
+            match self.revoke(&revoked) {
+                Ok(_) => {}, Err(_) => {},
+            }
+            return Err(error);
+        },
+    };
+    return Ok(new SignedSession {
+        session: rotated, token: replacement
+    });
+}
+
+/// Renders one deterministic `Set-Cookie` value (without the `Set-Cookie:`
+/// header name) using the `std/web/session` serializer. The cookie value may be
+/// a server-side identifier or a signed token. The policy's explicit Max-Age is
+/// used as provided; no clock is read.
+export fn renderSetCookie(policy: &SessionCookiePolicy, value: &string): Result<string, SessionError> {
+    const options = new WebSessionCookieOptions {
+        httpOnly: policy.httpOnly, secure: policy.secure, sameSite: clone(policy.sameSite), path: clone(policy.path), domain: clone(policy.domain), maxAgeSeconds: policy.maxAgeSeconds
+    };
+    return match webSerializeCookie(&policy.name, value, &options) {
+        Ok(text) => {
+            Ok(text)
+        }, Err(error) => {
+            Err(_cookieError(&error))
+        },
+    };
+}
+
+/// Renders a deterministic clearing cookie with an empty value and
+/// `Max-Age=0`; other attributes come from the policy.
+export fn renderClearCookie(policy: &SessionCookiePolicy): Result<string, SessionError> {
+    const options = new WebSessionCookieOptions {
+        httpOnly: policy.httpOnly, secure: policy.secure, sameSite: clone(policy.sameSite), path: clone(policy.path), domain: clone(policy.domain), maxAgeSeconds: null
+    };
+    return match webClearCookie(&policy.name, &options) {
+        Ok(text) => {
+            Ok(text)
+        }, Err(error) => {
+            Err(_cookieError(&error))
+        },
+    };
+}

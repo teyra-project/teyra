@@ -1,0 +1,762 @@
+// Bounded deterministic message queue.
+//
+// `MessageQueue` is a caller-driven FIFO with leased delivery, bounded
+// retries, dead-letter storage, purge and statistics. It owns no thread, opens
+// no socket and never reads a clock: every operation that needs time receives
+// an explicit nonnegative `nowNanos`. A message timestamp is supplied by the
+// caller and preserved unchanged.
+//
+// Publishing validates the message against the queue limits and rejects a
+// duplicate id. Claiming leases the first available entry in publish order and
+// increments its attempt count. A lease remains invisible until
+// `visibleAtNanos`; at or after that deadline the next claim may redeliver the
+// same message. `ack` discards a delivery. `nack` returns it to its original
+// publish position, or moves it to the bounded dead-letter list when its
+// attempt count has reached `QueuePolicy.maxAttempts`. Exhausted leases found
+// by `claim` are dead-lettered in the same way. Redelivery therefore keeps the
+// original publish order; a later message never overtakes an earlier one that
+// is still queued or redelivered.
+//
+// Claims may overlap: a leased but not expired entry is skipped, so another
+// queued entry can be delivered. This keeps initial delivery in FIFO order
+// while allowing several outstanding leases. `ack` and `nack` reject a lease
+// whose visibility deadline has elapsed; the message then belongs to the next
+// claim.
+//
+// Capacity is explicit. `QueueLimits.maxMessages` and `maxBytes` bound live
+// messages (queued plus leased), measured by body bytes. Dead letters have
+// their own message and byte limits. Overflow returns `MessagingErrorKind.Full`
+// with a stable rule; a closed queue returns `MessagingErrorKind.Closed`.
+// Error text contains only fixed descriptions and `queue.*` rule identifiers;
+// message ids, keys, headers and bodies are never copied into an error.
+//
+// Subscription filters are bounded and evaluate exact key, key prefix and
+// metadata tag matches. This slice stores no per-subscriber cursors and does
+// not fan out deliveries; use one queue per durable subscriber until a broker
+// backend exists.
+//
+// The in-memory implementation is deterministic: entries stay in an ordered
+// array, dead letters keep event order, subscriptions keep insertion order and
+// no Map iteration order is observable.
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    Map
+}
+from "std/maps";
+import {
+    codeUnitAt, startsWith, utf8
+}
+from "std/text";
+
+/// Maximum live entries in one queue.
+export const QUEUE_MAX_MESSAGES: int = 65536;
+/// Maximum live body bytes in one queue.
+export const QUEUE_MAX_BYTES: int = 67108864;
+/// Maximum body bytes in one message.
+export const QUEUE_MAX_MESSAGE_BYTES: int = 1048576;
+/// Maximum headers in one message.
+export const QUEUE_MAX_HEADERS: int = 64;
+/// Maximum header name size in UTF-8 bytes.
+export const QUEUE_MAX_HEADER_NAME_BYTES: int = 128;
+/// Maximum header value size in UTF-8 bytes.
+export const QUEUE_MAX_HEADER_VALUE_BYTES: int = 1024;
+/// Maximum message id size in UTF-8 bytes.
+export const QUEUE_MAX_ID_BYTES: int = 128;
+/// Maximum routing key size in UTF-8 bytes.
+export const QUEUE_MAX_KEY_BYTES: int = 1024;
+/// Maximum metadata entries in one message.
+export const QUEUE_MAX_METADATA_ENTRIES: int = 32;
+/// Maximum metadata entry size in UTF-8 bytes.
+export const QUEUE_MAX_METADATA_ENTRY_BYTES: int = 256;
+/// Maximum subscriptions in one queue.
+export const QUEUE_MAX_SUBSCRIPTIONS: int = 64;
+/// Maximum dead-letter entries in one queue.
+export const QUEUE_MAX_DEAD_LETTERS: int = 65536;
+/// Maximum dead-letter body bytes in one queue.
+export const QUEUE_MAX_DEAD_LETTER_BYTES: int = 67108864;
+/// Maximum delivery attempts accepted by a queue policy.
+export const QUEUE_MAX_ATTEMPTS: int = 32;
+/// Maximum visibility timeout in nanoseconds (one day).
+export const QUEUE_MAX_VISIBILITY_NANOS: i64 = 86400000000000;
+/// Default delivery attempt limit.
+export const QUEUE_DEFAULT_MAX_ATTEMPTS: int = 3;
+/// Default visibility timeout in nanoseconds (30 seconds).
+export const QUEUE_DEFAULT_VISIBILITY_NANOS: i64 = 30000000000;
+const _I64_MAX: i64 = 9223372036854775807;
+const _U64_MAX: u64 = 18446744073709551615;
+
+/// Typed queue failure classification. `Full` covers live and dead-letter
+/// capacity; malformed messages use `InvalidMessage`.
+export enum MessagingErrorKind {
+    InvalidMessage, InvalidOptions, Duplicate, NotFound, LeaseMismatch, LeaseExpired, Full, Closed,
+}
+
+/// A typed queue failure. No field can contain a message id, key, header or
+/// body.
+export struct MessagingError {
+    kind: MessagingErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: MessagingErrorKind, rule: &string, message: &string): MessagingError => new MessagingError {
+    kind: kind, rule: rule, message: message
+};
+fn _invalidMessage(rule: &string): MessagingError => _error(MessagingErrorKind.InvalidMessage, rule, "message is not valid for this queue");
+fn _invalidOptions(rule: &string): MessagingError => _error(MessagingErrorKind.InvalidOptions, rule, "queue options are outside the accepted range");
+fn _duplicate(): MessagingError => _error(MessagingErrorKind.Duplicate, "queue.duplicate", "a message with this id already exists in the queue");
+fn _notFound(): MessagingError => _error(MessagingErrorKind.NotFound, "queue.lease.unknown", "lease does not identify a queued or leased message");
+fn _mismatch(): MessagingError => _error(MessagingErrorKind.LeaseMismatch, "queue.lease.mismatch", "lease token does not match the current delivery");
+fn _expired(): MessagingError => _error(MessagingErrorKind.LeaseExpired, "queue.lease.expired", "lease visibility deadline has elapsed");
+fn _full(rule: &string): MessagingError => _error(MessagingErrorKind.Full, rule, "queue capacity is exhausted");
+fn _closed(): MessagingError => _error(MessagingErrorKind.Closed, "queue.closed", "message queue is closed");
+fn _unit(text: &string, index: int): int {
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        },
+    }
+}
+fn _control(unit: int): bool => unit < 32 || unit == 127;
+fn _validText(text: &string, maxBytes: int, allowEmpty: bool): bool {
+    if text.length == 0 {
+        return allowEmpty;
+    }
+    let index = 0;
+    while index < text.length {
+        if _control(_unit(text, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    const bytes = match utf8(text) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return false;
+        },
+    };
+    return bytes.length <= maxBytes;
+}
+
+/// One message header. Names are unique inside a message; values may be empty.
+export struct MessageHeader {
+    name: string;
+    value: string;
+}
+
+/// A published message. `timestampNanos` is caller supplied and `attempt` must
+/// be zero when publishing; the queue increments the attempt count on every
+/// delivery. `key` is a routing key for subscription filters and does not alter
+/// FIFO order. `metadata` entries are bounded labels used by tag filters.
+export struct QueueMessage {
+    id: string;
+    key: string;
+    timestampNanos: i64 = 0;
+    attempt: int = 0;
+    headers: MessageHeader[] = [];
+    metadata: string[] = [];
+    body: u8[] = [];
+}
+
+/// Immutable bounds for one queue.
+export struct QueueLimits {
+    maxMessages: int = 4096;
+    maxBytes: int = 67108864;
+    maxMessageBytes: int = 1048576;
+    maxHeaders: int = 64;
+    maxHeaderNameBytes: int = 128;
+    maxHeaderValueBytes: int = 1024;
+    maxIdBytes: int = 128;
+    maxKeyBytes: int = 1024;
+    maxMetadataEntries: int = 32;
+    maxMetadataEntryBytes: int = 256;
+    maxSubscriptions: int = 64;
+    maxDeadLetters: int = 1024;
+    maxDeadLetterBytes: int = 16777216;
+}
+
+/// A validated default limits value.
+export fn defaultQueueLimits(): QueueLimits => new QueueLimits {
+    maxMessages: 4096, maxBytes: 67108864, maxMessageBytes: 1048576, maxHeaders: 64, maxHeaderNameBytes: 128, maxHeaderValueBytes: 1024, maxIdBytes: 128, maxKeyBytes: 1024, maxMetadataEntries: 32, maxMetadataEntryBytes: 256, maxSubscriptions: 64, maxDeadLetters: 1024, maxDeadLetterBytes: 16777216
+};
+export fn validateQueueLimits(limits: &QueueLimits): Result<null, MessagingError> {
+    if limits.maxMessages < 1 || limits.maxMessages > QUEUE_MAX_MESSAGES {
+        return Err(_invalidOptions("queue.limits.messages"));
+    }
+    if limits.maxBytes < 1 || limits.maxBytes > QUEUE_MAX_BYTES {
+        return Err(_invalidOptions("queue.limits.bytes"));
+    }
+    if limits.maxMessageBytes < 1 || limits.maxMessageBytes > QUEUE_MAX_MESSAGE_BYTES {
+        return Err(_invalidOptions("queue.limits.message-bytes"));
+    }
+    if limits.maxMessageBytes > limits.maxBytes {
+        return Err(_invalidOptions("queue.limits.message-bytes"));
+    }
+    if limits.maxHeaders < 0 || limits.maxHeaders > QUEUE_MAX_HEADERS {
+        return Err(_invalidOptions("queue.limits.headers"));
+    }
+    if limits.maxHeaderNameBytes < 1 || limits.maxHeaderNameBytes > QUEUE_MAX_HEADER_NAME_BYTES {
+        return Err(_invalidOptions("queue.limits.header-name"));
+    }
+    if limits.maxHeaderValueBytes < 0 || limits.maxHeaderValueBytes > QUEUE_MAX_HEADER_VALUE_BYTES {
+        return Err(_invalidOptions("queue.limits.header-value"));
+    }
+    if limits.maxIdBytes < 1 || limits.maxIdBytes > QUEUE_MAX_ID_BYTES {
+        return Err(_invalidOptions("queue.limits.id"));
+    }
+    if limits.maxKeyBytes < 1 || limits.maxKeyBytes > QUEUE_MAX_KEY_BYTES {
+        return Err(_invalidOptions("queue.limits.key"));
+    }
+    if limits.maxMetadataEntries < 0 || limits.maxMetadataEntries > QUEUE_MAX_METADATA_ENTRIES {
+        return Err(_invalidOptions("queue.limits.metadata"));
+    }
+    if limits.maxMetadataEntryBytes < 1 || limits.maxMetadataEntryBytes > QUEUE_MAX_METADATA_ENTRY_BYTES {
+        return Err(_invalidOptions("queue.limits.metadata-entry"));
+    }
+    if limits.maxSubscriptions < 0 || limits.maxSubscriptions > QUEUE_MAX_SUBSCRIPTIONS {
+        return Err(_invalidOptions("queue.limits.subscriptions"));
+    }
+    if limits.maxDeadLetters < 0 || limits.maxDeadLetters > QUEUE_MAX_DEAD_LETTERS {
+        return Err(_invalidOptions("queue.limits.dead-letters"));
+    }
+    if limits.maxDeadLetterBytes < 0 || limits.maxDeadLetterBytes > QUEUE_MAX_DEAD_LETTER_BYTES {
+        return Err(_invalidOptions("queue.limits.dead-letter-bytes"));
+    }
+    return Ok(null);
+}
+
+/// Delivery policy shared by all messages in one queue.
+export struct QueuePolicy {
+    maxAttempts: int = QUEUE_DEFAULT_MAX_ATTEMPTS;
+    visibilityTimeoutNanos: i64 = QUEUE_DEFAULT_VISIBILITY_NANOS;
+}
+
+/// A validated default policy.
+export fn defaultQueuePolicy(): QueuePolicy => new QueuePolicy {
+    maxAttempts: QUEUE_DEFAULT_MAX_ATTEMPTS, visibilityTimeoutNanos: QUEUE_DEFAULT_VISIBILITY_NANOS
+};
+export fn validateQueuePolicy(policy: &QueuePolicy): Result<null, MessagingError> {
+    if policy.maxAttempts < 1 || policy.maxAttempts > QUEUE_MAX_ATTEMPTS {
+        return Err(_invalidOptions("queue.policy.attempts"));
+    }
+    if policy.visibilityTimeoutNanos < 0 || policy.visibilityTimeoutNanos > QUEUE_MAX_VISIBILITY_NANOS {
+        return Err(_invalidOptions("queue.policy.visibility"));
+    }
+    return Ok(null);
+}
+
+/// Validates a message for publishing against explicit limits. Header names
+/// and metadata entries must be unique and free of control characters.
+export fn validateQueueMessage(limits: &QueueLimits, message: &QueueMessage): Result<null, MessagingError> {
+    match validateQueueLimits(limits) {
+        Ok(_) => {}, Err(error) => {
+            return Err(error);
+        },
+    }
+    if message.attempt != 0 {
+        return Err(_invalidMessage("queue.message.attempt"));
+    }
+    if message.timestampNanos < 0 {
+        return Err(_invalidMessage("queue.message.timestamp"));
+    }
+    if !_validText(&message.id, limits.maxIdBytes, false) {
+        return Err(_invalidMessage("queue.message.id"));
+    }
+    if !_validText(&message.key, limits.maxKeyBytes, false) {
+        return Err(_invalidMessage("queue.message.key"));
+    }
+    if message.body.length < 0 || message.body.length > limits.maxMessageBytes {
+        return Err(_invalidMessage("queue.message.body"));
+    }
+    if message.headers.length > limits.maxHeaders {
+        return Err(_invalidMessage("queue.message.headers.count"));
+    }
+    let headerNames = Map<string, bool>.make();
+    let index = 0;
+    while index < message.headers.length {
+        const header = &message.headers[index];
+        if !_validText(&header.name, limits.maxHeaderNameBytes, false) {
+            return Err(_invalidMessage("queue.message.header.name"));
+        }
+        if headerNames.has(&header.name) {
+            return Err(_invalidMessage("queue.message.header.duplicate"));
+        }
+        if !_validText(&header.value, limits.maxHeaderValueBytes, true) {
+            return Err(_invalidMessage("queue.message.header.value"));
+        }
+        headerNames.set(clone(&header.name), true);
+        index += 1;
+    }
+    if message.metadata.length > limits.maxMetadataEntries {
+        return Err(_invalidMessage("queue.message.metadata.count"));
+    }
+    let metadata = Map<string, bool>.make();
+    index = 0;
+    while index < message.metadata.length {
+        const entry = &message.metadata[index];
+        if !_validText(entry, limits.maxMetadataEntryBytes, false) {
+            return Err(_invalidMessage("queue.message.metadata.entry"));
+        }
+        if metadata.has(entry) {
+            return Err(_invalidMessage("queue.message.metadata.duplicate"));
+        }
+        metadata.set(clone(entry), true);
+        index += 1;
+    }
+    return Ok(null);
+}
+
+/// A live delivery returned by `claim`. The token identifies this particular
+/// lease; a later claim for the same message returns a different token.
+export struct QueueLease {
+    token: u64;
+    visibleAtNanos: i64;
+    message: QueueMessage;
+}
+
+/// True when the caller time has reached the lease visibility deadline.
+export fn QueueLease.isExpired(self: &Self, nowNanos: i64): bool => nowNanos >= self.visibleAtNanos;
+
+/// Result of a successful `nack`.
+export enum QueueNackOutcome {
+    Requeued, DeadLettered,
+}
+
+/// Why a message stopped being deliverable.
+export enum QueueDeadLetterReason {
+    MaxAttempts, VisibilityExpired,
+}
+
+/// A dead-lettered message together with the terminal reason.
+export struct QueueDeadLetter {
+    message: QueueMessage;
+    reason: QueueDeadLetterReason;
+}
+
+/// A deterministic snapshot of live state and cumulative counters. `depth` is
+/// queued plus in-flight; expired leases remain in flight until a later claim
+/// or nack observes them. Counters survive `purge` and `close`.
+export struct QueueStats {
+    depth: int;
+    queued: int;
+    inFlight: int;
+    deadLetters: int;
+    bytes: int;
+    deadLetterBytes: int;
+    published: int;
+    claimed: int;
+    acked: int;
+    retried: int;
+    deadLettered: int;
+    expiredLeases: int;
+    purged: int;
+    subscriptions: int;
+    closed: bool;
+}
+
+/// Exact routing-key comparison.
+export enum SubscriptionMatch {
+    Exact, Prefix, Tag,
+}
+
+/// A bounded subscription filter. `Exact` and `Prefix` compare the message
+/// key; `Tag` matches any metadata label.
+export struct SubscriptionFilter {
+    kind: SubscriptionMatch = SubscriptionMatch.Exact;
+    value: string = "";
+}
+export fn SubscriptionFilter.matches(self: &Self, message: &QueueMessage): bool {
+    if self.kind == SubscriptionMatch.Exact {
+        return message.key == self.value;
+    }
+    if self.kind == SubscriptionMatch.Prefix {
+        return startsWith(&message.key, &self.value);
+    }
+    let index = 0;
+    while index < message.metadata.length {
+        if message.metadata[index] == self.value {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+
+/// A named filter in one queue's bounded registry.
+export struct QueueSubscription {
+    name: string;
+    filter: SubscriptionFilter;
+}
+struct _QueueEntry {
+    message: QueueMessage;
+    leased: bool;
+    token: u64;
+    visibleAtNanos: i64;
+}
+struct _QueueState {
+    limits: QueueLimits;
+    policy: QueuePolicy;
+    entries: _QueueEntry[];
+    deadLetters: QueueDeadLetter[];
+    ids: Map<string, bool>;
+    subscriptions: QueueSubscription[];
+    liveBytes: int;
+    deadLetterBytes: int;
+    nextToken: u64;
+    closed: bool;
+    published: int;
+    claimed: int;
+    acked: int;
+    retried: int;
+    deadLettered: int;
+    expiredLeases: int;
+    purged: int;
+}
+
+/// A queue over the deterministic in-memory backend.
+export struct MessageQueue {
+    private _state: Shared<_QueueState>;
+}
+
+/// Opens a validated queue. The operation allocates no thread or timer and
+/// does not probe a clock or network.
+export fn openQueue(limits: &QueueLimits, policy: &QueuePolicy): Result<MessageQueue, MessagingError> {
+    match validateQueueLimits(limits) {
+        Ok(_) => {}, Err(error) => {
+            return Err(error);
+        },
+    }
+    match validateQueuePolicy(policy) {
+        Ok(_) => {}, Err(error) => {
+            return Err(error);
+        },
+    }
+    return Ok(new MessageQueue {
+        _state: share(new _QueueState {
+            limits: clone(limits), policy: clone(policy), entries: [], deadLetters: [], ids: Map<string, bool>.make(), subscriptions: [], liveBytes: 0, deadLetterBytes: 0, nextToken: u64(0), closed: false, published: 0, claimed: 0, acked: 0, retried: 0, deadLettered: 0, expiredLeases: 0, purged: 0
+        })
+    });
+}
+fn _findEntry(state: &_QueueState, id: &string): int {
+    let index = 0;
+    while index < state.entries.length {
+        if state.entries[index].message.id == id {
+            return index;
+        }
+        index += 1;
+    }
+    return - 1;
+}
+fn _lease(state: &mut _QueueState, index: int, nowNanos: i64): Result<QueueLease | null, MessagingError> {
+    if state.nextToken == _U64_MAX {
+        return Err(_invalidOptions("queue.lease.overflow"));
+    }
+    if nowNanos > _I64_MAX - state.policy.visibilityTimeoutNanos {
+        return Err(_invalidOptions("queue.lease.overflow"));
+    }
+    state.nextToken += u64(1);
+    state.entries[index].leased = true;
+    state.entries[index].token = state.nextToken;
+    state.entries[index].visibleAtNanos = nowNanos + state.policy.visibilityTimeoutNanos;
+    state.entries[index].message.attempt += 1;
+    state.claimed += 1;
+    return Ok(new QueueLease {
+        token: state.entries[index].token, visibleAtNanos: state.entries[index].visibleAtNanos, message: clone(state.entries[index].message)
+    });
+}
+fn _deadLetter(state: &mut _QueueState, index: int, reason: QueueDeadLetterReason): Result<null, MessagingError> {
+    const entry = clone(state.entries[index]);
+    if state.deadLetters.length >= state.limits.maxDeadLetters {
+        return Err(_full("queue.dead-letter.full.messages"));
+    }
+    if entry.message.body.length > state.limits.maxDeadLetterBytes - state.deadLetterBytes {
+        return Err(_full("queue.dead-letter.full.bytes"));
+    }
+    state.liveBytes -= entry.message.body.length;
+    state.deadLetterBytes += entry.message.body.length;
+    state.deadLetters.push(new QueueDeadLetter {
+        message: clone(entry.message), reason: reason
+    });
+    state.entries.splice(index, 1);
+    state.deadLettered += 1;
+    return Ok(null);
+}
+
+/// Publishes a validated message. The queue keeps an independent copy. A
+/// duplicate live or dead-letter id fails with `Duplicate`; a full queue fails
+/// with `Full`. `nowNanos` is validated but message ordering uses publish
+/// order, not timestamps.
+export fn MessageQueue.publish(self: &Self, message: &QueueMessage, nowNanos: i64): Result<null, MessagingError> {
+    if nowNanos < 0 {
+        return Err(_invalidOptions("queue.now.range"));
+    }
+    return write(self._state, (state): Result<null, MessagingError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        match validateQueueMessage(&state.limits, message) {
+            Ok(_) => {}, Err(error) => {
+                return Err(error);
+            },
+        }
+        if state.ids.has(&message.id) {
+            return Err(_duplicate());
+        }
+        if state.entries.length >= state.limits.maxMessages {
+            return Err(_full("queue.full.messages"));
+        }
+        if message.body.length > state.limits.maxBytes - state.liveBytes {
+            return Err(_full("queue.full.bytes"));
+        }
+        state.ids.set(clone(&message.id), true); state.entries.push(new _QueueEntry {
+            message: clone(message), leased: false, token: u64(0), visibleAtNanos: i64(0)
+        }); state.liveBytes += message.body.length; state.published += 1; return Ok(null);
+    });
+}
+
+/// Claims the first available message in publish order. A leased entry is
+/// skipped while its visibility deadline is in the future. At or after the
+/// deadline, the entry is redelivered unless its attempt count is exhausted, in
+/// which case it is moved to the dead-letter list first.
+export fn MessageQueue.claim(self: &Self, nowNanos: i64): Result<QueueLease | null, MessagingError> {
+    if nowNanos < 0 {
+        return Err(_invalidOptions("queue.now.range"));
+    }
+    return write(self._state, (state): Result<QueueLease | null, MessagingError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        let index = 0; while index < state.entries.length {
+            if !state.entries[index].leased {
+                return _lease(state, index, nowNanos);
+            }
+            if nowNanos >= state.entries[index].visibleAtNanos {
+                state.expiredLeases += 1; if state.entries[index].message.attempt >= state.policy.maxAttempts {
+                    match _deadLetter(state, index, QueueDeadLetterReason.VisibilityExpired) {
+                        Ok(_) => {}, Err(error) => {
+                            return Err(error);
+                        },
+                    }
+                    continue;
+                }
+                state.entries[index].leased = false; state.entries[index].token = u64(0); state.entries[index].visibleAtNanos = i64(0); return _lease(state, index, nowNanos);
+            }
+            index += 1;
+        }
+        return Ok(null);
+    });
+}
+
+/// Acknowledges an unexpired lease and removes the message. A lease id that is
+/// no longer present fails with `NotFound`; a stale token or requeued message
+/// fails with `LeaseMismatch`; an elapsed deadline fails with `LeaseExpired`.
+export fn MessageQueue.ack(self: &Self, lease: &QueueLease, nowNanos: i64): Result<null, MessagingError> {
+    if nowNanos < 0 {
+        return Err(_invalidOptions("queue.now.range"));
+    }
+    return write(self._state, (state): Result<null, MessagingError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        const index = _findEntry(state, &lease.message.id); if index < 0 {
+            return Err(_notFound());
+        }
+        if !state.entries[index].leased || state.entries[index].token != lease.token {
+            return Err(_mismatch());
+        }
+        if nowNanos >= state.entries[index].visibleAtNanos {
+            return Err(_expired());
+        }
+        const message = clone(state.entries[index].message); state.liveBytes -= message.body.length; state.ids.delete(&message.id); state.entries.splice(index, 1); state.acked += 1; return Ok(null);
+    });
+}
+
+/// Returns an unexpired lease to its original publish position, or moves it to
+/// the dead-letter list once `maxAttempts` is reached.
+export fn MessageQueue.nack(self: &Self, lease: &QueueLease, nowNanos: i64): Result<QueueNackOutcome, MessagingError> {
+    if nowNanos < 0 {
+        return Err(_invalidOptions("queue.now.range"));
+    }
+    return write(self._state, (state): Result<QueueNackOutcome, MessagingError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        const index = _findEntry(state, &lease.message.id); if index < 0 {
+            return Err(_notFound());
+        }
+        if !state.entries[index].leased || state.entries[index].token != lease.token {
+            return Err(_mismatch());
+        }
+        if nowNanos >= state.entries[index].visibleAtNanos {
+            return Err(_expired());
+        }
+        if state.entries[index].message.attempt >= state.policy.maxAttempts {
+            match _deadLetter(state, index, QueueDeadLetterReason.MaxAttempts) {
+                Ok(_) => {
+                    return Ok(QueueNackOutcome.DeadLettered);
+                }, Err(error) => {
+                    return Err(error);
+                },
+            }
+        }
+        state.entries[index].leased = false; state.entries[index].token = u64(0); state.entries[index].visibleAtNanos = i64(0); state.retried += 1; return Ok(QueueNackOutcome.Requeued);
+    });
+}
+
+/// Removes all live and dead-letter messages and releases their ids. Returns
+/// the removed message count. Subscriptions and cumulative counters survive.
+export fn MessageQueue.purge(self: &Self): Result<int, MessagingError> {
+    return write(self._state, (state): Result<int, MessagingError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        const count = state.entries.length + state.deadLetters.length; state.entries.clear(); state.deadLetters.clear(); state.ids.clear(); state.liveBytes = 0; state.deadLetterBytes = 0; state.purged += count; return Ok(count);
+    });
+}
+
+/// Removes only dead-letter messages and releases their ids. Returns the
+/// removed count. Live messages and subscriptions are untouched.
+export fn MessageQueue.purgeDeadLetters(self: &Self): Result<int, MessagingError> {
+    return write(self._state, (state): Result<int, MessagingError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        const count = state.deadLetters.length; let index = 0; while index < state.deadLetters.length {
+            const id = clone(state.deadLetters[index].message.id); state.ids.delete(&id); index += 1;
+        }
+        state.deadLetters.clear(); state.deadLetterBytes = 0; state.purged += count; return Ok(count);
+    });
+}
+
+/// Copies up to `limit` dead letters in dead-letter event order. A limit of
+/// zero selects the queue's dead-letter bound.
+export fn MessageQueue.deadLetters(self: &Self, limit: int): Result<QueueDeadLetter[], MessagingError> {
+    return read(self._state, (state): Result<QueueDeadLetter[], MessagingError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        if limit < 0 || limit > state.limits.maxDeadLetters {
+            return Err(_invalidOptions("queue.dead-letter.limit"));
+        }
+        let effective = limit; if effective == 0 {
+            effective = state.limits.maxDeadLetters;
+        }
+        let result: QueueDeadLetter[] = []; let index = 0; while index < state.deadLetters.length && index < effective {
+            result.push(clone(state.deadLetters[index])); index += 1;
+        }
+        return Ok(result);
+    });
+}
+
+/// Reads a deterministic snapshot. Reading does not expire leases or mutate
+/// counters.
+export fn MessageQueue.stats(self: &Self): QueueStats {
+    return read(self._state, (state) => {
+        let queued = 0; let inFlight = 0; let index = 0; while index < state.entries.length {
+            if state.entries[index].leased {
+                inFlight += 1;
+            } else {
+                queued += 1;
+            }
+            index += 1;
+        }
+        return new QueueStats {
+            depth: state.entries.length, queued: queued, inFlight: inFlight, deadLetters: state.deadLetters.length, bytes: state.liveBytes, deadLetterBytes: state.deadLetterBytes, published: state.published, claimed: state.claimed, acked: state.acked, retried: state.retried, deadLettered: state.deadLettered, expiredLeases: state.expiredLeases, purged: state.purged, subscriptions: state.subscriptions.length, closed: state.closed
+        };
+    });
+}
+export fn MessageQueue.isClosed(self: &Self): bool => read(self._state, (state) => state.closed);
+fn _findSubscription(state: &_QueueState, name: &string): int {
+    let index = 0;
+    while index < state.subscriptions.length {
+        if state.subscriptions[index].name == name {
+            return index;
+        }
+        index += 1;
+    }
+    return - 1;
+}
+fn _validFilter(limits: &QueueLimits, filter: &SubscriptionFilter): bool {
+    let maximum = limits.maxKeyBytes;
+    if filter.kind == SubscriptionMatch.Tag {
+        maximum = limits.maxMetadataEntryBytes;
+    }
+    return _validText(&filter.value, maximum, false);
+}
+
+/// Adds or replaces a named subscription filter. Names use the id size bound;
+/// exact and prefix values use the key bound; tag values use the metadata entry
+/// bound. A new name beyond `maxSubscriptions` fails with `Full`.
+export fn MessageQueue.subscribe(self: &Self, name: &string, filter: &SubscriptionFilter): Result<null, MessagingError> {
+    return write(self._state, (state): Result<null, MessagingError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        if !_validText(name, state.limits.maxIdBytes, false) {
+            return Err(_invalidOptions("queue.subscription.name"));
+        }
+        if !_validFilter(&state.limits, filter) {
+            return Err(_invalidOptions("queue.subscription.filter"));
+        }
+        const existing = _findSubscription(state, name); if existing >= 0 {
+            state.subscriptions[existing].filter = clone(filter); return Ok(null);
+        }
+        if state.subscriptions.length >= state.limits.maxSubscriptions {
+            return Err(_full("queue.subscription.limit"));
+        }
+        state.subscriptions.push(new QueueSubscription {
+            name: clone(name), filter: clone(filter)
+        }); return Ok(null);
+    });
+}
+
+/// Removes a subscription by name. Returns false when it is absent or the
+/// queue is closed.
+export fn MessageQueue.unsubscribe(self: &Self, name: &string): bool {
+    return write(self._state, (state) => {
+        if state.closed {
+            return false;
+        }
+        const index = _findSubscription(state, name); if index < 0 {
+            return false;
+        }
+        state.subscriptions.splice(index, 1); return true;
+    });
+}
+
+/// Copies subscriptions in insertion order.
+export fn MessageQueue.subscriptions(self: &Self): QueueSubscription[] {
+    return read(self._state, (state) => clone(state.subscriptions));
+}
+
+/// Names of subscriptions that match a message, in insertion order. This
+/// reads the bounded filter registry only; it neither claims nor copies a
+/// message.
+export fn MessageQueue.matchingSubscriptions(self: &Self, message: &QueueMessage): string[] {
+    return read(self._state, (state) => {
+        let result: string[] = []; let index = 0; while index < state.subscriptions.length {
+            if state.subscriptions[index].filter.matches(message) {
+                result.push(clone(state.subscriptions[index].name));
+            }
+            index += 1;
+        }
+        return result;
+    });
+}
+
+/// Explicit idempotent close. Live and dead-letter messages, ids and
+/// subscriptions are released. Later mutating operations fail with `Closed`;
+/// `stats` remains readable and reports `closed`.
+export fn MessageQueue.close(self: &Self) {
+    write(self._state, (state) => {
+        if state.closed {
+            return;
+        }
+        state.closed = true; state.entries.clear(); state.deadLetters.clear(); state.ids.clear(); state.subscriptions.clear(); state.liveBytes = 0; state.deadLetterBytes = 0;
+    });
+}

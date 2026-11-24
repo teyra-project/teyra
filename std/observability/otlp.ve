@@ -1,0 +1,1330 @@
+// OTLP/HTTP protobuf exporter for OpenTelemetry traces and metrics.
+//
+// This module owns the OTLP request encoding and a bounded, caller-driven
+// exporter. It never opens a socket, starts a thread or reads an ambient clock:
+// the HTTP transport and the retry wait port are injected, and tests substitute
+// a local fixture. Flush and shutdown are explicit; the exporter has no hidden
+// timer and no background worker.
+//
+// The encoder reuses `std/protobuf/codec` for every protobuf field and length
+// frame. Only the OTLP message composition is private to this module. Trace
+// identifiers, span identifiers and attributes come from `std/observability/otel`.
+//
+// Wire coverage is ExportTraceServiceRequest (ResourceSpans, ScopeSpans, Span,
+// Event, Link, Status) and ExportMetricsServiceRequest (ResourceMetrics,
+// ScopeMetrics, Gauge, Sum, Histogram, NumberDataPoint, HistogramDataPoint).
+// OTLP logs, ExponentialHistogram, Summary, exemplars, dropped counters and
+// partial-success responses are not emitted in this slice.
+//
+// Bounds are fail-closed. A payload, batch, queue, attribute or response that
+// exceeds a configured limit is rejected with a stable `observability.otlp.*`
+// rule; nothing is silently truncated or dropped. Error messages never include
+// a header value, endpoint, attribute value, span name, metric name, response
+// body or transport text. Redaction replaces sensitive attribute values before
+// an attribute reaches the wire; the caller's model is not mutated.
+import {
+    OtelAttribute, OtelAttributeValue, OtelConfig, OtelError, OtelHistogramPoint, OtelIds, OtelInstrumentationScope, OtelMetric, OtelMetricKind, OtelNumberPoint, OtelNumberValue, OtelResource, OtelSpan, OtelSpanEvent, OtelSpanKind, OtelSpanLink, OtelStatusCode, OtelTemporality, validateConfig as validateOtelConfig, validateInstrumentationScope, validateMetric, validateResource, validateSpan
+}
+from "std/observability/otel";
+import {
+    encodeBoolField, encodeBytesField, encodeFixed64Field, encodeFixed64Payload, encodeFloat64Field, encodeInt64Field, encodeLengthDelimitedField, encodePackedFloat64Payload, encodeSFixed64Field, encodeStringField, encodeVarintField
+}
+from "std/protobuf/codec";
+import {
+    codeUnitAt, endsWith, isWellFormed, startsWith, toLowerCase, toString, trim, utf8
+}
+from "std/text";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+export struct OtlpHeader {
+    name: string;
+    value: string;
+}
+export struct OtlpHttpRequest {
+    url: string;
+    headers: OtlpHeader[];
+    body: u8[];
+}
+export struct OtlpHttpResponse {
+    status: int;
+    headers: OtlpHeader[];
+    body: u8[];
+}
+
+/// Injected request -> response transport. No implementation is supplied by
+/// this module; callers adapt their HTTP client and tests substitute a fixture.
+/// Transport error text is deliberately discarded by the exporter.
+export type OtlpTransport = fn(&OtlpHttpRequest): Result<OtlpHttpResponse, string>;
+
+/// Caller-owned clock and wait port. `waitMillis` performs the delay selected
+/// by the retry policy; a test fixture records the values instead of sleeping.
+export struct OtlpClock {
+    nowMillis: fn(): i64;
+    waitMillis: fn(int): Result<null, string>;
+}
+export fn OtlpClock.fixed(value: i64): OtlpClock => new OtlpClock {
+    nowMillis: () => value, waitMillis: (milliseconds: int): Result<null, string> => Ok(null)
+};
+export struct OtlpRetryPolicy {
+    maxAttempts: int = 3;
+    initialBackoffMillis: int = 100;
+    maxBackoffMillis: int = 2000;
+}
+export struct OtlpRedaction {
+    defaultKeys: bool = true;
+    keys: string[] = [];
+    replacement: string = "[REDACTED]";
+}
+export struct OtlpConfig {
+    endpoint: string = "http://localhost:4318";
+    tracePath: string = "/v1/traces";
+    metricPath: string = "/v1/metrics";
+    headers: OtlpHeader[] = [];
+    maxPayloadBytes: int = 4194304;
+    maxSpansPerBatch: int = 512;
+    maxMetricsPerBatch: int = 256;
+    maxQueueBatches: int = 64;
+    maxQueueBytes: int = 8388608;
+    maxResponseBytes: int = 65536;
+    maxResponseHeaders: int = 64;
+    maxHeaderCount: int = 32;
+    maxHeaderNameBytes: int = 128;
+    maxHeaderValueBytes: int = 1024;
+    maxEndpointBytes: int = 2048;
+    maxPathBytes: int = 256;
+    maxRetryAfterSeconds: int = 300;
+    retry: OtlpRetryPolicy = new OtlpRetryPolicy {};
+    redaction: OtlpRedaction = new OtlpRedaction {};
+    model: OtelConfig = new OtelConfig {};
+}
+export enum OtlpErrorKind {
+    InvalidConfig, InvalidEndpoint, InvalidHeader, InvalidBatch, EncodeFailure, PayloadTooLarge, BatchTooLarge, QueueFull, Closed, TransportFailure, HttpFailure, RetryExhausted, ResponseTooLarge, ClockFailure
+}
+export struct OtlpError {
+    kind: OtlpErrorKind;
+    rule: string;
+    message: string;
+    status: int = 0;
+    attempts: int = 0;
+}
+fn _error(kind: OtlpErrorKind, rule: &string, message: &string): OtlpError => new OtlpError {
+    kind: kind, rule: rule, message: message
+};
+fn _bytes(text: &string): int {
+    if !isWellFormed(text) {
+        return - 1;
+    }
+    return match utf8(text) {
+        Ok(value) => {
+            return value.length;
+        }, Err(_) => {
+            return - 1;
+        }
+    };
+}
+const _MAX_PAYLOAD_BYTES: int = 16777216;
+const _MAX_QUEUE_BATCHES: int = 1024;
+const _MAX_QUEUE_BYTES: int = 268435456;
+const _MAX_BATCH_ITEMS: int = 8192;
+const _MAX_RESPONSE_BYTES: int = 16777216;
+const _MAX_RESPONSE_HEADERS: int = 256;
+const _MAX_HEADER_COUNT: int = 64;
+const _MAX_HEADER_NAME_BYTES: int = 256;
+const _MAX_HEADER_VALUE_BYTES: int = 8192;
+const _MAX_ENDPOINT_BYTES: int = 4096;
+const _MAX_PATH_BYTES: int = 512;
+const _MAX_RETRY_ATTEMPTS: int = 8;
+const _MAX_BACKOFF_MILLIS: int = 120000;
+const _MAX_RETRY_AFTER_SECONDS: int = 3600;
+const _MAX_REDACTION_KEYS: int = 64;
+const _MAX_REDACTION_KEY_BYTES: int = 256;
+const _MAX_REPLACEMENT_BYTES: int = 256;
+const _DEFAULT_REDACTED_KEYS: string[] = ["authorization", "cookie", "set-cookie", "password", "passwd", "secret", "token", "access_token", "refresh_token", "id_token", "api_key", "apikey", "client_secret", "private_key", "session_id", "sessionid", "x-api-key"];
+fn _validRetry(policy: &OtlpRetryPolicy): bool {
+    if policy.maxAttempts < 1 || policy.maxAttempts > _MAX_RETRY_ATTEMPTS {
+        return false;
+    }
+    if policy.initialBackoffMillis < 0 || policy.initialBackoffMillis > _MAX_BACKOFF_MILLIS {
+        return false;
+    }
+    return policy.maxBackoffMillis >= policy.initialBackoffMillis && policy.maxBackoffMillis <= _MAX_BACKOFF_MILLIS;
+}
+fn _validRedaction(policy: &OtlpRedaction): bool {
+    const replacementBytes = _bytes(&policy.replacement);
+    if replacementBytes < 1 || replacementBytes > _MAX_REPLACEMENT_BYTES {
+        return false;
+    }
+    if policy.keys.length > _MAX_REDACTION_KEYS {
+        return false;
+    }
+    let index = 0;
+    while index < policy.keys.length {
+        const keyBytes = _bytes(&policy.keys[index]);
+        if keyBytes < 1 || keyBytes > _MAX_REDACTION_KEY_BYTES {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validConfig(config: &OtlpConfig): bool {
+    if config.maxPayloadBytes < 1 || config.maxPayloadBytes > _MAX_PAYLOAD_BYTES {
+        return false;
+    }
+    if config.maxSpansPerBatch < 1 || config.maxSpansPerBatch > _MAX_BATCH_ITEMS {
+        return false;
+    }
+    if config.maxMetricsPerBatch < 1 || config.maxMetricsPerBatch > _MAX_BATCH_ITEMS {
+        return false;
+    }
+    if config.maxQueueBatches < 1 || config.maxQueueBatches > _MAX_QUEUE_BATCHES {
+        return false;
+    }
+    if config.maxQueueBytes < 1 || config.maxQueueBytes > _MAX_QUEUE_BYTES {
+        return false;
+    }
+    if config.maxResponseBytes < 0 || config.maxResponseBytes > _MAX_RESPONSE_BYTES {
+        return false;
+    }
+    if config.maxResponseHeaders < 0 || config.maxResponseHeaders > _MAX_RESPONSE_HEADERS {
+        return false;
+    }
+    if config.maxHeaderCount < 0 || config.maxHeaderCount > _MAX_HEADER_COUNT {
+        return false;
+    }
+    if config.maxHeaderNameBytes < 1 || config.maxHeaderNameBytes > _MAX_HEADER_NAME_BYTES {
+        return false;
+    }
+    if config.maxHeaderValueBytes < 0 || config.maxHeaderValueBytes > _MAX_HEADER_VALUE_BYTES {
+        return false;
+    }
+    if config.maxEndpointBytes < 1 || config.maxEndpointBytes > _MAX_ENDPOINT_BYTES {
+        return false;
+    }
+    if config.maxPathBytes < 1 || config.maxPathBytes > _MAX_PATH_BYTES {
+        return false;
+    }
+    if config.maxRetryAfterSeconds < 0 || config.maxRetryAfterSeconds > _MAX_RETRY_AFTER_SECONDS {
+        return false;
+    }
+    if !_validRetry(&config.retry) || !_validRedaction(&config.redaction) {
+        return false;
+    }
+    return match validateOtelConfig(&config.model) {
+        Ok(_) => true, Err(_) => false
+    };
+}
+fn _validEndpoint(endpoint: &string, config: &OtlpConfig): bool {
+    const size = _bytes(endpoint);
+    if size < 1 || size > config.maxEndpointBytes {
+        return false;
+    }
+    const lower = toLowerCase(endpoint);
+    if !startsWith(&lower, "http://") && !startsWith(&lower, "https://") {
+        return false;
+    }
+    let authorityStart = 7;
+    if startsWith(&lower, "https://") {
+        authorityStart = 8;
+    }
+    if endpoint.length <= authorityStart {
+        return false;
+    }
+    let index = 0;
+    while index < endpoint.length {
+        const unit = match codeUnitAt(endpoint, index) {
+            Ok(value) => value, Err(_) => {
+                return false;
+            }
+        };
+        if unit <= 32 || unit == 127 || unit == 92 || unit == 64 || unit == 63 || unit == 35 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validPath(path: &string, config: &OtlpConfig): bool {
+    const size = _bytes(path);
+    if size < 1 || size > config.maxPathBytes || !startsWith(path, "/") {
+        return false;
+    }
+    let index = 0;
+    while index < path.length {
+        const unit = match codeUnitAt(path, index) {
+            Ok(value) => value, Err(_) => {
+                return false;
+            }
+        };
+        const alpha = (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122);
+        const digit = unit >= 48 && unit <= 57;
+        if !alpha && !digit && unit != 45 && unit != 46 && unit != 95 && unit != 126 && unit != 47 && unit != 37 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _joinEndpoint(endpoint: &string, path: &string): string {
+    let base = clone(endpoint);
+    if endsWith(endpoint, "/") {
+        base = endpoint.slice(0, endpoint.length - 1);
+    }
+    if startsWith(path, "/") {
+        return base + path;
+    }
+    return base + "/" + path;
+}
+fn _tokenUnit(unit: int): bool {
+    const alpha = (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122);
+    const digit = unit >= 48 && unit <= 57;
+    const mark = unit == 33 || (unit >= 35 && unit <= 39) || unit == 42 || unit == 43 || unit == 45 || unit == 46 || (unit >= 94 && unit <= 96) || unit == 124 || unit == 126;
+    return alpha || digit || mark;
+}
+fn _validHeaderName(name: &string, config: &OtlpConfig): bool {
+    const size = _bytes(name);
+    if size < 1 || size > config.maxHeaderNameBytes {
+        return false;
+    }
+    let index = 0;
+    while index < name.length {
+        const unit = match codeUnitAt(name, index) {
+            Ok(value) => value, Err(_) => {
+                return false;
+            }
+        };
+        if !_tokenUnit(unit) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validHeaderValue(value: &string, config: &OtlpConfig): bool {
+    const size = _bytes(value);
+    if size < 0 || size > config.maxHeaderValueBytes {
+        return false;
+    }
+    let index = 0;
+    while index < value.length {
+        const unit = match codeUnitAt(value, index) {
+            Ok(found) => found, Err(_) => {
+                return false;
+            }
+        };
+        if unit == 0 || unit == 10 || unit == 13 || (unit < 32 && unit != 9) || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _sameHeaderName(left: &string, right: &string): bool => toLowerCase(left) == toLowerCase(right);
+fn _validateHeaders(headers: &OtlpHeader[], config: &OtlpConfig): OtlpError | null {
+    if headers.length > config.maxHeaderCount {
+        return _error(OtlpErrorKind.InvalidHeader, "observability.otlp.header.count", "OTLP header count exceeds its limit");
+    }
+    let index = 0;
+    while index < headers.length {
+        if !_validHeaderName(&headers[index].name, config) {
+            return _error(OtlpErrorKind.InvalidHeader, "observability.otlp.header.name", "OTLP header name is not a valid token");
+        }
+        if !_validHeaderValue(&headers[index].value, config) {
+            return _error(OtlpErrorKind.InvalidHeader, "observability.otlp.header.value", "OTLP header value is invalid or exceeds its limit");
+        }
+        const normalized = toLowerCase(&headers[index].name);
+        if normalized == "content-type" || normalized == "user-agent" {
+            return _error(OtlpErrorKind.InvalidHeader, "observability.otlp.header.reserved", "OTLP exporter owns the content-type and user-agent headers");
+        }
+        let other = index + 1;
+        while other < headers.length {
+            if _sameHeaderName(&headers[index].name, &headers[other].name) {
+                return _error(OtlpErrorKind.InvalidHeader, "observability.otlp.header.duplicate", "OTLP header names must be unique");
+            }
+            other += 1;
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _validEncodingConfig(config: &OtlpConfig): bool => _validConfig(config);
+
+/// Pure OTLP wire encoder. The endpoint and transport are not consulted; only
+/// model, redaction, payload and batch bounds apply.
+export fn encodeTraceRequest(batches: &OtlpTraceBatch[], config: &OtlpConfig): Result<u8[], OtlpError> {
+    if !_validEncodingConfig(config) {
+        return Err(_error(OtlpErrorKind.InvalidConfig, "observability.otlp.config", "OTLP configuration is outside the supported range"));
+    }
+    if batches.length == 0 {
+        return Err(_error(OtlpErrorKind.InvalidBatch, "observability.otlp.batch.spans", "OTLP trace request needs at least one resource batch"));
+    }
+    let output: u8[] = [];
+    let batchIndex = 0;
+    while batchIndex < batches.length {
+        const batch = &batches[batchIndex];
+        if batch.spans.length == 0 || batch.spans.length > config.maxSpansPerBatch {
+            return Err(_error(OtlpErrorKind.BatchTooLarge, "observability.otlp.batch.spans", "OTLP trace batch span count is empty or exceeds its limit"));
+        }
+        match _schemaUrlError(&batch.resourceSchemaUrl, config) {
+            error: OtlpError => {
+                return Err(error);
+            }, null => {}
+        }
+        match _schemaUrlError(&batch.scopeSchemaUrl, config) {
+            error: OtlpError => {
+                return Err(error);
+            }, null => {}
+        }
+        match validateResource(&batch.resource, &config.model) {
+            Ok(_) => {}, Err(error) => {
+                return Err(_fromOtel(error));
+            }
+        }
+        match validateInstrumentationScope(&batch.scope, &config.model) {
+            Ok(_) => {}, Err(error) => {
+                return Err(_fromOtel(error));
+            }
+        }
+        let spanIndex = 0;
+        while spanIndex < batch.spans.length {
+            match validateSpan(&batch.spans[spanIndex], &config.model) {
+                Ok(_) => {}, Err(error) => {
+                    return Err(_fromOtel(error));
+                }
+            }
+            spanIndex += 1;
+        }
+        const remaining = config.maxPayloadBytes - output.length;
+        if remaining <= 32 {
+            return Err(_error(OtlpErrorKind.PayloadTooLarge, "observability.otlp.payload", "OTLP trace request exceeds its payload limit"));
+        }
+        const encoded = _encodeResourceSpans(batch, config, remaining - 16)?;
+        const field = _encodeMessageField(1, &encoded, remaining)?;
+        _appendBounded(output, &field, config.maxPayloadBytes)?;
+        batchIndex += 1;
+    }
+    return Ok(output);
+}
+
+/// Pure OTLP wire encoder for metrics.
+export fn encodeMetricRequest(batches: &OtlpMetricBatch[], config: &OtlpConfig): Result<u8[], OtlpError> {
+    if !_validEncodingConfig(config) {
+        return Err(_error(OtlpErrorKind.InvalidConfig, "observability.otlp.config", "OTLP configuration is outside the supported range"));
+    }
+    if batches.length == 0 {
+        return Err(_error(OtlpErrorKind.InvalidBatch, "observability.otlp.batch.metrics", "OTLP metric request needs at least one resource batch"));
+    }
+    let output: u8[] = [];
+    let batchIndex = 0;
+    while batchIndex < batches.length {
+        const batch = &batches[batchIndex];
+        if batch.metrics.length == 0 || batch.metrics.length > config.maxMetricsPerBatch {
+            return Err(_error(OtlpErrorKind.BatchTooLarge, "observability.otlp.batch.metrics", "OTLP metric batch metric count is empty or exceeds its limit"));
+        }
+        match _schemaUrlError(&batch.resourceSchemaUrl, config) {
+            error: OtlpError => {
+                return Err(error);
+            }, null => {}
+        }
+        match _schemaUrlError(&batch.scopeSchemaUrl, config) {
+            error: OtlpError => {
+                return Err(error);
+            }, null => {}
+        }
+        match validateResource(&batch.resource, &config.model) {
+            Ok(_) => {}, Err(error) => {
+                return Err(_fromOtel(error));
+            }
+        }
+        match validateInstrumentationScope(&batch.scope, &config.model) {
+            Ok(_) => {}, Err(error) => {
+                return Err(_fromOtel(error));
+            }
+        }
+        let metricIndex = 0;
+        while metricIndex < batch.metrics.length {
+            match validateMetric(&batch.metrics[metricIndex], &config.model) {
+                Ok(_) => {}, Err(error) => {
+                    return Err(_fromOtel(error));
+                }
+            }
+            metricIndex += 1;
+        }
+        const remaining = config.maxPayloadBytes - output.length;
+        if remaining <= 32 {
+            return Err(_error(OtlpErrorKind.PayloadTooLarge, "observability.otlp.payload", "OTLP metric request exceeds its payload limit"));
+        }
+        const encoded = _encodeResourceMetrics(batch, config, remaining - 16)?;
+        const field = _encodeMessageField(1, &encoded, remaining)?;
+        _appendBounded(output, &field, config.maxPayloadBytes)?;
+        batchIndex += 1;
+    }
+    return Ok(output);
+}
+export struct OtlpTraceBatch {
+    resource: OtelResource;
+    scope: OtelInstrumentationScope;
+    spans: OtelSpan[];
+    resourceSchemaUrl: string = "";
+    scopeSchemaUrl: string = "";
+}
+export struct OtlpMetricBatch {
+    resource: OtelResource;
+    scope: OtelInstrumentationScope;
+    metrics: OtelMetric[];
+    resourceSchemaUrl: string = "";
+    scopeSchemaUrl: string = "";
+}
+fn _fromOtel(error: OtelError): OtlpError => new OtlpError {
+    kind: OtlpErrorKind.InvalidBatch, rule: clone(&error.rule), message: clone(&error.message)
+};
+fn _schemaUrlError(value: &string, config: &OtlpConfig): OtlpError | null {
+    if value.length == 0 {
+        return null;
+    }
+    const size = _bytes(value);
+    if size < 0 {
+        return _error(OtlpErrorKind.InvalidBatch, "observability.otel.schema-url", "OpenTelemetry schema URL must be well-formed UTF-16");
+    }
+    if size > config.model.maxSchemaUrlBytes {
+        return _error(OtlpErrorKind.InvalidBatch, "observability.otel.schema-url", "OpenTelemetry schema URL exceeds its byte limit");
+    }
+    return null;
+}
+fn _appendBounded(target: &mut u8[], source: &u8[], maxBytes: int): Result<null, OtlpError> {
+    if maxBytes < 0 || source.length > maxBytes - target.length {
+        return Err(_error(OtlpErrorKind.PayloadTooLarge, "observability.otlp.payload", "OTLP request exceeds its payload limit"));
+    }
+    let index = 0;
+    while index < source.length {
+        target.push(source[index]);
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _encodeMessageField(number: int, payload: &u8[], maxBytes: int): Result<u8[], OtlpError> {
+    return match encodeLengthDelimitedField(number, payload, maxBytes) {
+        Ok(value) => {
+            return Ok(value);
+        }, Err(_) => {
+            return Err(_error(OtlpErrorKind.PayloadTooLarge, "observability.otlp.payload", "OTLP request exceeds its payload limit"));
+        }
+    };
+}
+fn _encodeString(number: int, value: &string, maxBytes: int): Result<u8[], OtlpError> {
+    return match encodeStringField(number, value, maxBytes) {
+        Ok(field) => {
+            return Ok(field);
+        }, Err(_) => {
+            return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP string field exceeds its output budget"));
+        }
+    };
+}
+fn _encodeBytes(number: int, value: &u8[], maxBytes: int): Result<u8[], OtlpError> {
+    return match encodeBytesField(number, value, maxBytes) {
+        Ok(field) => {
+            return Ok(field);
+        }, Err(_) => {
+            return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP bytes field exceeds its output budget"));
+        }
+    };
+}
+fn _encodeVarint(number: int, value: u64, maxBytes: int): Result<u8[], OtlpError> {
+    return match encodeVarintField(number, value, maxBytes) {
+        Ok(field) => {
+            return Ok(field);
+        }, Err(_) => {
+            return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP varint field exceeds its output budget"));
+        }
+    };
+}
+fn _encodeFixed64(number: int, value: u64, maxBytes: int): Result<u8[], OtlpError> {
+    return match encodeFixed64Field(number, value, maxBytes) {
+        Ok(field) => {
+            return Ok(field);
+        }, Err(_) => {
+            return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP fixed field exceeds its output budget"));
+        }
+    };
+}
+fn _encodeDouble(number: int, value: float, maxBytes: int): Result<u8[], OtlpError> {
+    return match encodeFloat64Field(number, value, maxBytes) {
+        Ok(field) => {
+            return Ok(field);
+        }, Err(_) => {
+            return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP double field exceeds its output budget"));
+        }
+    };
+}
+fn _encodeFixed64Packed(number: int, values: &u64[], maxBytes: int): Result<u8[], OtlpError> {
+    let payload: u8[] = [];
+    let index = 0;
+    while index < values.length {
+        const item = encodeFixed64Payload(values[index]);
+        match _appendBounded(payload, &item, maxBytes) {
+            Ok(_) => {}, Err(_) => {
+                return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP packed field exceeds its output budget"));
+            }
+        }
+        index += 1;
+    }
+    return _encodeMessageField(number, &payload, maxBytes);
+}
+fn _isRedacted(key: &string, policy: &OtlpRedaction): bool {
+    const lower = toLowerCase(key);
+    let index = 0;
+    if policy.defaultKeys {
+        while index < _DEFAULT_REDACTED_KEYS.length {
+            if lower == _DEFAULT_REDACTED_KEYS[index] {
+                return true;
+            }
+            index += 1;
+        }
+    }
+    index = 0;
+    while index < policy.keys.length {
+        if lower == toLowerCase(&policy.keys[index]) {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _redactedValue(attribute: &OtelAttribute, policy: &OtlpRedaction): OtelAttributeValue {
+    if _isRedacted(&attribute.key, policy) {
+        return OtelAttributeValue.String(clone(&policy.replacement));
+    }
+    return match &attribute.value {
+        OtelAttributeValue.Bool(value) => OtelAttributeValue.Bool(value), OtelAttributeValue.Int(value) => OtelAttributeValue.Int(value), OtelAttributeValue.Double(value) => OtelAttributeValue.Double(value), OtelAttributeValue.String(value) => OtelAttributeValue.String(clone(value)), OtelAttributeValue.Bytes(value) => OtelAttributeValue.Bytes(clone(value))
+    };
+}
+fn _encodeAnyValue(value: &OtelAttributeValue, maxBytes: int): Result<u8[], OtlpError> {
+    return match &value {
+        OtelAttributeValue.String(text) => {
+            return _encodeString(1, text, maxBytes);
+        }, OtelAttributeValue.Bool(flag) => {
+            return match encodeBoolField(2, flag, maxBytes) {
+                Ok(field) => Ok(field), Err(_) => {
+                    return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP bool value exceeds its output budget"));
+                }
+            };
+        }, OtelAttributeValue.Int(number) => {
+            return match encodeInt64Field(3, number, maxBytes) {
+                Ok(field) => Ok(field), Err(_) => {
+                    return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP int value exceeds its output budget"));
+                }
+            };
+        }, OtelAttributeValue.Double(number) => {
+            return _encodeDouble(4, number, maxBytes);
+        }, OtelAttributeValue.Bytes(bytes) => {
+            return _encodeBytes(7, bytes, maxBytes);
+        }
+    };
+}
+fn _encodeKeyValue(attribute: &OtelAttribute, redaction: &OtlpRedaction, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    const keyField = _encodeString(1, &attribute.key, maxBytes)?;
+    _appendBounded(output, &keyField, maxBytes)?;
+    const value = _redactedValue(attribute, redaction);
+    const valueField = _encodeAnyValue(&value, maxBytes - output.length - 16)?;
+    const wrapped = _encodeMessageField(2, &valueField, maxBytes - output.length)?;
+    _appendBounded(output, &wrapped, maxBytes)?;
+    return Ok(output);
+}
+fn _encodeAttributes(attributes: &OtelAttribute[], redaction: &OtlpRedaction, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    let index = 0;
+    while index < attributes.length {
+        const remaining = maxBytes - output.length;
+        if remaining <= 16 {
+            return Err(_error(OtlpErrorKind.PayloadTooLarge, "observability.otlp.payload", "OTLP attributes exceed their output budget"));
+        }
+        const encoded = _encodeKeyValue(&attributes[index], redaction, remaining - 16)?;
+        const field = _encodeMessageField(1, &encoded, remaining)?;
+        _appendBounded(output, &field, maxBytes)?;
+        index += 1;
+    }
+    return Ok(output);
+}
+fn _encodeResource(resource: &OtelResource, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    return _encodeAttributes(&resource.attributes, &config.redaction, maxBytes);
+}
+fn _encodeScope(scope: &OtelInstrumentationScope, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    const nameField = _encodeString(1, &scope.name, maxBytes)?;
+    _appendBounded(output, &nameField, maxBytes)?;
+    if scope.version.length != 0 {
+        const versionField = _encodeString(2, &scope.version, maxBytes - output.length)?;
+        _appendBounded(output, &versionField, maxBytes)?;
+    }
+    if scope.attributes.length != 0 {
+        let index = 0;
+        while index < scope.attributes.length {
+            const attribute = _encodeKeyValue(&scope.attributes[index], &config.redaction, maxBytes - output.length - 16)?;
+            const field = _encodeMessageField(3, &attribute, maxBytes - output.length)?;
+            _appendBounded(output, &field, maxBytes)?;
+            index += 1;
+        }
+    }
+    return Ok(output);
+}
+fn _encodeStatus(code: OtelStatusCode, maxBytes: int): Result<u8[], OtlpError> {
+    if code == OtelStatusCode.Unset {
+        return Ok([]);
+    }
+    let value = u64(2);
+    if code == OtelStatusCode.Success {
+        value = u64(1);
+    }
+    return _encodeVarint(3, value, maxBytes);
+}
+fn _encodeEvent(event: &OtelSpanEvent, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    if event.timeNanos != u64(0) {
+        const timeField = _encodeFixed64(1, event.timeNanos, maxBytes)?;
+        _appendBounded(output, &timeField, maxBytes)?;
+    }
+    const nameField = _encodeString(2, &event.name, maxBytes - output.length)?;
+    _appendBounded(output, &nameField, maxBytes)?;
+    if event.attributes.length != 0 {
+        let index = 0;
+        while index < event.attributes.length {
+            const attribute = _encodeKeyValue(&event.attributes[index], &config.redaction, maxBytes - output.length - 16)?;
+            const field = _encodeMessageField(3, &attribute, maxBytes - output.length)?;
+            _appendBounded(output, &field, maxBytes)?;
+            index += 1;
+        }
+    }
+    return Ok(output);
+}
+fn _encodeLink(link: &OtelSpanLink, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    const traceField = _encodeBytes(1, &link.traceId, maxBytes)?;
+    _appendBounded(output, &traceField, maxBytes)?;
+    const spanField = _encodeBytes(2, &link.spanId, maxBytes - output.length)?;
+    _appendBounded(output, &spanField, maxBytes)?;
+    let index = 0;
+    while index < link.attributes.length {
+        const attribute = _encodeKeyValue(&link.attributes[index], &config.redaction, maxBytes - output.length - 16)?;
+        const field = _encodeMessageField(4, &attribute, maxBytes - output.length)?;
+        _appendBounded(output, &field, maxBytes)?;
+        index += 1;
+    }
+    return Ok(output);
+}
+fn _encodeSpan(span: &OtelSpan, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    const traceField = _encodeBytes(1, &span.traceId, maxBytes)?;
+    _appendBounded(output, &traceField, maxBytes)?;
+    const spanField = _encodeBytes(2, &span.spanId, maxBytes - output.length)?;
+    _appendBounded(output, &spanField, maxBytes)?;
+    if span.parentSpanId.length != 0 {
+        const parentField = _encodeBytes(4, &span.parentSpanId, maxBytes - output.length)?;
+        _appendBounded(output, &parentField, maxBytes)?;
+    }
+    const nameField = _encodeString(5, &span.name, maxBytes - output.length)?;
+    _appendBounded(output, &nameField, maxBytes)?;
+    if span.kind != OtelSpanKind.Unspecified {
+        const kindField = _encodeVarint(6, u64(span.kind), maxBytes - output.length)?;
+        _appendBounded(output, &kindField, maxBytes)?;
+    }
+    if span.startNanos != u64(0) {
+        const startField = _encodeFixed64(7, span.startNanos, maxBytes - output.length)?;
+        _appendBounded(output, &startField, maxBytes)?;
+    }
+    if span.endNanos != u64(0) {
+        const endField = _encodeFixed64(8, span.endNanos, maxBytes - output.length)?;
+        _appendBounded(output, &endField, maxBytes)?;
+    }
+    let index = 0;
+    while index < span.attributes.length {
+        const attribute = _encodeKeyValue(&span.attributes[index], &config.redaction, maxBytes - output.length - 16)?;
+        const field = _encodeMessageField(9, &attribute, maxBytes - output.length)?;
+        _appendBounded(output, &field, maxBytes)?;
+        index += 1;
+    }
+    index = 0;
+    while index < span.events.length {
+        const event = _encodeEvent(&span.events[index], config, maxBytes - output.length - 16)?;
+        const field = _encodeMessageField(11, &event, maxBytes - output.length)?;
+        _appendBounded(output, &field, maxBytes)?;
+        index += 1;
+    }
+    index = 0;
+    while index < span.links.length {
+        const link = _encodeLink(&span.links[index], config, maxBytes - output.length - 16)?;
+        const field = _encodeMessageField(13, &link, maxBytes - output.length)?;
+        _appendBounded(output, &field, maxBytes)?;
+        index += 1;
+    }
+    if span.status.code != OtelStatusCode.Unset {
+        const status = _encodeStatus(span.status.code, maxBytes - output.length - 16)?;
+        const field = _encodeMessageField(15, &status, maxBytes - output.length)?;
+        _appendBounded(output, &field, maxBytes)?;
+    }
+    return Ok(output);
+}
+fn _encodeScopeSpans(batch: &OtlpTraceBatch, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    const scope = _encodeScope(&batch.scope, config, maxBytes - 16)?;
+    const scopeField = _encodeMessageField(1, &scope, maxBytes)?;
+    _appendBounded(output, &scopeField, maxBytes)?;
+    let index = 0;
+    while index < batch.spans.length {
+        const span = _encodeSpan(&batch.spans[index], config, maxBytes - output.length - 16)?;
+        const field = _encodeMessageField(2, &span, maxBytes - output.length)?;
+        _appendBounded(output, &field, maxBytes)?;
+        index += 1;
+    }
+    if batch.scopeSchemaUrl.length != 0 {
+        const schema = _encodeString(3, &batch.scopeSchemaUrl, maxBytes - output.length)?;
+        _appendBounded(output, &schema, maxBytes)?;
+    }
+    return Ok(output);
+}
+fn _encodeResourceSpans(batch: &OtlpTraceBatch, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    const resource = _encodeResource(&batch.resource, config, maxBytes - 16)?;
+    const resourceField = _encodeMessageField(1, &resource, maxBytes)?;
+    _appendBounded(output, &resourceField, maxBytes)?;
+    const scopeSpans = _encodeScopeSpans(batch, config, maxBytes - output.length - 16)?;
+    const scopeField = _encodeMessageField(2, &scopeSpans, maxBytes - output.length)?;
+    _appendBounded(output, &scopeField, maxBytes)?;
+    if batch.resourceSchemaUrl.length != 0 {
+        const schema = _encodeString(3, &batch.resourceSchemaUrl, maxBytes - output.length)?;
+        _appendBounded(output, &schema, maxBytes)?;
+    }
+    return Ok(output);
+}
+fn _encodeNumberPoint(point: &OtelNumberPoint, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    if point.startNanos != u64(0) {
+        const start = _encodeFixed64(2, point.startNanos, maxBytes)?;
+        _appendBounded(output, &start, maxBytes)?;
+    }
+    const time = _encodeFixed64(3, point.timeNanos, maxBytes - output.length)?;
+    _appendBounded(output, &time, maxBytes)?;
+    const value = match &point.value {
+        OtelNumberValue.Double(number) => _encodeDouble(4, number, maxBytes - output.length)?, OtelNumberValue.Int(number) => match encodeSFixed64Field(6, number, maxBytes - output.length) {
+            Ok(field) => field, Err(_) => {
+                return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP int data point exceeds its output budget"));
+            }
+        }
+    };
+    _appendBounded(output, &value, maxBytes)?;
+    let index = 0;
+    while index < point.attributes.length {
+        const attribute = _encodeKeyValue(&point.attributes[index], &config.redaction, maxBytes - output.length - 16)?;
+        const field = _encodeMessageField(7, &attribute, maxBytes - output.length)?;
+        _appendBounded(output, &field, maxBytes)?;
+        index += 1;
+    }
+    return Ok(output);
+}
+fn _encodeHistogramPoint(point: &OtelHistogramPoint, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    if point.startNanos != u64(0) {
+        const start = _encodeFixed64(2, point.startNanos, maxBytes)?;
+        _appendBounded(output, &start, maxBytes)?;
+    }
+    const time = _encodeFixed64(3, point.timeNanos, maxBytes - output.length)?;
+    _appendBounded(output, &time, maxBytes)?;
+    const count = _encodeFixed64(4, point.count, maxBytes - output.length)?;
+    _appendBounded(output, &count, maxBytes)?;
+    const sum = _encodeDouble(5, point.sum, maxBytes - output.length)?;
+    _appendBounded(output, &sum, maxBytes)?;
+    if point.bucketCounts.length != 0 {
+        const packed = _encodeFixed64Packed(6, &point.bucketCounts, maxBytes - output.length - 16)?;
+        _appendBounded(output, &packed, maxBytes)?;
+    }
+    if point.explicitBounds.length != 0 {
+        let payload: u8[] = [];
+        let index = 0;
+        while index < point.explicitBounds.length {
+            const item = match encodePackedFloat64Payload(point.explicitBounds[index], maxBytes - output.length) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP histogram bounds exceed their output budget"));
+                }
+            };
+            _appendBounded(payload, &item, maxBytes)?;
+            index += 1;
+        }
+        const field = _encodeMessageField(7, &payload, maxBytes - output.length)?;
+        _appendBounded(output, &field, maxBytes)?;
+    }
+    let index = 0;
+    while index < point.attributes.length {
+        const attribute = _encodeKeyValue(&point.attributes[index], &config.redaction, maxBytes - output.length - 16)?;
+        const field = _encodeMessageField(9, &attribute, maxBytes - output.length)?;
+        _appendBounded(output, &field, maxBytes)?;
+        index += 1;
+    }
+    match point.minimum {
+        value: float => {
+            const field = _encodeDouble(11, value, maxBytes - output.length)?;
+            _appendBounded(output, &field, maxBytes)?;
+        }, null => {}
+    }
+    match point.maximum {
+        value: float => {
+            const field = _encodeDouble(12, value, maxBytes - output.length)?;
+            _appendBounded(output, &field, maxBytes)?;
+        }, null => {}
+    }
+    return Ok(output);
+}
+fn _encodeMetric(metric: &OtelMetric, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    const name = _encodeString(1, &metric.name, maxBytes)?;
+    _appendBounded(output, &name, maxBytes)?;
+    if metric.description.length != 0 {
+        const description = _encodeString(2, &metric.description, maxBytes - output.length)?;
+        _appendBounded(output, &description, maxBytes)?;
+    }
+    if metric.unit.length != 0 {
+        const unit = _encodeString(3, &metric.unit, maxBytes - output.length)?;
+        _appendBounded(output, &unit, maxBytes)?;
+    }
+    let index = 0;
+    if metric.kind == OtelMetricKind.Gauge {
+        let points: u8[] = [];
+        while index < metric.numberPoints.length {
+            const point = _encodeNumberPoint(&metric.numberPoints[index], config, maxBytes - points.length - 16)?;
+            const field = _encodeMessageField(1, &point, maxBytes - points.length)?;
+            _appendBounded(points, &field, maxBytes)?;
+            index += 1;
+        }
+        const gauge = _encodeMessageField(5, &points, maxBytes - output.length)?;
+        _appendBounded(output, &gauge, maxBytes)?;
+    } else if metric.kind == OtelMetricKind.Sum {
+        let points: u8[] = [];
+        while index < metric.numberPoints.length {
+            const point = _encodeNumberPoint(&metric.numberPoints[index], config, maxBytes - points.length - 16)?;
+            const field = _encodeMessageField(1, &point, maxBytes - points.length)?;
+            _appendBounded(points, &field, maxBytes)?;
+            index += 1;
+        }
+        const temporality = _encodeVarint(2, u64(metric.temporality), maxBytes - points.length)?;
+        _appendBounded(points, &temporality, maxBytes)?;
+        const monotonic = match encodeBoolField(3, metric.isMonotonic, maxBytes - points.length) {
+            Ok(field) => field, Err(_) => {
+                return Err(_error(OtlpErrorKind.EncodeFailure, "observability.otlp.encode", "OTLP sum exceeds its output budget"));
+            }
+        };
+        _appendBounded(points, &monotonic, maxBytes)?;
+        const sum = _encodeMessageField(7, &points, maxBytes - output.length)?;
+        _appendBounded(output, &sum, maxBytes)?;
+    } else {
+        let points: u8[] = [];
+        while index < metric.histogramPoints.length {
+            const point = _encodeHistogramPoint(&metric.histogramPoints[index], config, maxBytes - points.length - 16)?;
+            const field = _encodeMessageField(1, &point, maxBytes - points.length)?;
+            _appendBounded(points, &field, maxBytes)?;
+            index += 1;
+        }
+        const temporality = _encodeVarint(2, u64(metric.temporality), maxBytes - points.length)?;
+        _appendBounded(points, &temporality, maxBytes)?;
+        const histogram = _encodeMessageField(9, &points, maxBytes - output.length)?;
+        _appendBounded(output, &histogram, maxBytes)?;
+    }
+    return Ok(output);
+}
+fn _encodeScopeMetrics(batch: &OtlpMetricBatch, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    const scope = _encodeScope(&batch.scope, config, maxBytes - 16)?;
+    const scopeField = _encodeMessageField(1, &scope, maxBytes)?;
+    _appendBounded(output, &scopeField, maxBytes)?;
+    let index = 0;
+    while index < batch.metrics.length {
+        const metric = _encodeMetric(&batch.metrics[index], config, maxBytes - output.length - 16)?;
+        const field = _encodeMessageField(2, &metric, maxBytes - output.length)?;
+        _appendBounded(output, &field, maxBytes)?;
+        index += 1;
+    }
+    if batch.scopeSchemaUrl.length != 0 {
+        const schema = _encodeString(3, &batch.scopeSchemaUrl, maxBytes - output.length)?;
+        _appendBounded(output, &schema, maxBytes)?;
+    }
+    return Ok(output);
+}
+fn _encodeResourceMetrics(batch: &OtlpMetricBatch, config: &OtlpConfig, maxBytes: int): Result<u8[], OtlpError> {
+    let output: u8[] = [];
+    const resource = _encodeResource(&batch.resource, config, maxBytes - 16)?;
+    const resourceField = _encodeMessageField(1, &resource, maxBytes)?;
+    _appendBounded(output, &resourceField, maxBytes)?;
+    const scopeMetrics = _encodeScopeMetrics(batch, config, maxBytes - output.length - 16)?;
+    const scopeField = _encodeMessageField(2, &scopeMetrics, maxBytes - output.length)?;
+    _appendBounded(output, &scopeField, maxBytes)?;
+    if batch.resourceSchemaUrl.length != 0 {
+        const schema = _encodeString(3, &batch.resourceSchemaUrl, maxBytes - output.length)?;
+        _appendBounded(output, &schema, maxBytes)?;
+    }
+    return Ok(output);
+}
+export struct OtlpFlushResult {
+    traceBatchesSent: int = 0;
+    metricBatchesSent: int = 0;
+    traceSpansSent: int = 0;
+    metricPointsSent: int = 0;
+}
+export struct OtlpStats {
+    traceBatches: u64 = 0;
+    metricBatches: u64 = 0;
+    traceSpans: u64 = 0;
+    metricPoints: u64 = 0;
+    attempts: u64 = 0;
+    retries: u64 = 0;
+    failures: u64 = 0;
+    lastAttemptMillis: i64 = 0;
+}
+struct _OtlpQueued {
+    body: u8[];
+    count: int;
+}
+export struct OtlpExporter {
+    private _config: OtlpConfig;
+    private _transport: OtlpTransport;
+    private _clock: OtlpClock;
+    private _traceUrl: string;
+    private _metricUrl: string;
+    private _headers: OtlpHeader[];
+    private _traceQueue: _OtlpQueued[];
+    private _metricQueue: _OtlpQueued[];
+    private _queuedBytes: int;
+    private _closed: bool;
+    private _stats: Shared<OtlpStats>;
+}
+fn _baseHeaders(headers: &OtlpHeader[]): OtlpHeader[] {
+    let result: OtlpHeader[] = [new OtlpHeader {
+        name: "Content-Type", value: "application/x-protobuf"
+    }, new OtlpHeader {
+        name: "User-Agent", value: "veyra-otlp/1"
+    }];
+    let index = 0;
+    while index < headers.length {
+        result.push(new OtlpHeader {
+            name: clone(&headers[index].name), value: clone(&headers[index].value)
+        });
+        index += 1;
+    }
+    return result;
+}
+export fn OtlpExporter.make(config: OtlpConfig, transport: OtlpTransport, clock: OtlpClock): Result<OtlpExporter, OtlpError> {
+    if !_validConfig(&config) {
+        return Err(_error(OtlpErrorKind.InvalidConfig, "observability.otlp.config", "OTLP configuration is outside the supported range"));
+    }
+    if !_validEndpoint(&config.endpoint, &config) {
+        return Err(_error(OtlpErrorKind.InvalidEndpoint, "observability.otlp.endpoint", "OTLP endpoint must be a bounded http or https URL without credentials, query or fragment"));
+    }
+    if !_validPath(&config.tracePath, &config) || !_validPath(&config.metricPath, &config) {
+        return Err(_error(OtlpErrorKind.InvalidEndpoint, "observability.otlp.path", "OTLP signal path must be an absolute bounded path"));
+    }
+    match _validateHeaders(&config.headers, &config) {
+        error: OtlpError => {
+            return Err(error);
+        }, null => {}
+    }
+    const traceUrl = _joinEndpoint(&config.endpoint, &config.tracePath);
+    const metricUrl = _joinEndpoint(&config.endpoint, &config.metricPath);
+    if traceUrl.length > config.maxEndpointBytes + config.maxPathBytes || metricUrl.length > config.maxEndpointBytes + config.maxPathBytes {
+        return Err(_error(OtlpErrorKind.InvalidEndpoint, "observability.otlp.endpoint", "joined OTLP signal URL exceeds its byte limit"));
+    }
+    const headers = _baseHeaders(&config.headers);
+    return Ok(new OtlpExporter {
+        _config: config, _transport: transport, _clock: clock, _traceUrl: traceUrl, _metricUrl: metricUrl, _headers: headers, _traceQueue: [], _metricQueue: [], _queuedBytes: 0, _closed: false, _stats: share(new OtlpStats {})
+    });
+}
+export fn OtlpExporter.closed(self: &Self): bool => self._closed;
+export fn OtlpExporter.pendingTraceBatches(self: &Self): int => self._traceQueue.length;
+export fn OtlpExporter.pendingMetricBatches(self: &Self): int => self._metricQueue.length;
+export fn OtlpExporter.pendingBytes(self: &Self): int => self._queuedBytes;
+export fn OtlpExporter.stats(self: &Self): OtlpStats => read(self._stats, value => clone(value));
+fn _queueError(config: &OtlpConfig): OtlpError => _error(OtlpErrorKind.QueueFull, "observability.otlp.queue.batches", "OTLP queue batch limit was reached");
+fn OtlpExporter._queueTrace(self: &mut Self, body: u8[], count: int): Result<null, OtlpError> {
+    if self._traceQueue.length >= self._config.maxQueueBatches {
+        return Err(_queueError(&self._config));
+    }
+    if body.length > self._config.maxQueueBytes - self._queuedBytes {
+        return Err(_error(OtlpErrorKind.QueueFull, "observability.otlp.queue.bytes", "OTLP queue byte limit was reached"));
+    }
+    const size = body.length;
+    self._traceQueue.push(new _OtlpQueued {
+        body: body, count: count
+    });
+    self._queuedBytes += size;
+    return Ok(null);
+}
+fn OtlpExporter._queueMetric(self: &mut Self, body: u8[], count: int): Result<null, OtlpError> {
+    if self._metricQueue.length >= self._config.maxQueueBatches {
+        return Err(_queueError(&self._config));
+    }
+    if body.length > self._config.maxQueueBytes - self._queuedBytes {
+        return Err(_error(OtlpErrorKind.QueueFull, "observability.otlp.queue.bytes", "OTLP queue byte limit was reached"));
+    }
+    const size = body.length;
+    self._metricQueue.push(new _OtlpQueued {
+        body: body, count: count
+    });
+    self._queuedBytes += size;
+    return Ok(null);
+}
+export fn OtlpExporter.enqueueTrace(self: &mut Self, batch: OtlpTraceBatch): Result<null, OtlpError> {
+    if self._closed {
+        return Err(_error(OtlpErrorKind.Closed, "observability.otlp.closed", "OTLP exporter is shut down"));
+    }
+    if batch.spans.length == 0 || batch.spans.length > self._config.maxSpansPerBatch {
+        return Err(_error(OtlpErrorKind.BatchTooLarge, "observability.otlp.batch.spans", "OTLP trace batch span count is empty or exceeds its limit"));
+    }
+    const count = batch.spans.length;
+    let batches: OtlpTraceBatch[] = [batch];
+    const body = encodeTraceRequest(&batches, &self._config)?;
+    if body.length > self._config.maxPayloadBytes {
+        return Err(_error(OtlpErrorKind.PayloadTooLarge, "observability.otlp.payload", "OTLP trace request exceeds its payload limit"));
+    }
+    return self._queueTrace(body, count);
+}
+export fn OtlpExporter.enqueueMetric(self: &mut Self, batch: OtlpMetricBatch): Result<null, OtlpError> {
+    if self._closed {
+        return Err(_error(OtlpErrorKind.Closed, "observability.otlp.closed", "OTLP exporter is shut down"));
+    }
+    if batch.metrics.length == 0 || batch.metrics.length > self._config.maxMetricsPerBatch {
+        return Err(_error(OtlpErrorKind.BatchTooLarge, "observability.otlp.batch.metrics", "OTLP metric batch metric count is empty or exceeds its limit"));
+    }
+    const count = batch.metrics.length;
+    let batches: OtlpMetricBatch[] = [batch];
+    const body = encodeMetricRequest(&batches, &self._config)?;
+    if body.length > self._config.maxPayloadBytes {
+        return Err(_error(OtlpErrorKind.PayloadTooLarge, "observability.otlp.payload", "OTLP metric request exceeds its payload limit"));
+    }
+    return self._queueMetric(body, count);
+}
+fn _retryAfterMillis(response: &OtlpHttpResponse, maxSeconds: int): int | null {
+    let index = 0;
+    while index < response.headers.length {
+        if _sameHeaderName(&response.headers[index].name, "retry-after") {
+            const value = trim(&response.headers[index].value);
+            if value.length == 0 || value.length > 10 {
+                return null;
+            }
+            let seconds = 0;
+            let digitIndex = 0;
+            while digitIndex < value.length {
+                const unit = match codeUnitAt(&value, digitIndex) {
+                    Ok(found) => found, Err(_) => {
+                        return null;
+                    }
+                };
+                if unit < 48 || unit > 57 {
+                    return null;
+                }
+                seconds = seconds * 10 + unit - 48;
+                if seconds > maxSeconds {
+                    return null;
+                }
+                digitIndex += 1;
+            }
+            return seconds * 1000;
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _retryDelay(policy: &OtlpRetryPolicy, attempt: int, retryAfter: int | null): int {
+    let delay = policy.initialBackoffMillis;
+    let step = 1;
+    while step < attempt {
+        if delay > policy.maxBackoffMillis / 2 {
+            delay = policy.maxBackoffMillis;
+            break;
+        }
+        delay = delay * 2;
+        step += 1;
+    }
+    if delay > policy.maxBackoffMillis {
+        delay = policy.maxBackoffMillis;
+    }
+    match retryAfter {
+        value: int => {
+            if value > delay {
+                delay = value;
+            }
+        }, null => {}
+    }
+    if delay > policy.maxBackoffMillis {
+        delay = policy.maxBackoffMillis;
+    }
+    return delay;
+}
+fn _retryable(status: int): bool => status == 429 || status == 502 || status == 503 || status == 504;
+fn _responseError(response: &OtlpHttpResponse, config: &OtlpConfig): OtlpError | null {
+    if response.status < 100 || response.status > 599 {
+        return _error(OtlpErrorKind.HttpFailure, "observability.otlp.response.status", "OTLP response status is outside the HTTP range");
+    }
+    if response.body.length > config.maxResponseBytes {
+        return _error(OtlpErrorKind.ResponseTooLarge, "observability.otlp.response.body", "OTLP response body exceeds its byte limit");
+    }
+    if response.headers.length > config.maxResponseHeaders {
+        return _error(OtlpErrorKind.ResponseTooLarge, "observability.otlp.response.headers", "OTLP response header count exceeds its limit");
+    }
+    let index = 0;
+    while index < response.headers.length {
+        if !_validHeaderName(&response.headers[index].name, config) || !_validHeaderValue(&response.headers[index].value, config) {
+            return _error(OtlpErrorKind.HttpFailure, "observability.otlp.response.header", "OTLP response header is invalid or exceeds its limit");
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _exchangeOnce(exporter: &OtlpExporter, url: &string, body: &u8[]): Result<OtlpHttpResponse, OtlpError> {
+    const request = new OtlpHttpRequest {
+        url: clone(url), headers: clone(&exporter._headers), body: clone(body)
+    };
+    return match exporter._transport(&request) {
+        Ok(response) => {
+            return Ok(response);
+        }, Err(_) => {
+            return Err(_error(OtlpErrorKind.TransportFailure, "observability.otlp.transport", "OTLP transport failed without a response"));
+        }
+    };
+}
+fn _exchange(exporter: &OtlpExporter, url: string, body: u8[]): Result<null, OtlpError> {
+    let attempt = 1;
+    while true {
+        write(exporter._stats, value => {
+            value.attempts += u64(1); value.lastAttemptMillis = exporter._clock.nowMillis();
+        });
+        const sent = _exchangeOnce(exporter, &url, &body);
+        let response = new OtlpHttpResponse {
+            status: 0, headers: [], body: []
+        };
+        match sent {
+            Ok(value) => {
+                response = value;
+            }, Err(error) => {
+                if attempt >= exporter._config.retry.maxAttempts {
+                    write(exporter._stats, value => {
+                        value.failures += u64(1);
+                    });
+                    return Err(new OtlpError {
+                        kind: error.kind, rule: clone(&error.rule), message: clone(&error.message), attempts: attempt
+                    });
+                }
+                const delay = _retryDelay(&exporter._config.retry, attempt, null);
+                match exporter._clock.waitMillis(delay) {
+                    Ok(_) => {}, Err(_) => {
+                        write(exporter._stats, value => {
+                            value.failures += u64(1);
+                        });
+                        return Err(new OtlpError {
+                            kind: OtlpErrorKind.ClockFailure, rule: "observability.otlp.retry.wait", message: "OTLP retry wait failed", attempts: attempt
+                        });
+                    }
+                }
+                write(exporter._stats, value => {
+                    value.retries += u64(1);
+                });
+                attempt += 1;
+                continue;
+            }
+        }
+        match _responseError(&response, &exporter._config) {
+            error: OtlpError => {
+                write(exporter._stats, value => {
+                    value.failures += u64(1);
+                });
+                return Err(new OtlpError {
+                    kind: error.kind, rule: clone(&error.rule), message: clone(&error.message), attempts: attempt
+                });
+            }, null => {}
+        }
+        if response.status >= 200 && response.status <= 299 {
+            return Ok(null);
+        }
+        if !_retryable(response.status) {
+            write(exporter._stats, value => {
+                value.failures += u64(1);
+            });
+            return Err(new OtlpError {
+                kind: OtlpErrorKind.HttpFailure, rule: "observability.otlp.status", message: "OTLP request was rejected without a retry", status: response.status, attempts: attempt
+            });
+        }
+        if attempt >= exporter._config.retry.maxAttempts {
+            write(exporter._stats, value => {
+                value.failures += u64(1);
+            });
+            return Err(new OtlpError {
+                kind: OtlpErrorKind.RetryExhausted, rule: "observability.otlp.retry.attempts", message: "OTLP request failed after its bounded attempts", status: response.status, attempts: attempt
+            });
+        }
+        const retryAfter = _retryAfterMillis(&response, exporter._config.maxRetryAfterSeconds);
+        const delay = _retryDelay(&exporter._config.retry, attempt, retryAfter);
+        match exporter._clock.waitMillis(delay) {
+            Ok(_) => {}, Err(_) => {
+                write(exporter._stats, value => {
+                    value.failures += u64(1);
+                });
+                return Err(new OtlpError {
+                    kind: OtlpErrorKind.ClockFailure, rule: "observability.otlp.retry.wait", message: "OTLP retry wait failed", status: response.status, attempts: attempt
+                });
+            }
+        }
+        write(exporter._stats, value => {
+            value.retries += u64(1);
+        });
+        attempt += 1;
+    }
+    return Ok(null);
+}
+export fn OtlpExporter.flush(self: &mut Self): Result<OtlpFlushResult, OtlpError> {
+    let result = new OtlpFlushResult {};
+    while self._traceQueue.length != 0 {
+        let body: u8[] = clone(&self._traceQueue[0].body);
+        const count = self._traceQueue[0].count;
+        let url: string = clone(&self._traceUrl);
+        _exchange(self, url, body)?;
+        const removed = self._traceQueue.shift();
+        match &removed {
+            queued: _OtlpQueued => {
+                self._queuedBytes -= queued.body.length;
+            }, null => {}
+        }
+        write(self._stats, value => {
+            value.traceBatches += u64(1);
+        });
+        write(self._stats, value => {
+            value.traceSpans += u64(count);
+        });
+        result.traceBatchesSent += 1;
+        result.traceSpansSent += count;
+    }
+    while self._metricQueue.length != 0 {
+        let body: u8[] = clone(&self._metricQueue[0].body);
+        const count = self._metricQueue[0].count;
+        let url: string = clone(&self._metricUrl);
+        _exchange(self, url, body)?;
+        const removed = self._metricQueue.shift();
+        match &removed {
+            queued: _OtlpQueued => {
+                self._queuedBytes -= queued.body.length;
+            }, null => {}
+        }
+        write(self._stats, value => {
+            value.metricBatches += u64(1);
+        });
+        write(self._stats, value => {
+            value.metricPoints += u64(count);
+        });
+        result.metricBatchesSent += 1;
+        result.metricPointsSent += count;
+    }
+    return Ok(result);
+}
+export fn OtlpExporter.shutdown(self: &mut Self): Result<OtlpFlushResult, OtlpError> {
+    if self._closed {
+        return Err(_error(OtlpErrorKind.Closed, "observability.otlp.closed", "OTLP exporter is already shut down"));
+    }
+    self._closed = true;
+    return self.flush();
+}

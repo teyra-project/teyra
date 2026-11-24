@@ -1,0 +1,632 @@
+// Bounded SMTP submission model for the first `std/mail` slice. The module owns
+// commands, the envelope, reply parsing, dot-stuffing and a single explicit
+// transaction driver. It does not open sockets, resolve names, start TLS or
+// authenticate: callers inject an `SmtpTransport` that writes complete command
+// text and returns complete server replies. The driver is deliberately
+// all-or-nothing and does not pipeline.
+//
+// Accepted replies are strict RFC 5321 three-digit codes. Multi-line replies
+// must keep one code across every line, use `-` on continuations and finish
+// with a space or a bare code. Reply text is never copied into an error, and
+// errors never contain the envelope, addresses, commands or message body.
+// Dot-stuffed data is always CRLF-normalized; a bare CR, bare LF or NUL byte is
+// rejected instead of being repaired.
+//
+// Limits are exact: 512 units per command or reply line, 100 reply lines, 8192
+// reply units, 100 recipients, 320 units per envelope path and 1048576 units of
+// message data. STARTTLS, AUTH, pipelining, DSN, SMTPUTF8 and Delivery Status
+// Notifications are intentionally absent from this slice.
+import {
+    TextBuilder, codeUnitAt, endsWith, indexOf, slice, split
+}
+from "std/text";
+import {
+    clone
+}
+from "std/memory";
+
+/// Maximum command or reply line size in UTF-16 code units.
+export const SMTP_MAX_LINE_UNITS: int = 512;
+/// Maximum lines in one SMTP reply.
+export const SMTP_MAX_REPLY_LINES: int = 100;
+/// Maximum complete reply size in UTF-16 code units.
+export const SMTP_MAX_REPLY_UNITS: int = 8192;
+/// Maximum recipients in one envelope.
+export const SMTP_MAX_RECIPIENTS: int = 100;
+/// Maximum envelope path size in UTF-16 code units.
+export const SMTP_MAX_PATH_UNITS: int = 320;
+/// Maximum EHLO domain or address literal size in UTF-16 code units.
+export const SMTP_MAX_DOMAIN_UNITS: int = 255;
+/// Maximum message data size in UTF-16 code units.
+export const SMTP_MAX_MESSAGE_UNITS: int = 1048576;
+/// Maximum dot-stuffed data size in UTF-16 code units.
+export const SMTP_MAX_STUFFED_UNITS: int = 2097154;
+export enum SmtpErrorKind {
+    InvalidCommand, InvalidEnvelope, InvalidResponse, UnexpectedResponse, UnsupportedResponse, InvalidData, InvalidCrlf, LimitExceeded, TransportFailure, PrimitiveFailure
+}
+export struct SmtpError {
+    kind: SmtpErrorKind;
+    rule: string;
+    message: string;
+}
+export enum SmtpCommandKind {
+    Ehlo, MailFrom, RcptTo, Data, Quit
+}
+export struct SmtpCommand {
+    kind: SmtpCommandKind;
+    argument: string;
+}
+export struct SmtpResponse {
+    code: int;
+    lines: string[];
+}
+export struct SmtpEnvelope {
+    from: string;
+    recipients: string[];
+    data: string;
+}
+export struct SmtpDelivery {
+    recipients: int;
+}
+
+/// Caller-owned transport. `send` receives one complete command or DATA block,
+/// including its trailing CRLF. `receive` returns one complete reply, including
+/// its trailing CRLF. Implementations must not add or remove dot-stuffing.
+/// Implementations in another module must export both methods so the interface
+/// contract is visible to generic callers.
+export interface SmtpTransport {
+    send(self: &mut Self, data: &string): Result<null, SmtpError>;
+    receive(self: &mut Self): Result<string, SmtpError>;
+}
+fn _error(kind: SmtpErrorKind, rule: &string, message: &string): SmtpError => new SmtpError {
+    kind: kind, rule: rule, message: message
+};
+fn _unit(text: &string, index: int): int {
+    if index < 0 || index >= text.length {
+        return - 1;
+    }
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        }
+    }
+}
+fn _isSpace(unit: int): bool => unit == 32 || unit == 9;
+fn _isControl(unit: int): bool => unit >= 0 && (unit < 32 || unit == 127);
+fn _trimOws(text: &string): string {
+    let start = 0;
+    let end = text.length;
+    while start < end && _isSpace(_unit(text, start)) {
+        start += 1;
+    }
+    while end > start && _isSpace(_unit(text, end - 1)) {
+        end -= 1;
+    }
+    return slice(text, start, end);
+}
+fn _crlfValid(text: &string): bool {
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit == 13 {
+            if index + 1 >= text.length || _unit(text, index + 1) != 10 {
+                return false;
+            }
+            index += 2;
+        } else if unit == 10 || unit == 0 {
+            return false;
+        } else {
+            index += 1;
+        }
+    }
+    return true;
+}
+fn _upper(unit: int): int {
+    if unit >= 97 && unit <= 122 {
+        return unit - 32;
+    }
+    return unit;
+}
+fn _startsWithIgnoreCase(text: &string, prefix: &string, position: int): bool {
+    if position < 0 || prefix.length > text.length - position {
+        return false;
+    }
+    let index = 0;
+    while index < prefix.length {
+        if _upper(_unit(text, position + index)) != _upper(_unit(prefix, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _asciiLetter(unit: int): bool => unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122;
+fn _asciiDigit(unit: int): bool => unit >= 48 && unit <= 57;
+fn _localUnit(unit: int): bool {
+    if _asciiLetter(unit) || _asciiDigit(unit) {
+        return true;
+    }
+    return unit == 33 || unit == 35 || unit == 36 || unit == 37 || unit == 38 || unit == 39 || unit == 42 || unit == 43 || unit == 45 || unit == 47 || unit == 61 || unit == 63 || unit == 94 || unit == 95 || unit == 96 || unit == 123 || unit == 124 || unit == 125 || unit == 126;
+}
+fn _localValid(text: &string): bool {
+    if text.length < 1 || text.length > 64 {
+        return false;
+    }
+    if _unit(text, 0) == 46 || _unit(text, text.length - 1) == 46 {
+        return false;
+    }
+    let index = 0;
+    let previousDot = false;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit == 46 {
+            if previousDot {
+                return false;
+            }
+            previousDot = true;
+        } else {
+            if !_localUnit(unit) {
+                return false;
+            }
+            previousDot = false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _domainValid(text: &string): bool {
+    if text.length < 1 || text.length > SMTP_MAX_DOMAIN_UNITS {
+        return false;
+    }
+    if _unit(text, 0) == 91 {
+        if text.length < 3 || _unit(text, text.length - 1) != 93 {
+            return false;
+        }
+        let index = 1;
+        while index < text.length - 1 {
+            const unit = _unit(text, index);
+            if unit < 33 || unit > 126 || unit == 91 || unit == 93 || unit == 92 {
+                return false;
+            }
+            index += 1;
+        }
+        return true;
+    }
+    if _unit(text, 0) == 46 || _unit(text, text.length - 1) == 46 {
+        return false;
+    }
+    let index = 0;
+    let labelStart = 0;
+    while index <= text.length {
+        if index == text.length || _unit(text, index) == 46 {
+            if index == labelStart || index - labelStart > 63 {
+                return false;
+            }
+            if _unit(text, labelStart) == 45 || _unit(text, index - 1) == 45 {
+                return false;
+            }
+            labelStart = index + 1;
+        } else {
+            const unit = _unit(text, index);
+            if !(_asciiLetter(unit) || _asciiDigit(unit) || unit == 45) {
+                return false;
+            }
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validEhloDomain(text: &string): bool {
+    if text.length < 1 || text.length > SMTP_MAX_DOMAIN_UNITS {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 33 || unit > 126 || unit == 60 || unit == 62 {
+            return false;
+        }
+        index += 1;
+    }
+    return _domainValid(text);
+}
+fn _validPath(text: &string, allowEmpty: bool): bool {
+    if text.length == 0 {
+        return allowEmpty;
+    }
+    if text.length > SMTP_MAX_PATH_UNITS {
+        return false;
+    }
+    if !_crlfValid(text) {
+        return false;
+    }
+    const at = indexOf(text, "@", 0);
+    if at <= 0 || at == text.length - 1 {
+        return false;
+    }
+    if indexOf(text, "@", at + 1) >= 0 {
+        return false;
+    }
+    const local = slice(text, 0, at);
+    const domain = slice(text, at + 1, text.length);
+    if !_localValid(&local) || !_domainValid(&domain) {
+        return false;
+    }
+    return local.length + 1 + domain.length <= SMTP_MAX_PATH_UNITS;
+}
+fn _commandName(kind: SmtpCommandKind): string => match kind {
+    SmtpCommandKind.Ehlo => "EHLO", SmtpCommandKind.MailFrom => "MAIL FROM:", SmtpCommandKind.RcptTo => "RCPT TO:", SmtpCommandKind.Data => "DATA", SmtpCommandKind.Quit => "QUIT"
+};
+export fn smtpEhlo(domain: &string): SmtpCommand => new SmtpCommand {
+    kind: SmtpCommandKind.Ehlo, argument: clone(domain)
+};
+export fn smtpMailFrom(path: &string): SmtpCommand => new SmtpCommand {
+    kind: SmtpCommandKind.MailFrom, argument: clone(path)
+};
+export fn smtpRcptTo(path: &string): SmtpCommand => new SmtpCommand {
+    kind: SmtpCommandKind.RcptTo, argument: clone(path)
+};
+export fn smtpData(): SmtpCommand => new SmtpCommand {
+    kind: SmtpCommandKind.Data, argument: ""
+};
+export fn smtpQuit(): SmtpCommand => new SmtpCommand {
+    kind: SmtpCommandKind.Quit, argument: ""
+};
+export fn serializeSmtpCommand(command: &SmtpCommand): Result<string, SmtpError> {
+    let text = "";
+    match command.kind {
+        SmtpCommandKind.Ehlo => {
+            if !_validEhloDomain(&command.argument) {
+                return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.ehlo", "EHLO argument is not a bounded domain or address literal"));
+            }
+            text = "EHLO " + command.argument;
+        }, SmtpCommandKind.MailFrom => {
+            if !_validPath(&command.argument, true) {
+                return Err(_error(SmtpErrorKind.InvalidEnvelope, "mail.smtp.envelope.from", "MAIL FROM path is not a bounded mailbox"));
+            }
+            text = "MAIL FROM:<" + command.argument + ">";
+        }, SmtpCommandKind.RcptTo => {
+            if !_validPath(&command.argument, false) {
+                return Err(_error(SmtpErrorKind.InvalidEnvelope, "mail.smtp.envelope.to", "RCPT TO path is not a bounded mailbox"));
+            }
+            text = "RCPT TO:<" + command.argument + ">";
+        }, SmtpCommandKind.Data => {
+            if command.argument.length != 0 {
+                return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.argument", "DATA does not take an argument"));
+            }
+            text = "DATA";
+        }, SmtpCommandKind.Quit => {
+            if command.argument.length != 0 {
+                return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.argument", "QUIT does not take an argument"));
+            }
+            text = "QUIT";
+        },
+    }
+    if text.length + 2 > SMTP_MAX_LINE_UNITS {
+        return Err(_error(SmtpErrorKind.LimitExceeded, "mail.smtp.command.limit", "SMTP command exceeds the 512-unit line limit"));
+    }
+    return Ok(text + "\r\n");
+}
+fn _parsePathArgument(text: &string, allowEmpty: bool, rule: &string): Result<string, SmtpError> {
+    if text.length < 2 || _unit(text, 0) != 60 || _unit(text, text.length - 1) != 62 {
+        return Err(_error(SmtpErrorKind.InvalidCommand, rule, "SMTP path must be enclosed in angle brackets"));
+    }
+    const path = slice(text, 1, text.length - 1);
+    if indexOf(path, "<", 0) >= 0 || indexOf(path, ">", 0) >= 0 {
+        return Err(_error(SmtpErrorKind.InvalidCommand, rule, "SMTP path contains an angle bracket"));
+    }
+    if !_validPath(&path, allowEmpty) {
+        return Err(_error(SmtpErrorKind.InvalidEnvelope, rule, "SMTP path is not a bounded mailbox"));
+    }
+    return Ok(path);
+}
+export fn parseSmtpCommand(text: &string): Result<SmtpCommand, SmtpError> {
+    if text.length < 3 || text.length > SMTP_MAX_LINE_UNITS {
+        return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.limit", "SMTP command must contain 3 to 512 units"));
+    }
+    if !_crlfValid(text) || !endsWith(text, "\r\n") {
+        return Err(_error(SmtpErrorKind.InvalidCrlf, "mail.smtp.crlf.command", "SMTP command must end with CRLF and contain no bare line break"));
+    }
+    const line = slice(text, 0, text.length - 2);
+    if indexOf(line, "\r", 0) >= 0 || indexOf(line, "\n", 0) >= 0 {
+        return Err(_error(SmtpErrorKind.InvalidCrlf, "mail.smtp.crlf.command", "SMTP command contains an embedded line break"));
+    }
+    let space = indexOf(line, " ", 0);
+    if space < 0 {
+        space = line.length;
+    }
+    const keyword = slice(line, 0, space);
+    const argument = _trimOws(slice(line, space, line.length));
+    if _startsWithIgnoreCase(keyword, "EHLO", 0) && keyword.length == 4 {
+        if !_validEhloDomain(&argument) {
+            return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.ehlo", "EHLO argument is not a bounded domain or address literal"));
+        }
+        return Ok(smtpEhlo(&argument));
+    }
+    if _startsWithIgnoreCase(keyword, "MAIL", 0) && keyword.length == 4 {
+        if !_startsWithIgnoreCase(argument, "FROM:", 0) {
+            return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.mail", "MAIL command must use FROM:"));
+        }
+        const path = _parsePathArgument(_trimOws(slice(argument, 5, argument.length)), true, "mail.smtp.command.mail")?;
+        return Ok(smtpMailFrom(&path));
+    }
+    if _startsWithIgnoreCase(keyword, "RCPT", 0) && keyword.length == 4 {
+        if !_startsWithIgnoreCase(argument, "TO:", 0) {
+            return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.rcpt", "RCPT command must use TO:"));
+        }
+        const path = _parsePathArgument(_trimOws(slice(argument, 3, argument.length)), false, "mail.smtp.command.rcpt")?;
+        return Ok(smtpRcptTo(&path));
+    }
+    if keyword == "DATA" || _startsWithIgnoreCase(keyword, "DATA", 0) && keyword.length == 4 {
+        if argument.length != 0 {
+            return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.argument", "DATA does not take an argument"));
+        }
+        return Ok(smtpData());
+    }
+    if keyword == "QUIT" || _startsWithIgnoreCase(keyword, "QUIT", 0) && keyword.length == 4 {
+        if argument.length != 0 {
+            return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.argument", "QUIT does not take an argument"));
+        }
+        return Ok(smtpQuit());
+    }
+    return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.unknown", "SMTP command is not supported by this slice"));
+}
+fn _replyCode(line: &string, rule: &string): Result<int, SmtpError> {
+    if line.length < 3 {
+        return Err(_error(SmtpErrorKind.InvalidResponse, rule, "SMTP reply line is shorter than its code"));
+    }
+    let code = 0;
+    let index = 0;
+    while index < 3 {
+        const unit = _unit(line, index);
+        if unit < 48 || unit > 57 {
+            return Err(_error(SmtpErrorKind.InvalidResponse, rule, "SMTP reply code is not three digits"));
+        }
+        code = code * 10 + (unit - 48);
+        index += 1;
+    }
+    if code < 200 || code > 599 {
+        return Err(_error(SmtpErrorKind.InvalidResponse, rule, "SMTP reply code is outside 200 to 599"));
+    }
+    return Ok(code);
+}
+export fn parseSmtpResponse(text: &string): Result<SmtpResponse, SmtpError> {
+    if text.length < 1 || text.length > SMTP_MAX_REPLY_UNITS {
+        return Err(_error(SmtpErrorKind.LimitExceeded, "mail.smtp.response.limit", "SMTP reply must contain 1 to 8192 units"));
+    }
+    if !_crlfValid(text) {
+        return Err(_error(SmtpErrorKind.InvalidCrlf, "mail.smtp.crlf.response", "SMTP reply contains a bare line break"));
+    }
+    if !endsWith(text, "\r\n") {
+        return Err(_error(SmtpErrorKind.InvalidCrlf, "mail.smtp.crlf.response", "SMTP reply must end with CRLF"));
+    }
+    const block = slice(text, 0, text.length - 2);
+    const lines = split(block, "\r\n");
+    if lines.length < 1 || lines.length > SMTP_MAX_REPLY_LINES {
+        return Err(_error(SmtpErrorKind.LimitExceeded, "mail.smtp.response.lines", "SMTP reply exceeds the 100-line limit"));
+    }
+    let code = - 1;
+    let result: string[] = [];
+    let index = 0;
+    while index < lines.length {
+        const line = &lines[index];
+        if line.length > SMTP_MAX_LINE_UNITS {
+            return Err(_error(SmtpErrorKind.LimitExceeded, "mail.smtp.response.line-limit", "SMTP reply line exceeds the 512-unit limit"));
+        }
+        const current = _replyCode(line, "mail.smtp.response.code")?;
+        if code < 0 {
+            code = current;
+        } else if current != code {
+            return Err(_error(SmtpErrorKind.InvalidResponse, "mail.smtp.response.mixed", "SMTP reply lines use different codes"));
+        }
+        if line.length == 3 {
+            if index != lines.length - 1 {
+                return Err(_error(SmtpErrorKind.InvalidResponse, "mail.smtp.response.continuation", "SMTP reply has a final line before the end"));
+            }
+            result.push("");
+        } else {
+            const separator = _unit(line, 3);
+            if separator != 32 && separator != 45 {
+                return Err(_error(SmtpErrorKind.InvalidResponse, "mail.smtp.response.separator", "SMTP reply line separator is invalid"));
+            }
+            let body = "";
+            if line.length > 4 {
+                let at = 4;
+                let builder = TextBuilder.make();
+                while at < line.length {
+                    const unit = _unit(line, at);
+                    if _isControl(unit) && unit != 9 {
+                        return Err(_error(SmtpErrorKind.InvalidResponse, "mail.smtp.response.text", "SMTP reply text contains a control character"));
+                    }
+                    builder.appendUnit(u16(unit));
+                    at += 1;
+                }
+                body = builder.finish();
+            }
+            if separator == 45 && index == lines.length - 1 {
+                return Err(_error(SmtpErrorKind.InvalidResponse, "mail.smtp.response.continuation", "SMTP reply ends on a continuation line"));
+            }
+            if separator == 32 && index != lines.length - 1 {
+                return Err(_error(SmtpErrorKind.InvalidResponse, "mail.smtp.response.continuation", "SMTP reply continues after its final line"));
+            }
+            result.push(body);
+        }
+        index += 1;
+    }
+    return Ok(new SmtpResponse {
+        code: code, lines: result
+    });
+}
+export fn SmtpResponse.isPositiveCompletion(self: &Self): bool => self.code >= 200 && self.code < 300;
+export fn SmtpResponse.isPositiveIntermediate(self: &Self): bool => self.code >= 300 && self.code < 400;
+export fn SmtpResponse.isTransientFailure(self: &Self): bool => self.code >= 400 && self.code < 500;
+export fn SmtpResponse.isPermanentFailure(self: &Self): bool => self.code >= 500 && self.code < 600;
+export fn dotStuffData(data: &string): Result<string, SmtpError> {
+    if data.length > SMTP_MAX_MESSAGE_UNITS {
+        return Err(_error(SmtpErrorKind.LimitExceeded, "mail.smtp.data.limit", "SMTP data exceeds the 1048576-unit limit"));
+    }
+    if !_crlfValid(data) {
+        return Err(_error(SmtpErrorKind.InvalidCrlf, "mail.smtp.crlf.data", "SMTP data contains a bare line break"));
+    }
+    if data.length == 0 {
+        return Ok("");
+    }
+    let normalized = data;
+    if !endsWith(normalized, "\r\n") {
+        normalized += "\r\n";
+    }
+    const lines = split(normalized, "\r\n");
+    let builder = TextBuilder.make();
+    let index = 0;
+    while index < lines.length {
+        if index == lines.length - 1 && lines[index].length == 0 {
+            break;
+        }
+        if lines[index].length > 0 && _unit(&lines[index], 0) == 46 {
+            builder.append(".");
+        }
+        builder.append(&lines[index]);
+        builder.append("\r\n");
+        if builder.length() > SMTP_MAX_STUFFED_UNITS {
+            return Err(_error(SmtpErrorKind.LimitExceeded, "mail.smtp.data.stuffed-limit", "dot-stuffed data exceeds its size limit"));
+        }
+        index += 1;
+    }
+    return Ok(builder.finish());
+}
+export fn dotUnstuffData(data: &string): Result<string, SmtpError> {
+    if data.length > SMTP_MAX_STUFFED_UNITS {
+        return Err(_error(SmtpErrorKind.LimitExceeded, "mail.smtp.data.stuffed-limit", "dot-stuffed data exceeds its size limit"));
+    }
+    if !_crlfValid(data) {
+        return Err(_error(SmtpErrorKind.InvalidCrlf, "mail.smtp.crlf.data", "SMTP data contains a bare line break"));
+    }
+    if data.length == 0 {
+        return Ok("");
+    }
+    if !endsWith(data, "\r\n") {
+        return Err(_error(SmtpErrorKind.InvalidData, "mail.smtp.data.termination", "SMTP data must end with CRLF"));
+    }
+    const lines = split(data, "\r\n");
+    let builder = TextBuilder.make();
+    let index = 0;
+    while index < lines.length {
+        if index == lines.length - 1 && lines[index].length == 0 {
+            break;
+        }
+        const line = &lines[index];
+        if line == "." {
+            return Err(_error(SmtpErrorKind.InvalidData, "mail.smtp.data.terminator", "SMTP data must not contain the end-of-data terminator"));
+        }
+        if line.length > 0 && _unit(line, 0) == 46 {
+            if line.length < 2 || _unit(line, 1) != 46 {
+                return Err(_error(SmtpErrorKind.InvalidData, "mail.smtp.data.stuffing", "SMTP data has an unstuffed leading dot"));
+            }
+            builder.append(slice(line, 1, line.length));
+        } else {
+            builder.append(line);
+        }
+        builder.append("\r\n");
+        index += 1;
+    }
+    const output = builder.finish();
+    if output.length > SMTP_MAX_MESSAGE_UNITS {
+        return Err(_error(SmtpErrorKind.LimitExceeded, "mail.smtp.data.limit", "unstuffed data exceeds the 1048576-unit limit"));
+    }
+    return Ok(output);
+}
+export fn smtpDataBlock(data: &string): Result<string, SmtpError> {
+    const stuffed = dotStuffData(data)?;
+    if stuffed.length + 3 > SMTP_MAX_STUFFED_UNITS {
+        return Err(_error(SmtpErrorKind.LimitExceeded, "mail.smtp.data.stuffed-limit", "dot-stuffed data exceeds its size limit"));
+    }
+    return Ok(stuffed + ".\r\n");
+}
+export fn validateSmtpEnvelope(envelope: &SmtpEnvelope): Result<null, SmtpError> {
+    if !_validPath(&envelope.from, true) {
+        return Err(_error(SmtpErrorKind.InvalidEnvelope, "mail.smtp.envelope.from", "MAIL FROM path is not a bounded mailbox"));
+    }
+    if envelope.recipients.length < 1 || envelope.recipients.length > SMTP_MAX_RECIPIENTS {
+        return Err(_error(SmtpErrorKind.InvalidEnvelope, "mail.smtp.envelope.recipients", "envelope must contain 1 to 100 recipients"));
+    }
+    let index = 0;
+    while index < envelope.recipients.length {
+        if !_validPath(&envelope.recipients[index], false) {
+            return Err(_error(SmtpErrorKind.InvalidEnvelope, "mail.smtp.envelope.to", "RCPT TO path is not a bounded mailbox"));
+        }
+        let other = index + 1;
+        while other < envelope.recipients.length {
+            if envelope.recipients[other] == envelope.recipients[index] {
+                return Err(_error(SmtpErrorKind.InvalidEnvelope, "mail.smtp.envelope.duplicate", "envelope contains a duplicate recipient"));
+            }
+            other += 1;
+        }
+        index += 1;
+    }
+    if envelope.data.length > SMTP_MAX_MESSAGE_UNITS {
+        return Err(_error(SmtpErrorKind.LimitExceeded, "mail.smtp.data.limit", "SMTP data exceeds the 1048576-unit limit"));
+    }
+    if !_crlfValid(&envelope.data) {
+        return Err(_error(SmtpErrorKind.InvalidCrlf, "mail.smtp.crlf.data", "SMTP data contains a bare line break"));
+    }
+    return Ok(null);
+}
+export fn makeSmtpEnvelope(from: &string, recipients: &string[], data: &string): Result<SmtpEnvelope, SmtpError> {
+    const envelope = new SmtpEnvelope {
+        from: clone(from), recipients: clone(recipients), data: clone(data)
+    };
+    validateSmtpEnvelope(&envelope)?;
+    return Ok(envelope);
+}
+fn _sendExpect<T: SmtpTransport>(transport: &mut T, command: &SmtpCommand, expected: int, rule: &string): Result<null, SmtpError> {
+    const wire = serializeSmtpCommand(command)?;
+    transport.send(&wire)?;
+    const received = transport.receive()?;
+    const response = parseSmtpResponse(&received)?;
+    if response.code != expected {
+        return Err(_error(SmtpErrorKind.UnexpectedResponse, rule, "SMTP server returned an unexpected reply code"));
+    }
+    return Ok(null);
+}
+fn _sendRcpt<T: SmtpTransport>(transport: &mut T, path: &string): Result<null, SmtpError> {
+    const wire = serializeSmtpCommand(smtpRcptTo(path))?;
+    transport.send(&wire)?;
+    const received = transport.receive()?;
+    const response = parseSmtpResponse(&received)?;
+    if response.code != 250 && response.code != 251 {
+        return Err(_error(SmtpErrorKind.UnexpectedResponse, "mail.smtp.rcpt", "SMTP server did not accept the recipient"));
+    }
+    return Ok(null);
+}
+export fn smtpSend<T: SmtpTransport>(transport: &mut T, clientName: &string, envelope: &SmtpEnvelope): Result<SmtpDelivery, SmtpError> {
+    if !_validEhloDomain(clientName) {
+        return Err(_error(SmtpErrorKind.InvalidCommand, "mail.smtp.command.ehlo", "EHLO argument is not a bounded domain or address literal"));
+    }
+    validateSmtpEnvelope(envelope)?;
+    const greeting = transport.receive()?;
+    const hello = parseSmtpResponse(&greeting)?;
+    if hello.code != 220 {
+        return Err(_error(SmtpErrorKind.UnexpectedResponse, "mail.smtp.greeting", "SMTP server did not return a 220 greeting"));
+    }
+    _sendExpect(transport, smtpEhlo(clientName), 250, "mail.smtp.ehlo")?;
+    _sendExpect(transport, smtpMailFrom(&envelope.from), 250, "mail.smtp.mail-from")?;
+    let index = 0;
+    while index < envelope.recipients.length {
+        _sendRcpt(transport, &envelope.recipients[index])?;
+        index += 1;
+    }
+    _sendExpect(transport, smtpData(), 354, "mail.smtp.data")?;
+    const block = smtpDataBlock(&envelope.data)?;
+    transport.send(&block)?;
+    const accepted = transport.receive()?;
+    const acceptedResponse = parseSmtpResponse(&accepted)?;
+    if acceptedResponse.code != 250 {
+        return Err(_error(SmtpErrorKind.UnexpectedResponse, "mail.smtp.data-accepted", "SMTP server did not accept the message data"));
+    }
+    _sendExpect(transport, smtpQuit(), 221, "mail.smtp.quit")?;
+    return Ok(new SmtpDelivery {
+        recipients: envelope.recipients.length
+    });
+}

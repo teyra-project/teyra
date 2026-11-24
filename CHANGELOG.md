@@ -1,0 +1,77 @@
+# Changelog
+
+All notable changes to Veyra are recorded here. Veyra is experimental before
+1.0; minor versions may break source compatibility.
+
+## 0.105.0 — 2026-11-24
+
+### Language and compiler
+
+- Minimal-annotation type inference, slice 1: local `let`/`const`, property and
+  enum access, lambdas from expected callable types, struct literals and generic
+  constructors from context, generic call arguments, private non-`void` result
+  inference, and same-module recursive/mutual fixpoint results. Exported
+  non-`void` results, parameters, ownership modes and `dyn` boundaries remain
+  explicit.
+- `@derive(Schema)` for `struct`, `entity` and `enum`, with `schemaOf<T>()`,
+  JSON Schema 2020-12, OpenAPI 3.1 component fragments, JSON codecs, shallow
+  `partial()` documents and a private-field omission policy.
+- Linked i686 kernel images now boot under QEMU: Platform `write`/`exit`/`halt`,
+  freestanding build/emit-ir gates, a W^X-ready linker profile, and verified
+  serial/exit behaviour (`85` boot, `141` panic). MMIO, DMA, SMP, interrupts,
+  paging and user mode remain future slices.
+- Two-generation self-host fixed point at the LLVM level; compiler IR is
+  byte-identical across generations for the same source snapshot.
+- The compiler's eager standard-module allowlist cuts a tiny `check` from about
+  21 s / 1.15 GB to about 3.8 s / 289 MB.
+
+### Standard library
+
+- Console: term, table, CLI, line editor, prompt model and an in-memory TUI.
+- Data: TOML, INI, YAML, CBOR, MessagePack, Arrow, safetensors, BPE tokenizers,
+  and a canonical `std/data` facade.
+- Crypto: ChaCha20-Poly1305, HKDF, SHA-512/SHA-384, Ed25519, a canonical
+  `std/crypto` facade, OpenSSL-backed RSA/ECDSA verification, AES-GCM,
+  scrypt/PBKDF2 password hashing, and a bounded OpenSSL loader. Pure crypto is
+  labelled reference code, not an audited provider.
+- Auth: JWT (HS256/RS256/RS384/RS512/ES256/ES384/ES512/EdDSA), OAuth 2.0,
+  OIDC discovery/JWKS/ID tokens, password hashing, server-side sessions and
+  WebAuthn assertion verification.
+- Mail: MIME, SMTP model, message/EML, policy evaluation, DKIM signing and
+  verification, IMAP and POP3 client models, and an in-process SMTP sink.
+- Networking and web: HTTP/1.1, HTTP/2, WebSocket, fetch, TLS, UDP, proxy models,
+  routing, server CRUD helpers, sessions, templates, CSRF/security middleware,
+  GraphQL/RPC/gRPC facades and JSON-RPC 2.0.
+- Storage: S3 SigV4, Cloudflare R2, KV, cache, object abstraction and ranged
+  reads.
+- Compression and archives: gzip, zstd, LZ4, Brotli, raw zlib and ZIP.
+- Observability: log, metrics, trace, OTel model, OTLP/HTTP and Sentry
+  exporters.
+- Security: redacted secrets, best-effort zeroization, deny-by-default
+  permissions and a policy engine.
+- UI and game: semantic accessibility/theme packages and an SDL3-backed game
+  slice (window, input, audio, 2D render, math, ECS).
+- Bounded `std/io/buffer` buffer, cursor and writer primitives.
+
+### Tooling and release
+
+- Relocatable, unsigned compiler install bundle with deterministic staging,
+  verification, tamper detection and safe uninstall.
+- All 526 conformance cases pass on a generation-3 compiler built from the
+  746-module tree.
+- Deterministic std gap audit (`tools/std_gap_audit.py`) and refreshed
+  full-language/status documents.
+
+### Known limits
+
+- 30 canonical paths remain absent. Most are vendor-blocked (HTTP/3, QUIC,
+  WebTransport, Parquet, DuckDB, llama/ONNX, ncurses/notcurses/termbox2,
+  raylib, libcurl, libgit2) or large subsystems (mem allocators, tasks
+  internals, system/linux, GCS, NATS/Kafka, FTP).
+- Heap `Owned<T>`, hidden-owner borrows and a public `CycleGuard` are not
+  implemented.
+- Kernel SMP, MMIO, DMA, interrupts and user mode are not implemented.
+- Release signing, notarization, a complete SBOM and reproducible signed
+  archives are not closed.
+- OpenSSL, zlib, zstd, LZ4, Brotli and SDL3 are optional platform providers;
+  missing providers fail closed with typed availability errors.

@@ -1,0 +1,1046 @@
+// Bounded HTTP/3 client over the caller-driven QUIC connection.
+//
+// nghttp3 owns H3 framing, QPACK and control streams. The QUIC session owns
+// transport and TLS. This module only moves bounded bytes between them and
+// exposes caller-driven request/response events; it never creates a thread or
+// socket. Native callbacks enqueue packed header/data events in a fixed queue.
+// One application exchange is active at a time; control streams stay live.
+import {Pointer, nullPointer, fromAddress, bytes as packedBytes, utf8, readBytes, free} from "std/ffi";
+import {allocate, release, offset, loadU64, loadU32, loadI32, storeU8, storeU32, storeU64, fill, copy} from "std/raw";
+import {clone, share, read, write} from "std/memory";
+import {codeUnitAt, toString, fromUtf8} from "std/text";
+import {
+    H3Error, H3Header, H3Limits, H3Request, H3RequestPhase, H3Response, H3Url,
+    classifyH3Response, h3ErrorText, validateH3Limits, validateH3Request
+} from "std/net/http3/types";
+import {QuicConnection, QuicError, QuicEvent, QuicState, QuicStream, quicErrorText} from "std/net/quic";
+import {QuicNativeApi, openQuicNativeApi, closeQuicNativeApi, quicProbe} from "std/net/quic/provider";
+
+@cfg(os == "macos" || os == "linux") {
+    import native fn _symbolDefault(handle: Pointer, name: Pointer): Pointer from "c" as "dlsym";
+    @cfg(os == "macos") {
+        fn _defaultHandle(): Pointer => unsafe fromAddress(18446744073709551614);
+    } else {
+        fn _defaultHandle(): Pointer => nullPointer();
+    }
+    struct _Vec { base: Pointer; len: u64; }
+    import native fn _settingsDefault(function: Pointer, version: int, settings: Pointer): void from "pointer";
+    import native fn _clientNew(function: Pointer, out: Pointer, callbacksVersion: int, callbacks: Pointer, settingsVersion: int, settings: Pointer, memory: Pointer, userData: Pointer): int from "pointer";
+    import native fn _connDelete(function: Pointer, conn: Pointer): void from "pointer";
+    import native fn _bindControl(function: Pointer, conn: Pointer, streamId: i64): int from "pointer";
+    import native fn _bindQpack(function: Pointer, conn: Pointer, encoderId: i64, decoderId: i64): int from "pointer";
+    import native fn _submitRequest(function: Pointer, conn: Pointer, streamId: i64, headers: Pointer, count: u64, reader: Pointer, streamUser: Pointer): int from "pointer";
+    import native fn _writev(function: Pointer, conn: Pointer, streamId: Pointer, fin: Pointer, vectors: Pointer, count: u64): i64 from "pointer";
+    import native fn _addWriteOffset(function: Pointer, conn: Pointer, streamId: i64, length: u64): int from "pointer";
+    import native fn _readStream(function: Pointer, conn: Pointer, streamId: i64, data: Pointer, length: u64, fin: int, timestamp: u64): i64 from "pointer";
+    import native fn _closeStream(function: Pointer, conn: Pointer, flags: u32, streamId: i64, rxCode: u64, txCode: u64): int from "pointer";
+    import native fn _shutdownRead(function: Pointer, conn: Pointer, streamId: i64): int from "pointer";
+    import native fn _rcbufBuf(function: Pointer, buffer: Pointer): _Vec from "pointer";
+    import native fn _strerror(function: Pointer, code: int): Pointer from "pointer";
+
+    const _CALLBACKS_SIZE: u64 = u64(160);
+    const _SETTINGS_SIZE: u64 = u64(72);
+    const _NV_SIZE: u64 = u64(40);
+    const _VEC_SIZE: u64 = u64(16);
+    const _READER_SIZE: u64 = u64(8);
+    const _STATE_SIZE: u64 = u64(160);
+    const _EVENT_HEADER: u64 = u64(48);
+    const _BODY_HEADER: u64 = u64(48);
+    const _MAX_EVENTS: u64 = u64(4096);
+    const _MAX_EVENT_BYTES: u64 = u64(4194304);
+    const _CALLBACKS_VERSION: int = 4;
+    const _SETTINGS_VERSION: int = 4;
+    const _DATA_FLAG_EOF: u32 = u32(1);
+
+    const _S_HEAD: u64 = u64(0);
+    const _S_TAIL: u64 = u64(8);
+    const _S_COUNT: u64 = u64(16);
+    const _S_BYTES: u64 = u64(24);
+    const _S_BUDGET: u64 = u64(32);
+    const _S_FAILED: u64 = u64(40);
+    const _S_CONN: u64 = u64(48);
+    const _S_SECTION: u64 = u64(56);
+    const _S_BODY_HEAD: u64 = u64(64);
+    const _S_BODY_TAIL: u64 = u64(72);
+    const _S_RESET_ID: u64 = u64(80);
+    const _S_RESET_CODE: u64 = u64(88);
+    const _S_RCBUF: u64 = u64(128);
+
+    const _E_HEADER: u64 = u64(1);
+    const _E_HEADERS_END: u64 = u64(2);
+    const _E_DATA: u64 = u64(3);
+    const _E_CLOSE: u64 = u64(4);
+    const _E_END_STREAM: u64 = u64(5);
+
+    export struct H3ProviderInfo {
+        available: bool;
+        nghttp3Version: string;
+        reason: string;
+    }
+
+    export enum H3Event {
+        Header(H3Header),
+        HeadersEnd(bool),
+        Data(u8[]),
+        Trailer(H3Header),
+        TrailersEnd,
+        Complete,
+        Reset(u64)
+    }
+
+    struct _State {
+        api: QuicNativeApi;
+        quic: QuicConnection;
+        nativeState: u64;
+        connection: u64;
+        controlId: int;
+        encoderId: int;
+        decoderId: int;
+        limits: H3Limits;
+        active: bool;
+        activeId: int;
+        phase: H3RequestPhase;
+        response: H3Response;
+        responseHeaders: H3Header[];
+        responseTrailers: H3Header[];
+        responseBody: u8[];
+        headerBytes: int;
+        trailerBytes: int;
+        deadline: u64;
+        failure: H3Error | null;
+        closed: bool;
+    }
+
+    export struct H3Client {
+        private owner: Shared<_State>;
+    }
+    export struct H3Exchange {
+        private owner: Shared<_State>;
+        private id: int;
+    }
+
+    fn _mapQuic(error: &QuicError): H3Error => H3Error.Protocol(quicErrorText(error));
+
+    fn _callback(name: &string): Result<u64, string> {
+        const encoded = utf8(name)?;
+        const address = encoded.address();
+        const value = unsafe _symbolDefault(_defaultHandle(), unsafe fromAddress(address));
+        unsafe free(unsafe fromAddress(address));
+        if value.isNull() {
+            return Err("HTTP/3 callback must be published by the native linker: " + name);
+        }
+        return Ok(value.address());
+    }
+
+    // ---- native event queue ------------------------------------------------
+
+    fn _enqueue(state: Pointer, kind: u64, streamId: i64, flags: u64, nameLength: u64, data: Pointer, length: u64): int {
+        if state.isNull() || length > u64(1048576) || nameLength > length {
+            return -902;
+        }
+        const used = unsafe loadU64(unsafe offset(&state, i64(_S_BYTES)));
+        const count = unsafe loadU64(unsafe offset(&state, i64(_S_COUNT)));
+        const budget = unsafe loadU64(unsafe offset(&state, i64(_S_BUDGET)));
+        const total = _EVENT_HEADER + length;
+        if unsafe loadU64(unsafe offset(&state, i64(_S_FAILED))) != 0 || count >= _MAX_EVENTS || used > budget || total > budget - used {
+            unsafe storeU64(unsafe offset(&state, i64(_S_FAILED)), u64(1));
+            return -902;
+        }
+        const node = unsafe allocate(total);
+        unsafe fill(clone(node), u8(0), total);
+        unsafe storeU64(node, u64(0));
+        unsafe storeU64(unsafe offset(&node, 8), kind);
+        unsafe storeU64(unsafe offset(&node, 16), u64(streamId));
+        unsafe storeU64(unsafe offset(&node, 24), flags);
+        unsafe storeU64(unsafe offset(&node, 32), length);
+        unsafe storeU64(unsafe offset(&node, 40), nameLength);
+        if length > 0 {
+            unsafe copy(unsafe offset(&node, i64(_EVENT_HEADER)), data, length);
+        }
+        const tail = unsafe loadU64(unsafe offset(&state, i64(_S_TAIL)));
+        if tail != 0 {
+            const tailPointer = unsafe fromAddress(tail);
+            unsafe storeU64(unsafe offset(&tailPointer, 0), node.address());
+        } else {
+            unsafe storeU64(unsafe offset(&state, i64(_S_HEAD)), node.address());
+        }
+        unsafe storeU64(unsafe offset(&state, i64(_S_TAIL)), node.address());
+        unsafe storeU64(unsafe offset(&state, i64(_S_COUNT)), count + 1);
+        unsafe storeU64(unsafe offset(&state, i64(_S_BYTES)), used + total);
+        return 0;
+    }
+
+    fn _bodyFree(state: Pointer, streamId: i64) {
+        let node = unsafe loadU64(unsafe offset(&state, i64(_S_BODY_HEAD)));
+        let previous: u64 = 0;
+        while node != 0 {
+            const address = unsafe fromAddress(node);
+            const next = unsafe loadU64(address);
+            const id = i64(unsafe loadU64(unsafe offset(&address, 8)));
+            if id == streamId {
+                if previous == 0 {
+                    unsafe storeU64(unsafe offset(&state, i64(_S_BODY_HEAD)), next);
+                } else {
+                    const previousPointer = unsafe fromAddress(previous);
+                    unsafe storeU64(unsafe offset(&previousPointer, 0), next);
+                }
+                if next == 0 {
+                    unsafe storeU64(unsafe offset(&state, i64(_S_BODY_TAIL)), previous);
+                }
+                const data = unsafe loadU64(unsafe offset(&address, 16));
+                if data != 0 {
+                    unsafe release(unsafe fromAddress(data));
+                }
+                const reader = unsafe loadU64(unsafe offset(&address, 48));
+                if reader != 0 {
+                    unsafe release(unsafe fromAddress(reader));
+                }
+                unsafe release(unsafe fromAddress(node));
+            } else {
+                previous = node;
+            }
+            node = next;
+        }
+    }
+
+    // ---- nghttp3 callbacks -------------------------------------------------
+
+    export native unsafe fn vh3_begin_headers(conn: Pointer, streamId: i64, user: Pointer, streamUser: Pointer): int {
+        if !user.isNull() {
+            unsafe storeU64(unsafe offset(&user, i64(_S_SECTION)), u64(1));
+        }
+        return 0;
+    }
+
+    export native unsafe fn vh3_begin_trailers(conn: Pointer, streamId: i64, user: Pointer, streamUser: Pointer): int {
+        if !user.isNull() {
+            unsafe storeU64(unsafe offset(&user, i64(_S_SECTION)), u64(2));
+        }
+        return 0;
+    }
+
+    export native unsafe fn vh3_recv_header(conn: Pointer, streamId: i64, token: i32, name: Pointer, value: Pointer, flags: u8, user: Pointer, streamUser: Pointer): int {
+        if user.isNull() || name.isNull() || value.isNull() {
+            return -902;
+        }
+        const functionAddress = unsafe loadU64(unsafe offset(&user, i64(_S_RCBUF)));
+        if functionAddress == 0 {
+            return -902;
+        }
+        const nameBuffer = unsafe _rcbufBuf(unsafe fromAddress(functionAddress), clone(name));
+        const valueBuffer = unsafe _rcbufBuf(unsafe fromAddress(functionAddress), clone(value));
+        if nameBuffer.len > u64(65536) || valueBuffer.len > u64(1048576) {
+            return -902;
+        }
+        const total = nameBuffer.len + valueBuffer.len;
+        const packed = unsafe allocate(total);
+        if nameBuffer.len > 0 {
+            unsafe copy(clone(packed), nameBuffer.base, nameBuffer.len);
+        }
+        if valueBuffer.len > 0 {
+            unsafe copy(unsafe offset(&packed, i64(nameBuffer.len)), valueBuffer.base, valueBuffer.len);
+        }
+        const rc = _enqueue(clone(user), _E_HEADER, streamId, u64(0), nameBuffer.len, clone(packed), total);
+        unsafe release(packed);
+        return rc;
+    }
+
+    export native unsafe fn vh3_recv_data(conn: Pointer, streamId: i64, data: Pointer, length: u64, user: Pointer, streamUser: Pointer): int {
+        if user.isNull() {
+            return -902;
+        }
+        return _enqueue(clone(user), _E_DATA, streamId, u64(0), u64(0), data, length);
+    }
+
+    export native unsafe fn vh3_end_headers(conn: Pointer, streamId: i64, fin: int, user: Pointer, streamUser: Pointer): int {
+        if user.isNull() {
+            return -902;
+        }
+        const section = unsafe loadU64(unsafe offset(&user, i64(_S_SECTION)));
+        let flags = section;
+        if fin != 0 {
+            flags = flags | u64(4);
+        }
+        return _enqueue(clone(user), _E_HEADERS_END, streamId, flags, u64(0), nullPointer(), u64(0));
+    }
+
+    export native unsafe fn vh3_end_stream(conn: Pointer, streamId: i64, user: Pointer, streamUser: Pointer): int {
+        if user.isNull() {
+            return -902;
+        }
+        return _enqueue(clone(user), _E_END_STREAM, streamId, u64(0), u64(0), nullPointer(), u64(0));
+    }
+
+    export native unsafe fn vh3_stream_close(conn: Pointer, flags: u32, streamId: i64, rxCode: u64, txCode: u64, user: Pointer, streamUser: Pointer): int {
+        if user.isNull() {
+            return -902;
+        }
+        _bodyFree(clone(user), streamId);
+        return _enqueue(clone(user), _E_CLOSE, streamId, rxCode, u64(0), nullPointer(), u64(0));
+    }
+
+    export native unsafe fn vh3_acked_stream_data(conn: Pointer, streamId: i64, length: u64, user: Pointer, streamUser: Pointer): int {
+        if user.isNull() {
+            return -902;
+        }
+        let node = unsafe loadU64(unsafe offset(&user, i64(_S_BODY_HEAD)));
+        while node != 0 {
+            const address = unsafe fromAddress(node);
+            const id = i64(unsafe loadU64(unsafe offset(&address, 8)));
+            if id == streamId {
+                const total = unsafe loadU64(unsafe offset(&address, 24));
+                const acked = unsafe loadU64(unsafe offset(&address, 40));
+                const next = acked + length;
+                unsafe storeU64(unsafe offset(&address, 40), next);
+                if next >= total {
+                    // Stream close frees the body; this callback only keeps
+                    // the accounting so a duplicate ACK cannot underflow.
+                }
+            }
+            node = unsafe loadU64(address);
+        }
+        return 0;
+    }
+
+    export native unsafe fn vh3_stop_sending(conn: Pointer, streamId: i64, appErrorCode: u64, user: Pointer, streamUser: Pointer): int {
+        if user.isNull() {
+            return -902;
+        }
+        unsafe storeU64(unsafe offset(&user, i64(_S_RESET_ID)), u64(streamId));
+        unsafe storeU64(unsafe offset(&user, i64(_S_RESET_CODE)), appErrorCode);
+        return 0;
+    }
+
+    export native unsafe fn vh3_reset_stream(conn: Pointer, streamId: i64, appErrorCode: u64, user: Pointer, streamUser: Pointer): int {
+        if user.isNull() {
+            return -902;
+        }
+        unsafe storeU64(unsafe offset(&user, i64(_S_RESET_ID)), u64(streamId));
+        unsafe storeU64(unsafe offset(&user, i64(_S_RESET_CODE)), appErrorCode);
+        return 0;
+    }
+
+    export native unsafe fn vh3_deferred_consume(conn: Pointer, streamId: i64, consumed: u64, user: Pointer, streamUser: Pointer): int => 0;
+    export native unsafe fn vh3_shutdown(conn: Pointer, id: i64, user: Pointer): int => 0;
+    export native unsafe fn vh3_recv_settings(conn: Pointer, settings: Pointer, user: Pointer): int => 0;
+    export native unsafe fn vh3_recv_settings2(conn: Pointer, settings: Pointer, user: Pointer): int => 0;
+    export native unsafe fn vh3_recv_origin(conn: Pointer, origin: Pointer, user: Pointer): int => 0;
+    export native unsafe fn vh3_end_origin(conn: Pointer, user: Pointer): int => 0;
+
+    export native unsafe fn vh3_read_data(conn: Pointer, streamId: i64, vectors: Pointer, count: u64, flags: Pointer, user: Pointer, streamUser: Pointer): i64 {
+        if streamUser.isNull() || count == 0 {
+            unsafe storeU32(clone(flags), _DATA_FLAG_EOF);
+            return 0;
+        }
+        const body = streamUser;
+        const base = unsafe loadU64(unsafe offset(&body, 16));
+        const total = unsafe loadU64(unsafe offset(&body, 24));
+        const at = unsafe loadU64(unsafe offset(&body, 32));
+        if base == 0 || at >= total {
+            unsafe storeU32(clone(flags), _DATA_FLAG_EOF);
+            return 0;
+        }
+        unsafe storeU64(vectors, base + at);
+        unsafe storeU64(unsafe offset(&vectors, 8), total - at);
+        unsafe storeU64(unsafe offset(&body, 32), total);
+        unsafe storeU32(clone(flags), _DATA_FLAG_EOF);
+        return 1;
+    }
+
+    fn _bodyNew(state: Pointer, streamId: i64, data: &u8[]): Result<u64, string> {
+        const body = unsafe allocate(_BODY_HEADER);
+        unsafe fill(clone(body), u8(0), _BODY_HEADER);
+        const reader = unsafe allocate(_READER_SIZE);
+        unsafe fill(clone(reader), u8(0), _READER_SIZE);
+        const readData = _callback("vh3_read_data")?;
+        unsafe storeU64(reader, readData);
+        let payload: u64 = 0;
+        if data.length > 0 {
+            const buffer = unsafe allocate(u64(data.length));
+            let index = 0;
+            while index < data.length {
+                unsafe storeU8(unsafe offset(&buffer, i64(index)), data[index]);
+                index += 1;
+            }
+            payload = buffer.address();
+        }
+        unsafe storeU64(body, u64(0));
+        unsafe storeU64(unsafe offset(&body, 8), u64(streamId));
+        unsafe storeU64(unsafe offset(&body, 16), payload);
+        unsafe storeU64(unsafe offset(&body, 24), u64(data.length));
+        unsafe storeU64(unsafe offset(&body, 32), u64(0));
+        unsafe storeU64(unsafe offset(&body, 40), u64(0));
+        unsafe storeU64(unsafe offset(&body, 48), reader.address());
+        const tail = unsafe loadU64(unsafe offset(&state, i64(_S_BODY_TAIL)));
+        if tail != 0 {
+            const tailPointer = unsafe fromAddress(tail);
+            unsafe storeU64(unsafe offset(&tailPointer, 0), body.address());
+        } else {
+            unsafe storeU64(unsafe offset(&state, i64(_S_BODY_HEAD)), body.address());
+        }
+        unsafe storeU64(unsafe offset(&state, i64(_S_BODY_TAIL)), body.address());
+        return Ok(body.address());
+    }
+
+    fn _callbacks(): Result<u64, string> {
+        const callbacks = unsafe allocate(_CALLBACKS_SIZE);
+        unsafe fill(clone(callbacks), u8(0), _CALLBACKS_SIZE);
+        unsafe storeU64(unsafe offset(&callbacks, 0), _callback("vh3_acked_stream_data")?);
+        unsafe storeU64(unsafe offset(&callbacks, 16), _callback("vh3_recv_data")?);
+        unsafe storeU64(unsafe offset(&callbacks, 24), _callback("vh3_deferred_consume")?);
+        unsafe storeU64(unsafe offset(&callbacks, 32), _callback("vh3_begin_headers")?);
+        unsafe storeU64(unsafe offset(&callbacks, 40), _callback("vh3_recv_header")?);
+        unsafe storeU64(unsafe offset(&callbacks, 48), _callback("vh3_end_headers")?);
+        unsafe storeU64(unsafe offset(&callbacks, 56), _callback("vh3_begin_trailers")?);
+        unsafe storeU64(unsafe offset(&callbacks, 64), _callback("vh3_recv_header")?);
+        unsafe storeU64(unsafe offset(&callbacks, 72), _callback("vh3_end_headers")?);
+        unsafe storeU64(unsafe offset(&callbacks, 80), _callback("vh3_stop_sending")?);
+        unsafe storeU64(unsafe offset(&callbacks, 88), _callback("vh3_end_stream")?);
+        unsafe storeU64(unsafe offset(&callbacks, 96), _callback("vh3_reset_stream")?);
+        unsafe storeU64(unsafe offset(&callbacks, 104), _callback("vh3_shutdown")?);
+        unsafe storeU64(unsafe offset(&callbacks, 112), _callback("vh3_recv_settings")?);
+        unsafe storeU64(unsafe offset(&callbacks, 120), _callback("vh3_recv_origin")?);
+        unsafe storeU64(unsafe offset(&callbacks, 128), _callback("vh3_end_origin")?);
+        unsafe storeU64(unsafe offset(&callbacks, 144), _callback("vh3_recv_settings2")?);
+        unsafe storeU64(unsafe offset(&callbacks, 152), _callback("vh3_stream_close")?);
+        return Ok(callbacks.address());
+    }
+
+    fn _destroy(owner: &Shared<_State>): bool {
+        const retired = write(owner, (state: &mut _State): _State | null => {
+            if state.closed {
+                return null;
+            }
+            const old = clone<_State>(state);
+            state.closed = true;
+            state.active = false;
+            state.nativeState = 0;
+            return old;
+        });
+        match retired {
+            value: _State => {
+                if value.connection != 0 {
+                    unsafe _connDelete(unsafe fromAddress(value.api.http3ConnDel), unsafe fromAddress(value.connection));
+                }
+                if value.nativeState != 0 {
+                    const native = unsafe fromAddress(value.nativeState);
+                    let node = unsafe loadU64(unsafe offset(&native, i64(_S_HEAD)));
+                    while node != 0 {
+                        const next = unsafe loadU64(unsafe fromAddress(node));
+                        unsafe release(unsafe fromAddress(node));
+                        node = next;
+                    }
+                    node = unsafe loadU64(unsafe offset(&native, i64(_S_BODY_HEAD)));
+                    while node != 0 {
+                        const next = unsafe loadU64(unsafe fromAddress(node));
+                        const body = unsafe fromAddress(node);
+                        const data = unsafe loadU64(unsafe offset(&body, 16));
+                        if data != 0 {
+                            unsafe release(unsafe fromAddress(data));
+                        }
+                        const reader = unsafe loadU64(unsafe offset(&body, 48));
+                        if reader != 0 {
+                            unsafe release(unsafe fromAddress(reader));
+                        }
+                        unsafe release(unsafe fromAddress(node));
+                        node = next;
+                    }
+                    unsafe release(unsafe fromAddress(value.nativeState));
+                }
+                let api = clone(value.api);
+                closeQuicNativeApi(api);
+                return true;
+            },
+            null => { return false; }
+        }
+    }
+
+    export fn h3Probe(): H3ProviderInfo {
+        const info = quicProbe();
+        if info.available && info.http3 {
+            return new H3ProviderInfo { available: true, nghttp3Version: clone(info.http3Version), reason: "" };
+        }
+        let reason = "nghttp3 is unavailable";
+        if info.available && !info.http3 {
+            reason = "nghttp3 is unavailable in the QUIC provider set";
+        } else if !info.available {
+            reason = clone(info.reason);
+        }
+        return new H3ProviderInfo { available: false, nghttp3Version: "", reason: reason };
+    }
+
+    fn _init(connection: &QuicConnection, limits: &H3Limits): Result<H3Client, H3Error> {
+        match validateH3Limits(limits) {
+            Ok(_) => {}, Err(error) => { return Err(error); }
+        }
+        if connection.state() != QuicState.Established {
+            return Err(H3Error.State("HTTP/3 client requires an established QUIC connection"));
+        }
+        const api = match openQuicNativeApi() {
+            Ok(value) => value, Err(reason) => { return Err(H3Error.Unavailable(reason)); }
+        };
+        let apiValue = api;
+        if apiValue.http3Handle == 0 {
+            closeQuicNativeApi(apiValue);
+            return Err(H3Error.Unavailable("nghttp3 is unavailable"));
+        }
+        const control = match connection.openUni() {
+            Ok(value) => value, Err(error) => { closeQuicNativeApi(apiValue); return Err(_mapQuic(&error)); }
+        };
+        const encoder = match connection.openUni() {
+            Ok(value) => value, Err(error) => { closeQuicNativeApi(apiValue); return Err(_mapQuic(&error)); }
+        };
+        const decoder = match connection.openUni() {
+            Ok(value) => value, Err(error) => { closeQuicNativeApi(apiValue); return Err(_mapQuic(&error)); }
+        };
+        const nativeState = unsafe allocate(_STATE_SIZE);
+        unsafe fill(clone(nativeState), u8(0), _STATE_SIZE);
+        unsafe storeU64(unsafe offset(&nativeState, i64(_S_BUDGET)), _MAX_EVENT_BYTES);
+        const callbacks = match _callbacks() {
+            Ok(value) => value, Err(reason) => {
+                unsafe release(clone(nativeState));
+                closeQuicNativeApi(apiValue);
+                return Err(H3Error.Unavailable(reason));
+            }
+        };
+        const settings = unsafe allocate(_SETTINGS_SIZE);
+        unsafe _settingsDefault(unsafe fromAddress(apiValue.http3SettingsDefault), _SETTINGS_VERSION, clone(settings));
+        unsafe storeU64(settings, u64(limits.maxHeaderBytes));
+        // No dynamic QPACK table: bounded memory and no cross-stream hazard.
+        unsafe storeU64(unsafe offset(&settings, 8), u64(0));
+        unsafe storeU64(unsafe offset(&settings, 16), u64(0));
+        unsafe storeU64(unsafe offset(&settings, 24), u64(0));
+        const out = unsafe allocate(u64(8));
+        unsafe storeU64(clone(out), u64(0));
+        const created = unsafe _clientNew(unsafe fromAddress(apiValue.http3ClientNew), clone(out), _CALLBACKS_VERSION, unsafe fromAddress(callbacks), _SETTINGS_VERSION, clone(settings), nullPointer(), clone(nativeState));
+        unsafe release(clone(settings));
+        unsafe release(unsafe fromAddress(callbacks));
+        if created != 0 {
+            unsafe release(clone(out));
+            unsafe release(clone(nativeState));
+            closeQuicNativeApi(apiValue);
+            return Err(H3Error.Protocol("nghttp3 client creation failed"));
+        }
+        const conn = unsafe loadU64(clone(out));
+        unsafe release(clone(out));
+        unsafe storeU64(unsafe offset(&nativeState, i64(_S_CONN)), conn);
+        unsafe storeU64(unsafe offset(&nativeState, i64(_S_RCBUF)), apiValue.http3RcbufBuf);
+        if unsafe _bindControl(unsafe fromAddress(apiValue.http3BindControl), unsafe fromAddress(conn), i64(control.id())) != 0 {
+            unsafe _connDelete(unsafe fromAddress(apiValue.http3ConnDel), unsafe fromAddress(conn));
+            unsafe release(clone(nativeState));
+            closeQuicNativeApi(apiValue);
+            return Err(H3Error.Protocol("cannot bind the HTTP/3 control stream"));
+        }
+        if unsafe _bindQpack(unsafe fromAddress(apiValue.http3BindQpack), unsafe fromAddress(conn), i64(encoder.id()), i64(decoder.id())) != 0 {
+            unsafe _connDelete(unsafe fromAddress(apiValue.http3ConnDel), unsafe fromAddress(conn));
+            unsafe release(clone(nativeState));
+            closeQuicNativeApi(apiValue);
+            return Err(H3Error.Protocol("cannot bind HTTP/3 QPACK streams"));
+        }
+        return Ok(new H3Client { owner: share(new _State {
+            api: apiValue, quic: clone(connection), nativeState: nativeState.address(), connection: conn,
+            controlId: control.id(), encoderId: encoder.id(), decoderId: decoder.id(), limits: clone(limits),
+            active: false, activeId: -1, phase: H3RequestPhase.Idle,
+            response: new H3Response { status: 0, headers: [], body: [], trailers: [] },
+            responseHeaders: [], responseTrailers: [], responseBody: [], headerBytes: 0, trailerBytes: 0,
+            deadline: u64(0), failure: null, closed: false
+        }) });
+    }
+
+    export fn newH3Client(connection: &QuicConnection, limits: &H3Limits): Result<H3Client, H3Error> => _init(connection, limits);
+    export fn H3Client.connection(self: &Self): QuicConnection => read(self.owner, state => clone(state.quic));
+    export fn H3Client.phase(self: &Self): H3RequestPhase => read(self.owner, state => state.phase);
+    export fn H3Client.response(self: &Self): H3Response => read(self.owner, state => {
+        const headers = clone(state.responseHeaders);
+        const body = clone(state.responseBody);
+        const trailers = clone(state.responseTrailers);
+        return new H3Response { status: state.response.status, headers: headers, body: body, trailers: trailers };
+    });
+    export fn H3Client.close(self: &Self): bool => _destroy(self.owner);
+
+    fn _nvPut(array: Pointer, index: int, name: Pointer, nameLength: u64, value: Pointer, valueLength: u64) {
+        const at = unsafe offset(&array, i64(index * 40));
+        unsafe storeU64(at, name.address());
+        unsafe storeU64(unsafe offset(&at, 8), value.address());
+        unsafe storeU64(unsafe offset(&at, 16), nameLength);
+        unsafe storeU64(unsafe offset(&at, 24), valueLength);
+        unsafe storeU8(unsafe offset(&at, 32), u8(0));
+    }
+
+    fn _requestNv(request: &H3Request): Result<u64, string> {
+        const count = 4 + request.headers.length;
+        if count > 260 {
+            return Err("HTTP/3 header count exceeds 260");
+        }
+        const array = unsafe allocate(u64(count * 40));
+        const pmethod = utf8(":method")?;
+        const pscheme = utf8(":scheme")?;
+        const pauthority = utf8(":authority")?;
+        const ppath = utf8(":path")?;
+        const method = utf8(&request.method)?;
+        const scheme = utf8(&request.url.scheme)?;
+        const authority = utf8(&request.url.authority)?;
+        const path = utf8(&request.url.path)?;
+        _nvPut(clone(array), 0, pmethod, 7, method, u64(request.method.length));
+        _nvPut(clone(array), 1, pscheme, 7, scheme, u64(request.url.scheme.length));
+        _nvPut(clone(array), 2, pauthority, 10, authority, u64(request.url.authority.length));
+        _nvPut(clone(array), 3, ppath, 5, path, u64(request.url.path.length));
+        let index = 0;
+        while index < request.headers.length {
+            const name = utf8(&request.headers[index].name)?;
+            const value = utf8(&request.headers[index].value)?;
+            _nvPut(clone(array), 4 + index, name, u64(request.headers[index].name.length), value, u64(request.headers[index].value.length));
+            index += 1;
+        }
+        return Ok(array.address());
+    }
+
+    fn _nvFree(array: u64, request: &H3Request) {
+        if array == 0 {
+            return;
+        }
+        const address = unsafe fromAddress(array);
+        let index = 0;
+        while index < 4 + request.headers.length {
+            const entry = unsafe offset(&address, i64(index * 40));
+            const name = unsafe loadU64(entry);
+            const value = unsafe loadU64(unsafe offset(&entry, 8));
+            if name != 0 {
+                unsafe release(unsafe fromAddress(name));
+            }
+            if value != 0 && value != name {
+                unsafe release(unsafe fromAddress(value));
+            }
+            index += 1;
+        }
+        unsafe release(unsafe fromAddress(array));
+    }
+
+    fn _begin(client: &H3Client, request: &H3Request, timestamp: u64): Result<H3Exchange, H3Error> {
+        const limits = read(client.owner, state => clone(state.limits));
+        match validateH3Request(request, &limits) {
+            Ok(_) => {}, Err(error) => { return Err(error); }
+        }
+        if read(client.owner, state => state.closed) {
+            return Err(H3Error.State("HTTP/3 client is closed"));
+        }
+        if read(client.owner, state => state.active) {
+            return Err(H3Error.State("HTTP/3 client already has an active exchange"));
+        }
+        const quic = read(client.owner, state => clone(state.quic));
+        if quic.state() != QuicState.Established {
+            return Err(H3Error.State("HTTP/3 requires an established QUIC connection"));
+        }
+        const stream = match quic.openBidi() {
+            Ok(value) => value, Err(error) => { return Err(_mapQuic(&error)); }
+        };
+        const array = match _requestNv(request) {
+            Ok(value) => value, Err(reason) => { return Err(H3Error.InvalidRequest(reason)); }
+        };
+        const nativeAddress = read(client.owner, state => state.nativeState);
+        const native = unsafe fromAddress(nativeAddress);
+        const conn = unsafe loadU64(unsafe offset(&native, i64(_S_CONN)));
+        const api = read(client.owner, state => clone(state.api));
+        let streamUser = nullPointer();
+        let reader = nullPointer();
+        if request.body.length > 0 {
+            const body = match  _bodyNew(clone(native), i64(stream.id()), &request.body) {
+                Ok(value) => value, Err(reason) => {
+                    _nvFree(array, request);
+                    return Err(H3Error.Bounds(reason));
+                }
+            };
+            streamUser = unsafe fromAddress(body);
+            const readerPointer = unsafe loadU64(unsafe offset(&streamUser, 48));
+            reader = unsafe fromAddress(readerPointer);
+        }
+        const rc = unsafe _submitRequest(unsafe fromAddress(api.http3SubmitRequest), unsafe fromAddress(conn), i64(stream.id()), unsafe fromAddress(array), u64(4 + request.headers.length), clone(reader), clone(streamUser));
+        _nvFree(array, request);
+        if rc != 0 {
+            _bodyFree(native, i64(stream.id()));
+            return Err(H3Error.Protocol("nghttp3 rejected the request"));
+        }
+        write(client.owner, state => {
+            state.active = true;
+            state.activeId = stream.id();
+            state.phase = H3RequestPhase.HeadersQueued;
+            state.response = new H3Response { status: 0, headers: [], body: [], trailers: [] };
+            state.responseHeaders = [];
+            state.responseTrailers = [];
+            state.responseBody = [];
+            state.headerBytes = 0;
+            state.trailerBytes = 0;
+            state.deadline = timestamp + u64(limits.timeoutMs) * u64(1000000);
+            state.failure = null;
+        });
+        return Ok(new H3Exchange { owner: clone(client.owner), id: stream.id() });
+    }
+
+    export fn H3Client.begin(self: &Self, request: &H3Request, timestamp: u64): Result<H3Exchange, H3Error> => _begin(self, request, timestamp);
+
+    fn _finFlag(value: bool): int {
+        if value {
+            return 1;
+        }
+        return 0;
+    }
+
+    fn _processQuicEvent(client: &H3Client, event: QuicEvent, timestamp: u64): Result<bool, H3Error> {
+        const nativeAddress = read(client.owner, state => state.nativeState);
+        const native = unsafe fromAddress(nativeAddress);
+        const conn = unsafe loadU64(unsafe offset(&native, i64(_S_CONN)));
+        const api = read(client.owner, state => clone(state.api));
+        match &event {
+            QuicEvent.StreamData(data) => {
+                if data.bytes.length > 1048576 {
+                    return Err(H3Error.Bounds("HTTP/3 input chunk exceeds 1 MiB"));
+                }
+                const packet = packedBytes(&data.bytes);
+                const rc = unsafe _readStream(unsafe fromAddress(api.http3ReadStream), unsafe fromAddress(conn), i64(data.id), clone(packet), u64(data.bytes.length), _finFlag(data.fin), timestamp);
+                unsafe free(unsafe fromAddress(packet.address()));
+                if rc < 0 {
+                    return Err(H3Error.Protocol("nghttp3 could not consume stream data"));
+                }
+                return Ok(true);
+            },
+            QuicEvent.StreamClosed(closed) => {
+                const rc = unsafe _closeStream(unsafe fromAddress(api.http3CloseStream), unsafe fromAddress(conn), u32(0), i64(closed.id), closed.appErrorCode, u64(0));
+                if rc < 0 {
+                    return Err(H3Error.Protocol("nghttp3 could not close the stream"));
+                }
+                return Ok(true);
+            },
+            QuicEvent.StreamReset(reset) => {
+                const rc = unsafe _closeStream(unsafe fromAddress(api.http3CloseStream), unsafe fromAddress(conn), u32(0), i64(reset.id), reset.appErrorCode, u64(0));
+                if rc < 0 {
+                    return Err(H3Error.Protocol("nghttp3 could not close the reset stream"));
+                }
+                return Ok(true);
+            },
+            _ => { return Ok(false); }
+        }
+    }
+
+    fn _flush(client: &H3Client, timestamp: u64): Result<int, H3Error> {
+        const nativeAddress = read(client.owner, state => state.nativeState);
+        const native = unsafe fromAddress(nativeAddress);
+        const conn = unsafe loadU64(unsafe offset(&native, i64(_S_CONN)));
+        const api = read(client.owner, state => clone(state.api));
+        const quic = read(client.owner, state => clone(state.quic));
+        const vectors = unsafe allocate(u64(4) * _VEC_SIZE);
+        defer { unsafe release(clone(vectors)); }
+        let packets = 0;
+        let rounds = 0;
+        while rounds < 64 {
+            const streamOut = unsafe allocate(u64(8));
+            const finOut = unsafe allocate(u64(8));
+            unsafe storeU64(clone(streamOut), u64(0));
+            unsafe storeU32(clone(finOut), u32(0));
+            const count = unsafe _writev(unsafe fromAddress(api.http3WritevStream), unsafe fromAddress(conn), clone(streamOut), clone(finOut), clone(vectors), u64(4));
+            const streamId = unsafe loadU64(clone(streamOut));
+            const fin = unsafe loadU32(clone(finOut));
+            unsafe release(clone(streamOut));
+            unsafe release(clone(finOut));
+            if count < 0 {
+                break;
+            }
+            if count == 0 {
+                if fin != 0 && int(streamId) >= 0 {
+                    const empty: u8[] = [];
+                    match quic.writeStreamId(int(streamId), &empty, true) {
+                        Ok(_) => {}, Err(error) => { return Err(_mapQuic(&error)); }
+                    }
+                    if unsafe _addWriteOffset(unsafe fromAddress(api.http3AddWriteOffset), unsafe fromAddress(conn), i64(streamId), u64(0)) != 0 {
+                        return Err(H3Error.Protocol("nghttp3 rejected an empty write offset"));
+                    }
+                    packets += 1;
+                    rounds += 1;
+                    continue;
+                }
+                break;
+            }
+            let total = 0;
+            let index = 0;
+            while index < int(count) {
+                const vec = unsafe offset(&vectors, i64(index) * 16);
+                total += int(unsafe loadU64(unsafe offset(&vec, 8)));
+                index += 1;
+            }
+            if total > 1048576 {
+                return Err(H3Error.Bounds("HTTP/3 output batch exceeds 1 MiB"));
+            }
+            let bytes: u8[] = [];
+            bytes.reserve(total);
+            index = 0;
+            while index < int(count) {
+                const vec = unsafe offset(&vectors, i64(index) * 16);
+                const base = unsafe loadU64(vec);
+                const length = int(unsafe loadU64(unsafe offset(&vec, 8)));
+                const data = match unsafe readBytes(unsafe fromAddress(base), length) {
+                    Ok(value) => value, Err(reason) => { return Err(H3Error.Protocol(reason)); }
+                };
+                bytes.pushAll(&data);
+                index += 1;
+            }
+            const finished = fin != 0;
+            match quic.writeStreamId(int(streamId), &bytes, finished) {
+                Ok(_) => {}, Err(error) => { return Err(_mapQuic(&error)); }
+            }
+            if unsafe _addWriteOffset(unsafe fromAddress(api.http3AddWriteOffset), unsafe fromAddress(conn), i64(streamId), u64(total)) != 0 {
+                return Err(H3Error.Protocol("nghttp3 rejected a write offset"));
+            }
+            packets += 1;
+            rounds += 1;
+        }
+        return Ok(packets);
+    }
+
+    fn _pump(client: &H3Client, timestamp: u64): Result<int, H3Error> {
+        if read(client.owner, state => state.closed) {
+            return Err(H3Error.State("HTTP/3 client is closed"));
+        }
+        const deadline = read(client.owner, state => state.deadline);
+        const active = read(client.owner, state => state.active);
+        if active && deadline != 0 && timestamp > deadline {
+            write(client.owner, state => { state.failure = H3Error.Timeout; state.phase = H3RequestPhase.Failed; });
+            const quic = read(client.owner, state => clone(state.quic));
+            const ignored = quic.close();
+            return Err(H3Error.Timeout);
+        }
+        const quic = read(client.owner, state => clone(state.quic));
+        let events = 0;
+        let rounds = 0;
+        while rounds < 256 {
+            const event = match quic.nextEvent() {
+                Ok(value) => value, Err(error) => { return Err(_mapQuic(&error)); }
+            };
+            match event {
+                value: QuicEvent => { _processQuicEvent(client, value, timestamp)?; events += 1; },
+                null => { break; }
+            }
+            rounds += 1;
+        }
+        const nativeAddress = read(client.owner, state => state.nativeState);
+        const native = unsafe fromAddress(nativeAddress);
+        const resetId = unsafe loadU64(unsafe offset(&native, i64(_S_RESET_ID)));
+        if resetId != 0 {
+            const code = unsafe loadU64(unsafe offset(&native, i64(_S_RESET_CODE)));
+            unsafe storeU64(unsafe offset(&native, i64(_S_RESET_ID)), u64(0));
+            const ignored = quic.resetStreamId(int(resetId), code);
+        }
+        const flushed = _flush(client, timestamp)?;
+        return Ok(events + flushed);
+    }
+
+    export fn H3Client.pump(self: &Self, timestamp: u64): Result<int, H3Error> => _pump(self, timestamp);
+    export fn H3Exchange.streamId(self: &Self): int => self.id;
+
+    fn _status(value: &string): Result<int, string> {
+        if value.length < 3 || value.length > 3 {
+            return Err("HTTP/3 status must contain three digits");
+        }
+        let status = 0;
+        let index = 0;
+        while index < 3 {
+            const unit = codeUnitAt(value, index)?;
+            if unit < 48 || unit > 57 {
+                return Err("HTTP/3 status must be numeric");
+            }
+            status = status * 10 + unit - 48;
+            index += 1;
+        }
+        if status < 100 || status > 599 {
+            return Err("HTTP/3 status must be in 100..599");
+        }
+        return Ok(status);
+    }
+
+    export fn H3Exchange.nextEvent(self: &Self): Result<H3Event | null, H3Error> {
+        const nativeAddress = read(self.owner, state => state.nativeState);
+        if nativeAddress == 0 {
+            return Err(H3Error.State("HTTP/3 client is closed"));
+        }
+        const native = unsafe fromAddress(nativeAddress);
+        const head = unsafe loadU64(unsafe offset(&native, i64(_S_HEAD)));
+        if head == 0 {
+            return Ok(null);
+        }
+        const node = unsafe fromAddress(head);
+        const next = unsafe loadU64(node);
+        const kind = unsafe loadU64(unsafe offset(&node, 8));
+        const streamId = i64(unsafe loadU64(unsafe offset(&node, 16)));
+        const flags = unsafe loadU64(unsafe offset(&node, 24));
+        const length = unsafe loadU64(unsafe offset(&node, 32));
+        const nameLength = unsafe loadU64(unsafe offset(&node, 40));
+        let event: H3Event | null = null;
+        if streamId != i64(self.id) {
+            unsafe release(unsafe fromAddress(head));
+            return Err(H3Error.Protocol("HTTP/3 event belongs to a non-active stream"));
+        }
+        if kind == _E_HEADER {
+            if nameLength > length {
+                unsafe release(unsafe fromAddress(head));
+                return Err(H3Error.Protocol("invalid HTTP/3 header event"));
+            }
+            const nameBytes = match unsafe readBytes(unsafe offset(&node, i64(_EVENT_HEADER)), int(nameLength)) {
+                Ok(value) => value, Err(reason) => { unsafe release(unsafe fromAddress(head)); return Err(H3Error.Protocol(reason)); }
+            };
+            const valueBytes = match unsafe readBytes(unsafe offset(&node, i64(_EVENT_HEADER + nameLength)), int(length - nameLength)) {
+                Ok(value) => value, Err(reason) => { unsafe release(unsafe fromAddress(head)); return Err(H3Error.Protocol(reason)); }
+            };
+            const name = match fromUtf8(&nameBytes) { Ok(value) => value, Err(reason) => { unsafe release(unsafe fromAddress(head)); return Err(H3Error.Protocol(reason)); } };
+            const value = match fromUtf8(&valueBytes) { Ok(value) => value, Err(reason) => { unsafe release(unsafe fromAddress(head)); return Err(H3Error.Protocol(reason)); } };
+            const section = unsafe loadU64(unsafe offset(&native, i64(_S_SECTION)));
+            if name == ":status" {
+                match _status(&value) {
+                    Ok(code) => { write(self.owner, state => { state.response.status = code; }); },
+                    Err(reason) => { unsafe release(unsafe fromAddress(head)); return Err(H3Error.Protocol(reason)); }
+                }
+                event = H3Event.Header(new H3Header { name: ":status", value: value });
+            } else if section == 2 {
+                const limits = read(self.owner, state => clone(state.limits));
+                const accepted = write(self.owner, state => {
+                    state.trailerBytes += name.length + value.length;
+                    if state.responseTrailers.length >= limits.maxHeaders || state.trailerBytes > limits.maxTrailerBytes {
+                        return false;
+                    }
+                    state.responseTrailers.push(new H3Header { name: clone(name), value: clone(value) });
+                    return true;
+                });
+                if !accepted {
+                    unsafe release(unsafe fromAddress(head));
+                    return Err(H3Error.Bounds("HTTP/3 trailer section exceeds the configured bound"));
+                }
+                event = H3Event.Trailer(new H3Header { name: name, value: value });
+            } else {
+                const limits = read(self.owner, state => clone(state.limits));
+                const accepted = write(self.owner, state => {
+                    state.headerBytes += name.length + value.length;
+                    if state.responseHeaders.length >= limits.maxHeaders || state.headerBytes > limits.maxHeaderBytes {
+                        return false;
+                    }
+                    state.responseHeaders.push(new H3Header { name: clone(name), value: clone(value) });
+                    return true;
+                });
+                if !accepted {
+                    unsafe release(unsafe fromAddress(head));
+                    return Err(H3Error.Bounds("HTTP/3 header section exceeds the configured bound"));
+                }
+                event = H3Event.Header(new H3Header { name: name, value: value });
+            }
+        } else if kind == _E_HEADERS_END {
+            const section = flags & u64(3);
+            const fin = (flags & u64(4)) != 0;
+            if section == 2 {
+                write(self.owner, state => { state.phase = H3RequestPhase.Complete; state.active = false; });
+                event = H3Event.TrailersEnd;
+            } else {
+                write(self.owner, state => {
+                    if state.phase == H3RequestPhase.HeadersQueued || state.phase == H3RequestPhase.BodyQueued {
+                        state.phase = H3RequestPhase.HeadersReceived;
+                    }
+                    if fin {
+                        state.phase = H3RequestPhase.Complete;
+                        state.active = false;
+                    }
+                });
+                event = H3Event.HeadersEnd(fin);
+            }
+        } else if kind == _E_DATA {
+            const bytes = match unsafe readBytes(unsafe offset(&node, i64(_EVENT_HEADER)), int(length)) {
+                Ok(value) => value, Err(reason) => { unsafe release(unsafe fromAddress(head)); return Err(H3Error.Protocol(reason)); }
+            };
+            const limits = read(self.owner, state => clone(state.limits));
+            const accepted = write(self.owner, state => {
+                if state.responseBody.length + bytes.length > limits.maxBodyBytes {
+                    return false;
+                }
+                state.responseBody.pushAll(&bytes);
+                state.phase = H3RequestPhase.BodyReceived;
+                return true;
+            });
+            if !accepted {
+                unsafe release(unsafe fromAddress(head));
+                return Err(H3Error.Bounds("HTTP/3 response body exceeds the configured bound"));
+            }
+            event = H3Event.Data(bytes);
+        } else if kind == _E_END_STREAM {
+            write(self.owner, state => { state.phase = H3RequestPhase.Complete; state.active = false; });
+            event = H3Event.Complete;
+        } else if kind == _E_CLOSE {
+            const reset = flags != 0;
+            write(self.owner, state => {
+                if reset && state.phase != H3RequestPhase.Complete {
+                    state.phase = H3RequestPhase.Failed;
+                } else {
+                    state.phase = H3RequestPhase.Complete;
+                }
+                state.active = false;
+            });
+            if reset {
+                event = H3Event.Reset(flags);
+            } else {
+                event = H3Event.Complete;
+            }
+        } else {
+            unsafe release(unsafe fromAddress(head));
+            return Err(H3Error.Protocol("unknown HTTP/3 event kind"));
+        }
+        const count = unsafe loadU64(unsafe offset(&native, i64(_S_COUNT)));
+        const used = unsafe loadU64(unsafe offset(&native, i64(_S_BYTES)));
+        unsafe storeU64(unsafe offset(&native, i64(_S_HEAD)), next);
+        if next == 0 {
+            unsafe storeU64(unsafe offset(&native, i64(_S_TAIL)), u64(0));
+        }
+        unsafe storeU64(unsafe offset(&native, i64(_S_COUNT)), count - 1);
+        unsafe storeU64(unsafe offset(&native, i64(_S_BYTES)), used - (_EVENT_HEADER + length));
+        unsafe release(unsafe fromAddress(head));
+        return Ok(event);
+    }
+
+    export fn H3Exchange.response(self: &Self): H3Response {
+        return read(self.owner, state => {
+            const headers = clone(state.responseHeaders);
+            const body = clone(state.responseBody);
+            const trailers = clone(state.responseTrailers);
+            return new H3Response { status: state.response.status, headers: headers, body: body, trailers: trailers };
+        });
+    }
+
+    export fn H3Exchange.phase(self: &Self): H3RequestPhase => read(self.owner, state => state.phase);
+    export fn H3Exchange.failure(self: &Self): H3Error | null => read(self.owner, state => clone<H3Error | null>(state.failure));
+} else {
+    export struct H3ProviderInfo {
+        available: bool;
+        nghttp3Version: string;
+        reason: string;
+    }
+    export struct H3Client {
+        private unavailable: bool;
+    }
+    export struct H3Exchange {
+        private unavailable: bool;
+    }
+    export enum H3Event {
+        Header(H3Header),
+        HeadersEnd(bool),
+        Data(u8[]),
+        Trailer(H3Header),
+        TrailersEnd,
+        Complete,
+        Reset(u64)
+    }
+    export fn h3Probe(): H3ProviderInfo => new H3ProviderInfo { available: false, nghttp3Version: "", reason: "HTTP/3 native client is unavailable on this target" };
+    export fn newH3Client(connection: &QuicConnection, limits: &H3Limits): Result<H3Client, H3Error> => Err(H3Error.Unavailable("HTTP/3 native client is unavailable on this target"));
+    export fn H3Client.connection(self: &Self): QuicConnection => panic("HTTP/3 client is unavailable");
+    export fn H3Client.phase(self: &Self): H3RequestPhase => H3RequestPhase.Failed;
+    export fn H3Client.response(self: &Self): H3Response => new H3Response { status: 0, headers: [], body: [], trailers: [] };
+    export fn H3Client.close(self: &Self): bool => false;
+    export fn H3Client.begin(self: &Self, request: &H3Request, timestamp: u64): Result<H3Exchange, H3Error> => Err(H3Error.Unavailable("HTTP/3 native client is unavailable on this target"));
+    export fn H3Client.pump(self: &Self, timestamp: u64): Result<int, H3Error> => Err(H3Error.Unavailable("HTTP/3 native client is unavailable on this target"));
+    export fn H3Exchange.streamId(self: &Self): int => -1;
+    export fn H3Exchange.nextEvent(self: &Self): Result<H3Event | null, H3Error> => Err(H3Error.Unavailable("HTTP/3 native client is unavailable on this target"));
+    export fn H3Exchange.response(self: &Self): H3Response => new H3Response { status: 0, headers: [], body: [], trailers: [] };
+    export fn H3Exchange.phase(self: &Self): H3RequestPhase => H3RequestPhase.Failed;
+    export fn H3Exchange.failure(self: &Self): H3Error | null => H3Error.Unavailable("HTTP/3 native client is unavailable on this target");
+}

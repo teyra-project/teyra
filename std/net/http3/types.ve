@@ -1,0 +1,403 @@
+// Pure HTTP/3 request, response, limits and redirect policy.
+// The native client in `std/net/http3/nghttp3` keeps transport and QPACK state
+// private; every value crossing this boundary is bounded and protocol-neutral.
+import {codeUnitAt, slice, toString} from "std/text";
+import {clone} from "std/memory";
+
+export const H3_MAX_HEADERS: int = 256;
+export const H3_MAX_HEADER_BYTES: int = 131072;
+export const H3_MAX_BODY_BYTES: int = 1048576;
+export const H3_MAX_TRAILER_BYTES: int = 16384;
+export const H3_MAX_REDIRECTS: int = 8;
+export const H3_MAX_TIMEOUT_MS: int = 300000;
+
+export struct H3RemoteError {
+    status: u32;
+    message: string;
+}
+
+export enum H3Error {
+    Unavailable(string),
+    InvalidRequest(string),
+    InvalidResponse(string),
+    Bounds(string),
+    State(string),
+    Timeout,
+    TooManyRedirects,
+    Redirect(string),
+    Remote(H3RemoteError),
+    Protocol(string)
+}
+
+export struct H3Header {
+    name: string;
+    value: string;
+}
+
+export struct H3Url {
+    scheme: string;
+    authority: string;
+    path: string;
+}
+
+export struct H3Request {
+    method: string;
+    url: H3Url;
+    headers: H3Header[];
+    body: u8[];
+}
+
+export struct H3Response {
+    status: int;
+    headers: H3Header[];
+    body: u8[];
+    trailers: H3Header[];
+}
+
+export struct H3Limits {
+    maxHeaders: int = 64;
+    maxHeaderBytes: int = 65536;
+    maxBodyBytes: int = 1048576;
+    maxTrailerBytes: int = 16384;
+    followRedirects: bool = true;
+    maxRedirects: int = 5;
+    timeoutMs: int = 30000;
+}
+
+export enum H3RequestPhase {
+    Idle,
+    HeadersQueued,
+    BodyQueued,
+    HeadersReceived,
+    BodyReceived,
+    Complete,
+    Failed
+}
+
+export struct H3RedirectPlan {
+    url: H3Url;
+    method: string;
+    body: u8[];
+}
+
+fn _ascii(value: &string): Result<bool, string> {
+    let index = 0;
+    while index < value.length {
+        const unit = codeUnitAt(value, index)?;
+        if unit < 32 || unit > 126 {
+            return Ok(false);
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+
+fn _headerName(name: &string): Result<null, string> {
+    if name.length < 1 || name.length > 256 {
+        return Err("HTTP/3 header name must be 1..256 characters");
+    }
+    let index = 0;
+    while index < name.length {
+        const unit = codeUnitAt(name, index)?;
+        const lower = unit >= 97 && unit <= 122;
+        const digit = unit >= 48 && unit <= 57;
+        if !(lower || digit || unit == 45 || unit == 95 || unit == 46 || unit == 58) {
+            return Err("HTTP/3 header name must be lowercase ASCII token characters");
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+fn _headerValue(value: &string): Result<null, string> {
+    if value.length > 16384 {
+        return Err("HTTP/3 header value exceeds 16 KiB");
+    }
+    let index = 0;
+    while index < value.length {
+        const unit = codeUnitAt(value, index)?;
+        if unit == 0 || unit == 10 || unit == 13 {
+            return Err("HTTP/3 header value cannot contain NUL, CR or LF");
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+fn _forbidden(name: &string): bool {
+    return name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" || name == "upgrade" || name == "host";
+}
+
+fn _headerList(headers: &H3Header[], limit: int, bytesLimit: int, allowPseudo: bool): Result<null, H3Error> {
+    if headers.length > limit {
+        return Err(H3Error.Bounds("HTTP/3 header count exceeds the configured bound"));
+    }
+    let bytes = 0;
+    let index = 0;
+    while index < headers.length {
+        const header = &headers[index];
+        match _headerName(&header.name) {
+            Ok(_) => {}, Err(reason) => { return Err(H3Error.InvalidRequest(reason)); }
+        }
+        match _headerValue(&header.value) {
+            Ok(_) => {}, Err(reason) => { return Err(H3Error.InvalidRequest(reason)); }
+        }
+        if !allowPseudo && header.name.startsWith(":") {
+            return Err(H3Error.InvalidRequest("application headers cannot contain pseudo-headers"));
+        }
+        if _forbidden(&header.name) {
+            return Err(H3Error.InvalidRequest("HTTP/3 forbids connection-specific header " + clone(header.name)));
+        }
+        bytes += header.name.length + header.value.length;
+        if bytes > bytesLimit {
+            return Err(H3Error.Bounds("HTTP/3 header bytes exceed the configured bound"));
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+fn _authority(value: &string): Result<null, string> {
+    if value.length < 1 || value.length > 255 {
+        return Err("HTTP/3 authority must be 1..255 characters");
+    }
+    if !_ascii(value)? {
+        return Err("HTTP/3 authority must be ASCII");
+    }
+    return Ok(null);
+}
+
+fn _path(value: &string): Result<null, string> {
+    if value.length < 1 || value.length > 8192 || codeUnitAt(value, 0)? != 47 {
+        return Err("HTTP/3 path must begin with '/' and fit in 8192 characters");
+    }
+    if !_ascii(value)? {
+        return Err("HTTP/3 path must be ASCII");
+    }
+    return Ok(null);
+}
+
+export fn validateH3Url(url: &H3Url): Result<null, H3Error> {
+    if url.scheme != "https" && url.scheme != "http" {
+        return Err(H3Error.InvalidRequest("HTTP/3 URL scheme must be http or https"));
+    }
+    match _authority(&url.authority) {
+        Ok(_) => {}, Err(reason) => { return Err(H3Error.InvalidRequest(reason)); }
+    }
+    match _path(&url.path) {
+        Ok(_) => {}, Err(reason) => { return Err(H3Error.InvalidRequest(reason)); }
+    }
+    return Ok(null);
+}
+
+export fn validateH3Limits(limits: &H3Limits): Result<null, H3Error> {
+    if limits.maxHeaders < 1 || limits.maxHeaders > H3_MAX_HEADERS {
+        return Err(H3Error.Bounds("HTTP/3 header limit must be in 1..256"));
+    }
+    if limits.maxHeaderBytes < 1024 || limits.maxHeaderBytes > H3_MAX_HEADER_BYTES {
+        return Err(H3Error.Bounds("HTTP/3 header byte limit must be in 1024..131072"));
+    }
+    if limits.maxBodyBytes < 1 || limits.maxBodyBytes > H3_MAX_BODY_BYTES {
+        return Err(H3Error.Bounds("HTTP/3 body limit must be in 1..1048576"));
+    }
+    if limits.maxTrailerBytes < 0 || limits.maxTrailerBytes > H3_MAX_TRAILER_BYTES {
+        return Err(H3Error.Bounds("HTTP/3 trailer limit must be in 0..16384"));
+    }
+    if limits.maxRedirects < 0 || limits.maxRedirects > H3_MAX_REDIRECTS {
+        return Err(H3Error.Bounds("HTTP/3 redirect limit must be in 0..8"));
+    }
+    if limits.timeoutMs < 1 || limits.timeoutMs > H3_MAX_TIMEOUT_MS {
+        return Err(H3Error.Bounds("HTTP/3 timeout must be in 1..300000 milliseconds"));
+    }
+    return Ok(null);
+}
+
+export fn validateH3Request(request: &H3Request, limits: &H3Limits): Result<null, H3Error> {
+    validateH3Limits(limits)?;
+    if request.method != "GET" && request.method != "POST" {
+        return Err(H3Error.InvalidRequest("HTTP/3 client supports GET and POST only"));
+    }
+    validateH3Url(&request.url)?;
+    if request.body.length > limits.maxBodyBytes {
+        return Err(H3Error.Bounds("HTTP/3 request body exceeds the configured bound"));
+    }
+    if request.method == "GET" && request.body.length != 0 {
+        return Err(H3Error.InvalidRequest("HTTP/3 GET request cannot carry a body"));
+    }
+    _headerList(&request.headers, limits.maxHeaders, limits.maxHeaderBytes, false)?;
+    return Ok(null);
+}
+
+export fn validateH3Response(response: &H3Response, limits: &H3Limits): Result<null, H3Error> {
+    validateH3Limits(limits)?;
+    if response.status < 100 || response.status > 599 {
+        return Err(H3Error.InvalidResponse("HTTP/3 status must be in 100..599"));
+    }
+    if response.body.length > limits.maxBodyBytes {
+        return Err(H3Error.Bounds("HTTP/3 response body exceeds the configured bound"));
+    }
+    _headerList(&response.headers, limits.maxHeaders, limits.maxHeaderBytes, false)?;
+    _headerList(&response.trailers, limits.maxHeaders, limits.maxTrailerBytes, false)?;
+    return Ok(null);
+}
+
+fn _cloneUrl(url: &H3Url): H3Url => new H3Url {
+    scheme: clone(url.scheme), authority: clone(url.authority), path: clone(url.path)
+};
+
+struct _Authority { host: string; port: int; }
+fn _splitAuthority(url: &H3Url): Result<_Authority, string> {
+    let colon = -1;
+    let index = 0;
+    while index < url.authority.length {
+        if codeUnitAt(&url.authority, index)? == 58 {
+            colon = index;
+        }
+        index += 1;
+    }
+    if colon < 0 {
+        let port = 80;
+        if url.scheme == "https" { port = 443; }
+        return Ok(new _Authority { host: clone(url.authority), port: port });
+    }
+    const host = slice(&url.authority, 0, colon);
+    if host.length == 0 || colon + 1 >= url.authority.length {
+        return Err("HTTP/3 authority port is empty");
+    }
+    let port = 0;
+    let at = colon + 1;
+    while at < url.authority.length {
+        const unit = codeUnitAt(&url.authority, at)?;
+        if unit < 48 || unit > 57 {
+            return Err("HTTP/3 authority port is not numeric");
+        }
+        port = port * 10 + unit - 48;
+        if port > 65535 {
+            return Err("HTTP/3 authority port exceeds 65535");
+        }
+        at += 1;
+    }
+    return Ok(new _Authority { host: host, port: port });
+}
+
+
+fn _normalizeTarget(base: &H3Url, location: &string): Result<H3Url, string> {
+    if location.length < 1 || location.length > 8192 || !_ascii(location)? {
+        return Err("HTTP/3 redirect location is empty, too long or not ASCII");
+    }
+    let scheme = "";
+    let authority = "";
+    let path = "";
+    let rest = clone(location);
+    let at = 0;
+    if rest.startsWith("https://") {
+        scheme = "https";
+        at = 8;
+    } else if rest.startsWith("http://") {
+        scheme = "http";
+        at = 7;
+    } else if rest.startsWith("//") {
+        scheme = clone(base.scheme);
+        at = 2;
+    } else {
+        scheme = clone(base.scheme);
+        authority = clone(base.authority);
+        if rest.startsWith("/") {
+            path = rest;
+        } else {
+            const slash = base.path.lastIndexOf("/");
+            if slash >= 0 {
+                path = slice(&base.path, 0, slash + 1) + rest;
+            } else {
+                path = "/" + rest;
+            }
+        }
+    }
+    if at > 0 {
+        let slash = -1;
+        let index = at;
+        while index < rest.length {
+            if codeUnitAt(&rest, index)? == 47 {
+                slash = index;
+                break;
+            }
+            index += 1;
+        }
+        if slash < 0 {
+            authority = slice(&rest, at, rest.length);
+            path = "/";
+        } else {
+            authority = slice(&rest, at, slash);
+            path = slice(&rest, slash, rest.length);
+        }
+    }
+    const hash = path.indexOf("#", 0);
+    if hash >= 0 {
+        path = slice(&path, 0, hash);
+    }
+    if path.length == 0 {
+        path = "/";
+    }
+    const result = new H3Url { scheme: scheme, authority: authority, path: path };
+    match validateH3Url(&result) {
+        Ok(_) => {}, Err(error) => { return Err(h3ErrorText(&error)); }
+    }
+    return Ok(result);
+}
+
+/// Redirect policy: 301/302/303 switch to GET and drop the body; 307/308
+/// preserve the method and body. Only http/https targets are accepted, and an
+/// HTTPS origin never downgrades to cleartext.
+export fn planH3Redirect(request: &H3Request, status: int, location: &string, limits: &H3Limits, redirects: int): Result<H3RedirectPlan, H3Error> {
+    if !limits.followRedirects {
+        return Err(H3Error.Redirect("HTTP/3 redirects are disabled"));
+    }
+    if redirects >= limits.maxRedirects {
+        return Err(H3Error.TooManyRedirects);
+    }
+    if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 {
+        return Err(H3Error.Redirect("HTTP/3 status is not a redirect"));
+    }
+    const target = match _normalizeTarget(&request.url, location) {
+        Ok(value) => value, Err(reason) => { return Err(H3Error.Redirect(reason)); }
+    };
+    if request.url.scheme == "https" && target.scheme == "http" {
+        return Err(H3Error.Redirect("HTTP/3 redirect would downgrade HTTPS to cleartext"));
+    }
+    let method = clone(request.method);
+    let body = clone(request.body);
+    if status == 301 || status == 302 || status == 303 {
+        method = "GET";
+        body = [];
+    }
+    return Ok(new H3RedirectPlan { url: target, method: method, body: body });
+}
+
+fn _statusError(status: int, message: string): H3Error => H3Error.Remote(new H3RemoteError { status: u32(status), message: message });
+
+/// Classify a final response for the caller. Redirects are handled by
+/// `planH3Redirect`; this function only reports terminal outcomes.
+export fn classifyH3Response(response: &H3Response): Result<null, H3Error> {
+    if response.status >= 200 && response.status <= 299 {
+        return Ok(null);
+    }
+    if response.status >= 300 && response.status <= 399 {
+        return Err(H3Error.Redirect("HTTP/3 response is a redirect"));
+    }
+    return Err(_statusError(response.status, "HTTP/3 server returned status " + toString(response.status)));
+}
+
+export fn h3ErrorText(error: &H3Error): string {
+    match &error {
+        H3Error.Unavailable(reason) => { return "HTTP/3 unavailable: " + clone(reason); },
+        H3Error.InvalidRequest(reason) => { return "invalid HTTP/3 request: " + clone(reason); },
+        H3Error.InvalidResponse(reason) => { return "invalid HTTP/3 response: " + clone(reason); },
+        H3Error.Bounds(reason) => { return "HTTP/3 bound exceeded: " + clone(reason); },
+        H3Error.State(reason) => { return "invalid HTTP/3 state: " + clone(reason); },
+        H3Error.Timeout => { return "HTTP/3 request timed out"; },
+        H3Error.TooManyRedirects => { return "HTTP/3 redirect limit exceeded"; },
+        H3Error.Redirect(reason) => { return "HTTP/3 redirect rejected: " + clone(reason); },
+        H3Error.Remote(remote) => { return "HTTP/3 status " + toString(int(remote.status)) + ": " + clone(remote.message); },
+        H3Error.Protocol(reason) => { return "HTTP/3 protocol failure: " + clone(reason); }
+    }
+}

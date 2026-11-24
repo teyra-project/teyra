@@ -588,10 +588,10 @@ VArr *vr_arr_clone(const VArr *a) {
     ArrayWork work={0};VArr *b=vr_arr_clone_in(a,&work);vr_clone_finish(&work);return b;
 }
 void *vr_box_clone(const void *data,const VType *type) {
-    ArrayWork work={0}
+    ArrayWork work={0};void *copy=vr_box_clone_in(data,type,&work);vr_clone_finish(&work);return copy;
+}
 void *vr_box_clone_self(const void *data) {
     ArrayWork work={0};void *copy=vr_box_clone_self_in(data,&work);vr_clone_finish(&work);return copy;
-};void *copy=vr_box_clone_in(data,type,&work);vr_clone_finish(&work);return copy;
 }
 void vr_arr_drop_in(VArr *a,void *context) {
     if(!a)return;

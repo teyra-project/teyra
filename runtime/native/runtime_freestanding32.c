@@ -11,8 +11,14 @@
  * lengths and callback entries are four bytes, so VStr is 8 bytes, VArr is 24
  * bytes and VResult keeps a 16-byte aligned out-parameter cell.
  */
+#if !defined(VEYRA_RUNTIME_HOST_TEST)
 #if !defined(__SIZEOF_POINTER__) || __SIZEOF_POINTER__ != 4
 #error "runtime_freestanding32.c requires a 32-bit pointer target"
+#endif
+#endif
+
+#if defined(VEYRA_RUNTIME_HOST_TEST)
+#include <stdlib.h>
 #endif
 
 typedef __UINT8_TYPE__ u8;
@@ -47,6 +53,7 @@ typedef void (*VClone)(void *, const void *, void *);
 typedef void (*VDrop)(void *, void *);
 typedef struct { u32 width; VClone clone; VDrop drop; } VType;
 
+#if !defined(VEYRA_RUNTIME_HOST_TEST)
 _Static_assert(sizeof(void *) == 4, "freestanding32 requires four-byte pointers");
 _Static_assert(sizeof(VStr) == 8, "freestanding32 VStr layout changed");
 _Static_assert(sizeof(VArr) == 24, "freestanding32 VArr layout changed");
@@ -54,6 +61,7 @@ _Static_assert(__builtin_offsetof(VArr, data) == 12, "freestanding32 VArr data o
 _Static_assert(sizeof(VResult) == 16, "freestanding32 VResult layout changed");
 _Static_assert(_Alignof(VResult) == 8, "freestanding32 VResult alignment changed");
 _Static_assert(__builtin_offsetof(VResult, payload) == 8, "freestanding32 VResult payload offset changed");
+#endif
 
 /* A bounded static arena. Allocation is monotonic; free is a no-op, so this
  * runtime is suitable for bounded freestanding probes and startup tests, not
@@ -177,11 +185,15 @@ static __attribute__((noreturn)) void vr_halt(void) {
 #endif
 }
 _Noreturn void vr_fail(i32 code) {
+#if defined(VEYRA_RUNTIME_HOST_TEST)
+    exit((int)code);
+#else
     vr_serial_write("VEYRA-FAIL ");
     serial_write_decimal(code);
     vr_serial_write("\n");
     vr_debug_exit(code);
     vr_halt();
+#endif
 }
 _Noreturn void vr_panic(const VStr *message) {
     vr_serial_write("VEYRA-PANIC ");
@@ -241,7 +253,497 @@ i64 __moddi3(i64 numerator, i64 denominator) {
     return numerator < 0 ? (i64)((u64)0 - remainder) : (i64)remainder;
 }
 
+#if defined(VEYRA_FREESTANDING_PROFILE)
+/* KERNEL-01 allocator, Box and Arena runtime.
+ *
+ * The kernel root allocator is a bounded first-fit page free list built from
+ * the BootInfo usable regions. It excludes the kernel image, the boot stack
+ * and the stackTop window. Released page blocks return to the bounded list;
+ * adjacent blocks are not coalesced in this slice. The embedded profile uses
+ * the linker-provided .arena range instead of boot memory.
+ *
+ * Every managed allocation has a 32-byte header immediately before its
+ * payload. The owner is 1 for the page allocator, 2 for the static arena and
+ * an arena id (>= 16) for arena-owned allocations. Page allocations are also
+ * tracked in a bounded ledger so release can validate the original block.
+ */
+#define VEYRA_ALLOC_PAGE_BYTES 4096u
+#define VEYRA_ALLOC_HEADER_BYTES 32u
+#define VEYRA_ALLOC_MAGIC 0x56414C4Cu /* "VALLOC" */
+#define VEYRA_ALLOC_OWNER_NONE 0u
+#define VEYRA_ALLOC_OWNER_PAGE 1u
+#define VEYRA_ALLOC_OWNER_STATIC 2u
+#define VEYRA_ALLOC_OWNER_ARENA 16u
+#define VEYRA_ALLOC_MAX_BLOCKS 128u
+#define VEYRA_ALLOC_MAX_RECORDS 128u
+#define VEYRA_ALLOC_MAX_ARENAS 8u
+#define VEYRA_ALLOC_BOOT_CELLS 55u
+#define VEYRA_ALLOC_BOOT_MAGIC 0x5645424Fu
+#define VEYRA_ALLOC_BOOT_VERSION 1u
+#define VEYRA_ALLOC_REGION_LIMIT 16u
+#define VEYRA_ALLOC_REGION_USABLE 1
+#define VEYRA_ALLOC_REGION_STACK 4
+#define VEYRA_ALLOC_STACK_BYTES 65536u
+
+typedef struct {
+    u64 magic;
+    u64 owner;
+    u64 size;
+    u64 generation;
+} VAllocHeader;
+typedef struct {
+    u64 address;
+    u64 size;
+    u64 owner;
+} VAllocation;
+typedef struct {
+    u64 id;
+    u64 cursor;
+    u64 limit;
+} VArena;
+typedef struct {
+    u64 start;
+    u32 pages;
+    u32 allocated;
+} VPageBlock;
+typedef struct {
+    u64 header;
+    u64 start;
+    u32 pages;
+    u32 allocated;
+} VAllocRecord;
+typedef struct {
+    u32 open;
+    u32 page_owned;
+    u64 id;
+    u64 base;
+    u64 size;
+    u64 cursor;
+    u64 limit;
+} VArenaState;
+
+_Static_assert(sizeof(VAllocHeader) == VEYRA_ALLOC_HEADER_BYTES, "VAllocHeader must be 32 bytes");
+_Static_assert(sizeof(VAllocation) == 24, "VAllocation must be three cells");
+_Static_assert(sizeof(VArena) == 24, "VArena must be three cells");
+
+static VPageBlock alloc_blocks[VEYRA_ALLOC_MAX_BLOCKS];
+static u32 alloc_block_count;
+static VAllocRecord alloc_records[VEYRA_ALLOC_MAX_RECORDS];
+static u32 alloc_record_count;
+static u32 page_allocator_initialized;
+static u32 static_arena_initialized;
+static u64 static_arena_base;
+static u64 static_arena_cursor;
+static u64 static_arena_limit;
+static VAllocation alloc_last;
+static VArenaState alloc_arenas[VEYRA_ALLOC_MAX_ARENAS];
+static u64 alloc_next_arena_id = VEYRA_ALLOC_OWNER_ARENA;
+
+static u64 align_up_u64(u64 value, u64 alignment) {
+    return (value + alignment - 1u) & ~(alignment - 1u);
+}
+static void clear_allocation(VAllocation *value) {
+    value->address = 0; value->size = 0; value->owner = 0;
+}
+static i32 valid_alignment(i64 alignment) {
+    if (alignment < 8 || alignment > 4096) { return 0; }
+    if (((u64)alignment & ((u64)alignment - 1u)) != 0u) { return 0; }
+    return 1;
+}
+static i32 page_add_block(u64 start, u64 end) {
+    start = align_up_u64(start, VEYRA_ALLOC_PAGE_BYTES);
+    end = end & ~((u64)VEYRA_ALLOC_PAGE_BYTES - 1u);
+    if (end <= start) { return 0; }
+    const u64 bytes = end - start;
+    if (bytes / VEYRA_ALLOC_PAGE_BYTES > 4294967295u) { return 0; }
+    i32 slot = -1; u32 index = 0;
+    while (index < alloc_block_count) {
+        if (!alloc_blocks[index].allocated && alloc_blocks[index].pages == 0u) { slot = index; break; }
+        index += 1;
+    }
+    if (slot < 0) {
+        if (alloc_block_count >= VEYRA_ALLOC_MAX_BLOCKS) { return 0; }
+        slot = (i32)alloc_block_count; alloc_block_count += 1u;
+    }
+    alloc_blocks[slot].start = start;
+    alloc_blocks[slot].pages = (u32)(bytes / VEYRA_ALLOC_PAGE_BYTES);
+    alloc_blocks[slot].allocated = 0;
+    return 1;
+}
+/* Subtract one reserved range, keeping the pieces on either side. */
+static void page_add_after_stack(u64 start, u64 end, u32 at, const u64 *cells) {
+    const u64 count = cells[2];
+    u32 index = at;
+    while (index < count && index < VEYRA_ALLOC_REGION_LIMIT) {
+        const u64 region = 4u + (u64)index * 3u;
+        const i32 kind = (i32)cells[region + 2u];
+        if (kind == VEYRA_ALLOC_REGION_STACK) {
+            const u64 stack_start = cells[region];
+            const u64 stack_length = cells[region + 1u];
+            const u64 stack_end = stack_start + stack_length;
+            if (stack_length != 0u && stack_start < end && stack_end > start) {
+                if (start < stack_start) { page_add_after_stack(start, stack_start, index + 1u, cells); }
+                if (stack_end >= end) { return; }
+                start = stack_end;
+            }
+        }
+        index += 1u;
+    }
+    const u64 stack_top = cells[54];
+    const u64 stack_bottom = stack_top >= VEYRA_ALLOC_STACK_BYTES ? stack_top - VEYRA_ALLOC_STACK_BYTES : 0u;
+    if (stack_top != 0u && stack_bottom < end && stack_top > start) {
+        if (start < stack_bottom) { page_add_block(start, stack_bottom); }
+        if (stack_top >= end) { return; }
+        start = stack_top;
+    }
+    page_add_block(start, end);
+}
+static void page_add_region(const u64 *cells, u32 index) {
+    const u64 region = 4u + (u64)index * 3u;
+    u64 start = cells[region];
+    u64 end = start + cells[region + 1u];
+    if (end <= start) { return; }
+    const u64 kernel_start = cells[52];
+    const u64 kernel_end = cells[53];
+    if (kernel_start < kernel_end && start < kernel_end && end > kernel_start) {
+        if (start < kernel_start) { page_add_after_stack(start, kernel_start, 0u, cells); }
+        if (end <= kernel_end) { return; }
+        start = kernel_end;
+    }
+    page_add_after_stack(start, end, 0u, cells);
+}
+static i32 page_alloc_pages(u32 pages, u64 *start) {
+    if (pages == 0u) { return 0; }
+    u32 index = 0;
+    while (index < alloc_block_count) {
+        const VPageBlock *block = &alloc_blocks[index];
+        if (!block->allocated && block->pages >= pages) {
+            if (start) { *start = block->start; }
+            if (block->pages == pages) { alloc_blocks[index].allocated = 1u; }
+            else {
+                alloc_blocks[index].start += (u64)pages * VEYRA_ALLOC_PAGE_BYTES;
+                alloc_blocks[index].pages -= pages;
+            }
+            return 1;
+        }
+        index += 1u;
+    }
+    return 0;
+}
+static void page_release_pages(u64 start, u32 pages) {
+    if (pages == 0u) { return; }
+    u32 index = 0;
+    while (index < alloc_block_count) {
+        if (!alloc_blocks[index].allocated && alloc_blocks[index].pages == 0u) {
+            alloc_blocks[index].start = start; alloc_blocks[index].pages = pages; return;
+        }
+        index += 1u;
+    }
+    if (alloc_block_count < VEYRA_ALLOC_MAX_BLOCKS) {
+        alloc_blocks[alloc_block_count].start = start;
+        alloc_blocks[alloc_block_count].pages = pages;
+        alloc_blocks[alloc_block_count].allocated = 0;
+        alloc_block_count += 1u;
+    }
+}
+static VAllocRecord *record_find(u64 header) {
+    u32 index = 0;
+    while (index < alloc_record_count) {
+        if (alloc_records[index].allocated && alloc_records[index].header == header) { return &alloc_records[index]; }
+        index += 1u;
+    }
+    return (VAllocRecord *)0;
+}
+static VAllocRecord *record_new(u64 header, u64 start, u32 pages) {
+    u32 index = 0;
+    while (index < alloc_record_count) {
+        if (!alloc_records[index].allocated) {
+            alloc_records[index].header = header; alloc_records[index].start = start;
+            alloc_records[index].pages = pages; alloc_records[index].allocated = 1u;
+            return &alloc_records[index];
+        }
+        index += 1u;
+    }
+    if (alloc_record_count >= VEYRA_ALLOC_MAX_RECORDS) { return (VAllocRecord *)0; }
+    index = alloc_record_count; alloc_record_count += 1u;
+    alloc_records[index].header = header; alloc_records[index].start = start;
+    alloc_records[index].pages = pages; alloc_records[index].allocated = 1u;
+    return &alloc_records[index];
+}
+/* Page-backed managed allocation. Returns 0 on success, 1 on out-of-memory
+ * and -1 on an invalid size or alignment. */
+static i32 page_managed(i64 size, i64 alignment, u64 owner, VAllocHeader **header_out, u64 *payload_out) {
+    if (size <= 0) { return -1; }
+    if (!valid_alignment(alignment)) { return -1; }
+    const u64 wanted = (u64)size;
+    const u64 overhead = (u64)alignment - 1u;
+    const u64 total = wanted + VEYRA_ALLOC_HEADER_BYTES + overhead;
+    const u64 page_count = (total + VEYRA_ALLOC_PAGE_BYTES - 1u) / VEYRA_ALLOC_PAGE_BYTES;
+    if (page_count == 0u || page_count > 4294967295u) { return 1; }
+    u64 start = 0;
+    if (!page_alloc_pages((u32)page_count, &start)) { return 1; }
+    const u64 payload = align_up_u64(start + VEYRA_ALLOC_HEADER_BYTES, (u64)alignment);
+    const u64 header_address = payload - VEYRA_ALLOC_HEADER_BYTES;
+    const u64 capacity = start + page_count * VEYRA_ALLOC_PAGE_BYTES - payload;
+    if (capacity < wanted || record_new(header_address, start, (u32)page_count) == (VAllocRecord *)0) {
+        page_release_pages(start, (u32)page_count);
+        return 1;
+    }
+    VAllocHeader *header = (VAllocHeader *)(uptr)header_address;
+    header->magic = VEYRA_ALLOC_MAGIC; header->owner = owner;
+    header->size = capacity; header->generation = 0u;
+    memset((void *)(uptr)payload, 0, (usize)wanted);
+    if (header_out) { *header_out = header; }
+    if (payload_out) { *payload_out = payload; }
+    return 0;
+}
+static i32 static_managed(i64 size, i64 alignment, u64 owner, VAllocHeader **header_out, u64 *payload_out) {
+    if (size <= 0) { return -1; }
+    if (!valid_alignment(alignment)) { return -1; }
+    if (!static_arena_initialized) { return -2; }
+    const u64 cursor = align_up_u64(static_arena_cursor, 8u);
+    const u64 payload = align_up_u64(cursor + VEYRA_ALLOC_HEADER_BYTES, (u64)alignment);
+    const u64 end = payload + (u64)size;
+    if (end > static_arena_limit) { return 1; }
+    const u64 header_address = payload - VEYRA_ALLOC_HEADER_BYTES;
+    VAllocHeader *header = (VAllocHeader *)(uptr)header_address;
+    header->magic = VEYRA_ALLOC_MAGIC; header->owner = owner;
+    header->size = (u64)size; header->generation = 0u;
+    static_arena_cursor = end;
+    memset((void *)(uptr)payload, 0, (usize)size);
+    if (header_out) { *header_out = header; }
+    if (payload_out) { *payload_out = payload; }
+    return 0;
+}
+static i32 managed_allocate(i64 size, i64 alignment, u64 owner, VAllocHeader **header_out, u64 *payload_out) {
+    if (owner == VEYRA_ALLOC_OWNER_PAGE) {
+        if (!page_allocator_initialized) { return -2; }
+        return page_managed(size, alignment, owner, header_out, payload_out);
+    }
+    if (owner == VEYRA_ALLOC_OWNER_STATIC) { return static_managed(size, alignment, owner, header_out, payload_out); }
+    return -1;
+}
+static void header_release(VAllocHeader *header) {
+    if (header == (VAllocHeader *)0) { return; }
+    const u64 address = (u64)(uptr)header;
+    header->magic = 0u;
+    if (header->owner == VEYRA_ALLOC_OWNER_PAGE) {
+        VAllocRecord *record = record_find(address);
+        if (record != (VAllocRecord *)0) {
+            const u64 start = record->start; const u32 pages = record->pages;
+            record->allocated = 0u;
+            page_release_pages(start, pages);
+        }
+    }
+}
+static i32 box_valid(u64 handle, VAllocHeader **found) {
+    if (handle == 0u) { return 0; }
+    const u64 header_address = handle - VEYRA_ALLOC_HEADER_BYTES;
+    VAllocHeader *header = (VAllocHeader *)(uptr)header_address;
+    if (header->magic != VEYRA_ALLOC_MAGIC) { return 0; }
+    if (header->owner == VEYRA_ALLOC_OWNER_PAGE) {
+        if (!page_allocator_initialized) { return 0; }
+        VAllocRecord *record = record_find(header_address);
+        if (record == (VAllocRecord *)0 || record->start + (u64)record->pages * VEYRA_ALLOC_PAGE_BYTES <= handle) { return 0; }
+        if (handle != header_address + VEYRA_ALLOC_HEADER_BYTES) { return 0; }
+    } else if (header->owner == VEYRA_ALLOC_OWNER_STATIC) {
+        if (!static_arena_initialized) { return 0; }
+        if (header_address < static_arena_base || handle >= static_arena_limit) { return 0; }
+        if (handle != header_address + VEYRA_ALLOC_HEADER_BYTES) { return 0; }
+    } else { return 0; }
+    if (found) { *found = header; }
+    return 1;
+}
+static VArenaState *arena_find(u64 id) {
+    u32 index = 0;
+    while (index < VEYRA_ALLOC_MAX_ARENAS) {
+        if (alloc_arenas[index].open && alloc_arenas[index].id == id) { return &alloc_arenas[index]; }
+        index += 1u;
+    }
+    return (VArenaState *)0;
+}
+static VArenaState *arena_slot(u64 id, u64 base, u64 size, u32 page_owned) {
+    u32 index = 0;
+    while (index < VEYRA_ALLOC_MAX_ARENAS) {
+        if (!alloc_arenas[index].open) {
+            alloc_arenas[index].open = 1u; alloc_arenas[index].page_owned = page_owned;
+            alloc_arenas[index].id = id; alloc_arenas[index].base = base;
+            alloc_arenas[index].size = size; alloc_arenas[index].cursor = base;
+            alloc_arenas[index].limit = base + size; return &alloc_arenas[index];
+        }
+        index += 1u;
+    }
+    return (VArenaState *)0;
+}
+u64 vr_page_allocator_init(const u64 *boot) {
+    if (page_allocator_initialized) { vr_fail(VEYRA_TRAP_ALLOC_STATE); }
+    if (boot == (const u64 *)0) { vr_fail(VEYRA_TRAP_BOOT_INVALID); }
+    if (boot[0] != VEYRA_ALLOC_BOOT_MAGIC || boot[1] != VEYRA_ALLOC_BOOT_VERSION || boot[2] > VEYRA_ALLOC_REGION_LIMIT) {
+        vr_fail(VEYRA_TRAP_BOOT_INVALID);
+    }
+    alloc_block_count = 0u; alloc_record_count = 0u;
+    const u64 count = boot[2];
+    u32 index = 0;
+    while (index < count) {
+        const i32 kind = (i32)boot[4u + (u64)index * 3u + 2u];
+        if (kind == VEYRA_ALLOC_REGION_USABLE) { page_add_region(boot, index); }
+        index += 1u;
+    }
+    u32 blocks = 0; index = 0;
+    while (index < alloc_block_count) { if (!alloc_blocks[index].allocated && alloc_blocks[index].pages != 0u) { blocks += 1u; } index += 1u; }
+    if (blocks == 0u) { vr_fail(VEYRA_TRAP_BOOT_INVALID); }
+    page_allocator_initialized = 1u;
+    return VEYRA_ALLOC_OWNER_PAGE;
+}
+u64 vr_static_arena_token(void) { return static_arena_initialized ? VEYRA_ALLOC_OWNER_STATIC : 0u; }
+void vr_static_arena_init(void *start, u64 length) {
+    if (static_arena_initialized) { vr_fail(VEYRA_TRAP_ALLOC_STATE); }
+    if (start == (void *)0 || length < 64u) { vr_fail(VEYRA_TRAP_BOOT_INVALID); }
+    static_arena_base = (u64)(uptr)start;
+    static_arena_cursor = align_up_u64(static_arena_base, 8u);
+    static_arena_limit = static_arena_base + length;
+    static_arena_initialized = 1u;
+}
+void vr_allocator_allocate(VAllocation *out, i64 allocator, i64 size, i64 alignment) {
+    if (allocator != (i64)VEYRA_ALLOC_OWNER_PAGE) { vr_fail(VEYRA_TRAP_ALLOC_STATE); }
+    if (!page_allocator_initialized) { vr_fail(VEYRA_TRAP_ALLOC_UNINITIALIZED); }
+    VAllocHeader *header = (VAllocHeader *)0; u64 payload = 0;
+    const i32 status = page_managed(size, alignment, VEYRA_ALLOC_OWNER_PAGE, &header, &payload);
+    if (status == -1) { vr_fail(VEYRA_TRAP_INVALID_ARGUMENT); }
+    if (status != 0) { vr_fail(4); }
+    if (out) { out->address = payload; out->size = header->size; out->owner = VEYRA_ALLOC_OWNER_PAGE; }
+}
+i32 vr_allocator_try_allocate(i64 allocator, i64 size, i64 alignment) {
+    if (allocator != (i64)VEYRA_ALLOC_OWNER_PAGE) { return 5; }
+    if (!page_allocator_initialized) { return 4; }
+    if (size <= 0) { return 3; }
+    if (!valid_alignment(alignment)) { return 2; }
+    VAllocHeader *header = (VAllocHeader *)0; u64 payload = 0;
+    const i32 status = page_managed(size, alignment, VEYRA_ALLOC_OWNER_PAGE, &header, &payload);
+    if (status != 0) { clear_allocation(&alloc_last); return 1; }
+    alloc_last.address = payload; alloc_last.size = header->size; alloc_last.owner = VEYRA_ALLOC_OWNER_PAGE;
+    return 0;
+}
+void vr_allocator_last_allocation(VAllocation *out) { if (out) { *out = alloc_last; } }
+void vr_allocator_release(i64 allocator, const VAllocation *allocation) {
+    if (allocator != (i64)VEYRA_ALLOC_OWNER_PAGE || !page_allocator_initialized || allocation == (const VAllocation *)0) {
+        vr_fail(VEYRA_TRAP_ALLOC_STATE);
+    }
+    if (allocation->owner >= VEYRA_ALLOC_OWNER_ARENA) { return; }
+    if (allocation->owner != VEYRA_ALLOC_OWNER_PAGE || allocation->address == 0u) { vr_fail(VEYRA_TRAP_ALLOC_STATE); }
+    const u64 header_address = allocation->address - VEYRA_ALLOC_HEADER_BYTES;
+    VAllocHeader *header = (VAllocHeader *)(uptr)header_address;
+    if (header->magic != VEYRA_ALLOC_MAGIC || header->owner != VEYRA_ALLOC_OWNER_PAGE) { vr_fail(VEYRA_TRAP_ALLOC_STATE); }
+    VAllocRecord *record = record_find(header_address);
+    if (record == (VAllocRecord *)0 || record->start + (u64)record->pages * VEYRA_ALLOC_PAGE_BYTES <= allocation->address) {
+        vr_fail(VEYRA_TRAP_ALLOC_STATE);
+    }
+    header_release(header);
+}
+i64 vr_allocator_box_new(const void *value, i64 owner, i64 bytes) {
+    if (bytes <= 0) { vr_fail(VEYRA_TRAP_INVALID_ARGUMENT); }
+    if (value == (const void *)0) { vr_fail(VEYRA_TRAP_BOX_INVALID); }
+    if (owner != (i64)VEYRA_ALLOC_OWNER_PAGE && owner != (i64)VEYRA_ALLOC_OWNER_STATIC) { vr_fail(VEYRA_TRAP_ALLOC_STATE); }
+    VAllocHeader *header = (VAllocHeader *)0; u64 payload = 0;
+    const i32 status = managed_allocate(bytes, 8, (u64)owner, &header, &payload);
+    if (status == -2) { vr_fail(VEYRA_TRAP_ALLOC_UNINITIALIZED); }
+    if (status != 0) { vr_fail(4); }
+    memcpy((void *)(uptr)payload, value, (usize)bytes);
+    return (i64)payload;
+}
+i64 vr_static_arena_box_new(const void *value, i64 bytes) {
+    if (!static_arena_initialized) { vr_fail(VEYRA_TRAP_ALLOC_UNINITIALIZED); }
+    if (bytes <= 0) { vr_fail(VEYRA_TRAP_INVALID_ARGUMENT); }
+    if (value == (const void *)0) { vr_fail(VEYRA_TRAP_BOX_INVALID); }
+    VAllocHeader *header = (VAllocHeader *)0; u64 payload = 0;
+    const i32 status = static_managed(bytes, 8, VEYRA_ALLOC_OWNER_STATIC, &header, &payload);
+    if (status != 0) { vr_fail(4); }
+    memcpy((void *)(uptr)payload, value, (usize)bytes);
+    return (i64)payload;
+}
+i32 vr_allocator_box_check(i64 handle) { return box_valid((u64)handle, (VAllocHeader **)0) ? 1 : 0; }
+void vr_allocator_box_load(void *out, i64 handle, i64 bytes) {
+    VAllocHeader *header = (VAllocHeader *)0;
+    if (!box_valid((u64)handle, &header)) { vr_fail(VEYRA_TRAP_BOX_INVALID); }
+    if (bytes < 0 || (u64)bytes > header->size) { vr_fail(VEYRA_TRAP_INVALID_ARGUMENT); }
+    if (out == (void *)0 || bytes == 0) { return; }
+    memcpy(out, (const void *)(uptr)(u64)handle, (usize)bytes);
+}
+void vr_allocator_box_store(i64 handle, const void *value, i64 bytes) {
+    VAllocHeader *header = (VAllocHeader *)0;
+    if (!box_valid((u64)handle, &header)) { vr_fail(VEYRA_TRAP_BOX_INVALID); }
+    if (bytes <= 0 || (u64)bytes > header->size) { vr_fail(VEYRA_TRAP_INVALID_ARGUMENT); }
+    if (value == (const void *)0) { vr_fail(VEYRA_TRAP_BOX_INVALID); }
+    memcpy((void *)(uptr)(u64)handle, value, (usize)bytes);
+}
+void vr_allocator_box_drop(i64 handle) {
+    VAllocHeader *header = (VAllocHeader *)0;
+    if (!box_valid((u64)handle, &header)) { vr_fail(VEYRA_TRAP_BOX_INVALID); }
+    header_release(header);
+}
+void vr_arena_open(VArena *out, i64 allocator, i64 bytes) {
+    if (allocator != (i64)VEYRA_ALLOC_OWNER_PAGE) { vr_fail(VEYRA_TRAP_ALLOC_STATE); }
+    if (!page_allocator_initialized) { vr_fail(VEYRA_TRAP_ALLOC_UNINITIALIZED); }
+    if (bytes <= 0) { vr_fail(VEYRA_TRAP_INVALID_ARGUMENT); }
+    const u64 page_count = ((u64)bytes + VEYRA_ALLOC_PAGE_BYTES - 1u) / VEYRA_ALLOC_PAGE_BYTES;
+    if (page_count == 0u || page_count > 4294967295u) { vr_fail(4); }
+    u64 start = 0;
+    if (!page_alloc_pages((u32)page_count, &start)) { vr_fail(4); }
+    if (alloc_next_arena_id < VEYRA_ALLOC_OWNER_ARENA) { alloc_next_arena_id = VEYRA_ALLOC_OWNER_ARENA; }
+    const u64 id = alloc_next_arena_id;
+    alloc_next_arena_id += 1u;
+    VArenaState *state = arena_slot(id, start, page_count * VEYRA_ALLOC_PAGE_BYTES, 1u);
+    if (state == (VArenaState *)0) { page_release_pages(start, (u32)page_count); vr_fail(4); }
+    if (out) { out->id = id; out->cursor = state->cursor; out->limit = state->limit; }
+}
+void vr_arena_allocate(VAllocation *out, i64 arena, i64 size, i64 alignment) {
+    if (size <= 0 || !valid_alignment(alignment)) { vr_fail(VEYRA_TRAP_INVALID_ARGUMENT); }
+    VArenaState *state = arena_find((u64)arena);
+    if (state == (VArenaState *)0 || !state->open) { vr_fail(VEYRA_TRAP_ARENA_CLOSED); }
+    const u64 address = align_up_u64(state->cursor, (u64)alignment);
+    if (address + (u64)size > state->limit) { vr_fail(4); }
+    if (out) { out->address = address; out->size = (u64)size; out->owner = (u64)arena; }
+    memset((void *)(uptr)address, 0, (usize)size);
+    state->cursor = address + (u64)size;
+}
+void vr_arena_close(i64 arena) {
+    VArenaState *state = arena_find((u64)arena);
+    if (state == (VArenaState *)0 || !state->open) { vr_fail(VEYRA_TRAP_ARENA_CLOSED); }
+    state->open = 0u;
+    if (state->page_owned) { page_release_pages(state->base, (u32)(state->size / VEYRA_ALLOC_PAGE_BYTES)); }
+}
+void vr_static_arena_arena(VArena *out, i64 token, i64 bytes) {
+    if (token != (i64)VEYRA_ALLOC_OWNER_STATIC) { vr_fail(VEYRA_TRAP_ALLOC_STATE); }
+    if (!static_arena_initialized) { vr_fail(VEYRA_TRAP_ALLOC_UNINITIALIZED); }
+    if (bytes <= 0) { vr_fail(VEYRA_TRAP_INVALID_ARGUMENT); }
+    const u64 start = align_up_u64(static_arena_cursor, 8u);
+    if (start + (u64)bytes > static_arena_limit) { vr_fail(4); }
+    static_arena_cursor = start + (u64)bytes;
+    if (alloc_next_arena_id < VEYRA_ALLOC_OWNER_ARENA) { alloc_next_arena_id = VEYRA_ALLOC_OWNER_ARENA; }
+    const u64 id = alloc_next_arena_id; alloc_next_arena_id += 1u;
+    VArenaState *state = arena_slot(id, start, (u64)bytes, 0u);
+    if (state == (VArenaState *)0) { vr_fail(4); }
+    if (out) { out->id = id; out->cursor = state->cursor; out->limit = state->limit; }
+}
+#endif
+
 static void *vr_alloc(usize size, usize alignment) {
+#if defined(VEYRA_FREESTANDING_PROFILE)
+    if (size == 0) { return (void *)0; }
+    if (size > 2147483647u) { vr_fail(4); }
+    if (alignment < 8) { alignment = 8; }
+    if (alignment > 4096 || (alignment & (alignment - 1)) != 0) { vr_fail(VEYRA_TRAP_INVALID_ARGUMENT); }
+    u64 owner = VEYRA_ALLOC_OWNER_PAGE;
+    if (!page_allocator_initialized) {
+        if (!static_arena_initialized) { vr_fail(VEYRA_TRAP_ALLOC_UNINITIALIZED); }
+        owner = VEYRA_ALLOC_OWNER_STATIC;
+    }
+    VAllocHeader *header = (VAllocHeader *)0; u64 payload = 0;
+    const i32 status = managed_allocate((i64)size, (i64)alignment, owner, &header, &payload);
+    if (status == -2) { vr_fail(VEYRA_TRAP_ALLOC_UNINITIALIZED); }
+    if (status != 0) { vr_fail(4); }
+    return (void *)(uptr)payload;
+#else
 #if VEYRA_FREESTANDING32_ARENA_BYTES == 0
     (void)size; (void)alignment; vr_fail(VEYRA_TRAP_ALLOC_UNINITIALIZED);
 #else
@@ -253,8 +755,28 @@ static void *vr_alloc(usize size, usize alignment) {
     void *result = arena + aligned; arena_used = (u32)(aligned + size);
     memset(result, 0, size); return result;
 #endif
+#endif
 }
-static void vr_free(void *address) { (void)address; }
+static void vr_free(void *address) {
+#if defined(VEYRA_FREESTANDING_PROFILE)
+    if (address == (void *)0) { return; }
+    VAllocHeader *header = (VAllocHeader *)(void *)((u8 *)address - VEYRA_ALLOC_HEADER_BYTES);
+    if (header->magic != VEYRA_ALLOC_MAGIC) { vr_fail(VEYRA_TRAP_ALLOC_STATE); }
+    if (header->owner == VEYRA_ALLOC_OWNER_STATIC || header->owner >= VEYRA_ALLOC_OWNER_ARENA) {
+        header->magic = 0u;
+        return;
+    }
+    if (header->owner != VEYRA_ALLOC_OWNER_PAGE) { vr_fail(VEYRA_TRAP_ALLOC_STATE); }
+    const u64 header_address = (u64)(uptr)header;
+    VAllocRecord *record = record_find(header_address);
+    if (record == (VAllocRecord *)0 || record->start + (u64)record->pages * VEYRA_ALLOC_PAGE_BYTES <= (u64)(uptr)address) {
+        vr_fail(VEYRA_TRAP_ALLOC_STATE);
+    }
+    header_release(header);
+#else
+    (void)address;
+#endif
+}
 
 static VStr *str_new(u32 len) {
     VStr *text = (VStr *)vr_alloc(sizeof(VStr), 8);

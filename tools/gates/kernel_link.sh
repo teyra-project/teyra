@@ -1,11 +1,12 @@
 #!/bin/sh
-# KERNEL-01 link gate: build the i686 freestanding runtime/startup objects and,
-# when an ELF linker is available, link a minimal kernel image. The minimal
-# kernel_start stub stands in for the compiler-emitted wrapper so the gate can
-# check the boot/link shape without a completed build-manager path.
+# KERNEL-01 link gate. Compiles the freestanding runtime and profile startup
+# objects, then links kernel and embedded images. With VEYRA_BIN set the images
+# come from the branch compiler's freestanding build path; otherwise a minimal
+# kernel_start stub exercises the same linker script and startup shape.
 #
-# This gate never installs or substitutes a linker. Without an ELF linker the
-# object checks still run and the link step reports SKIP.
+# The gate never installs or substitutes a linker. Without an ELF linker the
+# object checks still run and the link step reports an explicit SKIP, unless
+# VEYRA_KERNEL_LINK=required is set.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -14,6 +15,7 @@ out=${1:-"$root/.build/kernel-link"}
 mkdir -p "$out"
 receipt="$out/kernel-link.txt"
 : > "$receipt"
+mode=${VEYRA_KERNEL_LINK:-optional}
 
 printf 'kernel link gate\n' >> "$receipt"
 printf 'clang: %s\n' "$("$clang" --version | head -1)" >> "$receipt"
@@ -73,6 +75,7 @@ check_symbol "$runtime" "vr_kernel_returned"
 check_symbol "$runtime" "vr_boot_invalid"
 check_symbol "$runtime" "vr_kernel_exit"
 check_symbol "$runtime" "vr_kernel_halt"
+check_symbol "$runtime" "vr_platform_write"
 check_symbol "$runtime" "vr_page_allocator_init"
 check_symbol "$runtime" "vr_allocator_box_new"
 check_symbol "$runtime" "vr_allocator_box_load"
@@ -103,32 +106,86 @@ if [ -z "$linker" ]; then
     if [ -n "$found" ]; then linker=$found; fi
 fi
 if [ -z "$linker" ]; then
+    if [ "$mode" = "required" ]; then
+        printf 'FAIL: no ELF linker; set VEYRA_FREESTANDING_LINKER or install ld.lld\n' >> "$receipt"
+        printf 'FAIL: no ELF linker\n' >&2
+        exit 1
+    fi
     printf 'LINK: SKIP (no ELF linker; set VEYRA_FREESTANDING_LINKER or install ld.lld)\n' >> "$receipt"
     printf 'LINK: SKIP (no ELF linker)\n'
     exit 0
 fi
+printf 'linker: %s\n' "$linker" >> "$receipt"
 
-artifact="$out/kernel-i686.elf"
-script="$root/runtime/native/linker_kernel_i686.ld"
-if ! "$linker" -nostdlib -static -T "$script" --no-undefined --fatal-warnings \
-    "$startup_s" "$startup_c" "$runtime" "$stub" -o "$artifact" 2> "$out/link.err"; then
-    cat "$out/link.err" >&2
-    printf 'LINK: FAILED\n' >> "$receipt"
-    exit 1
-fi
-printf 'artifact: %s\n' "$artifact" >> "$receipt"
-if nm "$artifact" | grep -q '[[:space:]]main$'; then
-    printf 'linked image unexpectedly defines main\n' >&2
-    status=1
-fi
-if nm -u "$artifact" | grep -q .; then
-    printf 'linked image has undefined symbols:\n' >&2
-    nm -u "$artifact" >&2
-    status=1
-fi
-if command -v objdump >/dev/null 2>&1; then
-    objdump -h "$artifact" | tee -a "$receipt" | grep -q '[.]multiboot' || { printf 'linked image lost .multiboot\n' >&2; status=1; }
-    objdump -f "$artifact" | tee -a "$receipt" | grep -q '0x00100000' || { printf 'linked image entry is not 0x00100000\n' >&2; status=1; }
+check_image() {
+    image=$1
+    wrapper=$2
+    kernel=$3
+    if ! nm "$image" 2>/dev/null | grep -q "[[:space:]]_reset\$"; then
+        printf '%s\tMISSING SYMBOL _reset\n' "$image" >> "$receipt"; status=1
+    fi
+    if ! nm "$image" 2>/dev/null | grep -q "[[:space:]]$wrapper\$"; then
+        printf '%s\tMISSING SYMBOL %s\n' "$image" "$wrapper" >> "$receipt"; status=1
+    fi
+    if nm "$image" 2>/dev/null | grep -q '[[:space:]]main$'; then
+        printf '%s\tUNEXPECTED main\n' "$image" >> "$receipt"; status=1
+    fi
+    if nm -u "$image" 2>/dev/null | grep -q .; then
+        printf '%s\tUNDEFINED SYMBOLS\n' "$image" >> "$receipt"
+        nm -u "$image" >> "$receipt" 2>/dev/null || true
+        status=1
+    fi
+    if command -v objdump >/dev/null 2>&1; then
+        sections=$(objdump -h "$image" 2>/dev/null || true)
+        printf '%s\n' "$sections" | grep -q '[.]eh_frame' && { printf '%s\tHAS .eh_frame\n' "$image" >> "$receipt"; status=1; }
+        printf '%s\n' "$sections" | grep -q '[.]stack' || { printf '%s\tMISSING .stack\n' "$image" >> "$receipt"; status=1; }
+        if [ "$kernel" = "1" ]; then
+            printf '%s\n' "$sections" | grep -q '[.]multiboot' || { printf '%s\tMISSING .multiboot\n' "$image" >> "$receipt"; status=1; }
+            objdump -f "$image" 2>/dev/null | grep -q '0x00100000' || { printf '%s\tENTRY IS NOT 0x00100000\n' "$image" >> "$receipt"; status=1; }
+        else
+            printf '%s\n' "$sections" | grep -q '[.]arena' && { printf '%s\tUNEXPECTED .arena\n' "$image" >> "$receipt"; status=1; }
+        fi
+    fi
+    printf 'image %s: ok\n' "$image" >> "$receipt"
+}
+
+veyra=${VEYRA_BIN:-}
+if [ -n "$veyra" ]; then
+    if [ ! -x "$veyra" ]; then
+        printf 'FAIL: VEYRA_BIN is not executable: %s\n' "$veyra" >&2
+        exit 1
+    fi
+    work="$out/work"
+    rm -rf "$work"
+    mkdir -p "$work"
+    cp -R "$root/tests/kernel/positive/boot-hello" "$work/boot-hello"
+    cp -R "$root/tests/embedded/positive/no-alloc" "$work/no-alloc"
+    if ! VEYRA_FREESTANDING_LINKER="$linker" "$veyra" build "$work/boot-hello/main.ve" -o "$out/kernel-i686.elf" > "$out/kernel-build.log" 2>&1; then
+        cat "$out/kernel-build.log" >&2
+        printf 'KERNEL BUILD: FAILED\n' >> "$receipt"
+        exit 1
+    fi
+    if ! VEYRA_FREESTANDING_LINKER="$linker" "$veyra" build "$work/no-alloc/main.ve" -o "$out/embedded-armv7.elf" > "$out/embedded-build.log" 2>&1; then
+        cat "$out/embedded-build.log" >&2
+        printf 'EMBEDDED BUILD: FAILED\n' >> "$receipt"
+        exit 1
+    fi
+    printf 'compiler: %s\n' "$veyra" >> "$receipt"
+    printf 'artifact: %s\n' "$out/kernel-i686.elf" >> "$receipt"
+    printf 'artifact: %s\n' "$out/embedded-armv7.elf" >> "$receipt"
+    check_image "$out/kernel-i686.elf" "kernel_start" "1"
+    check_image "$out/embedded-armv7.elf" "_start" "0"
+else
+    artifact="$out/kernel-i686.elf"
+    script="$root/runtime/native/linker_kernel_i686.ld"
+    if ! "$linker" -static -T "$script" --no-undefined --fatal-warnings \
+        "$startup_s" "$startup_c" "$runtime" "$stub" -o "$artifact" 2> "$out/link.err"; then
+        cat "$out/link.err" >&2
+        printf 'LINK: FAILED\n' >> "$receipt"
+        exit 1
+    fi
+    printf 'artifact: %s\n' "$artifact" >> "$receipt"
+    check_image "$artifact" "kernel_start" "1"
 fi
 if [ "$status" -eq 0 ]; then printf 'LINK: OK\n' >> "$receipt"; fi
 exit "$status"

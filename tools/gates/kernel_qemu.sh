@@ -1,10 +1,10 @@
 #!/bin/sh
-# KERNEL-01 QEMU gate. Runs a prepared multiboot 1 kernel image and asserts
-# the serial boot marker plus the isa-debug-exit process status.
+# KERNEL-01 QEMU gate. Builds the fixture kernel images with the branch
+# compiler and asserts the serial boot marker plus the isa-debug-exit status.
 #
-# Missing qemu-system-i386 is a gate failure by default. Set
-# VEYRA_KERNEL_QEMU=optional to record an explicit SKIP instead. The script
-# never installs QEMU or another tool.
+# The gate fails closed when qemu-system-i386, an ELF linker or the compiler
+# under test is absent. Set VEYRA_KERNEL_QEMU=optional to record an explicit
+# SKIP instead. This script never installs or substitutes a tool.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -12,58 +12,112 @@ out=${VEYRA_KERNEL_OUT:-"$root/.build/kernel-qemu"}
 mkdir -p "$out"
 receipt="$out/kernel-qemu.txt"
 : > "$receipt"
-
 mode=${VEYRA_KERNEL_QEMU:-required}
-qemu=$(command -v qemu-system-i386 2>/dev/null || true)
-if [ -z "$qemu" ]; then
+
+fail_or_skip() {
+    message=$1
     if [ "$mode" = "optional" ]; then
-        printf 'SKIP: qemu-system-i386 is not installed (optional gate)\n' | tee -a "$receipt"
+        printf 'SKIP: %s (optional gate)\n' "$message" | tee -a "$receipt"
         exit 0
     fi
-    printf 'FAIL: qemu-system-i386 is not installed (set VEYRA_KERNEL_QEMU=optional to skip)\n' | tee -a "$receipt" >&2
+    printf 'FAIL: %s (set VEYRA_KERNEL_QEMU=optional to skip)\n' "$message" | tee -a "$receipt" >&2
     exit 2
-fi
+}
 
-artifact=${VEYRA_KERNEL_ARTIFACT:-}
-if [ -z "$artifact" ]; then
-    printf 'FAIL: set VEYRA_KERNEL_ARTIFACT to a linked kernel image (the build-manager path is not wired in this slice)\n' | tee -a "$receipt" >&2
-    exit 2
-fi
-if [ ! -f "$artifact" ]; then
-    printf 'FAIL: kernel artifact not found: %s\n' "$artifact" | tee -a "$receipt" >&2
-    exit 2
-fi
+qemu=$(command -v qemu-system-i386 2>/dev/null || true)
+[ -n "$qemu" ] || fail_or_skip "qemu-system-i386 is not installed"
 
-expected_status=${VEYRA_KERNEL_STATUS:-85}
-marker=${VEYRA_KERNEL_MARKER:-VEYRA-KERNEL-BOOT}
-timeout=${VEYRA_KERNEL_TIMEOUT:-60}
-serial="$out/serial.log"
-: > "$serial"
+linker=${VEYRA_FREESTANDING_LINKER:-}
+if [ -z "$linker" ]; then
+    linker=$(command -v ld.lld 2>/dev/null || true)
+fi
+[ -n "$linker" ] || fail_or_skip "no ELF linker (ld.lld) is available"
+
+clang=${VEYRA_CLANG:-clang}
+if [ ! -x "$clang" ]; then
+    resolved_clang=$(command -v "$clang" 2>/dev/null || true)
+    [ -n "$resolved_clang" ] || fail_or_skip "clang is not available for the freestanding toolchain"
+    clang=$resolved_clang
+fi
 
 printf 'qemu: %s\n' "$("$qemu" --version | head -1)" >> "$receipt"
-printf 'artifact: %s\n' "$artifact" >> "$receipt"
-printf 'marker: %s\n' "$marker" >> "$receipt"
-printf 'status: %s\n' "$expected_status" >> "$receipt"
+printf 'linker: %s\n' "$linker" >> "$receipt"
+printf 'clang: %s\n' "$("$clang" --version | head -1)" >> "$receipt"
 
-"$qemu" -machine pc -m 64M -display none -monitor none -serial "file:$serial" \
-    -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-    -kernel "$artifact" > "$out/qemu.log" 2>&1 &
-qpid=$!
-( sleep "$timeout"; kill -TERM "$qpid" 2>/dev/null || true ) &
-wpid=$!
-if wait "$qpid"; then status=0; else status=$?; fi
-kill "$wpid" 2>/dev/null || true
-wait "$wpid" 2>/dev/null || true
+artifact=${VEYRA_KERNEL_ARTIFACT:-}
+if [ -n "$artifact" ]; then
+    [ -f "$artifact" ] || fail_or_skip "kernel artifact not found: $artifact"
+    printf 'compiler: prebuilt artifact\n' >> "$receipt"
+    cases="artifact:${VEYRA_KERNEL_STATUS:-85}:${VEYRA_KERNEL_MARKER:-VEYRA-KERNEL-BOOT}:$artifact"
+else
+    veyra=${VEYRA_BIN:-}
+    if [ -z "$veyra" ]; then
+        fail_or_skip "VEYRA_BIN is unset; build a branch compiler (for example build/veyra-inline) instead of testing the seed"
+    fi
+    if [ ! -x "$veyra" ]; then
+        fail_or_skip "VEYRA_BIN is not executable: $veyra"
+    fi
+    printf 'compiler: %s\n' "$veyra" >> "$receipt"
+    printf 'compiler sha256: %s\n' "$(shasum -a 256 "$veyra" 2>/dev/null | cut -d' ' -f1)" >> "$receipt"
+    work="$out/work"
+    rm -rf "$work"
+    mkdir -p "$work"
+    build_one() {
+        name=$1
+        source="$root/tests/kernel/positive/$name"
+        cp -R "$source" "$work/$name"
+        if ! VEYRA_FREESTANDING_LINKER="$linker" VEYRA_CLANG="$clang" \
+            "$veyra" build "$work/$name/main.ve" -o "$out/$name.elf" > "$out/$name-build.log" 2>&1; then
+            cat "$out/$name-build.log" >&2
+            printf 'FAIL: %s kernel build failed\n' "$name" >> "$receipt"
+            exit 1
+        fi
+        [ -f "$out/$name.elf" ] || {
+            printf 'FAIL: %s kernel build produced no artifact\n' "$name" >> "$receipt" >&2
+            exit 1
+        }
+        printf 'artifact %s: %s\n' "$name" "$(shasum -a 256 "$out/$name.elf" 2>/dev/null | cut -d' ' -f1)" >> "$receipt"
+    }
+    build_one boot-hello
+    build_one panic-halt
+    cases="boot-hello:85:VEYRA-KERNEL-BOOT:$out/boot-hello.elf
+panic-halt:141:VEYRA-PANIC:$out/panic-halt.elf"
+fi
 
-printf 'observed status: %s\n' "$status" >> "$receipt"
-if ! grep -q "$marker" "$serial"; then
-    printf 'FAIL: serial marker %s is absent\n' "$marker" | tee -a "$receipt" >&2
-    exit 1
-fi
-printf 'serial marker: %s\n' "$marker" >> "$receipt"
-if [ "$status" -ne "$expected_status" ]; then
-    printf 'FAIL: expected QEMU status %s, observed %s\n' "$expected_status" "$status" | tee -a "$receipt" >&2
-    exit 1
-fi
+timeout=${VEYRA_KERNEL_TIMEOUT:-60}
+old_ifs=$IFS
+IFS='
+'
+for line in $cases; do
+    IFS=$old_ifs
+    name=$(printf '%s' "$line" | cut -d: -f1)
+    expected=$(printf '%s' "$line" | cut -d: -f2)
+    marker=$(printf '%s' "$line" | cut -d: -f3)
+    image=$(printf '%s' "$line" | cut -d: -f4-)
+    serial="$out/$name-serial.log"
+    : > "$serial"
+    "$qemu" -machine pc -m 64M -display none -monitor none -serial "file:$serial" \
+        -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -kernel "$image" > "$out/$name-qemu.log" 2>&1 &
+    qpid=$!
+    ( sleep "$timeout"; kill -TERM "$qpid" 2>/dev/null || true ) &
+    wpid=$!
+    if wait "$qpid"; then status=0; else status=$?; fi
+    kill "$wpid" 2>/dev/null || true
+    wait "$wpid" 2>/dev/null || true
+    printf '%s: expected status %s, observed %s\n' "$name" "$expected" "$status" >> "$receipt"
+    if ! grep -Fq "$marker" "$serial"; then
+        printf 'FAIL: %s serial marker %s is absent\n' "$name" "$marker" | tee -a "$receipt" >&2
+        exit 1
+    fi
+    printf '%s: marker %s\n' "$name" "$marker" >> "$receipt"
+    if [ "$status" -ne "$expected" ]; then
+        printf 'FAIL: %s expected QEMU status %s, observed %s\n' "$name" "$expected" "$status" | tee -a "$receipt" >&2
+        exit 1
+    fi
+    IFS='
+'
+done
+IFS=$old_ifs
 printf 'QEMU: OK\n' >> "$receipt"
 cat "$receipt"

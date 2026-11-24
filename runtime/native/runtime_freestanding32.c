@@ -218,6 +218,10 @@ _Noreturn void vr_kernel_exit(i32 code) {
     vr_halt();
 }
 _Noreturn void vr_kernel_halt(void) { vr_halt(); }
+/* Platform.write writes the exact UTF-16 string to COM1 without allocating.
+ * A literal argument is a static VStr header, so this is also the only output
+ * path available before the root allocator is initialized. */
+void vr_platform_write(const VStr *text) { serial_write_utf16(text); }
 #else
 _Noreturn void vr_fail(i32 code) { (void)code; __builtin_trap(); }
 _Noreturn void vr_panic(const VStr *message) { (void)message; __builtin_trap(); }

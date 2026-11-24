@@ -600,6 +600,8 @@ vg_metal_status vg_metal_surface_resize(vg_metal_surface surface, uint32_t width
 uint32_t vg_metal_surface_width(vg_metal_surface surface);
 uint32_t vg_metal_surface_height(vg_metal_surface surface);
 uint32_t vg_metal_surface_format(vg_metal_surface surface);
+/* Uses CAMetalLayer's system-defined timeout; the ABI has no per-call timeout.
+   A nil drawable returns VG_METAL_ERROR_TIMEOUT or VG_METAL_ERROR_SURFACE_LOST. */
 vg_metal_status vg_metal_surface_next_drawable(vg_metal_surface surface,
                                                vg_metal_drawable *out_drawable);
 vg_metal_status vg_metal_drawable_texture(vg_metal_drawable drawable,

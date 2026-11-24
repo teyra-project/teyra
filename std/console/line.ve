@@ -1,0 +1,891 @@
+// Deterministic in-memory line editor state. The editor owns a bounded UTF-16
+// buffer and positions only at extended-grapheme boundaries; it never reads a
+// TTY, writes output or inspects process-global state. Callers feed explicit
+// edit, history, kill, completion and redraw operations and receive typed
+// results or stable `console.line.*` errors.
+//
+// Editing, movement, history navigation, kill/yank and undo/redo are pure
+// state changes. Completion runs a caller-supplied hook once, validates its
+// bounded candidate list, filters candidates by the selected range and applies
+// the longest common prefix (or the only match). Redraw produces a plain-text
+// snapshot: a horizontally clipped window, UTF-16 cursor/selection offsets and
+// display columns measured with std/console/term. No ANSI sequence is ever
+// generated here.
+//
+// Control characters, line/paragraph separators and bidi formatting controls
+// are rejected in the buffer, history, completion candidates and redraw
+// prompt. Every limit is validated before use and operations fail closed when
+// a limit would be exceeded; existing text is not partially modified.
+import {
+    codeUnitAt, graphemeBoundaries, isWellFormed, slice, startsWith
+}
+from "std/text";
+import {
+    clone
+}
+from "std/memory";
+import {
+    TermLimits, measure as termMeasure
+}
+from "std/console/term";
+export enum LineErrorKind {
+    InvalidLimits, InvalidPosition, InvalidText, BufferLimit, HistoryLimit, KillLimit, UndoLimit, CompletionLimit, CompletionHook, RedrawLimit
+}
+export struct LineError {
+    kind: LineErrorKind;
+    rule: string;
+    message: string;
+}
+export struct LineLimits {
+    maxUnits: int = 4096;
+    maxHistoryEntries: int = 128;
+    maxHistoryUnits: int = 65536;
+    maxKillUnits: int = 65536;
+    maxUndoEntries: int = 128;
+    maxUndoUnits: int = 262144;
+    maxCandidates: int = 256;
+    maxCandidateUnits: int = 4096;
+    maxColumns: int = 4096;
+    maxRedrawUnits: int = 65536;
+}
+export struct LineCompletionContext {
+    text: string;
+    cursor: int;
+    anchor: int;
+}
+export struct LineCompletion {
+    start: int;
+    end: int;
+    candidates: string[];
+}
+export struct LineCompletionResult {
+    applied: bool;
+    matches: int;
+    replacement: string;
+}
+export struct LineRedrawOptions {
+    width: int = 80;
+    prompt: string = "";
+}
+export struct LineSnapshot {
+    text: string;
+    prompt: string;
+    cursor: int;
+    cursorColumn: int;
+    selectionStart: int;
+    selectionEnd: int;
+    selectionStartColumn: int;
+    selectionEndColumn: int;
+    selectionVisible: bool;
+    leftClipped: bool;
+    rightClipped: bool;
+    width: int;
+    columns: int;
+}
+struct _Edit {
+    position: int;
+    removed: string;
+    added: string;
+    beforeAnchor: int;
+    beforeCursor: int;
+    afterAnchor: int;
+    afterCursor: int;
+}
+export struct LineEditor {
+    private _text: string;
+    private _cursor: int;
+    private _anchor: int;
+    private _history: string[];
+    private _historyIndex: int;
+    private _historyDraft: string;
+    private _kill: string;
+    private _undo: _Edit[];
+    private _redo: _Edit[];
+    private _undoUnits: int;
+    private _redoUnits: int;
+    private _limits: LineLimits;
+}
+const _MAX_UNITS: int = 1048576;
+const _MAX_HISTORY_ENTRIES: int = 4096;
+const _MAX_HISTORY_UNITS: int = 16777216;
+const _MAX_KILL_UNITS: int = 1048576;
+const _MAX_UNDO_ENTRIES: int = 4096;
+const _MAX_UNDO_UNITS: int = 16777216;
+const _MAX_CANDIDATES: int = 4096;
+const _MAX_CANDIDATE_UNITS: int = 65536;
+const _MAX_COLUMNS: int = 1048576;
+const _MAX_REDRAW_UNITS: int = 16777216;
+const _MAX_PROMPT_UNITS: int = 4096;
+fn _error(kind: LineErrorKind, rule:&string, message:&string): LineError => new LineError {
+    kind: kind, rule: clone(rule), message: clone(message)
+};
+fn _invalid(message:&string): LineError => _error(LineErrorKind.InvalidPosition, "console.line.position", message);
+fn _limit(kind: LineErrorKind, rule:&string, message:&string): LineError => _error(kind, rule, message);
+fn _unit(text:&string, index: int): int {
+    if index<0 || index>=text.length {
+        return - 1;
+    }
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        }
+    }
+}
+fn _control(value: int): bool => value>=0 && value <= 31 || value>=127 && value <= 159;
+fn _bidi(value: int): bool => value == 0x061C || value == 0x200E || value == 0x200F || value>=0x202A && value <= 0x202E || value>=0x2066 && value <= 0x2069;
+fn _unsafe(value: int): bool => _control(value) || _bidi(value) || value == 0x2028 || value == 0x2029;
+fn _validLimits(limits:&LineLimits): bool => limits.maxUnits>=1 && limits.maxUnits <= _MAX_UNITS && limits.maxHistoryEntries>=1 && limits.maxHistoryEntries <= _MAX_HISTORY_ENTRIES && limits.maxHistoryUnits>=1 && limits.maxHistoryUnits <= _MAX_HISTORY_UNITS && limits.maxKillUnits>=1 && limits.maxKillUnits <= _MAX_KILL_UNITS && limits.maxUndoEntries>=1 && limits.maxUndoEntries <= _MAX_UNDO_ENTRIES && limits.maxUndoUnits>=1 && limits.maxUndoUnits <= _MAX_UNDO_UNITS && limits.maxCandidates>=1 && limits.maxCandidates <= _MAX_CANDIDATES && limits.maxCandidateUnits>=1 && limits.maxCandidateUnits <= _MAX_CANDIDATE_UNITS && limits.maxColumns>=1 && limits.maxColumns <= _MAX_COLUMNS && limits.maxRedrawUnits>=1 && limits.maxRedrawUnits <= _MAX_REDRAW_UNITS;
+fn _checkText(text:&string, limit: int, limitRule:&string): Result<null, LineError> {
+    if text.length>limit {
+        return Err(_limit(LineErrorKind.InvalidText, limitRule, "text exceeds its limit"));
+    }
+    if !isWellFormed(text) {
+        return Err(_error(LineErrorKind.InvalidText, "console.line.text.malformed", "text is not well formed"));
+    }
+    let index = 0;
+    while index<text.length {
+        if _unsafe(_unit(text, index)) {
+            return Err(_error(LineErrorKind.InvalidText, "console.line.text.control", "text contains a control or bidi character"));
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _boundaryIndex(bounds:&int[], position: int): int {
+    let index = 0;
+    while index<bounds.length {
+        if bounds[index] == position {
+            return index;
+        }
+        if bounds[index]>position {
+            return - 1;
+        }
+        index += 1;
+    }
+    return - 1;
+}
+fn _previousBoundary(bounds:&int[], position: int): int {
+    let previous = 0;
+    let index = 0;
+    while index<bounds.length {
+        if bounds[index]>=position {
+            return previous;
+        }
+        previous = bounds[index];
+        index += 1;
+    }
+    return previous;
+}
+fn _nextBoundary(bounds:&int[], position: int): int {
+    let index = 0;
+    while index<bounds.length {
+        if bounds[index]>position {
+            return bounds[index];
+        }
+        index += 1;
+    }
+    return position;
+}
+fn _ceilingBoundary(bounds:&int[], position: int): int {
+    let index = 0;
+    while index<bounds.length {
+        if bounds[index]>=position {
+            return bounds[index];
+        }
+        index += 1;
+    }
+    return bounds[bounds.length - 1];
+}
+fn _wordGrapheme(value:&string): bool {
+    if value.length == 0 {
+        return false;
+    }
+    const first = _unit(value, 0);
+    if first>=128 {
+        return true;
+    }
+    return first>=65 && first <= 90 || first>=97 && first <= 122 || first>=48 && first <= 57 || first == 95;
+}
+fn _wordLeft(bounds:&int[], text:&string, position: int): int {
+    let index = _boundaryIndex(bounds, position) - 1;
+    while index>=0 && !_wordGrapheme(slice(text, bounds[index], bounds[index + 1])) {
+        index -= 1;
+    }
+    while index>=0 && _wordGrapheme(slice(text, bounds[index], bounds[index + 1])) {
+        index -= 1;
+    }
+    return bounds[index + 1];
+}
+fn _wordRight(bounds:&int[], text:&string, position: int): int {
+    let index = _boundaryIndex(bounds, position);
+    const count = bounds.length - 1;
+    while index<count && !_wordGrapheme(slice(text, bounds[index], bounds[index + 1])) {
+        index += 1;
+    }
+    while index<count && _wordGrapheme(slice(text, bounds[index], bounds[index + 1])) {
+        index += 1;
+    }
+    return bounds[index];
+}
+fn _commonPrefix(left:&string, right:&string): string {
+    const leftBounds = graphemeBoundaries(left);
+    const rightBounds = graphemeBoundaries(right);
+    let index = 0;
+    let end = 0;
+    while index + 1<leftBounds.length && index + 1<rightBounds.length {
+        if slice(left, leftBounds[index], leftBounds[index + 1]) != slice(right, rightBounds[index], rightBounds[index + 1]) {
+            break;
+        }
+        end = leftBounds[index + 1];
+        index += 1;
+    }
+    return slice(left, 0, end);
+}
+fn _columnBefore(widths:&int[], offsets:&int[], position: int): int {
+    let column = 0;
+    let index = 0;
+    while index + 1<offsets.length && offsets[index]<position {
+        column += widths[index];
+        index += 1;
+    }
+    return column;
+}
+export fn LineEditor.make(limits:&LineLimits): Result<LineEditor, LineError> {
+    if !_validLimits(limits) {
+        return Err(_error(LineErrorKind.InvalidLimits, "console.line.limits", "line editor limits are invalid"));
+    }
+    return Ok(new LineEditor {
+        _text: "", _cursor: 0, _anchor: 0, _history: [], _historyIndex: - 1, _historyDraft: "", _kill: "", _undo: [], _redo: [], _undoUnits: 0, _redoUnits: 0, _limits: clone(limits)
+    });
+}
+export fn LineEditor.default(): Result<LineEditor, LineError> => LineEditor.make(new LineLimits {});
+export fn LineEditor.text(self:&Self): string => self._text;
+export fn LineEditor.cursor(self:&Self): int => self._cursor;
+export fn LineEditor.anchor(self:&Self): int => self._anchor;
+export fn LineEditor.length(self:&Self): int => self._text.length;
+export fn LineEditor.graphemeCount(self:&Self): int => graphemeBoundaries(self._text).length - 1;
+export fn LineEditor.selectionStart(self:&Self): int {
+    if self._anchor<self._cursor {
+        return self._anchor;
+    }
+    return self._cursor;
+}
+export fn LineEditor.selectionEnd(self:&Self): int {
+    if self._anchor>self._cursor {
+        return self._anchor;
+    }
+    return self._cursor;
+}
+export fn LineEditor.selectedText(self:&Self): string => slice(self._text, self.selectionStart(), self.selectionEnd());
+export fn LineEditor.hasSelection(self:&Self): bool => self._anchor != self._cursor;
+export fn LineEditor.canUndo(self:&Self): bool => self._undo.length>0;
+export fn LineEditor.canRedo(self:&Self): bool => self._redo.length>0;
+export fn LineEditor.undoDepth(self:&Self): int => self._undo.length;
+export fn LineEditor.redoDepth(self:&Self): int => self._redo.length;
+export fn LineEditor.historyCount(self:&Self): int => self._history.length;
+export fn LineEditor.historyIndex(self:&Self): int => self._historyIndex;
+export fn LineEditor.historyAt(self:&Self, index: int): string | null {
+    if index<0 || index>=self._history.length {
+        return null;
+    }
+    return clone(self._history[index]);
+}
+export fn LineEditor.historyEntries(self:&Self): string[] => clone(self._history);
+export fn LineEditor.killText(self:&Self): string => self._kill;
+export fn LineEditor.limits(self:&Self): LineLimits => clone(self._limits);
+fn _move(self:&mut LineEditor, position: int, extend: bool) {
+    self._cursor = position;
+    if !extend {
+        self._anchor = position;
+    }
+}
+export fn LineEditor.select(self:&mut LineEditor, anchor: int, cursor: int): Result<null, LineError> {
+    if anchor<0 || cursor<0 || anchor>self._text.length || cursor>self._text.length {
+        return Err(_invalid("selection is outside the buffer"));
+    }
+    const bounds = graphemeBoundaries(self._text);
+    if _boundaryIndex(bounds, anchor)<0 || _boundaryIndex(bounds, cursor)<0 {
+        return Err(_invalid("selection must use grapheme boundaries"));
+    }
+    self._anchor = anchor;
+    self._cursor = cursor;
+    return Ok(null);
+}
+export fn LineEditor.selectAll(self:&mut LineEditor) {
+    self._anchor = 0;
+    self._cursor = self._text.length;
+}
+export fn LineEditor.clearSelection(self:&mut LineEditor) {
+    self._anchor = self._cursor;
+}
+export fn LineEditor.collapseSelection(self:&mut LineEditor, start: bool) {
+    if start {
+        self._cursor = self.selectionStart();
+    } else {
+        self._cursor = self.selectionEnd();
+    }
+    self._anchor = self._cursor;
+}
+fn _remember(self:&mut LineEditor, edit:&_Edit) {
+    self._redo.clear();
+    self._redoUnits = 0;
+    const cost = edit.removed.length + edit.added.length;
+    if cost>self._limits.maxUndoUnits {
+        self._undo.clear();
+        self._undoUnits = 0;
+        return;
+    }
+    while self._undo.length>=self._limits.maxUndoEntries || self._undoUnits + cost>self._limits.maxUndoUnits {
+        const oldest = self._undo.splice(0, 1);
+        if oldest.length == 0 {
+            break;
+        }
+        self._undoUnits = self._undoUnits - oldest[0].removed.length - oldest[0].added.length;
+    }
+    self._undo.push(clone(edit));
+    self._undoUnits = self._undoUnits + cost;
+}
+fn _edit(self:&mut LineEditor, start: int, end: int, value:&string, anchor: int, cursor: int, record: bool): Result<null, LineError> {
+    const bounds = graphemeBoundaries(self._text);
+    if start<0 || end<start || end>self._text.length || _boundaryIndex(bounds, start)<0 || _boundaryIndex(bounds, end)<0 {
+        return Err(_invalid("edit range must use UTF-16 grapheme boundaries"));
+    }
+    const nextLength = self._text.length - (end - start) + value.length;
+    if nextLength>self._limits.maxUnits {
+        return Err(_limit(LineErrorKind.BufferLimit, "console.line.buffer.limit", "line buffer exceeds its limit"));
+    }
+    const removed = slice(self._text, start, end);
+    let result = slice(self._text, 0, start) + value + slice(self._text, end, self._text.length);
+    const resultBounds = graphemeBoundaries(result);
+    const finalAnchor = _ceilingBoundary(resultBounds, anchor);
+    const finalCursor = _ceilingBoundary(resultBounds, cursor);
+    if record && result != self._text {
+        const beforeAnchor = self._anchor;
+        const beforeCursor = self._cursor;
+        const edit = new _Edit {
+            position: start, removed: removed, added: clone(value), beforeAnchor: beforeAnchor, beforeCursor: beforeCursor, afterAnchor: finalAnchor, afterCursor: finalCursor
+        };
+        _remember(self, &edit);
+    }
+    self._text = result;
+    self._anchor = finalAnchor;
+    self._cursor = finalCursor;
+    return Ok(null);
+}
+export fn LineEditor.setText(self:&mut LineEditor, value:&string): Result<null, LineError> {
+    _checkText(value, self._limits.maxUnits, "console.line.buffer.limit")?;
+    if value == self._text {
+        self._cursor = value.length;
+        self._anchor = self._cursor;
+        return Ok(null);
+    }
+    self._text = clone(value);
+    self._cursor = value.length;
+    self._anchor = self._cursor;
+    self._undo.clear();
+    self._redo.clear();
+    self._undoUnits = 0;
+    self._redoUnits = 0;
+    self._historyIndex = - 1;
+    self._historyDraft = "";
+    return Ok(null);
+}
+export fn LineEditor.clear(self:&mut LineEditor): Result<null, LineError> => self.setText("");
+export fn LineEditor.insert(self:&mut LineEditor, value:&string): Result<bool, LineError> {
+    _checkText(value, self._limits.maxUnits, "console.line.buffer.limit")?;
+    if value.length == 0 {
+        return Ok(false);
+    }
+    const start = self.selectionStart();
+    const end = self.selectionEnd();
+    _edit(self, start, end, value, start + value.length, start + value.length, true)?;
+    return Ok(true);
+}
+export fn LineEditor.replaceRange(self:&mut LineEditor, start: int, end: int, value:&string): Result<bool, LineError> {
+    _checkText(value, self._limits.maxUnits, "console.line.buffer.limit")?;
+    if value.length == 0 && start == end {
+        return Ok(false);
+    }
+    _edit(self, start, end, value, start + value.length, start + value.length, true)?;
+    return Ok(true);
+}
+export fn LineEditor.deleteSelection(self:&mut LineEditor): Result<bool, LineError> {
+    const start = self.selectionStart();
+    const end = self.selectionEnd();
+    if start == end {
+        return Ok(false);
+    }
+    _edit(self, start, end, "", start, start, true)?;
+    return Ok(true);
+}
+export fn LineEditor.deleteBackward(self:&mut LineEditor): Result<bool, LineError> {
+    const start = self.selectionStart();
+    const end = self.selectionEnd();
+    if start != end {
+        _edit(self, start, end, "", start, start, true)?;
+        return Ok(true);
+    }
+    if self._cursor == 0 {
+        return Ok(false);
+    }
+    const bounds = graphemeBoundaries(self._text);
+    const previous = _previousBoundary(bounds, self._cursor);
+    _edit(self, previous, self._cursor, "", previous, previous, true)?;
+    return Ok(true);
+}
+export fn LineEditor.deleteForward(self:&mut LineEditor): Result<bool, LineError> {
+    const start = self.selectionStart();
+    const end = self.selectionEnd();
+    if start != end {
+        _edit(self, start, end, "", start, start, true)?;
+        return Ok(true);
+    }
+    if self._cursor == self._text.length {
+        return Ok(false);
+    }
+    const bounds = graphemeBoundaries(self._text);
+    const next = _nextBoundary(bounds, self._cursor);
+    _edit(self, self._cursor, next, "", self._cursor, self._cursor, true)?;
+    return Ok(true);
+}
+export fn LineEditor.deleteWordBackward(self:&mut LineEditor): Result<bool, LineError> {
+    const start = self.selectionStart();
+    const end = self.selectionEnd();
+    if start != end {
+        _edit(self, start, end, "", start, start, true)?;
+        return Ok(true);
+    }
+    if self._cursor == 0 {
+        return Ok(false);
+    }
+    const bounds = graphemeBoundaries(self._text);
+    const previous = _wordLeft(bounds, self._text, self._cursor);
+    _edit(self, previous, self._cursor, "", previous, previous, true)?;
+    return Ok(true);
+}
+export fn LineEditor.deleteWordForward(self:&mut LineEditor): Result<bool, LineError> {
+    const start = self.selectionStart();
+    const end = self.selectionEnd();
+    if start != end {
+        _edit(self, start, end, "", start, start, true)?;
+        return Ok(true);
+    }
+    if self._cursor == self._text.length {
+        return Ok(false);
+    }
+    const bounds = graphemeBoundaries(self._text);
+    const next = _wordRight(bounds, self._text, self._cursor);
+    _edit(self, self._cursor, next, "", self._cursor, self._cursor, true)?;
+    return Ok(true);
+}
+export fn LineEditor.moveLeft(self:&mut LineEditor, extend: bool) {
+    if !extend && self._anchor != self._cursor {
+        const position = self.selectionStart();
+        _move(self, position, false);
+        return;
+    }
+    const bounds = graphemeBoundaries(self._text);
+    const position = _previousBoundary(bounds, self._cursor);
+    _move(self, position, extend);
+}
+export fn LineEditor.moveRight(self:&mut LineEditor, extend: bool) {
+    if !extend && self._anchor != self._cursor {
+        const position = self.selectionEnd();
+        _move(self, position, false);
+        return;
+    }
+    const bounds = graphemeBoundaries(self._text);
+    const position = _nextBoundary(bounds, self._cursor);
+    _move(self, position, extend);
+}
+export fn LineEditor.moveWordLeft(self:&mut LineEditor, extend: bool) {
+    if !extend && self._anchor != self._cursor {
+        const position = self.selectionStart();
+        _move(self, position, false);
+        return;
+    }
+    const bounds = graphemeBoundaries(self._text);
+    const position = _wordLeft(bounds, self._text, self._cursor);
+    _move(self, position, extend);
+}
+export fn LineEditor.moveWordRight(self:&mut LineEditor, extend: bool) {
+    if !extend && self._anchor != self._cursor {
+        const position = self.selectionEnd();
+        _move(self, position, false);
+        return;
+    }
+    const bounds = graphemeBoundaries(self._text);
+    const position = _wordRight(bounds, self._text, self._cursor);
+    _move(self, position, extend);
+}
+export fn LineEditor.moveLineStart(self:&mut LineEditor, extend: bool) {
+    _move(self, 0, extend);
+}
+export fn LineEditor.moveLineEnd(self:&mut LineEditor, extend: bool) {
+    const position = self._text.length;
+    _move(self, position, extend);
+}
+export fn LineEditor.addHistory(self:&mut LineEditor, entry:&string): Result<bool, LineError> {
+    _checkText(entry, self._limits.maxUnits, "console.line.history.limit")?;
+    if entry.length>self._limits.maxHistoryUnits {
+        return Err(_limit(LineErrorKind.HistoryLimit, "console.line.history.limit", "history entry exceeds its limit"));
+    }
+    if entry.length == 0 {
+        return Ok(false);
+    }
+    if self._history.length>0 && self._history[self._history.length - 1] == entry {
+        self._historyIndex = - 1;
+        self._historyDraft = "";
+        return Ok(false);
+    }
+    let units = 0;
+    let index = 0;
+    while index<self._history.length {
+        units += self._history[index].length;
+        index += 1;
+    }
+    while self._history.length>0 && (self._history.length>=self._limits.maxHistoryEntries || units + entry.length>self._limits.maxHistoryUnits) {
+        const oldest = self._history.splice(0, 1);
+        units = units - oldest[0].length;
+    }
+    self._history.push(clone(entry));
+    self._historyIndex = - 1;
+    self._historyDraft = "";
+    return Ok(true);
+}
+fn _setHistoryText(self:&mut LineEditor, value:&string) {
+    self._text = clone(value);
+    self._cursor = value.length;
+    self._anchor = self._cursor;
+    self._undo.clear();
+    self._redo.clear();
+    self._undoUnits = 0;
+    self._redoUnits = 0;
+}
+export fn LineEditor.historyUp(self:&mut LineEditor): bool {
+    if self._history.length == 0 {
+        return false;
+    }
+    if self._historyIndex<0 {
+        self._historyDraft = clone(self._text);
+        self._historyIndex = self._history.length - 1;
+    } else if self._historyIndex>0 {
+        self._historyIndex = self._historyIndex - 1;
+    } else {
+        return false;
+    }
+    const entry = clone(self._history[self._historyIndex]);
+    _setHistoryText(self, &entry);
+    return true;
+}
+export fn LineEditor.historyDown(self:&mut LineEditor): bool {
+    if self._historyIndex<0 {
+        return false;
+    }
+    if self._historyIndex + 1<self._history.length {
+        self._historyIndex = self._historyIndex + 1;
+        const entry = clone(self._history[self._historyIndex]);
+        _setHistoryText(self, &entry);
+        return true;
+    }
+    self._historyIndex = - 1;
+    const draft = clone(self._historyDraft);
+    _setHistoryText(self, &draft);
+    self._historyDraft = "";
+    return true;
+}
+export fn LineEditor.clearHistory(self:&mut LineEditor) {
+    self._history.clear();
+    self._historyIndex = - 1;
+    self._historyDraft = "";
+}
+fn _storeKill(self:&mut LineEditor, value:&string): Result<null, LineError> {
+    if value.length>self._limits.maxKillUnits {
+        return Err(_limit(LineErrorKind.KillLimit, "console.line.kill.limit", "kill text exceeds its limit"));
+    }
+    self._kill = clone(value);
+    return Ok(null);
+}
+export fn LineEditor.killToEnd(self:&mut LineEditor): Result<bool, LineError> {
+    const start = self.selectionStart();
+    const end = self.selectionEnd();
+    if start != end {
+        const killed = slice(self._text, start, end);
+        _storeKill(self, &killed)?;
+        _edit(self, start, end, "", start, start, true)?;
+        return Ok(true);
+    }
+    if self._cursor == self._text.length {
+        return Ok(false);
+    }
+    const killed = slice(self._text, self._cursor, self._text.length);
+    _storeKill(self, &killed)?;
+    _edit(self, self._cursor, self._text.length, "", self._cursor, self._cursor, true)?;
+    return Ok(true);
+}
+export fn LineEditor.killToStart(self:&mut LineEditor): Result<bool, LineError> {
+    const start = self.selectionStart();
+    const end = self.selectionEnd();
+    if start != end {
+        const killed = slice(self._text, start, end);
+        _storeKill(self, &killed)?;
+        _edit(self, start, end, "", start, start, true)?;
+        return Ok(true);
+    }
+    if self._cursor == 0 {
+        return Ok(false);
+    }
+    const killed = slice(self._text, 0, self._cursor);
+    _storeKill(self, &killed)?;
+    _edit(self, 0, self._cursor, "", 0, 0, true)?;
+    return Ok(true);
+}
+export fn LineEditor.killWordBackward(self:&mut LineEditor): Result<bool, LineError> {
+    const start = self.selectionStart();
+    const end = self.selectionEnd();
+    if start != end {
+        const killed = slice(self._text, start, end);
+        _storeKill(self, &killed)?;
+        _edit(self, start, end, "", start, start, true)?;
+        return Ok(true);
+    }
+    if self._cursor == 0 {
+        return Ok(false);
+    }
+    const bounds = graphemeBoundaries(self._text);
+    const previous = _wordLeft(bounds, self._text, self._cursor);
+    const killed = slice(self._text, previous, self._cursor);
+    _storeKill(self, &killed)?;
+    _edit(self, previous, self._cursor, "", previous, previous, true)?;
+    return Ok(true);
+}
+export fn LineEditor.killWordForward(self:&mut LineEditor): Result<bool, LineError> {
+    const start = self.selectionStart();
+    const end = self.selectionEnd();
+    if start != end {
+        const killed = slice(self._text, start, end);
+        _storeKill(self, &killed)?;
+        _edit(self, start, end, "", start, start, true)?;
+        return Ok(true);
+    }
+    if self._cursor == self._text.length {
+        return Ok(false);
+    }
+    const bounds = graphemeBoundaries(self._text);
+    const next = _wordRight(bounds, self._text, self._cursor);
+    const killed = slice(self._text, self._cursor, next);
+    _storeKill(self, &killed)?;
+    _edit(self, self._cursor, next, "", self._cursor, self._cursor, true)?;
+    return Ok(true);
+}
+export fn LineEditor.yank(self:&mut LineEditor): Result<bool, LineError> {
+    if self._kill.length == 0 {
+        return Ok(false);
+    }
+    const killed = clone(self._kill);
+    return self.insert(&killed);
+}
+export fn LineEditor.undo(self:&mut LineEditor): bool {
+    match self._undo.pop() {
+        edit: _Edit => {
+            const cost = edit.removed.length + edit.added.length;
+            self._undoUnits = self._undoUnits - cost;
+            let result = slice(self._text, 0, edit.position) + edit.removed + slice(self._text, edit.position + edit.added.length, self._text.length);
+            self._text = result;
+            self._anchor = edit.beforeAnchor;
+            self._cursor = edit.beforeCursor;
+            self._redo.push(edit);
+            self._redoUnits = self._redoUnits + cost;
+            while self._redo.length>self._limits.maxUndoEntries || self._redoUnits>self._limits.maxUndoUnits {
+                const oldest = self._redo.splice(0, 1);
+                if oldest.length == 0 {
+                    break;
+                }
+                self._redoUnits = self._redoUnits - oldest[0].removed.length - oldest[0].added.length;
+            }
+            return true;
+        }, null => {
+            return false;
+        }
+    }
+}
+export fn LineEditor.redo(self:&mut LineEditor): bool {
+    match self._redo.pop() {
+        edit: _Edit => {
+            const cost = edit.removed.length + edit.added.length;
+            self._redoUnits = self._redoUnits - cost;
+            let result = slice(self._text, 0, edit.position) + edit.added + slice(self._text, edit.position + edit.removed.length, self._text.length);
+            self._text = result;
+            self._anchor = edit.afterAnchor;
+            self._cursor = edit.afterCursor;
+            self._undo.push(edit);
+            self._undoUnits = self._undoUnits + cost;
+            while self._undo.length>self._limits.maxUndoEntries || self._undoUnits>self._limits.maxUndoUnits {
+                const oldest = self._undo.splice(0, 1);
+                if oldest.length == 0 {
+                    break;
+                }
+                self._undoUnits = self._undoUnits - oldest[0].removed.length - oldest[0].added.length;
+            }
+            return true;
+        }, null => {
+            return false;
+        }
+    }
+}
+fn _applyCompletion(self:&mut LineEditor, completion:&LineCompletion): Result<LineCompletionResult, LineError> {
+    const bounds = graphemeBoundaries(self._text);
+    if completion.start<0 || completion.end<completion.start || completion.end>self._text.length || _boundaryIndex(bounds, completion.start)<0 || _boundaryIndex(bounds, completion.end)<0 {
+        return Err(_error(LineErrorKind.CompletionLimit, "console.line.completion.range", "completion range must use UTF-16 grapheme boundaries"));
+    }
+    if completion.candidates.length>self._limits.maxCandidates {
+        return Err(_limit(LineErrorKind.CompletionLimit, "console.line.completion.limit", "completion candidate list exceeds its limit"));
+    }
+    const prefix = slice(self._text, completion.start, completion.end);
+    let matches: string[] = [];
+    let index = 0;
+    while index<completion.candidates.length {
+        const candidate = &completion.candidates[index];
+        _checkText(candidate, self._limits.maxCandidateUnits, "console.line.completion.limit")?;
+        if startsWith(candidate, prefix) {
+            matches.push(clone(candidate));
+        }
+        index += 1;
+    }
+    if matches.length == 0 {
+        return Ok(new LineCompletionResult {
+            applied: false, matches: 0, replacement: ""
+        });
+    }
+    let replacement = clone(matches[0]);
+    if matches.length>1 {
+        replacement = _commonPrefix(matches[0], matches[1]);
+        let nextMatch = 2;
+        while nextMatch<matches.length {
+            replacement = _commonPrefix(replacement, matches[nextMatch]);
+            nextMatch += 1;
+        }
+    }
+    if replacement == prefix {
+        return Ok(new LineCompletionResult {
+            applied: false, matches: matches.length, replacement: clone(replacement)
+        });
+    }
+    _edit(self, completion.start, completion.end, replacement, completion.start + replacement.length, completion.start + replacement.length, true)?;
+    return Ok(new LineCompletionResult {
+        applied: true, matches: matches.length, replacement: replacement
+    });
+}
+export fn LineEditor.applyCompletion(self:&mut LineEditor, completion:&LineCompletion): Result<LineCompletionResult, LineError> => _applyCompletion(self, completion);
+export fn LineEditor.complete(self:&mut LineEditor, hook:&fn(&LineCompletionContext): Result<LineCompletion, string>): Result<LineCompletionResult, LineError> {
+    const context = new LineCompletionContext {
+        text: clone(self._text), cursor: self._cursor, anchor: self._anchor
+    };
+    match hook(&context) {
+        Ok(completion) => {
+            return _applyCompletion(self, &completion);
+        }, Err(_) => {
+            return Err(_error(LineErrorKind.CompletionHook, "console.line.completion.hook", "completion hook failed"));
+        }
+    }
+}
+fn _glyphWidth(value:&string, limits:&LineLimits): Result<int, LineError> {
+    const termLimits = new TermLimits {
+        maxTextUnits: limits.maxUnits, maxOutputUnits: limits.maxRedrawUnits, maxWidth: limits.maxColumns, maxSgrUnits: 1
+    };
+    match termMeasure(value, &termLimits) {
+        Ok(width) => {
+            return Ok(width);
+        }, Err(_) => {
+            return Err(_limit(LineErrorKind.RedrawLimit, "console.line.redraw.width", "line text does not fit the redraw width"));
+        }
+    }
+}
+fn _checkPrompt(value:&string): Result<null, LineError> {
+    if value.length>_MAX_PROMPT_UNITS {
+        return Err(_limit(LineErrorKind.RedrawLimit, "console.line.redraw.prompt", "redraw prompt exceeds its limit"));
+    }
+    if !isWellFormed(value) {
+        return Err(_limit(LineErrorKind.RedrawLimit, "console.line.redraw.prompt", "redraw prompt is not well formed"));
+    }
+    let index = 0;
+    while index<value.length {
+        if _unsafe(_unit(value, index)) {
+            return Err(_limit(LineErrorKind.RedrawLimit, "console.line.redraw.prompt", "redraw prompt contains a control or bidi character"));
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+export fn LineEditor.redraw(self:&Self, options:&LineRedrawOptions): Result<LineSnapshot, LineError> {
+    if options.width<1 || options.width>self._limits.maxColumns {
+        return Err(_limit(LineErrorKind.RedrawLimit, "console.line.redraw.width", "redraw width is out of range"));
+    }
+    _checkPrompt(&options.prompt)?;
+    const offsets = graphemeBoundaries(self._text);
+    const count = offsets.length - 1;
+    let widths: int[] = [];
+    let index = 0;
+    while index<count {
+        widths.push(_glyphWidth(slice(self._text, offsets[index], offsets[index + 1]), &self._limits)?);
+        index += 1;
+    }
+    const cursorIndex = _boundaryIndex(offsets, self._cursor);
+    if cursorIndex<0 {
+        return Err(_invalid("cursor is not on a grapheme boundary"));
+    }
+    let start = 0;
+    let cursorColumn = _columnBefore(&widths, &offsets, self._cursor);
+    if cursorColumn>=options.width {
+        start = cursorIndex;
+        let used = 0;
+        while start>0 {
+            const width = widths[start - 1];
+            if used + width>options.width - 1 {
+                break;
+            }
+            used += width;
+            start -= 1;
+        }
+        cursorColumn = used;
+    }
+    let end = start;
+    let columns = 0;
+    while end<count && columns + widths[end] <= options.width {
+        columns += widths[end];
+        end += 1;
+    }
+    const textStart = offsets[start];
+    const textEnd = offsets[end];
+    const text = slice(self._text, textStart, textEnd);
+    const snapshotCursor = self._cursor - textStart;
+    const selectionStart = self.selectionStart();
+    const selectionEnd = self.selectionEnd();
+    let visibleSelectionStart = selectionStart;
+    let visibleSelectionEnd = selectionEnd;
+    if visibleSelectionStart<textStart {
+        visibleSelectionStart = textStart;
+    }
+    if visibleSelectionStart>textEnd {
+        visibleSelectionStart = textEnd;
+    }
+    if visibleSelectionEnd<textStart {
+        visibleSelectionEnd = textStart;
+    }
+    if visibleSelectionEnd>textEnd {
+        visibleSelectionEnd = textEnd;
+    }
+    const absoluteSelectionStartColumn = _columnBefore(&widths, &offsets, visibleSelectionStart);
+    const absoluteSelectionEndColumn = _columnBefore(&widths, &offsets, visibleSelectionEnd);
+    const baseColumn = _columnBefore(&widths, &offsets, textStart);
+    if options.prompt.length + text.length>self._limits.maxRedrawUnits {
+        return Err(_limit(LineErrorKind.RedrawLimit, "console.line.redraw.limit", "redraw output exceeds its limit"));
+    }
+    return Ok(new LineSnapshot {
+        text: text, prompt: clone(options.prompt), cursor: snapshotCursor, cursorColumn: cursorColumn, selectionStart: visibleSelectionStart - textStart, selectionEnd: visibleSelectionEnd - textStart, selectionStartColumn: absoluteSelectionStartColumn - baseColumn, selectionEndColumn: absoluteSelectionEndColumn - baseColumn, selectionVisible: selectionStart != selectionEnd && visibleSelectionEnd>visibleSelectionStart, leftClipped: start>0, rightClipped: end<count, width: options.width, columns: columns
+    });
+}
+export fn LineSnapshot.render(self:&Self): string => self.prompt + self.text;
+export fn LineSnapshot.selectionText(self:&Self): string => slice(self.text, self.selectionStart, self.selectionEnd);

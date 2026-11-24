@@ -903,6 +903,7 @@ struct VglContext {
     int32_t owned;
 #if defined(__APPLE__)
     CGLContextObj cgl;
+    CGLContextObj previous_cgl;
     CGLPixelFormatObj pixel_format;
 #endif
     int32_t debug_installed;
@@ -1630,6 +1631,7 @@ VGL_API VglContext* VGL_CALL vglContextCreate(int32_t api, int32_t debug_output)
         CGLDestroyPixelFormat(pixel_format);
         return NULL;
     }
+    CGLContextObj previous_cgl = CGLGetCurrentContext();
     if (CGLSetCurrentContext(cgl) != kCGLNoError) {
         CGLDestroyContext(cgl);
         CGLDestroyPixelFormat(pixel_format);
@@ -1643,6 +1645,7 @@ VGL_API VglContext* VGL_CALL vglContextCreate(int32_t api, int32_t debug_output)
         return NULL;
     }
     context->cgl = cgl;
+    context->previous_cgl = previous_cgl;
     context->pixel_format = pixel_format;
     context->owned = 1;
     if (debug_output) context->debug_installed = context->debug_installed || 0;
@@ -1672,6 +1675,7 @@ VGL_API void VGL_CALL vglContextDestroy(VglContext* context) {
             CGLDestroyContext(context->cgl);
         }
         if (context->pixel_format) CGLDestroyPixelFormat(context->pixel_format);
+        if (context->previous_cgl) CGLSetCurrentContext(context->previous_cgl);
     }
 #endif
     free(context);

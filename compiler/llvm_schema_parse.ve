@@ -1,9 +1,13 @@
 // AOT typed JSON construction. This module consumes only the immutable
 // compiler-checked decoder plan recorded on the intrinsic call.
 import {
-    TypeStore, SemanticType, NominalKind
+    TypeStore, SemanticType, SemanticConstant, NominalKind
 }
 from "./semantic_types";
+import {
+    ConstValue
+}
+from "./const_eval";
 import {
     NativeTypeCatalog, llvmType, llvmWords, llvmPrivateTypeSymbol
 }
@@ -458,8 +462,13 @@ fn jsonScalar(builder: &mut LlvmBuilder, lifetime: &mut LlvmLifetimes, globals: 
         }, TypedDecodeScalar.Integer(kind) => {
             if kind.bits!=32 || !kind.signed{return jsonInteger(builder,lifetime,globals,store,records,json,jsonType,target,&kind);}
             return numericCall(builder, lifetime, store, json, target, intResultType, intHelper);
-        }, TypedDecodeScalar.Float(_) => {
-            return numericCall(builder, lifetime, store, json, target, floatResultType, floatHelper);
+        }, TypedDecodeScalar.Float(bits) => {
+            const wide=store.internType(SemanticType.Float64())?;
+            const decoded=numericCall(builder, lifetime, store, json, wide, floatResultType, floatHelper)?;
+            if bits==64{return Ok(decoded);}
+            const narrowed=builder.temp()?;
+            builder.instruction(narrowed+" = fptrunc double "+decoded.value.name+" to float")?;
+            return Ok(new ScalarValue{valid:decoded.valid,value:new LlvmValue{name:narrowed,typeId:target,owned:false}});
         }, TypedDecodeScalar.Enumeration(info) => {
             return jsonEnum(builder,lifetime,globals,store,records,json,jsonType,&info,intResultType,intHelper);
         }, _ => {
@@ -1027,29 +1036,82 @@ fn graphRecord(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut
     while i<fields.length{init.field(builder,lifetime,store,records,fields[i].name,&values[i])?;i+=1;}
     const value=init.finish(builder,lifetime,store,records)?;return graphSuccess(builder,lifetime,store,&value);
 }
+fn fixedSequenceLength(store:&TypeStore,node:&SchemaNode):Result<int,string>{
+    match store.getType(node.sourceTypeId)?{
+        SemanticType.FixedArray(value)=>{return Ok(value.length);},
+        SemanticType.SizedArray(value)=>{match store.getConstant(value.length)?{
+            SemanticConstant.Value(item)=>{match item{ConstValue.Integer(number)=>{if number.negative{return Err("schema array length cannot be negative");}return Ok(int(number.magnitude));},_=>{return Err("schema array length must be an integer constant");}}},
+            _=>{return Err("schema array length is not a resolved constant");}
+        }},
+        _=>{return Ok(-1);}
+    }
+}
+fn graphSequenceIndex(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
+    fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,element:int,jsonType:int,inputName:&string,position:&LlvmValue,path:&LlvmValue):Result<LlvmValue,string>{
+    const ordinalName=builder.temp()?;builder.instruction(ordinalName+" = call ptr @vr_int_string(i32 "+position.name+")")?;
+    const ordinal=new LlvmValue{name:ordinalName,typeId:fact.typeMetadata[2],owned:true};lifetime.track(builder,store,&ordinal)?;
+    const slash=textLiteral(globals,builder,lifetime,store,"/")?;const prefix=graphPath(builder,lifetime,store,path,&slash)?;
+    const childPath=graphPath(builder,lifetime,store,&prefix,&ordinal)?;
+    const address=builder.temp()?;builder.instruction(address+" = call ptr @vr_arr_at(ptr "+inputName+", i32 "+position.name+")")?;
+    const jsonValue=builder.load(store,new LlvmBinding{address:address,typeId:jsonType})?;
+    return graphChild(builder,lifetime,store,fact,graph,element,&jsonValue,&childPath);
+}
 fn graphSequence(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
     records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,node:&SchemaNode,element:int,json:&LlvmValue,path:&LlvmValue):Result<bool,string>{
     const tag=extractJsonTag(builder,store,json.typeId,json)?;const arrayTag=variantTag(store,records,json.typeId,"Array")?;
     const isArray=builder.temp()?;builder.instruction(isArray+" = icmp eq i64 "+tag+", "+toString(arrayTag))?;
     graphRequire(builder,lifetime,globals,store,records,fact.typeMetadata[3],isArray,"TypeMismatch",path,"JSON value is not an array")?;
     const jsonArrayType=fieldType(store,records,json.typeId,"Array")?;const input=payloadValue(builder,store,json,jsonArrayType)?;
-    const childType=graph.nodes[element].sourceTypeId;const width=llvmWords(store,childType)?*8;
+    const childType=graph.nodes[element].sourceTypeId;
+    const count=builder.temp()?;builder.instruction(count+" = call i32 @vr_arr_len(ptr "+input.name+")")?;
+    const fixed=fixedSequenceLength(store,node)?;
+    const integer=store.internType(SemanticType.Int())?;const index=builder.slot(store,integer,true)?;
+    const width=llvmWords(store,childType)?*8;
+    if fixed>=0{
+        const exact=builder.temp()?;builder.instruction(exact+" = icmp eq i32 "+count+", "+toString(fixed))?;
+        graphRequire(builder,lifetime,globals,store,records,fact.typeMetadata[3],exact,"TypeMismatch",path,"JSON array length does not match the fixed array type")?;
+        // Decode into a temporary dynamic array so partial input can be
+        // cleaned on error, then move each element into fixed inline storage.
+        let fixedClone="null";let fixedDrop="null";if nativeResource(store,childType)?{fixedClone="@"+llvmElementCloneName(store,childType)?;fixedDrop="@"+llvmElementDropName(store,childType)?;}
+        const tempName=builder.temp()?;builder.instruction(tempName+" = call ptr @vr_arr_new(ptr null, i64 0, i64 "+toString(width)+", ptr "+fixedClone+", ptr "+fixedDrop+")")?;
+        const tempArray=new LlvmValue{name:tempName,typeId:store.internType(SemanticType.Array(childType))?,owned:true};lifetime.track(builder,store,&tempArray)?;
+        const fixedIteration=lifetime.temporaryCount();
+        const fixedLoop=builder.freshLabel("schema_graph_fixed_loop")?;const fixedBody=builder.freshLabel("schema_graph_fixed_body")?;const fixedDone=builder.freshLabel("schema_graph_fixed_done")?;
+        builder.terminate("br label %"+fixedLoop)?;builder.label(fixedLoop)?;const fixedPosition=builder.load(store,&index)?;
+        const fixedMore=builder.temp()?;builder.instruction(fixedMore+" = icmp slt i32 "+fixedPosition.name+", "+toString(fixed))?;
+        builder.terminate("br i1 "+fixedMore+", label %"+fixedBody+", label %"+fixedDone)?;builder.label(fixedBody)?;
+        const fixedChild=graphSequenceIndex(builder,lifetime,globals,store,fact,graph,element,json.typeId,&input.name,&fixedPosition,path)?;
+        const fixedItem=builder.slot(store,childType,false)?;builder.store(store,&fixedItem,&fixedChild)?;
+        builder.instruction("call void @vr_arr_push(ptr "+tempName+", ptr "+fixedItem.address+")")?;
+        lifetime.cleanupTemporariesFrom(builder,store,fixedIteration)?;
+        const fixedNext=builder.temp()?;builder.instruction(fixedNext+" = add i32 "+fixedPosition.name+", 1")?;
+        builder.store(store,&index,new LlvmValue{name:fixedNext,typeId:integer,owned:false})?;builder.terminate("br label %"+fixedLoop)?;
+        builder.label(fixedDone)?;
+        let bytes=fixed*width;if bytes==0{bytes=8;}
+        const buffer=builder.scratch(bytes)?;const moveIndex=builder.slot(store,integer,true)?;
+        const moveLoop=builder.freshLabel("schema_graph_fixed_move")?;const moveBody=builder.freshLabel("schema_graph_fixed_move_body")?;const moveDone=builder.freshLabel("schema_graph_fixed_move_done")?;
+        builder.terminate("br label %"+moveLoop)?;builder.label(moveLoop)?;const movePosition=builder.load(store,&moveIndex)?;
+        const moveMore=builder.temp()?;builder.instruction(moveMore+" = icmp slt i32 "+movePosition.name+", "+toString(fixed))?;
+        builder.terminate("br i1 "+moveMore+", label %"+moveBody+", label %"+moveDone)?;builder.label(moveBody)?;
+        const moveOffset=builder.temp()?;builder.instruction(moveOffset+" = mul i32 "+movePosition.name+", "+toString(width))?;
+        const destination=builder.temp()?;builder.instruction(destination+" = getelementptr i8, ptr "+buffer+", i32 "+moveOffset)?;
+        builder.instruction("call void @vr_arr_remove(ptr "+destination+", ptr "+tempName+", i32 0)")?;
+        const moveNext=builder.temp()?;builder.instruction(moveNext+" = add i32 "+movePosition.name+", 1")?;
+        builder.store(store,&moveIndex,new LlvmValue{name:moveNext,typeId:integer,owned:false})?;builder.terminate("br label %"+moveLoop)?;
+        builder.label(moveDone)?;lifetime.dispose(builder,store,&tempArray)?;
+        let fixedValue=builder.load(store,new LlvmBinding{address:buffer,typeId:node.sourceTypeId})?;
+        fixedValue.owned=nativeResource(store,node.sourceTypeId)?;lifetime.track(builder,store,&fixedValue)?;
+        return graphSuccess(builder,lifetime,store,&fixedValue);
+    }
     let cloneName="null";let dropName="null";if nativeResource(store,childType)?{cloneName="@"+llvmElementCloneName(store,childType)?;dropName="@"+llvmElementDropName(store,childType)?;}
     const arrayName=builder.temp()?;builder.instruction(arrayName+" = call ptr @vr_arr_new(ptr null, i64 0, i64 "+toString(width)+", ptr "+cloneName+", ptr "+dropName+")")?;
     const array=new LlvmValue{name:arrayName,typeId:node.sourceTypeId,owned:true};lifetime.track(builder,store,&array)?;
-    const iteration=lifetime.temporaryCount();const integer=store.internType(SemanticType.Int())?;const index=builder.slot(store,integer,true)?;
-    const count=builder.temp()?;builder.instruction(count+" = call i32 @vr_arr_len(ptr "+input.name+")")?;
+    const iteration=lifetime.temporaryCount();
     const loop=builder.freshLabel("schema_graph_array_loop")?;const body=builder.freshLabel("schema_graph_array_body")?;const done=builder.freshLabel("schema_graph_array_done")?;
     builder.terminate("br label %"+loop)?;builder.label(loop)?;const position=builder.load(store,&index)?;
     const more=builder.temp()?;builder.instruction(more+" = icmp slt i32 "+position.name+", "+count)?;
     builder.terminate("br i1 "+more+", label %"+body+", label %"+done)?;builder.label(body)?;
-    const ordinalName=builder.temp()?;builder.instruction(ordinalName+" = call ptr @vr_int_string(i32 "+position.name+")")?;
-    const ordinal=new LlvmValue{name:ordinalName,typeId:fact.typeMetadata[2],owned:true};lifetime.track(builder,store,&ordinal)?;
-    const slash=textLiteral(globals,builder,lifetime,store,"/")?;const prefix=graphPath(builder,lifetime,store,path,&slash)?;
-    const childPath=graphPath(builder,lifetime,store,&prefix,&ordinal)?;
-    const address=builder.temp()?;builder.instruction(address+" = call ptr @vr_arr_at(ptr "+input.name+", i32 "+position.name+")")?;
-    const jsonValue=builder.load(store,new LlvmBinding{address:address,typeId:json.typeId})?;
-    const child=graphChild(builder,lifetime,store,fact,graph,element,&jsonValue,&childPath)?;
+    const child=graphSequenceIndex(builder,lifetime,globals,store,fact,graph,element,json.typeId,&input.name,&position,path)?;
     const item=builder.slot(store,childType,false)?;builder.store(store,&item,&child)?;
     // vr_arr_push clones the borrowed element. Dispose the temporary exactly
     // once after insertion, including nested arrays and nullable records.
@@ -1059,8 +1121,69 @@ fn graphSequence(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&m
     builder.store(store,&index,new LlvmValue{name:next,typeId:integer,owned:false})?;builder.terminate("br label %"+loop)?;
     builder.label(done)?;return graphSuccess(builder,lifetime,store,&array);
 }
+fn graphTaggedEnumDecode(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
+    records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,node:&SchemaNode,variants:&SchemaVariant[],json:&LlvmValue,path:&LlvmValue):Result<bool,string>{
+    const textType=fact.typeMetadata[2];const errorType=fact.typeMetadata[3];
+    const keyHelper=checkedHelper(fact,"Json.checkRecordKeys")?;const fieldHelper=checkedHelper(fact,"Json.get")?;const replaceHelper=checkedHelper(fact,"replaceAll")?;
+    const textArray=store.internType(SemanticType.Array(textType))?;let keys=beginNativeArray(builder,store,textArray,variants.length)?;
+    let i=0;while i<variants.length{const key=textLiteral(globals,builder,lifetime,store,variants[i].name)?;keys.push(builder,lifetime,store,&key)?;i+=1;}
+    const expected=keys.finish(builder,lifetime,store)?;let call=beginDirectCall(store,keyHelper.signature,keyHelper.function)?;
+    call.argumentValue(builder,lifetime,store,json,false)?;call.argumentValue(builder,lifetime,store,&expected,false)?;
+    const checked=call.finish(builder,lifetime,store)?;const tag=extractJsonTag(builder,store,checked.typeId,&checked)?;
+    const valid=builder.temp()?;builder.instruction(valid+" = icmp eq i64 "+tag+", 1")?;
+    const good=builder.freshLabel("schema_enum_keys")?;const bad=builder.freshLabel("schema_enum_key_failure")?;
+    builder.terminate("br i1 "+valid+", label %"+good+", label %"+bad)?;builder.label(bad)?;
+    const keyErrorType=match store.getType(checked.typeId)?{SemanticType.Result(pair)=>pair.second,_=>{return Err("payload enum key check lost its Result type");}};
+    const keyError=payloadValue(builder,store,&checked,keyErrorType)?;const keySlot=builder.slot(store,keyErrorType,false)?;builder.store(store,&keySlot,&keyError)?;
+    const kindField=llvmFieldAddress(builder,store,records,&keySlot,"kind")?;const keyField=llvmFieldAddress(builder,store,records,&keySlot,"key")?;
+    const messageField=llvmFieldAddress(builder,store,records,&keySlot,"message")?;
+    const kindValue=builder.load(store,&kindField)?;const kindTag=extractJsonTag(builder,store,kindField.typeId,&kindValue)?;
+    const keyValue=builder.load(store,&keyField)?;const message=builder.load(store,&messageField)?;
+    const suffix=keyPointerPath(builder,lifetime,globals,store,&keyValue,textType,&replaceHelper)?;
+    const fullPath=graphPath(builder,lifetime,store,path,&suffix)?;
+    const schemaKind=fieldType(store,records,errorType,"kind")?;
+    const notObject=variantTag(store,records,kindField.typeId,"NotObject")?;const limit=variantTag(store,records,kindField.typeId,"LimitExceeded")?;
+    const unknown=variantTag(store,records,kindField.typeId,"Unknown")?;const duplicate=variantTag(store,records,kindField.typeId,"Duplicate")?;
+    let mapped=toString(variantTag(store,records,schemaKind,"TypeMismatch")?);let keyless="false";
+    const roles=["LimitExceeded","UnknownField","DuplicateField"];const tags=[limit,unknown,duplicate];
+    i=0;while i<roles.length{const same=builder.temp()?;builder.instruction(same+" = icmp eq i64 "+kindTag+", "+toString(tags[i]))?;
+        const next=builder.temp()?;builder.instruction(next+" = select i1 "+same+", i64 "+toString(variantTag(store,records,schemaKind,roles[i])?)+", i64 "+mapped)?;mapped=next;
+        if i==0{keyless=same;}i+=1;}
+    const isObject=builder.temp()?;builder.instruction(isObject+" = icmp eq i64 "+kindTag+", "+toString(notObject))?;
+    keyless=combineOr(builder,keyless,isObject)?;const errorPath=selectValue(builder,store,keyless,textType,path,&fullPath)?;
+    const errorKind=dynamicEnumValue(builder,store,schemaKind,mapped)?;
+    const error=errorValueWithKind(builder,lifetime,store,records,errorType,&errorKind,&errorPath,&message)?;
+    builder.store(store,new LlvmBinding{address:"%error",typeId:errorType},&error)?;lifetime.transfer(builder,store,&error)?;
+    lifetime.cleanupTemporariesFrom(builder,store,0)?;builder.terminate("ret i1 false")?;builder.label(good)?;
+    const intType=store.internType(SemanticType.Int())?;const count=builder.slot(store,intType,true)?;
+    let countValue="0";
+    i=0;while i<variants.length{
+        const lookup=jsonField(builder,lifetime,globals,store,json,variants[i].name,&fieldHelper)?;
+        const lookupTag=extractJsonTag(builder,store,lookup.typeId,&lookup)?;const nullType=store.internType(SemanticType.Null())?;
+        const absent=memberTag(store,lookup.typeId,nullType)?;const present=builder.temp()?;builder.instruction(present+" = icmp ne i64 "+lookupTag+", "+toString(absent))?;
+        const wide=builder.temp()?;builder.instruction(wide+" = zext i1 "+present+" to i32")?;
+        const total=builder.temp()?;builder.instruction(total+" = add i32 "+countValue+", "+wide)?;countValue=total;i+=1;
+    }
+    builder.store(store,&count,new LlvmValue{name:countValue,typeId:intType,owned:false})?;
+    const one=builder.temp()?;builder.instruction(one+" = icmp eq i32 "+countValue+", 1")?;
+    graphRequire(builder,lifetime,globals,store,records,errorType,one,"TypeMismatch",path,"payload enum requires exactly one variant key")?;
+    i=0;while i<variants.length{
+        const variant=&variants[i];const payload=match variant.payload{value:int=>value,null=>{return Err("payload enum variant has no checked payload");}};
+        const lookup=jsonField(builder,lifetime,globals,store,json,variant.name,&fieldHelper)?;
+        const lookupTag=extractJsonTag(builder,store,lookup.typeId,&lookup)?;const nullType=store.internType(SemanticType.Null())?;
+        const absent=memberTag(store,lookup.typeId,nullType)?;const present=builder.temp()?;builder.instruction(present+" = icmp ne i64 "+lookupTag+", "+toString(absent))?;
+        const yes=builder.freshLabel("schema_enum_variant")?;const no=builder.freshLabel("schema_enum_next")?;
+        builder.terminate("br i1 "+present+", label %"+yes+", label %"+no)?;builder.label(yes)?;
+        const child=jsonPayload(builder,store,&lookup,lookup.typeId,json.typeId)?;
+        const value=graphChild(builder,lifetime,store,fact,graph,payload,&child,path)?;
+        const tagged=llvmTaggedValue(builder,lifetime,store,records,node.sourceTypeId,variantTag(store,records,node.sourceTypeId,variant.name)?,clone(value))?;
+        graphSuccess(builder,lifetime,store,&tagged)?;builder.label(no)?;i+=1;
+    }
+    return graphFailure(builder,lifetime,globals,store,records,errorType,"TypeMismatch",path,"payload enum has no matching variant key");
+}
 fn graphUnion(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
     records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,node:&SchemaNode,variants:&SchemaVariant[],json:&LlvmValue,path:&LlvmValue):Result<bool,string>{
+    if node.taggedEnum{return graphTaggedEnumDecode(builder,lifetime,globals,store,records,fact,graph,node,variants,json,path);}
     let nullable=false;let payload=-1;let i=0;
     while i<variants.length{match variants[i].payload{id:int=>{payload=id;},null=>{nullable=true;}}i+=1;}
     if nullable{
@@ -1144,6 +1267,281 @@ fn decodeGraphInto(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:
     putResult(builder,lifetime,store,records,output,resultType,1,&decoded)?;builder.terminate("br label %"+done)?;builder.label(no)?;
     let failure=builder.load(store,&error)?;failure.owned=true;lifetime.track(builder,store,&failure)?;
     putResult(builder,lifetime,store,records,output,resultType,0,&failure)?;builder.terminate("br label %"+done)?;return Ok(true);
+}
+fn validateSuccess(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,store:&TypeStore):Result<bool,string>{
+    lifetime.cleanupTemporariesFrom(builder,store,0)?;builder.terminate("ret i1 true")?;return Ok(true);
+}
+fn validateChild(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,store:&mut TypeStore,fact:&CheckedRuntimeIntrinsic,
+    graph:&SchemaGraph,index:int,json:&LlvmValue,path:&LlvmValue):Result<bool,string>{
+    if index<0 || index>=graph.nodes.length{return Err("partial validation child reference is outside its checked graph");}
+    const input=builder.slot(store,json.typeId,false)?;builder.store(store,&input,json)?;
+    const valid=builder.temp()?;const next=builder.temp()?;builder.instruction(next+" = add i32 %depth, 1")?;
+    builder.instruction(valid+" = call i1 @"+graphValidateHelperName(store,fact,graph,index)?+"(ptr "+input.address+", ptr %error, ptr "+path.name+", ptr %work, i32 "+next+")")?;
+    const good=builder.freshLabel("schema_validate_child")?;const bad=builder.freshLabel("schema_validate_propagate")?;
+    builder.terminate("br i1 "+valid+", label %"+good+", label %"+bad)?;builder.label(bad)?;
+    lifetime.cleanupTemporariesFrom(builder,store,0)?;builder.terminate("ret i1 false")?;builder.label(good)?;return Ok(true);
+}
+fn validateGraphRecord(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
+    records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,node:&SchemaNode,json:&LlvmValue,path:&LlvmValue):Result<bool,string>{
+    const fields=match &node.shape{SchemaShape.Record(value)=>clone(value),_=>{return Err("partial validation record helper lost its checked shape");}};
+    const textType=fact.typeMetadata[2];const errorType=fact.typeMetadata[3];
+    const keyHelper=checkedHelper(fact,"Json.checkRecordKeys")?;const fieldHelper=checkedHelper(fact,"Json.get")?;
+    const replaceHelper=checkedHelper(fact,"replaceAll")?;
+    const textArray=store.internType(SemanticType.Array(textType))?;let keys=beginNativeArray(builder,store,textArray,fields.length)?;
+    let i=0;while i<fields.length{const key=textLiteral(globals,builder,lifetime,store,fields[i].name)?;keys.push(builder,lifetime,store,&key)?;i+=1;}
+    const expected=keys.finish(builder,lifetime,store)?;let call=beginDirectCall(store,keyHelper.signature,keyHelper.function)?;
+    call.argumentValue(builder,lifetime,store,json,false)?;call.argumentValue(builder,lifetime,store,&expected,false)?;
+    const checked=call.finish(builder,lifetime,store)?;const tag=extractJsonTag(builder,store,checked.typeId,&checked)?;
+    const valid=builder.temp()?;builder.instruction(valid+" = icmp eq i64 "+tag+", 1")?;
+    const good=builder.freshLabel("schema_validate_keys")?;const bad=builder.freshLabel("schema_validate_key_failure")?;
+    builder.terminate("br i1 "+valid+", label %"+good+", label %"+bad)?;builder.label(bad)?;
+    const keyErrorType=match store.getType(checked.typeId)?{SemanticType.Result(pair)=>pair.second,_=>{return Err("partial validation key check lost its Result type");}};
+    const keyError=payloadValue(builder,store,&checked,keyErrorType)?;const keySlot=builder.slot(store,keyErrorType,false)?;builder.store(store,&keySlot,&keyError)?;
+    const kindField=llvmFieldAddress(builder,store,records,&keySlot,"kind")?;const keyField=llvmFieldAddress(builder,store,records,&keySlot,"key")?;
+    const messageField=llvmFieldAddress(builder,store,records,&keySlot,"message")?;
+    const kindValue=builder.load(store,&kindField)?;const kindTag=extractJsonTag(builder,store,kindField.typeId,&kindValue)?;
+    const keyValue=builder.load(store,&keyField)?;const message=builder.load(store,&messageField)?;
+    const suffix=keyPointerPath(builder,lifetime,globals,store,&keyValue,textType,&replaceHelper)?;
+    const fullPath=graphPath(builder,lifetime,store,path,&suffix)?;
+    const schemaKind=fieldType(store,records,errorType,"kind")?;
+    const notObject=variantTag(store,records,kindField.typeId,"NotObject")?;const limit=variantTag(store,records,kindField.typeId,"LimitExceeded")?;
+    const unknown=variantTag(store,records,kindField.typeId,"Unknown")?;const duplicate=variantTag(store,records,kindField.typeId,"Duplicate")?;
+    let mapped=toString(variantTag(store,records,schemaKind,"TypeMismatch")?);let keyless="false";
+    const roles=["LimitExceeded","UnknownField","DuplicateField"];const tags=[limit,unknown,duplicate];
+    i=0;while i<roles.length{const same=builder.temp()?;builder.instruction(same+" = icmp eq i64 "+kindTag+", "+toString(tags[i]))?;
+        const next=builder.temp()?;builder.instruction(next+" = select i1 "+same+", i64 "+toString(variantTag(store,records,schemaKind,roles[i])?)+", i64 "+mapped)?;mapped=next;
+        if i==0{keyless=same;}i+=1;}
+    const isObject=builder.temp()?;builder.instruction(isObject+" = icmp eq i64 "+kindTag+", "+toString(notObject))?;
+    keyless=combineOr(builder,keyless,isObject)?;const errorPath=selectValue(builder,store,keyless,textType,path,&fullPath)?;
+    const errorKind=dynamicEnumValue(builder,store,schemaKind,mapped)?;
+    const error=errorValueWithKind(builder,lifetime,store,records,errorType,&errorKind,&errorPath,&message)?;
+    builder.store(store,new LlvmBinding{address:"%error",typeId:errorType},&error)?;lifetime.transfer(builder,store,&error)?;
+    lifetime.cleanupTemporariesFrom(builder,store,0)?;builder.terminate("ret i1 false")?;builder.label(good)?;
+    i=0;
+    while i<fields.length{
+        const field=&fields[i];const lookup=jsonField(builder,lifetime,globals,store,json,field.name,&fieldHelper)?;
+        const lookupTag=extractJsonTag(builder,store,lookup.typeId,&lookup)?;const nullType=store.internType(SemanticType.Null())?;
+        const absent=memberTag(store,lookup.typeId,nullType)?;const present=builder.temp()?;builder.instruction(present+" = icmp ne i64 "+lookupTag+", "+toString(absent))?;
+        const suffix=textLiteral(globals,builder,lifetime,store,"/"+replaceAll(replaceAll(field.name,"~","~0"),"/","~1"))?;
+        const childPath=graphPath(builder,lifetime,store,path,&suffix)?;
+        if field.presence==SchemaPresence.Required{
+            graphRequire(builder,lifetime,globals,store,records,errorType,present,"MissingField",&childPath,"required JSON field is missing")?;
+        }
+        const presentLabel=builder.freshLabel("schema_validate_present")?;const absentLabel=builder.freshLabel("schema_validate_absent")?;const mergeLabel=builder.freshLabel("schema_validate_merge")?;
+        builder.terminate("br i1 "+present+", label %"+presentLabel+", label %"+absentLabel)?;
+        builder.label(presentLabel)?;
+        const child=jsonPayload(builder,store,&lookup,lookup.typeId,json.typeId)?;
+        validateChild(builder,lifetime,store,fact,graph,field.value,&child,&childPath)?;
+        builder.terminate("br label %"+mergeLabel)?;builder.label(absentLabel)?;builder.terminate("br label %"+mergeLabel)?;builder.label(mergeLabel)?;
+        i+=1;
+    }
+    return validateSuccess(builder,lifetime,store);
+}
+fn validateGraphSequence(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
+    records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,node:&SchemaNode,element:int,json:&LlvmValue,path:&LlvmValue):Result<bool,string>{
+    const tag=extractJsonTag(builder,store,json.typeId,json)?;const arrayTag=variantTag(store,records,json.typeId,"Array")?;
+    const isArray=builder.temp()?;builder.instruction(isArray+" = icmp eq i64 "+tag+", "+toString(arrayTag))?;
+    graphRequire(builder,lifetime,globals,store,records,fact.typeMetadata[3],isArray,"TypeMismatch",path,"JSON value is not an array")?;
+    const jsonArrayType=fieldType(store,records,json.typeId,"Array")?;const input=payloadValue(builder,store,json,jsonArrayType)?;
+    const count=builder.temp()?;builder.instruction(count+" = call i32 @vr_arr_len(ptr "+input.name+")")?;
+    const fixed=fixedSequenceLength(store,node)?;
+    let limit=count;if fixed>=0{limit=toString(fixed);const exact=builder.temp()?;builder.instruction(exact+" = icmp eq i32 "+count+", "+limit)?;
+        graphRequire(builder,lifetime,globals,store,records,fact.typeMetadata[3],exact,"TypeMismatch",path,"JSON array length does not match the fixed array type")?;}
+    const integer=store.internType(SemanticType.Int())?;const index=builder.slot(store,integer,true)?;const iteration=lifetime.temporaryCount();
+    const loop=builder.freshLabel("schema_validate_array_loop")?;const body=builder.freshLabel("schema_validate_array_body")?;const done=builder.freshLabel("schema_validate_array_done")?;
+    builder.terminate("br label %"+loop)?;builder.label(loop)?;const position=builder.load(store,&index)?;const more=builder.temp()?;
+    builder.instruction(more+" = icmp slt i32 "+position.name+", "+limit)?;builder.terminate("br i1 "+more+", label %"+body+", label %"+done)?;builder.label(body)?;
+    const ordinalName=builder.temp()?;builder.instruction(ordinalName+" = call ptr @vr_int_string(i32 "+position.name+")")?;
+    const ordinal=new LlvmValue{name:ordinalName,typeId:fact.typeMetadata[2],owned:true};lifetime.track(builder,store,&ordinal)?;
+    const slash=textLiteral(globals,builder,lifetime,store,"/")?;const prefix=graphPath(builder,lifetime,store,path,&slash)?;const childPath=graphPath(builder,lifetime,store,&prefix,&ordinal)?;
+    const address=builder.temp()?;builder.instruction(address+" = call ptr @vr_arr_at(ptr "+input.name+", i32 "+position.name+")")?;
+    const jsonValue=builder.load(store,new LlvmBinding{address:address,typeId:json.typeId})?;
+    validateChild(builder,lifetime,store,fact,graph,element,&jsonValue,&childPath)?;
+    lifetime.cleanupTemporariesFrom(builder,store,iteration)?;const next=builder.temp()?;builder.instruction(next+" = add i32 "+position.name+", 1")?;
+    builder.store(store,&index,new LlvmValue{name:next,typeId:integer,owned:false})?;builder.terminate("br label %"+loop)?;builder.label(done)?;
+    return validateSuccess(builder,lifetime,store);
+}
+fn validateTaggedEnum(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
+    records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,node:&SchemaNode,variants:&SchemaVariant[],json:&LlvmValue,path:&LlvmValue):Result<bool,string>{
+    const textType=fact.typeMetadata[2];const errorType=fact.typeMetadata[3];
+    const keyHelper=checkedHelper(fact,"Json.checkRecordKeys")?;const fieldHelper=checkedHelper(fact,"Json.get")?;const replaceHelper=checkedHelper(fact,"replaceAll")?;
+    const textArray=store.internType(SemanticType.Array(textType))?;let keys=beginNativeArray(builder,store,textArray,variants.length)?;
+    let i=0;while i<variants.length{const key=textLiteral(globals,builder,lifetime,store,variants[i].name)?;keys.push(builder,lifetime,store,&key)?;i+=1;}
+    const expected=keys.finish(builder,lifetime,store)?;let call=beginDirectCall(store,keyHelper.signature,keyHelper.function)?;
+    call.argumentValue(builder,lifetime,store,json,false)?;call.argumentValue(builder,lifetime,store,&expected,false)?;
+    const checked=call.finish(builder,lifetime,store)?;const tag=extractJsonTag(builder,store,checked.typeId,&checked)?;
+    const valid=builder.temp()?;builder.instruction(valid+" = icmp eq i64 "+tag+", 1")?;
+    const good=builder.freshLabel("schema_validate_enum_keys")?;const bad=builder.freshLabel("schema_validate_enum_key_failure")?;
+    builder.terminate("br i1 "+valid+", label %"+good+", label %"+bad)?;builder.label(bad)?;
+    const keyErrorType=match store.getType(checked.typeId)?{SemanticType.Result(pair)=>pair.second,_=>{return Err("payload enum key check lost its Result type");}};
+    const keyError=payloadValue(builder,store,&checked,keyErrorType)?;const keySlot=builder.slot(store,keyErrorType,false)?;builder.store(store,&keySlot,&keyError)?;
+    const kindField=llvmFieldAddress(builder,store,records,&keySlot,"kind")?;const keyField=llvmFieldAddress(builder,store,records,&keySlot,"key")?;
+    const messageField=llvmFieldAddress(builder,store,records,&keySlot,"message")?;
+    const kindValue=builder.load(store,&kindField)?;const kindTag=extractJsonTag(builder,store,kindField.typeId,&kindValue)?;
+    const keyValue=builder.load(store,&keyField)?;const message=builder.load(store,&messageField)?;
+    const suffix=keyPointerPath(builder,lifetime,globals,store,&keyValue,textType,&replaceHelper)?;
+    const fullPath=graphPath(builder,lifetime,store,path,&suffix)?;
+    const schemaKind=fieldType(store,records,errorType,"kind")?;
+    const notObject=variantTag(store,records,kindField.typeId,"NotObject")?;const limit=variantTag(store,records,kindField.typeId,"LimitExceeded")?;
+    const unknown=variantTag(store,records,kindField.typeId,"Unknown")?;const duplicate=variantTag(store,records,kindField.typeId,"Duplicate")?;
+    let mapped=toString(variantTag(store,records,schemaKind,"TypeMismatch")?);let keyless="false";
+    const roles=["LimitExceeded","UnknownField","DuplicateField"];const tags=[limit,unknown,duplicate];
+    i=0;while i<roles.length{const same=builder.temp()?;builder.instruction(same+" = icmp eq i64 "+kindTag+", "+toString(tags[i]))?;
+        const next=builder.temp()?;builder.instruction(next+" = select i1 "+same+", i64 "+toString(variantTag(store,records,schemaKind,roles[i])?)+", i64 "+mapped)?;mapped=next;
+        if i==0{keyless=same;}i+=1;}
+    const isObject=builder.temp()?;builder.instruction(isObject+" = icmp eq i64 "+kindTag+", "+toString(notObject))?;
+    keyless=combineOr(builder,keyless,isObject)?;const errorPath=selectValue(builder,store,keyless,textType,path,&fullPath)?;
+    const errorKind=dynamicEnumValue(builder,store,schemaKind,mapped)?;
+    const error=errorValueWithKind(builder,lifetime,store,records,errorType,&errorKind,&errorPath,&message)?;
+    builder.store(store,new LlvmBinding{address:"%error",typeId:errorType},&error)?;lifetime.transfer(builder,store,&error)?;
+    lifetime.cleanupTemporariesFrom(builder,store,0)?;builder.terminate("ret i1 false")?;builder.label(good)?;
+    const intType=store.internType(SemanticType.Int())?;const count=builder.slot(store,intType,true)?;let countValue="0";
+    i=0;while i<variants.length{
+        const lookup=jsonField(builder,lifetime,globals,store,json,variants[i].name,&fieldHelper)?;
+        const lookupTag=extractJsonTag(builder,store,lookup.typeId,&lookup)?;const nullType=store.internType(SemanticType.Null())?;
+        const absent=memberTag(store,lookup.typeId,nullType)?;const present=builder.temp()?;builder.instruction(present+" = icmp ne i64 "+lookupTag+", "+toString(absent))?;
+        const wide=builder.temp()?;builder.instruction(wide+" = zext i1 "+present+" to i32")?;
+        const total=builder.temp()?;builder.instruction(total+" = add i32 "+countValue+", "+wide)?;countValue=total;i+=1;
+    }
+    builder.store(store,&count,new LlvmValue{name:countValue,typeId:intType,owned:false})?;
+    const one=builder.temp()?;builder.instruction(one+" = icmp eq i32 "+countValue+", 1")?;
+    graphRequire(builder,lifetime,globals,store,records,errorType,one,"TypeMismatch",path,"payload enum requires exactly one variant key")?;
+    i=0;while i<variants.length{
+        const variant=&variants[i];const payload=match variant.payload{value:int=>value,null=>{return Err("payload enum variant has no checked payload");}};
+        const lookup=jsonField(builder,lifetime,globals,store,json,variant.name,&fieldHelper)?;
+        const lookupTag=extractJsonTag(builder,store,lookup.typeId,&lookup)?;const nullType=store.internType(SemanticType.Null())?;
+        const absent=memberTag(store,lookup.typeId,nullType)?;const present=builder.temp()?;builder.instruction(present+" = icmp ne i64 "+lookupTag+", "+toString(absent))?;
+        const yes=builder.freshLabel("schema_validate_enum_variant")?;const no=builder.freshLabel("schema_validate_enum_next")?;
+        builder.terminate("br i1 "+present+", label %"+yes+", label %"+no)?;builder.label(yes)?;
+        const child=jsonPayload(builder,store,&lookup,lookup.typeId,json.typeId)?;
+        validateChild(builder,lifetime,store,fact,graph,payload,&child,path)?;validateSuccess(builder,lifetime,store)?;
+        builder.label(no)?;i+=1;
+    }
+    return graphFailure(builder,lifetime,globals,store,records,errorType,"TypeMismatch",path,"payload enum has no matching variant key");
+}
+fn validateGraphUnion(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
+    records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,node:&SchemaNode,variants:&SchemaVariant[],json:&LlvmValue,path:&LlvmValue):Result<bool,string>{
+    if node.taggedEnum{return validateTaggedEnum(builder,lifetime,globals,store,records,fact,graph,node,variants,json,path);}
+    let nullable=false;let payload=-1;let i=0;
+    while i<variants.length{match variants[i].payload{id:int=>{payload=id;},null=>{nullable=true;}}i+=1;}
+    if nullable{
+        const tag=extractJsonTag(builder,store,json.typeId,json)?;const nullTag=variantTag(store,records,json.typeId,"Null")?;
+        const isNull=builder.temp()?;builder.instruction(isNull+" = icmp eq i64 "+tag+", "+toString(nullTag))?;
+        const empty=builder.freshLabel("schema_validate_null")?;const present=builder.freshLabel("schema_validate_nonnull")?;
+        builder.terminate("br i1 "+isNull+", label %"+empty+", label %"+present)?;builder.label(empty)?;validateSuccess(builder,lifetime,store)?;
+        builder.label(present)?;validateChild(builder,lifetime,store,fact,graph,payload,json,path)?;return validateSuccess(builder,lifetime,store);
+    }
+    const first=match &variants[0].discriminant{value:SchemaDiscriminant=>clone(value),null=>{return Err("partial validation union lost its checked discriminator");}};
+    const suffix=textLiteral(globals,builder,lifetime,store,"/"+replaceAll(replaceAll(first.key,"~","~0"),"/","~1"))?;
+    const childPath=graphPath(builder,lifetime,store,path,&suffix)?;const fieldHelper=checkedHelper(fact,"Json.get")?;
+    const lookup=jsonField(builder,lifetime,globals,store,json,first.key,&fieldHelper)?;const lookupTag=extractJsonTag(builder,store,lookup.typeId,&lookup)?;
+    const nullType=store.internType(SemanticType.Null())?;const absent=memberTag(store,lookup.typeId,nullType)?;const present=builder.temp()?;
+    builder.instruction(present+" = icmp ne i64 "+lookupTag+", "+toString(absent))?;
+    graphRequire(builder,lifetime,globals,store,records,fact.typeMetadata[3],present,"MissingField",&childPath,"required JSON discriminator is missing")?;
+    const discriminator=jsonPayload(builder,store,&lookup,lookup.typeId,json.typeId)?;i=0;
+    while i<variants.length{
+        const variant=&variants[i];const selected=match variant.payload{value:int=>value,null=>{return Err("partial validation discriminator has no checked payload");}};
+        const disc=match &variant.discriminant{value:SchemaDiscriminant=>clone(value),null=>{return Err("partial validation discriminator metadata is absent");}};
+        const matched=jsonText(builder,lifetime,globals,store,records,&discriminator,json.typeId,fact.typeMetadata[2],disc.value)?;
+        const yes=builder.freshLabel("schema_validate_variant")?;const no=builder.freshLabel("schema_validate_next_variant")?;
+        builder.terminate("br i1 "+matched.valid+", label %"+yes+", label %"+no)?;builder.label(yes)?;
+        validateChild(builder,lifetime,store,fact,graph,selected,json,path)?;validateSuccess(builder,lifetime,store)?;
+        builder.label(no)?;i+=1;
+    }
+    return graphFailure(builder,lifetime,globals,store,records,fact.typeMetadata[3],"TypeMismatch",&childPath,"unknown JSON union discriminator");
+}
+fn validateGraphNode(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
+    records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,node:&SchemaNode,json:&LlvmValue,path:&LlvmValue):Result<bool,string>{
+    match &node.shape{
+        SchemaShape.Record(_)=>{validateGraphRecord(builder,lifetime,globals,store,records,fact,graph,node,json,path)?;},
+        SchemaShape.Sequence(element)=>{validateGraphSequence(builder,lifetime,globals,store,records,fact,graph,node,element,json,path)?;},
+        SchemaShape.Union(variants)=>{validateGraphUnion(builder,lifetime,globals,store,records,fact,graph,node,variants,json,path)?;},
+        _=>{
+            const scalar=typedJsonScalar(node)?;const intHelper=checkedHelper(fact,"Json.asInt")?;const floatHelper=checkedHelper(fact,"Json.asFloat")?;
+            const decoded=jsonScalar(builder,lifetime,globals,store,records,json,json.typeId,node.sourceTypeId,&scalar,fact.typeMetadata[5],fact.typeMetadata[6],&intHelper,&floatHelper)?;
+            graphRequire(builder,lifetime,globals,store,records,fact.typeMetadata[3],decoded.valid,"TypeMismatch",path,"JSON value does not match the checked target type")?;
+            validateSuccess(builder,lifetime,store)?;
+        }
+    }
+    return Ok(true);
+}
+fn graphValidateHelperName(store:&TypeStore,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,index:int):Result<string,string>{
+    return Ok(llvmPrivateTypeSymbol(store,graph.nodes[graph.root].sourceTypeId)?+"_schema_validate_"+
+        toString(fact.typeMetadata[0])+"_"+toString(fact.typeMetadata[3])+"_"+toString(index));
+}
+fn emitGraphValidateHelper(globals:&mut LlvmGlobals,store:&mut TypeStore,records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,
+    graph:&SchemaGraph,index:int,plan:&TypedDecodePlan):Result<bool,string>{
+    const node=&graph.nodes[index];let builder=LlvmBuilder.make();let lifetime=LlvmLifetimes.make(true);
+    const path=new LlvmValue{name:"%path",typeId:fact.typeMetadata[2],owned:false};
+    const work=builder.temp()?;builder.instruction(work+" = load i32, ptr %work, align 4")?;
+    const workValid=builder.temp()?;builder.instruction(workValid+" = icmp ult i32 "+work+", "+toString(plan.maxWork))?;
+    const depthValid=builder.temp()?;builder.instruction(depthValid+" = icmp ule i32 %depth, "+toString(plan.maxDepth))?;
+    const valid=combineAnd(builder,workValid,depthValid)?;
+    graphRequire(builder,lifetime,globals,store,records,fact.typeMetadata[3],valid,"LimitExceeded",&path,"typed JSON exceeds its depth or work limit")?;
+    const next=builder.temp()?;builder.instruction(next+" = add i32 "+work+", 1")?;builder.instruction("store i32 "+next+", ptr %work, align 4")?;
+    const json=builder.load(store,new LlvmBinding{address:"%input",typeId:fact.typeMetadata[0]})?;
+    validateGraphNode(builder,lifetime,globals,store,records,fact,graph,node,&json,&path)?;
+    const name=graphValidateHelperName(store,fact,graph,index)?;
+    globals.appendHelper("define internal i1 @"+name+"(ptr %input, ptr %error, ptr %path, ptr %work, i32 %depth) {\n"+builder.body()?+"}\n")?;return Ok(true);
+}
+fn decodeGraphValidateInto(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
+    records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,plan:&TypedDecodePlan,graph:&SchemaGraph,json:&LlvmValue,resultType:int,output:&LlvmBinding,done:&string):Result<bool,string>{
+    let i=0;let emit:bool[]=[];
+    while i<graph.nodes.length{
+        const name=graphValidateHelperName(store,fact,graph,i)?;
+        const identity=plan.typeIdentity+"|validate|"+graph.nodes[i].identity+"|"+toString(plan.maxDepth)+"|"+toString(plan.maxWork);
+        emit.push(globals.reserveHelper(name,&identity)?);i+=1;
+    }
+    i=0;while i<graph.nodes.length{if emit[i]{emitGraphValidateHelper(globals,store,records,fact,graph,i,plan)?;}i+=1;}
+    const error=builder.slot(store,fact.typeMetadata[3],true)?;const input=builder.slot(store,json.typeId,false)?;builder.store(store,&input,json)?;
+    const integer=store.internType(SemanticType.Int())?;const budget=builder.slot(store,integer,true)?;
+    const path=textLiteral(globals,builder,lifetime,store,"")?;const valid=builder.temp()?;
+    builder.instruction(valid+" = call i1 @"+graphValidateHelperName(store,fact,graph,graph.root)?+"(ptr "+input.address+", ptr "+error.address+", ptr "+path.name+", ptr "+budget.address+", i32 0)")?;
+    const yes=builder.freshLabel("schema_validate_ok")?;const no=builder.freshLabel("schema_validate_error")?;
+    builder.terminate("br i1 "+valid+", label %"+yes+", label %"+no)?;builder.label(yes)?;
+    const success=llvmTaggedValue(builder,lifetime,store,records,resultType,1,null)?;
+    builder.store(store,output,&success)?;lifetime.transfer(builder,store,&success)?;builder.terminate("br label %"+done)?;builder.label(no)?;
+    let failure=builder.load(store,&error)?;failure.owned=true;lifetime.track(builder,store,&failure)?;
+    putResult(builder,lifetime,store,records,output,resultType,0,&failure)?;builder.terminate("br label %"+done)?;return Ok(true);
+}
+export fn llvmSchemaValidate(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
+    records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,text:&LlvmValue,resultType:int):Result<LlvmValue,string>{
+    if fact.intrinsic.symbol!="veyra.schema.partial.validate" || fact.typeArgument==null || fact.schemaPlan==null || fact.typeMetadata.length!=8 || fact.helpers.length!=6{
+        return Err("partial schema validation is missing its checked plan or runtime type metadata");
+    }
+    const plan=match &fact.schemaPlan{value:TypedDecodePlan=>clone(value),null=>{return Err("partial schema validation lost its checked graph plan");}};
+    const graph=match &plan.graph{value:SchemaGraph=>clone(value),null=>{return Err("partial schema validation requires its checked source graph");}};
+    const parsedType=fact.typeMetadata[1];const errorType=fact.typeMetadata[3];const keyCheckType=fact.typeMetadata[4];
+    const fieldLookupType=fact.typeMetadata[7];const intResultType=fact.typeMetadata[5];const floatResultType=fact.typeMetadata[6];
+    const parseHelper=checkedHelper(fact,"parse")?;const fieldHelper=checkedHelper(fact,"Json.get")?;const keyCheckHelper=checkedHelper(fact,"Json.checkRecordKeys")?;
+    const intHelper=checkedHelper(fact,"Json.asInt")?;const floatHelper=checkedHelper(fact,"Json.asFloat")?;
+    validateHelperResult(store,&fieldHelper,fieldLookupType)?;validateHelperResult(store,&keyCheckHelper,keyCheckType)?;
+    validateHelperResult(store,&intHelper,intResultType)?;validateHelperResult(store,&floatHelper,floatResultType)?;
+    const outputSlot=builder.slot(store,resultType,true)?;const done=builder.freshLabel("schema_validate_done")?;
+    const oversizedLabel=builder.freshLabel("schema_validate_oversized")?;const parseInput=builder.freshLabel("schema_validate_input")?;
+    const inputLength=builder.temp()?;builder.instruction(inputLength+" = call i32 @vr_str_len(ptr "+text.name+")")?;
+    const oversized=builder.temp()?;builder.instruction(oversized+" = icmp ugt i32 "+inputLength+", 5592405")?;
+    builder.terminate("br i1 "+oversized+", label %"+oversizedLabel+", label %"+parseInput)?;
+    builder.label(oversizedLabel)?;
+    const limitMessage=textLiteral(globals,builder,lifetime,store,"JSON input exceeds the 16 MiB UTF-8 budget")?;
+    const emptyPath=textLiteral(globals,builder,lifetime,store,"")?;
+    const limitError=errorValue(builder,lifetime,globals,store,records,errorType,"LimitExceeded",emptyPath,limitMessage)?;
+    putResult(builder,lifetime,store,records,&outputSlot,resultType,0,&limitError)?;builder.terminate("br label %"+done)?;
+    builder.label(parseInput)?;
+    const parsed=parseCall(builder,lifetime,store,text,&parseHelper)?;
+    const parseTag=builder.temp()?;builder.instruction(parseTag+" = extractvalue "+llvmType(store,parsedType)?+" "+parsed.name+", 0")?;
+    const failed=builder.temp()?;builder.instruction(failed+" = icmp eq i64 "+parseTag+", 0")?;
+    const parseError=builder.freshLabel("schema_validate_parse_error")?;const parseValue=builder.freshLabel("schema_validate_parse_value")?;
+    builder.terminate("br i1 "+failed+", label %"+parseError+", label %"+parseValue)?;
+    builder.label(parseError)?;
+    const parseErrorType=store.internType(SemanticType.Text())?;const message=payloadValue(builder,store,parsed,parseErrorType)?;
+    const parsePath=textLiteral(globals,builder,lifetime,store,"")?;
+    const syntax=errorValue(builder,lifetime,globals,store,records,errorType,"InvalidJson",parsePath,message)?;
+    putResult(builder,lifetime,store,records,&outputSlot,resultType,0,&syntax)?;builder.terminate("br label %"+done)?;
+    builder.label(parseValue)?;
+    const json=payloadValue(builder,store,parsed,fact.typeMetadata[0])?;
+    decodeGraphValidateInto(builder,lifetime,globals,store,records,fact,&plan,&graph,&json,resultType,&outputSlot,&done)?;
+    builder.label(done)?;let result=builder.load(store,&outputSlot)?;result.owned=nativeResource(store,resultType)?;lifetime.track(builder,store,&result)?;return Ok(result);
 }
 export fn llvmSchemaParse(builder: &mut LlvmBuilder, lifetime: &mut LlvmLifetimes, globals: &mut LlvmGlobals, store: &mut TypeStore, records: &NativeTypeCatalog, fact: &CheckedRuntimeIntrinsic, text: &LlvmValue, resultType: int): Result<LlvmValue, string> {
     if fact.intrinsic.symbol != "veyra.schema.parse" || fact.typeArgument == null || fact.schemaPlan == null || fact.typeMetadata.length != 8 || fact.helpers.length != 6 {
@@ -1316,10 +1714,16 @@ fn encodeScalar(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mu
             builder.instruction(name+" = call ptr @vr_integer_string(ptr "+input.address+", i32 "+toString(kind.bits)+", i32 "+toString(signed)+")")?;
             const spelling=new LlvmValue{name:name,typeId:text,owned:true};lifetime.track(builder,store,&spelling)?;
             const result=encodedVariant(builder,lifetime,store,records,json,"Number",clone(spelling))?;return graphSuccess(builder,lifetime,store,&result);
-        },TypedDecodeScalar.Float(_)=>{
+        },TypedDecodeScalar.Float(bits)=>{
             encodeCharge(builder,lifetime,globals,store,records,fact.typeMetadata[3],path,"32")?;
+            let wide=clone(value);
+            if bits==32{
+                const converted=builder.temp()?;
+                builder.instruction(converted+" = fpext float "+value.name+" to double")?;
+                wide=new LlvmValue{name:converted,typeId:store.internType(SemanticType.Float64())?,owned:false};
+            }
             const helper=checkedHelper(fact,"real")?;let call=beginDirectCall(store,helper.signature,helper.function)?;
-            call.argumentValue(builder,lifetime,store,&value,false)?;const result=call.finish(builder,lifetime,store)?;
+            call.argumentValue(builder,lifetime,store,&wide,false)?;const result=call.finish(builder,lifetime,store)?;
             const tag=extractJsonTag(builder,store,result.typeId,&result)?;const finite=builder.temp()?;builder.instruction(finite+" = icmp eq i64 "+tag+", 1")?;
             graphRequire(builder,lifetime,globals,store,records,fact.typeMetadata[3],finite,"TypeMismatch",path,"nonfinite floating-point values are not JSON numbers")?;
             const payload=payloadValue(builder,store,&result,json)?;return graphSuccess(builder,lifetime,store,&payload);
@@ -1359,6 +1763,32 @@ fn encodeScalar(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mu
     const textValue=new LlvmValue{name:name,typeId:text,owned:true};lifetime.track(builder,store,&textValue)?;
     const result=encodedVariant(builder,lifetime,store,records,json,"String",clone(textValue))?;return graphSuccess(builder,lifetime,store,&result);
 }
+fn encodeTaggedEnum(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
+    records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,node:&SchemaNode,variants:&SchemaVariant[],path:&LlvmValue):Result<bool,string>{
+    const input=new LlvmBinding{address:"%input",typeId:node.sourceTypeId};const json=fact.typeMetadata[0];
+    const stored=builder.load(store,&input)?;const tag=extractJsonTag(builder,store,node.sourceTypeId,&stored)?;
+    const entriesType=fieldType(store,records,json,"Object")?;
+    const entryType=match store.getType(entriesType)?{SemanticType.Array(element)=>element,_=>{return Err("JSON object storage is not its checked entry array");}};
+    let i=0;while i<variants.length{
+        const variant=&variants[i];const payload=match variant.payload{value:int=>value,null=>{return Err("payload enum encoder requires a payload");}};
+        const exact=variantTag(store,records,node.sourceTypeId,variant.name)?;const same=builder.temp()?;
+        builder.instruction(same+" = icmp eq i64 "+tag+", "+toString(exact))?;
+        const yes=builder.freshLabel("schema_encode_enum_variant")?;const no=builder.freshLabel("schema_encode_enum_next")?;
+        builder.terminate("br i1 "+same+", label %"+yes+", label %"+no)?;builder.label(yes)?;
+        const address=builder.temp()?;builder.instruction(address+" = getelementptr i8, ptr %input, i64 8")?;
+        const payloadType=graph.nodes[payload].sourceTypeId;
+        const value=encodeChild(builder,lifetime,store,fact,graph,payload,new LlvmBinding{address:address,typeId:payloadType},path)?;
+        let array=beginNativeArray(builder,store,entriesType,1)?;
+        const key=textLiteral(globals,builder,lifetime,store,variant.name)?;
+        let entry=beginNativeRecord(builder,store,records,entryType)?;
+        entry.field(builder,lifetime,store,records,"key",&key)?;entry.field(builder,lifetime,store,records,"value",&value)?;
+        const complete=entry.finish(builder,lifetime,store,records)?;array.push(builder,lifetime,store,&complete)?;
+        const entries=array.finish(builder,lifetime,store)?;const result=encodedVariant(builder,lifetime,store,records,json,"Object",clone(entries))?;
+        graphSuccess(builder,lifetime,store,&result)?;
+        builder.label(no)?;i+=1;
+    }
+    return graphFailure(builder,lifetime,globals,store,records,fact.typeMetadata[3],"TypeMismatch",path,"native enum tag is outside its declared payload variants");
+}
 fn encodeGraphNode(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:&mut LlvmGlobals,store:&mut TypeStore,
     records:&NativeTypeCatalog,fact:&CheckedRuntimeIntrinsic,graph:&SchemaGraph,node:&SchemaNode,path:&LlvmValue):Result<bool,string>{
     const input=new LlvmBinding{address:"%input",typeId:node.sourceTypeId};const json=fact.typeMetadata[0];
@@ -1386,20 +1816,34 @@ fn encodeGraphNode(builder:&mut LlvmBuilder,lifetime:&mut LlvmLifetimes,globals:
             const name=builder.temp()?;builder.instruction(name+" = call ptr @vr_arr_new(ptr null, i64 0, i64 "+toString(llvmWords(store,json)?*8)+", ptr @"+llvmElementCloneName(store,json)?+", ptr @"+llvmElementDropName(store,json)?+")")?;
             const output=new LlvmValue{name:name,typeId:arrayType,owned:true};lifetime.track(builder,store,&output)?;
             const iteration=lifetime.temporaryCount();const integer=store.internType(SemanticType.Int())?;const index=builder.slot(store,integer,true)?;
-            const count=builder.temp()?;builder.instruction(count+" = call i32 @vr_arr_len(ptr "+source.name+")")?;
+            const fixed=fixedSequenceLength(store,node)?;
+            let count="";
+            if fixed>=0{
+                count=toString(fixed);
+            }else{
+                const countValue=builder.temp()?;builder.instruction(countValue+" = call i32 @vr_arr_len(ptr "+source.name+")")?;count=countValue;
+            }
             const loop=builder.freshLabel("schema_encode_array_loop")?;const body=builder.freshLabel("schema_encode_array_body")?;const done=builder.freshLabel("schema_encode_array_done")?;
             builder.terminate("br label %"+loop)?;builder.label(loop)?;const position=builder.load(store,&index)?;const more=builder.temp()?;
             builder.instruction(more+" = icmp slt i32 "+position.name+", "+count)?;builder.terminate("br i1 "+more+", label %"+body+", label %"+done)?;builder.label(body)?;
             const ordinalName=builder.temp()?;builder.instruction(ordinalName+" = call ptr @vr_int_string(i32 "+position.name+")")?;
             const ordinal=new LlvmValue{name:ordinalName,typeId:fact.typeMetadata[2],owned:true};lifetime.track(builder,store,&ordinal)?;
             const slash=textLiteral(globals,builder,lifetime,store,"/")?;const prefix=graphPath(builder,lifetime,store,path,&slash)?;const childPath=graphPath(builder,lifetime,store,&prefix,&ordinal)?;
-            const address=builder.temp()?;builder.instruction(address+" = call ptr @vr_arr_at(ptr "+source.name+", i32 "+position.name+")")?;
+            const address=builder.temp()?;
+            if fixed>=0{
+                const fixedSlot=builder.slot(store,node.sourceTypeId,false)?;builder.store(store,&fixedSlot,&source)?;
+                const width=llvmWords(store,graph.nodes[element].sourceTypeId)?*8;
+                builder.instruction(address+" = call ptr @vr_fixed_at(ptr "+fixedSlot.address+", i32 "+position.name+", i64 "+toString(fixed)+", i64 "+toString(width)+")")?;
+            }else{
+                builder.instruction(address+" = call ptr @vr_arr_at(ptr "+source.name+", i32 "+position.name+")")?;
+            }
             const value=encodeChild(builder,lifetime,store,fact,graph,element,new LlvmBinding{address:address,typeId:graph.nodes[element].sourceTypeId},&childPath)?;
             const slot=builder.slot(store,json,false)?;builder.store(store,&slot,&value)?;builder.instruction("call void @vr_arr_push(ptr "+name+", ptr "+slot.address+")")?;
             lifetime.cleanupTemporariesFrom(builder,store,iteration)?;const next=builder.temp()?;builder.instruction(next+" = add i32 "+position.name+", 1")?;
             builder.store(store,&index,new LlvmValue{name:next,typeId:integer,owned:false})?;builder.terminate("br label %"+loop)?;builder.label(done)?;
             const result=encodedVariant(builder,lifetime,store,records,json,"Array",clone(output))?;return graphSuccess(builder,lifetime,store,&result);
         },SchemaShape.Union(variants)=>{
+            if node.taggedEnum{return encodeTaggedEnum(builder,lifetime,globals,store,records,fact,graph,node,variants,path);}
             const stored=builder.load(store,&input)?;const tag=extractJsonTag(builder,store,node.sourceTypeId,&stored)?;
             let i=0;while i<variants.length{
                 const variant=&variants[i];let typeId=store.internType(SemanticType.Null())?;

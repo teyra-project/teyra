@@ -10,7 +10,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-clang=${CLANG:-clang}
+clang=${VEYRA_CLANG:-${CLANG:-clang}}
 out=${1:-"$root/.build/kernel-link"}
 mkdir -p "$out"
 receipt="$out/kernel-link.txt"
@@ -26,7 +26,7 @@ startup_s="$out/startup_kernel32_asm.o"
 stub="$out/kernel_start_stub.o"
 status=0
 
-common_c_flags="--target=i686-unknown-none -std=c11 -c -O2 -g -ffreestanding -fno-builtin -fno-stack-protector"
+common_c_flags="--target=i686-unknown-none -std=c11 -c -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -mno-sse -mno-sse2 -mno-mmx"
 
 if ! "$clang" $common_c_flags -DVEYRA_FREESTANDING_PROFILE=1 -DVEYRA_FREESTANDING32_ARENA_BYTES=0 \
     "$root/runtime/native/runtime_freestanding32.c" -o "$runtime" 2> "$out/runtime.err"; then
@@ -121,6 +121,7 @@ check_image() {
     image=$1
     wrapper=$2
     kernel=$3
+    before=$status
     if ! nm "$image" 2>/dev/null | grep -q "[[:space:]]_reset\$"; then
         printf '%s\tMISSING SYMBOL _reset\n' "$image" >> "$receipt"; status=1
     fi
@@ -141,12 +142,29 @@ check_image() {
         printf '%s\n' "$sections" | grep -q '[.]stack' || { printf '%s\tMISSING .stack\n' "$image" >> "$receipt"; status=1; }
         if [ "$kernel" = "1" ]; then
             printf '%s\n' "$sections" | grep -q '[.]multiboot' || { printf '%s\tMISSING .multiboot\n' "$image" >> "$receipt"; status=1; }
-            objdump -f "$image" 2>/dev/null | grep -q '0x00100000' || { printf '%s\tENTRY IS NOT 0x00100000\n' "$image" >> "$receipt"; status=1; }
+            # The entry is _reset in .text.entry, which follows the 12-byte
+            # multiboot header, so it is not the load address 0x00100000.
+            # Compare the ELF entry with the actual _reset symbol instead.
+            entry=$(objdump -f "$image" 2>/dev/null | sed -n 's/^[[:space:]]*start address:*[[:space:]]*0x//p' | head -1)
+            reset=$(nm "$image" 2>/dev/null | awk '$3 == "_reset" { print $1; exit }')
+            if [ -z "$entry" ] || [ -z "$reset" ] || [ "$((0x$entry))" -ne "$((0x$reset))" ]; then
+                printf '%s\tENTRY IS NOT _reset (%s != %s)\n' "$image" "${entry:-missing}" "${reset:-missing}" >> "$receipt"
+                status=1
+            fi
+            multiboot=$(printf '%s\n' "$sections" | awk '$2 == ".multiboot" { print $4; exit }')
+            if [ -z "$multiboot" ] || [ "$((0x$multiboot))" -lt 1048576 ] || [ "$((0x$multiboot))" -ge 1056768 ]; then
+                printf '%s\tMULTIBOOT HEADER OUTSIDE FIRST 8 KiB (%s)\n' "$image" "${multiboot:-missing}" >> "$receipt"
+                status=1
+            fi
         else
             printf '%s\n' "$sections" | grep -q '[.]arena' && { printf '%s\tUNEXPECTED .arena\n' "$image" >> "$receipt"; status=1; }
         fi
     fi
-    printf 'image %s: ok\n' "$image" >> "$receipt"
+    if [ "$status" -eq "$before" ]; then
+        printf 'image %s: ok\n' "$image" >> "$receipt"
+    else
+        printf 'image %s: FAILED\n' "$image" >> "$receipt"
+    fi
 }
 
 veyra=${VEYRA_BIN:-}
@@ -160,12 +178,14 @@ if [ -n "$veyra" ]; then
     mkdir -p "$work"
     cp -R "$root/tests/kernel/positive/boot-hello" "$work/boot-hello"
     cp -R "$root/tests/embedded/positive/no-alloc" "$work/no-alloc"
-    if ! VEYRA_FREESTANDING_LINKER="$linker" "$veyra" build "$work/boot-hello/main.ve" -o "$out/kernel-i686.elf" > "$out/kernel-build.log" 2>&1; then
+    if ! VEYRA_FREESTANDING_LINKER="$linker" VEYRA_CLANG="$clang" \
+        "$veyra" build "$work/boot-hello/main.ve" -o "$out/kernel-i686.elf" > "$out/kernel-build.log" 2>&1; then
         cat "$out/kernel-build.log" >&2
         printf 'KERNEL BUILD: FAILED\n' >> "$receipt"
         exit 1
     fi
-    if ! VEYRA_FREESTANDING_LINKER="$linker" "$veyra" build "$work/no-alloc/main.ve" -o "$out/embedded-armv7.elf" > "$out/embedded-build.log" 2>&1; then
+    if ! VEYRA_FREESTANDING_LINKER="$linker" VEYRA_CLANG="$clang" \
+        "$veyra" build "$work/no-alloc/main.ve" -o "$out/embedded-armv7.elf" > "$out/embedded-build.log" 2>&1; then
         cat "$out/embedded-build.log" >&2
         printf 'EMBEDDED BUILD: FAILED\n' >> "$receipt"
         exit 1
@@ -178,8 +198,14 @@ if [ -n "$veyra" ]; then
 else
     artifact="$out/kernel-i686.elf"
     script="$root/runtime/native/linker_kernel_i686.ld"
-    if ! "$linker" -static -T "$script" --no-undefined --fatal-warnings \
-        "$startup_s" "$startup_c" "$runtime" "$stub" -o "$artifact" 2> "$out/link.err"; then
+    # A plain `lld` executable is a multi-flavor driver. argv[0] selects the
+    # flavor for `ld.lld`, but the real Cellar `lld` path needs `-flavor gnu`.
+    set -- -static -T "$script" --no-undefined --fatal-warnings \
+        "$startup_s" "$startup_c" "$runtime" "$stub" -o "$artifact"
+    case "$linker" in
+        */lld|lld) set -- -flavor gnu "$@" ;;
+    esac
+    if ! "$linker" "$@" 2> "$out/link.err"; then
         cat "$out/link.err" >&2
         printf 'LINK: FAILED\n' >> "$receipt"
         exit 1

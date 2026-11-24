@@ -98,9 +98,11 @@ int memcmp(const void *left, const void *right, usize count) {
 
 /* Serial console, debug-exit and freestanding traps. The kernel/embedded
  * profile startup uses COM1 for the boot marker and panic report; QEMU's
- * isa-debug-exit device turns the exit code into a host process status
- * (code << 1) | 1. The hosted object/link probe still compiles without a
- * profile macro and keeps its original __builtin_trap failure path. */
+ * isa-debug-exit device maps the byte written to 0xf4 into the host process
+ * status as (code << 1) | 1. The guest therefore writes the raw code: the
+ * device performs the shift. The hosted object/link probe still compiles
+ * without a profile macro and keeps its original __builtin_trap failure
+ * path. */
 #define VEYRA_COM1 0x3F8u
 #define VEYRA_EXIT_PANIC 70
 /* Stable KERNEL-01 trap codes. Allocator/Box/Arena sites 20, 23 and 25 are
@@ -168,7 +170,8 @@ static void serial_write_utf16(const VStr *text) {
 }
 static void vr_debug_exit(i32 code) {
 #if defined(__i386__)
-    __asm__ volatile ("outl %0, %1" : : "a"((u32)(((u32)code << 1) | 1u)), "Nd"((u16)0xF4u) : "memory");
+    /* isa-debug-exit already shifts the written value; write the raw code. */
+    __asm__ volatile ("outl %0, %1" : : "a"((u32)code), "Nd"((u16)0xF4u) : "memory");
 #else
     (void)code;
 #endif
@@ -1062,7 +1065,30 @@ void vr_print_bool(i32 value) { (void)value; }
 void vr_print_string(const VStr *value) { (void)value; }
 void vr_eprint_string(const VStr *value) { (void)value; }
 void vr_print_array(const VArr *value) { (void)value; }
-i32 vr_float_to_int(double value) { if (!(value >= -2147483648.0 && value <= 2147483647.0)) { vr_fail(5); } return (i32)value; }
+/* IEEE-754 binary64 to i32 without soft-float helpers.
+ *
+ * The freestanding profiles link no compiler-rt/libgcc. On a soft-float ARM
+ * target both double comparisons and a plain double-to-int cast lower to
+ * __gedf2/__ledf2/__aeabi_d2iz. Inspect the bit pattern instead: the bounds
+ * check and truncation use only integer shifts, so no external helper is
+ * reachable. NaN and infinities trap, values outside [-2^31, 2^31) trap, and
+ * in-range fractional values truncate toward zero. */
+i32 vr_float_to_int(double value) {
+    union { double number; u64 bits; } representation;
+    representation.number = value;
+    const u64 bits = representation.bits;
+    const u32 exponent = (u32)((bits >> 52) & 0x7FFu);
+    const u64 fraction = bits & 0x000FFFFFFFFFFFFFull;
+    const u32 negative = (u32)(bits >> 63);
+    if (exponent == 0x7FFu) { vr_fail(5); }          /* NaN or infinity */
+    if (exponent < 1023u) { return 0; }               /* |value| < 1 */
+    if (exponent > 1054u) { vr_fail(5); }             /* |value| >= 2^31 */
+    const u64 mantissa = fraction | (1ull << 52);
+    if (exponent == 1054u && (negative == 0u || mantissa != (1ull << 52))) { vr_fail(5); }
+    const u64 magnitude = mantissa >> (1075u - exponent);
+    const u32 result = (u32)magnitude;
+    return negative ? (i32)(0u - result) : (i32)result;
+}
 i32 vr_state(void *value, i32 next) { (void)value; (void)next; return 0; }
 void vr_set_state(void *value, i32 state) { (void)value; (void)state; }
 void vr_set_host(void *host) { (void)host; }

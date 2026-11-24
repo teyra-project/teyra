@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")"
 GLSLANG=${GLSLANG:-glslangValidator}
-for stage in triangle.vert triangle.frag increment.comp; do
+for stage in triangle.vert triangle_indexed.vert triangle.frag increment.comp; do
     "$GLSLANG" -V --target-env vulkan1.2 "$stage" -o "$stage.spv"
 done
 {
@@ -14,7 +14,7 @@ done
     echo '#ifndef VEYRA_GPU_VULKAN_TEST_SHADERS_H'
     echo '#define VEYRA_GPU_VULKAN_TEST_SHADERS_H'
     echo '#include <stdint.h>'
-    for stage in triangle.vert triangle.frag increment.comp; do
+    for stage in triangle.vert triangle_indexed.vert triangle.frag increment.comp; do
         name=$(echo "$stage" | tr '.' '_')
         xxd -i -n "veyra_test_${name}_spv" "$stage.spv" \
             | sed 's/^unsigned char/static const unsigned char/; s/^unsigned int/static const unsigned int/' \

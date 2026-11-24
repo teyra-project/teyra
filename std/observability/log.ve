@@ -1,0 +1,537 @@
+// Structured logs with typed fields, an explicit redaction policy and injected
+// clock/sink ports. The module never writes to process stdout or stderr and
+// never reads the ambient clock: a Logger receives both ports from its caller.
+//
+// A record carries a level, message, timestamp in milliseconds, a per-logger
+// sequence number and ordered typed fields. Rendering is pure: JSON uses a
+// fixed key order and text uses `level=... time=... seq=... message="..."
+// "key"=value`. Redaction replaces the value of a sensitive field with the
+// configured replacement text before rendering, so secret values never reach
+// the sink, an error message or a returned record.
+//
+// Limits bound the field count, one field key, one text value, the total field
+// bytes and the message bytes. Validation fails closed without echoing a field
+// value or message text in the error.
+//
+// An OpenTelemetry log network exporter is deliberately deferred to a later
+// slice. This module only renders records and hands them to an injected sink.
+import {
+    TextBuilder, codeUnitAt, isWellFormed, toLowerCase, toString, utf8
+}
+from "std/text";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    Json, JsonEntry, real as jsonReal, stringify as jsonStringify
+}
+from "std/json";
+import {
+    unixMillis
+}
+from "std/time";
+export enum LogLevel {
+    Error, Warn, Info, Debug, Trace
+}
+export fn LogLevel.text(self: &Self): string {
+    return match &self {
+        LogLevel.Error => "error", LogLevel.Warn => "warn", LogLevel.Info => "info", LogLevel.Debug => "debug", LogLevel.Trace => "trace"
+    };
+}
+fn _rank(level: LogLevel): int {
+    return match level {
+        LogLevel.Error => 4, LogLevel.Warn => 3, LogLevel.Info => 2, LogLevel.Debug => 1, LogLevel.Trace => 0
+    };
+}
+export enum LogFormat {
+    Json, Text
+}
+export enum LogValue {
+    Bool(bool), Integer(i64), Unsigned(u64), Float(float), Text(string)
+}
+export struct LogField {
+    key: string;
+    value: LogValue;
+}
+export fn LogField.text(key: string, value: string): LogField => new LogField {
+    key: key, value: LogValue.Text(value)
+};
+export fn LogField.integer(key: string, value: i64): LogField => new LogField {
+    key: key, value: LogValue.Integer(value)
+};
+export fn LogField.unsigned(key: string, value: u64): LogField => new LogField {
+    key: key, value: LogValue.Unsigned(value)
+};
+export fn LogField.float(key: string, value: float): LogField => new LogField {
+    key: key, value: LogValue.Float(value)
+};
+export fn LogField.boolean(key: string, value: bool): LogField => new LogField {
+    key: key, value: LogValue.Bool(value)
+};
+
+// The default policy redacts the standard credential-bearing field names.
+// `keys` adds caller names; `defaultKeys: false` disables the standard set.
+// Matching is case-insensitive and exact; values are replaced, keys stay.
+export struct LogRedaction {
+    defaultKeys: bool = true;
+    keys: string[] = [];
+    replacement: string = "[REDACTED]";
+}
+export struct LogConfig {
+    minLevel: LogLevel = LogLevel.Info;
+    format: LogFormat = LogFormat.Json;
+    maxFields: int = 32;
+    maxFieldKeyBytes: int = 128;
+    maxFieldValueBytes: int = 4096;
+    maxFieldBytes: int = 16384;
+    maxMessageBytes: int = 8192;
+    redaction: LogRedaction = new LogRedaction {};
+}
+const _MAX_FIELDS: int = 256;
+const _MAX_FIELD_KEY_BYTES: int = 4096;
+const _MAX_FIELD_VALUE_BYTES: int = 1048576;
+const _MAX_FIELD_BYTES: int = 4194304;
+const _MAX_MESSAGE_BYTES: int = 4194304;
+const _MAX_REDACTION_KEYS: int = 128;
+const _MAX_REDACTION_KEY_BYTES: int = 256;
+const _MAX_REPLACEMENT_BYTES: int = 256;
+const _DEFAULT_REDACTED_KEYS: string[] = ["authorization", "cookie", "set-cookie", "password", "passwd", "secret", "token", "access_token", "refresh_token", "id_token", "api_key", "apikey", "client_secret", "private_key", "session_id", "sessionid", "x-api-key"];
+export enum LogErrorKind {
+    InvalidConfig, Encoding, InvalidField, DuplicateField, LimitExceeded, InvalidValue, SinkFailure, RenderFailure
+}
+export struct LogError {
+    kind: LogErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: LogErrorKind, rule: &string, message: &string): LogError => new LogError {
+    kind: kind, rule: rule, message: message
+};
+fn _bytes(text: &string): int {
+    if !isWellFormed(text) {
+        return - 1;
+    }
+    return match utf8(text) {
+        Ok(value) => {
+            return value.length;
+        }, Err(_) => {
+            return - 1;
+        }
+    };
+}
+fn _validRedaction(policy: &LogRedaction): bool {
+    const replacementBytes = _bytes(&policy.replacement);
+    if replacementBytes < 0 || replacementBytes > _MAX_REPLACEMENT_BYTES {
+        return false;
+    }
+    if policy.keys.length > _MAX_REDACTION_KEYS {
+        return false;
+    }
+    let index = 0;
+    while index < policy.keys.length {
+        const bytes = _bytes(&policy.keys[index]);
+        if bytes < 1 || bytes > _MAX_REDACTION_KEY_BYTES {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validConfig(config: &LogConfig): bool {
+    if config.maxFields < 0 || config.maxFields > _MAX_FIELDS {
+        return false;
+    }
+    if config.maxFieldKeyBytes < 1 || config.maxFieldKeyBytes > _MAX_FIELD_KEY_BYTES {
+        return false;
+    }
+    if config.maxFieldValueBytes < 0 || config.maxFieldValueBytes > _MAX_FIELD_VALUE_BYTES {
+        return false;
+    }
+    if config.maxFieldBytes < 1 || config.maxFieldBytes > _MAX_FIELD_BYTES {
+        return false;
+    }
+    if config.maxMessageBytes < 0 || config.maxMessageBytes > _MAX_MESSAGE_BYTES {
+        return false;
+    }
+    if _bytes(&config.redaction.replacement) > config.maxFieldValueBytes {
+        return false;
+    }
+    return _validRedaction(&config.redaction);
+}
+export fn defaultRedaction(): LogRedaction => new LogRedaction {};
+export fn defaultConfig(): LogConfig => new LogConfig {};
+
+// The clock port is explicit. `fixed` is deterministic for tests and
+// `system` selects the host wall clock only when the caller asks for it.
+export struct LogClock {
+    nowMillis: fn(): i64;
+}
+export fn LogClock.fixed(value: i64): LogClock => new LogClock {
+    nowMillis: () => value
+};
+export fn LogClock.system(): LogClock => new LogClock {
+    nowMillis: () => unixMillis()
+};
+
+// A sink receives one rendered line ending in a newline. The pure
+// `LogRecord.renderJson`/`renderText` methods do not append one. `discard`
+// is the explicit no-output sink; there is no implicit process sink.
+export struct LogSink {
+    write: fn(&string): Result<null, string>;
+}
+export fn LogSink.discard(): LogSink => new LogSink {
+    write: (text: &string): Result<null, string> => Ok(null)
+};
+export struct LogRecord {
+    private _level: LogLevel;
+    private _message: string;
+    private _fields: LogField[];
+    private _timestampMillis: i64;
+    private _sequence: u64;
+    private _redacted: int;
+}
+export fn LogRecord.level(self: &Self): LogLevel => self._level;
+export fn LogRecord.message(self: &Self): string => clone(self._message);
+export fn LogRecord.fields(self: &Self): LogField[] => clone(self._fields);
+export fn LogRecord.timestampMillis(self: &Self): i64 => self._timestampMillis;
+export fn LogRecord.sequence(self: &Self): u64 => self._sequence;
+export fn LogRecord.redactedFields(self: &Self): int => self._redacted;
+fn _fieldValueJson(value: &LogValue): Result<Json, LogError> {
+    return match &value {
+        LogValue.Text(text) => {
+            return Ok(Json.String(clone(text)));
+        }, LogValue.Integer(number) => {
+            return Ok(Json.Number(toString(number)));
+        }, LogValue.Unsigned(number) => {
+            return Ok(Json.Number(toString(number)));
+        }, LogValue.Float(number) => {
+            if !_finite(number) {
+                return Err(_error(LogErrorKind.InvalidValue, "observability.log.render.nonfinite", "log field value must be finite"));
+            }
+            return match jsonReal(number) {
+                Ok(value) => {
+                    return Ok(value);
+                }, Err(_) => {
+                    return Err(_error(LogErrorKind.RenderFailure, "observability.log.render", "log field value cannot be rendered"));
+                }
+            };
+        }, LogValue.Bool(value) => {
+            return Ok(Json.Boolean(value));
+        }
+    };
+}
+fn _fieldsJson(fields: &LogField[]): Result<Json, LogError> {
+    let entries: JsonEntry[] = [];
+    let index = 0;
+    while index < fields.length {
+        const value = _fieldValueJson(&fields[index].value)?;
+        entries.push(new JsonEntry {
+            key: clone(fields[index].key), value: value
+        });
+        index += 1;
+    }
+    return Ok(Json.Object(entries));
+}
+// Fixed root key order: level, timestampMillis, sequence, message, fields.
+// Field entries preserve the order supplied to the logger after redaction.
+export fn LogRecord.toJson(self: &Self): Result<Json, LogError> {
+    const fields = _fieldsJson(&self._fields)?;
+    return Ok(Json.Object([new JsonEntry {
+        key: "level", value: Json.String(self._level.text())
+    }, new JsonEntry {
+        key: "timestampMillis", value: Json.Number(toString(self._timestampMillis))
+    }, new JsonEntry {
+        key: "sequence", value: Json.Number(toString(self._sequence))
+    }, new JsonEntry {
+        key: "message", value: Json.String(clone(self._message))
+    }, new JsonEntry {
+        key: "fields", value: fields
+    }]));
+}
+export fn LogRecord.renderJson(self: &Self): Result<string, LogError> {
+    const value = self.toJson()?;
+    return match jsonStringify(&value) {
+        Ok(text) => {
+            return Ok(text);
+        }, Err(_) => {
+            return Err(_error(LogErrorKind.RenderFailure, "observability.log.render", "log record cannot be rendered as JSON"));
+        }
+    };
+}
+fn _unit(text: &string, index: int): int {
+    return match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            panic("log text code unit index is out of bounds");
+        }
+    };
+}
+fn _hexUnit(unit: int): string {
+    const digits = "0123456789abcdef";
+    let out = TextBuilder.make();
+    out.append("\\u");
+    out.appendUnit(u16(_unit(digits, (unit / 4096) % 16)));
+    out.appendUnit(u16(_unit(digits, (unit / 256) % 16)));
+    out.appendUnit(u16(_unit(digits, (unit / 16) % 16)));
+    out.appendUnit(u16(_unit(digits, unit % 16)));
+    return out.finish();
+}
+fn _escaped(text: &string): string {
+    let out = TextBuilder.make();
+    out.appendUnit(34);
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit == 34 {
+            out.append("\\\"");
+        } else if unit == 92 {
+            out.append("\\\\");
+        } else if unit == 10 {
+            out.append("\\n");
+        } else if unit == 13 {
+            out.append("\\r");
+        } else if unit == 9 {
+            out.append("\\t");
+        } else if unit < 32 || unit == 127 {
+            out.append(_hexUnit(unit));
+        } else {
+            out.appendUnit(u16(unit));
+        }
+        index += 1;
+    }
+    out.appendUnit(34);
+    return out.finish();
+}
+export fn LogRecord.renderText(self: &Self): string {
+    let out = TextBuilder.make();
+    out.append("level=");
+    out.append(self._level.text());
+    out.append(" time=");
+    out.append(toString(self._timestampMillis));
+    out.append(" seq=");
+    out.append(toString(self._sequence));
+    out.append(" message=");
+    out.append(_escaped(&self._message));
+    let index = 0;
+    while index < self._fields.length {
+        out.appendUnit(32);
+        out.append(_escaped(&self._fields[index].key));
+        out.appendUnit(61);
+        match &self._fields[index].value {
+            LogValue.Text(text) => {
+                out.append(_escaped(text));
+            }, LogValue.Integer(number) => {
+                out.append(toString(number));
+            }, LogValue.Unsigned(number) => {
+                out.append(toString(number));
+            }, LogValue.Float(number) => {
+                out.append(toString(number));
+            }, LogValue.Bool(value) => {
+                if value {
+                    out.append("true");
+                } else {
+                    out.append("false");
+                }
+            }
+        }
+        index += 1;
+    }
+    return out.finish();
+}
+fn _finite(value: float): bool {
+    if value != value {
+        return false;
+    }
+    return value - value == float(0.0);
+}
+fn _sensitive(key: &string, policy: &LogRedaction): bool {
+    const lowered = toLowerCase(key);
+    let index = 0;
+    while index < policy.keys.length {
+        if toLowerCase(policy.keys[index]) == lowered {
+            return true;
+        }
+        index += 1;
+    }
+    if policy.defaultKeys {
+        index = 0;
+        while index < _DEFAULT_REDACTED_KEYS.length {
+            if _DEFAULT_REDACTED_KEYS[index] == lowered {
+                return true;
+            }
+            index += 1;
+        }
+    }
+    return false;
+}
+fn _valueBytes(value: &LogValue): int {
+    return match &value {
+        LogValue.Text(text) => {
+            return _bytes(text);
+        }, LogValue.Bool(_) => {
+            return 1;
+        }, LogValue.Integer(_) => {
+            return 8;
+        }, LogValue.Unsigned(_) => {
+            return 8;
+        }, LogValue.Float(_) => {
+            return 8;
+        }
+    };
+}
+fn _fieldBytes(field: &LogField): int {
+    const keyBytes = _bytes(&field.key);
+    if keyBytes < 0 {
+        return - 1;
+    }
+    const valueBytes = _valueBytes(&field.value);
+    if valueBytes < 0 {
+        return - 1;
+    }
+    return keyBytes + valueBytes;
+}
+struct _Redacted {
+    fields: LogField[];
+    count: int;
+}
+fn _prepareFields(fields: &LogField[], config: &LogConfig): Result<_Redacted, LogError> {
+    if fields.length > config.maxFields {
+        return Err(_error(LogErrorKind.LimitExceeded, "observability.log.fields.limit", "log field count exceeds the configured limit"));
+    }
+    let prepared: LogField[] = [];
+    let totalBytes = 0;
+    let redacted = 0;
+    let index = 0;
+    while index < fields.length {
+        const keyBytes = _bytes(&fields[index].key);
+        if keyBytes < 0 {
+            return Err(_error(LogErrorKind.Encoding, "observability.log.field.key.encoding", "log field key must be well-formed UTF-16"));
+        }
+        if keyBytes < 1 || keyBytes > config.maxFieldKeyBytes {
+            return Err(_error(LogErrorKind.LimitExceeded, "observability.log.field.key.bytes", "log field key exceeds the configured byte limit"));
+        }
+        const fieldBytes = _fieldBytes(&fields[index]);
+        if fieldBytes < 0 {
+            return Err(_error(LogErrorKind.Encoding, "observability.log.field.value.encoding", "log field value must be well-formed UTF-16"));
+        }
+        match &fields[index].value {
+            LogValue.Text(text) => {
+                const bytes = _bytes(text);
+                if bytes > config.maxFieldValueBytes {
+                    return Err(_error(LogErrorKind.LimitExceeded, "observability.log.field.value.bytes", "log field value exceeds the configured byte limit"));
+                }
+            }, LogValue.Float(number) => {
+                if !_finite(number) {
+                    return Err(_error(LogErrorKind.InvalidValue, "observability.log.field.value.nonfinite", "log field value must be finite"));
+                }
+            }, _ => {}
+        }
+        if totalBytes > config.maxFieldBytes - fieldBytes {
+            return Err(_error(LogErrorKind.LimitExceeded, "observability.log.fields.bytes", "log fields exceed the configured byte limit"));
+        }
+        totalBytes += fieldBytes;
+        let duplicate = false;
+        let previous = 0;
+        while previous < index {
+            if fields[previous].key == fields[index].key {
+                duplicate = true;
+                break;
+            }
+            previous += 1;
+        }
+        if duplicate {
+            return Err(_error(LogErrorKind.DuplicateField, "observability.log.field.duplicate", "log fields must have unique keys"));
+        }
+        let value = clone(fields[index].value);
+        if _sensitive(&fields[index].key, &config.redaction) {
+            value = LogValue.Text(clone(config.redaction.replacement));
+            redacted += 1;
+        }
+        const emittedBytes = keyBytes + _valueBytes(&value);
+        if emittedBytes > config.maxFieldBytes {
+            return Err(_error(LogErrorKind.LimitExceeded, "observability.log.fields.bytes", "log fields exceed the configured byte limit"));
+        }
+        prepared.push(new LogField {
+            key: clone(fields[index].key), value: value
+        });
+        index += 1;
+    }
+    return Ok(new _Redacted {
+        fields: prepared, count: redacted
+    });
+}
+struct _LoggerState {
+    config: LogConfig;
+    clock: LogClock;
+    sink: LogSink;
+    sequence: Shared<u64>;
+    emitted: Shared<u64>;
+}
+export struct Logger {
+    private _state: Shared<_LoggerState>;
+}
+export fn Logger.make(config: LogConfig, clock: LogClock, sink: LogSink): Result<Self, LogError> {
+    if !_validConfig(&config) {
+        return Err(_error(LogErrorKind.InvalidConfig, "observability.log.config", "log configuration is outside the supported range"));
+    }
+    return Ok(new Logger {
+        _state: share(new _LoggerState {
+            config: config, clock: clock, sink: sink, sequence: share(u64(0)), emitted: share(u64(0))
+        })
+    });
+}
+export fn Logger.makeDefault(clock: LogClock, sink: LogSink): Result<Self, LogError> => Logger.make(defaultConfig(), clock, sink);
+export fn Logger.enabled(self: &Self, level: LogLevel): bool => _rank(level) >= _rank(read(self._state, value => value.config.minLevel));
+export fn Logger.minLevel(self: &Self): LogLevel => read(self._state, value => value.config.minLevel);
+export fn Logger.format(self: &Self): LogFormat => read(self._state, value => value.config.format);
+export fn Logger.emitted(self: &Self): u64 => read(self._state, value => read(value.emitted, count => count));
+// Below-threshold calls return Ok(null) before validating fields, so disabled
+// debug/trace sites do not allocate or fail on bounded input.
+export fn Logger.log(self: &Self, level: LogLevel, message: &string, fields: LogField[]): Result<LogRecord | null, LogError> {
+    const config = read(self._state, value => clone(value.config));
+    if _rank(level) < _rank(config.minLevel) {
+        return Ok(null);
+    }
+    const messageBytes = _bytes(message);
+    if messageBytes < 0 {
+        return Err(_error(LogErrorKind.Encoding, "observability.log.message.encoding", "log message must be well-formed UTF-16"));
+    }
+    if messageBytes > config.maxMessageBytes {
+        return Err(_error(LogErrorKind.LimitExceeded, "observability.log.message.bytes", "log message exceeds the configured byte limit"));
+    }
+    const prepared = _prepareFields(&fields, &config)?;
+    const clock = read(self._state, value => clone(value.clock));
+    const timestamp = clock.nowMillis();
+    const sequence = write(self._state, value => {
+        return write(value.sequence, current => {
+            current += u64(1); return current;
+        });
+    });
+    const record = new LogRecord {
+        _level: level, _message: clone(message), _fields: clone(prepared.fields), _timestampMillis: timestamp, _sequence: sequence, _redacted: prepared.count
+    };
+    let line = "";
+    match config.format {
+        LogFormat.Json => {
+            line = record.renderJson()?;
+        }, LogFormat.Text => {
+            line = record.renderText();
+        }
+    }
+    line += "\n";
+    const sink = read(self._state, value => clone(value.sink));
+    const written = sink.write(&line);
+    match written {
+        Ok(_) => {}, Err(_) => {
+            return Err(_error(LogErrorKind.SinkFailure, "observability.log.sink", "log sink failed"));
+        }
+    }
+    write(self._state, value => {
+        write(value.emitted, count => {
+            count += u64(1);
+        });
+    });
+    return Ok(record);
+}

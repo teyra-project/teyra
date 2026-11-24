@@ -1,0 +1,811 @@
+// Bounded counters, gauges and histograms with deterministic snapshots.
+//
+// The registry owns no background thread and starts no timer: every value is
+// updated inline by the caller, and snapshots are built on demand. Names,
+// label keys, label values, label counts, series and histogram buckets are
+// bounded before storage. Label order does not define series identity; labels
+// are canonicalized by key, and snapshots/JSON are ordered by metric name and
+// then canonical labels, never by insertion order.
+//
+// A histogram stores fixed per-series state plus cumulative bucket counts; it
+// never retains individual observations. Its JSON export appends the implicit
+// `+Inf` bucket with the total count. Errors use stable `observability.metrics.*`
+// rules and never include a metric name or label value.
+//
+// An OpenTelemetry/OTLP network exporter is deliberately deferred to a later
+// slice. `exportJson` is the only export surface: it performs no I/O.
+import {
+    TextBuilder, isWellFormed, toString, utf8
+}
+from "std/text";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    Json, JsonEntry, real as jsonReal, stringify as jsonStringify
+}
+from "std/json";
+export enum MetricValue {
+    Bool(bool), Integer(i64), Unsigned(u64), Float(float), Text(string)
+}
+export struct MetricLabel {
+    key: string;
+    value: MetricValue;
+}
+export fn MetricLabel.text(key: string, value: string): MetricLabel => new MetricLabel {
+    key: key, value: MetricValue.Text(value)
+};
+export fn MetricLabel.integer(key: string, value: i64): MetricLabel => new MetricLabel {
+    key: key, value: MetricValue.Integer(value)
+};
+export fn MetricLabel.unsigned(key: string, value: u64): MetricLabel => new MetricLabel {
+    key: key, value: MetricValue.Unsigned(value)
+};
+export fn MetricLabel.float(key: string, value: float): MetricLabel => new MetricLabel {
+    key: key, value: MetricValue.Float(value)
+};
+export fn MetricLabel.boolean(key: string, value: bool): MetricLabel => new MetricLabel {
+    key: key, value: MetricValue.Bool(value)
+};
+export struct MetricsConfig {
+    maxSeries: int = 256;
+    maxLabels: int = 8;
+    maxNameBytes: int = 128;
+    maxLabelKeyBytes: int = 128;
+    maxLabelValueBytes: int = 1024;
+    maxBuckets: int = 32;
+}
+export fn defaultMetricsConfig(): MetricsConfig => new MetricsConfig {};
+const _MAX_SERIES: int = 65536;
+const _MAX_LABELS: int = 64;
+const _MAX_NAME_BYTES: int = 4096;
+const _MAX_LABEL_KEY_BYTES: int = 4096;
+const _MAX_LABEL_VALUE_BYTES: int = 1048576;
+const _MAX_BUCKETS: int = 256;
+export enum MetricsErrorKind {
+    InvalidConfig, InvalidName, InvalidLabel, DuplicateLabel, LimitExceeded, InvalidObservation, Overflow, Conflict, RenderFailure
+}
+export struct MetricsError {
+    kind: MetricsErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: MetricsErrorKind, rule: &string, message: &string): MetricsError => new MetricsError {
+    kind: kind, rule: rule, message: message
+};
+fn _bytes(text: &string): int {
+    if !isWellFormed(text) {
+        return - 1;
+    }
+    return match utf8(text) {
+        Ok(value) => {
+            return value.length;
+        }, Err(_) => {
+            return - 1;
+        }
+    };
+}
+fn _finite(value: float): bool {
+    if value != value {
+        return false;
+    }
+    return value - value == float(0.0);
+}
+fn _validConfig(config: &MetricsConfig): bool {
+    if config.maxSeries < 1 || config.maxSeries > _MAX_SERIES {
+        return false;
+    }
+    if config.maxLabels < 0 || config.maxLabels > _MAX_LABELS {
+        return false;
+    }
+    if config.maxNameBytes < 1 || config.maxNameBytes > _MAX_NAME_BYTES {
+        return false;
+    }
+    if config.maxLabelKeyBytes < 1 || config.maxLabelKeyBytes > _MAX_LABEL_KEY_BYTES {
+        return false;
+    }
+    if config.maxLabelValueBytes < 0 || config.maxLabelValueBytes > _MAX_LABEL_VALUE_BYTES {
+        return false;
+    }
+    return config.maxBuckets >= 1 && config.maxBuckets <= _MAX_BUCKETS;
+}
+fn _validateName(name: &string, config: &MetricsConfig): MetricsError | null {
+    const bytes = _bytes(name);
+    if bytes < 0 {
+        return _error(MetricsErrorKind.InvalidName, "observability.metrics.name.encoding", "metric name must be well-formed UTF-16");
+    }
+    if bytes < 1 || bytes > config.maxNameBytes {
+        return _error(MetricsErrorKind.LimitExceeded, "observability.metrics.name", "metric name exceeds the configured byte limit");
+    }
+    return null;
+}
+fn _sameValue(left: &MetricValue, right: &MetricValue): bool {
+    return match &left {
+        MetricValue.Bool(a) => match &right {
+            MetricValue.Bool(b) => a == b, _ => false
+        }, MetricValue.Integer(a) => match &right {
+            MetricValue.Integer(b) => a == b, _ => false
+        }, MetricValue.Unsigned(a) => match &right {
+            MetricValue.Unsigned(b) => a == b, _ => false
+        }, MetricValue.Float(a) => match &right {
+            MetricValue.Float(b) => a == b, _ => false
+        }, MetricValue.Text(a) => match &right {
+            MetricValue.Text(b) => a == b, _ => false
+        }
+    };
+}
+fn _validateLabels(labels: &MetricLabel[], config: &MetricsConfig): MetricsError | null {
+    if labels.length > config.maxLabels {
+        return _error(MetricsErrorKind.LimitExceeded, "observability.metrics.labels.limit", "metric label count exceeds the configured limit");
+    }
+    let index = 0;
+    while index < labels.length {
+        const keyBytes = _bytes(&labels[index].key);
+        if keyBytes < 0 {
+            return _error(MetricsErrorKind.InvalidLabel, "observability.metrics.label.key.encoding", "metric label key must be well-formed UTF-16");
+        }
+        if keyBytes < 1 || keyBytes > config.maxLabelKeyBytes {
+            return _error(MetricsErrorKind.LimitExceeded, "observability.metrics.label.key.bytes", "metric label key exceeds the configured byte limit");
+        }
+        match &labels[index].value {
+            MetricValue.Text(text) => {
+                const bytes = _bytes(text);
+                if bytes < 0 {
+                    return _error(MetricsErrorKind.InvalidLabel, "observability.metrics.label.value.encoding", "metric label value must be well-formed UTF-16");
+                }
+                if bytes > config.maxLabelValueBytes {
+                    return _error(MetricsErrorKind.LimitExceeded, "observability.metrics.label.value.bytes", "metric label value exceeds the configured byte limit");
+                }
+            }, MetricValue.Float(number) => {
+                if !_finite(number) {
+                    return _error(MetricsErrorKind.InvalidLabel, "observability.metrics.label.value.nonfinite", "metric label value must be finite");
+                }
+            }, _ => {}
+        }
+        let other = index + 1;
+        while other < labels.length {
+            if labels[index].key == labels[other].key {
+                return _error(MetricsErrorKind.DuplicateLabel, "observability.metrics.label.duplicate", "metric labels must have unique keys");
+            }
+            other += 1;
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _compareText(left: &string, right: &string): int {
+    if left < right {
+        return - 1;
+    }
+    if left > right {
+        return 1;
+    }
+    return 0;
+}
+fn _canonicalLabels(labels: MetricLabel[]): MetricLabel[] {
+    let result = clone(labels);
+    result.sort((left, right) => _compareText(left.key, right.key));
+    return result;
+}
+fn _sameLabels(left: &MetricLabel[], right: &MetricLabel[]): bool {
+    if left.length != right.length {
+        return false;
+    }
+    let index = 0;
+    while index < left.length {
+        if left[index].key != right[index].key || !_sameValue(&left[index].value, &right[index].value) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _valueKey(value: &MetricValue): string {
+    return match &value {
+        MetricValue.Bool(flag) => {
+            if flag {
+                return "b1";
+            }
+            return "b0";
+        }, MetricValue.Integer(number) => {
+            return "i" + toString(number);
+        }, MetricValue.Unsigned(number) => {
+            return "u" + toString(number);
+        }, MetricValue.Float(number) => {
+            return "f" + toString(number);
+        }, MetricValue.Text(text) => {
+            return "t" + toString(text.length) + ":" + text;
+        }
+    };
+}
+fn _labelsKey(labels: &MetricLabel[]): string {
+    let out = TextBuilder.make();
+    let index = 0;
+    while index < labels.length {
+        out.append(toString(labels[index].key.length));
+        out.appendUnit(58);
+        out.append(labels[index].key);
+        out.appendUnit(61);
+        out.append(_valueKey(&labels[index].value));
+        out.appendUnit(59);
+        index += 1;
+    }
+    return out.finish();
+}
+fn _validateBuckets(buckets: &float[], config: &MetricsConfig): MetricsError | null {
+    if buckets.length < 1 || buckets.length > config.maxBuckets {
+        return _error(MetricsErrorKind.LimitExceeded, "observability.metrics.buckets.limit", "histogram bucket count is outside the configured limit");
+    }
+    let index = 0;
+    while index < buckets.length {
+        if !_finite(buckets[index]) {
+            return _error(MetricsErrorKind.InvalidObservation, "observability.metrics.buckets.nonfinite", "histogram bucket boundary must be finite");
+        }
+        if index > 0 && buckets[index] <= buckets[index - 1] {
+            return _error(MetricsErrorKind.InvalidObservation, "observability.metrics.buckets.order", "histogram bucket boundaries must be strictly increasing");
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _sameBuckets(left: &float[], right: &float[]): bool {
+    if left.length != right.length {
+        return false;
+    }
+    let index = 0;
+    while index < left.length {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+export struct CounterSnapshot {
+    name: string;
+    labels: MetricLabel[];
+    value: u64;
+}
+export struct GaugeSnapshot {
+    name: string;
+    labels: MetricLabel[];
+    value: float;
+}
+export struct HistogramSnapshot {
+    name: string;
+    labels: MetricLabel[];
+    buckets: float[];
+    bucketCounts: u64[];
+    count: u64;
+    sum: float;
+    minimum: float | null;
+    maximum: float | null;
+}
+struct _CounterSeries {
+    name: string;
+    labels: MetricLabel[];
+    value: u64;
+}
+struct _GaugeSeries {
+    name: string;
+    labels: MetricLabel[];
+    value: float;
+}
+struct _HistogramSeries {
+    name: string;
+    labels: MetricLabel[];
+    buckets: float[];
+    bucketCounts: u64[];
+    count: u64;
+    sum: float;
+    minimum: float | null;
+    maximum: float | null;
+}
+struct _MetricsState {
+    config: MetricsConfig;
+    counters: Shared<_CounterSeries>[];
+    gauges: Shared<_GaugeSeries>[];
+    histograms: Shared<_HistogramSeries>[];
+    droppedSeries: u64;
+}
+export struct Counter {
+    private _series: Shared<_CounterSeries>;
+}
+export fn Counter.name(self: &Self): string => read(self._series, value => clone(value.name));
+export fn Counter.labels(self: &Self): MetricLabel[] => read(self._series, value => clone(value.labels));
+export fn Counter.value(self: &Self): u64 => read(self._series, value => value.value);
+export fn Counter.add(self: &Self, delta: u64): u64 {
+    return write(self._series, value => {
+        if delta > u64(18446744073709551615) - value.value {
+            value.value = u64(18446744073709551615);
+        } else {
+            value.value += delta;
+        }
+        return value.value;
+    });
+}
+export fn Counter.increment(self: &Self): u64 => self.add(u64(1));
+export fn Counter.snapshot(self: &Self): CounterSnapshot => read(self._series, value => new CounterSnapshot {
+    name: clone(value.name), labels: clone(value.labels), value: value.value
+});
+export struct Gauge {
+    private _series: Shared<_GaugeSeries>;
+}
+export fn Gauge.name(self: &Self): string => read(self._series, value => clone(value.name));
+export fn Gauge.labels(self: &Self): MetricLabel[] => read(self._series, value => clone(value.labels));
+export fn Gauge.value(self: &Self): float => read(self._series, value => value.value);
+export fn Gauge.set(self: &Self, next: float): Result<null, MetricsError> {
+    if !_finite(next) {
+        return Err(_error(MetricsErrorKind.InvalidObservation, "observability.metrics.gauge.nonfinite", "gauge value must be finite"));
+    }
+    write(self._series, value => {
+        value.value = next;
+    });
+    return Ok(null);
+}
+struct _GaugeUpdate {
+    changed: bool;
+    value: float;
+}
+export fn Gauge.add(self: &Self, delta: float): Result<float, MetricsError> {
+    if !_finite(delta) {
+        return Err(_error(MetricsErrorKind.InvalidObservation, "observability.metrics.gauge.nonfinite", "gauge delta must be finite"));
+    }
+    const update = write(self._series, value => {
+        const next = value.value + delta; if !_finite(next) {
+            return new _GaugeUpdate {
+                changed: false, value: float(0.0)
+            };
+        }
+        value.value = next; return new _GaugeUpdate {
+            changed: true, value: next
+        };
+    });
+    if !update.changed {
+        return Err(_error(MetricsErrorKind.Overflow, "observability.metrics.gauge.overflow", "gauge value would leave the finite range"));
+    }
+    return Ok(update.value);
+}
+export fn Gauge.snapshot(self: &Self): GaugeSnapshot => read(self._series, value => new GaugeSnapshot {
+    name: clone(value.name), labels: clone(value.labels), value: value.value
+});
+export struct Histogram {
+    private _series: Shared<_HistogramSeries>;
+}
+export fn Histogram.name(self: &Self): string => read(self._series, value => clone(value.name));
+export fn Histogram.labels(self: &Self): MetricLabel[] => read(self._series, value => clone(value.labels));
+export fn Histogram.count(self: &Self): u64 => read(self._series, value => value.count);
+export fn Histogram.sum(self: &Self): float => read(self._series, value => value.sum);
+export fn Histogram.minimum(self: &Self): float | null => read(self._series, value => clone<float | null>(value.minimum));
+export fn Histogram.maximum(self: &Self): float | null => read(self._series, value => clone<float | null>(value.maximum));
+export fn Histogram.buckets(self: &Self): float[] => read(self._series, value => clone(value.buckets));
+export fn Histogram.bucketCounts(self: &Self): u64[] => read(self._series, value => clone(value.bucketCounts));
+export fn Histogram.snapshot(self: &Self): HistogramSnapshot => read(self._series, value => new HistogramSnapshot {
+    name: clone(value.name), labels: clone(value.labels), buckets: clone(value.buckets), bucketCounts: clone(value.bucketCounts), count: value.count, sum: value.sum, minimum: clone<float | null>(value.minimum), maximum: clone<float | null>(value.maximum)
+});
+// Observations update only fixed statistics and cumulative bucket counts.
+// A failed observation leaves the series unchanged.
+export fn Histogram.observe(self: &Self, observation: float): Result<null, MetricsError> {
+    if !_finite(observation) {
+        return Err(_error(MetricsErrorKind.InvalidObservation, "observability.metrics.observation", "histogram observation must be finite"));
+    }
+    const failure = write(self._series, (value: &mut _HistogramSeries): MetricsError | null => {
+        if value.count == u64(18446744073709551615) {
+            return _error(MetricsErrorKind.Overflow, "observability.metrics.observation.overflow", "histogram count overflow");
+        }
+        const next = value.sum + observation; if !_finite(next) {
+            return _error(MetricsErrorKind.Overflow, "observability.metrics.observation.overflow", "histogram sum overflow");
+        }
+        value.count += u64(1); value.sum = next; if value.count == u64(1) {
+            value.minimum = observation; value.maximum = observation;
+        } else {
+            const minimum = match value.minimum {
+                number: float => number, null => observation
+            }; const maximum = match value.maximum {
+                number: float => number, null => observation
+            }; if observation < minimum {
+                value.minimum = observation;
+            }
+            if observation > maximum {
+                value.maximum = observation;
+            }
+        }
+        let index = 0; while index < value.buckets.length {
+            if observation <= value.buckets[index] {
+                value.bucketCounts[index] += u64(1);
+            }
+            index += 1;
+        }
+        return null;
+    });
+    return match failure {
+        error: MetricsError => {
+            return Err(error);
+        }, null => {
+            return Ok(null);
+        }
+    };
+}
+export struct MetricsSnapshot {
+    counters: CounterSnapshot[];
+    gauges: GaugeSnapshot[];
+    histograms: HistogramSnapshot[];
+}
+fn _compareCounter(left: &CounterSnapshot, right: &CounterSnapshot): int {
+    const byName = _compareText(left.name, right.name);
+    if byName != 0 {
+        return byName;
+    }
+    return _compareText(_labelsKey(left.labels), _labelsKey(right.labels));
+}
+fn _compareGauge(left: &GaugeSnapshot, right: &GaugeSnapshot): int {
+    const byName = _compareText(left.name, right.name);
+    if byName != 0 {
+        return byName;
+    }
+    return _compareText(_labelsKey(left.labels), _labelsKey(right.labels));
+}
+fn _compareHistogram(left: &HistogramSnapshot, right: &HistogramSnapshot): int {
+    const byName = _compareText(left.name, right.name);
+    if byName != 0 {
+        return byName;
+    }
+    return _compareText(_labelsKey(left.labels), _labelsKey(right.labels));
+}
+fn _valueJson(value: &MetricValue): Result<Json, MetricsError> {
+    return match &value {
+        MetricValue.Bool(flag) => {
+            return Ok(Json.Boolean(flag));
+        }, MetricValue.Integer(number) => {
+            return Ok(Json.Number(toString(number)));
+        }, MetricValue.Unsigned(number) => {
+            return Ok(Json.Number(toString(number)));
+        }, MetricValue.Float(number) => {
+            if !_finite(number) {
+                return Err(_error(MetricsErrorKind.RenderFailure, "observability.metrics.render.nonfinite", "metric value must be finite"));
+            }
+            return match jsonReal(number) {
+                Ok(json) => {
+                    return Ok(json);
+                }, Err(_) => {
+                    return Err(_error(MetricsErrorKind.RenderFailure, "observability.metrics.render", "metric value cannot be rendered"));
+                }
+            };
+        }, MetricValue.Text(text) => {
+            return Ok(Json.String(clone(text)));
+        }
+    };
+}
+fn _labelsJson(labels: &MetricLabel[]): Result<Json, MetricsError> {
+    let sorted = _canonicalLabels(clone(labels));
+    let entries: JsonEntry[] = [];
+    let index = 0;
+    while index < sorted.length {
+        entries.push(new JsonEntry {
+            key: clone(sorted[index].key), value: _valueJson(&sorted[index].value)?
+        });
+        index += 1;
+    }
+    return Ok(Json.Object(entries));
+}
+fn _floatJson(value: float): Result<Json, MetricsError> {
+    if !_finite(value) {
+        return Err(_error(MetricsErrorKind.RenderFailure, "observability.metrics.render.nonfinite", "metric value must be finite"));
+    }
+    return match jsonReal(value) {
+        Ok(json) => {
+            return Ok(json);
+        }, Err(_) => {
+            return Err(_error(MetricsErrorKind.RenderFailure, "observability.metrics.render", "metric value cannot be rendered"));
+        }
+    };
+}
+fn _maybeFloatJson(value: float | null): Result<Json, MetricsError> {
+    return match value {
+        number: float => _floatJson(number), null => Ok(Json.Null())
+    };
+}
+fn _counterJson(value: &CounterSnapshot): Result<Json, MetricsError> {
+    return Ok(Json.Object([new JsonEntry {
+        key: "name", value: Json.String(clone(value.name))
+    }, new JsonEntry {
+        key: "labels", value: _labelsJson(&value.labels)?
+    }, new JsonEntry {
+        key: "value", value: Json.Number(toString(value.value))
+    }]));
+}
+fn _gaugeJson(value: &GaugeSnapshot): Result<Json, MetricsError> {
+    return Ok(Json.Object([new JsonEntry {
+        key: "name", value: Json.String(clone(value.name))
+    }, new JsonEntry {
+        key: "labels", value: _labelsJson(&value.labels)?
+    }, new JsonEntry {
+        key: "value", value: _floatJson(value.value)?
+    }]));
+}
+fn _histogramJson(value: &HistogramSnapshot): Result<Json, MetricsError> {
+    let buckets: Json[] = [];
+    let index = 0;
+    while index < value.buckets.length {
+        buckets.push(Json.Object([new JsonEntry {
+            key: "le", value: _floatJson(value.buckets[index])?
+        }, new JsonEntry {
+            key: "count", value: Json.Number(toString(value.bucketCounts[index]))
+        }]));
+        index += 1;
+    }
+    buckets.push(Json.Object([new JsonEntry {
+        key: "le", value: Json.String("+Inf")
+    }, new JsonEntry {
+        key: "count", value: Json.Number(toString(value.count))
+    }]));
+    return Ok(Json.Object([new JsonEntry {
+        key: "name", value: Json.String(clone(value.name))
+    }, new JsonEntry {
+        key: "labels", value: _labelsJson(&value.labels)?
+    }, new JsonEntry {
+        key: "buckets", value: Json.Array(buckets)
+    }, new JsonEntry {
+        key: "count", value: Json.Number(toString(value.count))
+    }, new JsonEntry {
+        key: "sum", value: _floatJson(value.sum)?
+    }, new JsonEntry {
+        key: "minimum", value: _maybeFloatJson(value.minimum)?
+    }, new JsonEntry {
+        key: "maximum", value: _maybeFloatJson(value.maximum)?
+    }]));
+}
+export fn MetricsSnapshot.toJson(self: &Self): Result<Json, MetricsError> {
+    let counters = clone(self.counters);
+    counters.sort(_compareCounter);
+    let gauges = clone(self.gauges);
+    gauges.sort(_compareGauge);
+    let histograms = clone(self.histograms);
+    histograms.sort(_compareHistogram);
+    let counterValues: Json[] = [];
+    let index = 0;
+    while index < counters.length {
+        counterValues.push(_counterJson(&counters[index])?);
+        index += 1;
+    }
+    let gaugeValues: Json[] = [];
+    index = 0;
+    while index < gauges.length {
+        gaugeValues.push(_gaugeJson(&gauges[index])?);
+        index += 1;
+    }
+    let histogramValues: Json[] = [];
+    index = 0;
+    while index < histograms.length {
+        histogramValues.push(_histogramJson(&histograms[index])?);
+        index += 1;
+    }
+    return Ok(Json.Object([new JsonEntry {
+        key: "version", value: Json.Number("1")
+    }, new JsonEntry {
+        key: "counters", value: Json.Array(counterValues)
+    }, new JsonEntry {
+        key: "gauges", value: Json.Array(gaugeValues)
+    }, new JsonEntry {
+        key: "histograms", value: Json.Array(histogramValues)
+    }]));
+}
+export fn MetricsSnapshot.renderJson(self: &Self): Result<string, MetricsError> {
+    const value = self.toJson()?;
+    return match jsonStringify(&value) {
+        Ok(text) => {
+            return Ok(text);
+        }, Err(_) => {
+            return Err(_error(MetricsErrorKind.RenderFailure, "observability.metrics.render", "metric snapshot cannot be rendered as JSON"));
+        }
+    };
+}
+export struct Metrics {
+    private _state: Shared<_MetricsState>;
+}
+export fn Metrics.make(config: MetricsConfig): Result<Self, MetricsError> {
+    if !_validConfig(&config) {
+        return Err(_error(MetricsErrorKind.InvalidConfig, "observability.metrics.config", "metric configuration is outside the supported range"));
+    }
+    return Ok(new Metrics {
+        _state: share(new _MetricsState {
+            config: config, counters: [], gauges: [], histograms: [], droppedSeries: u64(0)
+        })
+    });
+}
+export fn Metrics.makeDefault(): Result<Self, MetricsError> => Metrics.make(defaultMetricsConfig());
+fn _findCounter(state: &_MetricsState, name: &string, labels: &MetricLabel[]): Counter | null {
+    let index = 0;
+    while index < state.counters.length {
+        const series = clone(state.counters[index]);
+        if read(series, value => value.name == name && _sameLabels(value.labels, labels)) {
+            return new Counter {
+                _series: clone(series)
+            };
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _findGauge(state: &_MetricsState, name: &string, labels: &MetricLabel[]): Gauge | null {
+    let index = 0;
+    while index < state.gauges.length {
+        const series = clone(state.gauges[index]);
+        if read(series, value => value.name == name && _sameLabels(value.labels, labels)) {
+            return new Gauge {
+                _series: clone(series)
+            };
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _findHistogram(state: &_MetricsState, name: &string, labels: &MetricLabel[]): Histogram | null {
+    let index = 0;
+    while index < state.histograms.length {
+        const series = clone(state.histograms[index]);
+        if read(series, value => value.name == name && _sameLabels(value.labels, labels)) {
+            return new Histogram {
+                _series: clone(series)
+            };
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _seriesFull(state: &_MetricsState): bool => state.counters.length + state.gauges.length + state.histograms.length >= state.config.maxSeries;
+export fn Metrics.counter(self: &Self, name: &string, labels: MetricLabel[]): Result<Counter, MetricsError> {
+    const config = read(self._state, value => clone(value.config));
+    match _validateName(name, &config) {
+        error: MetricsError => {
+            return Err(error);
+        }, null => {}
+    }
+    match _validateLabels(&labels, &config) {
+        error: MetricsError => {
+            return Err(error);
+        }, null => {}
+    }
+    const canonical = _canonicalLabels(labels);
+    const existing = read(self._state, state => _findCounter(state, name, &canonical));
+    match existing {
+        counter: Counter => {
+            return Ok(counter);
+        }, null => {}
+    }
+    const created = write(self._state, (state: &mut _MetricsState): Counter | null => {
+        if _seriesFull(state) {
+            state.droppedSeries += u64(1); return null;
+        }
+        const series = share(new _CounterSeries {
+            name: clone(name), labels: clone(canonical), value: u64(0)
+        }); state.counters.push(clone(series)); return new Counter {
+            _series: series
+        };
+    });
+    return match created {
+        counter: Counter => {
+            return Ok(counter);
+        }, null => {
+            return Err(_error(MetricsErrorKind.LimitExceeded, "observability.metrics.series.limit", "metric series count exceeds the configured limit"));
+        }
+    };
+}
+export fn Metrics.gauge(self: &Self, name: &string, labels: MetricLabel[]): Result<Gauge, MetricsError> {
+    const config = read(self._state, value => clone(value.config));
+    match _validateName(name, &config) {
+        error: MetricsError => {
+            return Err(error);
+        }, null => {}
+    }
+    match _validateLabels(&labels, &config) {
+        error: MetricsError => {
+            return Err(error);
+        }, null => {}
+    }
+    const canonical = _canonicalLabels(labels);
+    const existing = read(self._state, state => _findGauge(state, name, &canonical));
+    match existing {
+        gauge: Gauge => {
+            return Ok(gauge);
+        }, null => {}
+    }
+    const created = write(self._state, (state: &mut _MetricsState): Gauge | null => {
+        if _seriesFull(state) {
+            state.droppedSeries += u64(1); return null;
+        }
+        const series = share(new _GaugeSeries {
+            name: clone(name), labels: clone(canonical), value: float(0.0)
+        }); state.gauges.push(clone(series)); return new Gauge {
+            _series: series
+        };
+    });
+    return match created {
+        gauge: Gauge => {
+            return Ok(gauge);
+        }, null => {
+            return Err(_error(MetricsErrorKind.LimitExceeded, "observability.metrics.series.limit", "metric series count exceeds the configured limit"));
+        }
+    };
+}
+export fn Metrics.histogram(self: &Self, name: &string, labels: MetricLabel[], buckets: float[]): Result<Histogram, MetricsError> {
+    const config = read(self._state, value => clone(value.config));
+    match _validateName(name, &config) {
+        error: MetricsError => {
+            return Err(error);
+        }, null => {}
+    }
+    match _validateLabels(&labels, &config) {
+        error: MetricsError => {
+            return Err(error);
+        }, null => {}
+    }
+    match _validateBuckets(&buckets, &config) {
+        error: MetricsError => {
+            return Err(error);
+        }, null => {}
+    }
+    const canonical = _canonicalLabels(labels);
+    const existing = read(self._state, state => _findHistogram(state, name, &canonical));
+    match existing {
+        histogram: Histogram => {
+            const same = read(histogram._series, value => _sameBuckets(value.buckets, &buckets));
+            if !same {
+                return Err(_error(MetricsErrorKind.Conflict, "observability.metrics.buckets.mismatch", "histogram series already exists with different bucket boundaries"));
+            }
+            return Ok(histogram);
+        }, null => {}
+    }
+    const created = write(self._state, (state: &mut _MetricsState): Histogram | null => {
+        if _seriesFull(state) {
+            state.droppedSeries += u64(1); return null;
+        }
+        let counts: u64[] = []; let index = 0; while index < buckets.length {
+            counts.push(u64(0)); index += 1;
+        }
+        const series = share(new _HistogramSeries {
+            name: clone(name), labels: clone(canonical), buckets: clone(buckets), bucketCounts: counts, count: u64(0), sum: float(0.0), minimum: null, maximum: null
+        }); state.histograms.push(clone(series)); return new Histogram {
+            _series: series
+        };
+    });
+    return match created {
+        histogram: Histogram => {
+            return Ok(histogram);
+        }, null => {
+            return Err(_error(MetricsErrorKind.LimitExceeded, "observability.metrics.series.limit", "metric series count exceeds the configured limit"));
+        }
+    };
+}
+export fn Metrics.seriesCount(self: &Self): int => read(self._state, state => state.counters.length + state.gauges.length + state.histograms.length);
+export fn Metrics.droppedSeries(self: &Self): u64 => read(self._state, state => state.droppedSeries);
+export fn Metrics.counterCount(self: &Self): int => read(self._state, state => state.counters.length);
+export fn Metrics.gaugeCount(self: &Self): int => read(self._state, state => state.gauges.length);
+export fn Metrics.histogramCount(self: &Self): int => read(self._state, state => state.histograms.length);
+export fn Metrics.snapshot(self: &Self): MetricsSnapshot {
+    return read(self._state, state => {
+        let counters: CounterSnapshot[] = []; let index = 0; while index < state.counters.length {
+            const series = clone(state.counters[index]); counters.push(read(series, value => new CounterSnapshot {
+                name: clone(value.name), labels: clone(value.labels), value: value.value
+            })); index += 1;
+        }
+        counters.sort(_compareCounter); let gauges: GaugeSnapshot[] = []; index = 0; while index < state.gauges.length {
+            const series = clone(state.gauges[index]); gauges.push(read(series, value => new GaugeSnapshot {
+                name: clone(value.name), labels: clone(value.labels), value: value.value
+            })); index += 1;
+        }
+        gauges.sort(_compareGauge); let histograms: HistogramSnapshot[] = []; index = 0; while index < state.histograms.length {
+            const series = clone(state.histograms[index]); histograms.push(read(series, value => new HistogramSnapshot {
+                name: clone(value.name), labels: clone(value.labels), buckets: clone(value.buckets), bucketCounts: clone(value.bucketCounts), count: value.count, sum: value.sum, minimum: clone<float | null>(value.minimum), maximum: clone<float | null>(value.maximum)
+            })); index += 1;
+        }
+        histograms.sort(_compareHistogram); return new MetricsSnapshot {
+            counters: counters, gauges: gauges, histograms: histograms
+        };
+    });
+}
+export fn Metrics.exportJson(self: &Self): Result<string, MetricsError> {
+    const snapshot = self.snapshot();
+    return snapshot.renderJson();
+}

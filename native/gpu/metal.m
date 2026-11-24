@@ -2614,7 +2614,7 @@ vg_metal_status vg_metal_compute_pipeline_create(
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT, "device handle is null or closed");
     }
     vg_metal_library_impl *library = (vg_metal_library_impl *)library_handle;
-    if (!vg_object_alive(&library->base, VG_METAL_KIND_LIBRARY) ||
+    if (!VG_ALIVE(library, VG_METAL_KIND_LIBRARY) ||
         library->base.device != device || library->library == nil) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "library is null, closed or belongs to another device");
@@ -3259,7 +3259,7 @@ vg_metal_status vg_metal_command_buffer_begin_compute_pass(
     vg_metal_command_buffer buffer_handle) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER) ||
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER) ||
         command->command_buffer == nil) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
@@ -3291,7 +3291,7 @@ vg_metal_status vg_metal_command_buffer_end_compute_pass(
     vg_metal_command_buffer buffer_handle) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }
@@ -3322,7 +3322,7 @@ vg_metal_status vg_metal_command_buffer_set_compute_pipeline(
     vg_metal_compute_pipeline pipeline_handle) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }
@@ -3354,7 +3354,7 @@ vg_metal_status vg_metal_command_buffer_set_compute_buffer(
     vg_metal_buffer resource_handle, uint64_t offset) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }
@@ -3399,7 +3399,7 @@ vg_metal_status vg_metal_command_buffer_set_compute_bytes(
     uint32_t length) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }
@@ -3429,7 +3429,7 @@ vg_metal_status vg_metal_command_buffer_set_compute_texture(
     vg_metal_texture texture_handle) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }
@@ -3466,7 +3466,7 @@ vg_metal_status vg_metal_command_buffer_set_compute_sampler(
     vg_metal_sampler sampler_handle) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }
@@ -3499,7 +3499,7 @@ vg_metal_status vg_metal_command_buffer_dispatch(
     uint32_t groups_z) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }
@@ -3531,7 +3531,7 @@ vg_metal_status vg_metal_command_buffer_dispatch_threads(
     uint32_t threads_z) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }
@@ -3891,7 +3891,7 @@ vg_metal_status vg_metal_command_buffer_draw_primitives(
     uint32_t first_instance) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }
@@ -3937,7 +3937,7 @@ vg_metal_status vg_metal_command_buffer_draw_indexed_primitives(
     uint64_t index_offset, uint32_t index_type) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }
@@ -4116,7 +4116,7 @@ vg_metal_status vg_metal_command_buffer_copy_texture_to_texture(
     uint32_t destination_z, uint32_t width, uint32_t height, uint32_t depth) {
     vg_clear_error();
     vg_metal_command_buffer_impl *command = (vg_metal_command_buffer_impl *)buffer_handle;
-    if (!vg_object_alive(&command->base, VG_METAL_KIND_COMMAND_BUFFER)) {
+    if (!VG_ALIVE(command, VG_METAL_KIND_COMMAND_BUFFER)) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "command buffer handle is null or closed");
     }

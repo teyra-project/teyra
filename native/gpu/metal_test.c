@@ -761,6 +761,43 @@ static int test_lifecycle(void) {
     return 0;
 }
 
+static int test_null_handles(void) {
+    vg_metal_device_destroy(NULL);
+    vg_metal_queue_destroy(NULL);
+    vg_metal_buffer_destroy(NULL);
+    vg_metal_texture_destroy(NULL);
+    vg_metal_sampler_destroy(NULL);
+    vg_metal_library_destroy(NULL);
+    vg_metal_pipeline_destroy(NULL);
+    vg_metal_compute_pipeline_destroy(NULL);
+    vg_metal_render_pass_destroy(NULL);
+    vg_metal_command_buffer_destroy(NULL);
+    vg_metal_fence_destroy(NULL);
+    vg_metal_heap_destroy(NULL);
+    vg_metal_surface_destroy(NULL);
+    vg_metal_drawable_destroy(NULL);
+    CHECK(vg_metal_buffer_size(NULL) == 0);
+    CHECK(vg_metal_buffer_storage_mode(NULL) == UINT32_MAX);
+    CHECK(vg_metal_buffer_cpu_address(NULL) == 0);
+    CHECK(vg_metal_texture_width(NULL) == 0);
+    CHECK(vg_metal_texture_height(NULL) == 0);
+    CHECK(vg_metal_texture_storage_mode(NULL) == UINT32_MAX);
+    CHECK(vg_metal_surface_width(NULL) == 0);
+    CHECK(vg_metal_heap_size(NULL) == 0);
+    CHECK(vg_metal_device_max_buffer_length(NULL) == 0);
+    CHECK(vg_metal_device_supports_sample_count(NULL, 1) == 0);
+    CHECK_STATUS(vg_metal_buffer_write(NULL, 0, NULL, 1),
+                 VG_METAL_ERROR_INVALID_ARGUMENT);
+    CHECK_STATUS(vg_metal_texture_read(NULL, 0, 0, 0, 0, 0, 1, 1, 1,
+                                       NULL, 0, 4, 0),
+                 VG_METAL_ERROR_INVALID_ARGUMENT);
+    CHECK_STATUS(vg_metal_command_buffer_commit(NULL),
+                 VG_METAL_ERROR_INVALID_ARGUMENT);
+    CHECK_STATUS(vg_metal_queue_wait_idle(NULL),
+                 VG_METAL_ERROR_INVALID_ARGUMENT);
+    return 0;
+}
+
 static int test_abi_facts(void) {
     CHECK(vg_metal_abi_version() == VG_METAL_ABI_VERSION);
     vg_metal_status availability = vg_metal_availability();
@@ -789,6 +826,7 @@ static int test_abi_facts(void) {
 int main(void) {
     printf("Metal shim ABI %u\n", vg_metal_abi_version());
     test_abi_facts();
+    test_null_handles();
     vg_metal_device device = NULL;
     vg_metal_queue queue = NULL;
     if (vg_metal_device_create(&device) == VG_METAL_OK) {

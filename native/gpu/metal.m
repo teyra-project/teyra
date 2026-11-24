@@ -165,6 +165,7 @@ typedef struct vg_metal_command_buffer {
     uint32_t debug_depth;
     id retained[VG_METAL_MAX_RETAINED_RESOURCES];
     uint32_t retained_count;
+    uint32_t retain_overflow;
     char error_text[VG_METAL_MAX_ERROR_BYTES];
 } vg_metal_command_buffer_impl;
 
@@ -705,7 +706,11 @@ static uint32_t vg_mip_dimension(uint32_t dimension, uint32_t level) {
 
 static void vg_retain_resource(vg_metal_command_buffer_impl *command,
                                id resource) {
-    if (resource == nil || command->retained_count >= VG_METAL_MAX_RETAINED_RESOURCES) {
+    if (resource == nil) {
+        return;
+    }
+    if (command->retained_count >= VG_METAL_MAX_RETAINED_RESOURCES) {
+        command->retain_overflow = 1;
         return;
     }
     [resource retain];
@@ -3096,6 +3101,7 @@ vg_metal_status vg_metal_command_buffer_create(vg_metal_queue queue_handle,
         result->waited = 0;
         result->debug_depth = 0;
         result->retained_count = 0;
+        result->retain_overflow = 0;
         result->error_text[0] = '\0';
         queue->active_command_buffers += 1;
         vg_set_object_label(command_buffer, label, label_length);
@@ -4389,6 +4395,11 @@ vg_metal_status vg_metal_command_buffer_commit(vg_metal_command_buffer buffer_ha
     if (command->debug_depth != 0) {
         return vg_fail(VG_METAL_ERROR_INVALID_STATE,
                        "cannot commit with %u open debug groups", command->debug_depth);
+    }
+    if (command->retain_overflow != 0) {
+        return vg_fail(VG_METAL_ERROR_LIMIT_EXCEEDED,
+                       "command buffer exceeded %u retained resources",
+                       VG_METAL_MAX_RETAINED_RESOURCES);
     }
     if (command->queue == NULL || command->queue->queue == nil) {
         return vg_fail(VG_METAL_ERROR_INVALID_STATE, "command buffer queue is closed");

@@ -234,6 +234,22 @@ enum {
     VG_METAL_COMMAND_STATUS_ERROR = 5
 };
 
+enum {
+    VG_METAL_FAMILY_APPLE1 = 1001,
+    VG_METAL_FAMILY_APPLE2 = 1002,
+    VG_METAL_FAMILY_APPLE3 = 1003,
+    VG_METAL_FAMILY_APPLE4 = 1004,
+    VG_METAL_FAMILY_APPLE5 = 1005,
+    VG_METAL_FAMILY_APPLE6 = 1006,
+    VG_METAL_FAMILY_APPLE7 = 1007,
+    VG_METAL_FAMILY_APPLE8 = 1008,
+    VG_METAL_FAMILY_APPLE9 = 1009,
+    VG_METAL_FAMILY_MAC2 = 2002,
+    VG_METAL_FAMILY_COMMON1 = 3001,
+    VG_METAL_FAMILY_COMMON2 = 3002,
+    VG_METAL_FAMILY_COMMON3 = 3003
+};
+
 typedef struct vg_metal_texture_desc {
     uint32_t width;
     uint32_t height;
@@ -306,6 +322,10 @@ uint64_t vg_metal_device_max_buffer_length(vg_metal_device device);
 uint32_t vg_metal_device_max_threads_per_threadgroup(vg_metal_device device);
 uint32_t vg_metal_device_has_unified_memory(vg_metal_device device);
 uint32_t vg_metal_device_supports_sample_count(vg_metal_device device, uint32_t sample_count);
+uint32_t vg_metal_device_supports_family(vg_metal_device device, uint32_t family);
+uint64_t vg_metal_device_recommended_max_working_set_size(vg_metal_device device);
+uint64_t vg_metal_device_current_allocated_size(vg_metal_device device);
+uint64_t vg_metal_device_max_threadgroup_memory_length(vg_metal_device device);
 vg_metal_status vg_metal_device_wait_idle(vg_metal_device device);
 
 vg_metal_status vg_metal_queue_create(vg_metal_device device, const char *label,

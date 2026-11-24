@@ -320,6 +320,7 @@ static int test_command_bounds(vg_metal_device device, vg_metal_queue queue) {
     vg_metal_buffer buffer = NULL;
     vg_metal_library library = NULL;
     vg_metal_pipeline pipeline = NULL;
+    vg_metal_pipeline pipeline_without_depth = NULL;
     vg_metal_texture_desc desc = color_texture_desc(64, 64);
     vg_metal_texture_desc depth_desc = desc;
     uint32_t color_format = VG_METAL_FORMAT_RGBA8_UNORM;
@@ -398,8 +399,15 @@ static int test_command_bounds(vg_metal_device device, vg_metal_queue queue) {
                      VG_METAL_FORMAT_D32_FLOAT, 1, NULL, NULL, 0,
                      &pipeline),
                  VG_METAL_OK);
+    CHECK_STATUS(vg_metal_pipeline_create(
+                     device, library, "triangle_vertex", 15, "triangle_fragment", 17,
+                     NULL, 0, NULL, 0, &color_format, 1, 0, 1, NULL, NULL, 0,
+                     &pipeline_without_depth),
+                 VG_METAL_OK);
     CHECK_STATUS(vg_metal_command_buffer_draw(command, 3, 1, 0, 0),
                  VG_METAL_ERROR_INVALID_STATE);
+    CHECK_STATUS(vg_metal_command_buffer_set_pipeline(command, pipeline_without_depth),
+                 VG_METAL_ERROR_INVALID_ARGUMENT);
     CHECK_STATUS(vg_metal_command_buffer_set_pipeline(command, pipeline),
                  VG_METAL_OK);
     CHECK_STATUS(vg_metal_command_buffer_draw(command, 0, 1, 0, 0),
@@ -434,6 +442,7 @@ static int test_command_bounds(vg_metal_device device, vg_metal_queue queue) {
     CHECK_STATUS(vg_metal_command_buffer_wait(command), VG_METAL_OK);
 
     vg_metal_command_buffer_destroy(command);
+    vg_metal_pipeline_destroy(pipeline_without_depth);
     vg_metal_pipeline_destroy(pipeline);
     vg_metal_library_destroy(library);
     vg_metal_buffer_destroy(buffer);
@@ -441,6 +450,72 @@ static int test_command_bounds(vg_metal_device device, vg_metal_queue queue) {
     vg_metal_render_pass_destroy(pass);
     vg_metal_texture_destroy(depth);
     vg_metal_texture_destroy(texture);
+    return 0;
+}
+
+static int test_buffer_copies(vg_metal_device device, vg_metal_queue queue) {
+    vg_metal_buffer source = NULL;
+    vg_metal_buffer destination = NULL;
+    vg_metal_texture texture = NULL;
+    vg_metal_command_buffer command = NULL;
+    uint8_t pattern[256];
+    uint8_t readback[256];
+    uint8_t pixels[4 * 4 * 4];
+    for (uint32_t index = 0; index < 256; index += 1) {
+        pattern[index] = (uint8_t)(255u - index);
+    }
+    CHECK_STATUS(vg_metal_buffer_create(device, sizeof(pattern),
+                                        VG_METAL_STORAGE_SHARED, NULL, 0, &source),
+                 VG_METAL_OK);
+    CHECK_STATUS(vg_metal_buffer_create(device, sizeof(pattern),
+                                        VG_METAL_STORAGE_SHARED, NULL, 0, &destination),
+                 VG_METAL_OK);
+    CHECK_STATUS(vg_metal_buffer_write(source, 0, pattern, sizeof(pattern)),
+                 VG_METAL_OK);
+    CHECK_STATUS(vg_metal_command_buffer_create(queue, NULL, 0, &command),
+                 VG_METAL_OK);
+    CHECK_STATUS(vg_metal_command_buffer_copy_buffer_to_buffer(
+                     command, source, 0, destination, 0, sizeof(pattern)),
+                 VG_METAL_OK);
+    CHECK_STATUS(vg_metal_command_buffer_copy_buffer_to_buffer(
+                     command, source, 0, destination, 0, sizeof(pattern) + 1),
+                 VG_METAL_ERROR_INVALID_ARGUMENT);
+    CHECK_STATUS(vg_metal_command_buffer_commit(command), VG_METAL_OK);
+    CHECK_STATUS(vg_metal_command_buffer_wait(command), VG_METAL_OK);
+    memset(readback, 0, sizeof(readback));
+    CHECK_STATUS(vg_metal_buffer_read(destination, 0, readback, sizeof(readback)),
+                 VG_METAL_OK);
+    CHECK(memcmp(pattern, readback, sizeof(pattern)) == 0);
+
+    vg_metal_texture_desc desc = color_texture_desc(4, 4);
+    desc.usage = VG_METAL_TEXTURE_USAGE_SAMPLED |
+                 VG_METAL_TEXTURE_USAGE_COPY_DESTINATION;
+    CHECK_STATUS(vg_metal_texture_create(device, &desc, NULL, 0, &texture),
+                 VG_METAL_OK);
+    for (uint32_t index = 0; index < sizeof(pixels); index += 1) {
+        pixels[index] = (uint8_t)(index * 9u);
+    }
+    CHECK_STATUS(vg_metal_buffer_write(source, 0, pixels, sizeof(pixels)),
+                 VG_METAL_OK);
+    vg_metal_command_buffer_destroy(command);
+    CHECK_STATUS(vg_metal_command_buffer_create(queue, NULL, 0, &command),
+                 VG_METAL_OK);
+    CHECK_STATUS(vg_metal_command_buffer_copy_buffer_to_texture(
+                     command, source, 0, 4 * 4, 4 * 4 * 4, texture, 0, 0,
+                     0, 0, 0, 4, 4, 1),
+                 VG_METAL_OK);
+    CHECK_STATUS(vg_metal_command_buffer_commit(command), VG_METAL_OK);
+    CHECK_STATUS(vg_metal_command_buffer_wait(command), VG_METAL_OK);
+    memset(readback, 0, sizeof(readback));
+    CHECK_STATUS(vg_metal_texture_read(texture, 0, 0, 0, 0, 0, 4, 4, 1,
+                                       readback, sizeof(pixels), 4 * 4, 0),
+                 VG_METAL_OK);
+    CHECK(memcmp(pixels, readback, sizeof(pixels)) == 0);
+
+    vg_metal_command_buffer_destroy(command);
+    vg_metal_texture_destroy(texture);
+    vg_metal_buffer_destroy(destination);
+    vg_metal_buffer_destroy(source);
     return 0;
 }
 
@@ -601,7 +676,7 @@ static int test_heap(vg_metal_device device) {
     return 0;
 }
 
-static int test_surface(vg_metal_device device) {
+static int test_surface(vg_metal_device device, vg_metal_queue queue) {
     vg_metal_surface surface = NULL;
     CHECK_STATUS(vg_metal_surface_create(device, 64, 64,
                                          VG_METAL_FORMAT_BGRA8_UNORM, &surface),
@@ -617,11 +692,31 @@ static int test_surface(vg_metal_device device) {
     vg_metal_status status = vg_metal_surface_next_drawable(surface, &drawable);
     if (status == VG_METAL_OK) {
         vg_metal_texture texture = NULL;
+        vg_metal_render_pass pass = NULL;
+        vg_metal_command_buffer command = NULL;
         CHECK_STATUS(vg_metal_drawable_texture(drawable, &texture), VG_METAL_OK);
         CHECK(texture != NULL);
-        CHECK_STATUS(vg_metal_drawable_present(drawable), VG_METAL_OK);
+        CHECK(vg_metal_texture_storage_mode(texture) == VG_METAL_STORAGE_PRIVATE);
+        CHECK_STATUS(vg_metal_render_pass_create(device, NULL, 0, &pass),
+                     VG_METAL_OK);
+        CHECK_STATUS(vg_metal_render_pass_set_color(
+                         pass, 0, texture, VG_METAL_LOAD_ACTION_CLEAR,
+                         VG_METAL_STORE_ACTION_STORE, 1.0f, 0.0f, 0.0f, 1.0f),
+                     VG_METAL_OK);
+        CHECK_STATUS(vg_metal_command_buffer_create(queue, NULL, 0, &command),
+                     VG_METAL_OK);
+        CHECK_STATUS(vg_metal_command_buffer_begin_render_pass(command, pass),
+                     VG_METAL_OK);
+        CHECK_STATUS(vg_metal_command_buffer_end_render_pass(command),
+                     VG_METAL_OK);
+        CHECK_STATUS(vg_metal_command_buffer_commit(command), VG_METAL_OK);
+        CHECK_STATUS(vg_metal_command_buffer_present(command, drawable),
+                     VG_METAL_OK);
+        CHECK_STATUS(vg_metal_command_buffer_wait(command), VG_METAL_OK);
         CHECK_STATUS(vg_metal_drawable_present(drawable),
                      VG_METAL_ERROR_INVALID_STATE);
+        vg_metal_command_buffer_destroy(command);
+        vg_metal_render_pass_destroy(pass);
         vg_metal_drawable_destroy(drawable);
     } else {
         printf("surface drawable skipped (headless): %s\n",
@@ -682,6 +777,10 @@ static int test_abi_facts(void) {
     CHECK(vg_metal_device_max_threads_per_threadgroup(device) > 0);
     CHECK(vg_metal_device_supports_sample_count(device, 1) == 1);
     CHECK(vg_metal_device_supports_sample_count(device, 3) == 0);
+    CHECK(vg_metal_device_supports_family(device, VG_METAL_FAMILY_COMMON1) == 1);
+    CHECK(vg_metal_device_supports_family(device, 9999) == 0);
+    CHECK(vg_metal_device_max_threadgroup_memory_length(device) > 0);
+    CHECK(vg_metal_device_recommended_max_working_set_size(device) > 0);
     CHECK_STATUS(vg_metal_device_create(NULL), VG_METAL_ERROR_INVALID_ARGUMENT);
     vg_metal_device_destroy(device);
     return 0;
@@ -701,9 +800,10 @@ int main(void) {
         test_command_bounds(device, queue);
         test_sampler_and_texture_view(device);
         test_compute(device, queue);
+        test_buffer_copies(device, queue);
         test_fence(device, queue);
         test_heap(device);
-        test_surface(device);
+        test_surface(device, queue);
         CHECK_STATUS(vg_metal_device_wait_idle(device), VG_METAL_OK);
         vg_metal_queue_destroy(queue);
         vg_metal_device_destroy(device);

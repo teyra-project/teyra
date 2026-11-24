@@ -108,6 +108,7 @@ typedef struct vg_metal_pipeline {
     id<MTLDepthStencilState> depth_stencil;
     uint32_t color_count;
     uint32_t depth_format;
+    uint32_t sample_count;
     uint32_t has_depth_bias;
     float depth_bias_constant;
     float depth_bias_slope;
@@ -156,6 +157,9 @@ typedef struct vg_metal_command_buffer {
     vg_metal_render_pass_impl *render_pass;
     vg_metal_pipeline_impl *pipeline;
     uint32_t in_pass;
+    uint32_t pass_color_count;
+    uint32_t pass_sample_count;
+    uint32_t pass_depth_format;
     uint32_t committed;
     uint32_t waited;
     uint32_t debug_depth;
@@ -916,6 +920,44 @@ uint32_t vg_metal_device_supports_sample_count(vg_metal_device device,
                supportsTextureSampleCount:(NSUInteger)sample_count]
                ? 1u
                : 0u;
+}
+
+uint32_t vg_metal_device_supports_family(vg_metal_device device,
+                                         uint32_t family) {
+    vg_metal_device_impl *impl = (vg_metal_device_impl *)device;
+    if (!vg_device_alive(impl) ||
+        ((family < VG_METAL_FAMILY_APPLE1 || family > VG_METAL_FAMILY_APPLE9) &&
+         family != VG_METAL_FAMILY_MAC2 &&
+         family != VG_METAL_FAMILY_COMMON1 &&
+         family != VG_METAL_FAMILY_COMMON2 &&
+         family != VG_METAL_FAMILY_COMMON3)) {
+        return 0;
+    }
+    return [impl->device supportsFamily:(MTLGPUFamily)family] ? 1u : 0u;
+}
+
+uint64_t vg_metal_device_recommended_max_working_set_size(vg_metal_device device) {
+    vg_metal_device_impl *impl = (vg_metal_device_impl *)device;
+    if (!vg_device_alive(impl)) {
+        return 0;
+    }
+    return (uint64_t)[impl->device recommendedMaxWorkingSetSize];
+}
+
+uint64_t vg_metal_device_current_allocated_size(vg_metal_device device) {
+    vg_metal_device_impl *impl = (vg_metal_device_impl *)device;
+    if (!vg_device_alive(impl)) {
+        return 0;
+    }
+    return (uint64_t)[impl->device currentAllocatedSize];
+}
+
+uint64_t vg_metal_device_max_threadgroup_memory_length(vg_metal_device device) {
+    vg_metal_device_impl *impl = (vg_metal_device_impl *)device;
+    if (!vg_device_alive(impl)) {
+        return 0;
+    }
+    return (uint64_t)[impl->device maxThreadgroupMemoryLength];
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2479,6 +2521,7 @@ vg_metal_status vg_metal_pipeline_create(
         result->depth_stencil = depth_stencil;
         result->color_count = color_format_count;
         result->depth_format = depth_format;
+        result->sample_count = sample_count;
         if (options != NULL &&
             (options->depth_bias_constant != 0.0f ||
              options->depth_bias_slope != 0.0f ||
@@ -3046,6 +3089,9 @@ vg_metal_status vg_metal_command_buffer_create(vg_metal_queue queue_handle,
         result->render_pass = NULL;
         result->pipeline = NULL;
         result->in_pass = 0;
+        result->pass_color_count = 0;
+        result->pass_sample_count = 0;
+        result->pass_depth_format = 0;
         result->committed = 0;
         result->waited = 0;
         result->debug_depth = 0;
@@ -3169,6 +3215,9 @@ vg_metal_status vg_metal_command_buffer_begin_render_pass(
         command->render_pass = pass;
         command->pipeline = NULL;
         command->in_pass = 1;
+        command->pass_color_count = pass->color_count;
+        command->pass_sample_count = vg_render_pass_sample_count(pass);
+        command->pass_depth_format = pass->depth_set != 0 ? pass->depth->format : 0;
         /* Render pass wrappers are not ObjC objects. The pass must outlive the
            command buffer by contract; attachment textures are retained above. */
     }
@@ -3194,6 +3243,9 @@ vg_metal_status vg_metal_command_buffer_end_render_pass(
     command->render_pass = NULL;
     command->pipeline = NULL;
     command->in_pass = 0;
+    command->pass_color_count = 0;
+    command->pass_sample_count = 0;
+    command->pass_depth_format = 0;
     return vg_succeed();
 }
 
@@ -3524,6 +3576,20 @@ vg_metal_status vg_metal_command_buffer_set_pipeline(
     if (pipeline->base.device != command->base.device) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
                        "pipeline belongs to another device");
+    }
+    if (pipeline->color_count != command->pass_color_count) {
+        return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
+                       "pipeline has %u color formats but the pass has %u attachments",
+                       pipeline->color_count, command->pass_color_count);
+    }
+    if (pipeline->sample_count != command->pass_sample_count) {
+        return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
+                       "pipeline sample count %u does not match the pass sample count %u",
+                       pipeline->sample_count, command->pass_sample_count);
+    }
+    if ((pipeline->depth_format != 0) != (command->pass_depth_format != 0)) {
+        return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
+                       "pipeline depth attachment does not match the render pass");
     }
     @autoreleasepool {
         [command->encoder setRenderPipelineState:pipeline->pipeline];
@@ -3935,14 +4001,27 @@ vg_metal_status vg_metal_command_buffer_draw_indexed(
     uint32_t instance_count, uint32_t first_index, int32_t base_vertex,
     uint32_t first_instance, vg_metal_buffer index_buffer_handle,
     uint64_t index_offset, uint32_t index_type) {
-    if (first_index != 0) {
+    uint32_t index_size = 0;
+    if (index_type == VG_METAL_INDEX_TYPE_UINT16) {
+        index_size = 2;
+    } else if (index_type == VG_METAL_INDEX_TYPE_UINT32) {
+        index_size = 4;
+    } else {
         vg_clear_error();
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
-                       "firstIndex must be zero; encode it in indexOffset");
+                       "invalid index type %u", index_type);
+    }
+    uint64_t skipped = 0;
+    uint64_t effective_offset = index_offset;
+    if (!vg_size_multiply((uint64_t)first_index, index_size, &skipped) ||
+        !vg_size_add(index_offset, skipped, &effective_offset)) {
+        vg_clear_error();
+        return vg_fail(VG_METAL_ERROR_LIMIT_EXCEEDED,
+                       "indexed draw offset overflows");
     }
     return vg_metal_command_buffer_draw_indexed_primitives(
         buffer_handle, VG_METAL_PRIMITIVE_TRIANGLE, index_count, instance_count,
-        base_vertex, first_instance, index_buffer_handle, index_offset, index_type);
+        base_vertex, first_instance, index_buffer_handle, effective_offset, index_type);
 }
 
 static vg_metal_status vg_command_begin_blit(vg_metal_command_buffer_impl *command,

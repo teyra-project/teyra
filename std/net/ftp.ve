@@ -1,0 +1,2054 @@
+// Bounded FTP/FTPS control and passive-data protocol model.
+//
+// This module owns command serialization, reply framing, multiline replies,
+// login sequencing, passive and active data-address negotiation, feature
+// discovery and a small session state machine. It never opens a socket,
+// resolves a name, starts TLS, performs a handshake or reads the ambient
+// environment. Callers inject a `FtpControlTransport` that is already connected
+// (normally through caller-managed TLS) and an `FtpDataTransport` whose
+// `connect` attaches the negotiated data channel.
+//
+// The transport contract is deliberately narrow. The control `connect` attaches
+// or confirms the caller-provided stream, `send` accepts one complete command
+// including its trailing CRLF and `readLine` returns one complete response line
+// including its CRLF. The data `connect` receives a canonical host and port.
+// Tests and adapters script this contract directly; the module performs no
+// network I/O.
+//
+// FTP has no standardized pathname quoting. Paths are sent verbatim after the
+// command verb, so a CR, LF or NUL in a path is command injection, not an
+// escape. `FtpPathPolicy.AllowSpaces` accepts interior spaces and
+// `FtpPathPolicy.NoSpaces` rejects them; both reject leading or trailing
+// whitespace and every control character. Credentials are validated the same
+// way and are never included in an error or a redacted transcript.
+//
+// Every input is bounded: 4096 units per command or response line, 65536 units
+// and 128 lines per complete response, 4096 units per path, 255 units per
+// credential, 512 units per feature line and 256 features. CRLF is mandatory;
+// NUL and bare CR/LF fail closed. Multiline replies must end with the initial
+// three-digit code followed by a space; a missing final line is `truncated`.
+//
+// Errors carry a stable `net.ftp.*` rule id and a fixed message. They never
+// contain a credential, a command payload, a path, a data address or a response
+// body. Server text is returned only through successful `FtpReply` values.
+import {
+    TextBuilder, codeUnitAt, endsWith, indexOf, lastIndexOf, slice, split, startsWith, toLowerCase, trim
+}
+from "std/text";
+import {
+    clone
+}
+from "std/memory";
+
+/// Maximum serialized command size in UTF-16 code units.
+export const FTP_MAX_COMMAND_UNITS: int = 4096;
+/// Maximum command or response line size in UTF-16 code units.
+export const FTP_MAX_REPLY_LINE_UNITS: int = 4096;
+/// Maximum physical lines in one response.
+export const FTP_MAX_REPLY_LINES: int = 128;
+/// Maximum complete response size in UTF-16 code units.
+export const FTP_MAX_REPLY_UNITS: int = 65536;
+/// Maximum path size in UTF-16 code units.
+export const FTP_MAX_PATH_UNITS: int = 4096;
+/// Maximum credential size in UTF-16 code units.
+export const FTP_MAX_CREDENTIAL_UNITS: int = 255;
+/// Maximum transfer-type argument size in UTF-16 code units.
+export const FTP_MAX_TYPE_UNITS: int = 32;
+/// Maximum feature-line size in UTF-16 code units.
+export const FTP_MAX_FEATURE_UNITS: int = 512;
+/// Maximum features collected from one FEAT response.
+export const FTP_MAX_FEATURES: int = 256;
+/// Failure classes with fixed diagnostics.
+export enum FtpErrorKind {
+    InvalidCommand, InvalidArgument, InvalidPath, InvalidCredential, InvalidResponse, UnexpectedResponse, AuthenticationFailure, ServerError, InvalidData, InvalidCrlf, LimitExceeded, Truncated, Malformed, TransportFailure, PrimitiveFailure, Unsupported, TlsRequired, PassiveAddressRejected
+}
+/// Typed FTP error. No field contains caller-supplied data.
+export struct FtpError {
+    kind: FtpErrorKind;
+    rule: string;
+    message: string;
+}
+/// Session phases. A session begins after the 220 greeting.
+export enum FtpPhase {
+    Disconnected, Connected, Authenticated, Closed
+}
+/// Control commands covered by this model.
+export enum FtpCommandKind {
+    User, Pass, Acct, Syst, Pwd, Cwd, Type, Pasv, Epsv, Port, Eprt, Retr, Stor, Appe, Dele, Rnfr, Rnto, Mkd, Rmd, List, Nlst, Size, Mdtm, Feat, Noop, Quit
+}
+/// Transfer representations for TYPE.
+export enum FtpTypeKind {
+    Ascii, Image, Local8
+}
+/// Whether a reply occupies one line or a `xyz-` multiline block.
+export enum FtpReplyKind {
+    SingleLine, MultiLine
+}
+/// The separator on one physical response line.
+export enum FtpReplyMarker {
+    Final, Multiline
+}
+/// Passive negotiation mode.
+export enum FtpPassiveKind {
+    Pasv, Epsv
+}
+/// Passive negotiation selected by the caller.
+export enum FtpPassiveMode {
+    Pasv, Epsv
+}
+/// Data-channel address family. The transport resolves domains itself.
+export enum FtpDataFamily {
+    IPv4, IPv6
+}
+/// Security classification of a literal data address.
+export enum FtpDataAddressClass {
+    Public, Private, Loopback, Reserved
+}
+/// Whether the caller-provided control stream is plain or TLS.
+export enum FtpTransportSecurity {
+    Plain, Tls
+}
+/// TLS policy. The caller asserts the stream's security; no handshake occurs.
+export enum FtpTlsPolicy {
+    AllowPlain, RequireTls
+}
+/// Pathname policy. Both variants reject CR, LF, NUL and control characters.
+export enum FtpPathPolicy {
+    AllowSpaces, NoSpaces
+}
+/// Data-transfer command families.
+export enum FtpTransferKind {
+    Retrieve, Store, Append, List, NameList
+}
+/// One control command. `address` is set only for PORT and EPRT.
+export struct FtpCommand {
+    kind: FtpCommandKind;
+    argument: string;
+    address: FtpDataAddress | null;
+}
+/// One validated physical response line.
+export struct FtpReplyLine {
+    code: int;
+    marker: FtpReplyMarker;
+    text: string;
+}
+/// A complete single-line or multiline response.
+export struct FtpReply {
+    code: int;
+    kind: FtpReplyKind;
+    lines: string[];
+}
+/// Parsed PASV or EPSV negotiation. PASV carries a host; EPSV uses the
+/// control connection's peer host and therefore has a null host.
+export struct FtpPassiveReply {
+    kind: FtpPassiveKind;
+    host: string | null;
+    port: int;
+}
+/// A canonical data destination. IPv6 hosts have no brackets.
+export struct FtpDataAddress {
+    host: string;
+    port: int;
+    family: FtpDataFamily;
+}
+/// Passive data-address policy. Reserved addresses are always rejected.
+export struct FtpPassivePolicy {
+    allowPrivate: bool;
+    allowLoopback: bool;
+}
+/// One passive data channel, including the address passed to the transport.
+export struct FtpDataChannel {
+    mode: FtpPassiveMode;
+    address: FtpDataAddress;
+}
+/// A transfer that has been started and is waiting for its 226/250 completion.
+export struct FtpTransfer {
+    kind: FtpTransferKind;
+    channel: FtpDataChannel;
+    preliminaryCode: int;
+    preliminaryText: string;
+}
+/// Explicit control-connection options.
+export struct FtpClientOptions {
+    controlHost: string;
+    tlsPolicy: FtpTlsPolicy;
+    transportSecurity: FtpTransportSecurity;
+    passive: FtpPassivePolicy;
+    paths: FtpPathPolicy;
+}
+/// A connected control session. No credential is retained.
+export struct FtpSession {
+    phase: FtpPhase;
+    greeting: string;
+    host: string;
+    secure: bool;
+    tlsPolicy: FtpTlsPolicy;
+    passivePolicy: FtpPassivePolicy;
+    pathPolicy: FtpPathPolicy;
+    system: string | null;
+    pwd: string | null;
+    features: string[];
+}
+struct _Intermediate {
+    final: bool;
+    text: string;
+}
+
+/// Caller-owned FTP control transport. Implementations must already have a
+/// connected stream; `connect` is an idempotent attachment check. `send`
+/// receives one complete command including its CRLF; `readLine` returns one
+/// complete line including its CRLF.
+export interface FtpControlTransport {
+    connect(self: &mut Self): Result<null, FtpError>;
+    send(self: &mut Self, data: &string): Result<null, FtpError>;
+    readLine(self: &mut Self): Result<string, FtpError>;
+}
+/// Caller-owned FTP data transport. `connect` attaches the negotiated data
+/// channel; the caller performs and closes the byte transfer before asking the
+/// control session for the completion reply.
+export interface FtpDataTransport {
+    connect(self: &mut Self, host: &string, port: int): Result<null, FtpError>;
+}
+fn _error(kind: FtpErrorKind, rule: &string, message: &string): FtpError => new FtpError {
+    kind: kind, rule: rule, message: message
+};
+fn _limit(rule: &string, message: &string): FtpError => _error(FtpErrorKind.LimitExceeded, rule, message);
+fn _commandInvalid(message: &string): FtpError => _error(FtpErrorKind.InvalidCommand, "net.ftp.command.invalid", message);
+fn _commandArgument(message: &string): FtpError => _error(FtpErrorKind.InvalidArgument, "net.ftp.command.argument", message);
+fn _commandLimit(): FtpError => _limit("net.ftp.command.limit", "FTP command exceeds the 4096-unit limit");
+fn _credentialInvalid(): FtpError => _error(FtpErrorKind.InvalidCredential, "net.ftp.credentials.invalid", "FTP credential is not bounded printable text");
+fn _credentialLimit(): FtpError => _limit("net.ftp.credentials.limit", "FTP credential exceeds the 255-unit limit");
+fn _pathInvalid(): FtpError => _error(FtpErrorKind.InvalidPath, "net.ftp.path.invalid", "FTP path must be non-empty printable text without a line break or NUL");
+fn _pathPolicy(): FtpError => _error(FtpErrorKind.InvalidPath, "net.ftp.path.policy", "FTP path violates the configured path policy");
+fn _pathLimit(): FtpError => _limit("net.ftp.path.limit", "FTP path exceeds the 4096-unit limit");
+fn _typeInvalid(): FtpError => _error(FtpErrorKind.InvalidArgument, "net.ftp.type.invalid", "FTP transfer type is not A, A N, I or L 8");
+fn _hostInvalid(): FtpError => _error(FtpErrorKind.InvalidArgument, "net.ftp.host.invalid", "FTP host is not a bounded IPv4, IPv6 or domain name");
+fn _lineInvalid(): FtpError => _error(FtpErrorKind.InvalidCrlf, "net.ftp.response.line", "FTP response line is malformed or not CRLF terminated");
+fn _responseLimit(): FtpError => _limit("net.ftp.response.limit", "FTP response exceeds the 65536-unit limit");
+fn _responseLines(): FtpError => _limit("net.ftp.response.lines", "FTP response exceeds the 128-line limit");
+fn _statusInvalid(): FtpError => _error(FtpErrorKind.InvalidResponse, "net.ftp.response.status", "FTP response code is not a three-digit status");
+fn _separatorInvalid(): FtpError => _error(FtpErrorKind.InvalidResponse, "net.ftp.response.separator", "FTP response code separator is not a space or hyphen");
+fn _multilineInvalid(): FtpError => _error(FtpErrorKind.InvalidResponse, "net.ftp.response.multiline", "FTP multiline response does not end with the initial status code");
+fn _truncatedResponse(): FtpError => _error(FtpErrorKind.Truncated, "net.ftp.response.truncated", "FTP response ended before its final line");
+fn _malformedResponse(): FtpError => _error(FtpErrorKind.Malformed, "net.ftp.response.malformed", "FTP response is malformed");
+fn _greetingInvalid(): FtpError => _error(FtpErrorKind.UnexpectedResponse, "net.ftp.greeting", "FTP server did not send a 220 greeting");
+fn _authState(): FtpError => _error(FtpErrorKind.UnexpectedResponse, "net.ftp.auth.state", "FTP login is not valid in the current session phase");
+fn _authUser(): FtpError => _error(FtpErrorKind.AuthenticationFailure, "net.ftp.auth.user", "FTP server did not accept USER");
+fn _authPass(): FtpError => _error(FtpErrorKind.AuthenticationFailure, "net.ftp.auth.pass", "FTP server did not accept PASS");
+fn _authAccount(): FtpError => _error(FtpErrorKind.AuthenticationFailure, "net.ftp.auth.account", "FTP server requires an account that was not provided or accepted");
+fn _stateInvalid(): FtpError => _error(FtpErrorKind.UnexpectedResponse, "net.ftp.state", "FTP command is not valid in the current session phase");
+fn _tlsRequired(): FtpError => _error(FtpErrorKind.TlsRequired, "net.ftp.tls.required", "FTP policy requires a TLS transport");
+fn _pasvInvalid(): FtpError => _error(FtpErrorKind.InvalidResponse, "net.ftp.pasv.reply", "FTP PASV reply does not contain a valid IPv4 data address");
+fn _epsvInvalid(): FtpError => _error(FtpErrorKind.InvalidResponse, "net.ftp.epsv.reply", "FTP EPSV reply does not contain a valid port");
+fn _portInvalid(): FtpError => _error(FtpErrorKind.InvalidArgument, "net.ftp.port.argument", "FTP PORT argument is not a valid IPv4 address and port");
+fn _eprtInvalid(): FtpError => _error(FtpErrorKind.InvalidArgument, "net.ftp.eprt.argument", "FTP EPRT argument is not a valid address and port");
+fn _dataAddressInvalid(): FtpError => _error(FtpErrorKind.InvalidArgument, "net.ftp.data.address", "FTP data address is not valid for the selected passive mode");
+fn _dataPrivate(): FtpError => _error(FtpErrorKind.PassiveAddressRejected, "net.ftp.data.private", "FTP passive data address is private and the policy rejects it");
+fn _dataLoopback(): FtpError => _error(FtpErrorKind.PassiveAddressRejected, "net.ftp.data.loopback", "FTP passive data address is loopback and the policy rejects it");
+fn _dataReserved(): FtpError => _error(FtpErrorKind.PassiveAddressRejected, "net.ftp.data.reserved", "FTP passive data address is unspecified, link-local, multicast or reserved");
+fn _dataPortInvalid(): FtpError => _error(FtpErrorKind.InvalidArgument, "net.ftp.data.port", "FTP data port is outside 1 to 65535");
+fn _pwdInvalid(): FtpError => _error(FtpErrorKind.InvalidResponse, "net.ftp.pwd.malformed", "FTP PWD reply does not contain a quoted path");
+fn _sizeInvalid(): FtpError => _error(FtpErrorKind.InvalidResponse, "net.ftp.size.malformed", "FTP SIZE reply is not a bounded non-negative decimal");
+fn _mdtmInvalid(): FtpError => _error(FtpErrorKind.InvalidResponse, "net.ftp.mdtm.malformed", "FTP MDTM reply is not a valid 14-digit timestamp");
+fn _featLimit(): FtpError => _limit("net.ftp.feat.limit", "FTP FEAT reply exceeds its line or feature limit");
+fn _server(rule: &string, message: &string): FtpError => _error(FtpErrorKind.ServerError, rule, message);
+fn _unit(text: &string, index: int): int {
+    if index < 0 || index >= text.length {
+        return - 1;
+    }
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        }
+    }
+}
+fn _space(unit: int): bool => unit == 32 || unit == 9;
+fn _digit(unit: int): bool => unit >= 48 && unit <= 57;
+fn _letter(unit: int): bool {
+    return(unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122);
+}
+fn _upper(unit: int): int {
+    if unit >= 97 && unit <= 122 {
+        return unit - 32;
+    }
+    return unit;
+}
+fn _hexValue(unit: int): int {
+    if _digit(unit) {
+        return unit - 48;
+    }
+    if unit >= 97 && unit <= 102 {
+        return unit - 87;
+    }
+    if unit >= 65 && unit <= 70 {
+        return unit - 55;
+    }
+    return - 1;
+}
+fn _crlfValid(text: &string): bool {
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit == 13 {
+            if index + 1 >= text.length || _unit(text, index + 1) != 10 {
+                return false;
+            }
+            index += 2;
+        } else if unit == 10 || unit == 0 {
+            return false;
+        } else {
+            index += 1;
+        }
+    }
+    return true;
+}
+fn _responseTextValid(text: &string, start: int): bool {
+    let index = start;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit == 0 || unit == 13 || unit == 10 || unit == 127 {
+            return false;
+        }
+        if unit < 32 && unit != 9 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _replyLineBody(text: &string): Result<string, FtpError> {
+    if text.length < 2 || text.length > FTP_MAX_REPLY_LINE_UNITS + 2 {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    if !_crlfValid(text) || !endsWith(text, "\r\n") {
+        return Err(_lineInvalid());
+    }
+    return Ok(slice(text, 0, text.length - 2));
+}
+fn _parseCode(body: &string): Result<int, FtpError> {
+    if body.length < 3 {
+        return Err(_statusInvalid());
+    }
+    let value = 0;
+    let index = 0;
+    while index < 3 {
+        const unit = _unit(body, index);
+        if !_digit(unit) {
+            return Err(_statusInvalid());
+        }
+        value = value * 10 + unit - 48;
+        index += 1;
+    }
+    if value < 100 || value > 599 {
+        return Err(_statusInvalid());
+    }
+    return Ok(value);
+}
+fn _replyLine(body: &string): Result<FtpReplyLine, FtpError> {
+    const code = _parseCode(body)?;
+    if body.length == 3 {
+        return Ok(new FtpReplyLine {
+            code: code, marker: FtpReplyMarker.Final, text: ""
+        });
+    }
+    const separator = _unit(body, 3);
+    if separator != 32 && separator != 45 {
+        return Err(_separatorInvalid());
+    }
+    if !_responseTextValid(body, 4) {
+        return Err(_lineInvalid());
+    }
+    const text = slice(body, 4, body.length);
+    if separator == 45 {
+        return Ok(new FtpReplyLine {
+            code: code, marker: FtpReplyMarker.Multiline, text: text
+        });
+    }
+    return Ok(new FtpReplyLine {
+        code: code, marker: FtpReplyMarker.Final, text: text
+    });
+}
+fn _intermediateLine(body: &string, initialCode: int): Result<_Intermediate, FtpError> {
+    if body.length > FTP_MAX_REPLY_LINE_UNITS {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    if body.length >= 3 && _digit(_unit(body, 0)) && _digit(_unit(body, 1)) && _digit(_unit(body, 2)) {
+        let code = 0;
+        let index = 0;
+        while index < 3 {
+            code = code * 10 + _unit(body, index) - 48;
+            index += 1;
+        }
+        if code >= 100 && code <= 599 {
+            if body.length == 3 {
+                if code == initialCode {
+                    return Ok(new _Intermediate {
+                        final: true, text: ""
+                    });
+                }
+                return Ok(new _Intermediate {
+                    final: false, text: clone(body)
+                });
+            }
+            const separator = _unit(body, 3);
+            if separator == 32 {
+                if code != initialCode {
+                    return Err(_multilineInvalid());
+                }
+                if !_responseTextValid(body, 4) {
+                    return Err(_lineInvalid());
+                }
+                return Ok(new _Intermediate {
+                    final: true, text: slice(body, 4, body.length)
+                });
+            }
+            if separator == 45 {
+                if code != initialCode {
+                    return Err(_multilineInvalid());
+                }
+                if !_responseTextValid(body, 4) {
+                    return Err(_lineInvalid());
+                }
+                return Ok(new _Intermediate {
+                    final: false, text: slice(body, 4, body.length)
+                });
+            }
+        }
+    }
+    if !_responseTextValid(body, 0) {
+        return Err(_lineInvalid());
+    }
+    return Ok(new _Intermediate {
+        final: false, text: clone(body)
+    });
+}
+
+/// Parse one complete physical response line, including its CRLF.
+export fn parseFtpReplyLine(text: &string): Result<FtpReplyLine, FtpError> {
+    const body = _replyLineBody(text)?;
+    return _replyLine(&body);
+}
+/// Parse one complete response, including a single-line reply or an `xyz-`
+/// multiline block that ends with `xyz `. A missing final line is truncated.
+export fn parseFtpReply(text: &string): Result<FtpReply, FtpError> {
+    if text.length < 2 {
+        return Err(_truncatedResponse());
+    }
+    if text.length > FTP_MAX_REPLY_UNITS {
+        return Err(_responseLimit());
+    }
+    if !_crlfValid(text) || !endsWith(text, "\r\n") {
+        return Err(_lineInvalid());
+    }
+    const physical = split(text, "\r\n");
+    if physical.length < 2 {
+        return Err(_truncatedResponse());
+    }
+    const count = physical.length - 1;
+    if count > FTP_MAX_REPLY_LINES {
+        return Err(_responseLines());
+    }
+    if physical[0].length > FTP_MAX_REPLY_LINE_UNITS {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    const first = _replyLine(&physical[0])?;
+    let lines: string[] = [];
+    lines.push(first.text);
+    if first.marker == FtpReplyMarker.Final {
+        return Ok(new FtpReply {
+            code: first.code, kind: FtpReplyKind.SingleLine, lines: lines
+        });
+    }
+    let index = 1;
+    while index < count {
+        const body = &physical[index];
+        if body.length > FTP_MAX_REPLY_LINE_UNITS {
+            return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+        }
+        const intermediate = _intermediateLine(body, first.code)?;
+        lines.push(intermediate.text);
+        if intermediate.final {
+            return Ok(new FtpReply {
+                code: first.code, kind: FtpReplyKind.MultiLine, lines: lines
+            });
+        }
+        index += 1;
+    }
+    return Err(_truncatedResponse());
+}
+/// Complete text of a reply. Physical lines are joined with LF for diagnostics
+/// or successful status display; no CRLF is included.
+export fn FtpReply.text(self: &Self): string {
+    let builder = TextBuilder.make();
+    let index = 0;
+    while index < self.lines.length {
+        if index > 0 {
+            builder.append("\n");
+        }
+        builder.append(&self.lines[index]);
+        index += 1;
+    }
+    return builder.finish();
+}
+export fn FtpReply.isMultiline(self: &Self): bool => self.kind == FtpReplyKind.MultiLine;
+export fn FtpReply.isPreliminary(self: &Self): bool => self.code >= 100 && self.code < 200;
+export fn FtpReply.isPositiveCompletion(self: &Self): bool => self.code >= 200 && self.code < 300;
+export fn FtpReply.isPositiveIntermediate(self: &Self): bool => self.code >= 300 && self.code < 400;
+export fn FtpReply.isTransientFailure(self: &Self): bool => self.code >= 400 && self.code < 500;
+export fn FtpReply.isPermanentFailure(self: &Self): bool => self.code >= 500 && self.code < 600;
+fn _readLine<T: FtpControlTransport>(transport: &mut T): Result<string, FtpError> {
+    const line = transport.readLine()?;
+    if line.length < 2 || line.length > FTP_MAX_REPLY_LINE_UNITS + 2 {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    if !_crlfValid(&line) || !endsWith(&line, "\r\n") {
+        return Err(_lineInvalid());
+    }
+    return Ok(line);
+}
+fn _readReply<T: FtpControlTransport>(transport: &mut T): Result<FtpReply, FtpError> {
+    const firstLine = _readLine(transport)?;
+    const firstBody = slice(&firstLine, 0, firstLine.length - 2);
+    const first = _replyLine(&firstBody)?;
+    let lines: string[] = [];
+    lines.push(first.text);
+    if first.marker == FtpReplyMarker.Final {
+        return Ok(new FtpReply {
+            code: first.code, kind: FtpReplyKind.SingleLine, lines: lines
+        });
+    }
+    let total = firstLine.length;
+    let count = 1;
+    while true {
+        if count >= FTP_MAX_REPLY_LINES {
+            return Err(_responseLines());
+        }
+        const nextLine = _readLine(transport)?;
+        total += nextLine.length;
+        if total > FTP_MAX_REPLY_UNITS {
+            return Err(_responseLimit());
+        }
+        const body = slice(&nextLine, 0, nextLine.length - 2);
+        const intermediate = _intermediateLine(&body, first.code)?;
+        lines.push(intermediate.text);
+        count += 1;
+        if intermediate.final {
+            return Ok(new FtpReply {
+                code: first.code, kind: FtpReplyKind.MultiLine, lines: lines
+            });
+        }
+    }
+    return Err(_truncatedResponse());
+}
+fn _firstLine(reply: &FtpReply): Result<string, FtpError> {
+    if reply.lines.length < 1 {
+        return Err(_malformedResponse());
+    }
+    return Ok(clone(&reply.lines[0]));
+}
+fn _commandName(kind: FtpCommandKind): string => match kind {
+    FtpCommandKind.User => "USER", FtpCommandKind.Pass => "PASS", FtpCommandKind.Acct => "ACCT", FtpCommandKind.Syst => "SYST", FtpCommandKind.Pwd => "PWD", FtpCommandKind.Cwd => "CWD", FtpCommandKind.Type => "TYPE", FtpCommandKind.Pasv => "PASV", FtpCommandKind.Epsv => "EPSV", FtpCommandKind.Port => "PORT", FtpCommandKind.Eprt => "EPRT", FtpCommandKind.Retr => "RETR", FtpCommandKind.Stor => "STOR", FtpCommandKind.Appe => "APPE", FtpCommandKind.Dele => "DELE", FtpCommandKind.Rnfr => "RNFR", FtpCommandKind.Rnto => "RNTO", FtpCommandKind.Mkd => "MKD", FtpCommandKind.Rmd => "RMD", FtpCommandKind.List => "LIST", FtpCommandKind.Nlst => "NLST", FtpCommandKind.Size => "SIZE", FtpCommandKind.Mdtm => "MDTM", FtpCommandKind.Feat => "FEAT", FtpCommandKind.Noop => "NOOP", FtpCommandKind.Quit => "QUIT"
+};
+fn _emptyCommand(kind: FtpCommandKind): FtpCommand => new FtpCommand {
+    kind: kind, argument: "", address: null
+};
+fn _argumentCommand(kind: FtpCommandKind, argument: &string): FtpCommand => new FtpCommand {
+    kind: kind, argument: clone(argument), address: null
+};
+fn _typeArgument(kind: FtpTypeKind): string => match kind {
+    FtpTypeKind.Ascii => "A", FtpTypeKind.Image => "I", FtpTypeKind.Local8 => "L 8"
+};
+fn _typeArgumentValid(text: &string): bool {
+    return text == "A" || text == "A N" || text == "I" || text == "L 8";
+}
+fn _credentialCharsValid(text: &string): bool {
+    if text.length < 1 || text.length > FTP_MAX_CREDENTIAL_UNITS {
+        return false;
+    }
+    if _space(_unit(text, 0)) || _space(_unit(text, text.length - 1)) {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 32 || unit > 126 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validateCredential(text: &string): Result<null, FtpError> {
+    if text.length > FTP_MAX_CREDENTIAL_UNITS {
+        return Err(_credentialLimit());
+    }
+    if !_credentialCharsValid(text) {
+        return Err(_credentialInvalid());
+    }
+    return Ok(null);
+}
+fn _pathCharsValid(text: &string): bool {
+    if text.length < 1 || text.length > FTP_MAX_PATH_UNITS {
+        return false;
+    }
+    if _space(_unit(text, 0)) || _space(_unit(text, text.length - 1)) {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 32 || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _pathHasSpace(text: &string): bool {
+    let index = 0;
+    while index < text.length {
+        if _unit(text, index) == 32 {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _validatePath(path: &string, policy: FtpPathPolicy): Result<null, FtpError> {
+    if path.length > FTP_MAX_PATH_UNITS {
+        return Err(_pathLimit());
+    }
+    if !_pathCharsValid(path) {
+        return Err(_pathInvalid());
+    }
+    if policy == FtpPathPolicy.NoSpaces && _pathHasSpace(path) {
+        return Err(_pathPolicy());
+    }
+    return Ok(null);
+}
+fn _commandAddress(command: &FtpCommand): Result<FtpDataAddress, FtpError> {
+    match clone(&command.address) {
+        value: FtpDataAddress => {
+            return Ok(value);
+        }, null => {
+            return Err(_commandArgument("FTP command requires a data address"));
+        },
+    }
+}
+export fn ftpUserCommand(name: &string): FtpCommand => _argumentCommand(FtpCommandKind.User, name);
+export fn ftpPassCommand(password: &string): FtpCommand => _argumentCommand(FtpCommandKind.Pass, password);
+export fn ftpAcctCommand(account: &string): FtpCommand => _argumentCommand(FtpCommandKind.Acct, account);
+export fn ftpSystCommand(): FtpCommand => _emptyCommand(FtpCommandKind.Syst);
+export fn ftpPwdCommand(): FtpCommand => _emptyCommand(FtpCommandKind.Pwd);
+export fn ftpCwdCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Cwd, path);
+export fn ftpTypeCommand(kind: FtpTypeKind): FtpCommand => _argumentCommand(FtpCommandKind.Type, _typeArgument(kind));
+export fn ftpPasvCommand(): FtpCommand => _emptyCommand(FtpCommandKind.Pasv);
+export fn ftpEpsvCommand(): FtpCommand => _emptyCommand(FtpCommandKind.Epsv);
+export fn ftpPortCommand(address: &FtpDataAddress): FtpCommand => new FtpCommand {
+    kind: FtpCommandKind.Port, argument: "", address: clone(address)
+};
+export fn ftpEprtCommand(address: &FtpDataAddress): FtpCommand => new FtpCommand {
+    kind: FtpCommandKind.Eprt, argument: "", address: clone(address)
+};
+export fn ftpRetrCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Retr, path);
+export fn ftpStorCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Stor, path);
+export fn ftpAppeCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Appe, path);
+export fn ftpDeleCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Dele, path);
+export fn ftpRnfrCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Rnfr, path);
+export fn ftpRntoCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Rnto, path);
+export fn ftpMkdCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Mkd, path);
+export fn ftpRmdCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Rmd, path);
+export fn ftpListCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.List, path);
+export fn ftpNlstCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Nlst, path);
+export fn ftpSizeCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Size, path);
+export fn ftpMdtmCommand(path: &string): FtpCommand => _argumentCommand(FtpCommandKind.Mdtm, path);
+export fn ftpFeatCommand(): FtpCommand => _emptyCommand(FtpCommandKind.Feat);
+export fn ftpNoopCommand(): FtpCommand => _emptyCommand(FtpCommandKind.Noop);
+export fn ftpQuitCommand(): FtpCommand => _emptyCommand(FtpCommandKind.Quit);
+fn _noArgument(command: &FtpCommand): Result<null, FtpError> {
+    if command.argument.length != 0 || command.address != null {
+        return Err(_commandInvalid("FTP command does not take an argument"));
+    }
+    return Ok(null);
+}
+fn _pathCommand(command: &FtpCommand, policy: FtpPathPolicy): Result<null, FtpError> {
+    if command.address != null {
+        return Err(_commandInvalid("FTP path command does not take a data address"));
+    }
+    return _validatePath(&command.argument, policy);
+}
+/// Serialize one command using `FtpPathPolicy.AllowSpaces`.
+export fn serializeFtpCommand(command: &FtpCommand): Result<string, FtpError> => serializeFtpCommandWithPolicy(command, FtpPathPolicy.AllowSpaces);
+/// Serialize one command under an explicit pathname policy. CR, LF and NUL in
+/// any argument are rejected before the command line is assembled.
+export fn serializeFtpCommandWithPolicy(command: &FtpCommand, policy: FtpPathPolicy): Result<string, FtpError> {
+    let text = _commandName(command.kind);
+    match command.kind {
+        FtpCommandKind.User => {
+            _validateCredential(&command.argument)?;
+            if command.address != null {
+                return Err(_commandInvalid("USER does not take a data address"));
+            }
+            text += " " + command.argument;
+        }, FtpCommandKind.Pass => {
+            _validateCredential(&command.argument)?;
+            if command.address != null {
+                return Err(_commandInvalid("PASS does not take a data address"));
+            }
+            text += " " + command.argument;
+        }, FtpCommandKind.Acct => {
+            _validateCredential(&command.argument)?;
+            if command.address != null {
+                return Err(_commandInvalid("ACCT does not take a data address"));
+            }
+            text += " " + command.argument;
+        }, FtpCommandKind.Syst => {
+            _noArgument(command)?;
+        }, FtpCommandKind.Pwd => {
+            _noArgument(command)?;
+        }, FtpCommandKind.Cwd => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.Type => {
+            if command.address != null || !_typeArgumentValid(&command.argument) {
+                return Err(_typeInvalid());
+            }
+            text += " " + command.argument;
+        }, FtpCommandKind.Pasv => {
+            _noArgument(command)?;
+        }, FtpCommandKind.Epsv => {
+            _noArgument(command)?;
+        }, FtpCommandKind.Port => {
+            if command.argument.length != 0 {
+                return Err(_commandInvalid("PORT does not take a text argument"));
+            }
+            const address = _commandAddress(command)?;
+            if address.family != FtpDataFamily.IPv4 {
+                return Err(_commandArgument("PORT requires an IPv4 address"));
+            }
+            const argument = buildFtpPortArgument(&address)?;
+            text += " " + argument;
+        }, FtpCommandKind.Eprt => {
+            if command.argument.length != 0 {
+                return Err(_commandInvalid("EPRT does not take a text argument"));
+            }
+            const address = _commandAddress(command)?;
+            const argument = buildFtpEprtArgument(&address)?;
+            text += " " + argument;
+        }, FtpCommandKind.Retr => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.Stor => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.Appe => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.Dele => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.Rnfr => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.Rnto => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.Mkd => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.Rmd => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.List => {
+            if command.address != null {
+                return Err(_commandInvalid("LIST does not take a data address"));
+            }
+            if command.argument.length > 0 {
+                _validatePath(&command.argument, policy)?;
+                text += " " + command.argument;
+            }
+        }, FtpCommandKind.Nlst => {
+            if command.address != null {
+                return Err(_commandInvalid("NLST does not take a data address"));
+            }
+            if command.argument.length > 0 {
+                _validatePath(&command.argument, policy)?;
+                text += " " + command.argument;
+            }
+        }, FtpCommandKind.Size => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.Mdtm => {
+            _pathCommand(command, policy)?;
+            text += " " + command.argument;
+        }, FtpCommandKind.Feat => {
+            _noArgument(command)?;
+        }, FtpCommandKind.Noop => {
+            _noArgument(command)?;
+        }, FtpCommandKind.Quit => {
+            _noArgument(command)?;
+        },
+    }
+    if text.length + 2 > FTP_MAX_COMMAND_UNITS {
+        return Err(_commandLimit());
+    }
+    return Ok(text + "\r\n");
+}
+/// Safe transcript form of a command: credentials, paths and data addresses
+/// are replaced by placeholders and no caller value is copied.
+export fn redactFtpCommand(command: &FtpCommand): string {
+    match command.kind {
+        FtpCommandKind.User => {
+            return "USER <redacted>\r\n";
+        }, FtpCommandKind.Pass => {
+            return "PASS <redacted>\r\n";
+        }, FtpCommandKind.Acct => {
+            return "ACCT <redacted>\r\n";
+        }, FtpCommandKind.Syst => {
+            return "SYST\r\n";
+        }, FtpCommandKind.Pwd => {
+            return "PWD\r\n";
+        }, FtpCommandKind.Cwd => {
+            return "CWD <path>\r\n";
+        }, FtpCommandKind.Type => {
+            return "TYPE <type>\r\n";
+        }, FtpCommandKind.Pasv => {
+            return "PASV\r\n";
+        }, FtpCommandKind.Epsv => {
+            return "EPSV\r\n";
+        }, FtpCommandKind.Port => {
+            return "PORT <address>\r\n";
+        }, FtpCommandKind.Eprt => {
+            return "EPRT <address>\r\n";
+        }, FtpCommandKind.Retr => {
+            return "RETR <path>\r\n";
+        }, FtpCommandKind.Stor => {
+            return "STOR <path>\r\n";
+        }, FtpCommandKind.Appe => {
+            return "APPE <path>\r\n";
+        }, FtpCommandKind.Dele => {
+            return "DELE <path>\r\n";
+        }, FtpCommandKind.Rnfr => {
+            return "RNFR <path>\r\n";
+        }, FtpCommandKind.Rnto => {
+            return "RNTO <path>\r\n";
+        }, FtpCommandKind.Mkd => {
+            return "MKD <path>\r\n";
+        }, FtpCommandKind.Rmd => {
+            return "RMD <path>\r\n";
+        }, FtpCommandKind.List => {
+            if command.argument.length > 0 {
+                return "LIST <path>\r\n";
+            }
+            return "LIST\r\n";
+        }, FtpCommandKind.Nlst => {
+            if command.argument.length > 0 {
+                return "NLST <path>\r\n";
+            }
+            return "NLST\r\n";
+        }, FtpCommandKind.Size => {
+            return "SIZE <path>\r\n";
+        }, FtpCommandKind.Mdtm => {
+            return "MDTM <path>\r\n";
+        }, FtpCommandKind.Feat => {
+            return "FEAT\r\n";
+        }, FtpCommandKind.Noop => {
+            return "NOOP\r\n";
+        }, FtpCommandKind.Quit => {
+            return "QUIT\r\n";
+        },
+    }
+}
+fn _parseOctet(text: &string): int {
+    if text.length < 1 || text.length > 3 {
+        return - 1;
+    }
+    let value = 0;
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if !_digit(unit) {
+            return - 1;
+        }
+        if index == 0 && text.length > 1 && unit == 48 {
+            return - 1;
+        }
+        value = value * 10 + unit - 48;
+        index += 1;
+    }
+    if value > 255 {
+        return - 1;
+    }
+    return value;
+}
+fn _parsePortText(text: &string): int {
+    if text.length < 1 || text.length > 5 {
+        return - 1;
+    }
+    let value = 0;
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if !_digit(unit) {
+            return - 1;
+        }
+        if index == 0 && text.length > 1 && unit == 48 {
+            return - 1;
+        }
+        value = value * 10 + unit - 48;
+        index += 1;
+    }
+    if value < 1 || value > 65535 {
+        return - 1;
+    }
+    return value;
+}
+fn _ipv4(text: &string): u8[] | null {
+    if text.length < 7 || text.length > 15 {
+        return null;
+    }
+    let bytes: u8[] = [];
+    let value = - 1;
+    let digits = 0;
+    let index = 0;
+    while index <= text.length {
+        if index == text.length || _unit(text, index) == 46 {
+            if value < 0 || bytes.length >= 4 {
+                return null;
+            }
+            bytes.push(u8(value));
+            value = - 1;
+            digits = 0;
+        } else {
+            const unit = _unit(text, index);
+            if !_digit(unit) {
+                return null;
+            }
+            if digits == 0 {
+                value = 0;
+            } else if digits == 1 && value == 0 {
+                return null;
+            }
+            value = value * 10 + unit - 48;
+            digits += 1;
+            if digits > 3 || value > 255 {
+                return null;
+            }
+        }
+        index += 1;
+    }
+    if bytes.length != 4 {
+        return null;
+    }
+    return bytes;
+}
+fn _ipv4Text(bytes: &u8[]): string {
+    if bytes.length != 4 {
+        return "";
+    }
+    return int(bytes[0]).toString() + "." + int(bytes[1]).toString() + "." + int(bytes[2]).toString() + "." + int(bytes[3]).toString();
+}
+fn _ipv4Comma(bytes: &u8[]): string {
+    if bytes.length != 4 {
+        return "";
+    }
+    return int(bytes[0]).toString() + "," + int(bytes[1]).toString() + "," + int(bytes[2]).toString() + "," + int(bytes[3]).toString();
+}
+fn _numericDotted(text: &string): bool {
+    if text.length == 0 {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if !_digit(unit) && unit != 46 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _domain(text: &string): bool {
+    if text.length < 1 || text.length > 253 {
+        return false;
+    }
+    const labels = split(text, ".");
+    if labels.length == 0 {
+        return false;
+    }
+    let labelIndex = 0;
+    while labelIndex < labels.length {
+        const label = &labels[labelIndex];
+        if label.length < 1 || label.length > 63 || _unit(label, 0) == 45 || _unit(label, label.length - 1) == 45 {
+            return false;
+        }
+        let index = 0;
+        while index < label.length {
+            const unit = _unit(label, index);
+            if !_letter(unit) && !_digit(unit) && unit != 45 {
+                return false;
+            }
+            index += 1;
+        }
+        labelIndex += 1;
+    }
+    return true;
+}
+struct _Ipv6Side {
+    groups: int[];
+    ipv4: bool;
+}
+fn _ipv6Side(text: &string): _Ipv6Side | null {
+    let groups: int[] = [];
+    let ipv4 = false;
+    if text.length == 0 {
+        return new _Ipv6Side {
+            groups: groups, ipv4: false
+        };
+    }
+    const parts = split(text, ":");
+    let index = 0;
+    while index < parts.length {
+        const part = &parts[index];
+        if part.length == 0 {
+            return null;
+        }
+        if indexOf(part, ".", 0) >= 0 {
+            if index + 1 != parts.length || ipv4 {
+                return null;
+            }
+            const bytes = _ipv4(part);
+            if bytes == null {
+                return null;
+            }
+            groups.push((int(bytes[0]) << 8) | int(bytes[1]));
+            groups.push((int(bytes[2]) << 8) | int(bytes[3]));
+            ipv4 = true;
+        } else {
+            if part.length > 4 {
+                return null;
+            }
+            let value = 0;
+            let digitIndex = 0;
+            while digitIndex < part.length {
+                const digit = _hexValue(_unit(part, digitIndex));
+                if digit < 0 {
+                    return null;
+                }
+                value = (value << 4) | digit;
+                digitIndex += 1;
+            }
+            groups.push(value);
+        }
+        index += 1;
+    }
+    return new _Ipv6Side {
+        groups: groups, ipv4: ipv4
+    };
+}
+fn _ipv6(text: &string): u8[] | null {
+    if text.length < 2 || text.length > 45 || indexOf(text, "%", 0) >= 0 {
+        return null;
+    }
+    let groups: int[] = [];
+    const compress = indexOf(text, "::", 0);
+    if compress >= 0 {
+        if indexOf(text, "::", compress + 2) >= 0 {
+            return null;
+        }
+        const left = _ipv6Side(slice(text, 0, compress));
+        const right = _ipv6Side(slice(text, compress + 2, text.length));
+        if left == null || right == null {
+            return null;
+        }
+        if left.ipv4 && right.groups.length > 0 {
+            return null;
+        }
+        const total = left.groups.length + right.groups.length;
+        if total >= 8 {
+            return null;
+        }
+        groups = clone(left.groups);
+        let zeroIndex = 0;
+        while zeroIndex < 8 - total {
+            groups.push(0);
+            zeroIndex += 1;
+        }
+        let rightIndex = 0;
+        while rightIndex < right.groups.length {
+            groups.push(right.groups[rightIndex]);
+            rightIndex += 1;
+        }
+    } else {
+        const side = _ipv6Side(text);
+        if side == null || side.groups.length != 8 {
+            return null;
+        }
+        groups = clone(side.groups);
+    }
+    if groups.length != 8 {
+        return null;
+    }
+    let bytes: u8[] = [];
+    let index = 0;
+    while index < 8 {
+        const value = groups[index];
+        bytes.push(u8((value >> 8) & 255));
+        bytes.push(u8(value & 255));
+        index += 1;
+    }
+    return bytes;
+}
+fn _hexGroup(value: int): string {
+    let output = TextBuilder.make();
+    let shift = 12;
+    let started = false;
+    while shift >= 0 {
+        const digit = (value >> shift) & 15;
+        if digit != 0 || started || shift == 0 {
+            if digit < 10 {
+                output.appendUnit(u16(48 + digit));
+            } else {
+                output.appendUnit(u16(87 + digit));
+            }
+            started = true;
+        }
+        shift -= 4;
+    }
+    return output.finish();
+}
+fn _ipv6Text(bytes: &u8[]): string {
+    if bytes.length != 16 {
+        return "";
+    }
+    let groups: int[] = [];
+    let index = 0;
+    while index < 16 {
+        groups.push((int(bytes[index]) << 8) | int(bytes[index + 1]));
+        index += 2;
+    }
+    let bestStart = - 1;
+    let bestLength = 0;
+    let runStart = - 1;
+    let runLength = 0;
+    index = 0;
+    while index < 8 {
+        if groups[index] == 0 {
+            if runStart < 0 {
+                runStart = index;
+                runLength = 0;
+            }
+            runLength += 1;
+            if runLength > bestLength {
+                bestStart = runStart;
+                bestLength = runLength;
+            }
+        } else {
+            runStart = - 1;
+            runLength = 0;
+        }
+        index += 1;
+    }
+    if bestLength < 2 {
+        bestStart = - 1;
+    }
+    let output = TextBuilder.make();
+    index = 0;
+    while index < 8 {
+        if index == bestStart {
+            output.append("::");
+            index += bestLength;
+        } else {
+            if index > 0 && index != bestStart + bestLength {
+                output.append(":");
+            }
+            output.append(_hexGroup(groups[index]));
+            index += 1;
+        }
+    }
+    const text = output.finish();
+    if text.length == 0 {
+        return "::";
+    }
+    return text;
+}
+fn _canonicalHost(text: &string): Result<string, FtpError> {
+    if text.length < 1 || text.length > 255 {
+        return Err(_hostInvalid());
+    }
+    if startsWith(text, "[") {
+        if !endsWith(text, "]") || text.length < 3 {
+            return Err(_hostInvalid());
+        }
+        const inner = slice(text, 1, text.length - 1);
+        const bytes = _ipv6(&inner);
+        if bytes == null {
+            return Err(_hostInvalid());
+        }
+        return Ok(_ipv6Text(&bytes));
+    }
+    const v4 = _ipv4(text);
+    if v4 != null {
+        return Ok(_ipv4Text(&v4));
+    }
+    const v6 = _ipv6(text);
+    if v6 != null {
+        return Ok(_ipv6Text(&v6));
+    }
+    if _numericDotted(text) {
+        return Err(_hostInvalid());
+    }
+    const lower = toLowerCase(text);
+    if !_domain(&lower) {
+        return Err(_hostInvalid());
+    }
+    return Ok(lower);
+}
+fn _literalFamily(host: &string): FtpDataFamily | null {
+    if _ipv4(host) != null {
+        return FtpDataFamily.IPv4;
+    }
+    if _ipv6(host) != null {
+        return FtpDataFamily.IPv6;
+    }
+    return null;
+}
+fn _stripCode(text: &string, code: int): string {
+    if text.length >= 4 && _unit(text, 3) == 32 {
+        let value = 0;
+        let valid = true;
+        let index = 0;
+        while index < 3 {
+            const unit = _unit(text, index);
+            if !_digit(unit) {
+                valid = false;
+            } else {
+                value = value * 10 + unit - 48;
+            }
+            index += 1;
+        }
+        if valid && value == code {
+            return slice(text, 4, text.length);
+        }
+    }
+    return clone(text);
+}
+fn _commandPayload(text: &string, expected: &string): string {
+    const body = trim(text);
+    if body.length > expected.length && _unit(&body, expected.length) == 32 {
+        let matches = true;
+        let index = 0;
+        while index < expected.length {
+            if _upper(_unit(&body, index)) != _unit(expected, index) {
+                matches = false;
+            }
+            index += 1;
+        }
+        if matches {
+            return trim(slice(&body, expected.length + 1, body.length));
+        }
+    }
+    return body;
+}
+/// Parse a PASV response or its parenthesized payload:
+/// `h1,h2,h3,h4,p1,p2`. The port is `p1 * 256 + p2`.
+export fn parseFtpPasvReply(text: &string): Result<FtpPassiveReply, FtpError> {
+    if text.length > FTP_MAX_REPLY_LINE_UNITS {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    const payload = _stripCode(text, 227);
+    let inside = clone(&payload);
+    const open = indexOf(&payload, "(", 0);
+    if open >= 0 {
+        const close = lastIndexOf(&payload, ")");
+        if close <= open {
+            return Err(_pasvInvalid());
+        }
+        inside = slice(&payload, open + 1, close);
+    }
+    const fields = split(trim(&inside), ",");
+    if fields.length != 6 {
+        return Err(_pasvInvalid());
+    }
+    let bytes: u8[] = [];
+    let index = 0;
+    while index < 4 {
+        const octet = _parseOctet(trim(&fields[index]));
+        if octet < 0 {
+            return Err(_pasvInvalid());
+        }
+        bytes.push(u8(octet));
+        index += 1;
+    }
+    const high = _parseOctet(trim(&fields[4]));
+    const low = _parseOctet(trim(&fields[5]));
+    if high < 0 || low < 0 {
+        return Err(_pasvInvalid());
+    }
+    const port = high * 256 + low;
+    if port < 1 || port > 65535 {
+        return Err(_pasvInvalid());
+    }
+    return Ok(new FtpPassiveReply {
+        kind: FtpPassiveKind.Pasv, host: _ipv4Text(&bytes), port: port
+    });
+}
+/// Parse an EPSV response or its parenthesized payload:
+/// `(|||port|)` with any one printable delimiter in the 33..126 range.
+export fn parseFtpEpsvReply(text: &string): Result<FtpPassiveReply, FtpError> {
+    if text.length > FTP_MAX_REPLY_LINE_UNITS {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    const payload = _stripCode(text, 229);
+    const open = indexOf(&payload, "(", 0);
+    const close = lastIndexOf(&payload, ")");
+    if open < 0 || close <= open {
+        return Err(_epsvInvalid());
+    }
+    const inside = slice(&payload, open + 1, close);
+    if inside.length < 5 {
+        return Err(_epsvInvalid());
+    }
+    const delimiter = _unit(&inside, 0);
+    if delimiter < 33 || delimiter > 126 {
+        return Err(_epsvInvalid());
+    }
+    if _unit(&inside, 1) != delimiter || _unit(&inside, 2) != delimiter {
+        return Err(_epsvInvalid());
+    }
+    let end = 3;
+    while end < inside.length && _unit(&inside, end) != delimiter {
+        end += 1;
+    }
+    if end >= inside.length || end != inside.length - 1 {
+        return Err(_epsvInvalid());
+    }
+    const port = _parsePortText(slice(&inside, 3, end));
+    if port < 0 {
+        return Err(_epsvInvalid());
+    }
+    return Ok(new FtpPassiveReply {
+        kind: FtpPassiveKind.Epsv, host: null, port: port
+    });
+}
+/// Parse a PORT argument or full `PORT ...` line. A value is accepted only
+/// when it contains exactly four address octets and a nonzero 16-bit port.
+export fn parseFtpPortArgument(text: &string): Result<FtpDataAddress, FtpError> {
+    if text.length > FTP_MAX_REPLY_LINE_UNITS {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    const payload = _commandPayload(text, "PORT");
+    const fields = split(&payload, ",");
+    if fields.length != 6 {
+        return Err(_portInvalid());
+    }
+    let bytes: u8[] = [];
+    let index = 0;
+    while index < 4 {
+        const octet = _parseOctet(trim(&fields[index]));
+        if octet < 0 {
+            return Err(_portInvalid());
+        }
+        bytes.push(u8(octet));
+        index += 1;
+    }
+    const high = _parseOctet(trim(&fields[4]));
+    const low = _parseOctet(trim(&fields[5]));
+    if high < 0 || low < 0 {
+        return Err(_portInvalid());
+    }
+    const port = high * 256 + low;
+    if port < 1 || port > 65535 {
+        return Err(_portInvalid());
+    }
+    return Ok(new FtpDataAddress {
+        host: _ipv4Text(&bytes), port: port, family: FtpDataFamily.IPv4
+    });
+}
+/// Build the six-field PORT argument for an IPv4 data address.
+export fn buildFtpPortArgument(address: &FtpDataAddress): Result<string, FtpError> {
+    if address.family != FtpDataFamily.IPv4 || address.port < 1 || address.port > 65535 {
+        return Err(_portInvalid());
+    }
+    const bytes = _ipv4(&address.host);
+    if bytes == null {
+        return Err(_portInvalid());
+    }
+    return Ok(_ipv4Comma(&bytes) + "," + (address.port / 256).toString() + "," + (address.port % 256).toString());
+}
+/// Parse an EPRT argument or full `EPRT ...` line. Address protocol 1 is IPv4
+/// and protocol 2 is IPv6; the delimiter is any single printable character.
+export fn parseFtpEprtArgument(text: &string): Result<FtpDataAddress, FtpError> {
+    if text.length > FTP_MAX_REPLY_LINE_UNITS {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    const payload = _commandPayload(text, "EPRT");
+    if payload.length < 5 {
+        return Err(_eprtInvalid());
+    }
+    const delimiter = slice(&payload, 0, 1);
+    const delimiterUnit = _unit(&payload, 0);
+    if delimiterUnit < 33 || delimiterUnit > 126 {
+        return Err(_eprtInvalid());
+    }
+    const fields = split(&payload, &delimiter);
+    if fields.length != 5 || fields[0].length != 0 || fields[4].length != 0 {
+        return Err(_eprtInvalid());
+    }
+    const protocol = &fields[1];
+    const host = &fields[2];
+    const port = _parsePortText(trim(&fields[3]));
+    if port < 0 {
+        return Err(_eprtInvalid());
+    }
+    if protocol == "1" {
+        const bytes = _ipv4(host);
+        if bytes == null {
+            return Err(_eprtInvalid());
+        }
+        return Ok(new FtpDataAddress {
+            host: _ipv4Text(&bytes), port: port, family: FtpDataFamily.IPv4
+        });
+    }
+    if protocol == "2" {
+        const bytes = _ipv6(host);
+        if bytes == null {
+            return Err(_eprtInvalid());
+        }
+        return Ok(new FtpDataAddress {
+            host: _ipv6Text(&bytes), port: port, family: FtpDataFamily.IPv6
+        });
+    }
+    return Err(_eprtInvalid());
+}
+/// Build an EPRT argument with the conventional `|` delimiter. IPv6 hosts are
+/// emitted without brackets.
+export fn buildFtpEprtArgument(address: &FtpDataAddress): Result<string, FtpError> {
+    if address.port < 1 || address.port > 65535 {
+        return Err(_eprtInvalid());
+    }
+    if address.family == FtpDataFamily.IPv4 {
+        const bytes = _ipv4(&address.host);
+        if bytes == null {
+            return Err(_eprtInvalid());
+        }
+        return Ok("|1|" + _ipv4Text(&bytes) + "|" + address.port.toString() + "|");
+    }
+    if address.family == FtpDataFamily.IPv6 {
+        const bytes = _ipv6(&address.host);
+        if bytes == null {
+            return Err(_eprtInvalid());
+        }
+        return Ok("|2|" + _ipv6Text(&bytes) + "|" + address.port.toString() + "|");
+    }
+    return Err(_eprtInvalid());
+}
+/// Policy that rejects private, loopback and reserved literal addresses.
+export fn ftpStrictPassivePolicy(): FtpPassivePolicy => new FtpPassivePolicy {
+    allowPrivate: false, allowLoopback: false
+};
+/// Policy that permits private and loopback literals; reserved addresses are
+/// still rejected.
+export fn ftpPermissivePassivePolicy(): FtpPassivePolicy => new FtpPassivePolicy {
+    allowPrivate: true, allowLoopback: true
+};
+fn _classify4(bytes: &u8[]): FtpDataAddressClass {
+    if bytes.length != 4 {
+        return FtpDataAddressClass.Reserved;
+    }
+    const a = int(bytes[0]);
+    const b = int(bytes[1]);
+    const c = int(bytes[2]);
+    if a == 127 {
+        return FtpDataAddressClass.Loopback;
+    }
+    if a == 10 {
+        return FtpDataAddressClass.Private;
+    }
+    if a == 172 && b >= 16 && b <= 31 {
+        return FtpDataAddressClass.Private;
+    }
+    if a == 192 && b == 168 {
+        return FtpDataAddressClass.Private;
+    }
+    if a == 100 && b >= 64 && b <= 127 {
+        return FtpDataAddressClass.Private;
+    }
+    if a == 0 {
+        return FtpDataAddressClass.Reserved;
+    }
+    if a == 169 && b == 254 {
+        return FtpDataAddressClass.Reserved;
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return FtpDataAddressClass.Reserved;
+    }
+    if a == 192 && b == 0 && (c == 0 || c == 2) {
+        return FtpDataAddressClass.Reserved;
+    }
+    if a == 198 && b == 51 && c == 100 {
+        return FtpDataAddressClass.Reserved;
+    }
+    if a == 203 && b == 0 && c == 113 {
+        return FtpDataAddressClass.Reserved;
+    }
+    if a >= 224 {
+        return FtpDataAddressClass.Reserved;
+    }
+    return FtpDataAddressClass.Public;
+}
+fn _allZero(bytes: &u8[], start: int, end: int): bool {
+    let index = start;
+    while index < end {
+        if bytes[index] != 0 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _classify6(bytes: &u8[]): FtpDataAddressClass {
+    if bytes.length != 16 {
+        return FtpDataAddressClass.Reserved;
+    }
+    if _allZero(bytes, 0, 16) {
+        return FtpDataAddressClass.Reserved;
+    }
+    if _allZero(bytes, 0, 15) && bytes[15] == 1 {
+        return FtpDataAddressClass.Loopback;
+    }
+    if (int(bytes[0]) & 254) == 252 {
+        return FtpDataAddressClass.Private;
+    }
+    if int(bytes[0]) == 254 && (int(bytes[1]) & 192) == 128 {
+        return FtpDataAddressClass.Reserved;
+    }
+    if int(bytes[0]) == 255 {
+        return FtpDataAddressClass.Reserved;
+    }
+    if _allZero(bytes, 0, 10) && bytes[10] == 255 && bytes[11] == 255 {
+        let embedded: u8[] = [bytes[12], bytes[13], bytes[14], bytes[15]];
+        return _classify4(&embedded);
+    }
+    if _allZero(bytes, 0, 12) {
+        let embedded: u8[] = [bytes[12], bytes[13], bytes[14], bytes[15]];
+        return _classify4(&embedded);
+    }
+    if int(bytes[0]) == 0x20 && int(bytes[1]) == 0x01 && int(bytes[2]) == 0x0d && int(bytes[3]) == 0xb8 {
+        return FtpDataAddressClass.Reserved;
+    }
+    return FtpDataAddressClass.Public;
+}
+/// Classify a canonical data address. Domain names are public because the
+/// transport resolves them; literal private, loopback and reserved ranges are
+/// classified from their bytes.
+export fn ftpDataAddressClass(address: &FtpDataAddress): FtpDataAddressClass {
+    const v4 = _ipv4(&address.host);
+    match v4 {
+        value: u8[] => {
+            return _classify4(&value);
+        }, null => {}
+    }
+    const v6 = _ipv6(&address.host);
+    match v6 {
+        value: u8[] => {
+            return _classify6(&value);
+        }, null => {}
+    }
+    return FtpDataAddressClass.Public;
+}
+/// Apply a passive policy to a canonical address. Reserved ranges never pass.
+export fn validateFtpDataAddress(address: &FtpDataAddress, policy: &FtpPassivePolicy): Result<null, FtpError> {
+    if address.port < 1 || address.port > 65535 {
+        return Err(_dataPortInvalid());
+    }
+    _canonicalHost(&address.host)?;
+    const scope = ftpDataAddressClass(address);
+    if scope == FtpDataAddressClass.Reserved {
+        return Err(_dataReserved());
+    }
+    if scope == FtpDataAddressClass.Private && !policy.allowPrivate {
+        return Err(_dataPrivate());
+    }
+    if scope == FtpDataAddressClass.Loopback && !policy.allowLoopback {
+        return Err(_dataLoopback());
+    }
+    return Ok(null);
+}
+/// Combine a parsed PASV or EPSV negotiation with the control peer host.
+/// PASV is IPv4-only; EPSV uses the control host and the caller-selected family.
+export fn ftpDataAddress(passive: &FtpPassiveReply, controlHost: &string, family: FtpDataFamily): Result<FtpDataAddress, FtpError> {
+    if passive.port < 1 || passive.port > 65535 {
+        return Err(_dataPortInvalid());
+    }
+    if passive.kind == FtpPassiveKind.Pasv {
+        if family != FtpDataFamily.IPv4 {
+            return Err(_dataAddressInvalid());
+        }
+        match clone(&passive.host) {
+            value: string => {
+                const host = _canonicalHost(&value)?;
+                return Ok(new FtpDataAddress {
+                    host: host, port: passive.port, family: FtpDataFamily.IPv4
+                });
+            }, null => {
+                return Err(_dataAddressInvalid());
+            },
+        }
+    }
+    const host = _canonicalHost(controlHost)?;
+    match _literalFamily(&host) {
+        value: FtpDataFamily => {
+            if value != family {
+                return Err(_dataAddressInvalid());
+            }
+        }, null => {}
+    }
+    return Ok(new FtpDataAddress {
+        host: host, port: passive.port, family: family
+    });
+}
+/// Parse the quoted pathname from a PWD response or its 257 payload. Doubled
+/// quotes represent one literal quote; every other control character fails.
+export fn parseFtpPwdPath(text: &string): Result<string, FtpError> {
+    if text.length > FTP_MAX_REPLY_LINE_UNITS {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    const payload = _stripCode(text, 257);
+    const open = indexOf(&payload, "\"", 0);
+    if open < 0 {
+        return Err(_pwdInvalid());
+    }
+    let builder = TextBuilder.make();
+    let index = open + 1;
+    let closed = false;
+    while index < payload.length {
+        const unit = _unit(&payload, index);
+        if unit == 34 {
+            if index + 1 < payload.length && _unit(&payload, index + 1) == 34 {
+                builder.appendUnit(u16(34));
+                index += 2;
+            } else {
+                closed = true;
+                index += 1;
+                break;
+            }
+        } else {
+            if unit < 32 || unit == 127 {
+                return Err(_pwdInvalid());
+            }
+            builder.appendUnit(u16(unit));
+            index += 1;
+        }
+        if builder.length() > FTP_MAX_PATH_UNITS {
+            return Err(_pathLimit());
+        }
+    }
+    if !closed {
+        return Err(_pwdInvalid());
+    }
+    if builder.length() > FTP_MAX_PATH_UNITS {
+        return Err(_pathLimit());
+    }
+    return Ok(builder.finish());
+}
+fn _parseUnsigned(text: &string, maxDigits: int, rule: &string, message: &string): Result<int, FtpError> {
+    if text.length < 1 || text.length > maxDigits {
+        return Err(_error(FtpErrorKind.InvalidResponse, rule, message));
+    }
+    let value = 0;
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if !_digit(unit) {
+            return Err(_error(FtpErrorKind.InvalidResponse, rule, message));
+        }
+        const digit = unit - 48;
+        if value > (2147483647 - digit) / 10 {
+            return Err(_limit(rule, "FTP numeric field exceeds the signed 32-bit range"));
+        }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    return Ok(value);
+}
+/// Parse the decimal file size from a SIZE response or its 213 payload.
+export fn parseFtpSizeText(text: &string): Result<int, FtpError> {
+    if text.length > FTP_MAX_REPLY_LINE_UNITS {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    const stripped = _stripCode(text, 213);
+    const payload = trim(&stripped);
+    return _parseUnsigned(&payload, 10, "net.ftp.size.malformed", "FTP SIZE reply is not a bounded non-negative decimal");
+}
+/// Parse a complete 213 SIZE reply.
+export fn parseFtpSizeReply(reply: &FtpReply): Result<int, FtpError> {
+    if reply.code != 213 {
+        return Err(_error(FtpErrorKind.ServerError, "net.ftp.size", "FTP server rejected SIZE"));
+    }
+    const line = _firstLine(reply)?;
+    return parseFtpSizeText(&line);
+}
+fn _digitsValue(text: &string, start: int, count: int): int {
+    let value = 0;
+    let index = start;
+    while index < start + count {
+        value = value * 10 + _unit(text, index) - 48;
+        index += 1;
+    }
+    return value;
+}
+fn _validMdtm(text: &string): bool {
+    if text.length < 14 {
+        return false;
+    }
+    let index = 0;
+    while index < 14 {
+        if !_digit(_unit(text, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    if text.length > 14 {
+        if text.length > 18 || _unit(text, 14) != 46 {
+            return false;
+        }
+        const fraction = text.length - 15;
+        if fraction < 1 || fraction > 3 {
+            return false;
+        }
+        index = 15;
+        while index < text.length {
+            if !_digit(_unit(text, index)) {
+                return false;
+            }
+            index += 1;
+        }
+    }
+    const month = _digitsValue(text, 4, 2);
+    const day = _digitsValue(text, 6, 2);
+    const hour = _digitsValue(text, 8, 2);
+    const minute = _digitsValue(text, 10, 2);
+    const second = _digitsValue(text, 12, 2);
+    return month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23 && minute <= 59 && second <= 60;
+}
+/// Parse a 14-digit MDTM timestamp, optionally with a 1-3 digit fraction,
+/// from a response or its 213 payload.
+export fn parseFtpModificationTimeText(text: &string): Result<string, FtpError> {
+    if text.length > FTP_MAX_REPLY_LINE_UNITS {
+        return Err(_limit("net.ftp.response.line", "FTP response line exceeds the 4096-unit limit"));
+    }
+    const stripped = _stripCode(text, 213);
+    const payload = trim(&stripped);
+    if !_validMdtm(&payload) {
+        return Err(_mdtmInvalid());
+    }
+    return Ok(payload);
+}
+/// Parse a complete 213 MDTM reply.
+export fn parseFtpModificationTimeReply(reply: &FtpReply): Result<string, FtpError> {
+    if reply.code != 213 {
+        return Err(_error(FtpErrorKind.ServerError, "net.ftp.mdtm", "FTP server rejected MDTM"));
+    }
+    const line = _firstLine(reply)?;
+    return parseFtpModificationTimeText(&line);
+}
+/// Parse feature lines from a 211 FEAT reply. The opening `Features:` line and
+/// the final `End` line are framing and are not returned as features.
+export fn parseFtpFeatures(reply: &FtpReply): Result<string[], FtpError> {
+    if reply.code != 211 {
+        return Err(_error(FtpErrorKind.ServerError, "net.ftp.feat", "FTP server rejected FEAT"));
+    }
+    if reply.kind == FtpReplyKind.SingleLine || reply.lines.length <= 2 {
+        return Ok([]);
+    }
+    let features: string[] = [];
+    let index = 1;
+    while index < reply.lines.length - 1 {
+        const line = trim(&reply.lines[index]);
+        if line.length > 0 {
+            if features.length >= FTP_MAX_FEATURES || line.length > FTP_MAX_FEATURE_UNITS {
+                return Err(_featLimit());
+            }
+            features.push(line);
+        }
+        index += 1;
+    }
+    return Ok(features);
+}
+/// Default client options: plain FTP is allowed, passive literals are strictly
+/// public and interior pathname spaces are accepted.
+export fn ftpDefaultClientOptions(controlHost: &string): FtpClientOptions => new FtpClientOptions {
+    controlHost: clone(controlHost), tlsPolicy: FtpTlsPolicy.AllowPlain, transportSecurity: FtpTransportSecurity.Plain, passive: ftpStrictPassivePolicy(), paths: FtpPathPolicy.AllowSpaces
+};
+/// TLS client options: the caller must pass a TLS control transport.
+export fn ftpSecureClientOptions(controlHost: &string): FtpClientOptions => new FtpClientOptions {
+    controlHost: clone(controlHost), tlsPolicy: FtpTlsPolicy.RequireTls, transportSecurity: FtpTransportSecurity.Tls, passive: ftpStrictPassivePolicy(), paths: FtpPathPolicy.AllowSpaces
+};
+export fn FtpSession.isAuthenticated(self: &Self): bool => self.phase == FtpPhase.Authenticated;
+export fn FtpSession.isSecure(self: &Self): bool => self.secure;
+fn _failureKind(reply: &FtpReply): FtpErrorKind {
+    if reply.code >= 400 && reply.code < 600 {
+        return FtpErrorKind.ServerError;
+    }
+    return FtpErrorKind.UnexpectedResponse;
+}
+fn _expect(reply: &FtpReply, code: int, kind: FtpErrorKind, rule: &string, message: &string): Result<null, FtpError> {
+    if reply.code == code {
+        return Ok(null);
+    }
+    return Err(_error(kind, rule, message));
+}
+fn _expectTwo(reply: &FtpReply, first: int, second: int, kind: FtpErrorKind, rule: &string, message: &string): Result<null, FtpError> {
+    if reply.code == first || reply.code == second {
+        return Ok(null);
+    }
+    return Err(_error(kind, rule, message));
+}
+fn _requirePhase(session: &FtpSession, phase: FtpPhase): Result<null, FtpError> {
+    if session.phase != phase {
+        return Err(_stateInvalid());
+    }
+    return Ok(null);
+}
+fn _requireAuthenticated(session: &FtpSession): Result<null, FtpError> {
+    if session.phase != FtpPhase.Authenticated {
+        return Err(_stateInvalid());
+    }
+    return Ok(null);
+}
+fn _requireOpen(session: &FtpSession): Result<null, FtpError> {
+    if session.phase == FtpPhase.Closed || session.phase == FtpPhase.Disconnected {
+        return Err(_stateInvalid());
+    }
+    return Ok(null);
+}
+fn _send<T: FtpControlTransport>(session: &FtpSession, transport: &mut T, command: &FtpCommand): Result<FtpReply, FtpError> {
+    const wire = serializeFtpCommandWithPolicy(command, session.pathPolicy)?;
+    transport.send(&wire)?;
+    return _readReply(transport);
+}
+/// Connect the caller-provided control transport and read the 220 greeting.
+/// A TLS-required policy rejects a plain transport before any I/O.
+export fn ftpConnect<T: FtpControlTransport>(transport: &mut T, options: &FtpClientOptions): Result<FtpSession, FtpError> {
+    if options.tlsPolicy == FtpTlsPolicy.RequireTls && options.transportSecurity != FtpTransportSecurity.Tls {
+        return Err(_tlsRequired());
+    }
+    const host = _canonicalHost(&options.controlHost)?;
+    transport.connect()?;
+    const reply = _readReply(transport)?;
+    _expect(&reply, 220, FtpErrorKind.UnexpectedResponse, "net.ftp.greeting", "FTP server did not send a 220 greeting")?;
+    return Ok(new FtpSession {
+        phase: FtpPhase.Connected, greeting: reply.text(), host: host, secure: options.transportSecurity == FtpTransportSecurity.Tls, tlsPolicy: options.tlsPolicy, passivePolicy: clone(&options.passive), pathPolicy: options.paths, system: null, pwd: null, features: []
+    });
+}
+/// Authenticate with USER/PASS and optional ACCT. A 230 reply to USER is
+/// accepted as an already-authenticated session. No credential is retained.
+export fn ftpLogin<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, user: &string, password: &string, account: &string | null): Result<null, FtpError> {
+    _requirePhase(session, FtpPhase.Connected)?;
+    let reply = _send(session, transport, ftpUserCommand(user))?;
+    let needPassword = false;
+    let needAccount = false;
+    if reply.code == 230 {
+        session.phase = FtpPhase.Authenticated;
+        return Ok(null);
+    } else if reply.code == 331 {
+        needPassword = true;
+    } else if reply.code == 332 {
+        needAccount = true;
+    } else {
+        return Err(_error(FtpErrorKind.AuthenticationFailure, "net.ftp.auth.user", "FTP server did not accept USER"));
+    }
+    if needPassword {
+        reply = _send(session, transport, ftpPassCommand(password))?;
+        if reply.code == 230 {
+            session.phase = FtpPhase.Authenticated;
+            return Ok(null);
+        } else if reply.code == 332 {
+            needAccount = true;
+        } else {
+            return Err(_error(FtpErrorKind.AuthenticationFailure, "net.ftp.auth.pass", "FTP server did not accept PASS"));
+        }
+    }
+    if needAccount {
+        match account {
+            value: string => {
+                const accountReply = _send(session, transport, ftpAcctCommand(&value))?;
+                if accountReply.code == 230 || accountReply.code == 202 {
+                    session.phase = FtpPhase.Authenticated;
+                    return Ok(null);
+                }
+                return Err(_authAccount());
+            }, null => {
+                return Err(_authAccount());
+            },
+        }
+    }
+    return Err(_authState());
+}
+/// Send SYST and return the server's system description.
+export fn ftpSyst<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T): Result<string, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpSystCommand())?;
+    _expect(&reply, 215, _failureKind(&reply), "net.ftp.syst", "FTP server rejected SYST")?;
+    const text = reply.text();
+    session.system = clone(&text);
+    return Ok(text);
+}
+/// Send PWD, parse the quoted pathname and cache it in the session.
+export fn ftpPwd<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T): Result<string, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpPwdCommand())?;
+    _expect(&reply, 257, _failureKind(&reply), "net.ftp.pwd", "FTP server rejected PWD")?;
+    const line = _firstLine(&reply)?;
+    const path = parseFtpPwdPath(&line)?;
+    session.pwd = clone(&path);
+    return Ok(path);
+}
+/// Change the working directory.
+export fn ftpCwd<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, path: &string): Result<null, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpCwdCommand(path))?;
+    _expect(&reply, 250, _failureKind(&reply), "net.ftp.cwd", "FTP server rejected CWD")?;
+    return Ok(null);
+}
+/// Select the transfer representation (TYPE).
+export fn ftpType<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, kind: FtpTypeKind): Result<null, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpTypeCommand(kind))?;
+    _expect(&reply, 200, _failureKind(&reply), "net.ftp.type", "FTP server rejected TYPE")?;
+    return Ok(null);
+}
+/// Delete a remote file.
+export fn ftpDelete<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, path: &string): Result<null, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpDeleCommand(path))?;
+    _expect(&reply, 250, _failureKind(&reply), "net.ftp.dele", "FTP server rejected DELE")?;
+    return Ok(null);
+}
+/// Rename a remote file with RNFR followed by RNTO.
+export fn ftpRename<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, from: &string, to: &string): Result<null, FtpError> {
+    _requireAuthenticated(session)?;
+    const fromReply = _send(session, transport, ftpRnfrCommand(from))?;
+    _expect(&fromReply, 350, _failureKind(&fromReply), "net.ftp.rename.from", "FTP server rejected RNFR")?;
+    const toReply = _send(session, transport, ftpRntoCommand(to))?;
+    _expect(&toReply, 250, _failureKind(&toReply), "net.ftp.rename.to", "FTP server rejected RNTO")?;
+    return Ok(null);
+}
+/// Create a remote directory.
+export fn ftpMakeDirectory<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, path: &string): Result<null, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpMkdCommand(path))?;
+    _expectTwo(&reply, 257, 250, _failureKind(&reply), "net.ftp.mkd", "FTP server rejected MKD")?;
+    return Ok(null);
+}
+/// Remove a remote directory.
+export fn ftpRemoveDirectory<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, path: &string): Result<null, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpRmdCommand(path))?;
+    _expect(&reply, 250, _failureKind(&reply), "net.ftp.rmd", "FTP server rejected RMD")?;
+    return Ok(null);
+}
+/// Query a remote file size.
+export fn ftpSize<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, path: &string): Result<int, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpSizeCommand(path))?;
+    return parseFtpSizeReply(&reply);
+}
+/// Query a remote modification time in `YYYYMMDDHHMMSS[.fraction]` form.
+export fn ftpModificationTime<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, path: &string): Result<string, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpMdtmCommand(path))?;
+    return parseFtpModificationTimeReply(&reply);
+}
+/// Discover server features and cache them in the session.
+export fn ftpFeatures<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T): Result<string[], FtpError> {
+    _requireOpen(session)?;
+    const reply = _send(session, transport, ftpFeatCommand())?;
+    const features = parseFtpFeatures(&reply)?;
+    session.features = clone(&features);
+    return Ok(features);
+}
+/// Send an active-mode PORT command.
+export fn ftpUsePort<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, address: &FtpDataAddress): Result<null, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpPortCommand(address))?;
+    _expect(&reply, 200, _failureKind(&reply), "net.ftp.port", "FTP server rejected PORT")?;
+    return Ok(null);
+}
+/// Send an active-mode EPRT command.
+export fn ftpUseEprt<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T, address: &FtpDataAddress): Result<null, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _send(session, transport, ftpEprtCommand(address))?;
+    _expect(&reply, 200, _failureKind(&reply), "net.ftp.eprt", "FTP server rejected EPRT")?;
+    return Ok(null);
+}
+/// Negotiate and connect a passive data channel. PASV is IPv4-only; EPSV uses
+/// the control session host and the caller-selected address family.
+export fn ftpOpenPassiveData<T: FtpControlTransport, D: FtpDataTransport>(session: &mut FtpSession, control: &mut T, data: &mut D, mode: FtpPassiveMode, family: FtpDataFamily): Result<FtpDataChannel, FtpError> {
+    _requireAuthenticated(session)?;
+    if mode == FtpPassiveMode.Pasv && family != FtpDataFamily.IPv4 {
+        return Err(_dataAddressInvalid());
+    }
+    let passive = new FtpPassiveReply {
+        kind: FtpPassiveKind.Pasv, host: null, port: 1
+    };
+    if mode == FtpPassiveMode.Pasv {
+        const reply = _send(session, control, ftpPasvCommand())?;
+        _expect(&reply, 227, _failureKind(&reply), "net.ftp.pasv", "FTP server rejected PASV")?;
+        const line = _firstLine(&reply)?;
+        passive = parseFtpPasvReply(&line)?;
+    } else {
+        const reply = _send(session, control, ftpEpsvCommand())?;
+        _expect(&reply, 229, _failureKind(&reply), "net.ftp.epsv", "FTP server rejected EPSV")?;
+        const line = _firstLine(&reply)?;
+        passive = parseFtpEpsvReply(&line)?;
+    }
+    const address = ftpDataAddress(&passive, &session.host, family)?;
+    validateFtpDataAddress(&address, &session.passivePolicy)?;
+    data.connect(&address.host, address.port)?;
+    return Ok(new FtpDataChannel {
+        mode: mode, address: address
+    });
+}
+/// Open a passive data channel, send RETR/STOR/APPE/LIST/NLST and wait for the
+/// 125/150 preliminary reply. The caller transfers bytes on its data transport,
+/// closes it, then calls `ftpFinishTransfer` for the 226/250 completion.
+export fn ftpBeginTransfer<T: FtpControlTransport, D: FtpDataTransport>(session: &mut FtpSession, control: &mut T, data: &mut D, kind: FtpTransferKind, path: &string, mode: FtpPassiveMode, family: FtpDataFamily): Result<FtpTransfer, FtpError> {
+    _requireAuthenticated(session)?;
+    const command = match kind {
+        FtpTransferKind.Retrieve => ftpRetrCommand(path), FtpTransferKind.Store => ftpStorCommand(path), FtpTransferKind.Append => ftpAppeCommand(path), FtpTransferKind.List => ftpListCommand(path), FtpTransferKind.NameList => ftpNlstCommand(path)
+    };
+    const channel = ftpOpenPassiveData(session, control, data, mode, family)?;
+    const reply = _send(session, control, &command)?;
+    _expectTwo(&reply, 125, 150, _failureKind(&reply), "net.ftp.transfer.preliminary", "FTP server did not start the data transfer")?;
+    return Ok(new FtpTransfer {
+        kind: kind, channel: channel, preliminaryCode: reply.code, preliminaryText: reply.text()
+    });
+}
+/// Read the transfer completion reply after the caller has transferred and
+/// closed its data channel. 226 is the normal reply; 250 is accepted for
+/// servers that reuse a file-status completion.
+export fn ftpFinishTransfer<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T): Result<FtpReply, FtpError> {
+    _requireAuthenticated(session)?;
+    const reply = _readReply(transport)?;
+    _expectTwo(&reply, 226, 250, _failureKind(&reply), "net.ftp.transfer.completion", "FTP server did not complete the data transfer")?;
+    return Ok(reply);
+}
+/// Send NOOP.
+export fn ftpNoop<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T): Result<null, FtpError> {
+    _requireOpen(session)?;
+    const reply = _send(session, transport, ftpNoopCommand())?;
+    _expect(&reply, 200, _failureKind(&reply), "net.ftp.noop", "FTP server rejected NOOP")?;
+    return Ok(null);
+}
+/// Send QUIT and close the session.
+export fn ftpQuit<T: FtpControlTransport>(session: &mut FtpSession, transport: &mut T): Result<null, FtpError> {
+    _requireOpen(session)?;
+    const reply = _send(session, transport, ftpQuitCommand())?;
+    _expect(&reply, 221, _failureKind(&reply), "net.ftp.quit", "FTP server rejected QUIT")?;
+    session.phase = FtpPhase.Closed;
+    return Ok(null);
+}

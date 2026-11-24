@@ -962,6 +962,14 @@ void *vr_box_clone_in(const void *data, const VType *type, void *context) {
     if (!data) { return (void *)0; }
     void *copy = vr_box_new(type); type->clone(context, data, copy); return copy;
 }
+void *vr_box_clone_self_in(const void *data, void *context) {
+    if (!data) { return (void *)0; }
+    VBox *box = (VBox *)((u8 *)data - __builtin_offsetof(VBox, data));
+    void *copy = vr_box_new(box->type); box->type->clone(copy, data, context); return copy;
+}
+void *vr_box_clone_self(const void *data) {
+    void *context[3] = {0, 0, 0}; return vr_box_clone_self_in(data, context);
+}
 void vr_box_drop_in(void *data, void *context) {
     if (!data) { return; }
     VBox *box = (VBox *)((u8 *)data - __builtin_offsetof(VBox, data));

@@ -1,0 +1,394 @@
+// Bounded LRU/TTL cache built on the injected key/value store.
+//
+// A `Cache` owns an explicit capacity and recency index over a `KvStore`. It
+// never starts a background thread, never schedules a timer and never reads
+// the process clock: every operation takes the caller's nanosecond time. TTL
+// deadlines are enforced by the underlying `KvStore`, so an entry disappears
+// on the first read or list after its deadline exactly as it does in the
+// backend.
+//
+// The recency index is bounded by `CachePolicy.capacity`. A new key at
+// capacity either evicts the least-recently-used tracked key (`Lru`) or fails
+// with `Full` (`Reject`). Ties are broken by ascending UTF-8 key bytes, so
+// eviction is deterministic. A hit refreshes recency when `touchOnGet` is set.
+// An `Lru` eviction happens before the new write; if the backing store then
+// rejects the write, the eviction is not rolled back.
+// Writes, deletes, evictions and observed expirations are counted in
+// `CacheStats`; reading stats does not mutate the cache.
+//
+// The cache tracks only keys written through its own `put`. Entries written
+// directly to the shared `KvStore` are outside the recency index and may be
+// overwritten or left behind by `clear`. Give a cache its own store when that
+// distinction matters.
+//
+// Error text contains only stable `cache.*` rules and fixed descriptions. The
+// backend's typed kind and normalized `kv.*` rule are reported separately;
+// keys, values and backend messages are never included. `close` invalidates
+// this cache object without closing the shared store.
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    Map
+}
+from "std/maps";
+import {
+    KvDeleteOptions, KvEntry, KvError, KvErrorKind, KvPutOptions, KvStore, compareKvKeys, validateKvKey, validateKvValue
+}
+from "std/storage/kv";
+
+/// Maximum cache capacity in entries.
+export const CACHE_MAX_ENTRIES: int = 65536;
+/// Default capacity for a new cache.
+export const CACHE_DEFAULT_ENTRIES: int = 256;
+const _U64_MAX: u64 = 18446744073709551615;
+export enum CacheEvictionPolicy {
+    Lru, Reject,
+}
+export enum CacheErrorKind {
+    InvalidPolicy, InvalidOptions, Full, Closed, BackendFailure,
+}
+
+/// A typed cache failure. `backendKind` and `backendRule` describe a normalized
+/// key/value failure; no field can contain a key or value.
+export struct CacheError {
+    kind: CacheErrorKind;
+    rule: string;
+    message: string;
+    backendKind: KvErrorKind = KvErrorKind.BackendFailure;
+    backendRule: string = "";
+}
+fn _error(kind: CacheErrorKind, rule: &string, message: &string): CacheError => new CacheError {
+    kind: kind, rule: rule, message: message
+};
+fn _policy(rule: &string): CacheError => _error(CacheErrorKind.InvalidPolicy, rule, "cache policy is outside the accepted range");
+fn _options(rule: &string): CacheError => _error(CacheErrorKind.InvalidOptions, rule, "cache operation options are outside the accepted range");
+fn _closed(): CacheError => _error(CacheErrorKind.Closed, "cache.closed", "cache is closed");
+fn _full(): CacheError => _error(CacheErrorKind.Full, "cache.capacity", "cache is at its capacity and eviction is disabled");
+fn _fromKv(error: &KvError): CacheError => new CacheError {
+    kind: CacheErrorKind.BackendFailure, rule: "cache.backend", message: "cache backend rejected the operation", backendKind: error.kind, backendRule: clone(&error.rule)
+};
+export struct CachePolicy {
+    capacity: int = CACHE_DEFAULT_ENTRIES;
+    eviction: CacheEvictionPolicy = CacheEvictionPolicy.Lru;
+    touchOnGet: bool = true;
+}
+export fn defaultCachePolicy(): CachePolicy => new CachePolicy {
+    capacity: CACHE_DEFAULT_ENTRIES, eviction: CacheEvictionPolicy.Lru, touchOnGet: true
+};
+export struct CachePutOptions {
+    ttlNanos: i64 = - 1;
+}
+export struct CacheStats {
+    hits: int;
+    misses: int;
+    puts: int;
+    deletes: int;
+    evictions: int;
+    expirations: int;
+    rejections: int;
+    entries: int;
+}
+struct _CacheState {
+    lastUsed: Map<string, u64>;
+    tick: u64;
+    hits: int;
+    misses: int;
+    puts: int;
+    deletes: int;
+    evictions: int;
+    expirations: int;
+    rejections: int;
+    closed: bool;
+}
+export struct Cache {
+    store: KvStore;
+    policy: CachePolicy;
+    private _state: Shared<_CacheState>;
+}
+
+/// Creates a cache over an existing store. The policy is validated once and
+/// remains immutable. Capacity may not exceed the store's entry bound, because
+/// the store would otherwise reject a put before the cache could evict.
+export fn newCache(store: &KvStore, policy: &CachePolicy): Result<Cache, CacheError> {
+    if policy.capacity < 1 || policy.capacity > CACHE_MAX_ENTRIES {
+        return Err(_policy("cache.policy.capacity"));
+    }
+    const bounds = store.bounds();
+    if policy.capacity > bounds.maxEntries {
+        return Err(_policy("cache.policy.store-capacity"));
+    }
+    return Ok(new Cache {
+        store: clone(store), policy: clone(policy), _state: share(new _CacheState {
+            lastUsed: Map<string, u64>.make(), tick: u64(0), hits: 0, misses: 0, puts: 0, deletes: 0, evictions: 0, expirations: 0, rejections: 0, closed: false
+        })
+    });
+}
+
+/// Returns a copy of the immutable policy.
+export fn Cache.settings(self: &Self): CachePolicy => clone(self.policy);
+fn _nextTick(state: &mut _CacheState): Result<u64, CacheError> {
+    if state.tick == _U64_MAX {
+        return Err(_policy("cache.tick.overflow"));
+    }
+    state.tick += u64(1);
+    return Ok(state.tick);
+}
+fn _touch(self: &Cache, key: &string): Result<null, CacheError> {
+    return write(self._state, (state): Result<null, CacheError> => {
+        const tick = _nextTick(state)?; state.lastUsed.set(clone(key), tick); return Ok(null);
+    });
+}
+fn _forget(self: &Cache, key: &string) {
+    write(self._state, (state) => {
+        state.lastUsed.delete(key);
+    });
+}
+fn _expire(self: &Cache, key: &string) {
+    write(self._state, (state) => {
+        if state.lastUsed.has(key) {
+            state.lastUsed.delete(key); state.expirations += 1;
+        }
+    });
+}
+fn _miss(self: &Cache) {
+    write(self._state, (state) => {
+        state.misses += 1;
+    });
+}
+fn _hit(self: &Cache) {
+    write(self._state, (state) => {
+        state.hits += 1;
+    });
+}
+fn _putCount(self: &Cache) {
+    write(self._state, (state) => {
+        state.puts += 1;
+    });
+}
+fn _deleteCount(self: &Cache) {
+    write(self._state, (state) => {
+        state.deletes += 1;
+    });
+}
+fn _evictionCount(self: &Cache) {
+    write(self._state, (state) => {
+        state.evictions += 1;
+    });
+}
+fn _rejectionCount(self: &Cache) {
+    write(self._state, (state) => {
+        state.rejections += 1;
+    });
+}
+fn _effectiveTtl(self: &Cache, options: &CachePutOptions): Result<i64, CacheError> {
+    const policy = self.store.ttlPolicy();
+    let ttl = options.ttlNanos;
+    if ttl == - 1 {
+        ttl = policy.defaultTtlNanos;
+    }
+    if ttl < 0 {
+        return Err(_options("cache.ttl.range"));
+    }
+    if ttl == 0 {
+        if !policy.allowNoExpiry {
+            return Err(_options("cache.ttl.no-expiry"));
+        }
+        return Ok(i64(0));
+    }
+    if ttl > policy.maxTtlNanos {
+        return Err(_options("cache.ttl.max"));
+    }
+    return Ok(ttl);
+}
+fn _victim(self: &Cache): string | null {
+    return read(self._state, (state): string | null => {
+        const keys = state.lastUsed.keys(); if keys.length == 0 {
+            return null;
+        }
+        let victim = ""; let best = _U64_MAX; let index = 0; while index < keys.length {
+            const key = &keys[index]; const tick = match state.lastUsed.get(key) {
+                value: u64 => {
+                    value
+                }, null => {
+                    index += 1; continue;
+                },
+            }; if tick < best || (tick == best && (victim.length == 0 || compareKvKeys(key, &victim) < 0)) {
+                best = tick; victim = clone(key);
+            }
+            index += 1;
+        }
+        if victim.length == 0 {
+            return null;
+        }
+        return victim;
+    });
+}
+fn _evictOne(self: &Cache, nowNanos: i64): Result<null, CacheError> {
+    const choice = _victim(self);
+    const victim = match choice {
+        value: string => {
+            value
+        }, null => {
+            return Ok(null);
+        },
+    };
+    const result = self.store.delete(&victim, new KvDeleteOptions {}, nowNanos);
+    match result {
+        Ok(_) => {}, Err(error) => {
+            return Err(_fromKv(&error));
+        },
+    }
+    _forget(self, &victim);
+    _evictionCount(self);
+    return Ok(null);
+}
+
+/// Reads a value. A hit refreshes LRU recency when the policy enables it. A
+/// miss that was tracked is counted as an observed expiration.
+export fn Cache.get(self: &Self, key: &string, nowNanos: i64): Result<u8[] | null, CacheError> {
+    const closed = read(self._state, (state) => state.closed);
+    if closed {
+        return Err(_closed());
+    }
+    const result = self.store.get(key, nowNanos);
+    const entry = match result {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(_fromKv(&error));
+        },
+    };
+    match &entry {
+        value: KvEntry => {
+            _hit(self);
+            if self.policy.touchOnGet {
+                _touch(self, key);
+            }
+            return Ok(clone(&value.value));
+        }, null => {
+            const tracked = read(self._state, (state) => state.lastUsed.has(key));
+            if tracked {
+                _expire(self, key);
+            } else {
+                _miss(self);
+            }
+            return Ok(null);
+        },
+    }
+}
+
+/// Writes a value through the store. A new key at capacity is rejected or
+/// evicts the least-recently-used tracked key before the write.
+export fn Cache.put(self: &Self, key: &string, value: &u8[], options: &CachePutOptions, nowNanos: i64): Result<null, CacheError> {
+    const closed = read(self._state, (state) => state.closed);
+    if closed {
+        return Err(_closed());
+    }
+    const bounds = self.store.bounds();
+    match validateKvKey(&bounds, key) {
+        Ok(_) => {}, Err(error) => {
+            return Err(_fromKv(&error));
+        },
+    }
+    match validateKvValue(&bounds, value) {
+        Ok(_) => {}, Err(error) => {
+            return Err(_fromKv(&error));
+        },
+    }
+    const ttl = _effectiveTtl(self, options)?;
+    const tracked = read(self._state, (state) => state.lastUsed.has(key));
+    if !tracked {
+        const size = read(self._state, (state) => state.lastUsed.size());
+        if size >= self.policy.capacity {
+            if self.policy.eviction == CacheEvictionPolicy.Reject {
+                _rejectionCount(self);
+                return Err(_full());
+            }
+            _evictOne(self, nowNanos)?;
+        }
+    }
+    const result = self.store.put(key, value, new KvPutOptions {
+        ttlNanos: ttl, expectedRevision: i64(- 1)
+    }, nowNanos);
+    match result {
+        Ok(_) => {}, Err(error) => {
+            return Err(_fromKv(&error));
+        },
+    }
+    _touch(self, key)?;
+    _putCount(self);
+    return Ok(null);
+}
+
+/// Deletes a tracked or untracked key through the store.
+export fn Cache.delete(self: &Self, key: &string, nowNanos: i64): Result<bool, CacheError> {
+    const closed = read(self._state, (state) => state.closed);
+    if closed {
+        return Err(_closed());
+    }
+    const result = self.store.delete(key, new KvDeleteOptions {}, nowNanos);
+    const deleted = match result {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(_fromKv(&error));
+        },
+    };
+    if deleted {
+        _forget(self, key);
+        _deleteCount(self);
+    }
+    return Ok(deleted);
+}
+
+/// Deletes every key tracked by this cache. The shared store remains open.
+export fn Cache.clear(self: &Self, nowNanos: i64): Result<int, CacheError> {
+    const closed = read(self._state, (state) => state.closed);
+    if closed {
+        return Err(_closed());
+    }
+    const keys = read(self._state, (state) => state.lastUsed.keys());
+    let removed = 0;
+    let index = 0;
+    while index < keys.length {
+        const result = self.store.delete(&keys[index], new KvDeleteOptions {}, nowNanos);
+        match result {
+            Ok(deleted) => {
+                if deleted {
+                    removed += 1;
+                }
+            }, Err(error) => {
+                return Err(_fromKv(&error));
+            },
+        }
+        index += 1;
+    }
+    write(self._state, (state) => {
+        state.lastUsed.clear();
+    });
+    if removed > 0 {
+        write(self._state, (state) => {
+            state.deletes += removed;
+        });
+    }
+    return Ok(removed);
+}
+
+/// Returns a snapshot of counters and the current tracked entry count.
+export fn Cache.stats(self: &Self): CacheStats {
+    return read(self._state, (state): CacheStats => new CacheStats {
+        hits: state.hits, misses: state.misses, puts: state.puts, deletes: state.deletes, evictions: state.evictions, expirations: state.expirations, rejections: state.rejections, entries: state.lastUsed.size()
+    });
+}
+
+/// Invalidates this cache object without closing the shared store.
+export fn Cache.close(self: &Self) {
+    write(self._state, (state) => {
+        if state.closed {
+            return;
+        }
+        state.closed = true; state.lastUsed.clear();
+    });
+}

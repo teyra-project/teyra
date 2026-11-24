@@ -1,0 +1,774 @@
+// Bounded key/value storage interface with compare-and-swap and TTL policy.
+//
+// A `KvStore` is a validated front end over an injected `KvBackend`. The store
+// owns key, value, list and TTL bounds; the backend owns the actual records.
+// Backends are ordinary values made of function fields, so tests and
+// applications can inject an in-memory map, a database adapter or a remote
+// client without this module opening a socket or spawning a thread.
+//
+// Time is never read from the process clock. Every operation that observes
+// expiry takes a caller-supplied `nowNanos` count of nanoseconds. A TTL of zero
+// means no expiry; a positive TTL is added to the caller time and stored as an
+// absolute deadline. Expired records are never returned, and the in-memory
+// backend prunes them lazily on writes and list operations.
+//
+// Revisions start at one and increase on every successful write. `put` and
+// `delete` accept `expectedRevision`: -1 ignores the current revision, 0
+// requires the key to be absent, and a positive value requires an exact match.
+// `compareAndSwap` is the explicit form that never accepts -1. Revisions make
+// lost updates and stale deletes observable without a background process.
+//
+// Keys are well-formed UTF-8 without control characters and at most 1024 bytes
+// by default. Values are byte arrays bounded to 1 MiB by default. Entries are
+// bounded to 65536 and one list page to 1024. Error text contains only stable
+// `kv.*` rule identifiers and fixed descriptions: keys, values, prefixes and
+// backend messages are never included.
+//
+// The deterministic `memoryKvBackend` sorts list keys by their UTF-8 bytes, so
+// pagination does not depend on `Map` insertion order, process state or the
+// host locale. It performs no persistence. `close` is explicit and idempotent;
+// it clears records and makes later operations fail with `Closed`.
+import {
+    codeUnitAt, startsWith, utf8
+}
+from "std/text";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    sortBy
+}
+from "std/collections";
+import {
+    Map
+}
+from "std/maps";
+
+/// Maximum key size in UTF-8 bytes.
+export const KV_MAX_KEY_BYTES: int = 1024;
+/// Maximum value size in bytes.
+export const KV_MAX_VALUE_BYTES: int = 1048576;
+/// Maximum live entries in one store.
+export const KV_MAX_ENTRIES: int = 65536;
+/// Maximum entries returned by one list page.
+export const KV_MAX_LIST_ENTRIES: int = 1024;
+/// Default list page size when the caller asks for zero.
+export const KV_DEFAULT_LIST_ENTRIES: int = 128;
+/// Maximum TTL accepted by the default policy in nanoseconds (365 days).
+export const KV_MAX_TTL_NANOS: i64 = 31536000000000000;
+const _I64_MAX: i64 = 9223372036854775807;
+export enum KvErrorKind {
+    InvalidKey, InvalidValue, InvalidLimits, InvalidPolicy, InvalidOptions, LimitExceeded, NotFound, RevisionConflict, Closed, BackendFailure, Unsupported,
+}
+
+/// A typed key/value failure. No field can contain a key, value, prefix or
+/// backend message.
+export struct KvError {
+    kind: KvErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: KvErrorKind, rule: &string, message: &string): KvError => new KvError {
+    kind: kind, rule: rule, message: message
+};
+fn _invalidKey(rule: &string): KvError => _error(KvErrorKind.InvalidKey, rule, "key is not valid for this store");
+fn _invalidValue(rule: &string): KvError => _error(KvErrorKind.InvalidValue, rule, "value is not valid for this store");
+fn _invalidLimits(rule: &string): KvError => _error(KvErrorKind.InvalidLimits, rule, "key/value limits are outside the accepted range");
+fn _invalidPolicy(rule: &string): KvError => _error(KvErrorKind.InvalidPolicy, rule, "TTL policy is outside the accepted range");
+fn _invalidOptions(rule: &string): KvError => _error(KvErrorKind.InvalidOptions, rule, "operation options are outside the accepted range");
+fn _limit(rule: &string): KvError => _error(KvErrorKind.LimitExceeded, rule, "operation exceeds a configured key/value limit");
+fn _backend(rule: &string): KvError => _error(KvErrorKind.BackendFailure, rule, "key/value backend rejected the operation");
+fn _normalizeBackend(error: &KvError): KvError {
+    if error.kind == KvErrorKind.RevisionConflict {
+        return _conflict();
+    }
+    if error.kind == KvErrorKind.NotFound {
+        return _missing();
+    }
+    if error.kind == KvErrorKind.Closed {
+        return _closed();
+    }
+    if error.kind == KvErrorKind.LimitExceeded {
+        if error.rule == "kv.entries.max" {
+            return _limit("kv.entries.max");
+        }
+        return _limit("kv.backend.limit");
+    }
+    if error.kind == KvErrorKind.InvalidOptions {
+        return _invalidOptions("kv.backend.options");
+    }
+    if error.kind == KvErrorKind.InvalidKey {
+        return _invalidKey("kv.backend.key");
+    }
+    if error.kind == KvErrorKind.InvalidValue {
+        return _invalidValue("kv.backend.value");
+    }
+    return _backend("kv.backend.failure");
+}
+fn _conflict(): KvError => _error(KvErrorKind.RevisionConflict, "kv.revision.conflict", "entry revision does not match the expected revision");
+fn _missing(): KvError => _error(KvErrorKind.NotFound, "kv.revision.missing", "entry is absent while an exact revision was required");
+fn _closed(): KvError => _error(KvErrorKind.Closed, "kv.closed", "key/value store is closed");
+
+/// Immutable bounds for one store and its backend.
+export struct KvLimits {
+    maxKeyBytes: int = KV_MAX_KEY_BYTES;
+    maxValueBytes: int = KV_MAX_VALUE_BYTES;
+    maxEntries: int = KV_MAX_ENTRIES;
+    maxListEntries: int = KV_MAX_LIST_ENTRIES;
+}
+
+/// A validated default limits value.
+export fn defaultKvLimits(): KvLimits => new KvLimits {
+    maxKeyBytes: KV_MAX_KEY_BYTES, maxValueBytes: KV_MAX_VALUE_BYTES, maxEntries: KV_MAX_ENTRIES, maxListEntries: KV_MAX_LIST_ENTRIES
+};
+export fn validateKvLimits(limits: &KvLimits): Result<null, KvError> {
+    if limits.maxKeyBytes < 1 || limits.maxKeyBytes > KV_MAX_KEY_BYTES {
+        return Err(_invalidLimits("kv.limits.key"));
+    }
+    if limits.maxValueBytes < 0 || limits.maxValueBytes > KV_MAX_VALUE_BYTES {
+        return Err(_invalidLimits("kv.limits.value"));
+    }
+    if limits.maxEntries < 1 || limits.maxEntries > KV_MAX_ENTRIES {
+        return Err(_invalidLimits("kv.limits.entries"));
+    }
+    if limits.maxListEntries < 1 || limits.maxListEntries > KV_MAX_LIST_ENTRIES {
+        return Err(_invalidLimits("kv.limits.list"));
+    }
+    return Ok(null);
+}
+
+/// TTL rules applied by `KvStore.put`. `maxTtlNanos` is inclusive and may be
+/// zero, which permits only non-expiring entries.
+export struct KvPolicy {
+    defaultTtlNanos: i64 = 0;
+    maxTtlNanos: i64 = KV_MAX_TTL_NANOS;
+    allowNoExpiry: bool = true;
+}
+
+/// A validated default policy: no default TTL, one-year maximum, no-expiry on.
+export fn defaultKvPolicy(): KvPolicy => new KvPolicy {
+    defaultTtlNanos: 0, maxTtlNanos: KV_MAX_TTL_NANOS, allowNoExpiry: true
+};
+export fn validateKvPolicy(policy: &KvPolicy): Result<null, KvError> {
+    if policy.defaultTtlNanos < 0 {
+        return Err(_invalidPolicy("kv.policy.default"));
+    }
+    if policy.maxTtlNanos < 0 || policy.maxTtlNanos > KV_MAX_TTL_NANOS {
+        return Err(_invalidPolicy("kv.policy.max"));
+    }
+    if policy.defaultTtlNanos > policy.maxTtlNanos {
+        return Err(_invalidPolicy("kv.policy.default"));
+    }
+    if policy.defaultTtlNanos == 0 && !policy.allowNoExpiry {
+        return Err(_invalidPolicy("kv.policy.no-expiry"));
+    }
+    if policy.maxTtlNanos == 0 && !policy.allowNoExpiry {
+        return Err(_invalidPolicy("kv.policy.no-expiry"));
+    }
+    return Ok(null);
+}
+
+/// A stored value with its current revision and absolute expiry.
+export struct KvEntry {
+    key: string;
+    value: u8[];
+    revision: i64;
+    expiresAtNanos: i64;
+}
+
+/// True when the caller time has reached the entry's absolute deadline.
+export fn KvEntry.isExpired(self: &Self, nowNanos: i64): bool => self.expiresAtNanos != 0 && nowNanos >= self.expiresAtNanos;
+
+/// Per-write options. -1 for `ttlNanos` selects the policy default; -1 for
+/// `expectedRevision` writes unconditionally.
+export struct KvPutOptions {
+    ttlNanos: i64 = - 1;
+    expectedRevision: i64 = - 1;
+}
+export struct KvDeleteOptions {
+    expectedRevision: i64 = - 1;
+}
+export struct KvListOptions {
+    prefix: string = "";
+    startAfter: string = "";
+    limit: int = 0;
+}
+export struct KvListPage {
+    entries: KvEntry[] = [];
+    nextStartAfter: string = "";
+    truncated: bool = false;
+}
+
+/// Atomic backend write request. `expectedRevision` uses the same -1/0/positive
+/// convention as `KvPutOptions`.
+export struct KvBackendPut {
+    expectedRevision: i64;
+    expiresAtNanos: i64;
+    value: u8[];
+}
+
+/// Injected key/value backend.
+///
+/// `get` returns null for an absent or expired key. `put` and `delete` must
+/// check `expectedRevision` atomically with the write. `list` returns live
+/// entries sorted by ascending UTF-8 key bytes, honours `prefix`, `startAfter`
+/// and `limit`, and sets `nextStartAfter` only when `truncated` is true. A
+/// backend may prune expired records on any operation. `close` is optional and
+/// idempotent.
+export struct KvBackend {
+    get: fn(&string, i64): Result<KvEntry | null, KvError>;
+    put: fn(&string, &KvBackendPut, i64): Result<KvEntry, KvError>;
+    delete: fn(&string, i64, i64): Result<bool, KvError>;
+    list: fn(&KvListOptions, i64): Result<KvListPage, KvError>;
+    close: fn(): void = _noop;
+}
+fn _noop() {}
+fn _unit(text: &string, index: int): int {
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        },
+    }
+}
+fn _control(unit: int): bool => unit < 32 || unit == 127;
+fn _validKeyText(key: &string, maxBytes: int): bool {
+    if key.length < 1 || key.length > maxBytes {
+        return false;
+    }
+    let index = 0;
+    while index < key.length {
+        if _control(_unit(key, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    const bytes = match utf8(key) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return false;
+        },
+    };
+    return bytes.length <= maxBytes;
+}
+fn _validPrefixText(prefix: &string, maxBytes: int): bool {
+    if prefix.length == 0 {
+        return true;
+    }
+    if prefix.length > maxBytes {
+        return false;
+    }
+    let index = 0;
+    while index < prefix.length {
+        if _control(_unit(prefix, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    const bytes = match utf8(prefix) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return false;
+        },
+    };
+    return bytes.length <= maxBytes;
+}
+
+/// Validates a key against explicit limits. Empty keys and control characters
+/// are rejected; the size bound is measured in UTF-8 bytes.
+export fn validateKvKey(limits: &KvLimits, key: &string): Result<null, KvError> {
+    validateKvLimits(limits)?;
+    if !_validKeyText(key, limits.maxKeyBytes) {
+        return Err(_invalidKey("kv.key.invalid"));
+    }
+    return Ok(null);
+}
+export fn validateKvValue(limits: &KvLimits, value: &u8[]): Result<null, KvError> {
+    validateKvLimits(limits)?;
+    if value.length < 0 || value.length > limits.maxValueBytes {
+        return Err(_invalidValue("kv.value.length"));
+    }
+    return Ok(null);
+}
+fn _validateNow(nowNanos: i64): Result<null, KvError> {
+    if nowNanos < 0 {
+        return Err(_invalidOptions("kv.now.range"));
+    }
+    return Ok(null);
+}
+fn _effectiveLimit(limits: &KvLimits, requested: int): Result<int, KvError> {
+    if requested < 0 || requested > limits.maxListEntries {
+        return Err(_invalidOptions("kv.list.limit"));
+    }
+    if requested == 0 {
+        if limits.maxListEntries < KV_DEFAULT_LIST_ENTRIES {
+            return Ok(limits.maxListEntries);
+        }
+        return Ok(KV_DEFAULT_LIST_ENTRIES);
+    }
+    return Ok(requested);
+}
+fn _validateListOptions(limits: &KvLimits, options: &KvListOptions): Result<int, KvError> {
+    if !_validPrefixText(&options.prefix, limits.maxKeyBytes) {
+        return Err(_invalidOptions("kv.list.prefix"));
+    }
+    if options.startAfter.length > 0 && !_validKeyText(&options.startAfter, limits.maxKeyBytes) {
+        return Err(_invalidOptions("kv.list.start-after"));
+    }
+    return _effectiveLimit(limits, options.limit);
+}
+fn _compareUnits(left: &string, right: &string): int {
+    let index = 0;
+    while index < left.length && index < right.length {
+        const leftUnit = _unit(left, index);
+        const rightUnit = _unit(right, index);
+        if leftUnit < rightUnit {
+            return - 1;
+        }
+        if leftUnit > rightUnit {
+            return 1;
+        }
+        index += 1;
+    }
+    if left.length < right.length {
+        return - 1;
+    }
+    if left.length > right.length {
+        return 1;
+    }
+    return 0;
+}
+
+/// Locale-independent comparison by UTF-8 bytes. Malformed text falls back to a
+/// code-unit comparison so a comparator can never panic.
+export fn compareKvKeys(left: &string, right: &string): int {
+    const leftBytes = match utf8(left) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return _compareUnits(left, right);
+        },
+    };
+    const rightBytes = match utf8(right) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return _compareUnits(left, right);
+        },
+    };
+    let index = 0;
+    while index < leftBytes.length && index < rightBytes.length {
+        if leftBytes[index] < rightBytes[index] {
+            return - 1;
+        }
+        if leftBytes[index] > rightBytes[index] {
+            return 1;
+        }
+        index += 1;
+    }
+    if leftBytes.length < rightBytes.length {
+        return - 1;
+    }
+    if leftBytes.length > rightBytes.length {
+        return 1;
+    }
+    return 0;
+}
+fn _entry(key: &string, value: &u8[], revision: i64, expiresAtNanos: i64): KvEntry => new KvEntry {
+    key: clone(key), value: clone(value), revision: revision, expiresAtNanos: expiresAtNanos
+};
+fn _validEntry(limits: &KvLimits, entry: &KvEntry, nowNanos: i64): bool {
+    if !_validKeyText(&entry.key, limits.maxKeyBytes) {
+        return false;
+    }
+    if entry.value.length < 0 || entry.value.length > limits.maxValueBytes {
+        return false;
+    }
+    if entry.revision < 1 || entry.expiresAtNanos < 0 {
+        return false;
+    }
+    if entry.expiresAtNanos != 0 && nowNanos >= entry.expiresAtNanos {
+        return false;
+    }
+    return true;
+}
+
+/// A validated store over an injected backend. Construction copies the backend
+/// value and validates the limits and policy once.
+export struct KvStore {
+    backend: KvBackend;
+    limits: KvLimits;
+    policy: KvPolicy;
+}
+
+/// Opens a validated store. The backend itself is not probed for liveness.
+export fn openKv(backend: &KvBackend, limits: &KvLimits, policy: &KvPolicy): Result<KvStore, KvError> {
+    validateKvLimits(limits)?;
+    validateKvPolicy(policy)?;
+    return Ok(new KvStore {
+        backend: clone(backend), limits: clone(limits), policy: clone(policy)
+    });
+}
+
+/// Returns a copy of the immutable bounds.
+export fn KvStore.bounds(self: &Self): KvLimits => clone(self.limits);
+
+/// Returns a copy of the immutable TTL policy.
+export fn KvStore.ttlPolicy(self: &Self): KvPolicy => clone(self.policy);
+fn _expiry(policy: &KvPolicy, options: &KvPutOptions, nowNanos: i64): Result<i64, KvError> {
+    _validateNow(nowNanos)?;
+    let ttl = options.ttlNanos;
+    if ttl == - 1 {
+        ttl = policy.defaultTtlNanos;
+    }
+    if ttl < 0 {
+        return Err(_invalidOptions("kv.ttl.range"));
+    }
+    if ttl == 0 {
+        if !policy.allowNoExpiry {
+            return Err(_invalidOptions("kv.ttl.no-expiry"));
+        }
+        return Ok(i64(0));
+    }
+    if ttl > policy.maxTtlNanos {
+        return Err(_limit("kv.ttl.max"));
+    }
+    if nowNanos > _I64_MAX - ttl {
+        return Err(_limit("kv.ttl.overflow"));
+    }
+    return Ok(nowNanos + ttl);
+}
+fn _validatePutOptions(limits: &KvLimits, policy: &KvPolicy, options: &KvPutOptions, nowNanos: i64): Result<i64, KvError> {
+    if options.expectedRevision < - 1 {
+        return Err(_invalidOptions("kv.put.expected-revision"));
+    }
+    return _expiry(policy, options, nowNanos);
+}
+export fn KvStore.get(self: &Self, key: &string, nowNanos: i64): Result<KvEntry | null, KvError> {
+    validateKvKey(&self.limits, key)?;
+    _validateNow(nowNanos)?;
+    const result = self.backend.get(key, nowNanos);
+    const entry = match result {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(_normalizeBackend(&error));
+        },
+    };
+    match &entry {
+        value: KvEntry => {
+            if value.key != key || !_validEntry(&self.limits, &value, nowNanos) {
+                return Err(_backend("kv.backend.get"));
+            }
+            return Ok(clone(&value));
+        }, null => {
+            return Ok(null);
+        },
+    }
+}
+export fn KvStore.put(self: &Self, key: &string, value: &u8[], options: &KvPutOptions, nowNanos: i64): Result<KvEntry, KvError> {
+    validateKvKey(&self.limits, key)?;
+    validateKvValue(&self.limits, value)?;
+    const expiresAt = _validatePutOptions(&self.limits, &self.policy, options, nowNanos)?;
+    const request = new KvBackendPut {
+        expectedRevision: options.expectedRevision, expiresAtNanos: expiresAt, value: clone(value)
+    };
+    const result = self.backend.put(key, &request, nowNanos);
+    const entry = match result {
+        Ok(found) => {
+            found
+        }, Err(error) => {
+            return Err(_normalizeBackend(&error));
+        },
+    };
+    if entry.key != key || !_validEntry(&self.limits, &entry, nowNanos) || entry.expiresAtNanos != expiresAt {
+        return Err(_backend("kv.backend.put"));
+    }
+    return Ok(entry);
+}
+export fn KvStore.delete(self: &Self, key: &string, options: &KvDeleteOptions, nowNanos: i64): Result<bool, KvError> {
+    validateKvKey(&self.limits, key)?;
+    _validateNow(nowNanos)?;
+    if options.expectedRevision < - 1 {
+        return Err(_invalidOptions("kv.delete.expected-revision"));
+    }
+    const result = self.backend.delete(key, options.expectedRevision, nowNanos);
+    return match result {
+        Ok(value) => {
+            return Ok(value);
+        }, Err(error) => {
+            return Err(_normalizeBackend(&error));
+        },
+    };
+}
+export fn KvStore.list(self: &Self, options: &KvListOptions, nowNanos: i64): Result<KvListPage, KvError> {
+    _validateNow(nowNanos)?;
+    const limit = _validateListOptions(&self.limits, options)?;
+    const effective = new KvListOptions {
+        prefix: clone(&options.prefix), startAfter: clone(&options.startAfter), limit: limit
+    };
+    const result = self.backend.list(&effective, nowNanos);
+    const page = match result {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(_normalizeBackend(&error));
+        },
+    };
+    if page.entries.length > limit {
+        return Err(_backend("kv.backend.list"));
+    }
+    let index = 0;
+    let previous = "";
+    while index < page.entries.length {
+        const entry = &page.entries[index];
+        if !_validEntry(&self.limits, entry, nowNanos) {
+            return Err(_backend("kv.backend.list"));
+        }
+        if effective.prefix.length > 0 && !startsWith(&entry.key, &effective.prefix) {
+            return Err(_backend("kv.backend.list"));
+        }
+        if effective.startAfter.length > 0 && compareKvKeys(&entry.key, &effective.startAfter) <= 0 {
+            return Err(_backend("kv.backend.list"));
+        }
+        if index > 0 && compareKvKeys(&previous, &entry.key) >= 0 {
+            return Err(_backend("kv.backend.list"));
+        }
+        previous = clone(&entry.key);
+        index += 1;
+    }
+    if page.truncated {
+        if page.nextStartAfter.length == 0 || page.entries.length == 0 || page.nextStartAfter != previous {
+            return Err(_backend("kv.backend.list"));
+        }
+    } else if page.nextStartAfter.length != 0 {
+        return Err(_backend("kv.backend.list"));
+    }
+    return Ok(page);
+}
+
+/// Explicit compare-and-swap. `expectedRevision` is 0 for create-only or a
+/// positive exact revision; -1 is rejected so callers cannot accidentally make
+/// a CAS unconditional.
+export fn KvStore.compareAndSwap(self: &Self, key: &string, value: &u8[], expectedRevision: i64, ttlNanos: i64, nowNanos: i64): Result<KvEntry, KvError> {
+    if expectedRevision < 0 {
+        return Err(_invalidOptions("kv.cas.expected-revision"));
+    }
+    return self.put(key, value, new KvPutOptions {
+        ttlNanos: ttlNanos, expectedRevision: expectedRevision
+    }, nowNanos);
+}
+
+/// Closes the backend. The operation is idempotent and performs no retry.
+export fn KvStore.close(self: &Self) {
+    self.backend.close();
+}
+struct _KvRecord {
+    value: u8[];
+    revision: i64;
+    expiresAtNanos: i64;
+}
+struct _KvMemory {
+    values: Map<string, _KvRecord>;
+    limits: KvLimits;
+    nextRevision: i64;
+    closed: bool;
+}
+fn _purgeExpired(state: &mut _KvMemory, nowNanos: i64) {
+    const keys = state.values.keys();
+    let index = 0;
+    while index < keys.length {
+        const record = match state.values.get(&keys[index]) {
+            value: _KvRecord => {
+                value
+            }, null => {
+                index += 1;
+                continue;
+            },
+        };
+        if record.expiresAtNanos != 0 && nowNanos >= record.expiresAtNanos {
+            state.values.delete(&keys[index]);
+        }
+        index += 1;
+    }
+}
+fn _memoryGet(state: &Shared<_KvMemory>, key: &string, nowNanos: i64): Result<KvEntry | null, KvError> {
+    return read(state, (state): Result<KvEntry | null, KvError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        if nowNanos < 0 {
+            return Err(_invalidOptions("kv.now.range"));
+        }
+        if !_validKeyText(key, state.limits.maxKeyBytes) {
+            return Err(_invalidKey("kv.key.invalid"));
+        }
+        const record = match state.values.get(key) {
+            value: _KvRecord => {
+                value
+            }, null => {
+                return Ok(null);
+            },
+        }; if record.expiresAtNanos != 0 && nowNanos >= record.expiresAtNanos {
+            return Ok(null);
+        }
+        return Ok(_entry(key, &record.value, record.revision, record.expiresAtNanos));
+    });
+}
+fn _nextRevision(state: &mut _KvMemory): Result<i64, KvError> {
+    if state.nextRevision >= _I64_MAX {
+        return Err(_limit("kv.revision.overflow"));
+    }
+    state.nextRevision += 1;
+    return Ok(state.nextRevision);
+}
+fn _memoryPut(state: &Shared<_KvMemory>, key: &string, request: &KvBackendPut, nowNanos: i64): Result<KvEntry, KvError> {
+    return write(state, (state): Result<KvEntry, KvError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        if nowNanos < 0 {
+            return Err(_invalidOptions("kv.now.range"));
+        }
+        if request.expiresAtNanos < 0 {
+            return Err(_invalidOptions("kv.ttl.range"));
+        }
+        if request.expectedRevision < - 1 {
+            return Err(_invalidOptions("kv.put.expected-revision"));
+        }
+        if !_validKeyText(key, state.limits.maxKeyBytes) {
+            return Err(_invalidKey("kv.key.invalid"));
+        }
+        if request.value.length > state.limits.maxValueBytes {
+            return Err(_invalidValue("kv.value.length"));
+        }
+        _purgeExpired(state, nowNanos); let current = i64(0); let exists = false; match state.values.get(key) {
+            value: _KvRecord => {
+                current = value.revision; exists = true;
+            }, null => {}
+        }
+        if request.expectedRevision == 0 && exists {
+            return Err(_conflict());
+        }
+        if request.expectedRevision > 0 {
+            if !exists {
+                return Err(_missing());
+            }
+            if current != request.expectedRevision {
+                return Err(_conflict());
+            }
+        }
+        if !exists && state.values.size() >= state.limits.maxEntries {
+            return Err(_limit("kv.entries.max"));
+        }
+        const revision = _nextRevision(state)?; state.values.set(clone(key), new _KvRecord {
+            value: clone(&request.value), revision: revision, expiresAtNanos: request.expiresAtNanos
+        }); return Ok(_entry(key, &request.value, revision, request.expiresAtNanos));
+    });
+}
+fn _memoryDelete(state: &Shared<_KvMemory>, key: &string, expectedRevision: i64, nowNanos: i64): Result<bool, KvError> {
+    return write(state, (state): Result<bool, KvError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        if nowNanos < 0 {
+            return Err(_invalidOptions("kv.now.range"));
+        }
+        if !_validKeyText(key, state.limits.maxKeyBytes) {
+            return Err(_invalidKey("kv.key.invalid"));
+        }
+        if expectedRevision < - 1 {
+            return Err(_invalidOptions("kv.delete.expected-revision"));
+        }
+        _purgeExpired(state, nowNanos); let current = i64(0); let exists = false; match state.values.get(key) {
+            value: _KvRecord => {
+                current = value.revision; exists = true;
+            }, null => {}
+        }
+        if expectedRevision == 0 && exists {
+            return Err(_conflict());
+        }
+        if expectedRevision > 0 {
+            if !exists {
+                return Err(_missing());
+            }
+            if current != expectedRevision {
+                return Err(_conflict());
+            }
+        }
+        if !exists {
+            return Ok(false);
+        }
+        state.values.delete(key); return Ok(true);
+    });
+}
+fn _memoryList(state: &Shared<_KvMemory>, options: &KvListOptions, nowNanos: i64): Result<KvListPage, KvError> {
+    return write(state, (state): Result<KvListPage, KvError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        if nowNanos < 0 {
+            return Err(_invalidOptions("kv.now.range"));
+        }
+        if options.limit < 1 || options.limit > state.limits.maxListEntries {
+            return Err(_invalidOptions("kv.list.limit"));
+        }
+        if !_validPrefixText(&options.prefix, state.limits.maxKeyBytes) {
+            return Err(_invalidOptions("kv.list.prefix"));
+        }
+        if options.startAfter.length > 0 && !_validKeyText(&options.startAfter, state.limits.maxKeyBytes) {
+            return Err(_invalidOptions("kv.list.start-after"));
+        }
+        _purgeExpired(state, nowNanos); let keys = state.values.keys(); sortBy(keys, compareKvKeys); let entries: KvEntry[] = []; let truncated = false; let index = 0; while index < keys.length {
+            const key = &keys[index]; if options.prefix.length > 0 && !startsWith(key, &options.prefix) {
+                index += 1; continue;
+            }
+            if options.startAfter.length > 0 && compareKvKeys(key, &options.startAfter) <= 0 {
+                index += 1; continue;
+            }
+            if entries.length >= options.limit {
+                truncated = true; break;
+            }
+            const record = match state.values.get(key) {
+                value: _KvRecord => {
+                    value
+                }, null => {
+                    index += 1; continue;
+                },
+            }; entries.push(_entry(key, &record.value, record.revision, record.expiresAtNanos)); index += 1;
+        }
+        let nextStartAfter = ""; if truncated && entries.length > 0 {
+            nextStartAfter = clone(&entries[entries.length - 1].key);
+        }
+        return Ok(new KvListPage {
+            entries: entries, nextStartAfter: nextStartAfter, truncated: truncated
+        });
+    });
+}
+fn _memoryClose(state: &Shared<_KvMemory>) {
+    write(state, (state) => {
+        if state.closed {
+            return;
+        }
+        state.closed = true; state.values.clear();
+    });
+}
+
+/// Deterministic in-memory backend. It stores bounded clones, never reads a
+/// clock and never starts a thread. `limits` is validated when the backend is
+/// created and governs direct backend calls as well as store calls.
+export fn memoryKvBackend(limits: &KvLimits): Result<KvBackend, KvError> {
+    validateKvLimits(limits)?;
+    const state = share(new _KvMemory {
+        values: Map<string, _KvRecord>.make(), limits: clone(limits), nextRevision: i64(0), closed: false
+    });
+    return Ok(new KvBackend {
+        get: (key: &string, nowNanos: i64): Result<KvEntry | null, KvError> => _memoryGet(&state, key, nowNanos), put: (key: &string, request: &KvBackendPut, nowNanos: i64): Result<KvEntry, KvError> => _memoryPut(&state, key, request, nowNanos), delete: (key: &string, expectedRevision: i64, nowNanos: i64): Result<bool, KvError> => _memoryDelete(&state, key, expectedRevision, nowNanos), list: (options: &KvListOptions, nowNanos: i64): Result<KvListPage, KvError> => _memoryList(&state, options, nowNanos), close: () => {
+            _memoryClose(&state);
+        }
+    });
+}

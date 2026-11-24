@@ -1,0 +1,950 @@
+// Object-store abstraction: metadata, ranged reads, writes, deletes and lists.
+//
+// `ObjectStore` validates keys, ranges, metadata and list options, then invokes
+// an injected `ObjectBackend` through `ObjectRetryPolicy`. Backends are plain
+// values made of function fields; `s3ObjectBackend` adapts `std/storage/s3`
+// with the caller's transport. Signing, canonicalisation and XML parsing stay
+// in the S3 module: this file wraps `s3HeadObject`, `s3GetObject`,
+// `s3PutObject`, `s3DeleteObject` and `s3ListObjects` and never reimplements
+// SigV4.
+//
+// No clock is read by this module. The S3 adapter asks a caller-provided
+// `amzDate` function for each request timestamp. Retry timing uses an injected
+// `ObjectClock`: `nowNanos` is read for elapsed-time policy checks and
+// `sleepNanos` performs the caller's wait. The default sleeper is a no-op, so
+// a caller who wants a real wait must provide one explicitly. Retries are
+// sequential; no background thread, timer or queue is created.
+//
+// Backoff is deterministic capped exponential: `initialBackoffNanos *
+// multiplier^(attempt-1)`, capped at `maxBackoffNanos`, with no jitter. Policy
+// bounds are 1..8 attempts, 16x maximum multiplier and 60 seconds maximum
+// backoff. A backend error is retried only when its `retryable` field is true.
+//
+// Limits are exact: 1024-byte keys, 8 MiB bodies and ranges, 64 metadata
+// entries, 64-byte metadata names, 2048-byte metadata values, 1000 listed
+// objects, 2048-unit list tokens and 128-unit Content-Range text. Metadata
+// names follow the portable S3 profile (lowercase letters, digits, hyphen and
+// underscore) and values are printable ASCII. Error text contains only stable
+// `object.*` rules and fixed descriptions; keys, bucket names, bodies,
+// credentials, ETags, metadata values and transport text are never included.
+import {
+    codeUnitAt, indexOf, slice, startsWith, toString, utf8
+}
+from "std/text";
+import {
+    clone, read, share
+}
+from "std/memory";
+import {
+    compareKvKeys
+}
+from "std/storage/kv";
+import {
+    S3Client, S3Credentials, S3DeleteObjectOptions, S3Error, S3ErrorKind, S3GetObjectOptions, S3Header, S3HeadObjectOptions, S3ListObjectsOptions, S3MetadataEntry, S3Object, S3PutObjectOptions, S3Transport, s3DeleteObject, s3GetObject, s3HeadObject, s3ListObjects, s3PutObject, validateBucket, validateObjectKey
+}
+from "std/storage/s3";
+
+/// Maximum object key size in UTF-8 bytes.
+export const OBJECT_MAX_KEY_BYTES: int = 1024;
+/// Maximum body size in bytes.
+export const OBJECT_MAX_BODY_BYTES: int = 8388608;
+/// Maximum ranged read size in bytes.
+export const OBJECT_MAX_RANGE_BYTES: int = 8388608;
+/// Maximum object size reported by a backend in bytes (5 TiB).
+export const OBJECT_MAX_OBJECT_BYTES: i64 = 5497558138880;
+/// Maximum metadata entries in one object.
+export const OBJECT_MAX_METADATA_COUNT: int = 64;
+/// Maximum metadata name size in bytes.
+export const OBJECT_MAX_METADATA_NAME_BYTES: int = 64;
+/// Maximum metadata value size in bytes.
+export const OBJECT_MAX_METADATA_VALUE_BYTES: int = 2048;
+/// Maximum metadata content type size in UTF-16 units.
+export const OBJECT_MAX_CONTENT_TYPE_UNITS: int = 256;
+/// Maximum ETag, version id or storage class size in UTF-16 units.
+export const OBJECT_MAX_TAG_UNITS: int = 1024;
+/// Maximum last-modified text size in UTF-16 units.
+export const OBJECT_MAX_LAST_MODIFIED_UNITS: int = 64;
+/// Maximum listed objects or common prefixes in one page.
+export const OBJECT_MAX_LIST_ENTRIES: int = 1000;
+/// Maximum continuation token or start-after size in UTF-16 units.
+export const OBJECT_MAX_LIST_TOKEN_UNITS: int = 2048;
+/// Maximum retry attempts in one policy.
+export const OBJECT_MAX_ATTEMPTS: int = 8;
+/// Default retry attempts.
+export const OBJECT_DEFAULT_ATTEMPTS: int = 3;
+/// Default first backoff delay in nanoseconds.
+export const OBJECT_DEFAULT_BACKOFF_NANOS: i64 = 100000000;
+/// Maximum backoff delay in nanoseconds (60 seconds).
+export const OBJECT_MAX_BACKOFF_NANOS: i64 = 60000000000;
+/// Maximum elapsed retry budget in nanoseconds (one hour).
+export const OBJECT_MAX_ELAPSED_NANOS: i64 = 3600000000000;
+/// Maximum exponential multiplier.
+export const OBJECT_MAX_MULTIPLIER: int = 16;
+const _I64_MAX: i64 = 9223372036854775807;
+export enum ObjectErrorKind {
+    InvalidKey, InvalidMetadata, InvalidRange, InvalidOptions, InvalidLimits, LimitExceeded, NotFound, PreconditionFailed, TransportFailure, ServiceFailure, RetryExhausted, BackendFailure, Unsupported,
+}
+
+/// A typed object failure. No field can contain a key, bucket, body, credential,
+/// ETag, metadata value or transport message.
+export struct ObjectError {
+    kind: ObjectErrorKind;
+    rule: string;
+    message: string;
+    retryable: bool = false;
+    status: int = 0;
+    attempts: int = 1;
+}
+fn _error(kind: ObjectErrorKind, rule: &string, message: &string): ObjectError => new ObjectError {
+    kind: kind, rule: rule, message: message
+};
+fn _invalidKey(rule: &string): ObjectError => _error(ObjectErrorKind.InvalidKey, rule, "object key is not valid for this store");
+fn _invalidMetadata(rule: &string): ObjectError => _error(ObjectErrorKind.InvalidMetadata, rule, "object metadata is outside the portable profile");
+fn _invalidRange(rule: &string): ObjectError => _error(ObjectErrorKind.InvalidRange, rule, "object range is outside the accepted bounds");
+fn _invalidOptions(rule: &string): ObjectError => _error(ObjectErrorKind.InvalidOptions, rule, "object operation options are outside the accepted range");
+fn _invalidLimits(rule: &string): ObjectError => _error(ObjectErrorKind.InvalidLimits, rule, "object limits are outside the accepted range");
+fn _limit(rule: &string): ObjectError => _error(ObjectErrorKind.LimitExceeded, rule, "object operation exceeds a configured limit");
+fn _backend(rule: &string): ObjectError => _error(ObjectErrorKind.BackendFailure, rule, "object backend returned an invalid or failed result");
+fn _withAttempts(error: &ObjectError, attempts: int): ObjectError => new ObjectError {
+    kind: error.kind, rule: clone(&error.rule), message: clone(&error.message), retryable: error.retryable, status: error.status, attempts: attempts
+};
+
+/// Immutable bounds for one object store.
+export struct ObjectLimits {
+    maxKeyBytes: int = OBJECT_MAX_KEY_BYTES;
+    maxBodyBytes: int = OBJECT_MAX_BODY_BYTES;
+    maxRangeBytes: int = OBJECT_MAX_RANGE_BYTES;
+    maxMetadataEntries: int = OBJECT_MAX_METADATA_COUNT;
+    maxListEntries: int = OBJECT_MAX_LIST_ENTRIES;
+}
+export fn defaultObjectLimits(): ObjectLimits => new ObjectLimits {
+    maxKeyBytes: OBJECT_MAX_KEY_BYTES, maxBodyBytes: OBJECT_MAX_BODY_BYTES, maxRangeBytes: OBJECT_MAX_RANGE_BYTES, maxMetadataEntries: OBJECT_MAX_METADATA_COUNT, maxListEntries: OBJECT_MAX_LIST_ENTRIES
+};
+export fn validateObjectLimits(limits: &ObjectLimits): Result<null, ObjectError> {
+    if limits.maxKeyBytes < 1 || limits.maxKeyBytes > OBJECT_MAX_KEY_BYTES {
+        return Err(_invalidLimits("object.limits.key"));
+    }
+    if limits.maxBodyBytes < 1 || limits.maxBodyBytes > OBJECT_MAX_BODY_BYTES {
+        return Err(_invalidLimits("object.limits.body"));
+    }
+    if limits.maxRangeBytes < 1 || limits.maxRangeBytes > OBJECT_MAX_RANGE_BYTES || limits.maxRangeBytes > limits.maxBodyBytes {
+        return Err(_invalidLimits("object.limits.range"));
+    }
+    if limits.maxMetadataEntries < 0 || limits.maxMetadataEntries > OBJECT_MAX_METADATA_COUNT {
+        return Err(_invalidLimits("object.limits.metadata"));
+    }
+    if limits.maxListEntries < 1 || limits.maxListEntries > OBJECT_MAX_LIST_ENTRIES {
+        return Err(_invalidLimits("object.limits.list"));
+    }
+    return Ok(null);
+}
+export struct ObjectMetadataEntry {
+    name: string;
+    value: string;
+}
+
+/// Object metadata. `size` is the total object size when the backend reports it
+/// and otherwise the number of bytes in this response.
+export struct ObjectMetadata {
+    contentType: string = "";
+    size: i64;
+    etag: string = "";
+    lastModified: string = "";
+    versionId: string = "";
+    metadata: ObjectMetadataEntry[] = [];
+}
+export struct ObjectRange {
+    start: i64;
+    length: i64;
+}
+export struct ObjectGetOptions {
+    range: ObjectRange | null = null;
+    maxBytes: int = 0;
+}
+export struct ObjectRead {
+    key: string;
+    metadata: ObjectMetadata;
+    range: ObjectRange | null;
+    body: u8[];
+}
+export struct ObjectPutOptions {
+    contentType: string = "";
+    metadata: ObjectMetadataEntry[] = [];
+}
+export struct ObjectPutResult {
+    etag: string = "";
+    versionId: string = "";
+    size: i64;
+}
+export struct ObjectDeleteOptions {}
+export struct ObjectDeleteResult {
+    status: int;
+    versionId: string = "";
+}
+export struct ObjectListOptions {
+    prefix: string = "";
+    delimiter: string = "";
+    maxKeys: int = 0;
+    continuationToken: string = "";
+    startAfter: string = "";
+}
+export struct ObjectListedObject {
+    key: string;
+    size: i64;
+    etag: string = "";
+    lastModified: string = "";
+    storageClass: string = "";
+}
+export struct ObjectListPage {
+    objects: ObjectListedObject[] = [];
+    commonPrefixes: string[] = [];
+    nextContinuationToken: string = "";
+    truncated: bool = false;
+}
+
+/// Injected object backend. Methods must be synchronous and object-safe for the
+/// caller's transport. `head` reports metadata without a body; `get` returns the
+/// requested range or whole object. A backend must not read the process clock,
+/// open a background retry loop or include credentials in errors.
+export struct ObjectBackend {
+    head: fn(&string): Result<ObjectMetadata, ObjectError>;
+    get: fn(&string, &ObjectGetOptions): Result<ObjectRead, ObjectError>;
+    put: fn(&string, &u8[], &ObjectPutOptions): Result<ObjectPutResult, ObjectError>;
+    delete: fn(&string, &ObjectDeleteOptions): Result<ObjectDeleteResult, ObjectError>;
+    list: fn(&ObjectListOptions): Result<ObjectListPage, ObjectError>;
+}
+
+/// Deterministic capped exponential policy. `maxElapsedNanos` zero disables the
+/// elapsed-time budget.
+export struct ObjectRetryPolicy {
+    maxAttempts: int = OBJECT_DEFAULT_ATTEMPTS;
+    initialBackoffNanos: i64 = OBJECT_DEFAULT_BACKOFF_NANOS;
+    maxBackoffNanos: i64 = OBJECT_MAX_BACKOFF_NANOS;
+    multiplier: int = 2;
+    maxElapsedNanos: i64 = 0;
+}
+export fn defaultObjectRetryPolicy(): ObjectRetryPolicy => new ObjectRetryPolicy {
+    maxAttempts: OBJECT_DEFAULT_ATTEMPTS, initialBackoffNanos: OBJECT_DEFAULT_BACKOFF_NANOS, maxBackoffNanos: OBJECT_MAX_BACKOFF_NANOS, multiplier: 2, maxElapsedNanos: 0
+};
+export fn validateObjectRetryPolicy(policy: &ObjectRetryPolicy): Result<null, ObjectError> {
+    if policy.maxAttempts < 1 || policy.maxAttempts > OBJECT_MAX_ATTEMPTS {
+        return Err(_invalidOptions("object.retry.attempts"));
+    }
+    if policy.initialBackoffNanos < 1 || policy.initialBackoffNanos > OBJECT_MAX_BACKOFF_NANOS {
+        return Err(_invalidOptions("object.retry.initial"));
+    }
+    if policy.maxBackoffNanos < policy.initialBackoffNanos || policy.maxBackoffNanos > OBJECT_MAX_BACKOFF_NANOS {
+        return Err(_invalidOptions("object.retry.max"));
+    }
+    if policy.multiplier < 1 || policy.multiplier > OBJECT_MAX_MULTIPLIER {
+        return Err(_invalidOptions("object.retry.multiplier"));
+    }
+    if policy.maxElapsedNanos < 0 || policy.maxElapsedNanos > OBJECT_MAX_ELAPSED_NANOS {
+        return Err(_invalidOptions("object.retry.elapsed"));
+    }
+    if policy.maxElapsedNanos > 0 && policy.maxElapsedNanos < policy.initialBackoffNanos {
+        return Err(_invalidOptions("object.retry.elapsed"));
+    }
+    return Ok(null);
+}
+
+/// Delay before retry ordinal `attempt` (one-based). The final attempt has no
+/// delay. Arithmetic is capped before it can overflow.
+export fn objectRetryDelayNanos(policy: &ObjectRetryPolicy, attempt: int): Result<i64, ObjectError> {
+    validateObjectRetryPolicy(policy)?;
+    if attempt < 1 {
+        return Err(_invalidOptions("object.retry.attempt"));
+    }
+    let delay = policy.initialBackoffNanos;
+    let step = 1;
+    const last = policy.maxAttempts;
+    let bounded = attempt;
+    if bounded > last {
+        bounded = last;
+    }
+    while step < bounded && delay < policy.maxBackoffNanos {
+        if delay > policy.maxBackoffNanos / i64(policy.multiplier) {
+            delay = policy.maxBackoffNanos;
+        } else {
+            delay *= i64(policy.multiplier);
+        }
+        if delay > policy.maxBackoffNanos {
+            delay = policy.maxBackoffNanos;
+        }
+        step += 1;
+    }
+    return Ok(delay);
+}
+
+/// Caller-owned wait and time source. The default sleeper does nothing.
+export struct ObjectClock {
+    nowNanos: fn(): i64;
+    sleepNanos: fn(i64): void = _noopSleep;
+}
+fn _noopSleep(_nanos: i64) {}
+
+/// Runs a synchronous operation under `policy`. No ambient clock or sleeper is
+/// used; `clock` supplies both. A non-retryable error is returned immediately.
+export fn retryObject<T>(policy: &ObjectRetryPolicy, clock: &ObjectClock, operation: &fn(): Result<T, ObjectError>): Result<T, ObjectError> {
+    validateObjectRetryPolicy(policy)?;
+    const started = clock.nowNanos();
+    if started < 0 {
+        return Err(_invalidOptions("object.clock.range"));
+    }
+    let attempt = 1;
+    while true {
+        const result = operation();
+        match result {
+            Ok(value) => {
+                return Ok(value);
+            }, Err(error) => {
+                if !error.retryable {
+                    return Err(_withAttempts(&error, attempt));
+                }
+                if attempt >= policy.maxAttempts {
+                    if policy.maxAttempts <= 1 {
+                        return Err(_withAttempts(&error, attempt));
+                    }
+                    return Err(new ObjectError {
+                        kind: ObjectErrorKind.RetryExhausted, rule: "object.retry.exhausted", message: "object operation exhausted its retry attempts", status: error.status, attempts: attempt
+                    });
+                }
+                const delay = objectRetryDelayNanos(policy, attempt)?;
+                if policy.maxElapsedNanos > 0 {
+                    const now = clock.nowNanos();
+                    if now < started {
+                        return Err(_invalidOptions("object.clock.regression"));
+                    }
+                    const elapsed = now - started;
+                    if delay > policy.maxElapsedNanos || elapsed > policy.maxElapsedNanos - delay {
+                        return Err(new ObjectError {
+                            kind: ObjectErrorKind.RetryExhausted, rule: "object.retry.elapsed", message: "object operation exhausted its elapsed retry budget", status: error.status, attempts: attempt
+                        });
+                    }
+                }
+                clock.sleepNanos(delay);
+                attempt += 1;
+            },
+        }
+    }
+}
+fn _unit(text: &string, index: int): int {
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        },
+    }
+}
+fn _safeText(text: &string, maxUnits: int, allowEmpty: bool): bool {
+    if text.length > maxUnits || (!allowEmpty && text.length == 0) {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 32 || unit > 126 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validPrefix(text: &string, maxBytes: int): bool {
+    if text.length == 0 {
+        return true;
+    }
+    const bytes = match utf8(text) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return false;
+        },
+    };
+    if bytes.length > maxBytes {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 32 || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _delimiterValid(delimiter: &string): bool {
+    if delimiter.length == 0 {
+        return true;
+    }
+    if delimiter.length != 1 {
+        return false;
+    }
+    const unit = _unit(delimiter, 0);
+    return unit >= 33 && unit <= 126;
+}
+fn _nameUnit(unit: int): bool => (unit >= 97 && unit <= 122) || (unit >= 48 && unit <= 57) || unit == 45 || unit == 95;
+fn _validateMetadataEntries(limits: &ObjectLimits, entries: &ObjectMetadataEntry[]): Result<null, ObjectError> {
+    if entries.length > limits.maxMetadataEntries {
+        return Err(_limit("object.metadata.count"));
+    }
+    let index = 0;
+    while index < entries.length {
+        const entry = &entries[index];
+        if entry.name.length < 1 || entry.name.length > OBJECT_MAX_METADATA_NAME_BYTES {
+            return Err(_invalidMetadata("object.metadata.name"));
+        }
+        let unitIndex = 0;
+        while unitIndex < entry.name.length {
+            if !_nameUnit(_unit(&entry.name, unitIndex)) {
+                return Err(_invalidMetadata("object.metadata.name"));
+            }
+            unitIndex += 1;
+        }
+        if !_safeText(&entry.value, OBJECT_MAX_METADATA_VALUE_BYTES, true) {
+            return Err(_invalidMetadata("object.metadata.value"));
+        }
+        let other = index + 1;
+        while other < entries.length {
+            if entries[other].name == entry.name {
+                return Err(_invalidMetadata("object.metadata.duplicate"));
+            }
+            other += 1;
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _sizeValid(size: i64): bool => size >= i64(0) && size <= OBJECT_MAX_OBJECT_BYTES;
+fn _validateMetadataValue(value: &ObjectMetadata, limits: &ObjectLimits): Result<null, ObjectError> {
+    if !_safeText(&value.contentType, OBJECT_MAX_CONTENT_TYPE_UNITS, true) {
+        return Err(_invalidMetadata("object.metadata.content-type"));
+    }
+    if !_sizeValid(value.size) {
+        return Err(_invalidMetadata("object.metadata.size"));
+    }
+    if !_safeText(&value.etag, OBJECT_MAX_TAG_UNITS, true) {
+        return Err(_invalidMetadata("object.metadata.etag"));
+    }
+    if !_safeText(&value.lastModified, OBJECT_MAX_LAST_MODIFIED_UNITS, true) {
+        return Err(_invalidMetadata("object.metadata.last-modified"));
+    }
+    if !_safeText(&value.versionId, OBJECT_MAX_TAG_UNITS, true) {
+        return Err(_invalidMetadata("object.metadata.version"));
+    }
+    return _validateMetadataEntries(limits, &value.metadata);
+}
+fn _keyValid(limits: &ObjectLimits, key: &string): bool {
+    match validateObjectKey(key) {
+        Ok(_) => {}, Err(_) => {
+            return false;
+        },
+    }
+    const bytes = match utf8(key) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return false;
+        },
+    };
+    return bytes.length <= limits.maxKeyBytes;
+}
+fn _validateKey(limits: &ObjectLimits, key: &string): Result<null, ObjectError> {
+    match validateObjectKey(key) {
+        Ok(_) => {}, Err(_) => {
+            return Err(_invalidKey("object.key.invalid"));
+        },
+    }
+    const bytes = match utf8(key) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_invalidKey("object.key.encoding"));
+        },
+    };
+    if bytes.length > limits.maxKeyBytes {
+        return Err(_invalidKey("object.key.length"));
+    }
+    return Ok(null);
+}
+fn _validateRange(limits: &ObjectLimits, range: &ObjectRange): Result<null, ObjectError> {
+    if range.start < 0 {
+        return Err(_invalidRange("object.range.start"));
+    }
+    if range.length < 1 || range.length > i64(limits.maxRangeBytes) {
+        return Err(_invalidRange("object.range.length"));
+    }
+    const span = range.length - 1;
+    if range.start > _I64_MAX - span {
+        return Err(_invalidRange("object.range.overflow"));
+    }
+    const end = range.start + span;
+    if end >= OBJECT_MAX_OBJECT_BYTES {
+        return Err(_invalidRange("object.range.max"));
+    }
+    return Ok(null);
+}
+fn _validateGetOptions(limits: &ObjectLimits, options: &ObjectGetOptions): Result<int, ObjectError> {
+    let maxBytes = options.maxBytes;
+    if maxBytes == 0 {
+        maxBytes = limits.maxBodyBytes;
+    }
+    if maxBytes < 1 || maxBytes > limits.maxBodyBytes {
+        return Err(_invalidOptions("object.get.max-bytes"));
+    }
+    match &options.range {
+        value: ObjectRange => {
+            _validateRange(limits, &value)?;
+            if value.length > i64(maxBytes) {
+                return Err(_invalidOptions("object.get.range-max-bytes"));
+            }
+        }, null => {}
+    }
+    return Ok(maxBytes);
+}
+fn _validatePutOptions(limits: &ObjectLimits, options: &ObjectPutOptions): Result<null, ObjectError> {
+    if !_safeText(&options.contentType, OBJECT_MAX_CONTENT_TYPE_UNITS, true) {
+        return Err(_invalidMetadata("object.put.content-type"));
+    }
+    return _validateMetadataEntries(limits, &options.metadata);
+}
+fn _validateListOptions(limits: &ObjectLimits, options: &ObjectListOptions): Result<int, ObjectError> {
+    if !_validPrefix(&options.prefix, limits.maxKeyBytes) {
+        return Err(_invalidOptions("object.list.prefix"));
+    }
+    if !_delimiterValid(&options.delimiter) {
+        return Err(_invalidOptions("object.list.delimiter"));
+    }
+    let maxKeys = options.maxKeys;
+    if maxKeys == 0 {
+        maxKeys = limits.maxListEntries;
+    }
+    if maxKeys < 1 || maxKeys > limits.maxListEntries {
+        return Err(_invalidOptions("object.list.max-keys"));
+    }
+    if options.continuationToken.length > OBJECT_MAX_LIST_TOKEN_UNITS || !_safeText(&options.continuationToken, OBJECT_MAX_LIST_TOKEN_UNITS, true) {
+        return Err(_invalidOptions("object.list.token"));
+    }
+    if options.startAfter.length > 0 && !_validPrefix(&options.startAfter, limits.maxKeyBytes) {
+        return Err(_invalidOptions("object.list.start-after"));
+    }
+    return Ok(maxKeys);
+}
+fn _validateListPage(limits: &ObjectLimits, options: &ObjectListOptions, page: &ObjectListPage): Result<null, ObjectError> {
+    if page.objects.length > options.maxKeys || page.commonPrefixes.length > options.maxKeys {
+        return Err(_backend("object.backend.list"));
+    }
+    let index = 0;
+    let previous = "";
+    while index < page.objects.length {
+        const object = &page.objects[index];
+        if !_keyValid(limits, &object.key) || !_sizeValid(object.size) || !_safeText(&object.etag, OBJECT_MAX_TAG_UNITS, true) || !_safeText(&object.lastModified, OBJECT_MAX_LAST_MODIFIED_UNITS, true) || !_safeText(&object.storageClass, OBJECT_MAX_TAG_UNITS, true) {
+            return Err(_backend("object.backend.list"));
+        }
+        if options.prefix.length > 0 && !startsWith(&object.key, &options.prefix) {
+            return Err(_backend("object.backend.list"));
+        }
+        if index > 0 && compareKvKeys(&previous, &object.key) >= 0 {
+            return Err(_backend("object.backend.list"));
+        }
+        previous = clone(&object.key);
+        index += 1;
+    }
+    index = 0;
+    previous = "";
+    while index < page.commonPrefixes.length {
+        const prefix = &page.commonPrefixes[index];
+        if !_validPrefix(prefix, limits.maxKeyBytes) || prefix.length == 0 {
+            return Err(_backend("object.backend.list"));
+        }
+        if options.prefix.length > 0 && !startsWith(prefix, &options.prefix) {
+            return Err(_backend("object.backend.list"));
+        }
+        if index > 0 && compareKvKeys(&previous, prefix) >= 0 {
+            return Err(_backend("object.backend.list"));
+        }
+        previous = clone(prefix);
+        index += 1;
+    }
+    if page.truncated {
+        if page.nextContinuationToken.length == 0 || !_safeText(&page.nextContinuationToken, OBJECT_MAX_LIST_TOKEN_UNITS, false) {
+            return Err(_backend("object.backend.list"));
+        }
+    } else if page.nextContinuationToken.length != 0 {
+        return Err(_backend("object.backend.list"));
+    }
+    return Ok(null);
+}
+fn _validateRead(limits: &ObjectLimits, options: &ObjectGetOptions, read: &ObjectRead): Result<null, ObjectError> {
+    _validateMetadataValue(&read.metadata, limits)?;
+    if read.body.length > options.maxBytes {
+        return Err(_backend("object.backend.get"));
+    }
+    match &options.range {
+        value: ObjectRange => {
+            match &read.range {
+                actual: ObjectRange => {
+                    if actual.start != value.start || actual.length != value.length {
+                        return Err(_backend("object.backend.get"));
+                    }
+                }, null => {
+                    return Err(_backend("object.backend.get"));
+                },
+            }
+            if i64(read.body.length) > value.length {
+                return Err(_backend("object.backend.get"));
+            }
+            if read.body.length > 0 && read.metadata.size < value.start + i64(read.body.length) {
+                return Err(_backend("object.backend.get"));
+            }
+        }, null => {
+            if read.range != null {
+                return Err(_backend("object.backend.get"));
+            }
+            if i64(read.body.length) != read.metadata.size {
+                return Err(_backend("object.backend.get"));
+            }
+        },
+    }
+    return Ok(null);
+}
+
+/// A validated object store. Construction copies the backend, limits, retry
+/// policy and clock; no network or filesystem access occurs.
+export struct ObjectStore {
+    backend: ObjectBackend;
+    limits: ObjectLimits;
+    retry: ObjectRetryPolicy;
+    clock: ObjectClock;
+}
+export fn openObjectStore(backend: &ObjectBackend, limits: &ObjectLimits, retry: &ObjectRetryPolicy, clock: &ObjectClock): Result<ObjectStore, ObjectError> {
+    validateObjectLimits(limits)?;
+    validateObjectRetryPolicy(retry)?;
+    return Ok(new ObjectStore {
+        backend: clone(backend), limits: clone(limits), retry: clone(retry), clock: clone(clock)
+    });
+}
+
+/// Returns a copy of the immutable limits.
+export fn ObjectStore.bounds(self: &Self): ObjectLimits => clone(self.limits);
+
+/// Returns a copy of the immutable retry policy.
+export fn ObjectStore.retryPolicy(self: &Self): ObjectRetryPolicy => clone(self.retry);
+export fn ObjectStore.head(self: &Self, key: &string): Result<ObjectMetadata, ObjectError> {
+    _validateKey(&self.limits, key)?;
+    const backend = clone(&self.backend);
+    const text = clone(key);
+    const result = retryObject(&self.retry, &self.clock, (): Result<ObjectMetadata, ObjectError> => backend.head(&text));
+    match result {
+        Ok(metadata) => {
+            _validateMetadataValue(&metadata, &self.limits)?;
+            return Ok(metadata);
+        }, Err(error) => {
+            return Err(error);
+        },
+    }
+}
+export fn ObjectStore.get(self: &Self, key: &string, options: &ObjectGetOptions): Result<ObjectRead, ObjectError> {
+    _validateKey(&self.limits, key)?;
+    const maxBytes = _validateGetOptions(&self.limits, options)?;
+    const backend = clone(&self.backend);
+    const text = clone(key);
+    const request = new ObjectGetOptions {
+        range: clone(&options.range), maxBytes: maxBytes
+    };
+    const result = retryObject(&self.retry, &self.clock, (): Result<ObjectRead, ObjectError> => backend.get(&text, &request));
+    match result {
+        Ok(read) => {
+            if read.key != key {
+                return Err(_backend("object.backend.get"));
+            }
+            _validateRead(&self.limits, &request, &read)?;
+            return Ok(read);
+        }, Err(error) => {
+            return Err(error);
+        },
+    }
+}
+export fn ObjectStore.put(self: &Self, key: &string, body: &u8[], options: &ObjectPutOptions): Result<ObjectPutResult, ObjectError> {
+    _validateKey(&self.limits, key)?;
+    if body.length > self.limits.maxBodyBytes {
+        return Err(_limit("object.put.body"));
+    }
+    _validatePutOptions(&self.limits, options)?;
+    const backend = clone(&self.backend);
+    const text = clone(key);
+    const bytes = clone(body);
+    const request = clone(options);
+    const result = retryObject(&self.retry, &self.clock, (): Result<ObjectPutResult, ObjectError> => backend.put(&text, &bytes, &request));
+    match result {
+        Ok(written) => {
+            if written.size != i64(body.length) || !_safeText(&written.etag, OBJECT_MAX_TAG_UNITS, true) || !_safeText(&written.versionId, OBJECT_MAX_TAG_UNITS, true) {
+                return Err(_backend("object.backend.put"));
+            }
+            return Ok(written);
+        }, Err(error) => {
+            return Err(error);
+        },
+    }
+}
+export fn ObjectStore.delete(self: &Self, key: &string, options: &ObjectDeleteOptions): Result<ObjectDeleteResult, ObjectError> {
+    _validateKey(&self.limits, key)?;
+    const backend = clone(&self.backend);
+    const text = clone(key);
+    const request = clone(options);
+    const result = retryObject(&self.retry, &self.clock, (): Result<ObjectDeleteResult, ObjectError> => backend.delete(&text, &request));
+    match result {
+        Ok(deleted) => {
+            if deleted.status < 200 || deleted.status > 299 || !_safeText(&deleted.versionId, OBJECT_MAX_TAG_UNITS, true) {
+                return Err(_backend("object.backend.delete"));
+            }
+            return Ok(deleted);
+        }, Err(error) => {
+            return Err(error);
+        },
+    }
+}
+export fn ObjectStore.list(self: &Self, options: &ObjectListOptions): Result<ObjectListPage, ObjectError> {
+    const maxKeys = _validateListOptions(&self.limits, options)?;
+    const backend = clone(&self.backend);
+    const request = new ObjectListOptions {
+        prefix: clone(&options.prefix), delimiter: clone(&options.delimiter), maxKeys: maxKeys, continuationToken: clone(&options.continuationToken), startAfter: clone(&options.startAfter)
+    };
+    const result = retryObject(&self.retry, &self.clock, (): Result<ObjectListPage, ObjectError> => backend.list(&request));
+    match result {
+        Ok(page) => {
+            _validateListPage(&self.limits, &request, &page)?;
+            return Ok(page);
+        }, Err(error) => {
+            return Err(error);
+        },
+    }
+}
+
+/// S3 adapter options. `amzDate` must return the caller's exact
+/// `YYYYMMDDTHHMMSSZ` timestamp; this module never reads the system clock.
+export struct S3ObjectBackendOptions {
+    amzDate: fn(): string;
+}
+fn _s3ErrorKind(error: &S3Error): ObjectErrorKind {
+    if error.kind == S3ErrorKind.TransportFailure {
+        return ObjectErrorKind.TransportFailure;
+    }
+    if error.kind == S3ErrorKind.HttpFailure || error.kind == S3ErrorKind.ServiceError {
+        if error.status == 404 {
+            return ObjectErrorKind.NotFound;
+        }
+        if error.status == 409 || error.status == 412 {
+            return ObjectErrorKind.PreconditionFailed;
+        }
+        return ObjectErrorKind.ServiceFailure;
+    }
+    if error.kind == S3ErrorKind.InvalidBucket || error.kind == S3ErrorKind.InvalidKey {
+        return ObjectErrorKind.InvalidKey;
+    }
+    if error.kind == S3ErrorKind.LimitExceeded {
+        return ObjectErrorKind.LimitExceeded;
+    }
+    if error.kind == S3ErrorKind.Unsupported {
+        return ObjectErrorKind.Unsupported;
+    }
+    if error.kind == S3ErrorKind.InvalidConfig || error.kind == S3ErrorKind.InvalidRegion || error.kind == S3ErrorKind.InvalidEndpoint || error.kind == S3ErrorKind.InvalidCredentials || error.kind == S3ErrorKind.InvalidMethod || error.kind == S3ErrorKind.InvalidTimestamp || error.kind == S3ErrorKind.InvalidExpiry || error.kind == S3ErrorKind.InvalidQuery || error.kind == S3ErrorKind.InvalidHeader {
+        return ObjectErrorKind.InvalidOptions;
+    }
+    return ObjectErrorKind.BackendFailure;
+}
+fn _s3Error(error: &S3Error): ObjectError {
+    const kind = _s3ErrorKind(error);
+    let retryable = false;
+    if kind == ObjectErrorKind.TransportFailure {
+        retryable = true;
+    } else if kind == ObjectErrorKind.ServiceFailure && (error.status == 429 || error.status >= 500) {
+        retryable = true;
+    }
+    let rule = "object.s3.failure";
+    if kind == ObjectErrorKind.NotFound {
+        rule = "object.s3.not-found";
+    } else if kind == ObjectErrorKind.PreconditionFailed {
+        rule = "object.s3.precondition";
+    } else if kind == ObjectErrorKind.TransportFailure {
+        rule = "object.s3.transport";
+    } else if kind == ObjectErrorKind.ServiceFailure {
+        rule = "object.s3.service";
+    } else if kind == ObjectErrorKind.InvalidKey {
+        rule = "object.s3.key";
+    } else if kind == ObjectErrorKind.LimitExceeded {
+        rule = "object.s3.limit";
+    } else if kind == ObjectErrorKind.InvalidOptions {
+        rule = "object.s3.options";
+    } else if kind == ObjectErrorKind.Unsupported {
+        rule = "object.s3.unsupported";
+    }
+    return new ObjectError {
+        kind: kind, rule: rule, message: "S3 object backend rejected the operation", retryable: retryable, status: error.status, attempts: 1
+    };
+}
+fn _s3Metadata(entries: &S3MetadataEntry[]): ObjectMetadataEntry[] {
+    let result: ObjectMetadataEntry[] = [];
+    let index = 0;
+    while index < entries.length {
+        result.push(new ObjectMetadataEntry {
+            name: clone(&entries[index].name), value: clone(&entries[index].value)
+        });
+        index += 1;
+    }
+    return result;
+}
+fn _parseI64(text: &string): Result<i64, ObjectError> {
+    if text.length < 1 || text.length > 19 {
+        return Err(_backend("object.s3.content-range"));
+    }
+    let total = i64(0);
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 48 || unit > 57 {
+            return Err(_backend("object.s3.content-range"));
+        }
+        const digit = i64(unit - 48);
+        if total > (_I64_MAX - digit) / i64(10) {
+            return Err(_backend("object.s3.content-range"));
+        }
+        total = total * i64(10) + digit;
+        index += 1;
+    }
+    return Ok(total);
+}
+fn _contentRangeTotal(text: &string): Result<i64, ObjectError> {
+    const slash = indexOf(text, "/", 0);
+    if slash < 0 || slash + 1 >= text.length {
+        return Err(_backend("object.s3.content-range"));
+    }
+    const total = slice(text, slash + 1, text.length);
+    if total == "*" {
+        return Ok(i64(- 1));
+    }
+    const value = _parseI64(&total)?;
+    if value < 1 || value > OBJECT_MAX_OBJECT_BYTES {
+        return Err(_backend("object.s3.content-range"));
+    }
+    return Ok(value);
+}
+fn _s3MetadataValue(object: &S3Object): Result<ObjectMetadata, ObjectError> {
+    let size = object.contentLength;
+    if object.contentRange.length > 0 {
+        const total = _contentRangeTotal(&object.contentRange)?;
+        if total >= 0 {
+            size = total;
+        }
+    }
+    return Ok(new ObjectMetadata {
+        contentType: clone(&object.contentType), size: size, etag: clone(&object.etag), lastModified: clone(&object.lastModified), versionId: clone(&object.versionId), metadata: _s3Metadata(&object.metadata)
+    });
+}
+fn _s3RangeHeader(range: &ObjectRange): S3Header {
+    const end = range.start + range.length - 1;
+    return new S3Header {
+        name: "Range", value: "bytes=" + toString(range.start) + "-" + toString(end)
+    };
+}
+
+/// Captured adapter state. A Shared handle keeps one copy of the transport,
+/// credentials and timestamp function while each operation is called.
+struct _S3Adapter {
+    send: S3Transport;
+    client: S3Client;
+    credentials: S3Credentials;
+    bucket: string;
+    timestamp: fn(): string;
+}
+
+/// Adapts `std/storage/s3` to `ObjectBackend` using the caller's transport and
+/// S3 signer. The returned backend validates bucket and key through the S3
+/// module; no socket is opened here.
+export fn s3ObjectBackend(transport: S3Transport, client: &S3Client, credentials: &S3Credentials, bucket: &string, options: &S3ObjectBackendOptions): Result<ObjectBackend, ObjectError> {
+    match validateBucket(bucket) {
+        Ok(_) => {}, Err(error) => {
+            return Err(_s3Error(&error));
+        },
+    }
+    const adapter = share(new _S3Adapter {
+        send: transport, client: clone(client), credentials: clone(credentials), bucket: clone(bucket), timestamp: clone(&options.amzDate)
+    });
+    const headAdapter = clone(&adapter);
+    const getAdapter = clone(&adapter);
+    const putAdapter = clone(&adapter);
+    const deleteAdapter = clone(&adapter);
+    const listAdapter = clone(&adapter);
+    return Ok(new ObjectBackend {
+        head: (key: &string): Result<ObjectMetadata, ObjectError> => {
+            const text = clone(key); return read(headAdapter, (adapter): Result<ObjectMetadata, ObjectError> => {
+                const send = clone(&adapter.send); const timestamp = clone(&adapter.timestamp); const result = s3HeadObject(send, &adapter.client, &adapter.credentials, &adapter.bucket, &text, new S3HeadObjectOptions {
+                    amzDate: timestamp()
+                }); return match result {
+                    Ok(object) => _s3MetadataValue(&object), Err(error) => Err(_s3Error(&error)),
+                };
+            });
+        }, get: (key: &string, request: &ObjectGetOptions): Result<ObjectRead, ObjectError> => {
+            const text = clone(key); const input = clone(request); return read(getAdapter, (adapter): Result<ObjectRead, ObjectError> => {
+                let headers: S3Header[] = []; match &input.range {
+                    value: ObjectRange => {
+                        headers.push(_s3RangeHeader(&value));
+                    }, null => {}
+                }
+                const send = clone(&adapter.send); const timestamp = clone(&adapter.timestamp); const result = s3GetObject(send, &adapter.client, &adapter.credentials, &adapter.bucket, &text, new S3GetObjectOptions {
+                    amzDate: timestamp(), maxBytes: input.maxBytes, headers: headers
+                }); return match result {
+                    Ok(object) => match _s3MetadataValue(&object) {
+                        Ok(metadata) => Ok(new ObjectRead {
+                            key: clone(&text), metadata: metadata, range: clone(&input.range), body: clone(&object.body)
+                        }), Err(error) => Err(error),
+                    }, Err(error) => Err(_s3Error(&error)),
+                };
+            });
+        }, put: (key: &string, body: &u8[], request: &ObjectPutOptions): Result<ObjectPutResult, ObjectError> => {
+            const text = clone(key); const bytes = clone(body); const input = clone(request); return read(putAdapter, (adapter): Result<ObjectPutResult, ObjectError> => {
+                let metadata: S3MetadataEntry[] = []; let index = 0; while index < input.metadata.length {
+                    metadata.push(new S3MetadataEntry {
+                        name: clone(&input.metadata[index].name), value: clone(&input.metadata[index].value)
+                    }); index += 1;
+                }
+                const send = clone(&adapter.send); const timestamp = clone(&adapter.timestamp); const result = s3PutObject(send, &adapter.client, &adapter.credentials, &adapter.bucket, &text, &bytes, new S3PutObjectOptions {
+                    amzDate: timestamp(), contentType: clone(&input.contentType), metadata: metadata
+                }); return match result {
+                    Ok(written) => Ok(new ObjectPutResult {
+                        etag: clone(&written.etag), versionId: clone(&written.versionId), size: i64(bytes.length)
+                    }), Err(error) => Err(_s3Error(&error)),
+                };
+            });
+        }, delete: (key: &string, request: &ObjectDeleteOptions): Result<ObjectDeleteResult, ObjectError> => {
+            const text = clone(key); return read(deleteAdapter, (adapter): Result<ObjectDeleteResult, ObjectError> => {
+                const send = clone(&adapter.send); const timestamp = clone(&adapter.timestamp); const result = s3DeleteObject(send, &adapter.client, &adapter.credentials, &adapter.bucket, &text, new S3DeleteObjectOptions {
+                    amzDate: timestamp()
+                }); return match result {
+                    Ok(deleted) => Ok(new ObjectDeleteResult {
+                        status: deleted.status, versionId: clone(&deleted.versionId)
+                    }), Err(error) => Err(_s3Error(&error)),
+                };
+            });
+        }, list: (request: &ObjectListOptions): Result<ObjectListPage, ObjectError> => {
+            const input = clone(request); return read(listAdapter, (adapter): Result<ObjectListPage, ObjectError> => {
+                const send = clone(&adapter.send); const timestamp = clone(&adapter.timestamp); const result = s3ListObjects(send, &adapter.client, &adapter.credentials, &adapter.bucket, new S3ListObjectsOptions {
+                    amzDate: timestamp(), prefix: clone(&input.prefix), delimiter: clone(&input.delimiter), maxKeys: input.maxKeys, continuationToken: clone(&input.continuationToken), startAfter: clone(&input.startAfter)
+                }); return match result {
+                    Ok(page) => {
+                        let objects: ObjectListedObject[] = []; let index = 0; while index < page.contents.length {
+                            const object = &page.contents[index]; objects.push(new ObjectListedObject {
+                                key: clone(&object.key), size: object.size, etag: clone(&object.etag), lastModified: clone(&object.lastModified), storageClass: clone(&object.storageClass)
+                            }); index += 1;
+                        }
+                        return Ok(new ObjectListPage {
+                            objects: objects, commonPrefixes: clone(&page.commonPrefixes), nextContinuationToken: clone(&page.nextContinuationToken), truncated: page.isTruncated
+                        });
+                    }, Err(error) => Err(_s3Error(&error)),
+                };
+            });
+        }
+    });
+}

@@ -82,6 +82,39 @@ typedef struct {
 } VHost;
 static const VHost *host;
 void vr_set_host(const VHost *api) { host = api; }
+/* x86 CPUID and XGETBV probe used by std/hardware. The result is ten native
+   u64 cells so the Veyra side never depends on a C aggregate layout:
+     0 max basic leaf, 1..4 leaf 1 EAX/EBX/ECX/EDX,
+     5..8 leaf 7 subleaf 0 EAX/EBX/ECX/EDX, 9 XCR0.
+   XCR0 is written only when leaf 1 advertises both XSAVE and OSXSAVE, so
+   XGETBV is never executed when the OS has not enabled the instruction. */
+void vr_cpu_x86_probe(uint64_t address) {
+    uint64_t *out = (uint64_t *)(uintptr_t)address;
+    if (!out) { return; }
+    for (int index = 0; index < 10; index += 1) { out[index] = 0; }
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    uint32_t eax = 0; uint32_t ebx = 0; uint32_t ecx = 0; uint32_t edx = 0;
+    __asm__ volatile ("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    const uint32_t maxBasic = eax;
+    out[0] = (uint64_t)maxBasic;
+    if (maxBasic >= 1u) {
+        eax = 1u; ebx = 0u; ecx = 0u; edx = 0u;
+        __asm__ volatile ("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+        out[1] = (uint64_t)eax; out[2] = (uint64_t)ebx; out[3] = (uint64_t)ecx; out[4] = (uint64_t)edx;
+        if ((ecx & (1u << 26)) != 0u && (ecx & (1u << 27)) != 0u) {
+            uint32_t low = 0; uint32_t high = 0;
+            __asm__ volatile ("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+            out[9] = ((uint64_t)high << 32) | (uint64_t)low;
+        }
+    }
+    if (maxBasic >= 7u) {
+        eax = 7u; ebx = 0u; ecx = 0u; edx = 0u;
+        __asm__ volatile ("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+        out[5] = (uint64_t)eax; out[6] = (uint64_t)ebx; out[7] = (uint64_t)ecx; out[8] = (uint64_t)edx;
+    }
+#endif
+}
+
 _Noreturn void vr_fail(int32_t code) {
     const char *message = "panic";
     switch (code) {

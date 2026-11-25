@@ -2,7 +2,107 @@
 # Build the compiler with the optimized development profile: O2 native code,
 # no debug metadata, split LLVM units and the content-addressed object cache.
 # Release artifacts keep their separate --release path.
+#
+# Compiler logic does not include the generated embedded standard data; in a
+# repository tree the runtime standard bundle supplies std. A build receipt
+# therefore lets an unchanged compiler source tree reuse the existing binary
+# even after a std-only edit. Pass --force to rebuild regardless.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-out=${1:-"$root/build/veyra-dev"}
-exec "$root/bin/veyra" build "$root/compiler/main.ve" --dev -o "$out"
+force=0
+print_digest=0
+out=""
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --force) force=1; shift ;;
+        --print-digest) print_digest=1; shift ;;
+        -h|--help) echo "usage: $0 [--force | --print-digest] [OUTPUT]" >&2; exit 0 ;;
+        *) out=$1; shift ;;
+    esac
+done
+out=${out:-"$root/build/veyra-dev"}
+compiler=${VEYRA:-"$root/bin/veyra"}
+receipt="$out.source-digest"
+
+source_digest() {
+    python3 - "$root" <<'PY'
+import hashlib
+import os
+import sys
+
+root = sys.argv[1]
+skip = {
+    os.path.join("compiler", "standard_sources.ve"),
+    os.path.join("compiler", "standard_catalog_data.ve"),
+}
+files = []
+for base in ("compiler", "extensions/jsx"):
+    start = os.path.join(root, base)
+    for directory, subdirectories, names in os.walk(start):
+        if os.path.relpath(directory, root).split(os.sep)[:2] == ["compiler", "tests"]:
+            subdirectories[:] = []
+            continue
+        for name in names:
+            if not name.endswith(".ve"):
+                continue
+            path = os.path.join(directory, name)
+            relative = os.path.relpath(path, root)
+            if relative in skip:
+                continue
+            files.append(relative)
+files.sort()
+digest = hashlib.sha256()
+digest.update(b"compiler-dev-v1\n")
+for relative in files:
+    digest.update(relative.encode("utf-8"))
+    digest.update(b"\0")
+    with open(os.path.join(root, relative), "rb") as handle:
+        while True:
+            block = handle.read(1 << 20)
+            if not block:
+                break
+            digest.update(block)
+    digest.update(b"\0")
+print(digest.hexdigest())
+PY
+}
+
+refresh_bundle() {
+    if [ ! -x "$out" ]; then return 0; fi
+    generator="$root/tools/dist/generate_std_bundle"
+    stale=0
+    [ -x "$generator" ] || stale=1
+    for source in "$root/tools/generate_std_bundle.ve" "$root/tools/generate_sources.ve" "$root/tools/generate_catalog.ve"; do
+        [ -f "$source" ] || continue
+        [ "$source" -nt "$generator" ] && stale=1
+    done
+    if [ "$stale" -eq 1 ]; then
+        mkdir -p "$root/tools/dist"
+        if ! "$out" build "$root/tools/generate_std_bundle.ve" -o "$generator" >/dev/null 2>&1; then
+            echo "compiler-dev: warning: could not build the standard bundle generator" >&2
+            return 0
+        fi
+    fi
+    if ! "$generator" --project "$root" >/dev/null 2>&1; then
+        echo "compiler-dev: warning: could not refresh the standard bundle manifest" >&2
+    fi
+}
+
+current=$(source_digest)
+if [ "$print_digest" -eq 1 ]; then
+    printf '%s\n' "$current"
+    exit 0
+fi
+if [ "$force" -eq 0 ] && [ -x "$out" ] && [ -f "$receipt" ] && [ "$(cat "$receipt")" = "$current" ]; then
+    manifest="$root/std/.veyra-standard-bundle.json"
+    if [ ! -f "$manifest" ] || [ -n "$(find "$root/std" -name '*.ve' -newer "$manifest" -print -quit 2>/dev/null)" ] || [ "$root/tools/standard_exports.json" -nt "$manifest" ]; then
+        echo "compiler-dev: standard bundle manifest is stale; run tools/generate_std_bundle.ve" >&2
+    fi
+    echo "compiler-dev: compiler sources unchanged; reused $out"
+    exit 0
+fi
+
+"$compiler" build "$root/compiler/main.ve" --dev -o "$out"
+printf '%s\n' "$current" > "$receipt"
+refresh_bundle
+echo "compiler-dev: built $out"

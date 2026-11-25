@@ -1,12 +1,16 @@
 // veyra test: finds the files that declare tests, builds each one as a test
 // program and runs its tests. With --watch it waits for changes and reruns
 // the files whose sources changed, including newly added test files.
+// --file-jobs runs independent files in isolated compiler processes; the
+// default of one keeps the original sequential build order and shared state.
 import { eprint, print } from "std/io";
 import { readText, readDirectory, kind, FileKind, canonicalize } from "std/fs";
 import { readSourceFile } from "./source_file";
 import { join, parent, fileName, extension } from "std/path";
-import { split, startsWith, trimStart, endsWith, slice, codeUnitAt, toString } from "std/text";
+import { split, startsWith, trimStart, endsWith, slice, codeUnitAt, toString, fromUtf8Lossy, indexOf, lastIndexOf } from "std/text";
 import { sort } from "std/collections";
+import { Child, poll, startWithOptions, stopGroup } from "std/process";
+import { executablePath } from "std/platform";
 import { monotonicNanos } from "std/time";
 import { clone, replace } from "std/memory";
 import { Invocation } from "./cli_args";
@@ -20,7 +24,7 @@ import { hostTarget } from "./target";
 import {executableTestTarget} from "./test_target";
 import {ProfileCommand,ProjectProfile} from "./project_profile";
 import {hostedTestProfile, profileTargetTriple, renderProfileDiagnostic, resolveCommandProfile} from "./project_profile_command";
-import { environment, waitMillis } from "./platform_io";
+import { environment, waitMillis, writeStdout, writeStderrBytes } from "./platform_io";
 import { snapshot, changedPaths, WatchSnapshot } from "./dev_watch";
 import { Json, JsonEntry, stringify, integer } from "std/json";
 import { TestTotals, TestFileRunReport, reportColors, runTestFileReport, reportCompileFailure, printTestSummary } from "./test_report";
@@ -317,6 +321,177 @@ fn affected(dependencies: &string[], changed: &string[]): bool {
     }
     return false;
 }
+// One file run by a private compiler process. File-level parallelism is
+// deliberately process isolation: each file has its own parse state and test
+// executable. Children of one project still share its .veyra build cache lock,
+// so native compile/link phases may serialize while parsing and test execution
+// overlap. Tests that share a native or global resource must stay on
+// --file-jobs 1.
+struct TestFileChild {
+    file: string;
+    child: Child;
+    output: u8[];
+    errors: u8[];
+    exitStatus: int;
+    done: bool;
+}
+fn testFileArguments(invocation: &Invocation, file: &string): string[] {
+    let arguments = ["test", clone(file)];
+    let index = 0;
+    while index < invocation.testFilters.length {
+        arguments.push("-t"); arguments.push(clone(invocation.testFilters[index])); index += 1;
+    }
+    if invocation.release { arguments.push("--release"); }
+    if invocation.memoryCheck { arguments.push("--memory-check"); }
+    if invocation.cache { arguments.push("--cache"); }
+    if invocation.cacheReport { arguments.push("--cache-report"); }
+    match invocation.target {
+        value: string => { arguments.push("--target"); arguments.push(clone(value)); },
+        null => {},
+    }
+    arguments.push("--jobs"); arguments.push(toString(invocation.testJobs));
+    let seconds = invocation.testTimeoutMillis / 1000;
+    if seconds < 1 { seconds = 1; }
+    arguments.push("--timeout"); arguments.push(toString(seconds));
+    return arguments;
+}
+fn stopTestFileChildren(children: &mut TestFileChild[]) {
+    let index = 0;
+    while index < children.length {
+        if !children[index].done {
+            match stopGroup(children[index].child) { Ok(_) => {}, Err(_) => {} }
+            children[index].done = true;
+        }
+        index += 1;
+    }
+}
+const maximumTestFileOutput = 67108864;
+struct FileSummary { files: int; failedFiles: int; passed: int; failed: int; unchecked: int; filtered: int; }
+fn numberAt(text: &string, start: int, stop: int): Result<int, string> {
+    let begin = start; while begin < stop && (text.codeUnitAt(begin)? == 32 || text.codeUnitAt(begin)? == 9) { begin += 1; }
+    let end = begin; while end < stop && text.codeUnitAt(end)? >= 48 && text.codeUnitAt(end)? <= 57 { end += 1; }
+    if end == begin { return Err("missing count in test summary"); }
+    let value = 0; let index = begin;
+    while index < end { value = value * 10 + text.codeUnitAt(index)? - 48; index += 1; }
+    return Ok(value);
+}
+// The number immediately before a suffix such as " не прошёл".
+fn numberBefore(text: &string, at: int): Result<int, string> {
+    let end = at; while end > 0 && (text.codeUnitAt(end - 1)? == 32 || text.codeUnitAt(end - 1)? == 9) { end -= 1; }
+    let begin = end; while begin > 0 && text.codeUnitAt(begin - 1)? >= 48 && text.codeUnitAt(begin - 1)? <= 57 { begin -= 1; }
+    if begin == end { return Err("missing count in test summary"); }
+    return numberAt(text, begin, end);
+}
+fn parenthesizedTotal(line: &string): Result<int, string> {
+    let open = indexOf(line, " (", 0); if open < 0 { return Err("missing test summary total"); }
+    open += 2;
+    const close = indexOf(line, ")", open); if close < 0 { return Err("missing test summary total"); }
+    return numberAt(line, open, close);
+}
+fn countedBefore(line: &string, suffix: &string): Result<int, string> {
+    const at = indexOf(line, suffix, 0);
+    if at < 0 { return Ok(0); }
+    return numberBefore(line, at);
+}
+fn parseFileSummary(text: &string): Result<FileSummary, string> {
+    const marker = "\n Файлы  ";
+    const at = lastIndexOf(text, marker); if at < 0 { return Err("missing test summary"); }
+    const lines = split(slice(text, at + 1, text.length), "\n");
+    if lines.length < 3 || !startsWith(lines[0], " Файлы  ") || !startsWith(lines[1], " Тесты  ") || !startsWith(lines[2], " Время  ") {
+        return Err("malformed test summary");
+    }
+    let result = new FileSummary { files: parenthesizedTotal(&lines[0])?, failedFiles: countedBefore(&lines[0], " не прош")?, passed: 0, failed: 0, unchecked: 0, filtered: 0 };
+    result.failed = countedBefore(&lines[1], " не прош")?;
+    result.unchecked = countedBefore(&lines[1], " без проверок")?;
+    const total = parenthesizedTotal(&lines[1])?;
+    result.passed = total - result.failed;
+    const filteredPrefix = ", отфильтровано ";
+    const filteredAt = indexOf(lines[1], filteredPrefix, 0);
+    if filteredAt >= 0 { result.filtered = numberAt(lines[1], filteredAt + filteredPrefix.length, lines[1].length)?; }
+    return Ok(result);
+}
+fn withoutFileSummary(text: &string): string {
+    const marker = "\n Файлы  ";
+    const at = lastIndexOf(text, marker);
+    if at < 0 { return text; }
+    return slice(text, 0, at);
+}
+fn runTestFilesParallel(invocation: &Invocation, files: &string[], jobs: int): Result<int, string> {
+    const started = monotonicNanos();
+    const program = executablePath()?;
+    let children: TestFileChild[] = [];
+    let next = 0; let running = 0; let failed = 0;
+    while next < files.length || running > 0 {
+        while running < jobs && next < files.length {
+            const arguments = testFileArguments(invocation, files[next]);
+            const child = match startWithOptions(program, arguments, "", [], false, true) {
+                Ok(value) => value,
+                Err(message) => { stopTestFileChildren(children); return Err(message); },
+            };
+            children.push(new TestFileChild { file: clone(files[next]), child: child, output: [], errors: [], exitStatus: 0, done: false });
+            next += 1; running += 1;
+        }
+        let progressed = false; let index = 0;
+        while index < children.length {
+            if !children[index].done {
+                const chunk = match poll(children[index].child) {
+                    Ok(value) => value,
+                    Err(message) => { stopTestFileChildren(children); return Err(message); },
+                };
+                if chunk.output.length > maximumTestFileOutput - children[index].output.length {
+                    stopTestFileChildren(children);
+                    return Err("test output exceeds its 64 MiB limit: " + children[index].file);
+                }
+                if chunk.error.length > maximumTestFileOutput - children[index].errors.length {
+                    stopTestFileChildren(children);
+                    return Err("test stderr exceeds its 64 MiB limit: " + children[index].file);
+                }
+                children[index].output.pushAll(chunk.output);
+                children[index].errors.pushAll(chunk.error);
+                if chunk.closed {
+                    children[index].done = true; running -= 1; progressed = true;
+                    match chunk.exitStatus {
+                        value: int => {
+                            children[index].exitStatus = value;
+                            if value != 0 { failed += 1; }
+                        },
+                        null => { children[index].exitStatus = 1; failed += 1; },
+                    }
+                }
+            }
+            index += 1;
+        }
+        if !progressed { waitMillis(10)?; }
+    }
+    // Reap completed children and close their descriptors. Parent-side output
+    // stays buffered until the deterministic replay below.
+    let index = 0;
+    while index < children.length {
+        match stopGroup(children[index].child) { Ok(_) => {}, Err(_) => {} }
+        index += 1;
+    }
+    // Replay per-file output in discovery order, never completion order, and
+    // fold the per-file summary lines into one run summary.
+    let totals = TestTotals.make();
+    index = 0;
+    while index < children.length {
+        const text = fromUtf8Lossy(children[index].output);
+        match parseFileSummary(&text) {
+            Ok(summary) => {
+                totals.files += summary.files; totals.failedFiles += summary.failedFiles;
+                totals.passed += summary.passed; totals.failed += summary.failed;
+                totals.unchecked += summary.unchecked; totals.filtered += summary.filtered;
+                writeStdout(withoutFileSummary(&text))?;
+            },
+            Err(_) => { writeStdout(text)?; },
+        }
+        writeStderrBytes(children[index].errors)?;
+        index += 1;
+    }
+    printTestSummary(totals, "", int((monotonicNanos() - started) / u64(1000000)), reportColors());
+    if failed > 0 { return Ok(1); }
+    return Ok(0);
+}
 export fn runTestCommand<Hook: LexExtension, Extension: ProjectMacroExtension>(invocation: &Invocation,
     hook: Hook, extension: &mut Extension): Result<int, string> {
     let cache=ModuleParseCache.make(); return runTestCommandWithCache(invocation,hook,extension,cache);
@@ -329,6 +504,13 @@ export fn runTestCommandWithCache<Hook: LexExtension, Extension: ProjectMacroExt
     const colors = reportColors(); let files = discover(invocation.testPaths)?;
     if files.length == 0 { print("Файлы с тестами не найдены."); return Ok(1); }
     if invocation.output != null && files.length > 1 { return Err( "-o needs exactly one test file"); }
+    if invocation.testFileJobs > 1 && files.length > 1 {
+        // Independent files run as isolated compiler processes. A watch loop
+        // and the single-report schema cannot be merged across processes yet.
+        if invocation.watch { return Err("--file-jobs cannot be combined with --watch"); }
+        if invocation.reportJson != null { return Err("--file-jobs cannot be combined with --report-json"); }
+        return runTestFilesParallel(invocation, files, invocation.testFileJobs);
+    }
     match invocation.reportJson{path:string=>{reportPathAllowed(&path)?;if invocation.watch{return Err("--report-json cannot be combined with --watch");}
         if files.length>maximumReportFiles{return Err("JSON test report is limited to 512 files");}},null=>{}}
     let started = monotonicNanos(); let totals = TestTotals.make(); let details = ""; let dependencies: string[][] = []; let index = 0;

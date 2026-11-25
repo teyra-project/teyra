@@ -59,6 +59,8 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
   getauxval/CPUID detection and forced overrides.
 - Fixed-array codegen: inline bounds checks and GEP instead of `vr_fixed_at`;
   SHA-256 9x, fixed-array kernels 15.3x.
+- Dynamic-array codegen and immutable aggregate caching: `vr_arr_at` call sites
+  9966 → 139, xxHash64 94x (3.53 GB/s), SHA-512 14.6x, CRC32 1.16x.
 
 ### Backend application framework
 

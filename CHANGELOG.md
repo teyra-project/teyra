@@ -46,6 +46,12 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
   path-preserving execution errors, batch and subscription guards, an
   OpenTelemetry span seam, and a self-contained GraphiQL-style page with no
   external assets or secret persistence.
+- GraphQL federation (`std/graphql/sdl`, `std/graphql/federation`): bounded SDL
+  parsing for `@key` entity metadata, deterministic composition of two
+  in-process subgraphs, `_service` and `_entities` execution through
+  caller-provided resolvers, root-only planning with entity fetches, and
+  representation/fetch/work limits. Cross-subgraph joins are rejected in this
+  slice.
 - Native compiler identity: CommonCrypto/OpenSSL/BCrypt SHA-256 with a
   known-answer self-test and pure-Veyra fallback; identity cost 22 ms instead
   of 2.37 s, warm compiler check 0.51 s with 505/505 parsed headers.

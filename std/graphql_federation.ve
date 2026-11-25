@@ -1,0 +1,1682 @@
+// Bounded GraphQL federation slice: SDL composition of in-process subgraphs,
+// entity metadata, root-field planning and entity fetches. Arbitrary
+// cross-subgraph joins are rejected. All limits are checked before a resolver
+// runs; unsupported SDL directives and definitions fail closed.
+import {GraphqlOperation,GraphqlSelection,GraphqlInput} from "std/graphql/language";
+import {GraphqlField,GraphqlParameter,GraphqlExecution} from "std/graphql/execute";
+import {
+    GraphqlLimits,GraphqlTelemetry,GraphqlRequestError,GraphqlSpanAttributes,GraphqlPreparedDocument,
+    validateGraphqlLimits,prepareGraphqlDocument,maskGraphqlExecution
+}
+from "std/graphql/limits";
+import {
+    GraphqlSdlLimits,GraphqlSdlDocument,GraphqlSdlType,GraphqlSdlField,GraphqlSdlParameter,
+    GraphqlSdlTypeRef,GraphqlSdlKey,parseGraphqlSdlDocument,renderGraphqlSdl
+}
+from "std/graphql/sdl";
+import {Json,JsonEntry,stringify} from "std/json";
+import {Map} from "std/maps";
+import {clone} from "std/memory";
+import {TextBuilder,toString,utf8} from "std/text";
+
+export struct GraphqlSubgraph {
+    name:string;
+    sdl:string;
+    // parent ("Query" or "Mutation"), root field name, coerced arguments.
+    resolveRoot:fn(&string,&string,&Json):Result<Json,string>;
+    // entity __typename, representation object with at least one valid key.
+    resolveEntity:fn(&string,&Json):Result<Json,string>;
+}
+
+export struct GraphqlFederationLimits {
+    maxSubgraphs:int=2;
+    maxSdlBytes:int=65536;
+    maxRepresentations:int=16;
+    maxRepresentationBytes:int=4096;
+    maxEntityFetches:int=32;
+    maxWork:int=4096;
+    limits:GraphqlLimits=new GraphqlLimits{};
+}
+
+export struct GraphqlFederation {
+    sdl:string;
+    private subgraphs:GraphqlSubgraph[];
+    private types:GraphqlSdlType[];
+    private entityNames:string[];
+    private entityKeys:Map<string,GraphqlSdlKey[]>;
+    private entityOwners:Map<string,int[]>;
+    private fieldOwners:Map<string,int[]>;
+    private declaredFields:Map<string,bool>;
+    private rootOwners:Map<string,int>;
+    private schemaFields:GraphqlField[];
+    private limits:GraphqlFederationLimits;
+}
+
+fn copyLimits(limits:&GraphqlLimits):GraphqlLimits =>
+    new GraphqlLimits{maxDocumentBytes:limits.maxDocumentBytes,maxDepth:limits.maxDepth,
+        maxComplexity:limits.maxComplexity,maxAliases:limits.maxAliases,
+        maxDirectives:limits.maxDirectives,maxWork:limits.maxWork,maxBatch:limits.maxBatch,
+        fieldWeight:limits.fieldWeight,objectWeight:limits.objectWeight,listWeight:limits.listWeight};
+
+fn copyFederationLimits(limits:&GraphqlFederationLimits):GraphqlFederationLimits =>
+    new GraphqlFederationLimits{maxSubgraphs:limits.maxSubgraphs,maxSdlBytes:limits.maxSdlBytes,
+        maxRepresentations:limits.maxRepresentations,maxRepresentationBytes:limits.maxRepresentationBytes,
+        maxEntityFetches:limits.maxEntityFetches,maxWork:limits.maxWork,limits:copyLimits(&limits.limits)};
+
+export fn validateGraphqlFederationLimits(limits:&GraphqlFederationLimits):Result<null,string>{
+    if limits.maxSubgraphs<1 || limits.maxSubgraphs>8 {
+        return Err("GraphQL federation maxSubgraphs must be in 1..8");
+    }
+    if limits.maxSdlBytes<1 || limits.maxSdlBytes>1048576 {
+        return Err("GraphQL federation maxSdlBytes must be in 1..1048576");
+    }
+    if limits.maxRepresentations<1 || limits.maxRepresentations>1024 {
+        return Err("GraphQL federation maxRepresentations must be in 1..1024");
+    }
+    if limits.maxRepresentationBytes<64 || limits.maxRepresentationBytes>1048576 {
+        return Err("GraphQL federation maxRepresentationBytes must be in 64..1048576");
+    }
+    if limits.maxEntityFetches<1 || limits.maxEntityFetches>4096 {
+        return Err("GraphQL federation maxEntityFetches must be in 1..4096");
+    }
+    if limits.maxWork<1 || limits.maxWork>65536 {
+        return Err("GraphQL federation maxWork must be in 1..65536");
+    }
+    validateGraphqlLimits(&limits.limits)?;
+    return Ok(null);
+}
+
+fn ownerKey(parent:&string,name:&string):string=>parent+"."+name;
+fn declaredKey(subgraph:int,parent:&string,name:&string):string =>
+    toString(subgraph)+"."+parent+"."+name;
+fn findType(types:&GraphqlSdlType[],name:&string):int{
+    let index=0;
+    while index<types.length {
+        if types[index].name==name {return index;}
+        index+=1;
+    }
+    return -1;
+}
+fn findField(fields:&GraphqlSdlField[],name:&string):int{
+    let index=0;
+    while index<fields.length {
+        if fields[index].name==name {return index;}
+        index+=1;
+    }
+    return -1;
+}
+fn sameRef(left:&GraphqlSdlTypeRef,right:&GraphqlSdlTypeRef):bool =>
+    left.name==right.name && left.list==right.list && left.itemRequired==right.itemRequired &&
+    left.required==right.required;
+fn sameParameters(left:&GraphqlSdlParameter[],right:&GraphqlSdlParameter[]):bool{
+    if left.length!=right.length {return false;}
+    let index=0;
+    while index<left.length {
+        if left[index].name!=right[index].name || !sameRef(&left[index].kind,&right[index].kind) {return false;}
+        index+=1;
+    }
+    return true;
+}
+fn containsIndex(values:&int[],wanted:int):bool{
+    let index=0;
+    while index<values.length {
+        if values[index]==wanted {return true;}
+        index+=1;
+    }
+    return false;
+}
+fn withIndex(values:int[],wanted:int):int[]{
+    if containsIndex(&values,wanted) {return values;}
+    values.push(wanted);
+    return values;
+}
+fn addOwner(owners:&mut Map<string,int[]>,key:string,index:int){
+    const current=match owners.get(&key) {value:int[]=>value,null=>[]};
+    owners.set(key,withIndex(current,index));
+}
+fn sameValues(left:&string[],right:&string[]):bool{
+    if left.length!=right.length {return false;}
+    let index=0;
+    while index<left.length {
+        let found=false;
+        let scan=0;
+        while scan<right.length {
+            if left[index]==right[scan] {found=true;break;}
+            scan+=1;
+        }
+        if !found {return false;}
+        index+=1;
+    }
+    return true;
+}
+fn sameKeys(left:&GraphqlSdlKey,right:&GraphqlSdlKey):bool{
+    if left.fields.length!=right.fields.length {return false;}
+    let index=0;
+    while index<left.fields.length {
+        if left.fields[index]!=right.fields[index] {return false;}
+        index+=1;
+    }
+    return true;
+}
+fn sameKeySets(left:&GraphqlSdlKey[],right:&GraphqlSdlKey[]):bool{
+    if left.length!=right.length {return false;}
+    let index=0;
+    while index<left.length {
+        let found=false;
+        let scan=0;
+        while scan<right.length {
+            if sameKeys(&left[index],&right[scan]) {found=true;break;}
+            scan+=1;
+        }
+        if !found {return false;}
+        index+=1;
+    }
+    return true;
+}
+fn refText(ref:&GraphqlSdlTypeRef):string{
+    let out=TextBuilder.make();
+    if ref.list {out.append("[");}
+    out.append(&ref.name);
+    if ref.list {
+        if ref.itemRequired {out.append("!");}
+        out.append("]");
+    }
+    if ref.required {out.append("!");}
+    return out.finish();
+}
+fn keysText(keys:&GraphqlSdlKey[]):string{
+    let out=TextBuilder.make();
+    let index=0;
+    while index<keys.length {
+        if index>0 {out.append(", ");}
+        let field=0;
+        while field<keys[index].fields.length {
+            if field>0 {out.append(" ");}
+            out.append(&keys[index].fields[field]);
+            field+=1;
+        }
+        index+=1;
+    }
+    return out.finish();
+}
+
+struct ComposedType {
+    name:string;
+    kind:string;
+    firstSubgraph:int;
+}
+struct ExternalDeclaration {
+    subgraph:int;
+    parent:string;
+    field:string;
+}
+
+// Compose one or two in-process subgraphs. Conflicts are rejected in
+// declaration order with a stable message naming both subgraphs.
+export fn composeGraphqlFederation(subgraphs:&GraphqlSubgraph[],
+    limits:&GraphqlFederationLimits):Result<GraphqlFederation,string>{
+    const settings=copyFederationLimits(limits);
+    validateGraphqlFederationLimits(&settings)?;
+    if subgraphs.length<1 || subgraphs.length>settings.maxSubgraphs {
+        return Err("GraphQL federation subgraph count must be in 1.."+toString(settings.maxSubgraphs));
+    }
+    let documents:GraphqlSdlDocument[]=[];
+    let names=Map<string,bool>.make();
+    let sdlSettings=new GraphqlSdlLimits{maxBytes:settings.maxSdlBytes,maxTypes:64,maxFields:512,
+        maxDirectives:512,maxKeyFields:16,maxTokens:8192};
+    let subgraphIndex=0;
+    while subgraphIndex<subgraphs.length {
+        const subgraph=&subgraphs[subgraphIndex];
+        if subgraph.name.length==0 || subgraph.name.length>128 {
+            return Err("GraphQL federation subgraph name must be 1..128 code units");
+        }
+        if names.has(&subgraph.name) {
+            return Err("duplicate GraphQL federation subgraph "+subgraph.name);
+        }
+        names.set(clone(subgraph.name),true);
+        documents.push(parseGraphqlSdlDocument(&subgraph.sdl,&sdlSettings)?);
+        subgraphIndex+=1;
+    }
+
+    let types:GraphqlSdlType[]=[];
+    let keyed=Map<string,bool>.make();
+    let entityKeys=Map<string,GraphqlSdlKey[]>.make();
+    let entityOwners=Map<string,int[]>.make();
+    let fieldOwners=Map<string,int[]>.make();
+    let declaredFields=Map<string,bool>.make();
+    let rootOwners=Map<string,int>.make();
+    let queryFields:GraphqlSdlField[]=[];
+    let mutationFields:GraphqlSdlField[]=[];
+    let externals:ExternalDeclaration[]=[];
+
+    subgraphIndex=0;
+    while subgraphIndex<subgraphs.length {
+        const document=&documents[subgraphIndex];
+        let typeCursor=0;
+        while typeCursor<document.types.length {
+            const source=&document.types[typeCursor];
+            const existing=findType(&types,&source.name);
+            let target=existing;
+            let firstSubgraph=subgraphIndex;
+            if existing<0 {
+                if types.length>=sdlSettings.maxTypes {
+                    return Err("GraphQL federation composition exceeds "+toString(sdlSettings.maxTypes)+" types");
+                }
+                target=types.length;
+                types.push(new GraphqlSdlType{name:source.name,kind:source.kind,fields:[],values:clone(source.values),keys:[]});
+            } else {
+                let scan=0;
+                while scan<subgraphIndex {
+                    if findType(&documents[scan].types,&source.name)>=0 {firstSubgraph=scan;break;}
+                    scan+=1;
+                }
+                if types[target].kind!=source.kind {
+                    return Err("GraphQL federation type conflict: "+source.name+" is "+types[target].kind+
+                        " in "+subgraphs[firstSubgraph].name+" and "+source.kind+" in "+subgraphs[subgraphIndex].name);
+                }
+            }
+            const hasKeys=source.keys.length>0;
+            if keyed.has(&source.name) {
+                if !hasKeys {
+                    let keyOrigin=0;
+                    let scan=0;
+                    while scan<subgraphIndex {
+                        if findType(&documents[scan].types,&source.name)>=0 && documents[scan].types[findType(&documents[scan].types,&source.name)].keys.length>0 {
+                            keyOrigin=scan;break;
+                        }
+                        scan+=1;
+                    }
+                    return Err("GraphQL federation key conflict: "+source.name+" has @key in "+
+                        subgraphs[keyOrigin].name+" but not in "+subgraphs[subgraphIndex].name);
+                }
+                const known=match entityKeys.get(&source.name){value:GraphqlSdlKey[]=>value,null=>[]};
+                if !sameKeySets(&known,&source.keys) {
+                    let keyOrigin=0;
+                    let scan=0;
+                    while scan<subgraphIndex {
+                        if findType(&documents[scan].types,&source.name)>=0 && documents[scan].types[findType(&documents[scan].types,&source.name)].keys.length>0 {
+                            keyOrigin=scan;break;
+                        }
+                        scan+=1;
+                    }
+                    return Err("GraphQL federation key conflict: "+source.name+" has keys \""+
+                        keysText(&known)+"\" in "+subgraphs[keyOrigin].name+" and \""+keysText(&source.keys)+
+                        "\" in "+subgraphs[subgraphIndex].name);
+                }
+            } else if hasKeys {
+                if existing>=0 {
+                    let keyless=0;
+                    let scan=0;
+                    while scan<subgraphIndex {
+                        if findType(&documents[scan].types,&source.name)>=0 {keyless=scan;break;}
+                        scan+=1;
+                    }
+                    return Err("GraphQL federation key conflict: "+source.name+" has @key in "+
+                        subgraphs[subgraphIndex].name+" but not in "+subgraphs[keyless].name);
+                }
+                keyed.set(clone(source.name),true);
+                entityKeys.set(clone(source.name),clone(source.keys));
+            }
+            if hasKeys {
+                const owners=match entityOwners.get(&source.name){value:int[]=>value,null=>[]};
+                entityOwners.set(clone(source.name),withIndex(owners,subgraphIndex));
+            }
+
+            if source.kind=="object" || source.kind=="input" {
+                let fieldCursor=0;
+                while fieldCursor<source.fields.length {
+                    const field=&source.fields[fieldCursor];
+                    const at=findField(&types[target].fields,&field.name);
+                    if at<0 {
+                        types[target].fields.push(clone(field));
+                    } else {
+                        const known=&types[target].fields[at];
+                        if !sameRef(&known.kind,&field.kind) || !sameParameters(&known.parameters,&field.parameters) {
+                            return Err("GraphQL federation field conflict: "+source.name+"."+field.name+" is "+
+                                refText(&known.kind)+" in "+subgraphs[firstSubgraph].name+" and "+
+                                refText(&field.kind)+" in "+subgraphs[subgraphIndex].name);
+                        }
+                    }
+                    if source.kind=="object" {
+                        declaredFields.set(declaredKey(subgraphIndex,&source.name,&field.name),true);
+                    }
+                    if source.kind=="object" && field.external {
+                        externals.push(new ExternalDeclaration{subgraph:subgraphIndex,parent:source.name,field:field.name});
+                    } else {
+                        addOwner(fieldOwners,ownerKey(&source.name,&field.name),subgraphIndex);
+                    }
+                    if source.name=="Query" || source.name=="Mutation" {
+                        const root=ownerKey(&source.name,&field.name);
+                        if rootOwners.has(&root) {
+                            const first=match rootOwners.get(&root){value:int=>value,null=>0};
+                            return Err("GraphQL federation root field conflict: "+root+" is defined by "+
+                                subgraphs[first].name+" and "+subgraphs[subgraphIndex].name);
+                        }
+                        rootOwners.set(clone(root),subgraphIndex);
+                        if source.name=="Query" {queryFields.push(clone(field));}
+                        else {mutationFields.push(clone(field));}
+                    }
+                    fieldCursor+=1;
+                }
+            } else if source.kind=="enum" {
+                if existing<0 {
+                    types[target].values=clone(source.values);
+                } else if !sameValues(&types[target].values,&source.values) {
+                    return Err("GraphQL federation enum conflict: "+source.name+" has different values in "+
+                        subgraphs[firstSubgraph].name+" and "+subgraphs[subgraphIndex].name);
+                }
+            }
+            typeCursor+=1;
+        }
+        subgraphIndex+=1;
+    }
+
+    // Every external field must be owned by a different subgraph.
+    let externalCursor=0;
+    while externalCursor<externals.length {
+        const external=&externals[externalCursor];
+        const key=ownerKey(&external.parent,&external.field);
+        const owners=match fieldOwners.get(&key){value:int[]=>value,null=>[]};
+        let other=false;
+        let scan=0;
+        while scan<owners.length {
+            if owners[scan]!=external.subgraph {other=true;break;}
+            scan+=1;
+        }
+        if !other {
+            return Err("GraphQL federation external field "+key+" is not owned by another subgraph");
+        }
+        externalCursor+=1;
+    }
+
+    // Entity keys must resolve to owned scalar fields. Map.keys follows
+    // insertion order, so the entity union and SDL stay deterministic.
+    let entityNames:string[]=entityKeys.keys();
+    let entityCursor=0;
+    while entityCursor<entityNames.length {
+        const name=&entityNames[entityCursor];
+        const typeAt=findType(&types,name);
+        if typeAt<0 {return Err("GraphQL federation entity type "+name+" is missing");}
+        if name=="Query" || name=="Mutation" {
+            return Err("GraphQL federation root type "+name+" cannot be an entity");
+        }
+        if types[typeAt].kind!="object" {
+            return Err("GraphQL federation entity type "+name+" must be an object");
+        }
+        const keys=match entityKeys.get(name){value:GraphqlSdlKey[]=>value,null=>[]};
+        let keyCursor=0;
+        while keyCursor<keys.length {
+            let fieldCursor=0;
+            while fieldCursor<keys[keyCursor].fields.length {
+                const key=ownerKey(name,&keys[keyCursor].fields[fieldCursor]);
+                const owners=match fieldOwners.get(&key){value:int[]=>value,null=>[]};
+                if owners.length==0 {
+                    return Err("GraphQL federation entity key "+key+" is not owned by any subgraph");
+                }
+                fieldCursor+=1;
+            }
+            keyCursor+=1;
+        }
+        entityCursor+=1;
+    }
+
+    // Build the composed SDL and its dynamic field table.
+    let composed:GraphqlSdlType[]=[];
+    let query=new GraphqlSdlType{name:"Query",kind:"object",fields:clone(queryFields),values:[],keys:[]};
+    query.fields.push(new GraphqlSdlField{name:"_service",kind:new GraphqlSdlTypeRef{name:"_Service",required:true},
+        parameters:[],external:false});
+    if entityNames.length>0 {
+        query.fields.push(new GraphqlSdlField{name:"_entities",
+            kind:new GraphqlSdlTypeRef{name:"_Entity",list:true,itemRequired:false,required:true},
+            parameters:[new GraphqlSdlParameter{name:"representations",
+                kind:new GraphqlSdlTypeRef{name:"_Any",list:true,itemRequired:true,required:true}}],
+            external:false});
+    }
+    composed.push(query);
+    if mutationFields.length>0 {
+        composed.push(new GraphqlSdlType{name:"Mutation",kind:"object",fields:clone(mutationFields),values:[],keys:[]});
+    }
+    let typeCursor=0;
+    while typeCursor<types.length {
+        const source=&types[typeCursor];
+        if source.name!="Query" && source.name!="Mutation" {
+            if source.kind=="object" {
+                let fields:GraphqlSdlField[]=[];
+                let fieldCursor=0;
+                while fieldCursor<source.fields.length {
+                    const key=ownerKey(&source.name,&source.fields[fieldCursor].name);
+                    const owners=match fieldOwners.get(&key){value:int[]=>value,null=>[]};
+                    if owners.length>0 {
+                        let field=clone(source.fields[fieldCursor]);
+                        field.external=false;
+                        fields.push(field);
+                    }
+                    fieldCursor+=1;
+                }
+                if fields.length==0 {
+                    return Err("GraphQL federation type "+source.name+" has no owned fields");
+                }
+                const keys=match entityKeys.get(&source.name){value:GraphqlSdlKey[]=>value,null=>[]};
+                composed.push(new GraphqlSdlType{name:source.name,kind:"object",fields:fields,values:[],keys:clone(keys)});
+            } else if source.kind=="input" {
+                let fields:GraphqlSdlField[]=[];
+                let fieldCursor=0;
+                while fieldCursor<source.fields.length {
+                    const key=ownerKey(&source.name,&source.fields[fieldCursor].name);
+                    const owners=match fieldOwners.get(&key){value:int[]=>value,null=>[]};
+                    if owners.length>0 {fields.push(clone(source.fields[fieldCursor]));}
+                    fieldCursor+=1;
+                }
+                composed.push(new GraphqlSdlType{name:source.name,kind:"input",fields:fields,values:[],keys:[]});
+            } else {
+                composed.push(new GraphqlSdlType{name:source.name,kind:source.kind,fields:[],values:clone(source.values),keys:[]});
+            }
+        }
+        typeCursor+=1;
+    }
+    composed.push(new GraphqlSdlType{name:"_Service",kind:"object",fields:[
+        new GraphqlSdlField{name:"sdl",kind:new GraphqlSdlTypeRef{name:"String",required:true},parameters:[],external:false}
+    ],values:[],keys:[]});
+    composed.push(new GraphqlSdlType{name:"_FieldSet",kind:"scalar",fields:[],values:[],keys:[]});
+    if entityNames.length>0 {
+        composed.push(new GraphqlSdlType{name:"_Any",kind:"scalar",fields:[],values:[],keys:[]});
+        composed.push(new GraphqlSdlType{name:"_Entity",kind:"union",fields:[],values:clone(entityNames),keys:[]});
+    }
+    let typeCount=0;
+    let fieldCount=0;
+    typeCursor=0;
+    while typeCursor<composed.length {
+        typeCount+=1;
+        fieldCount+=composed[typeCursor].fields.length;
+        typeCursor+=1;
+    }
+    if typeCount>sdlSettings.maxTypes || fieldCount>sdlSettings.maxFields {
+        return Err("GraphQL federation composed schema exceeds its type or field budget");
+    }
+    const document=new GraphqlSdlDocument{types:clone<GraphqlSdlType[]>(composed)};
+    const sdl=renderGraphqlSdl(&document)?;
+    const schemaFields=buildSchemaFields(&composed)?;
+
+    let subgraphCopies:GraphqlSubgraph[]=[];
+    subgraphIndex=0;
+    while subgraphIndex<subgraphs.length {
+        subgraphCopies.push(clone(subgraphs[subgraphIndex]));
+        subgraphIndex+=1;
+    }
+    return Ok(new GraphqlFederation{sdl:sdl,subgraphs:subgraphCopies,types:composed,
+        entityNames:entityNames,entityKeys:entityKeys,entityOwners:entityOwners,fieldOwners:fieldOwners,
+        declaredFields:declaredFields,rootOwners:rootOwners,schemaFields:schemaFields,limits:settings});
+}
+
+fn placeholder(root:&Json,args:&Json):Result<Json,string>=>Ok(Json.Null());
+fn schemaParameter(parameter:&GraphqlSdlParameter):GraphqlParameter =>
+    new GraphqlParameter{name:clone(parameter.name),scalar:clone(parameter.kind.name),required:parameter.kind.required};
+fn buildSchemaFields(types:&GraphqlSdlType[]):Result<GraphqlField[],string>{
+    let fields:GraphqlField[]=[];
+    let typeIndex=0;
+    while typeIndex<types.length {
+        const definition=&types[typeIndex];
+        if definition.kind=="object" {
+            let fieldIndex=0;
+            while fieldIndex<definition.fields.length {
+                const field=&definition.fields[fieldIndex];
+                let parameters:GraphqlParameter[]=[];
+                let parameterIndex=0;
+                while parameterIndex<field.parameters.length {
+                    parameters.push(schemaParameter(&field.parameters[parameterIndex]));
+                    parameterIndex+=1;
+                }
+                fields.push(new GraphqlField{parent:clone(definition.name),name:clone(field.name),
+                    resultType:clone(field.kind.name),required:field.kind.required,list:field.kind.list,
+                    itemRequired:field.kind.itemRequired,parameters:parameters,resolve:placeholder});
+                if fields.length>1024 {return Err("GraphQL federation schema exceeds its field budget");}
+                fieldIndex+=1;
+            }
+        }
+        typeIndex+=1;
+    }
+    return Ok(fields);
+}
+
+export fn federationServiceSdl(federation:&GraphqlFederation):string=>clone(federation.sdl);
+
+// A single subgraph can publish its own normalized SDL without composing.
+export fn graphqlSubgraphServiceSdl(source:&string,limits:&GraphqlFederationLimits):Result<string,string>{
+    const settings=copyFederationLimits(limits);
+    validateGraphqlFederationLimits(&settings)?;
+    let sdlSettings=new GraphqlSdlLimits{maxBytes:settings.maxSdlBytes,maxTypes:64,maxFields:512,
+        maxDirectives:512,maxKeyFields:16,maxTokens:8192};
+    const document=parseGraphqlSdlDocument(source,&sdlSettings)?;
+    return renderGraphqlSdl(&document);
+}
+
+// --- execution planning ---------------------------------------------------
+
+struct FedFailure {code:string; message:string;}
+fn fail(code:&string,message:&string):FedFailure => new FedFailure{code:clone(code),message:clone(message)};
+fn invalid(message:&string):FedFailure => fail("GRAPHQL_VALIDATION_FAILED",message);
+
+struct FedNode {
+    fragment:bool;
+    typeCondition:string;
+    name:string;
+    alias:string;
+    args:Json;
+    children:FedNode[];
+    owners:int[];
+    subgraph:int;
+    leaf:string;
+    leafKind:string;
+    list:bool;
+    itemRequired:bool;
+    required:bool;
+}
+struct FedRepresentation {
+    typeName:string;
+    value:Json;
+    valid:bool;
+    message:string;
+}
+struct FedRootPlan {
+    kind:string;
+    alias:string;
+    parent:string;
+    name:string;
+    args:Json;
+    children:FedNode[];
+    subgraph:int;
+    leaf:string;
+    leafKind:string;
+    list:bool;
+    itemRequired:bool;
+    required:bool;
+    representations:FedRepresentation[];
+}
+struct FedPlan {
+    roots:FedRootPlan[];
+    work:int;
+}
+struct FedState {
+    errors:Json[];
+    remaining:int;
+    fetches:int;
+}
+
+fn directiveCondition(variables:&Json,input:&GraphqlInput):Result<bool,string>{
+    match &input {
+        GraphqlInput.Literal(value)=>{
+            return match &value {
+                Json.Boolean(flag)=>Ok(flag),
+                _=>Err("GraphQL include directive requires a Boolean condition"),
+            };
+        },
+        GraphqlInput.Variable(name)=>{
+            return match variables.get(name) {
+                Json.Boolean(flag)=>Ok(flag),
+                _=>Err("GraphQL include directive requires a Boolean variable"),
+            };
+        },
+        _=>{return Err("GraphQL include directive requires a scalar condition");}
+    }
+}
+fn selected(selection:&GraphqlSelection,variables:&Json):Result<bool,string>{
+    let included=true;
+    let index=0;
+    while index<selection.directives.length {
+        const directive=&selection.directives[index];
+        const condition=directiveCondition(variables,&directive.condition)?;
+        if directive.name=="skip" {included=included && !condition;}
+        else {included=included && condition;}
+        index+=1;
+    }
+    return Ok(included);
+}
+fn resolveInput(input:&GraphqlInput,variables:&Json,depth:int):Result<Json,string>{
+    if depth>16 {return Err("GraphQL federation input nesting exceeds 16");}
+    match &input {
+        GraphqlInput.Literal(value)=>{return Ok(clone(value));},
+        GraphqlInput.Variable(name)=>{
+            return match variables.get(name) {
+                value:Json=>Ok(clone(value)),
+                null=>Err("undefined GraphQL variable $"+name),
+            };
+        },
+        GraphqlInput.List(items)=>{
+            let values:Json[]=[];
+            let index=0;
+            while index<items.length {
+                values.push(resolveInput(items[index],variables,depth+1)?);
+                index+=1;
+            }
+            return Ok(Json.Array(values));
+        },
+        GraphqlInput.Object(fields)=>{
+            let entries:JsonEntry[]=[];
+            let index=0;
+            while index<fields.length {
+                entries.push(new JsonEntry{key:clone(fields[index].name),
+                    value:resolveInput(&fields[index].value,variables,depth+1)?});
+                index+=1;
+            }
+            return Ok(Json.Object(entries));
+        },
+    }
+}
+fn prepareVariables(operation:&GraphqlOperation,variables:&Json):Result<Json,string>{
+    const entries=match &variables {
+        Json.Object(entries)=>clone<JsonEntry[]>(entries),
+        _=>{return Err("GraphQL federation variables must be an object");}
+    };
+    let result=entries;
+    let index=0;
+    while index<operation.variables.length {
+        const variable=&operation.variables[index];
+        let supplied=false;
+        let suppliedNull=false;
+        let scan=result.length;
+        while scan>0 {
+            scan-=1;
+            if result[scan].key==variable.name {
+                supplied=true;
+                suppliedNull=match &result[scan].value {Json.Null=>true,_=>false};
+                break;
+            }
+        }
+        if !supplied {
+            match &variable.defaultValue {
+                value:Json=>{result.push(new JsonEntry{key:clone(variable.name),value:clone(value)});},
+                null=>{
+                    if variable.required {
+                        return Err("missing variable $"+variable.name);
+                    }
+                }
+            }
+        } else if suppliedNull && variable.required {
+            return Err("null variable $"+variable.name);
+        }
+        index+=1;
+    }
+    return Ok(Json.Object(result));
+}
+fn integerText(value:&string):bool{
+    if value.length==0 {return false;}
+    let index=0;
+    if value.startsWith("-") {index=1;}
+    if index==value.length {return false;}
+    while index<value.length {
+        const unit=match value.codeUnitAt(index){Ok(value)=>value,Err(_)=>{return false;}};
+        if unit<48 || unit>57 {return false;}
+        index+=1;
+    }
+    return true;
+}
+fn enumHasValue(types:&GraphqlSdlType[],name:&string,value:&string):bool{
+    const index=findType(types,name);
+    if index<0 || types[index].kind!="enum" {return false;}
+    let scan=0;
+    while scan<types[index].values.length {
+        if types[index].values[scan]==value {return true;}
+        scan+=1;
+    }
+    return false;
+}
+fn validateArgumentValue(types:&GraphqlSdlType[],ref:&GraphqlSdlTypeRef,value:&Json,depth:int):Result<Json,string>{
+    if depth>16 {return Err("GraphQL federation argument nesting exceeds 16");}
+    if match &value {Json.Null=>true,_=>false} {
+        if ref.required {return Err("non-null GraphQL argument resolved to null");}
+        return Ok(Json.Null());
+    }
+    if ref.list {
+        const itemRef=new GraphqlSdlTypeRef{name:ref.name,list:false,itemRequired:false,required:ref.itemRequired};
+        match &value {
+            Json.Array(items)=>{
+                let converted:Json[]=[];
+                let index=0;
+                while index<items.length {
+                    converted.push(validateLeaf(types,&itemRef,&items[index],depth+1)?);
+                    index+=1;
+                }
+                return Ok(Json.Array(converted));
+            },
+            _=>{
+                return Ok(Json.Array([validateLeaf(types,&itemRef,value,depth+1)?]));
+            }
+        }
+    }
+    return validateLeaf(types,ref,value,depth);
+}
+fn validateLeaf(types:&GraphqlSdlType[],ref:&GraphqlSdlTypeRef,value:&Json,depth:int):Result<Json,string>{
+    if depth>16 {return Err("GraphQL federation argument nesting exceeds 16");}
+    match &value {
+        Json.Null=>{
+            if ref.required {return Err("non-null GraphQL argument resolved to null");}
+            return Ok(Json.Null());
+        },
+        _=>{}
+    }
+    if ref.name=="Int" {
+        match &value {Json.Number(raw)=>{if !integerText(raw){return Err("invalid Int argument");}return Ok(clone(value));},_=>{return Err("invalid Int argument");}}
+    }
+    if ref.name=="Float" {
+        match &value {Json.Number(_)=>{return Ok(clone(value));},_=>{return Err("invalid Float argument");}}
+    }
+    if ref.name=="String" {
+        match &value {Json.String(_)=>{return Ok(clone(value));},_=>{return Err("invalid String argument");}}
+    }
+    if ref.name=="Boolean" {
+        match &value {Json.Boolean(_)=>{return Ok(clone(value));},_=>{return Err("invalid Boolean argument");}}
+    }
+    if ref.name=="ID" {
+        match &value {
+            Json.String(_)=>{return Ok(clone(value));},
+            Json.Number(raw)=>{if !integerText(raw){return Err("invalid ID argument");}return Ok(clone(value));},
+            _=>{return Err("invalid ID argument");}
+        }
+    }
+    const index=findType(types,&ref.name);
+    if index<0 {return Ok(clone(value));}
+    if types[index].kind=="enum" {
+        match &value {
+            Json.String(text)=>{
+                if !enumHasValue(types,&ref.name,text){return Err("invalid enum argument");}
+                return Ok(clone(value));
+            },
+            _=>{return Err("invalid enum argument");}
+        }
+    }
+    if types[index].kind=="input" {
+        match &value {
+            Json.Object(entries)=>{
+                let provided=Map<string,bool>.make();
+                let scan=0;
+                while scan<entries.length {
+                    if provided.has(&entries[scan].key) {return Err("duplicate GraphQL input field");}
+                    provided.set(clone(entries[scan].key),true);
+                    scan+=1;
+                }
+                let converted:JsonEntry[]=[];
+                let matched=0;
+                const definition=&types[index];
+                let fieldCursor=0;
+                while fieldCursor<definition.fields.length {
+                    const field=&definition.fields[fieldCursor];
+                    match provided.get(&field.name) {
+                        value:bool=>{
+                            matched+=1;
+                            let found:Json|null=null;
+                            let entryCursor=0;
+                            while entryCursor<entries.length {
+                                if entries[entryCursor].key==field.name {found=clone(entries[entryCursor].value);break;}
+                                entryCursor+=1;
+                            }
+                            match found {
+                                item:Json=>{converted.push(new JsonEntry{key:clone(field.name),
+                                    value:validateArgumentValue(types,&field.kind,&item,depth+1)?});},
+                                null=>{}
+                            }
+                        },
+                        null=>{
+                            if field.kind.required {return Err("missing required GraphQL input field "+field.name);}
+                        }
+                    }
+                    fieldCursor+=1;
+                }
+                if matched<provided.size() {return Err("unknown GraphQL input field");}
+                return Ok(Json.Object(converted));
+            },
+            _=>{return Err("expected GraphQL input object");}
+        }
+    }
+    return Ok(clone(value));
+}
+
+fn argumentsFor(federation:&GraphqlFederation,field:&GraphqlSdlField,selection:&GraphqlSelection,
+    variables:&Json):Result<Json,string>{
+    let provided=Map<string,Json>.make();
+    let index=0;
+    while index<selection.arguments.length {
+        const argument=&selection.arguments[index];
+        let found=false;
+        let scan=0;
+        while scan<field.parameters.length {
+            if field.parameters[scan].name==argument.name {found=true;break;}
+            scan+=1;
+        }
+        if !found {return Err("unknown GraphQL argument "+argument.name+" on "+field.name);}
+        const value=resolveInput(&argument.value,variables,0)?;
+        provided.set(clone(argument.name),value);
+        index+=1;
+    }
+    let entries:JsonEntry[]=[];
+    index=0;
+    while index<field.parameters.length {
+        const parameter=&field.parameters[index];
+        match provided.get(&parameter.name) {
+            value:Json=>{
+                entries.push(new JsonEntry{key:clone(parameter.name),
+                    value:validateArgumentValue(&federation.types,&parameter.kind,&value,0)?});
+            },
+            null=>{
+                if parameter.kind.required {return Err("missing GraphQL argument "+parameter.name+" on "+field.name);}
+            }
+        }
+        index+=1;
+    }
+    return Ok(Json.Object(entries));
+}
+
+fn leafKind(federation:&GraphqlFederation,name:&string):string{
+    if name=="Int" || name=="Float" || name=="String" || name=="Boolean" || name=="ID" {return "scalar";}
+    const index=findType(&federation.types,name);
+    if index<0 {return "custom";}
+    const kind=federation.types[index].kind;
+    if kind=="enum" {return "enum";}
+    if kind=="object" {return "object";}
+    if kind=="scalar" {return "custom";}
+    return "invalid";
+}
+
+fn planSubgraphSelection(federation:&GraphqlFederation,subgraph:int,parent:&string,nodes:&GraphqlSelection[],
+    variables:&Json,depth:int):Result<FedNode[],string>{
+    if depth>32 {return Err("GraphQL federation selection depth exceeds 32");}
+    let planned:FedNode[]=[];
+    let index=0;
+    while index<nodes.length {
+        const node=&nodes[index];
+        const included=selected(node,variables)?;
+        if node.fragment {
+            if node.typeCondition!="" && node.typeCondition!=parent {
+                return Err("GraphQL fragment on "+node.typeCondition+" cannot apply to "+parent);
+            }
+            const children=planSubgraphSelection(federation,subgraph,parent,&node.children,variables,depth+1)?;
+            if included {planned.pushAll(&children);}
+            index+=1;
+            continue;
+        }
+        if node.name=="__typename" {
+            if node.arguments.length>0 || node.children.length>0 {
+                return Err("invalid GraphQL __typename selection");
+            }
+            if included {
+                planned.push(new FedNode{fragment:false,typeCondition:"",name:"__typename",alias:clone(node.alias),
+                    args:Json.Object([]),children:[],owners:[],subgraph:-1,leaf:"String",leafKind:"scalar",
+                    list:false,itemRequired:false,required:true});
+            }
+            index+=1;
+            continue;
+        }
+        const typeAt=findType(&federation.types,parent);
+        if typeAt<0 || federation.types[typeAt].kind!="object" {
+            return Err("unknown GraphQL federation object type "+parent);
+        }
+        const fieldAt=findField(&federation.types[typeAt].fields,&node.name);
+        if fieldAt<0 {return Err("unknown GraphQL field "+parent+"."+node.name);}
+        const field=&federation.types[typeAt].fields[fieldAt];
+        if field.parameters.length>0 {
+            return Err("GraphQL federation field arguments are only supported on root fields");
+        }
+        const declared=declaredKey(subgraph,parent,&node.name);
+        if !federation.declaredFields.has(&declared) {
+            return Err("GraphQL federation cross-subgraph field "+parent+"."+node.name+" is not supported");
+        }
+        const args=Json.Object([]);
+        const kind=leafKind(federation,&field.kind.name);
+        if kind=="invalid" {return Err("GraphQL federation field "+parent+"."+node.name+" has an invalid output type");}
+        if kind=="object" {
+            if node.children.length==0 {return Err("object field requires a selection set");}
+        } else if node.children.length>0 {
+            return Err("scalar field has a selection set");
+        }
+        let children:FedNode[]=[];
+        if node.children.length>0 {
+            children=planSubgraphSelection(federation,subgraph,&field.kind.name,&node.children,variables,depth+1)?;
+        }
+        if included {
+            planned.push(new FedNode{fragment:false,typeCondition:"",name:clone(node.name),alias:clone(node.alias),
+                args:args,children:children,owners:[subgraph],subgraph:subgraph,leaf:clone(field.kind.name),
+                leafKind:kind,list:field.kind.list,itemRequired:field.kind.itemRequired,required:field.kind.required});
+        }
+        index+=1;
+    }
+    return Ok(planned);
+}
+
+fn planEntityFields(federation:&GraphqlFederation,parent:&string,nodes:&GraphqlSelection[],
+    variables:&Json,depth:int):Result<FedNode[],string>{
+    if depth>32 {return Err("GraphQL federation entity selection depth exceeds 32");}
+    let planned:FedNode[]=[];
+    let index=0;
+    while index<nodes.length {
+        const node=&nodes[index];
+        const included=selected(node,variables)?;
+        if node.fragment {
+            if node.typeCondition!="" && node.typeCondition!=parent {
+                return Err("GraphQL fragment on "+node.typeCondition+" cannot apply to "+parent);
+            }
+            const children=planEntityFields(federation,parent,&node.children,variables,depth+1)?;
+            if included {planned.pushAll(&children);}
+            index+=1;
+            continue;
+        }
+        if node.name=="__typename" {
+            if node.arguments.length>0 || node.children.length>0 {
+                return Err("invalid GraphQL __typename selection");
+            }
+            if included {
+                planned.push(new FedNode{fragment:false,typeCondition:"",name:"__typename",alias:clone(node.alias),
+                    args:Json.Object([]),children:[],owners:[],subgraph:-1,leaf:"String",leafKind:"scalar",
+                    list:false,itemRequired:false,required:true});
+            }
+            index+=1;
+            continue;
+        }
+        const typeAt=findType(&federation.types,parent);
+        if typeAt<0 || federation.types[typeAt].kind!="object" {
+            return Err("unknown GraphQL federation entity type "+parent);
+        }
+        const fieldAt=findField(&federation.types[typeAt].fields,&node.name);
+        if fieldAt<0 {return Err("unknown GraphQL field "+parent+"."+node.name);}
+        const field=&federation.types[typeAt].fields[fieldAt];
+        if field.parameters.length>0 {
+            return Err("GraphQL federation field arguments are only supported on root fields");
+        }
+        const fieldKey=ownerKey(parent,&node.name);
+        const owners=match federation.fieldOwners.get(&fieldKey){value:int[]=>value,null=>[]};
+        if owners.length==0 {
+            return Err("GraphQL federation entity field "+parent+"."+node.name+" has no owner");
+        }
+        const args=Json.Object([]);
+        const kind=leafKind(federation,&field.kind.name);
+        if kind=="invalid" {return Err("GraphQL federation field "+parent+"."+node.name+" has an invalid output type");}
+        if kind=="object" {
+            if node.children.length==0 {return Err("object field requires a selection set");}
+        } else if node.children.length>0 {
+            return Err("scalar field has a selection set");
+        }
+        let children:FedNode[]=[];
+        if node.children.length>0 {
+            children=planSubgraphSelection(federation,owners[0],&field.kind.name,&node.children,variables,depth+1)?;
+        }
+        if included {
+            planned.push(new FedNode{fragment:false,typeCondition:"",name:clone(node.name),alias:clone(node.alias),
+                args:args,children:children,owners:clone(owners),subgraph:owners[0],leaf:clone(field.kind.name),
+                leafKind:kind,list:field.kind.list,itemRequired:field.kind.itemRequired,required:field.kind.required});
+        }
+        index+=1;
+    }
+    return Ok(planned);
+}
+
+fn planEntityTop(federation:&GraphqlFederation,nodes:&GraphqlSelection[],variables:&Json,
+    depth:int):Result<FedNode[],string>{
+    if depth>32 {return Err("GraphQL federation entity selection depth exceeds 32");}
+    let planned:FedNode[]=[];
+    let index=0;
+    while index<nodes.length {
+        const node=&nodes[index];
+        const included=selected(node,variables)?;
+        if node.fragment {
+            if node.typeCondition=="" {
+                return Err("GraphQL federation entity selections require a type condition");
+            }
+            if !federation.entityKeys.has(&node.typeCondition) {
+                return Err("unknown GraphQL federation entity type "+node.typeCondition);
+            }
+            const children=planEntityFields(federation,&node.typeCondition,&node.children,variables,depth+1)?;
+            if included {
+                planned.push(new FedNode{fragment:true,typeCondition:clone(node.typeCondition),name:"",alias:"",
+                    args:Json.Object([]),children:children,owners:[],subgraph:-1,leaf:"",leafKind:"",
+                    list:false,itemRequired:false,required:false});
+            }
+            index+=1;
+            continue;
+        }
+        if node.name!="__typename" {
+            return Err("GraphQL federation entity selections require an inline fragment");
+        }
+        if node.arguments.length>0 || node.children.length>0 {
+            return Err("invalid GraphQL __typename selection");
+        }
+        if included {
+            planned.push(new FedNode{fragment:false,typeCondition:"",name:"__typename",alias:clone(node.alias),
+                args:Json.Object([]),children:[],owners:[],subgraph:-1,leaf:"String",leafKind:"scalar",
+                list:false,itemRequired:false,required:true});
+        }
+        index+=1;
+    }
+    return Ok(planned);
+}
+
+fn planServiceSelection(nodes:&GraphqlSelection[],variables:&Json):Result<FedNode[],string>{
+    let planned:FedNode[]=[];
+    let index=0;
+    while index<nodes.length {
+        const node=&nodes[index];
+        const included=selected(node,variables)?;
+        if node.fragment {
+            if node.typeCondition!="" && node.typeCondition!="_Service" {
+                return Err("GraphQL fragment on "+node.typeCondition+" cannot apply to _Service");
+            }
+            const children=planServiceSelection(&node.children,variables)?;
+            if included {planned.pushAll(&children);}
+            index+=1;
+            continue;
+        }
+        let isSdl=false;
+        if node.name=="sdl" {isSdl=true;}
+        if node.name!="__typename" && !isSdl {
+            return Err("unknown GraphQL field _Service."+node.name);
+        }
+        if node.arguments.length>0 {return Err("_Service fields take no arguments");}
+        if node.children.length>0 {return Err("scalar field has a selection set");}
+        if included {
+            planned.push(new FedNode{fragment:false,typeCondition:"",name:clone(node.name),alias:clone(node.alias),
+                args:Json.Object([]),children:[],owners:[],subgraph:-1,leaf:"String",leafKind:"scalar",
+                list:false,itemRequired:false,required:true});
+        }
+        index+=1;
+    }
+    return Ok(planned);
+}
+
+fn representationSatisfiesKeys(federation:&GraphqlFederation,typeName:&string,value:&Json):bool{
+    const keys=match federation.entityKeys.get(typeName){value:GraphqlSdlKey[]=>value,null=>[]};
+    let keyIndex=0;
+    while keyIndex<keys.length {
+        let all=true;
+        let fieldIndex=0;
+        while fieldIndex<keys[keyIndex].fields.length {
+            const field=keys[keyIndex].fields[fieldIndex];
+            let found=false;
+            match &value {
+                Json.Object(entries)=>{
+                    let scan=0;
+                    while scan<entries.length {
+                        if entries[scan].key==field {
+                            match &entries[scan].value {Json.Null=>{},_=>{found=true;}}
+                            break;
+                        }
+                        scan+=1;
+                    }
+                },
+                _=>{}
+            }
+            if !found {all=false;break;}
+            fieldIndex+=1;
+        }
+        if all {return true;}
+        keyIndex+=1;
+    }
+    return false;
+}
+fn representationType(value:&Json):string{
+    match &value {
+        Json.Object(entries)=>{
+            let index=0;
+            while index<entries.length {
+                if entries[index].key=="__typename" {
+                    match &entries[index].value {Json.String(name)=>{return clone(name);},_=>{return "";}}
+                }
+                index+=1;
+            }
+        },
+        _=>{}
+    }
+    return "";
+}
+fn stringSize(value:&Json):Result<int,string>{
+    const text=stringify(value)?;
+    const bytes=utf8(&text)?;
+    return Ok(bytes.length);
+}
+fn planRepresentations(federation:&GraphqlFederation,value:&Json,
+    settings:&GraphqlFederationLimits):Result<FedRepresentation[],FedFailure>{
+    if match &value {Json.Array(_)=>false,_=>true} {
+        return Err(invalid("GraphQL federation representations must be a list"));
+    }
+    const items=match &value {Json.Array(items)=>clone<Json[]>(items),_=>[]};
+    if items.length>settings.maxRepresentations {
+        return Err(fail("GRAPHQL_REPRESENTATION_LIMIT",
+            "GraphQL federation representations exceed the count limit of "+toString(settings.maxRepresentations)));
+    }
+    let representations:FedRepresentation[]=[];
+    let index=0;
+    while index<items.length {
+        const size=match stringSize(&items[index]) {Ok(value)=>value,Err(_)=>{return Err(invalid("invalid GraphQL federation representation"));}};
+        if size>settings.maxRepresentationBytes {
+            return Err(fail("GRAPHQL_REPRESENTATION_LIMIT",
+                "GraphQL federation representation exceeds the byte limit of "+toString(settings.maxRepresentationBytes)));
+        }
+        const typeName=representationType(&items[index]);
+        let valid=false;
+        let message="invalid GraphQL federation representation";
+        if typeName=="" {
+            message="invalid GraphQL federation representation";
+        } else if !federation.entityKeys.has(&typeName) {
+            message="unknown GraphQL federation entity type";
+        } else if !representationSatisfiesKeys(federation,&typeName,&items[index]) {
+            message="invalid GraphQL federation representation";
+        } else {
+            valid=true;
+            message="";
+        }
+        representations.push(new FedRepresentation{typeName:typeName,value:clone(items[index]),valid:valid,message:message});
+        index+=1;
+    }
+
+    return Ok(representations);
+}
+
+fn planRootField(federation:&GraphqlFederation,parent:&string,node:&GraphqlSelection,variables:&Json,
+    settings:&GraphqlFederationLimits,depth:int):Result<FedRootPlan,FedFailure>{
+    if node.name=="__typename" {
+        if node.arguments.length>0 || node.children.length>0 {
+            return Err(invalid("invalid GraphQL __typename selection"));
+        }
+        return Ok(new FedRootPlan{kind:"typename",alias:clone(node.alias),parent:clone(parent),name:"__typename",
+            args:Json.Object([]),children:[],subgraph:-1,leaf:"String",leafKind:"scalar",
+            list:false,itemRequired:false,required:true,representations:[]});
+    }
+    if node.name=="_service" {
+        if parent!="Query" {return Err(invalid("_service is only available on Query"));}
+        if node.arguments.length>0 {return Err(invalid("_service takes no arguments"));}
+        if node.children.length==0 {return Err(invalid("_service requires a selection set"));}
+        const children=match planServiceSelection(&node.children,variables) {
+            Ok(value)=>value,Err(message)=>{return Err(invalid(message));}
+        };
+        return Ok(new FedRootPlan{kind:"service",alias:clone(node.alias),parent:clone(parent),name:"_service",
+            args:Json.Object([]),children:children,subgraph:-1,leaf:"_Service",leafKind:"object",
+            list:false,itemRequired:false,required:true,representations:[]});
+    }
+    if node.name=="_entities" {
+        if parent!="Query" {return Err(invalid("_entities is only available on Query"));}
+        if federation.entityNames.length==0 {return Err(invalid("unknown GraphQL field Query._entities"));}
+        if node.children.length==0 {return Err(invalid("_entities requires a selection set"));}
+        let representationsArgument:Json|null=null;
+        let index=0;
+        while index<node.arguments.length {
+            if node.arguments[index].name!="representations" {
+                return Err(invalid("unknown argument "+node.arguments[index].name+" on _entities"));
+            }
+            representationsArgument=match resolveInput(&node.arguments[index].value,variables,0) {
+                Ok(value)=>value,Err(message)=>{return Err(invalid(message));}
+            };
+            index+=1;
+        }
+        match representationsArgument {
+            value:Json=>{
+                const children=match planEntityTop(federation,&node.children,variables,depth+1) {
+                    Ok(value)=>value,Err(message)=>{return Err(invalid(message));}
+                };
+                const representations=planRepresentations(federation,&value,settings)?;
+                return Ok(new FedRootPlan{kind:"entities",alias:clone(node.alias),parent:clone(parent),name:"_entities",
+                    args:Json.Object([]),children:children,subgraph:-1,leaf:"_Entity",leafKind:"object",
+                    list:true,itemRequired:false,required:true,representations:representations});
+            },
+            null=>{return Err(invalid("_entities requires its representations argument"));}
+        }
+    }
+    const key=ownerKey(parent,&node.name);
+    const subgraph=match federation.rootOwners.get(&key){value:int=>value,null=>-1};
+    if subgraph<0 {return Err(invalid("unknown GraphQL field "+key));}
+    const typeAt=findType(&federation.types,parent);
+    if typeAt<0 {return Err(invalid("unknown GraphQL federation root type "+parent));}
+    const fieldAt=findField(&federation.types[typeAt].fields,&node.name);
+    if fieldAt<0 {return Err(invalid("unknown GraphQL field "+key));}
+    const field=&federation.types[typeAt].fields[fieldAt];
+    const args=match argumentsFor(federation,field,node,variables) {
+        Ok(value)=>value,Err(message)=>{return Err(invalid(message));}
+    };
+    const kind=leafKind(federation,&field.kind.name);
+    if kind=="invalid" {return Err(invalid("GraphQL federation field "+key+" has an invalid output type"));}
+    if kind=="object" {
+        if node.children.length==0 {return Err(invalid("object field requires a selection set"));}
+    } else if node.children.length>0 {
+        return Err(invalid("scalar field has a selection set"));
+    }
+    let children:FedNode[]=[];
+    if node.children.length>0 {
+        children=match planSubgraphSelection(federation,subgraph,&field.kind.name,&node.children,variables,depth+1) {
+            Ok(value)=>value,Err(message)=>{return Err(invalid(message));}
+        };
+    }
+    return Ok(new FedRootPlan{kind:"root",alias:clone(node.alias),parent:clone(parent),name:clone(node.name),
+        args:args,children:children,subgraph:subgraph,leaf:clone(field.kind.name),leafKind:kind,
+        list:field.kind.list,itemRequired:field.kind.itemRequired,required:field.kind.required,representations:[]});
+}
+
+fn flattenRootSelections(nodes:&GraphqlSelection[],parent:&string,variables:&Json,
+    out:&mut GraphqlSelection[]):Result<null,string>{
+    let index=0;
+    while index<nodes.length {
+        const node=&nodes[index];
+        const included=selected(node,variables)?;
+        if node.fragment {
+            if node.typeCondition!="" && node.typeCondition!=parent {
+                return Err("GraphQL fragment on "+node.typeCondition+" cannot apply to "+parent);
+            }
+            if included {flattenRootSelections(&node.children,parent,variables,out)?;}
+        } else if included {
+            out.push(clone(node));
+        }
+        index+=1;
+    }
+    return Ok(null);
+}
+
+fn planRoots(federation:&GraphqlFederation,operation:&GraphqlOperation,variables:&Json,
+    settings:&GraphqlFederationLimits):Result<FedPlan,FedFailure>{
+    let roots:FedRootPlan[]=[];
+    let aliases=Map<string,int>.make();
+    let parent="Query";
+    if operation.kind=="mutation" {parent="Mutation";}
+    let flatten:GraphqlSelection[]=[];
+    match flattenRootSelections(&operation.selections,parent,variables,flatten) {
+        Ok(_)=>{},
+        Err(message)=>{return Err(invalid(message));}
+    }
+    let index=0;
+    while index<flatten.length {
+        const node=&flatten[index];
+        const planned=planRootField(federation,parent,node,variables,settings,1)?;
+        match aliases.get(&planned.alias) {
+            existing:int=>{
+                const prior=&roots[existing];
+                const priorArgs=match stringify(&prior.args) {Ok(value)=>value,Err(_)=>{return Err(invalid("invalid GraphQL arguments"));}};
+                const nextArgs=match stringify(&planned.args) {Ok(value)=>value,Err(_)=>{return Err(invalid("invalid GraphQL arguments"));}};
+                if prior.kind!=planned.kind || prior.name!=planned.name || priorArgs!=nextArgs {
+                    return Err(invalid("conflicting GraphQL response name "+planned.alias));
+                }
+                roots[existing].children.pushAll(&planned.children);
+            },
+            null=>{
+                aliases.set(clone(planned.alias),roots.length);
+                roots.push(planned);
+            }
+        }
+        index+=1;
+    }
+    let work=0;
+    let fetches=0;
+    let representations=0;
+    let rootIndex=0;
+    while rootIndex<roots.length {
+        work+=1;
+        let stack:FedNode[]=clone(roots[rootIndex].children);
+        while stack.length>0 {
+            const node=clone(stack[stack.length-1]);
+            stack=stack.slice(0,stack.length-1);
+            work+=1;
+            let childIndex=0;
+            while childIndex<node.children.length {
+                stack.push(clone(node.children[childIndex]));
+                childIndex+=1;
+            }
+        }
+        if roots[rootIndex].kind=="entities" {
+            let repIndex=0;
+            while repIndex<roots[rootIndex].representations.length {
+                const rep=&roots[rootIndex].representations[repIndex];
+                representations+=1;
+                if rep.valid {
+                    const fields=collectEntityFields(&roots[rootIndex].children,&rep.typeName);
+                    work+=fields.length;
+                    let seen=Map<int,bool>.make();
+                    let fieldIndex=0;
+                    while fieldIndex<fields.length {
+                        const field=&fields[fieldIndex];
+                        if field.name!="__typename" && field.subgraph>=0 && !seen.has(field.subgraph) {
+                            seen.set(field.subgraph,true);
+                            fetches+=1;
+                        }
+                        fieldIndex+=1;
+                    }
+                }
+                repIndex+=1;
+            }
+        }
+        rootIndex+=1;
+    }
+    if representations>settings.maxRepresentations {
+        return Err(fail("GRAPHQL_REPRESENTATION_LIMIT",
+            "GraphQL federation representations exceed the count limit of "+toString(settings.maxRepresentations)));
+    }
+    if fetches>settings.maxEntityFetches {
+        return Err(fail("GRAPHQL_ENTITY_FETCH_LIMIT",
+            "GraphQL federation entity fetches exceed the limit of "+toString(settings.maxEntityFetches)));
+    }
+    return Ok(new FedPlan{roots:roots,work:work});
+}
+
+// --- execution ------------------------------------------------------------
+
+fn problem(state:&mut FedState,path:&Json[],message:string){
+    if state.errors.length<128 {
+        state.errors.push(Json.Object([new JsonEntry{key:"message",value:Json.String(message)},
+            new JsonEntry{key:"path",value:Json.Array(clone(path))}]));
+    }
+}
+fn collectEntityFieldsInto(nodes:&FedNode[],typeName:&string,seen:&mut Map<string,bool>,
+    collected:&mut FedNode[]){
+    let index=0;
+    while index<nodes.length {
+        const node=&nodes[index];
+        if node.fragment {
+            if node.typeCondition=="" || node.typeCondition==typeName {
+                collectEntityFieldsInto(&node.children,typeName,seen,collected);
+            }
+        } else if !seen.has(&node.alias) {
+            seen.set(clone(node.alias),true);
+            collected.push(clone(node));
+        }
+        index+=1;
+    }
+}
+fn collectEntityFields(nodes:&FedNode[],typeName:&string):FedNode[]{
+    let collected:FedNode[]=[];
+    let seen=Map<string,bool>.make();
+    collectEntityFieldsInto(nodes,typeName,seen,collected);
+    return collected;
+}
+fn validScalar(name:&string,value:&Json):bool{
+    if name=="Int" {
+        return match &value {Json.Number(raw)=>integerText(raw),_=>false};
+    }
+    if name=="Float" {return match &value {Json.Number(_)=>true,_=>false};}
+    if name=="String" {return match &value {Json.String(_)=>true,_=>false};}
+    if name=="Boolean" {return match &value {Json.Boolean(_)=>true,_=>false};}
+    if name=="ID" {
+        return match &value {Json.String(_)=>true,Json.Number(raw)=>integerText(raw),_=>false};
+    }
+    return true;
+}
+fn enumValid(federation:&GraphqlFederation,name:&string,value:&Json):bool{
+    const text=match &value {Json.String(text)=>clone(text),_=>{return false;}};
+    return enumHasValue(&federation.types,name,&text);
+}
+fn completeLeaf(federation:&GraphqlFederation,node:&FedNode,value:&Json,path:&Json[],state:&mut FedState):Json{
+    if node.leafKind=="enum" {
+        if !enumValid(federation,&node.leaf,value) {
+            problem(state,path,"invalid GraphQL scalar result");
+            return Json.Null();
+        }
+        return clone(value);
+    }
+    if node.leafKind=="custom" {return clone(value);}
+    if !validScalar(&node.leaf,value) {
+        problem(state,path,"invalid GraphQL scalar result");
+        return Json.Null();
+    }
+    return clone(value);
+}
+fn completeObject(federation:&GraphqlFederation,nodes:&FedNode[],typeName:&string,value:&Json,
+    path:&Json[],state:&mut FedState):Json{
+    let entries:JsonEntry[]=[];
+    let index=0;
+    while index<nodes.length {
+        const node=&nodes[index];
+        if state.remaining<=0 {
+            problem(state,path,"GraphQL operation work limit exceeded");
+            return Json.Null();
+        }
+        state.remaining-=1;
+        let here=clone(path);
+        here.push(Json.String(node.alias));
+        if node.name=="__typename" {
+            entries.push(new JsonEntry{key:clone(node.alias),value:Json.String(clone(typeName))});
+            index+=1;
+            continue;
+        }
+        const raw=match value.get(&node.name) {
+            value:Json=>clone(value),
+            null=>Json.Null(),
+        };
+        const oldErrors=state.errors.length;
+        const completed=completeNode(federation,node,&raw,state,&here);
+        if match &completed {Json.Null=>true,_=>false} && node.required {
+            if oldErrors==state.errors.length {
+                problem(state,&here,"non-null GraphQL field resolved to null");
+            }
+            return Json.Null();
+        }
+        entries.push(new JsonEntry{key:clone(node.alias),value:completed});
+        index+=1;
+    }
+    return Json.Object(entries);
+}
+fn completeOne(federation:&GraphqlFederation,node:&FedNode,value:&Json,state:&mut FedState,
+    path:&Json[],typeName:&string):Json{
+    if match &value {Json.Null=>true,_=>false} {return Json.Null();}
+    if node.leafKind=="object" {
+        match &value {
+            Json.Object(_)=>{return completeObject(federation,&node.children,typeName,value,path,state);},
+            _=>{problem(state,path,"invalid GraphQL object result");return Json.Null();}
+        }
+    }
+    return completeLeaf(federation,node,value,path,state);
+}
+fn completeNode(federation:&GraphqlFederation,node:&FedNode,value:&Json,state:&mut FedState,
+    path:&Json[]):Json{
+    if !node.list {return completeOne(federation,node,value,state,path,&node.leaf);}
+    if match &value {Json.Null=>true,_=>false} {return Json.Null();}
+    match &value {
+        Json.Array(items)=>{
+            if items.length>state.remaining {
+                problem(state,path,"GraphQL result exceeds its operation work limit");
+                return Json.Null();
+            }
+            state.remaining-=items.length;
+            let output:Json[]=[];
+            let index=0;
+            while index<items.length {
+                let itemPath=clone(path);
+                itemPath.push(Json.Number(toString(index)));
+                const oldErrors=state.errors.length;
+                const item=completeOne(federation,node,&items[index],state,&itemPath,&node.leaf);
+                if match &item {Json.Null=>true,_=>false} && node.itemRequired {
+                    if oldErrors==state.errors.length {
+                        problem(state,&itemPath,"non-null GraphQL item resolved to null");
+                    }
+                    return Json.Null();
+                }
+                output.push(item);
+                index+=1;
+            }
+            return Json.Array(output);
+        },
+        _=>{problem(state,path,"invalid GraphQL list result");return Json.Null();}
+    }
+}
+fn mergeEntity(value:&Json,out:&mut JsonEntry[]){
+    match &value {
+        Json.Object(entries)=>{
+            let index=0;
+            while index<entries.length {
+                let present=false;
+                let scan=0;
+                while scan<out.length {
+                    if out[scan].key==entries[index].key {present=true;break;}
+                    scan+=1;
+                }
+                if !present {out.push(new JsonEntry{key:clone(entries[index].key),value:clone(entries[index].value)});}
+                index+=1;
+            }
+        },
+        _=>{}
+    }
+}
+fn resolveEntityValue(federation:&GraphqlFederation,subgraph:int,typeName:&string,representation:&Json,
+    state:&mut FedState,path:&Json[]):Result<Json,string>{
+    state.fetches+=1;
+    const subgraphValue=&federation.subgraphs[subgraph];
+    const resolved=subgraphValue.resolveEntity(typeName,representation);
+    match resolved {
+        Ok(value)=>{return Ok(value);},
+        Err(_)=>{problem(state,path,"GraphQL resolver failed");return Err("resolver failed");}
+    }
+}
+fn executeEntities(federation:&GraphqlFederation,plan:&FedRootPlan,state:&mut FedState):Json{
+    let output:Json[]=[];
+    let index=0;
+    while index<plan.representations.length {
+        let path:Json[]=[Json.String(plan.alias),Json.Number(toString(index))];
+        if state.remaining<=0 {
+            problem(state,&path,"GraphQL operation work limit exceeded");
+            output.push(Json.Null());
+            index+=1;
+            continue;
+        }
+        state.remaining-=1;
+        const representation=&plan.representations[index];
+        if !representation.valid {
+            problem(state,&path,representation.message);
+            output.push(Json.Null());
+            index+=1;
+            continue;
+        }
+        const fields=collectEntityFields(&plan.children,representation.typeName);
+        let subgraphs:int[]=[];
+        let seen=Map<int,bool>.make();
+        let fieldIndex=0;
+        while fieldIndex<fields.length {
+            const field=&fields[fieldIndex];
+            if field.name!="__typename" && field.subgraph>=0 && !seen.has(field.subgraph) {
+                seen.set(field.subgraph,true);
+                subgraphs.push(field.subgraph);
+            }
+            fieldIndex+=1;
+        }
+        let merged:JsonEntry[]=[];
+        let failed=false;
+        let subgraphIndex=0;
+        while subgraphIndex<subgraphs.length {
+            const resolved=resolveEntityValue(federation,subgraphs[subgraphIndex],&representation.typeName,
+                &representation.value,state,&path);
+            match resolved {
+                Ok(value)=>{
+                    if match &value {Json.Null=>true,_=>false} {
+                        failed=true;
+                        break;
+                    }
+                    if match &value {Json.Object(_)=>false,_=>true} {
+                        problem(state,&path,"invalid GraphQL object result");
+                        failed=true;
+                        break;
+                    }
+                    mergeEntity(&value,merged);
+                },
+                Err(_)=>{failed=true;break;}
+            }
+            subgraphIndex+=1;
+        }
+        if failed {
+            output.push(Json.Null());
+            index+=1;
+            continue;
+        }
+        const value=Json.Object(merged);
+        const completed=completeObject(federation,&fields,&representation.typeName,&value,&path,state);
+        output.push(completed);
+        index+=1;
+    }
+    return Json.Array(output);
+}
+fn executeRootPlan(federation:&GraphqlFederation,plan:&FedRootPlan,state:&mut FedState):Json{
+    const path:Json[]=[Json.String(plan.alias)];
+    if plan.kind=="typename" {return Json.String(clone(plan.parent));}
+    if plan.kind=="service" {
+        const value=Json.Object([new JsonEntry{key:"sdl",value:Json.String(clone(federation.sdl))}]);
+        return completeObject(federation,&plan.children,"_Service",&value,&path,state);
+    }
+    if plan.kind=="entities" {return executeEntities(federation,plan,state);}
+    const resolved=federation.subgraphs[plan.subgraph].resolveRoot(&plan.parent,&plan.name,&plan.args);
+    let value=Json.Null();
+    match resolved {
+        Ok(result)=>{value=result;},
+        Err(_)=>{problem(state,&path,"GraphQL resolver failed");}
+    }
+    const node=new FedNode{fragment:false,typeCondition:"",name:clone(plan.name),alias:clone(plan.alias),
+        args:clone(plan.args),children:clone(plan.children),owners:[plan.subgraph],subgraph:plan.subgraph,
+        leaf:clone(plan.leaf),leafKind:clone(plan.leafKind),list:plan.list,itemRequired:plan.itemRequired,
+        required:plan.required};
+    return completeNode(federation,&node,&value,state,&path);
+}
+fn executePlan(federation:&GraphqlFederation,plan:&FedPlan,maxWork:int):GraphqlExecution{
+    let state=new FedState{errors:[],remaining:maxWork,fetches:0};
+    let entries:JsonEntry[]=[];
+    let index=0;
+    while index<plan.roots.length {
+        if state.remaining<=0 {
+            const path:Json[]=[Json.String(plan.roots[index].alias)];
+            problem(state,&path,"GraphQL operation work limit exceeded");
+            return new GraphqlExecution{data:Json.Null(),errors:clone(state.errors)};
+        }
+        state.remaining-=1;
+        const oldErrors=state.errors.length;
+        const value=executeRootPlan(federation,&plan.roots[index],state);
+        if match &value {Json.Null=>true,_=>false} && plan.roots[index].required {
+            if oldErrors==state.errors.length {
+                const path:Json[]=[Json.String(plan.roots[index].alias)];
+                problem(state,&path,"non-null GraphQL field resolved to null");
+            }
+            return new GraphqlExecution{data:Json.Null(),errors:clone(state.errors)};
+        }
+        entries.push(new JsonEntry{key:clone(plan.roots[index].alias),value:value});
+        index+=1;
+    }
+    return new GraphqlExecution{data:Json.Object(entries),errors:clone(state.errors)};
+}
+
+fn spanFor(prepared:&GraphqlPreparedDocument):GraphqlSpanAttributes =>
+    new GraphqlSpanAttributes{operationKind:clone(prepared.cost.operationKind),
+        operationName:clone(prepared.operation.name),documentId:clone(prepared.documentId),
+        depth:prepared.cost.depth,complexity:prepared.cost.complexity,aliases:prepared.cost.aliases,
+        directives:prepared.cost.directives,fields:prepared.cost.fields,persisted:false,batchSize:1};
+fn startSpan(telemetry:&GraphqlTelemetry,attributes:&GraphqlSpanAttributes){
+    match &telemetry.onStart {callback:fn(&GraphqlSpanAttributes):void=>{callback(attributes);},null=>{}}
+}
+fn finishSpan(telemetry:&GraphqlTelemetry,attributes:&GraphqlSpanAttributes,status:int){
+    match &telemetry.onFinish {callback:fn(&GraphqlSpanAttributes,int):void=>{callback(attributes,status);},null=>{}}
+}
+fn requestError(failure:&FedFailure):GraphqlRequestError =>
+    new GraphqlRequestError{code:clone(failure.code),message:clone(failure.message),status:400,path:[]};
+
+export fn executeFederatedGraphql(federation:&GraphqlFederation,document:&string,operationName:string|null,
+    variables:&Json,limits:&GraphqlFederationLimits):Result<GraphqlExecution,GraphqlRequestError>{
+    return executeFederatedGraphql(federation,document,operationName,variables,limits,new GraphqlTelemetry{});
+}
+export fn executeFederatedGraphql(federation:&GraphqlFederation,document:&string,operationName:string|null,
+    variables:&Json,limits:&GraphqlFederationLimits,
+    telemetry:&GraphqlTelemetry):Result<GraphqlExecution,GraphqlRequestError>{
+    const settings=copyFederationLimits(limits);
+    match validateGraphqlFederationLimits(&settings) {
+        Ok(_)=>{},
+        Err(message)=>{return Err(new GraphqlRequestError{code:"GRAPHQL_LIMIT_CONFIGURATION",
+            message:message,status:500,path:[]});}
+    }
+    const prepared=prepareGraphqlDocument(document,operationName,&federation.schemaFields,&settings.limits)?;
+    if prepared.operation.kind=="subscription" {
+        return Err(new GraphqlRequestError{code:"GRAPHQL_VALIDATION_FAILED",
+            message:"GraphQL federation does not execute subscriptions",status:400,path:[]});
+    }
+    const preparedVariables=match prepareVariables(&prepared.operation,variables) {
+        Ok(value)=>value,
+        Err(message)=>{return Err(new GraphqlRequestError{code:"GRAPHQL_VALIDATION_FAILED",
+            message:message,status:400,path:[]});}
+    };
+    const attributes=spanFor(&prepared);
+    startSpan(telemetry,&attributes);
+    const plan=match planRoots(federation,&prepared.operation,&preparedVariables,&settings) {
+        Ok(value)=>value,
+        Err(failure)=>{finishSpan(telemetry,&attributes,400);return Err(requestError(&failure));}
+    };
+    if plan.work>settings.maxWork {
+        finishSpan(telemetry,&attributes,400);
+        return Err(new GraphqlRequestError{code:"GRAPHQL_WORK_LIMIT",
+            message:"GraphQL federation work exceeds the budget of "+toString(settings.maxWork),
+            status:400,path:[]});
+    }
+    const execution=executePlan(federation,&plan,settings.maxWork);
+    finishSpan(telemetry,&attributes,200);
+    return Ok(maskGraphqlExecution(&execution));
+}

@@ -13,9 +13,11 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
   invalidates stale receipts even without a version bump. Warm
   `check compiler/main.ve` fell from ~289 s to 2.94 s.
 - Parsed-module header index beside the receipt cache: warm
-  `check compiler/main.ve --cache` is 0.18-0.20 s versus 2.94 s receipt-only,
-  with 499/499 module headers reused, no lexing or parsing, and no cold
-  regression (252.8 s versus 272.4 s). Opt-in, bounded, project-relative and
+  `check compiler/main.ve --cache` is 2.24 s versus the 2.94 s receipt-only
+  baseline, with 503/503 module headers reused, no lexing or parsing, and no
+  cold regression (238.3 s). The remaining warm time is the pure-Veyra SHA-256
+  compiler identity (about 2.1 s for the 58 MiB executable); a fast native
+  identity provider is the next slice. Opt-in, bounded, project-relative and
   fail-closed.
 - `veyra check a.ve b.ve ... --jobs N`: independent entry files are checked in
   isolated compiler processes with ordered output; a 60-file corpus went from

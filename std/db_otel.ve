@@ -1,0 +1,793 @@
+// Opt-in OpenTelemetry wrappers for the database drivers.
+//
+// The wrapper is a value, not process-wide instrumentation. A caller creates
+// one `DbOtel` per database target and invokes the matching method; every
+// original driver entry point stays untouched and direct calls keep their
+// existing behavior. A span is started through `OtelHttp.databaseSpan`, which
+// owns W3C parent selection, sampling and attribute bounds. `db.system`,
+// `db.namespace` and `db.operation` are always attached when the target
+// namespace is valid; the stable driver error class is recorded as both
+// `error.type` and `db.error.class`, and every branch ends the span exactly
+// once.
+//
+// The wrappers never change a driver result. If the telemetry seam rejects the
+// span (for example, an invalid namespace), the driver call still runs and its
+// original `Result` is returned. Statements are opt-in because SQL and Redis
+// arguments may contain application data. The Redis wrapper records only the
+// bounded command name.
+//
+// Transaction outcomes are explicit. Success ends Unset; a driver error ends
+// Error with `db.outcome` set to `not_submitted`, `known_failure` or `unknown`.
+// A cancelled PostgreSQL async query ends as `postgresql.cancelled` with an
+// unknown outcome. Redis protocol failures close the client, so they are
+// reported as unknown rather than retried.
+@cfg(os == "macos" || os == "linux") {
+import {
+    DatabaseSpanOptions, OtelHttp, OtelHttpError, SpanScope
+}
+from "std/app_otel";
+import {
+    DbError, DbErrorKind, DbOperation, DbOutcome, SqlParameter
+}
+from "std/db/core";
+import {
+    PgConnection, PgResult, beginByHandle, commitByHandle, queryByHandle,
+    queryAsync as pgQueryAsync, queryAsyncUntil as pgQueryAsyncUntil, rollbackByHandle
+}
+from "std/db/postgresql";
+import {
+    MysqlCommandResult, MysqlError, MysqlErrorKind, MysqlSession, MysqlTransport,
+    queryMysql
+}
+from "std/db/mysql";
+import {
+    SqliteConnection, SqliteStatement, SqliteStep, bind as sqliteBind,
+    finalize as sqliteFinalize, prepare as sqlitePrepare, prepareSqliteUntil,
+    step as sqliteStep, stepSqliteUntil
+}
+from "std/db/sqlite";
+import {
+    RedisClient, RedisCommand, RedisPipelineEvent, RedisPipelineLimits, RedisPipelineReply,
+    RedisReply, execute as redisExecute, executeInPlace as redisExecuteInPlace,
+    executeInPlaceUntil as redisExecuteInPlaceUntil, executePipeline as redisExecutePipeline,
+    executePipelineUntil as redisExecutePipelineUntil
+}
+from "std/db/redis/client";
+import {
+    BsonDocument
+}
+from "std/mongodb/bson";
+import {
+    MongoClientError, MongoCommandReply, MongoConnection, MongoSessionId, MongoTransaction,
+    abortMongoTransaction, beginMongoTransaction, cloneMongoTransaction,
+    commitMongoTransaction, commitMongoTransactionWithWriteConcern, executeMongoCommand,
+    executeMongoCommandInSession
+}
+from "std/db/mongodb";
+import {
+    RespValue
+}
+from "std/db/redis/resp";
+import {
+    OtelAttribute, OtelStatusCode
+}
+from "std/observability/otel";
+import {
+    IoLoop
+}
+from "std/io_loop";
+import {
+    Future
+}
+from "std/tasks";
+import {
+    fromUtf8Lossy, isWellFormed, utf8
+}
+from "std/text";
+import {
+    clone, read, share
+}
+from "std/memory";
+
+export const DB_OTEL_SCOPE_VERSION: string = "0.1.0";
+export const DB_OTEL_SYSTEM_POSTGRESQL: string = "postgresql";
+export const DB_OTEL_SYSTEM_MYSQL: string = "mysql";
+export const DB_OTEL_SYSTEM_SQLITE: string = "sqlite";
+export const DB_OTEL_SYSTEM_REDIS: string = "redis";
+export const DB_OTEL_SYSTEM_MONGODB: string = "mongodb";
+
+export enum DbOtelErrorKind { InvalidConfig }
+
+export struct DbOtelError {
+    kind: DbOtelErrorKind;
+    rule: string;
+    message: string;
+}
+
+export struct DbOtelConfig {
+    namespace: string = "";
+    serverAddress: string = "";
+    serverPort: int = 0;
+    recordStatement: bool = false;
+}
+
+fn _error(kind: DbOtelErrorKind, rule: &string, message: &string): DbOtelError => new DbOtelError {
+    kind: kind, rule: rule, message: message
+};
+
+fn _bytes(text: &string): int {
+    if !isWellFormed(text) {
+        return - 1;
+    }
+    return match utf8(text) {
+        Ok(value) => {
+            return value.length;
+        }, Err(_) => {
+            return - 1;
+        }
+    };
+}
+
+fn _validConfig(config: &DbOtelConfig): bool {
+    const namespace = _bytes(&config.namespace);
+    const address = _bytes(&config.serverAddress);
+    if namespace < 0 || namespace > 256 {
+        return false;
+    }
+    if address < 0 || address > 255 {
+        return false;
+    }
+    return config.serverPort >= 0 && config.serverPort <= 65535;
+}
+
+struct _DbOtelState {
+    otel: OtelHttp;
+    system: string;
+    config: DbOtelConfig;
+}
+
+export struct DbOtel {
+    private _state: Shared<_DbOtelState>;
+}
+
+fn _make(otel: OtelHttp, system: &string, config: DbOtelConfig): Result<DbOtel, DbOtelError> {
+    if !_validConfig(&config) {
+        return Err(_error(DbOtelErrorKind.InvalidConfig, "db.otel.config", "database trace target is outside its bounded byte or port limits"));
+    }
+    return Ok(new DbOtel {
+        _state: share(new _DbOtelState {
+            otel: otel, system: clone(system), config: config
+        })
+    });
+}
+
+export fn DbOtel.postgres(otel: OtelHttp, config: DbOtelConfig): Result<Self, DbOtelError> => _make(otel, DB_OTEL_SYSTEM_POSTGRESQL, config);
+export fn DbOtel.mysql(otel: OtelHttp, config: DbOtelConfig): Result<Self, DbOtelError> => _make(otel, DB_OTEL_SYSTEM_MYSQL, config);
+export fn DbOtel.sqlite(otel: OtelHttp, config: DbOtelConfig): Result<Self, DbOtelError> => _make(otel, DB_OTEL_SYSTEM_SQLITE, config);
+export fn DbOtel.redis(otel: OtelHttp, config: DbOtelConfig): Result<Self, DbOtelError> => _make(otel, DB_OTEL_SYSTEM_REDIS, config);
+export fn DbOtel.mongodb(otel: OtelHttp, config: DbOtelConfig): Result<Self, DbOtelError> => _make(otel, DB_OTEL_SYSTEM_MONGODB, config);
+
+export fn DbOtel.system(self: &Self): string => read(self._state, value => clone(value.system));
+export fn DbOtel.config(self: &Self): DbOtelConfig => read(self._state, value => clone(value.config));
+
+struct _DbOtelView {
+    otel: OtelHttp;
+    system: string;
+    config: DbOtelConfig;
+}
+
+fn _view(state: &Shared<_DbOtelState>): _DbOtelView => read(state, value => new _DbOtelView {
+    otel: clone(value.otel), system: clone(value.system), config: clone(value.config)
+});
+
+fn _span(view: &_DbOtelView, operation: &string, statement: &string, fallbackNamespace: &string): Result<SpanScope, OtelHttpError> {
+    let namespace = clone(view.config.namespace);
+    if namespace.length == 0 {
+        namespace = clone(fallbackNamespace);
+    }
+    let options = new DatabaseSpanOptions {
+        system: clone(view.system), operation: clone(operation), namespace: namespace,
+        serverAddress: clone(view.config.serverAddress), serverPort: view.config.serverPort,
+        statement: ""
+    };
+    if view.config.recordStatement && statement.length > 0 {
+        options.statement = clone(statement);
+    }
+    return view.otel.databaseSpan(options);
+}
+
+fn _start(view: &_DbOtelView, operation: &string, statement: &string, fallbackNamespace: &string): SpanScope | null {
+    return match _span(view, operation, statement, fallbackNamespace) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return null;
+        }
+    };
+}
+
+export fn dbErrorClassName(kind: &DbErrorKind): string {
+    return match kind {
+        DbErrorKind.InvalidParameter => "invalid_parameter",
+        DbErrorKind.UnsupportedValue => "unsupported_value",
+        DbErrorKind.Conversion => "conversion",
+        DbErrorKind.Constraint => "constraint",
+        DbErrorKind.Busy => "busy",
+        DbErrorKind.Disconnected => "disconnected",
+        DbErrorKind.Cancelled => "cancelled",
+        DbErrorKind.DeadlineExceeded => "deadline_exceeded",
+        DbErrorKind.Provider => "provider",
+        DbErrorKind.OutcomeUnknown => "outcome_unknown",
+        DbErrorKind.InvalidTransactionState => "invalid_transaction_state",
+        DbErrorKind.InvalidResourceState => "invalid_resource_state"
+    };
+}
+
+export fn dbOutcomeName(outcome: &DbOutcome): string {
+    return match outcome {
+        DbOutcome.NotSubmitted => "not_submitted",
+        DbOutcome.KnownFailure => "known_failure",
+        DbOutcome.Unknown => "unknown"
+    };
+}
+
+export fn mysqlErrorClassName(kind: &MysqlErrorKind): string {
+    return match kind {
+        MysqlErrorKind.Configuration => "configuration",
+        MysqlErrorKind.Limit => "limit",
+        MysqlErrorKind.Framing => "framing",
+        MysqlErrorKind.Protocol => "protocol",
+        MysqlErrorKind.Handshake => "handshake",
+        MysqlErrorKind.Authentication => "authentication",
+        MysqlErrorKind.Transport => "transport",
+        MysqlErrorKind.Server => "server",
+        MysqlErrorKind.Unsupported => "unsupported",
+        MysqlErrorKind.State => "state",
+        MysqlErrorKind.Encoding => "encoding"
+    };
+}
+
+fn _mysqlOutcome(kind: &MysqlErrorKind): string {
+    return match kind {
+        MysqlErrorKind.Transport => "unknown",
+        MysqlErrorKind.Framing => "unknown",
+        MysqlErrorKind.Protocol => "unknown",
+        _ => "known_failure"
+    };
+}
+
+fn _success(scope: &SpanScope) {
+    const ignoredOutcome = scope.setAttribute(OtelAttribute.string("db.outcome", "success"));
+    const ignored = scope.end();
+}
+
+fn _failure(scope: &SpanScope, className: &string, outcome: &string) {
+    const ignoredClass = scope.setAttribute(OtelAttribute.string("db.error.class", clone(className)));
+    const ignoredOutcome = scope.setAttribute(OtelAttribute.string("db.outcome", clone(outcome)));
+    const ignored = scope.endWith(OtelStatusCode.Error, className);
+}
+
+fn _finishDb<T>(scope: &SpanScope, result: &Result<T, DbError>, system: &string) {
+    match &result {
+        Ok(_) => {
+            _success(scope);
+        }, Err(error) => {
+            const className = clone(system) + "." + dbErrorClassName(error.kind);
+            const outcome = dbOutcomeName(error.outcome);
+            _failure(scope, &className, &outcome);
+        }
+    };
+}
+
+fn _finishMysql<T>(scope: &SpanScope, result: &Result<T, MysqlError>) {
+    match &result {
+        Ok(_) => {
+            _success(scope);
+        }, Err(error) => {
+            const className = "mysql." + mysqlErrorClassName(error.kind);
+            const outcome = _mysqlOutcome(error.kind);
+            _failure(scope, &className, &outcome);
+        }
+    };
+}
+
+fn _finishMongo<T>(scope: &SpanScope, result: &Result<T, MongoClientError>) {
+    match &result {
+        Ok(_) => {
+            _success(scope);
+        }, Err(failure) => {
+            const className = "mongodb." + dbErrorClassName(failure.error.kind);
+            const outcome = dbOutcomeName(failure.error.outcome);
+            _failure(scope, &className, &outcome);
+        }
+    };
+}
+
+// --- PostgreSQL ------------------------------------------------------------
+export fn DbOtel.postgresQuery(self: &Self, connection: &PgConnection, sql: &string, parameters: &SqlParameter[]): Result<PgResult, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "query", sql, "");
+    const result = queryByHandle(connection, sql, parameters);
+    match &scope {
+        value: SpanScope => {
+            _finishDb(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+async fn _postgresQueryAsync(state: Shared<_DbOtelState>, loop: IoLoop, connection: PgConnection, sql: string, parameters: SqlParameter[], deadline: u64 | null): Result<PgResult, DbError> {
+    const view = _view(&state);
+    const scope = _start(&view, "queryAsync", &sql, "");
+    defer {
+        match &scope {
+            value: SpanScope => {
+                if !value.closed() {
+                    const ignoredOutcome = value.setAttribute(OtelAttribute.string("db.outcome", "unknown"));
+                    const className = clone(view.system) + ".cancelled";
+                    const ignored = value.endWith(OtelStatusCode.Error, &className);
+                }
+            }, null => {}
+        }
+    }
+    const pending = match &deadline {
+        value: u64 => {
+            pgQueryAsyncUntil(loop, connection, sql, parameters, value)
+        }, null => {
+            pgQueryAsync(loop, connection, sql, parameters)
+        }
+    };
+    const result = await pending;
+    match &scope {
+        value: SpanScope => {
+            _finishDb(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.postgresQueryAsync(self: &Self, loop: IoLoop, connection: PgConnection, sql: string, parameters: SqlParameter[]): Future<Result<PgResult, DbError>> {
+    return _postgresQueryAsync(clone(self._state), loop, connection, sql, parameters, null);
+}
+
+export fn DbOtel.postgresQueryAsyncUntil(self: &Self, loop: IoLoop, connection: PgConnection, sql: string, parameters: SqlParameter[], deadline: u64): Future<Result<PgResult, DbError>> {
+    return _postgresQueryAsync(clone(self._state), loop, connection, sql, parameters, deadline);
+}
+
+export fn DbOtel.postgresBegin(self: &Self, connection: &PgConnection): Result<null, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "begin", "", "");
+    const result = beginByHandle(connection);
+    match &scope {
+        value: SpanScope => {
+            _finishDb(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.postgresCommit(self: &Self, connection: &PgConnection): Result<null, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "commit", "COMMIT", "");
+    const result = commitByHandle(connection);
+    match &scope {
+        value: SpanScope => {
+            _finishDb(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.postgresRollback(self: &Self, connection: &PgConnection): Result<null, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "rollback", "ROLLBACK", "");
+    const result = rollbackByHandle(connection);
+    match &scope {
+        value: SpanScope => {
+            _finishDb(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+// --- MySQL -----------------------------------------------------------------
+export fn DbOtel.mysqlQuery<T: MysqlTransport>(self: &Self, transport: &mut T, session: &mut MysqlSession, sql: &string): Result<MysqlCommandResult, MysqlError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "query", sql, "");
+    const result = queryMysql(transport, session, sql);
+    match &scope {
+        value: SpanScope => {
+            _finishMysql(&value, &result);
+        }, null => {}
+    }
+    return result;
+}
+
+// --- SQLite ----------------------------------------------------------------
+export fn DbOtel.sqlitePrepare(self: &Self, connection: &SqliteConnection, sql: &string): Result<SqliteStatement, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "prepare", sql, "");
+    const result = sqlitePrepare(connection, sql);
+    match &scope {
+        value: SpanScope => {
+            _finishDb(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.sqlitePrepareUntil(self: &Self, connection: &SqliteConnection, sql: &string, deadline: u64): Result<SqliteStatement, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "prepare", sql, "");
+    const result = prepareSqliteUntil(connection, sql, deadline);
+    match &scope {
+        value: SpanScope => {
+            _finishDb(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+fn _finishSqliteStep(scope: &SpanScope, result: &Result<SqliteStep, DbError>, system: &string) {
+    match &result {
+        Ok(_) => {
+            _success(scope);
+        }, Err(error) => {
+            const className = clone(system) + "." + dbErrorClassName(error.kind);
+            const outcome = dbOutcomeName(error.outcome);
+            _failure(scope, &className, &outcome);
+        }
+    };
+}
+
+export fn DbOtel.sqliteStep(self: &Self, statement: &SqliteStatement): Result<SqliteStep, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "step", "", "");
+    const result = sqliteStep(statement);
+    match &scope {
+        value: SpanScope => {
+            _finishSqliteStep(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.sqliteStepUntil(self: &Self, statement: &SqliteStatement, deadline: u64): Result<SqliteStep, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "step", "", "");
+    const result = stepSqliteUntil(statement, deadline);
+    match &scope {
+        value: SpanScope => {
+            _finishSqliteStep(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+fn _transactionError(error: &DbError, operation: DbOperation): DbError => new DbError {
+    kind: error.kind, operation: operation, outcome: error.outcome,
+    providerCode: clone(error.providerCode), message: clone(error.message)
+};
+
+fn _sqliteRunControl(connection: &SqliteConnection, sql: &string, operation: DbOperation): Result<null, DbError> {
+    const statement = match sqlitePrepare(connection, sql) {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(_transactionError(&error, operation));
+        }
+    };
+    let outcome: Result<null, DbError> = Ok(null);
+    match sqliteBind(&statement, []) {
+        Ok(_) => {
+            match sqliteStep(&statement) {
+                Ok(stepResult) => {
+                    match stepResult {
+                        SqliteStep.Done => {},
+                        SqliteStep.Row(_) => {
+                            outcome = Err(new DbError {
+                                kind: DbErrorKind.Provider, operation: operation, outcome: DbOutcome.Unknown,
+                                providerCode: null, message: "SQLite transaction control returned an unexpected row"
+                            });
+                        }
+                    }
+                }, Err(error) => {
+                    outcome = Err(_transactionError(&error, operation));
+                }
+            }
+        }, Err(error) => {
+            outcome = Err(_transactionError(&error, operation));
+        }
+    }
+    const finalizeResult = sqliteFinalize(&statement);
+    match &outcome {
+        Err(error) => {
+            return Err(clone(error));
+        }, Ok(_) => {}
+    }
+    return match finalizeResult {
+        Ok(_) => {
+            return Ok(null);
+        }, Err(error) => {
+            return Err(_transactionError(&error, operation));
+        }
+    };
+}
+
+export fn DbOtel.sqliteBegin(self: &Self, connection: &SqliteConnection): Result<null, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "begin", "BEGIN TRANSACTION", "");
+    const result = _sqliteRunControl(connection, "BEGIN TRANSACTION", DbOperation.Begin);
+    match &scope {
+        value: SpanScope => {
+            _finishDb(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.sqliteCommit(self: &Self, connection: &SqliteConnection): Result<null, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "commit", "COMMIT", "");
+    const result = _sqliteRunControl(connection, "COMMIT", DbOperation.Commit);
+    match &scope {
+        value: SpanScope => {
+            _finishDb(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.sqliteRollback(self: &Self, connection: &SqliteConnection): Result<null, DbError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "rollback", "ROLLBACK", "");
+    const result = _sqliteRunControl(connection, "ROLLBACK", DbOperation.Rollback);
+    match &scope {
+        value: SpanScope => {
+            _finishDb(&value, &result, &view.system);
+        }, null => {}
+    }
+    return result;
+}
+
+// --- Redis -----------------------------------------------------------------
+fn _redisCommandName(arguments: &u8[][]): string {
+    if arguments.length == 0 || arguments[0].length == 0 || arguments[0].length > 32 {
+        return "";
+    }
+    let raw: u8[] = [];
+    let index = 0;
+    while index < arguments[0].length {
+        const unit = int(arguments[0][index]);
+        if unit < 33 || unit > 126 {
+            return "";
+        }
+        raw.push(arguments[0][index]);
+        index += 1;
+    }
+    return fromUtf8Lossy(raw);
+}
+
+fn _redisReplyError(value: &RespValue): bool {
+    return match value {
+        RespValue.Error(_) => {
+            return true;
+        }, RespValue.BulkError(_) => {
+            return true;
+        }, _ => {
+            return false;
+        }
+    };
+}
+
+fn _redisSpan(view: &_DbOtelView, operation: &string, command: &string): SpanScope | null {
+    let scope = _start(view, operation, "", "");
+    if command.length > 0 {
+        match &scope {
+            value: SpanScope => {
+                const ignored = value.setAttribute(OtelAttribute.string("db.redis.command", clone(command)));
+            }, null => {}
+        }
+    }
+    return scope;
+}
+
+export fn DbOtel.redisCommandInPlace(self: &Self, client: &mut RedisClient, arguments: &u8[][], maxRequestBytes: int): Result<RespValue, string> {
+    const view = _view(self._state);
+    const command = _redisCommandName(arguments);
+    const scope = _redisSpan(&view, "command", &command);
+    const result = redisExecuteInPlace(client, arguments, maxRequestBytes);
+    match &scope {
+        value: SpanScope => {
+            match &result {
+                Ok(reply) => {
+                    if _redisReplyError(&reply) {
+                        _failure(&value, "redis.server_error", "known_failure");
+                    } else {
+                        _success(&value);
+                    }
+                }, Err(_) => {
+                    _failure(&value, "redis.transport", "unknown");
+                }
+            }
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.redisCommandInPlaceUntil(self: &Self, client: &mut RedisClient, arguments: &u8[][], maxRequestBytes: int, deadline: u64): Result<RespValue, string> {
+    const view = _view(self._state);
+    const command = _redisCommandName(arguments);
+    const scope = _redisSpan(&view, "command", &command);
+    const result = redisExecuteInPlaceUntil(client, arguments, maxRequestBytes, deadline);
+    match &scope {
+        value: SpanScope => {
+            match &result {
+                Ok(reply) => {
+                    if _redisReplyError(&reply) {
+                        _failure(&value, "redis.server_error", "known_failure");
+                    } else {
+                        _success(&value);
+                    }
+                }, Err(_) => {
+                    _failure(&value, "redis.transport", "unknown");
+                }
+            }
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.redisExecute(self: &Self, client: &move RedisClient, arguments: &u8[][]): Result<RedisReply, string> {
+    const view = _view(self._state);
+    const command = _redisCommandName(arguments);
+    const scope = _redisSpan(&view, "command", &command);
+    const result = redisExecute(client, arguments);
+    match &scope {
+        value: SpanScope => {
+            match &result {
+                Ok(reply) => {
+                    if _redisReplyError(&reply.value) {
+                        _failure(&value, "redis.server_error", "known_failure");
+                    } else {
+                        _success(&value);
+                    }
+                }, Err(_) => {
+                    _failure(&value, "redis.transport", "unknown");
+                }
+            }
+        }, null => {}
+    }
+    return result;
+}
+
+fn _pipelineHasError(reply: &RedisPipelineReply): bool {
+    let index = 0;
+    while index < reply.events.length {
+        match &reply.events[index] {
+            RedisPipelineEvent.Reply(response) => {
+                if _redisReplyError(&response.value) {
+                    return true;
+                }
+            }, RedisPipelineEvent.Push(_) => {}
+        }
+        index += 1;
+    }
+    return false;
+}
+
+fn _finishPipeline(scope: &SpanScope, result: &Result<RedisPipelineReply, string>) {
+    match &result {
+        Ok(reply) => {
+            if _pipelineHasError(reply) {
+                _failure(scope, "redis.server_error", "known_failure");
+            } else {
+                _success(scope);
+            }
+        }, Err(_) => {
+            _failure(scope, "redis.transport", "unknown");
+        }
+    };
+}
+
+export fn DbOtel.redisPipeline(self: &Self, client: &move RedisClient, commands: &RedisCommand[], limits: &RedisPipelineLimits): Result<RedisPipelineReply, string> {
+    const view = _view(self._state);
+    const scope = _redisSpan(&view, "pipeline", "");
+    const result = redisExecutePipeline(client, commands, limits);
+    match &scope {
+        value: SpanScope => {
+            _finishPipeline(&value, &result);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.redisPipelineUntil(self: &Self, client: &move RedisClient, commands: &RedisCommand[], limits: &RedisPipelineLimits, deadline: u64): Result<RedisPipelineReply, string> {
+    const view = _view(self._state);
+    const scope = _redisSpan(&view, "pipeline", "");
+    const result = redisExecutePipelineUntil(client, commands, limits, deadline);
+    match &scope {
+        value: SpanScope => {
+            _finishPipeline(&value, &result);
+        }, null => {}
+    }
+    return result;
+}
+
+// --- MongoDB ---------------------------------------------------------------
+export fn DbOtel.mongoCommand(self: &Self, connection: &mut MongoConnection, database: &string, document: &BsonDocument): Result<MongoCommandReply, MongoClientError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "command", "", database);
+    const result = executeMongoCommand(connection, database, document);
+    match &scope {
+        value: SpanScope => {
+            _finishMongo(&value, &result);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.mongoCommandInSession(self: &Self, connection: &mut MongoConnection, session: &MongoSessionId, database: &string, document: &BsonDocument): Result<MongoCommandReply, MongoClientError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "command", "", database);
+    const result = executeMongoCommandInSession(connection, session, database, document);
+    match &scope {
+        value: SpanScope => {
+            _finishMongo(&value, &result);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.mongoBeginTransaction(self: &Self, connection: &mut MongoConnection, session: &MongoSessionId, transactionNumber: i64): Result<MongoTransaction, MongoClientError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "begin", "", "");
+    const result = beginMongoTransaction(connection, session, transactionNumber);
+    match &scope {
+        value: SpanScope => {
+            _finishMongo(&value, &result);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.mongoCommitTransaction(self: &Self, transaction: &mut MongoTransaction): Result<null, MongoClientError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "commit", "", "");
+    let local = cloneMongoTransaction(transaction);
+    const result = commitMongoTransaction(local);
+    match &scope {
+        value: SpanScope => {
+            _finishMongo(&value, &result);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.mongoCommitTransactionWithWriteConcern(self: &Self, transaction: &mut MongoTransaction, w: int, wtimeoutMs: int): Result<null, MongoClientError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "commit", "", "");
+    let local = cloneMongoTransaction(transaction);
+    const result = commitMongoTransactionWithWriteConcern(local, w, wtimeoutMs);
+    match &scope {
+        value: SpanScope => {
+            _finishMongo(&value, &result);
+        }, null => {}
+    }
+    return result;
+}
+
+export fn DbOtel.mongoAbortTransaction(self: &Self, transaction: &mut MongoTransaction): Result<null, MongoClientError> {
+    const view = _view(self._state);
+    const scope = _start(&view, "rollback", "", "");
+    let local = cloneMongoTransaction(transaction);
+    const result = abortMongoTransaction(local);
+    match &scope {
+        value: SpanScope => {
+            _finishMongo(&value, &result);
+        }, null => {}
+    }
+    return result;
+}
+
+}

@@ -1,0 +1,817 @@
+// Durable GraphQL persisted queries backed by SQLite.
+//
+// The store is tenant-partitioned, keyed by the lowercase SHA-256 digest of the
+// exact document bytes, bounded per tenant, and evicts the least recently
+// accessed entry (LRU, not insertion order). Every read verifies the digest
+// again; a row whose document no longer hashes to its key is deleted and
+// reported as a corrupt persisted document. Expired rows are removed before
+// they can be returned.
+//
+// The store has no global registry and no clock dependency hidden in SQLite:
+// the caller supplies the wall clock. `open` uses `unixMillis`, while
+// `openWithClock` is deterministic for tests and replay. A transaction wraps
+// every mutating operation, so a failed eviction never leaves a partially
+// updated index.
+//
+// This module implements the structural `GraphqlPersistedSource` contract from
+// `std/graphql/limits`; `executePersistedGraphqlWith` accepts it directly.
+// Production mode still refuses unknown documents because the store returns
+// `PERSISTED_QUERY_NOT_FOUND`.
+import {
+    GraphqlLimits, GraphqlRequestError, GraphqlPersistedSource
+}
+from "std/graphql/limits";
+import {
+    SqliteConnection, SqliteRow, SqliteStep, SqliteStatement, bind as sqliteBind,
+    close as sqliteClose, finalize as sqliteFinalize, open as sqliteOpen,
+    prepare as sqlitePrepare, setSqliteBusyTimeout, step as sqliteStep
+}
+from "std/db/sqlite";
+import {
+    DbError, DbErrorKind, DbOperation, DbOutcome, SqlParameter, SqlValue
+}
+from "std/db/core";
+import {
+    hex, sha256
+}
+from "std/crypto/sha256_stream";
+import {
+    isWellFormed, utf8
+}
+from "std/text";
+import {
+    unixMillis
+}
+from "std/time";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+
+const _MAX_ENTRIES: int = 4096;
+const _MAX_BYTES: int = 16777216;
+const _MAX_DOCUMENT_BYTES: int = 65536;
+const _MAX_TTL_MILLIS: i64 = i64(31536000000);
+const _MAX_IDENTIFIER_BYTES: int = 128;
+const _SCHEMA_TABLE: string = "CREATE TABLE IF NOT EXISTS graphql_persisted_queries (tenant TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, bytes INTEGER NOT NULL, expires_at INTEGER NOT NULL, accessed_at INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(tenant,id)) WITHOUT ROWID";
+const _SCHEMA_INDEX: string = "CREATE INDEX IF NOT EXISTS graphql_persisted_queries_lru ON graphql_persisted_queries(tenant,seq)";
+
+export struct GraphqlSqlitePersistedConfig {
+    tenant: string = "default";
+    ttlMillis: i64 = i64(86400000);
+    maxEntries: int = 256;
+    maxBytes: int = 4194304;
+    maxDocumentBytes: int = 65536;
+    busyTimeoutMillis: int = 5000;
+}
+
+fn _bytes(text: &string): int {
+    if !isWellFormed(text) {
+        return - 1;
+    }
+    return match utf8(text) {
+        Ok(value) => {
+            return value.length;
+        }, Err(_) => {
+            return - 1;
+        }
+    };
+}
+
+fn _validId(id: &string): bool {
+    if id.length != 64 {
+        return false;
+    }
+    let index = 0;
+    while index < id.length {
+        const unit = match id.codeUnitAt(index) {
+            Ok(value) => value,
+            Err(_) => {
+                return false;
+            }
+        };
+        if !(unit >= 48 && unit <= 57) && !(unit >= 97 && unit <= 102) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+fn _validConfig(config: &GraphqlSqlitePersistedConfig): bool {
+    const tenant = _bytes(&config.tenant);
+    if tenant < 1 || tenant > _MAX_IDENTIFIER_BYTES {
+        return false;
+    }
+    if config.ttlMillis < i64(1) || config.ttlMillis > _MAX_TTL_MILLIS {
+        return false;
+    }
+    if config.maxEntries < 1 || config.maxEntries > _MAX_ENTRIES {
+        return false;
+    }
+    if config.maxBytes < 64 || config.maxBytes > _MAX_BYTES {
+        return false;
+    }
+    if config.maxDocumentBytes < 1 || config.maxDocumentBytes > _MAX_DOCUMENT_BYTES || config.maxDocumentBytes > config.maxBytes {
+        return false;
+    }
+    return config.busyTimeoutMillis >= 0 && config.busyTimeoutMillis <= 60000;
+}
+
+fn _storeUnavailable(): GraphqlRequestError => new GraphqlRequestError {
+    code: "PERSISTED_QUERY_STORE_UNAVAILABLE",
+    message: "GraphQL persisted query store is unavailable", status: 503, path: []
+};
+
+fn _corrupt(): GraphqlRequestError => new GraphqlRequestError {
+    code: "PERSISTED_QUERY_CORRUPT",
+    message: "Persisted GraphQL query failed its integrity check", status: 500, path: []
+};
+
+fn _notFound(): GraphqlRequestError => new GraphqlRequestError {
+    code: "PERSISTED_QUERY_NOT_FOUND",
+    message: "Persisted GraphQL query was not found", status: 400, path: []
+};
+
+fn _invalidId(): GraphqlRequestError => new GraphqlRequestError {
+    code: "INVALID_PERSISTED_QUERY_ID",
+    message: "Persisted query ID must be a lowercase SHA-256 digest", status: 400, path: []
+};
+
+fn _tooLarge(): GraphqlRequestError => new GraphqlRequestError {
+    code: "GRAPHQL_DOCUMENT_TOO_LARGE",
+    message: "GraphQL document exceeds the persisted store byte limit", status: 413, path: []
+};
+
+fn _full(): GraphqlRequestError => new GraphqlRequestError {
+    code: "GRAPHQL_PERSISTED_STORE_FULL",
+    message: "GraphQL persisted store byte or entry budget is exhausted", status: 413, path: []
+};
+
+fn _unexpectedRow(): DbError => new DbError {
+    kind: DbErrorKind.Conversion, operation: DbOperation.Execute, outcome: DbOutcome.Unknown,
+    providerCode: null, message: "unexpected SQLite row"
+};
+
+fn _p(position: int, value: SqlValue): SqlParameter => new SqlParameter {
+    position: position, name: null, value: value
+};
+
+// Transaction control through the immutable statement API avoids holding a
+// native mutable connection place across an instrumentation wrapper. `step`
+// still synchronizes the driver's transaction flag on every terminal branch.
+fn _control(connection: &SqliteConnection, sql: &string): Result<null, DbError> {
+    const statement = match sqlitePrepare(connection, sql) {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(error);
+        }
+    };
+    let outcome: Result<null, DbError> = Ok(null);
+    match sqliteBind(&statement, []) {
+        Ok(_) => {
+            match sqliteStep(&statement) {
+                Ok(stepResult) => {
+                    match stepResult {
+                        SqliteStep.Done => {},
+                        SqliteStep.Row(_) => {
+                            outcome = Err(_unexpectedRow());
+                        }
+                    }
+                }, Err(error) => {
+                    outcome = Err(error);
+                }
+            }
+        }, Err(error) => {
+            outcome = Err(error);
+        }
+    }
+    const ignored = sqliteFinalize(&statement);
+    return outcome;
+}
+
+fn _exec(connection: &SqliteConnection, sql: &string, parameters: &SqlParameter[]): Result<null, DbError> {
+    const statement = match sqlitePrepare(connection, sql) {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(error);
+        }
+    };
+    let outcome: Result<null, DbError> = Ok(null);
+    match sqliteBind(&statement, parameters) {
+        Ok(_) => {
+            match sqliteStep(&statement) {
+                Ok(stepResult) => {
+                    match stepResult {
+                        SqliteStep.Done => {},
+                        SqliteStep.Row(_) => {
+                            outcome = Err(_unexpectedRow());
+                        }
+                    }
+                },
+                Err(error) => {
+                    outcome = Err(error);
+                }
+            }
+        }, Err(error) => {
+            outcome = Err(error);
+        }
+    }
+    const ignored = sqliteFinalize(&statement);
+    return outcome;
+}
+
+fn _selectOne(connection: &SqliteConnection, sql: &string, parameters: &SqlParameter[]): Result<SqliteRow, DbError> {
+    const statement = match sqlitePrepare(connection, sql) {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(error);
+        }
+    };
+    let outcome: Result<SqliteRow, DbError> = Err(_unexpectedRow());
+    match sqliteBind(&statement, parameters) {
+        Ok(_) => {
+            match sqliteStep(&statement) {
+                Ok(stepResult) => {
+                    match stepResult {
+                        SqliteStep.Row(row) => {
+                            outcome = Ok(row);
+                        },
+                        SqliteStep.Done => {
+                            outcome = Err(_unexpectedRow());
+                        }
+                    }
+                },
+                Err(error) => {
+                    outcome = Err(error);
+                }
+            }
+        }, Err(error) => {
+            outcome = Err(error);
+        }
+    }
+    const ignored = sqliteFinalize(&statement);
+    return outcome;
+}
+
+fn _selectOptional(connection: &SqliteConnection, sql: &string, parameters: &SqlParameter[]): Result<SqliteRow | null, DbError> {
+    const statement = match sqlitePrepare(connection, sql) {
+        Ok(value) => {
+            value
+        }, Err(error) => {
+            return Err(error);
+        }
+    };
+    let outcome: Result<SqliteRow | null, DbError> = Ok(null);
+    match sqliteBind(&statement, parameters) {
+        Ok(_) => {
+            match sqliteStep(&statement) {
+                Ok(stepResult) => {
+                    match stepResult {
+                        SqliteStep.Row(row) => {
+                            outcome = Ok(row);
+                        },
+                        SqliteStep.Done => {}
+                    }
+                },
+                Err(error) => {
+                    outcome = Err(error);
+                }
+            }
+        }, Err(error) => {
+            outcome = Err(error);
+        }
+    }
+    const ignored = sqliteFinalize(&statement);
+    return outcome;
+}
+
+fn _textAt(row: &SqliteRow, index: int): Result<string, GraphqlRequestError> {
+    if index < 0 || index >= row.values.length {
+        return Err(_corrupt());
+    }
+    return match &row.values[index] {
+        SqlValue.Text(value) => {
+            return Ok(clone(value));
+        }, _ => {
+            return Err(_corrupt());
+        }
+    };
+}
+
+fn _intAt(row: &SqliteRow, index: int): Result<i64, GraphqlRequestError> {
+    if index < 0 || index >= row.values.length {
+        return Err(_corrupt());
+    }
+    return match &row.values[index] {
+        SqlValue.I64(value) => {
+            return Ok(value);
+        }, SqlValue.U64(value) => {
+            if value > u64(9223372036854775807) {
+                return Err(_corrupt());
+            }
+            return Ok(i64(value));
+        }, _ => {
+            return Err(_corrupt());
+        }
+    };
+}
+
+fn _purgeExpired(connection: &SqliteConnection, tenant: &string, now: i64): Result<null, DbError> {
+    return _exec(connection, "DELETE FROM graphql_persisted_queries WHERE tenant=?1 AND expires_at<=?2", [
+        _p(0, SqlValue.Text(clone(tenant))), _p(1, SqlValue.I64(now))
+    ]);
+}
+
+fn _count(connection: &SqliteConnection, tenant: &string): Result<i64, GraphqlRequestError> {
+    const row = match _selectOne(connection, "SELECT COUNT(*) FROM graphql_persisted_queries WHERE tenant=?1", [
+        _p(0, SqlValue.Text(clone(tenant)))
+    ]) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_storeUnavailable());
+        }
+    };
+    return _intAt(&row, 0);
+}
+
+fn _totalBytes(connection: &SqliteConnection, tenant: &string): Result<i64, GraphqlRequestError> {
+    const row = match _selectOne(connection, "SELECT COALESCE(SUM(bytes),0) FROM graphql_persisted_queries WHERE tenant=?1", [
+        _p(0, SqlValue.Text(clone(tenant)))
+    ]) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_storeUnavailable());
+        }
+    };
+    return _intAt(&row, 0);
+}
+
+// Returns the number of bytes removed, or -1 when the tenant has no row.
+fn _evictOldest(connection: &SqliteConnection, tenant: &string): Result<i64, GraphqlRequestError> {
+    const maybe = match _selectOptional(connection, "SELECT id,bytes FROM graphql_persisted_queries WHERE tenant=?1 ORDER BY seq ASC,id ASC LIMIT 1", [
+        _p(0, SqlValue.Text(clone(tenant)))
+    ]) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_storeUnavailable());
+        }
+    };
+    const row = match &maybe {
+        value: SqliteRow => {
+            clone(value)
+        }, null => {
+            return Ok(i64(-1));
+        }
+    };
+    const id = _textAt(&row, 0)?;
+    const bytes = _intAt(&row, 1)?;
+    match _exec(connection, "DELETE FROM graphql_persisted_queries WHERE tenant=?1 AND id=?2", [
+        _p(0, SqlValue.Text(clone(tenant))), _p(1, SqlValue.Text(id))
+    ]) {
+        Ok(_) => {
+            return Ok(bytes);
+        }, Err(_) => {
+            return Err(_storeUnavailable());
+        }
+    }
+}
+
+fn _enforce(connection: &SqliteConnection, config: &GraphqlSqlitePersistedConfig): Result<null, GraphqlRequestError> {
+    let count = _count(connection, &config.tenant)?;
+    while count > i64(config.maxEntries) {
+        const removed = _evictOldest(connection, &config.tenant)?;
+        if removed < i64(0) {
+            return Err(_full());
+        }
+        count -= 1;
+    }
+    let total = _totalBytes(connection, &config.tenant)?;
+    while total > i64(config.maxBytes) {
+        const removed = _evictOldest(connection, &config.tenant)?;
+        if removed < i64(0) {
+            return Err(_full());
+        }
+        total -= removed;
+    }
+    return Ok(null);
+}
+
+fn _putBody(connection: &SqliteConnection, config: &GraphqlSqlitePersistedConfig, id: &string, document: &string, size: int, expiresAt: i64, now: i64, sequence: i64): Result<null, GraphqlRequestError> {
+    match _purgeExpired(connection, &config.tenant, now) {
+        Ok(_) => {}, Err(_) => {
+            return Err(_storeUnavailable());
+        }
+    }
+    match _exec(connection, "INSERT INTO graphql_persisted_queries (tenant,id,document,bytes,expires_at,accessed_at,seq) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(tenant,id) DO UPDATE SET document=excluded.document,bytes=excluded.bytes,expires_at=excluded.expires_at,accessed_at=excluded.accessed_at,seq=excluded.seq", [
+        _p(0, SqlValue.Text(clone(&config.tenant))), _p(1, SqlValue.Text(clone(id))),
+        _p(2, SqlValue.Text(clone(document))), _p(3, SqlValue.I64(i64(size))),
+        _p(4, SqlValue.I64(expiresAt)), _p(5, SqlValue.I64(now)),
+        _p(6, SqlValue.I64(sequence))
+    ]) {
+        Ok(_) => {}, Err(_) => {
+            return Err(_storeUnavailable());
+        }
+    }
+    return _enforce(connection, config);
+}
+
+struct _SqlitePersistedState {
+    connection: SqliteConnection;
+    config: GraphqlSqlitePersistedConfig;
+    now: fn(): i64;
+    sequence: i64;
+    closed: bool;
+}
+
+export struct GraphqlSqlitePersistedStore {
+    private _state: Shared<_SqlitePersistedState>;
+}
+
+fn _initialize(connection: &SqliteConnection, config: &GraphqlSqlitePersistedConfig): Result<null, string> {
+    if !_validConfig(config) {
+        return Err("GraphQL persisted SQLite configuration is outside its bounds");
+    }
+    match setSqliteBusyTimeout(connection, config.busyTimeoutMillis) {
+        Ok(_) => {}, Err(_) => {
+            return Err("cannot configure GraphQL persisted SQLite busy timeout");
+        }
+    }
+    match _exec(connection, _SCHEMA_TABLE, []) {
+        Ok(_) => {}, Err(_) => {
+            return Err("cannot create the GraphQL persisted SQLite schema");
+        }
+    }
+    match _exec(connection, _SCHEMA_INDEX, []) {
+        Ok(_) => {}, Err(_) => {
+            return Err("cannot create the GraphQL persisted SQLite index");
+        }
+    }
+    return Ok(null);
+}
+
+fn _maxSequence(connection: &SqliteConnection, tenant: &string): Result<i64, string> {
+    const row = match _selectOne(connection, "SELECT COALESCE(MAX(seq),0) FROM graphql_persisted_queries WHERE tenant=?1", [
+        _p(0, SqlValue.Text(clone(tenant)))
+    ]) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err("cannot inspect the GraphQL persisted SQLite sequence");
+        }
+    };
+    return match _intAt(&row, 0) {
+        Ok(value) => {
+            return Ok(value);
+        }, Err(_) => {
+            return Err("GraphQL persisted SQLite sequence is invalid");
+        }
+    };
+}
+
+export fn GraphqlSqlitePersistedStore.make(connection: SqliteConnection, config: GraphqlSqlitePersistedConfig, now: fn(): i64): Result<Self, string> {
+    let owned = connection;
+    match _initialize(&owned, &config) {
+        Ok(_) => {}, Err(message) => {
+            const ignored = sqliteClose(&owned);
+            return Err(message);
+        }
+    }
+    const sequence = match _maxSequence(&owned, &config.tenant) {
+        Ok(value) => {
+            value
+        }, Err(message) => {
+            const ignored = sqliteClose(&owned);
+            return Err(message);
+        }
+    };
+    return Ok(new GraphqlSqlitePersistedStore {
+        _state: share(new _SqlitePersistedState {
+            connection: owned, config: config, now: now, sequence: sequence, closed: false
+        })
+    });
+}
+
+export fn GraphqlSqlitePersistedStore.openWithClock(path: &string, config: GraphqlSqlitePersistedConfig, now: fn(): i64): Result<Self, string> {
+    if !_validConfig(&config) {
+        return Err("GraphQL persisted SQLite configuration is outside its bounds");
+    }
+    const connection = match sqliteOpen(path) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err("cannot open the GraphQL persisted SQLite store");
+        }
+    };
+    return GraphqlSqlitePersistedStore.make(connection, config, now);
+}
+
+export fn GraphqlSqlitePersistedStore.open(path: &string, config: GraphqlSqlitePersistedConfig): Result<Self, string> {
+    return GraphqlSqlitePersistedStore.openWithClock(path, config, () => unixMillis());
+}
+
+export fn GraphqlSqlitePersistedStore.close(self: &Self): Result<null, string> {
+    return write(self._state, state => {
+        if state.closed {
+            return Ok(null);
+        }
+        state.closed = true;
+        const connection = clone(state.connection);
+        return match sqliteClose(&connection) {
+            Ok(_) => {
+                return Ok(null);
+            }, Err(_) => {
+                return Err("cannot close the GraphQL persisted SQLite store");
+            }
+        };
+    });
+}
+
+export fn GraphqlSqlitePersistedStore.put(self: &Self, document: &string, limits: &GraphqlLimits): Result<string, GraphqlRequestError> {
+    const bytes = match utf8(document) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(new GraphqlRequestError {
+                code: "INVALID_GRAPHQL_DOCUMENT", message: "GraphQL document is not valid UTF-8", status: 400, path: []
+            });
+        }
+    };
+    const config = read(self._state, state => clone(state.config));
+    if bytes.length > limits.maxDocumentBytes || bytes.length > config.maxDocumentBytes {
+        return Err(_tooLarge());
+    }
+    if bytes.length > config.maxBytes {
+        return Err(_full());
+    }
+    const id = hex(sha256(&bytes));
+    return write(self._state, state => {
+        if state.closed {
+            return Err(_storeUnavailable());
+        }
+        const connection = clone(state.connection);
+        const now = state.now();
+        if now > i64(9223372036854775807) - state.config.ttlMillis || state.sequence >= i64(9223372036854775807) {
+            return Err(_storeUnavailable());
+        }
+        const expiresAt = now + state.config.ttlMillis;
+        state.sequence += 1;
+        const sequence = state.sequence;
+        match _control(&connection, "BEGIN TRANSACTION") {
+            Ok(_) => {}, Err(_) => {
+                return Err(_storeUnavailable());
+            }
+        }
+        const outcome = _putBody(&connection, &state.config, &id, document, bytes.length, expiresAt, now, sequence);
+        match outcome {
+            Ok(_) => {
+                return match _control(&connection, "COMMIT") {
+                    Ok(_) => {
+                        return Ok(clone(id));
+                    }, Err(_) => {
+                        return Err(_storeUnavailable());
+                    }
+                };
+            }, Err(error) => {
+                const ignored = _control(&connection, "ROLLBACK");
+                return Err(error);
+            }
+        }
+    });
+}
+
+enum _GetOutcome { Found(string), Missing, Corrupt }
+
+fn _getBody(connection: &SqliteConnection, config: &GraphqlSqlitePersistedConfig, id: &string, now: i64, sequence: i64): Result<_GetOutcome, GraphqlRequestError> {
+    const maybe = match _selectOptional(connection, "SELECT document,expires_at FROM graphql_persisted_queries WHERE tenant=?1 AND id=?2", [
+        _p(0, SqlValue.Text(clone(&config.tenant))), _p(1, SqlValue.Text(clone(id)))
+    ]) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_storeUnavailable());
+        }
+    };
+    const row = match &maybe {
+        value: SqliteRow => {
+            clone(value)
+        }, null => {
+            return Ok(_GetOutcome.Missing);
+        }
+    };
+    const document = _textAt(&row, 0)?;
+    const expiresAt = _intAt(&row, 1)?;
+    if expiresAt <= now {
+        match _exec(connection, "DELETE FROM graphql_persisted_queries WHERE tenant=?1 AND id=?2", [
+            _p(0, SqlValue.Text(clone(&config.tenant))), _p(1, SqlValue.Text(clone(id)))
+        ]) {
+            Ok(_) => {
+                return Ok(_GetOutcome.Missing);
+            }, Err(_) => {
+                return Err(_storeUnavailable());
+            }
+        }
+    }
+    const bytes = match utf8(&document) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Ok(_GetOutcome.Corrupt);
+        }
+    };
+    if bytes.length > config.maxDocumentBytes || hex(sha256(&bytes)) != id {
+        return Ok(_GetOutcome.Corrupt);
+    }
+    match _exec(connection, "UPDATE graphql_persisted_queries SET accessed_at=?3,seq=?4 WHERE tenant=?1 AND id=?2", [
+        _p(0, SqlValue.Text(clone(&config.tenant))), _p(1, SqlValue.Text(clone(id))),
+        _p(2, SqlValue.I64(now)), _p(3, SqlValue.I64(sequence))
+    ]) {
+        Ok(_) => {}, Err(_) => {
+            return Err(_storeUnavailable());
+        }
+    }
+    return Ok(_GetOutcome.Found(document));
+}
+
+export fn GraphqlSqlitePersistedStore.get(self: &Self, id: &string): Result<string, GraphqlRequestError> {
+    if !_validId(id) {
+        return Err(_invalidId());
+    }
+    return write(self._state, state => {
+        if state.closed {
+            return Err(_storeUnavailable());
+        }
+        const connection = clone(state.connection);
+        const now = state.now();
+        if state.sequence >= i64(9223372036854775807) {
+            return Err(_storeUnavailable());
+        }
+        state.sequence += 1;
+        const sequence = state.sequence;
+        match _control(&connection, "BEGIN TRANSACTION") {
+            Ok(_) => {}, Err(_) => {
+                return Err(_storeUnavailable());
+            }
+        }
+        const outcome = _getBody(&connection, &state.config, id, now, sequence);
+        match outcome {
+            Err(error) => {
+                const ignored = _control(&connection, "ROLLBACK");
+                return Err(error);
+            }, Ok(value) => {
+                let corrupt = false;
+                match &value {
+                    _GetOutcome.Corrupt => {
+                        corrupt = true;
+                    }, _ => {}
+                }
+                if corrupt {
+                    match _exec(&connection, "DELETE FROM graphql_persisted_queries WHERE tenant=?1 AND id=?2", [
+                        _p(0, SqlValue.Text(clone(&state.config.tenant))), _p(1, SqlValue.Text(clone(id)))
+                    ]) {
+                        Ok(_) => {}, Err(_) => {
+                            const ignored = _control(&connection, "ROLLBACK");
+                            return Err(_storeUnavailable());
+                        }
+                    }
+                }
+                match _control(&connection, "COMMIT") {
+                    Ok(_) => {}, Err(_) => {
+                        return Err(_storeUnavailable());
+                    }
+                }
+                return match value {
+                    _GetOutcome.Found(document) => {
+                        return Ok(document);
+                    }, _GetOutcome.Missing => {
+                        return Err(_notFound());
+                    }, _GetOutcome.Corrupt => {
+                        return Err(_corrupt());
+                    }
+                };
+            }
+        }
+    });
+}
+
+export fn GraphqlSqlitePersistedStore.count(self: &Self): Result<int, GraphqlRequestError> {
+    return write(self._state, state => {
+        if state.closed {
+            return Err(_storeUnavailable());
+        }
+        const connection = clone(state.connection);
+        const now = state.now();
+        match _purgeExpired(&connection, &state.config.tenant, now) {
+            Ok(_) => {}, Err(_) => {
+                return Err(_storeUnavailable());
+            }
+        }
+        const count = _count(&connection, &state.config.tenant)?;
+        if count < i64(0) || count > i64(2147483647) {
+            return Err(_storeUnavailable());
+        }
+        return Ok(int(count));
+    });
+}
+
+export fn GraphqlSqlitePersistedStore.size(self: &Self): int {
+    return match self.count() {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return 0;
+        }
+    };
+}
+
+export fn GraphqlSqlitePersistedStore.prune(self: &Self): Result<int, GraphqlRequestError> {
+    return write(self._state, state => {
+        if state.closed {
+            return Err(_storeUnavailable());
+        }
+        const connection = clone(state.connection);
+        const now = state.now();
+        match _control(&connection, "BEGIN TRANSACTION") {
+            Ok(_) => {}, Err(_) => {
+                return Err(_storeUnavailable());
+            }
+        }
+        const before = match _count(&connection, &state.config.tenant) {
+            Ok(value) => {
+                value
+            }, Err(error) => {
+                const ignored = _control(&connection, "ROLLBACK");
+                return Err(error);
+            }
+        };
+        match _purgeExpired(&connection, &state.config.tenant, now) {
+            Ok(_) => {}, Err(_) => {
+                const ignored = _control(&connection, "ROLLBACK");
+                return Err(_storeUnavailable());
+            }
+        }
+        const after = match _count(&connection, &state.config.tenant) {
+            Ok(value) => {
+                value
+            }, Err(error) => {
+                const ignored = _control(&connection, "ROLLBACK");
+                return Err(error);
+            }
+        };
+        match _control(&connection, "COMMIT") {
+            Ok(_) => {}, Err(_) => {
+                return Err(_storeUnavailable());
+            }
+        }
+        const removed = before - after;
+        if removed < i64(0) || removed > i64(2147483647) {
+            return Err(_storeUnavailable());
+        }
+        return Ok(int(removed));
+    });
+}
+
+export fn GraphqlSqlitePersistedStore.clear(self: &Self): Result<int, GraphqlRequestError> {
+    return write(self._state, state => {
+        if state.closed {
+            return Err(_storeUnavailable());
+        }
+        const connection = clone(state.connection);
+        match _control(&connection, "BEGIN TRANSACTION") {
+            Ok(_) => {}, Err(_) => {
+                return Err(_storeUnavailable());
+            }
+        }
+        const before = match _count(&connection, &state.config.tenant) {
+            Ok(value) => {
+                value
+            }, Err(error) => {
+                const ignored = _control(&connection, "ROLLBACK");
+                return Err(error);
+            }
+        };
+        match _exec(&connection, "DELETE FROM graphql_persisted_queries WHERE tenant=?1", [
+            _p(0, SqlValue.Text(clone(&state.config.tenant)))
+        ]) {
+            Ok(_) => {}, Err(_) => {
+                const ignored = _control(&connection, "ROLLBACK");
+                return Err(_storeUnavailable());
+            }
+        }
+        match _control(&connection, "COMMIT") {
+            Ok(_) => {}, Err(_) => {
+                return Err(_storeUnavailable());
+            }
+        }
+        if before < i64(0) || before > i64(2147483647) {
+            return Err(_storeUnavailable());
+        }
+        return Ok(int(before));
+    });
+}

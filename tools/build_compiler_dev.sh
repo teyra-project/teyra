@@ -105,6 +105,22 @@ if [ "$force" -eq 0 ] && [ -x "$out" ] && [ -f "$receipt" ] && [ "$(cat "$receip
     exit 0
 fi
 
+# Serialize heavyweight compiler builds across parallel agents and worktrees:
+# at most three clang/LLVM images at a time. Coding and tests still run
+# concurrently.
+slots="${VEYRA_COMPILER_BUILD_SLOTS:-$HOME/.cache/veyra/compiler-dev-slots}"
+mkdir -p "$slots"
+slot=""
+while [ -z "$slot" ]; do
+    for candidate in 1 2 3; do
+        if mkdir "$slots/$candidate" 2>/dev/null; then
+            slot="$slots/$candidate"
+            break
+        fi
+    done
+    if [ -z "$slot" ]; then sleep 5; fi
+done
+trap 'rmdir "$slot" 2>/dev/null' EXIT INT TERM
 "$compiler" build "$root/compiler/main.ve" --dev -o "$out"
 printf '%s\n' "$current" > "$receipt"
 refresh_bundle

@@ -1,0 +1,817 @@
+// Caller-driven WebTransport client over HTTP/3.
+//
+// The session owns one UDP socket and one QUIC connection. The QUIC layer
+// remains caller-driven; this module services its timers and datagram queue
+// while it performs the WebTransport extended CONNECT handshake. After a 2xx
+// response the CONNECT stream is the session identifier: application streams
+// carry a 0x41 + session-id prefix and datagrams carry a quarter-stream-id
+// prefix (RFC 9297). Every inbound queue is bounded and every native failure
+// maps to `WebTransportError`.
+import {clone, share, read, write} from "std/memory";
+import {monotonicNanos} from "std/time";
+import {toString} from "std/text";
+import {UdpAddress, UdpDatagram, UdpSocket} from "std/net/udp";
+import {
+    QuicConfig, QuicConnection, QuicError, QuicEvent, QuicPath, QuicState, connectQuic
+} from "std/net/quic";
+import {H3Client, H3Exchange, H3Event, H3Limits, newH3Client} from "std/net/http3";
+import {H3Error, H3Request, H3Url} from "std/net/http3/types";
+import {
+    WebTransportConfig, WebTransportError, WebTransportEvent, WebTransportStreamClosed,
+    WebTransportStreamData, prepareWebTransportQuic, validateWebTransportAuthority,
+    webTransportErrorText
+} from "std/net/webtransport/types";
+
+const _WT_STREAM_PREFIX: u64 = u64(0x41);
+const _MAX_PUMP_DATAGRAMS: int = 4096;
+const _MAX_PUMP_ROUNDS: int = 65536;
+
+struct _State {
+    socket: UdpSocket;
+    remote: UdpAddress;
+    connection: QuicConnection;
+    h3: H3Client;
+    sessionId: int;
+    maxStreamChunkBytes: int;
+    maxBufferedBytes: int;
+    maxDatagramBytes: int;
+    events: WebTransportEvent[];
+    eventBytes: int;
+    streams: int[];
+    closed: bool;
+}
+
+struct _Io {
+    socket: UdpSocket;
+    remote: UdpAddress;
+    connection: QuicConnection;
+    sessionId: int;
+}
+
+export struct WebTransportSession {
+    private owner: Shared<_State>;
+}
+
+export struct WebTransportStream {
+    private connection: QuicConnection;
+    private streamId: int;
+    private sessionId: int;
+    private maxChunkBytes: int;
+}
+
+struct _Varint {
+    value: u64;
+    next: int;
+}
+
+fn _mapQuic(error: &QuicError): WebTransportError {
+    match &error {
+        QuicError.Unavailable(reason) => { return WebTransportError.Unavailable(clone(reason)); },
+        QuicError.InvalidConfig(reason) => { return WebTransportError.InvalidConfig(clone(reason)); },
+        QuicError.InvalidState(reason) => { return WebTransportError.InvalidState(clone(reason)); },
+        QuicError.Bounds(reason) => { return WebTransportError.Bounds(clone(reason)); },
+        QuicError.Closed => { return WebTransportError.Closed; },
+        QuicError.HandshakeTimeout => { return WebTransportError.Timeout; },
+        QuicError.IdleTimeout => { return WebTransportError.Timeout; },
+        QuicError.Tls(reason) => {
+            if reason.includes("pin") || reason.includes("certificate") {
+                return WebTransportError.CertificateMismatch(clone(reason));
+            }
+            return WebTransportError.Tls(clone(reason));
+        },
+        QuicError.Transport(reason) => { return WebTransportError.Protocol("QUIC transport: " + clone(reason)); },
+        QuicError.Protocol(reason) => { return WebTransportError.Protocol(clone(reason)); }
+    }
+}
+
+fn _mapH3(error: &H3Error): WebTransportError {
+    match &error {
+        H3Error.Unavailable(reason) => { return WebTransportError.Unavailable(clone(reason)); },
+        H3Error.InvalidRequest(reason) => { return WebTransportError.InvalidConfig(clone(reason)); },
+        H3Error.InvalidResponse(reason) => { return WebTransportError.Protocol(clone(reason)); },
+        H3Error.Bounds(reason) => { return WebTransportError.Bounds(clone(reason)); },
+        H3Error.State(reason) => { return WebTransportError.InvalidState(clone(reason)); },
+        H3Error.Timeout => { return WebTransportError.Timeout; },
+        H3Error.TooManyRedirects => { return WebTransportError.Protocol("unexpected HTTP/3 redirect"); },
+        H3Error.Redirect(reason) => { return WebTransportError.Protocol(clone(reason)); },
+        H3Error.Remote(remote) => { return WebTransportError.ServerRejected(remote.status); },
+        H3Error.Protocol(reason) => { return WebTransportError.Protocol(clone(reason)); }
+    }
+}
+
+fn _io(owner: &Shared<_State>): _Io => read(owner, state => new _Io {
+    socket: clone(state.socket),
+    remote: clone(state.remote),
+    connection: clone(state.connection),
+    sessionId: state.sessionId
+});
+
+fn _sendPending(io: &_Io): Result<int, WebTransportError> {
+    let count = 0;
+    while count < 64 {
+        const value = match io.connection.nextDatagram(monotonicNanos()) {
+            Ok(value) => value,
+            Err(error) => { return Err(_mapQuic(&error)); }
+        };
+        match value {
+            bytes: u8[] => {
+                match io.socket.sendTo(&io.remote, &bytes) {
+                    Ok(_) => {},
+                    Err(reason) => { return Err(WebTransportError.Protocol("UDP send failed: " + clone(reason))); }
+                }
+                count += 1;
+            },
+            null => { break; }
+        }
+    }
+    return Ok(count);
+}
+
+fn _serviceExpiry(connection: &QuicConnection): Result<null, WebTransportError> {
+    const now = monotonicNanos();
+    const expiry = match connection.expiryNanos() {
+        Ok(value) => value,
+        Err(error) => { return Err(_mapQuic(&error)); }
+    };
+    match expiry {
+        at: u64 => {
+            if now >= at {
+                match connection.handleExpiry(now) {
+                    Ok(_) => {},
+                    Err(error) => { return Err(_mapQuic(&error)); }
+                }
+            }
+        },
+        null => {}
+    }
+    return Ok(null);
+}
+
+fn _checkConnection(connection: &QuicConnection): Result<null, WebTransportError> {
+    const state = connection.state();
+    if state == QuicState.Failed || state == QuicState.Closed {
+        const failure = connection.lastError();
+        match failure {
+            error: QuicError => { return Err(_mapQuic(&error)); },
+            null => {
+                if state == QuicState.Closed {
+                    return Err(WebTransportError.Closed);
+                }
+                return Err(WebTransportError.Protocol("QUIC connection failed"));
+            }
+        }
+    }
+    return Ok(null);
+}
+
+fn _remainingMillis(deadline: u64, maximum: int): int {
+    const now = monotonicNanos();
+    if now >= deadline {
+        return 0;
+    }
+    const remaining = deadline - now;
+    let millis = remaining / u64(1000000);
+    if remaining % u64(1000000) != u64(0) {
+        millis += u64(1);
+    }
+    if millis > u64(maximum) {
+        return maximum;
+    }
+    return int(millis);
+}
+
+fn _handshakeQuic(socket: &UdpSocket, remote: &UdpAddress, connection: &QuicConnection, deadline: u64): Result<null, WebTransportError> {
+    let rounds = 0;
+    while rounds < _MAX_PUMP_ROUNDS {
+        match _checkConnection(connection) {
+            Ok(_) => {},
+            Err(error) => { return Err(error); }
+        }
+        if connection.state() == QuicState.Established {
+            return Ok(null);
+        }
+        const io = new _Io {
+            socket: clone(socket), remote: clone(remote), connection: clone(connection), sessionId: 0
+        };
+        match _sendPending(&io) {
+            Ok(_) => {}, Err(error) => { return Err(error); }
+        }
+        match _serviceExpiry(connection) {
+            Ok(_) => {}, Err(error) => { return Err(error); }
+        }
+        if connection.state() == QuicState.Established {
+            return Ok(null);
+        }
+        const now = monotonicNanos();
+        if now >= deadline {
+            return Err(WebTransportError.Timeout);
+        }
+        const wait = _remainingMillis(deadline, 20);
+        if wait <= 0 {
+            return Err(WebTransportError.Timeout);
+        }
+        const received = match socket.receive(65507, wait) {
+            Ok(value) => value,
+            Err(reason) => { return Err(WebTransportError.Protocol("UDP receive failed: " + clone(reason))); }
+        };
+        match received {
+            datagram: UdpDatagram => {
+                match connection.receive(&datagram.bytes, monotonicNanos()) {
+                    Ok(_) => {},
+                    Err(error) => { return Err(_mapQuic(&error)); }
+                }
+            },
+            null => {}
+        }
+        rounds += 1;
+    }
+    return Err(WebTransportError.Timeout);
+}
+
+fn _handshakeConnect(socket: &UdpSocket, remote: &UdpAddress, connection: &QuicConnection, h3: &H3Client, exchange: &H3Exchange, deadline: u64): Result<int, WebTransportError> {
+    let rounds = 0;
+    while rounds < _MAX_PUMP_ROUNDS {
+        match _checkConnection(connection) {
+            Ok(_) => {},
+            Err(error) => { return Err(error); }
+        }
+        const now = monotonicNanos();
+        if now > deadline {
+            return Err(WebTransportError.Timeout);
+        }
+        match h3.pump(now) {
+            Ok(_) => {},
+            Err(error) => { return Err(_mapH3(&error)); }
+        }
+        const io = new _Io {
+            socket: clone(socket), remote: clone(remote), connection: clone(connection), sessionId: 0
+        };
+        match _sendPending(&io) {
+            Ok(_) => {}, Err(error) => { return Err(error); }
+        }
+        let status = exchange.response().status;
+        let ended = false;
+        let fin = false;
+        let events = 0;
+        while events < 64 {
+            const event = match exchange.nextEvent() {
+                Ok(value) => value,
+                Err(error) => { return Err(_mapH3(&error)); }
+            };
+            match event {
+                value: H3Event => {
+                    match &value {
+                        H3Event.HeadersEnd(streamEnd) => { ended = true; fin = streamEnd; },
+                        H3Event.Reset(code) => { return Err(WebTransportError.Protocol("HTTP/3 CONNECT was reset")); },
+                        _ => {}
+                    }
+                },
+                null => { break; }
+            }
+            status = exchange.response().status;
+            events += 1;
+        }
+        if ended {
+            if fin {
+                return Err(WebTransportError.Protocol("server ended the WebTransport CONNECT stream"));
+            }
+            return Ok(status);
+        }
+        const wait = _remainingMillis(deadline, 20);
+        if wait <= 0 {
+            return Err(WebTransportError.Timeout);
+        }
+        const received = match socket.receive(65507, wait) {
+            Ok(value) => value,
+            Err(reason) => { return Err(WebTransportError.Protocol("UDP receive failed: " + clone(reason))); }
+        };
+        match received {
+            datagram: UdpDatagram => {
+                match connection.receive(&datagram.bytes, monotonicNanos()) {
+                    Ok(_) => {},
+                    Err(error) => { return Err(_mapQuic(&error)); }
+                }
+            },
+            null => {}
+        }
+        rounds += 1;
+    }
+    return Err(WebTransportError.Timeout);
+}
+
+fn _varintAt(bytes: &u8[], at: int): Result<_Varint, string> {
+    if at < 0 || at >= bytes.length {
+        return Err("HTTP/3 datagram has no quarter-stream-id prefix");
+    }
+    const first = int(bytes[at]);
+    const prefix = first >> 6;
+    let length = 1;
+    if prefix == 1 {
+        length = 2;
+    } else if prefix == 2 {
+        length = 4;
+    } else if prefix == 3 {
+        length = 8;
+    }
+    if at + length > bytes.length {
+        return Err("HTTP/3 datagram has a truncated quarter-stream-id");
+    }
+    let value = u64(first & 0x3f);
+    let index = 1;
+    while index < length {
+        value = (value << 8) | u64(bytes[at + index]);
+        index += 1;
+    }
+    return Ok(new _Varint {value: value, next: at + length});
+}
+
+fn _encodeVarint(value: u64): u8[] {
+    let result: u8[] = [];
+    if value < u64(64) {
+        result.push(u8(value));
+    } else if value < u64(16384) {
+        result.push(u8(0x40 | int(value >> 8)));
+        result.push(u8(int(value & u64(255))));
+    } else if value < u64(1073741824) {
+        result.push(u8(0x80 | int(value >> 24)));
+        result.push(u8(int((value >> 16) & u64(255))));
+        result.push(u8(int((value >> 8) & u64(255))));
+        result.push(u8(int(value & u64(255))));
+    } else {
+        result.push(u8(0xc0 | int(value >> 56)));
+        let shift = 48;
+        while shift >= 0 {
+            result.push(u8(int((value >> shift) & u64(255))));
+            shift -= 8;
+        }
+    }
+    return result;
+}
+
+fn _hasStream(streams: &int[], id: int): bool {
+    let index = 0;
+    while index < streams.length {
+        if streams[index] == id {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+
+fn _removeStream(state: &mut _State, id: int) {
+    let index = 0;
+    while index < state.streams.length {
+        if state.streams[index] == id {
+            state.streams.splice(index, 1);
+            return;
+        }
+        index += 1;
+    }
+}
+
+fn _enqueue(owner: &Shared<_State>, event: &WebTransportEvent, bytes: int): Result<null, WebTransportError> {
+    const accepted = write(owner, state => {
+        if state.closed {
+            return false;
+        }
+        if bytes < 0 || state.eventBytes + bytes > state.maxBufferedBytes {
+            return false;
+        }
+        state.events.push(clone(event));
+        state.eventBytes += bytes;
+        return true;
+    });
+    if !accepted {
+        return Err(WebTransportError.Bounds("WebTransport inbound queue exceeded its byte bound"));
+    }
+    return Ok(null);
+}
+
+fn _enqueueData(owner: &Shared<_State>, id: int, bytes: &u8[], fin: bool): Result<null, WebTransportError> {
+    return _enqueue(owner, WebTransportEvent.StreamData(new WebTransportStreamData {
+        id: id, bytes: clone(bytes), fin: fin
+    }), bytes.length);
+}
+
+fn _enqueueClose(owner: &Shared<_State>, id: int, code: u64, reset: bool): Result<null, WebTransportError> {
+    return _enqueue(owner, WebTransportEvent.StreamClosed(new WebTransportStreamClosed {
+        id: id, appErrorCode: code, reset: reset
+    }), 0);
+}
+
+fn _drainEvents(owner: &Shared<_State>, io: &_Io): Result<int, WebTransportError> {
+    let count = 0;
+    let rounds = 0;
+    while rounds < _MAX_PUMP_DATAGRAMS {
+        const value = match io.connection.nextEvent() {
+            Ok(value) => value,
+            Err(error) => { return Err(_mapQuic(&error)); }
+        };
+        match value {
+            event: QuicEvent => {
+                match &event {
+                    QuicEvent.StreamData(data) => {
+                        const known = read(owner, state => _hasStream(&state.streams, data.id));
+                        if known {
+                            _enqueueData(owner, data.id, &data.bytes, data.fin)?;
+                            if data.fin {
+                                write(owner, state => _removeStream(state, data.id));
+                                _enqueueClose(owner, data.id, u64(0), false)?;
+                            }
+                        } else if data.id == io.sessionId && data.fin {
+                            const ignored = _enqueue(owner, WebTransportEvent.Closed, 0);
+                        }
+                    },
+                    QuicEvent.StreamClosed(closed) => {
+                        const known = read(owner, state => _hasStream(&state.streams, closed.id));
+                        if known {
+                            write(owner, state => _removeStream(state, closed.id));
+                            _enqueueClose(owner, closed.id, closed.appErrorCode, false)?;
+                        } else if closed.id == io.sessionId {
+                            const ignored = _enqueue(owner, WebTransportEvent.Closed, 0);
+                        }
+                    },
+                    QuicEvent.StreamReset(reset) => {
+                        const known = read(owner, state => _hasStream(&state.streams, reset.id));
+                        if known {
+                            write(owner, state => _removeStream(state, reset.id));
+                            _enqueueClose(owner, reset.id, reset.appErrorCode, true)?;
+                        } else if reset.id == io.sessionId {
+                            const ignored = _enqueue(owner, WebTransportEvent.Closed, 0);
+                        }
+                    },
+                    QuicEvent.Datagram(bytes) => {
+                        const prefix = match _varintAt(&bytes, 0) {
+                            Ok(value) => value,
+                            Err(reason) => { return Err(WebTransportError.Protocol(reason)); }
+                        };
+                        if prefix.value * u64(4) == u64(io.sessionId) {
+                            let payload: u8[] = [];
+                            let index = prefix.next;
+                            while index < bytes.length {
+                                payload.push(bytes[index]);
+                                index += 1;
+                            }
+                            const length = payload.length;
+                            _enqueue(owner, WebTransportEvent.Datagram(payload), length)?;
+                        }
+                    },
+                    _ => {}
+                }
+                count += 1;
+            },
+            null => { break; }
+        }
+        rounds += 1;
+    }
+    return Ok(count);
+}
+
+fn _pumpUntil(owner: &Shared<_State>, deadline: u64): Result<int, WebTransportError> {
+    const io = _io(owner);
+    let datagrams = 0;
+    let rounds = 0;
+    while rounds < _MAX_PUMP_ROUNDS {
+        if read(owner, state => state.closed) {
+            return Err(WebTransportError.Closed);
+        }
+        match _checkConnection(&io.connection) {
+            Ok(_) => {},
+            Err(error) => { return Err(error); }
+        }
+        match _sendPending(&io) {
+            Ok(_) => {}, Err(error) => { return Err(error); }
+        }
+        const drained = _drainEvents(owner, &io)?;
+        if drained > 0 {
+            datagrams += drained;
+        }
+        match _serviceExpiry(&io.connection) {
+            Ok(_) => {}, Err(error) => { return Err(error); }
+        }
+        const now = monotonicNanos();
+        if now >= deadline {
+            return Ok(datagrams);
+        }
+        const wait = _remainingMillis(deadline, 20);
+        let received: UdpDatagram|null = null;
+        if wait <= 0 {
+            received = match io.socket.tryReceive(65507) {
+                Ok(value) => value,
+                Err(reason) => { return Err(WebTransportError.Protocol("UDP receive failed: " + clone(reason))); }
+            };
+        } else {
+            received = match io.socket.receive(65507, wait) {
+                Ok(value) => value,
+                Err(reason) => { return Err(WebTransportError.Protocol("UDP receive failed: " + clone(reason))); }
+            };
+        }
+        match received {
+            datagram: UdpDatagram => {
+                match io.connection.receive(&datagram.bytes, monotonicNanos()) {
+                    Ok(_) => {},
+                    Err(error) => { return Err(_mapQuic(&error)); }
+                }
+                datagrams += 1;
+            },
+            null => {}
+        }
+        rounds += 1;
+    }
+    return Ok(datagrams);
+}
+
+fn _retire(owner: &Shared<_State>): bool {
+    return write(owner, state => {
+        if state.closed {
+            return false;
+        }
+        state.closed = true;
+        return true;
+    });
+}
+
+fn _destroy(owner: &Shared<_State>, appCode: u64): bool {
+    if !_retire(owner) {
+        return false;
+    }
+    const io = _io(owner);
+    const sessionId = read(owner, state => state.sessionId);
+    if appCode == u64(0) {
+        const empty: u8[] = [];
+        const ignoredFinish = io.connection.writeStreamId(sessionId, &empty, true);
+    } else {
+        const ignoredReset = io.connection.resetStreamId(sessionId, appCode);
+    }
+    const ignoredPending = _sendPending(&io);
+    const packet = match io.connection.closePacket(monotonicNanos()) {
+        Ok(value) => value,
+        Err(_) => null
+    };
+    match packet {
+        bytes: u8[] => {
+            const ignored = io.socket.sendTo(&io.remote, &bytes);
+        },
+        null => {}
+    }
+    const h3 = read(owner, state => clone(state.h3));
+    const ignoredH3 = h3.close();
+    const ignoredConnection = io.connection.close();
+    const ignoredSocket = io.socket.close();
+    return true;
+}
+
+/// Establish UDP, QUIC and the HTTP/3 WebTransport extended CONNECT session.
+/// Certificate hashes from the WebTransport configuration are merged into the
+/// QUIC pin list and verified before the session is returned. The CONNECT
+/// stream is intentionally kept open; its stream id is the session id.
+export fn connectWebTransport(quicConfig: &QuicConfig, path: &QuicPath, config: &WebTransportConfig): Result<WebTransportSession, WebTransportError> {
+    const transport = match prepareWebTransportQuic(quicConfig, path, config) {
+        Ok(value) => value,
+        Err(reason) => { return Err(WebTransportError.InvalidConfig(reason)); }
+    };
+    const authority = transport.serverName + ":" + toString(path.remotePort);
+    const authorityCheck = validateWebTransportAuthority(&authority);
+    match authorityCheck {
+        Ok(_) => {},
+        Err(reason) => { return Err(WebTransportError.InvalidUrl(reason)); }
+    }
+    const socket = match UdpSocket.bind(path.localHost, path.localPort) {
+        Ok(value) => value,
+        Err(reason) => { return Err(WebTransportError.Protocol("UDP bind failed: " + clone(reason))); }
+    };
+    const remote = match UdpAddress.make(path.remoteHost, path.remotePort) {
+        Ok(value) => value,
+        Err(reason) => {
+            const ignored = socket.close();
+            return Err(WebTransportError.InvalidConfig(reason));
+        }
+    };
+    const connection = match connectQuic(&transport, path, monotonicNanos()) {
+        Ok(value) => value,
+        Err(error) => {
+            const ignored = socket.close();
+            return Err(_mapQuic(&error));
+        }
+    };
+    const deadline = monotonicNanos() + u64(config.connectTimeoutMs) * u64(1000000);
+    const handshake = _handshakeQuic(&socket, &remote, &connection, deadline);
+    match handshake {
+        Ok(_) => {},
+        Err(error) => {
+            const ignoredConnection = connection.close();
+            const ignoredSocket = socket.close();
+            return Err(error);
+        }
+    }
+    let limits = new H3Limits {};
+    limits.maxHeaders = 16;
+    limits.maxHeaderBytes = 16384;
+    limits.maxBodyBytes = 1024;
+    limits.timeoutMs = config.connectTimeoutMs;
+    const h3 = match newH3Client(&connection, &limits) {
+        Ok(value) => value,
+        Err(error) => {
+            const ignoredConnection = connection.close();
+            const ignoredSocket = socket.close();
+            return Err(_mapH3(&error));
+        }
+    };
+    const request = new H3Request {
+        method: "CONNECT",
+        url: new H3Url {scheme: "https", authority: authority, path: config.path},
+        headers: [], body: [], protocol: "webtransport", holdOpen: true
+    };
+    const exchange = match h3.begin(&request, monotonicNanos()) {
+        Ok(value) => value,
+        Err(error) => {
+            const ignoredH3 = h3.close();
+            const ignoredConnection = connection.close();
+            const ignoredSocket = socket.close();
+            return Err(_mapH3(&error));
+        }
+    };
+    const status = match _handshakeConnect(&socket, &remote, &connection, &h3, &exchange, deadline) {
+        Ok(value) => value,
+        Err(error) => {
+            const ignoredH3 = h3.close();
+            const ignoredConnection = connection.close();
+            const ignoredSocket = socket.close();
+            return Err(error);
+        }
+    };
+    if status < 200 || status > 299 {
+        const ignoredH3 = h3.close();
+        const ignoredConnection = connection.close();
+        const ignoredSocket = socket.close();
+        return Err(WebTransportError.ServerRejected(u32(status)));
+    }
+    let events: WebTransportEvent[] = [];
+    let streams: int[] = [];
+    const owner = share(new _State {
+        socket: socket, remote: remote, connection: connection, h3: h3,
+        sessionId: exchange.streamId(), maxStreamChunkBytes: config.maxStreamChunkBytes,
+        maxBufferedBytes: config.maxBufferedBytes, maxDatagramBytes: config.maxDatagramBytes,
+        events: events, eventBytes: 0, streams: streams, closed: false
+    });
+    return Ok(new WebTransportSession {owner: owner});
+}
+
+export fn WebTransportSession.sessionId(self: &Self): int => read(self.owner, state => state.sessionId);
+export fn WebTransportSession.isClosed(self: &Self): bool => read(self.owner, state => state.closed || state.connection.isClosed());
+
+/// Open a client-initiated bidirectional WebTransport stream. The 0x41 and
+/// session-id prefix is queued before the first application byte.
+export fn WebTransportSession.openBidirectional(self: &Self): Result<WebTransportStream, WebTransportError> {
+    if read(self.owner, state => state.closed) {
+        return Err(WebTransportError.Closed);
+    }
+    const connection = read(self.owner, state => clone(state.connection));
+    const sessionId = read(self.owner, state => state.sessionId);
+    const stream = match connection.openBidi() {
+        Ok(value) => value,
+        Err(error) => { return Err(_mapQuic(&error)); }
+    };
+    let prefix = _encodeVarint(_WT_STREAM_PREFIX);
+    const sessionPrefix = _encodeVarint(u64(sessionId));
+    prefix.pushAll(&sessionPrefix);
+    match stream.write(&prefix, false) {
+        Ok(_) => {},
+        Err(error) => { return Err(_mapQuic(&error)); }
+    }
+    write(self.owner, state => {
+        state.streams.push(stream.id());
+    });
+    const maxChunk = read(self.owner, state => state.maxStreamChunkBytes);
+    return Ok(new WebTransportStream {
+        connection: connection, streamId: stream.id(), sessionId: sessionId, maxChunkBytes: maxChunk
+    });
+}
+
+/// Queue one application datagram. `pump` frames it with the quarter stream
+/// id and transmits it on the next QUIC write.
+export fn WebTransportSession.sendDatagram(self: &Self, payload: &u8[]): Result<null, WebTransportError> {
+    if read(self.owner, state => state.closed) {
+        return Err(WebTransportError.Closed);
+    }
+    const maxDatagram = read(self.owner, state => state.maxDatagramBytes);
+    if payload.length < 1 || payload.length > maxDatagram {
+        return Err(WebTransportError.Bounds("WebTransport datagram exceeds the configured bound"));
+    }
+    const sessionId = read(self.owner, state => state.sessionId);
+    let framed = _encodeVarint(u64(sessionId) / u64(4));
+    framed.pushAll(payload);
+    const connection = read(self.owner, state => clone(state.connection));
+    match connection.sendDatagram(&framed, monotonicNanos()) {
+        Ok(_) => { return Ok(null); },
+        Err(error) => { return Err(_mapQuic(&error)); }
+    }
+}
+
+/// Service QUIC timers, outbound packets and inbound UDP for up to
+/// `timeoutMs`, queueing bounded events for `nextEvent`/`waitEvent`.
+export fn WebTransportSession.pump(self: &Self, timeoutMs: int): Result<int, WebTransportError> {
+    if timeoutMs < 0 || timeoutMs > 60000 {
+        return Err(WebTransportError.InvalidConfig("WebTransport pump timeout must be in 0..60000 milliseconds"));
+    }
+    if read(self.owner, state => state.closed) {
+        return Err(WebTransportError.Closed);
+    }
+    let deadline = monotonicNanos();
+    if timeoutMs > 0 {
+        deadline += u64(timeoutMs) * u64(1000000);
+    }
+    return _pumpUntil(self.owner, deadline);
+}
+
+fn _popEvent(owner: &Shared<_State>): WebTransportEvent | null {
+    return write(owner, state => {
+        if state.events.length == 0 {
+            return null;
+        }
+        const event = clone(state.events[0]);
+        state.events.splice(0, 1);
+        match &event {
+            WebTransportEvent.StreamData(data) => { state.eventBytes -= data.bytes.length; },
+            WebTransportEvent.Datagram(bytes) => { state.eventBytes -= bytes.length; },
+            _ => {}
+        }
+        if state.eventBytes < 0 {
+            state.eventBytes = 0;
+        }
+        return event;
+    });
+}
+
+export fn WebTransportSession.nextEvent(self: &Self): Result<WebTransportEvent | null, WebTransportError> {
+    if read(self.owner, state => state.closed) {
+        return Err(WebTransportError.Closed);
+    }
+    return Ok(_popEvent(self.owner));
+}
+
+/// Wait for one queued event. A null result means the local timeout expired;
+/// a closed session reports `WebTransportError.Closed`.
+export fn WebTransportSession.waitEvent(self: &Self, timeoutMs: int): Result<WebTransportEvent | null, WebTransportError> {
+    if timeoutMs < 0 || timeoutMs > 60000 {
+        return Err(WebTransportError.InvalidConfig("WebTransport wait timeout must be in 0..60000 milliseconds"));
+    }
+    if read(self.owner, state => state.closed) {
+        return Err(WebTransportError.Closed);
+    }
+    const existing = _popEvent(self.owner);
+    match existing {
+        event: WebTransportEvent => { return Ok(event); },
+        null => {}
+    }
+    let deadline = monotonicNanos();
+    if timeoutMs > 0 {
+        deadline += u64(timeoutMs) * u64(1000000);
+    }
+    let rounds = 0;
+    while rounds < _MAX_PUMP_ROUNDS {
+        if read(self.owner, state => state.closed) {
+            return Err(WebTransportError.Closed);
+        }
+        const pumped = _pumpUntil(self.owner, deadline)?;
+        const event = _popEvent(self.owner);
+        match event {
+            value: WebTransportEvent => { return Ok(value); },
+            null => {}
+        }
+        if monotonicNanos() >= deadline {
+            return Ok(null);
+        }
+        rounds += 1;
+    }
+    return Ok(null);
+}
+
+export fn WebTransportSession.close(self: &Self): bool => _destroy(self.owner, u64(0));
+export fn WebTransportSession.closeWithCode(self: &Self, appCode: u64): bool => _destroy(self.owner, appCode);
+
+export fn WebTransportStream.id(self: &Self): int => self.streamId;
+export fn WebTransportStream.session(self: &Self): int => self.sessionId;
+
+export fn WebTransportStream.write(self: &Self, bytes: &u8[], finish: bool): Result<null, WebTransportError> {
+    if bytes.length < 0 || bytes.length > self.maxChunkBytes {
+        return Err(WebTransportError.Bounds("WebTransport stream write exceeds the configured chunk bound"));
+    }
+    match self.connection.writeStreamId(self.streamId, bytes, finish) {
+        Ok(_) => { return Ok(null); },
+        Err(error) => { return Err(_mapQuic(&error)); }
+    }
+}
+
+export fn WebTransportStream.finish(self: &Self): Result<null, WebTransportError> {
+    const empty: u8[] = [];
+    return self.write(&empty, true);
+}
+
+export fn WebTransportStream.reset(self: &Self, appErrorCode: u64): Result<null, WebTransportError> {
+    match self.connection.resetStreamId(self.streamId, appErrorCode) {
+        Ok(_) => { return Ok(null); },
+        Err(error) => { return Err(_mapQuic(&error)); }
+    }
+}

@@ -72,6 +72,16 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 - `std/app_playground`: development-only, loopback-first same-origin request
   console with token/CSRF checks, route allowlist and body/timeout/rate limits.
 
+### OpenTelemetry
+
+- `std/app_otel`: server spans with semantic attributes, parent/ratio sampling,
+  request metrics and a bounded Prometheus exposition handler; request-log
+  correlation with trace/span ids.
+- `std/observability/propagation`: strict W3C `traceparent`/`tracestate`/
+  `baggage` parsing and injection; malformed ids fail closed.
+- `std/app_otel_client`: opt-in libcurl client spans and trace-header
+  injection; database wrappers remain per driver.
+
 ### GraphQL
 
 - `std/graphql/limits`: depth, complexity, alias, directive and work budgets;

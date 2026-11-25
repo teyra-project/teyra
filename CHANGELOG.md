@@ -78,6 +78,14 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 - `std/app_playground`: development-only, loopback-first same-origin request
   console with token/CSRF checks, route allowlist and body/timeout/rate limits.
 
+### Data and numerics
+
+- `std/math/decimal`, `std/math/bigint`, `std/math/stats`,
+  `std/math/linalg`: fixed-point money math, arbitrary-precision integers,
+  descriptive statistics and small dense linear algebra.
+- `std/graphql/sdl` and `std/graphql/federation`: bounded SDL composition,
+  `_service`/`_entities` and two-subgraph entity routing.
+
 ### OpenTelemetry
 
 - `std/app_otel`: server spans with semantic attributes, parent/ratio sampling,

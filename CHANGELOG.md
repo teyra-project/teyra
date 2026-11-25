@@ -32,6 +32,22 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
   (4.89x), receipts byte-identical. `veyra test --file-jobs N` is opt-in for
   independent test files.
 
+### Standard library and developer experience
+
+- Native compiler identity: CommonCrypto/OpenSSL/BCrypt SHA-256 with a
+  known-answer self-test and pure-Veyra fallback; identity cost 22 ms instead
+  of 2.37 s, warm compiler check 0.51 s with 505/505 parsed headers.
+- External standard bundle: std-only changes reuse the compiler image
+  (0 s rebuild, ~15 s bundle regeneration) while hermetic release binaries keep
+  embedded data.
+- `std/log`: pretty/JSON targets, themes, child loggers, request logger,
+  source-framed errors, redaction and bounded fields.
+- `std/data`: bounded CSV (RFC 4180), XML (no DTD/XXE), JSON5 and JSONPath.
+- `std/hardware`: cached CPU feature detector (`CpuFeatures`) with sysctl/
+  getauxval/CPUID detection and forced overrides.
+- Fixed-array codegen: inline bounds checks and GEP instead of `vr_fixed_at`;
+  SHA-256 9x, fixed-array kernels 15.3x.
+
 ### GPU
 
 - One portable `std/gpu` API now selects real native providers: Metal, Vulkan

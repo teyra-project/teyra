@@ -3,6 +3,33 @@
 All notable changes to Veyra are recorded here. Veyra is experimental before
 1.0; minor versions may break source compatibility.
 
+## Unreleased
+
+### Language and compiler
+
+- Project cache (`--cache`, `VEYRA_CACHE=1`): successful whole-graph checks and
+  test builds are cached by content. Receipt keys include the compiler build
+  identity (SHA-256 of the running executable), so rebuilding the compiler
+  invalidates stale receipts even without a version bump. Warm
+  `check compiler/main.ve` fell from ~289 s to 2.94 s.
+- `veyra check a.ve b.ve ... --jobs N`: independent entry files are checked in
+  isolated compiler processes with ordered output; a 60-file corpus went from
+  641.7 s at one worker to 87.0 s at 16 (7.37x), with byte-identical output.
+- `tools/conformance_all.sh --jobs N` runs the seven conformance suites in
+  isolated workers: 52.36 s sequential to 10.70 s at 7 effective workers
+  (4.89x), receipts byte-identical. `veyra test --file-jobs N` is opt-in for
+  independent test files.
+
+### GPU
+
+- One portable `std/gpu` API now selects real native providers: Metal, Vulkan
+  (MoltenVK) and OpenGL on macOS; Vulkan/OpenGL on Linux; D3D12, Vulkan and
+  OpenGL on Windows. `Require` fails closed when a backend is absent; `Auto`
+  benchmarks feature-compatible providers; `Prefer` may fall back.
+- Native evidence: Metal shim 300 checks, OpenGL harness 193 checks, Vulkan
+  triangle/texture/compute via MoltenVK, 68 GPU tests including offscreen
+  provider paths. D3D12 remains compile/availability-only on this host.
+
 ## 0.105.0 — 2026-11-24
 
 ### Language and compiler

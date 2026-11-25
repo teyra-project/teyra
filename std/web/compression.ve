@@ -1,0 +1,484 @@
+// Bounded response compression middleware, pure Veyra.
+//
+// Negotiation uses `std/web/negotiation` q-values over the configured codec
+// preference order (Brotli, gzip, zstd by default). Ties go to the server order;
+// `q=0` excludes a codec. If the best codec's native provider is unavailable or
+// its bounded output fails, the next acceptable codec is tried and identity is
+// the final fallback, so a missing provider never breaks a response.
+//
+// A response is compressed only when all of the following hold: the method is
+// not HEAD, the status is not 204/205/304, a body is present, the body is within
+// `minimumBytes..maxInputBytes`, `Content-Encoding` is absent, `Cache-Control`
+// does not contain `no-transform`, and the content type is compressible. The
+// content-type decision uses a conservative built-in text/JSON/XML classifier
+// or a caller-supplied `compressible` seam; the parallel MIME owner remains the
+// source of an extension-to-type table.
+//
+// Every eligible response carries `Vary: Accept-Encoding`, including responses
+// that end up as identity because of the size threshold, negotiation or a
+// provider failure. A response that already has `Content-Encoding` is never
+// compressed again. `Content-Length` is removed when the body is replaced.
+//
+// Installation is opt-in: `compressionPlugin` wraps an App pipeline and
+// `compressionHandler` wraps a Router handler. Router middleware cannot
+// decorate a successful response, so no misleading middleware form is offered.
+//
+// Limits are exact: 1 MiB input, 1 MiB output, 32 offers and the codec's own
+// provider bounds. Error messages never include a body or header value. Rules
+// are stable `web.compression.*` identifiers.
+//
+// Cuts: no streaming compression, no precompressed asset lookup, no dynamic
+// codec installation, no automatic MIME table, no ETag rewriting and no
+// compression of responses without a body.
+import {
+    HttpRequest
+}
+from "std/http1_request";
+import {
+    codeUnitAt, slice, split, toLowerCase, trim
+}
+from "std/text";
+import {
+    Negotiated, selectEncoding
+}
+from "std/web/negotiation";
+import {
+    GzipLimits, compressBounded as gzipCompress
+}
+from "std/compress/gzip";
+import {
+    BrotliOptions, BrotliErrorKind, compressBounded as brotliCompress, providerAvailable as brotliAvailable
+}
+from "std/compress/brotli";
+import {
+    ZstdOptions, ZstdErrorKind, compressBounded as zstdCompress, providerAvailable as zstdAvailable
+}
+from "std/compress/zstd";
+import {
+    clone
+}
+from "std/memory";
+
+/// Maximum response body accepted for compression.
+export const COMPRESSION_MAX_INPUT_BYTES: int = 1048576;
+/// Maximum compressed output accepted.
+export const COMPRESSION_MAX_OUTPUT_BYTES: int = 1048576;
+/// Maximum number of configured codecs.
+export const COMPRESSION_MAX_CODECS: int = 3;
+export enum CompressionCodec {
+    Brotli, Gzip, Zstd
+}
+export enum CompressionErrorKind {
+    InvalidOptions, ProviderUnavailable, OutputTooLarge, InputTooLarge, Internal
+}
+export struct CompressionError {
+    kind: CompressionErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: CompressionErrorKind, rule: &string, message: &string): CompressionError => new CompressionError {
+    kind: kind, rule: rule, message: message
+};
+fn _unit(text: &string, index: int): int => match codeUnitAt(text, index) {
+    Ok(value) => value, Err(_) => - 1
+};
+
+/// Conservative built-in content-type classifier. The parallel MIME table can
+/// replace this decision through `CompressionOptions.compressible`.
+export fn contentTypeCompressible(contentType: &string): bool {
+    const marker = contentType.indexOf(";");
+    let media = trim(contentType);
+    if marker >= 0 {
+        media = trim(slice(contentType, 0, marker));
+    }
+    const lower = toLowerCase(&media);
+    if lower.length == 0 {
+        return false;
+    }
+    if lower.startsWith("text/") {
+        return true;
+    }
+    if lower == "application/json" || lower == "application/javascript" || lower == "application/x-javascript" || lower == "application/xml" || lower == "application/xhtml+xml" || lower == "application/wasm" || lower == "application/graphql" || lower == "application/x-www-form-urlencoded" || lower == "image/svg+xml" || lower == "application/manifest+json" || lower == "application/ld+json" {
+        return true;
+    }
+    if lower.endsWith("+json") || lower.endsWith("+xml") {
+        return true;
+    }
+    return false;
+}
+export struct CompressionOptions {
+    codecs: CompressionCodec[] = [CompressionCodec.Brotli, CompressionCodec.Gzip, CompressionCodec.Zstd];
+    minimumBytes: int = 1024;
+    maxInputBytes: int = COMPRESSION_MAX_INPUT_BYTES;
+    maxOutputBytes: int = COMPRESSION_MAX_OUTPUT_BYTES;
+    brotliQuality: int = 4;
+    gzipLevel: int = 6;
+    zstdLevel: int = 3;
+    skipIfLarger: bool = true;
+    compressible: fn(&string): bool = contentTypeCompressible;
+}
+fn _codecName(codec: CompressionCodec): string => match clone(codec) {
+    CompressionCodec.Brotli => "br", CompressionCodec.Gzip => "gzip", CompressionCodec.Zstd => "zstd"
+};
+
+/// Wire content-coding name for a codec.
+export fn compressionName(codec: CompressionCodec): string => _codecName(codec);
+fn _uniqueCodecs(codecs: &CompressionCodec[]): bool {
+    let index = 0;
+    while index < codecs.length {
+        let prior = 0;
+        while prior < index {
+            if codecs[prior] == codecs[index] {
+                return false;
+            }
+            prior += 1;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+/// Validates compression options without inspecting a response.
+export fn validateCompressionOptions(options: &CompressionOptions): Result<null, CompressionError> {
+    if options.codecs.length < 1 || options.codecs.length > COMPRESSION_MAX_CODECS || !_uniqueCodecs(&options.codecs) {
+        return Err(_error(CompressionErrorKind.InvalidOptions, "web.compression.codecs", "compression requires one to three distinct codecs"));
+    }
+    if options.minimumBytes < 0 || options.minimumBytes > COMPRESSION_MAX_INPUT_BYTES {
+        return Err(_error(CompressionErrorKind.InvalidOptions, "web.compression.minimum", "compression minimum size must be between zero and 1 MiB"));
+    }
+    if options.maxInputBytes < 1 || options.maxInputBytes > COMPRESSION_MAX_INPUT_BYTES {
+        return Err(_error(CompressionErrorKind.InvalidOptions, "web.compression.input", "compression input limit must be between 1 and 1 MiB"));
+    }
+    if options.maxOutputBytes < 1 || options.maxOutputBytes > COMPRESSION_MAX_OUTPUT_BYTES {
+        return Err(_error(CompressionErrorKind.InvalidOptions, "web.compression.output", "compression output limit must be between 1 and 1 MiB"));
+    }
+    if options.minimumBytes > options.maxInputBytes {
+        return Err(_error(CompressionErrorKind.InvalidOptions, "web.compression.minimum-input", "compression minimum size cannot exceed the input limit"));
+    }
+    if options.brotliQuality < 0 || options.brotliQuality > 11 {
+        return Err(_error(CompressionErrorKind.InvalidOptions, "web.compression.brotli.quality", "Brotli quality must be between zero and 11"));
+    }
+    if options.gzipLevel < 0 || options.gzipLevel > 9 {
+        return Err(_error(CompressionErrorKind.InvalidOptions, "web.compression.gzip.level", "gzip level must be between zero and 9"));
+    }
+    if options.zstdLevel < 1 || options.zstdLevel > 22 {
+        return Err(_error(CompressionErrorKind.InvalidOptions, "web.compression.zstd.level", "zstd level must be between 1 and 22"));
+    }
+    return Ok(null);
+}
+fn _codecFromName(name: &string, codecs: &CompressionCodec[]): CompressionCodec | null {
+    let index = 0;
+    while index < codecs.length {
+        if _codecName(codecs[index]) == name {
+            return codecs[index];
+        }
+        index += 1;
+    }
+    return null;
+}
+
+/// Selects the preferred acceptable codec from an `Accept-Encoding` header.
+/// A null header follows the negotiation module's RFC default (first offer);
+/// callers that must not compress without an explicit header check it first.
+export fn selectCompressionCodec(header: string | null, codecs: &CompressionCodec[]): Result<CompressionCodec | null, CompressionError> {
+    if codecs.length < 1 || codecs.length > COMPRESSION_MAX_CODECS || !_uniqueCodecs(codecs) {
+        return Err(_error(CompressionErrorKind.InvalidOptions, "web.compression.codecs", "compression requires one to three distinct codecs"));
+    }
+    let offers: string[] = [];
+    let index = 0;
+    while index < codecs.length {
+        offers.push(_codecName(codecs[index]));
+        index += 1;
+    }
+    const selected = match selectEncoding(header, &offers) {
+        Ok(value) => value, Err(error) => {
+            return Err(_error(CompressionErrorKind.InvalidOptions, error.rule, error.message));
+        }
+    };
+    match selected {
+        value: Negotiated => {
+            return Ok(_codecFromName(&value.value, codecs));
+        }, null => {
+            return Ok(null);
+        }
+    }
+}
+fn _brotliKind(kind: BrotliErrorKind): CompressionErrorKind => match clone(kind) {
+    BrotliErrorKind.ProviderUnavailable => CompressionErrorKind.ProviderUnavailable, BrotliErrorKind.OutputTooLarge => CompressionErrorKind.OutputTooLarge, BrotliErrorKind.InputTooLarge => CompressionErrorKind.InputTooLarge, _ => CompressionErrorKind.Internal
+};
+fn _zstdKind(kind: ZstdErrorKind): CompressionErrorKind => match clone(kind) {
+    ZstdErrorKind.ProviderUnavailable => CompressionErrorKind.ProviderUnavailable, ZstdErrorKind.OutputTooLarge => CompressionErrorKind.OutputTooLarge, ZstdErrorKind.InputTooLarge => CompressionErrorKind.InputTooLarge, _ => CompressionErrorKind.Internal
+};
+
+/// Compresses one bounded body with one codec. The caller owns negotiation and
+/// the content-coding header; this function only maps provider failures.
+export fn compressBody(codec: CompressionCodec, body: &u8[], options: &CompressionOptions): Result<u8[], CompressionError> {
+    validateCompressionOptions(options)?;
+    if body.length > options.maxInputBytes {
+        return Err(_error(CompressionErrorKind.InputTooLarge, "web.compression.input", "response body exceeds the compression input limit"));
+    }
+    match codec {
+        CompressionCodec.Gzip => {
+            const limits = new GzipLimits {
+                maxInputBytes: options.maxInputBytes, maxOutputBytes: options.maxOutputBytes, maxExpansionRatio: 1, level: options.gzipLevel
+            };
+            return match gzipCompress(body, &limits) {
+                Ok(value) => Ok(value), Err(_) => Err(_error(CompressionErrorKind.ProviderUnavailable, "web.compression.gzip", "gzip compression failed or its provider is unavailable"))
+            };
+        }, CompressionCodec.Brotli => {
+            if !brotliAvailable() {
+                return Err(_error(CompressionErrorKind.ProviderUnavailable, "web.compression.brotli.provider", "Brotli provider is unavailable"));
+            }
+            const settings = new BrotliOptions {
+                quality: options.brotliQuality, windowBits: 22, maxInputBytes: options.maxInputBytes, maxOutputBytes: options.maxOutputBytes
+            };
+            return match brotliCompress(body, &settings) {
+                Ok(value) => Ok(value), Err(error) => Err(_error(_brotliKind(error.kind), "web.compression.brotli", "Brotli compression failed"))
+            };
+        }, CompressionCodec.Zstd => {
+            if !zstdAvailable() {
+                return Err(_error(CompressionErrorKind.ProviderUnavailable, "web.compression.zstd.provider", "zstd provider is unavailable"));
+            }
+            const settings = new ZstdOptions {
+                level: options.zstdLevel, maxInputBytes: options.maxInputBytes, maxOutputBytes: options.maxOutputBytes
+            };
+            return match zstdCompress(body, &settings) {
+                Ok(value) => Ok(value), Err(error) => Err(_error(_zstdKind(error.kind), "web.compression.zstd", "zstd compression failed"))
+            };
+        }
+    }
+}
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+    import {
+        HttpResponse, HttpResponseHeader
+    }
+    from "std/tcp_server";
+    import {
+        HttpHandler
+    }
+    from "std/server";
+    import {
+        Plugin
+    }
+    from "std/app";
+    fn _headerNameEquals(left: &string, right: &string): bool => toLowerCase(left) == toLowerCase(right);
+    fn _responseHeader(headers: &HttpResponseHeader[], name: &string): string | null {
+        let found: string | null = null;
+        let index = 0;
+        while index < headers.length {
+            if _headerNameEquals(&headers[index].name, name) {
+                found = headers[index].value;
+                break;
+            }
+            index += 1;
+        }
+        return found;
+    }
+    fn _setHeader(headers: &HttpResponseHeader[], name: &string, value: &string): HttpResponseHeader[] {
+        let result: HttpResponseHeader[] = [];
+        let index = 0;
+        while index < headers.length {
+            if !_headerNameEquals(&headers[index].name, name) {
+                result.push(clone(headers[index]));
+            }
+            index += 1;
+        }
+        result.push(new HttpResponseHeader {
+            name: clone(name), value: clone(value)
+        });
+        return result;
+    }
+    fn _removeHeader(headers: &HttpResponseHeader[], name: &string): HttpResponseHeader[] {
+        let result: HttpResponseHeader[] = [];
+        let index = 0;
+        while index < headers.length {
+            if !_headerNameEquals(&headers[index].name, name) {
+                result.push(clone(headers[index]));
+            }
+            index += 1;
+        }
+        return result;
+    }
+    fn _appendVary(headers: &HttpResponseHeader[]): HttpResponseHeader[] {
+        const current = _responseHeader(headers, "Vary");
+        match current {
+            value: string => {
+                if value == "*" {
+                    return clone(headers);
+                }
+                let offset = 0;
+                while offset <= value.length {
+                    const comma = value.indexOf(",", offset);
+                    let end = value.length;
+                    if comma >= 0 {
+                        end = comma;
+                    }
+                    if toLowerCase(trim(slice(&value, offset, end))) == "accept-encoding" {
+                        return clone(headers);
+                    }
+                    if comma < 0 {
+                        break;
+                    }
+                    offset = comma + 1;
+                }
+                let next = clone(value);
+                if next.length > 0 {
+                    next += ", ";
+                }
+                next += "Accept-Encoding";
+                if next.length > 8192 {
+                    return clone(headers);
+                }
+                return _setHeader(headers, "Vary", &next);
+            }, null => {
+                return _setHeader(headers, "Vary", "Accept-Encoding");
+            }
+        }
+    }
+    fn _noTransform(headers: &HttpResponseHeader[]): bool {
+        const cache = _responseHeader(headers, "Cache-Control");
+        const value = match cache {
+            text: string => toLowerCase(&text), null => ""
+        };
+        if value.length == 0 {
+            return false;
+        }
+        const parts = split(&value, ",");
+        let index = 0;
+        while index < parts.length {
+            if trim(&parts[index]) == "no-transform" {
+                return true;
+            }
+            index += 1;
+        }
+        return false;
+    }
+    fn _acceptEncoding(headers: &HttpRequest): string | null {
+        let found: string | null = null;
+        let count = 0;
+        let index = 0;
+        while index < headers.headers.length {
+            if _headerNameEquals(&headers.headers[index].name, "Accept-Encoding") {
+                if count == 0 {
+                    found = trim(&headers.headers[index].value);
+                }
+                count += 1;
+            }
+            index += 1;
+        }
+        if count > 1 {
+            return null;
+        }
+        return found;
+    }
+    fn _contentType(headers: &HttpResponseHeader[]): string {
+        return match _responseHeader(headers, "Content-Type") {
+            text: string => text, null => ""
+        };
+    }
+    fn _eligible(request: &HttpRequest, response: &HttpResponse, options: &CompressionOptions): bool {
+        if request.method == "HEAD" || response.status == 204 || response.status == 205 || response.status == 304 {
+            return false;
+        }
+        if response.body.length == 0 || response.body.length > options.maxInputBytes {
+            return false;
+        }
+        if _responseHeader(&response.headers, "Content-Encoding") != null {
+            return false;
+        }
+        if _noTransform(&response.headers) {
+            return false;
+        }
+        const contentType = _contentType(&response.headers);
+        return options.compressible(&contentType);
+    }
+
+    /// Pure response transform used by the App plugin and handler wrapper.
+    /// Every failure degrades to identity; `Vary: Accept-Encoding` is retained.
+    export fn compressResponse(request: &HttpRequest, response: &HttpResponse, options: &CompressionOptions): HttpResponse {
+        match validateCompressionOptions(options) {
+            Ok(_) => {}, Err(_) => {
+                return clone(response);
+            }
+        }
+        if !_eligible(request, response, options) {
+            return clone(response);
+        }
+        let result = clone(response);
+        result.headers = _appendVary(&result.headers);
+        if response.body.length < options.minimumBytes {
+            return result;
+        }
+        const accept = _acceptEncoding(request);
+        if accept == null {
+            return result;
+        }
+        let remaining: string[] = [];
+        let index = 0;
+        while index < options.codecs.length {
+            remaining.push(_codecName(options.codecs[index]));
+            index += 1;
+        }
+        while remaining.length > 0 {
+            const selected = match selectEncoding(accept, &remaining) {
+                Ok(value) => value, Err(_) => {
+                    return result;
+                }
+            };
+            const negotiated = match selected {
+                value: Negotiated => value, null => {
+                    return result;
+                }
+            };
+            const codec = match _codecFromName(&negotiated.value, &options.codecs) {
+                value: CompressionCodec => value, null => {
+                    return result;
+                }
+            };
+            const compressed = compressBody(codec, &response.body, options);
+            match compressed {
+                Ok(body) => {
+                    if options.skipIfLarger && body.length >= response.body.length {
+                        return result;
+                    }
+                    result.body = body;
+                    result.headers = _removeHeader(&result.headers, "Content-Length");
+                    result.headers = _setHeader(&result.headers, "Content-Encoding", _codecName(codec));
+                    result.headers = _appendVary(&result.headers);
+                    return result;
+                }, Err(_) => {
+                    let next: string[] = [];
+                    let nextIndex = 0;
+                    while nextIndex < remaining.length {
+                        if remaining[nextIndex] != negotiated.value {
+                            next.push(remaining[nextIndex]);
+                        }
+                        nextIndex += 1;
+                    }
+                    remaining = next;
+                }
+            }
+        }
+        return result;
+    }
+
+    /// Router handler wrapper: compresses the downstream response.
+    export fn compressionHandler(next: HttpHandler, options: &CompressionOptions): Result<HttpHandler, CompressionError> {
+        validateCompressionOptions(options)?;
+        const settings = clone(options);
+        return Ok(request => {
+            return match next(request) {
+                Ok(response) => Ok(compressResponse(request, &response, &settings)), Err(message) => Err(message)
+            };
+        });
+    }
+
+    /// App plugin: compresses the complete pipeline response.
+    export fn compressionPlugin(options: &CompressionOptions): Result<Plugin, CompressionError> {
+        validateCompressionOptions(options)?;
+        const settings = clone(options);
+        return Ok(Plugin.make("compression").instrument((request, info, next) => {
+            const response = next(request, info); return compressResponse(request, &response, &settings);
+        }));
+    }
+}

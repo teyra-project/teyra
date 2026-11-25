@@ -1,0 +1,1048 @@
+// Bounded HTTP content negotiation, pure Veyra.
+//
+// This module parses the three request preference headers defined by RFC 9110:
+// `Accept`, `Accept-Language` and `Accept-Encoding`. Quality values are kept as
+// integer thousandths (`q=0.001` is 1, `q=1` is 1000) so selection is exact and
+// deterministic; no floating-point value participates in a comparison.
+//
+// Selection rules:
+//
+// - every offered value is evaluated against the most specific matching range
+//   (exact before `type/*` before `*/*`, and a longer language range before a
+//   shorter one), then ranges of equal specificity are considered in header
+//   order;
+// - the offer with the highest resulting q wins, ties go to the offer's
+//   server-side order;
+// - `q=0` excludes a value; malformed quality values and duplicate q
+//   parameters are rejected instead of being guessed.
+//
+// Missing headers have the RFC defaults: `Accept` and `Accept-Language` accept
+// every offer, and `Accept-Encoding` accepts every coding. An explicitly empty
+// `Accept-Encoding` accepts only identity.
+//
+// The optional policy check turns a missing/mismatched `Accept` into a 406 and
+// an unsupported request `Content-Type` into a 415. It is available as an App
+// plugin, a router middleware that short-circuits the request, and a handler
+// wrapper that also adds `Vary: Accept`. The router middleware type cannot
+// decorate a successful response, so `negotiationHandler` is the response-aware
+// adapter.
+//
+// Limits are exact: 8192 header units, 64 ranges, 32 offers, 128 units per
+// token and 8 parameters per range. Error messages never include a header
+// value or offer list. Rules are stable `web.negotiation.*` identifiers.
+//
+// Cuts: no `Accept-Charset` (obsolete), no proactive negotiation of response
+// media types or languages, no look-ahead/look-behind language matching beyond
+// RFC 4647 basic filtering, no quoted parameter values, and no IANA registry.
+import {
+    HttpHeader
+}
+from "std/http1_request";
+import {
+    TextBuilder, codeUnitAt, isWellFormed, slice, split, toLowerCase, toString, trim
+}
+from "std/text";
+import {
+    clone
+}
+from "std/memory";
+
+/// Maximum accepted preference header length in UTF-16 units.
+export const NEGOTIATION_MAX_HEADER_CHARS: int = 8192;
+/// Maximum ranges or codings accepted in one preference header.
+export const NEGOTIATION_MAX_ITEMS: int = 64;
+/// Maximum offers accepted by one selection call.
+export const NEGOTIATION_MAX_OFFERS: int = 32;
+/// Maximum token or language-range length in UTF-16 units.
+export const NEGOTIATION_MAX_TOKEN_CHARS: int = 128;
+/// Maximum parameters accepted after one media range.
+export const NEGOTIATION_MAX_PARAMETERS: int = 8;
+/// Quality value denominator.
+export const NEGOTIATION_Q_SCALE: int = 1000;
+export enum NegotiationErrorKind {
+    InvalidHeader, LimitExceeded, InvalidMediaType, InvalidLanguage, InvalidEncoding, InvalidQValue, InvalidPolicy, InvalidRequest, NotAcceptable, UnsupportedMediaType
+}
+export struct NegotiationError {
+    kind: NegotiationErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: NegotiationErrorKind, rule: &string, message: &string): NegotiationError => new NegotiationError {
+    kind: kind, rule: rule, message: message
+};
+fn _unit(text: &string, index: int): int => match codeUnitAt(text, index) {
+    Ok(value) => value, Err(_) => - 1
+};
+fn _isAlpha(unit: int): bool => (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122);
+fn _isDigit(unit: int): bool => unit >= 48 && unit <= 57;
+fn _isTokenUnit(unit: int): bool {
+    if _isAlpha(unit) || _isDigit(unit) {
+        return true;
+    }
+    return unit == 33 || unit == 35 || unit == 36 || unit == 37 || unit == 38 || unit == 39 || unit == 42 || unit == 43 || unit == 45 || unit == 46 || unit == 94 || unit == 95 || unit == 96 || unit == 124 || unit == 126;
+}
+fn _validToken(text: &string, maxChars: int): bool {
+    if text.length < 1 || text.length > maxChars {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        if !_isTokenUnit(_unit(text, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _headerSafe(text: &string): bool {
+    if !isWellFormed(text) {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if (unit < 32 && unit != 9) || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _singleHeader(headers: &HttpHeader[], name: &string): Result<string | null, NegotiationError> {
+    const wanted = toLowerCase(name);
+    let found: string | null = null;
+    let count = 0;
+    let index = 0;
+    while index < headers.length {
+        if toLowerCase(&headers[index].name) == wanted {
+            if count == 0 {
+                found = trim(&headers[index].value);
+            }
+            count += 1;
+        }
+        index += 1;
+    }
+    if count > 1 {
+        return Err(_error(NegotiationErrorKind.InvalidRequest, "web.negotiation.header.duplicate", "request contains a duplicate preference header"));
+    }
+    match &found {
+        value: string => {
+            if value.length > NEGOTIATION_MAX_HEADER_CHARS {
+                return Err(_error(NegotiationErrorKind.LimitExceeded, "web.negotiation.header.size", "preference header exceeds the 8192-unit limit"));
+            }
+            if !_headerSafe(value) {
+                return Err(_error(NegotiationErrorKind.InvalidHeader, "web.negotiation.header.characters", "preference header contains a control character"));
+            }
+        }, null => {}
+    }
+    return Ok(found);
+}
+fn _ceilSeconds(milliseconds: i64): i64 {
+    if milliseconds <= 0 {
+        return 1;
+    }
+    return(milliseconds + i64(999)) / i64(1000);
+}
+fn _parseFixed(text: &string, maxDigits: int, maxValue: int): Result<int, NegotiationError> {
+    if text.length < 1 || text.length > maxDigits {
+        return Err(_error(NegotiationErrorKind.InvalidQValue, "web.negotiation.q.value", "quality value is not bounded decimal text"));
+    }
+    let value = 0;
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if !_isDigit(unit) {
+            return Err(_error(NegotiationErrorKind.InvalidQValue, "web.negotiation.q.value", "quality value is not decimal text"));
+        }
+        value = value * 10 + (unit - 48);
+        if value > maxValue {
+            return Err(_error(NegotiationErrorKind.InvalidQValue, "web.negotiation.q.range", "quality value is outside its permitted range"));
+        }
+        index += 1;
+    }
+    return Ok(value);
+}
+
+/// Parses an HTTP quality value in `0`..`1` with at most three fractional
+/// digits and returns thousandths. The empty form is rejected.
+export fn parseQValue(text: &string): Result<int, NegotiationError> {
+    const value = trim(text);
+    if value.length < 1 || value.length > 5 {
+        return Err(_error(NegotiationErrorKind.InvalidQValue, "web.negotiation.q.value", "quality value must contain one to five ASCII units"));
+    }
+    const dot = value.indexOf(".");
+    if dot < 0 {
+        const integer = _parseFixed(&value, 1, 1)?;
+        return Ok(integer * NEGOTIATION_Q_SCALE);
+    }
+    if value.indexOf(".", dot + 1) >= 0 {
+        return Err(_error(NegotiationErrorKind.InvalidQValue, "web.negotiation.q.value", "quality value contains more than one decimal point"));
+    }
+    const integerText = slice(&value, 0, dot);
+    const fractionText = slice(&value, dot + 1, value.length);
+    const integer = _parseFixed(&integerText, 1, 1)?;
+    if fractionText.length < 1 || fractionText.length > 3 {
+        return Err(_error(NegotiationErrorKind.InvalidQValue, "web.negotiation.q.value", "quality fraction must contain one to three digits"));
+    }
+    const fraction = _parseFixed(&fractionText, 3, 999)?;
+    if integer == 1 && fraction != 0 {
+        return Err(_error(NegotiationErrorKind.InvalidQValue, "web.negotiation.q.range", "quality value cannot exceed one"));
+    }
+    let scale = 1;
+    if fractionText.length == 1 {
+        scale = 100;
+    } else if fractionText.length == 2 {
+        scale = 10;
+    }
+    return Ok(integer * NEGOTIATION_Q_SCALE + fraction * scale);
+}
+fn _splitParameters(text: &string): Result<string[], NegotiationError> {
+    const parts = split(text, ";");
+    if parts.length > NEGOTIATION_MAX_PARAMETERS + 1 {
+        return Err(_error(NegotiationErrorKind.LimitExceeded, "web.negotiation.parameters", "preference item exceeds the parameter count limit"));
+    }
+    let result: string[] = [];
+    let index = 0;
+    while index < parts.length {
+        result.push(trim(&parts[index]));
+        index += 1;
+    }
+    return Ok(result);
+}
+fn _tokenName(text: &string): bool => _validToken(text, NEGOTIATION_MAX_TOKEN_CHARS);
+fn _tokenValue(text: &string): bool => _validToken(text, NEGOTIATION_MAX_TOKEN_CHARS);
+fn _parseParams(parts: &string[], start: int, rule: &string): Result<int, NegotiationError> {
+    let quality = NEGOTIATION_Q_SCALE;
+    let sawQuality = false;
+    let index = start;
+    while index < parts.length {
+        const parameter = &parts[index];
+        if parameter.length == 0 {
+            return Err(_error(NegotiationErrorKind.InvalidHeader, rule, "preference item contains an empty parameter"));
+        }
+        const equals = parameter.indexOf("=");
+        if (equals <= 0 || equals + 1 >= parameter.length) || parameter.indexOf("=", equals + 1) >= 0 {
+            return Err(_error(NegotiationErrorKind.InvalidHeader, rule, "preference parameter must be one name=value pair"));
+        }
+        const name = slice(parameter, 0, equals);
+        const value = slice(parameter, equals + 1, parameter.length);
+        if !_tokenName(name) || !_tokenValue(value) {
+            return Err(_error(NegotiationErrorKind.InvalidHeader, rule, "preference parameter name or value is not a bounded token"));
+        }
+        if toLowerCase(name) == "q" {
+            if sawQuality {
+                return Err(_error(NegotiationErrorKind.InvalidHeader, rule, "preference item contains a duplicate q parameter"));
+            }
+            quality = parseQValue(value)?;
+            sawQuality = true;
+        }
+        index += 1;
+    }
+    return Ok(quality);
+}
+struct _MediaPart {
+    mediaType: string;
+    mediaSubtype: string;
+    wildcard: bool;
+}
+fn _parseMediaPart(text: &string, allowWildcard: bool, rule: &string): Result<_MediaPart, NegotiationError> {
+    if text.length < 1 || text.length > NEGOTIATION_MAX_TOKEN_CHARS {
+        return Err(_error(NegotiationErrorKind.InvalidMediaType, rule, "media range is empty or exceeds the token limit"));
+    }
+    const slash = text.indexOf("/");
+    if slash <= 0 || slash + 1 >= text.length || text.indexOf("/", slash + 1) >= 0 {
+        return Err(_error(NegotiationErrorKind.InvalidMediaType, rule, "media range must be one type/subtype pair"));
+    }
+    const rawType = slice(text, 0, slash);
+    const rawSubtype = slice(text, slash + 1, text.length);
+    const mediaType = toLowerCase(&rawType);
+    const mediaSubtype = toLowerCase(&rawSubtype);
+    const typeWildcard = mediaType == "*";
+    const subtypeWildcard = mediaSubtype == "*";
+    if typeWildcard {
+        if !allowWildcard || !subtypeWildcard {
+            return Err(_error(NegotiationErrorKind.InvalidMediaType, rule, "a wildcard type must be written as */*"));
+        }
+        return Ok(new _MediaPart {
+            mediaType: "*", mediaSubtype: "*", wildcard: true
+        });
+    }
+    if !_validToken(&mediaType, NEGOTIATION_MAX_TOKEN_CHARS) {
+        return Err(_error(NegotiationErrorKind.InvalidMediaType, rule, "media range contains a character outside the token alphabet"));
+    }
+    if subtypeWildcard {
+        if !allowWildcard {
+            return Err(_error(NegotiationErrorKind.InvalidMediaType, rule, "an offered media type cannot contain a wildcard"));
+        }
+        return Ok(new _MediaPart {
+            mediaType: mediaType, mediaSubtype: "*", wildcard: false
+        });
+    }
+    if !_validToken(&mediaSubtype, NEGOTIATION_MAX_TOKEN_CHARS) {
+        return Err(_error(NegotiationErrorKind.InvalidMediaType, rule, "media range contains a character outside the token alphabet"));
+    }
+    return Ok(new _MediaPart {
+        mediaType: mediaType, mediaSubtype: mediaSubtype, wildcard: false
+    });
+}
+export struct AcceptItem {
+    value: string;
+    q: int;
+    specificity: int;
+    position: int;
+}
+
+/// Parses an `Accept` header into bounded media ranges. The returned list keeps
+/// header order; selection applies the most-specific-range rule.
+export fn parseAccept(header: &string): Result<AcceptItem[], NegotiationError> {
+    if header.length > NEGOTIATION_MAX_HEADER_CHARS {
+        return Err(_error(NegotiationErrorKind.LimitExceeded, "web.negotiation.accept.size", "Accept header exceeds the 8192-unit limit"));
+    }
+    if !_headerSafe(header) {
+        return Err(_error(NegotiationErrorKind.InvalidHeader, "web.negotiation.accept.characters", "Accept header contains a control character"));
+    }
+    if header.length == 0 {
+        return Err(_error(NegotiationErrorKind.InvalidHeader, "web.negotiation.accept.empty", "Accept header is empty"));
+    }
+    const items = split(header, ",");
+    if items.length > NEGOTIATION_MAX_ITEMS {
+        return Err(_error(NegotiationErrorKind.LimitExceeded, "web.negotiation.accept.items", "Accept header exceeds the range count limit"));
+    }
+    let result: AcceptItem[] = [];
+    let position = 0;
+    while position < items.length {
+        const item = trim(&items[position]);
+        if item.length == 0 {
+            return Err(_error(NegotiationErrorKind.InvalidHeader, "web.negotiation.accept.item", "Accept header contains an empty range"));
+        }
+        const parts = _splitParameters(&item)?;
+        if parts.length < 1 {
+            return Err(_error(NegotiationErrorKind.InvalidHeader, "web.negotiation.accept.item", "Accept range is empty"));
+        }
+        const media = _parseMediaPart(&parts[0], true, "web.negotiation.accept.range")?;
+        const quality = _parseParams(&parts, 1, "web.negotiation.accept.parameter")?;
+        let specificity = 3;
+        if media.wildcard {
+            specificity = 1;
+        } else if media.mediaSubtype == "*" {
+            specificity = 2;
+        }
+        result.push(new AcceptItem {
+            value: parts[0], q: quality, specificity: specificity, position: position
+        });
+        position += 1;
+    }
+    return Ok(result);
+}
+fn _mediaSpecificity(item: &AcceptItem, mediaType: &string, mediaSubtype: &string): int {
+    const slash = item.value.indexOf("/");
+    if slash <= 0 {
+        return 0;
+    }
+    const rangeType = toLowerCase(slice(&item.value, 0, slash));
+    const rangeSubtype = toLowerCase(slice(&item.value, slash + 1, item.value.length));
+    if rangeType == "*" && rangeSubtype == "*" {
+        return 1;
+    }
+    if rangeType == mediaType && rangeSubtype == "*" {
+        return 2;
+    }
+    if rangeType == mediaType && rangeSubtype == mediaSubtype {
+        return 3;
+    }
+    return 0;
+}
+export struct Negotiated {
+    value: string;
+    q: int;
+    matched: string;
+    index: int;
+}
+fn _selectItem(items: &AcceptItem[], offers: &string[], kind: NegotiationErrorKind, rule: &string, matchOf: &fn(&AcceptItem, &string): int): Result<Negotiated | null, NegotiationError> {
+    if offers.length < 1 || offers.length > NEGOTIATION_MAX_OFFERS {
+        return Err(_error(NegotiationErrorKind.InvalidPolicy, rule, "negotiation requires one to 32 offers"));
+    }
+    let best: Negotiated | null = null;
+    let offerIndex = 0;
+    while offerIndex < offers.length {
+        const offer = offers[offerIndex];
+        let bestSpecificity = 0;
+        let bestQ = 0;
+        let matched = "";
+        let itemIndex = 0;
+        while itemIndex < items.length {
+            const specificity = matchOf(&items[itemIndex], offer);
+            if specificity > bestSpecificity {
+                bestSpecificity = specificity;
+                bestQ = items[itemIndex].q;
+                matched = items[itemIndex].value;
+            }
+            itemIndex += 1;
+        }
+        if bestSpecificity > 0 && bestQ > 0 {
+            const candidate = new Negotiated {
+                value: offer, q: bestQ, matched: matched, index: offerIndex
+            };
+            const replace = match &best {
+                current: Negotiated => candidate.q > current.q, null => true
+            };
+            if replace {
+                best = candidate;
+            }
+        }
+        offerIndex += 1;
+    }
+    match &best {
+        value: Negotiated => {
+            if value.q <= 0 {
+                return Ok(null);
+            }
+            return Ok(clone(value));
+        }, null => {
+            return Ok(null);
+        }
+    }
+}
+
+/// Selects one offered media type using `Accept` q-values and specificity.
+/// A missing header accepts the first offer; an empty header accepts nothing.
+export fn selectMedia(header: string | null, offers: &string[]) -> Result<Negotiated | null, NegotiationError> {
+    if offers.length < 1 || offers.length > NEGOTIATION_MAX_OFFERS {
+        return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.offers", "negotiation requires one to 32 offers"));
+    }
+    let offerIndex = 0;
+    while offerIndex < offers.length {
+        const parsed = _parseMediaPart(&offers[offerIndex], false, "web.negotiation.offer")?;
+        if parsed.wildcard || parsed.mediaSubtype == "*" {
+            return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.offer", "an offered media type cannot be a wildcard"));
+        }
+        offerIndex += 1;
+    }
+    match header {
+        value: string => {
+            if value.length == 0 {
+                return Ok(null);
+            }
+            const items = parseAccept(&value)?;
+            return _selectItem(&items, offers, NegotiationErrorKind.NotAcceptable, "web.negotiation.accept", (item: &AcceptItem, offer: &string): int => {
+                const slash = offer.indexOf("/"); if slash <= 0 {
+                    return 0;
+                }
+                const mediaType = toLowerCase(slice(offer, 0, slash)); const mediaSubtype = toLowerCase(slice(offer, slash + 1, offer.length)); return _mediaSpecificity(item, &mediaType, &mediaSubtype);
+            });
+        }, null => {
+            return Ok(new Negotiated {
+                value: clone(offers[0]), q: NEGOTIATION_Q_SCALE, matched: "*/*", index: 0
+            });
+        }
+    }
+}
+fn _languageParts(text: &string): Result<string[], NegotiationError> {
+    if text.length < 1 || text.length > NEGOTIATION_MAX_TOKEN_CHARS {
+        return Err(_error(NegotiationErrorKind.InvalidLanguage, "web.negotiation.language.range", "language range is empty or exceeds the token limit"));
+    }
+    const parts = split(text, "-");
+    if parts.length < 1 || parts.length > 8 {
+        return Err(_error(NegotiationErrorKind.InvalidLanguage, "web.negotiation.language.range", "language range contains an invalid number of subtags"));
+    }
+    let result: string[] = [];
+    let index = 0;
+    while index < parts.length {
+        const part = &parts[index];
+        if part.length < 1 || part.length > 8 {
+            return Err(_error(NegotiationErrorKind.InvalidLanguage, "web.negotiation.language.range", "language subtag must contain one to eight ASCII alphanumerics"));
+        }
+        let unitIndex = 0;
+        while unitIndex < part.length {
+            const unit = _unit(part, unitIndex);
+            if !_isAlpha(unit) && !_isDigit(unit) {
+                return Err(_error(NegotiationErrorKind.InvalidLanguage, "web.negotiation.language.range", "language subtag contains a character outside the alphanumeric alphabet"));
+            }
+            unitIndex += 1;
+        }
+        result.push(toLowerCase(part));
+        index += 1;
+    }
+    return Ok(result);
+}
+
+/// Parses an `Accept-Language` header into bounded language ranges.
+export fn parseAcceptLanguage(header: &string): Result<AcceptItem[], NegotiationError> {
+    if header.length > NEGOTIATION_MAX_HEADER_CHARS {
+        return Err(_error(NegotiationErrorKind.LimitExceeded, "web.negotiation.language.size", "Accept-Language header exceeds the 8192-unit limit"));
+    }
+    if !_headerSafe(header) {
+        return Err(_error(NegotiationErrorKind.InvalidHeader, "web.negotiation.language.characters", "Accept-Language header contains a control character"));
+    }
+    if header.length == 0 {
+        return Err(_error(NegotiationErrorKind.InvalidHeader, "web.negotiation.language.empty", "Accept-Language header is empty"));
+    }
+    const items = split(header, ",");
+    if items.length > NEGOTIATION_MAX_ITEMS {
+        return Err(_error(NegotiationErrorKind.LimitExceeded, "web.negotiation.language.items", "Accept-Language header exceeds the range count limit"));
+    }
+    let result: AcceptItem[] = [];
+    let position = 0;
+    while position < items.length {
+        const item = trim(&items[position]);
+        if item.length == 0 {
+            return Err(_error(NegotiationErrorKind.InvalidHeader, "web.negotiation.language.item", "Accept-Language header contains an empty range"));
+        }
+        const parts = _splitParameters(&item)?;
+        const range = &parts[0];
+        let specificity = 0;
+        if range == "*" {
+            specificity = 1;
+        } else {
+            const subtags = _languageParts(range)?;
+            specificity = subtags.length + 1;
+        }
+        const quality = _parseParams(&parts, 1, "web.negotiation.language.parameter")?;
+        result.push(new AcceptItem {
+            value: range, q: quality, specificity: specificity, position: position
+        });
+        position += 1;
+    }
+    return Ok(result);
+}
+fn _languageSpecificity(item: &AcceptItem, offer: &string): int {
+    if item.value == "*" {
+        return 1;
+    }
+    const normalized = toLowerCase(offer);
+    if normalized == item.value {
+        return item.specificity;
+    }
+    if normalized.length > item.value.length && slice(&normalized, 0, item.value.length) == item.value && slice(&normalized, item.value.length, item.value.length + 1) == "-" {
+        return item.specificity;
+    }
+    return 0;
+}
+
+/// Selects one offered language tag using RFC 4647 basic filtering.
+export fn selectLanguage(header: string | null, offers: &string[]) -> Result<Negotiated | null, NegotiationError> {
+    if offers.length < 1 || offers.length > NEGOTIATION_MAX_OFFERS {
+        return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.offers", "negotiation requires one to 32 offers"));
+    }
+    let offerIndex = 0;
+    while offerIndex < offers.length {
+        _languageParts(&offers[offerIndex])?;
+        offerIndex += 1;
+    }
+    match header {
+        value: string => {
+            if value.length == 0 {
+                return Ok(null);
+            }
+            const items = parseAcceptLanguage(&value)?;
+            return _selectItem(&items, offers, NegotiationErrorKind.NotAcceptable, "web.negotiation.language", (item: &AcceptItem, offer: &string): int => _languageSpecificity(item, offer));
+        }, null => {
+            return Ok(new Negotiated {
+                value: clone(offers[0]), q: NEGOTIATION_Q_SCALE, matched: "*", index: 0
+            });
+        }
+    }
+}
+fn _encodingToken(text: &string): bool {
+    if text.length < 1 || text.length > NEGOTIATION_MAX_TOKEN_CHARS {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        if !_isTokenUnit(_unit(text, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+/// Parses an `Accept-Encoding` header into bounded coding items.
+export fn parseAcceptEncoding(header: &string): Result<AcceptItem[], NegotiationError> {
+    if header.length > NEGOTIATION_MAX_HEADER_CHARS {
+        return Err(_error(NegotiationErrorKind.LimitExceeded, "web.negotiation.encoding.size", "Accept-Encoding header exceeds the 8192-unit limit"));
+    }
+    if !_headerSafe(header) {
+        return Err(_error(NegotiationErrorKind.InvalidHeader, "web.negotiation.encoding.characters", "Accept-Encoding header contains a control character"));
+    }
+    if header.length == 0 {
+        return Ok([]);
+    }
+    const items = split(header, ",");
+    if items.length > NEGOTIATION_MAX_ITEMS {
+        return Err(_error(NegotiationErrorKind.LimitExceeded, "web.negotiation.encoding.items", "Accept-Encoding header exceeds the coding count limit"));
+    }
+    let result: AcceptItem[] = [];
+    let position = 0;
+    while position < items.length {
+        const item = trim(&items[position]);
+        if item.length == 0 {
+            return Err(_error(NegotiationErrorKind.InvalidHeader, "web.negotiation.encoding.item", "Accept-Encoding header contains an empty coding"));
+        }
+        const parts = _splitParameters(&item)?;
+        const coding = toLowerCase(&parts[0]);
+        if coding != "*" && !_encodingToken(&coding) {
+            return Err(_error(NegotiationErrorKind.InvalidEncoding, "web.negotiation.encoding.token", "content coding is not a bounded token"));
+        }
+        const quality = _parseParams(&parts, 1, "web.negotiation.encoding.parameter")?;
+        let specificity = 2;
+        if coding == "*" {
+            specificity = 1;
+        }
+        result.push(new AcceptItem {
+            value: coding, q: quality, specificity: specificity, position: position
+        });
+        position += 1;
+    }
+    return Ok(result);
+}
+fn _encodingQuality(items: &AcceptItem[], coding: &string): int {
+    let exact: AcceptItem | null = null;
+    let wildcard: AcceptItem | null = null;
+    let index = 0;
+    while index < items.length {
+        if items[index].value == coding {
+            if exact == null {
+                exact = clone(items[index]);
+            }
+        } else if items[index].value == "*" {
+            if wildcard == null {
+                wildcard = clone(items[index]);
+            }
+        }
+        index += 1;
+    }
+    match &exact {
+        value: AcceptItem => {
+            return value.q;
+        }, null => {}
+    }
+    match &wildcard {
+        value: AcceptItem => {
+            return value.q;
+        }, null => {}
+    }
+    if coding == "identity" {
+        // Identity is acceptable by default, but an explicit coding should win
+        // a tie. The lowest positive q keeps that preference deterministic.
+        return 1;
+    }
+    return 0;
+}
+
+/// Selects one offered content coding. Explicit `identity;q=0` and `*;q=0`
+/// exclude identity; a coding absent from the header has q=0.
+export fn selectEncoding(header: string | null, offers: &string[]) -> Result<Negotiated | null, NegotiationError> {
+    if offers.length < 1 || offers.length > NEGOTIATION_MAX_OFFERS {
+        return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.offers", "negotiation requires one to 32 offers"));
+    }
+    let offerIndex = 0;
+    while offerIndex < offers.length {
+        const coding = toLowerCase(&offers[offerIndex]);
+        if coding != "identity" && !_encodingToken(&coding) {
+            return Err(_error(NegotiationErrorKind.InvalidEncoding, "web.negotiation.offer", "offered content coding is not a bounded token"));
+        }
+        offerIndex += 1;
+    }
+    match header {
+        value: string => {
+            const items = parseAcceptEncoding(&value)?;
+            if items.length == 0 {
+                let index = 0;
+                while index < offers.length {
+                    if toLowerCase(&offers[index]) == "identity" {
+                        return Ok(new Negotiated {
+                            value: clone(offers[index]), q: NEGOTIATION_Q_SCALE, matched: "identity", index: index
+                        });
+                    }
+                    index += 1;
+                }
+                return Ok(null);
+            }
+            let best: Negotiated | null = null;
+            let index = 0;
+            while index < offers.length {
+                const coding = toLowerCase(&offers[index]);
+                const quality = _encodingQuality(&items, &coding);
+                if quality > 0 {
+                    const candidate = new Negotiated {
+                        value: clone(offers[index]), q: quality, matched: coding, index: index
+                    };
+                    const replace = match &best {
+                        current: Negotiated => candidate.q > current.q, null => true
+                    };
+                    if replace {
+                        best = candidate;
+                    }
+                }
+                index += 1;
+            }
+            return Ok(best);
+        }, null => {
+            if offers.length > 0 {
+                return Ok(new Negotiated {
+                    value: clone(offers[0]), q: NEGOTIATION_Q_SCALE, matched: "*", index: 0
+                });
+            }
+            return Ok(null);
+        }
+    }
+}
+
+/// Parses and validates one media type without wildcards. Parameters are
+/// validated for shape and then ignored; the result is lower-case
+/// `type/subtype`, suitable for equality checks.
+export fn mediaTypeBase(value: &string): Result<string, NegotiationError> {
+    if value.length < 1 || value.length > NEGOTIATION_MAX_HEADER_CHARS {
+        return Err(_error(NegotiationErrorKind.InvalidMediaType, "web.negotiation.content-type.size", "media type is empty or exceeds the header limit"));
+    }
+    if !_headerSafe(value) {
+        return Err(_error(NegotiationErrorKind.InvalidMediaType, "web.negotiation.content-type.characters", "media type contains a control character"));
+    }
+    const marker = value.indexOf(";");
+    let media = trim(value);
+    if marker >= 0 {
+        media = trim(slice(value, 0, marker));
+    }
+    const parsed = _parseMediaPart(&media, false, "web.negotiation.content-type.range")?;
+    if parsed.wildcard || parsed.mediaSubtype == "*" {
+        return Err(_error(NegotiationErrorKind.InvalidMediaType, "web.negotiation.content-type.wildcard", "a concrete media type cannot contain a wildcard"));
+    }
+    return Ok(parsed.mediaType + "/" + parsed.mediaSubtype);
+}
+export struct NegotiationPolicy {
+    accept: string[] = [];
+    contentTypes: string[] = [];
+    bodyMethods: string[] = ["POST", "PUT", "PATCH"];
+    requireAccept: bool = false;
+}
+fn _validMethod(method: &string): bool {
+    if method.length < 1 || method.length > 16 {
+        return false;
+    }
+    let index = 0;
+    while index < method.length {
+        if !_isAlpha(_unit(method, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _methodIn(method: &string, methods: &string[]): bool {
+    let index = 0;
+    while index < methods.length {
+        if methods[index] == method {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _unique(values: &string[]): bool {
+    let index = 0;
+    while index < values.length {
+        let prior = 0;
+        while prior < index {
+            if values[prior] == values[index] {
+                return false;
+            }
+            prior += 1;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+/// Validates the optional 406/415 policy without inspecting a request.
+export fn validateNegotiationPolicy(policy: &NegotiationPolicy): Result<null, NegotiationError> {
+    if policy.accept.length > NEGOTIATION_MAX_OFFERS {
+        return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.accept.offers", "Accept policy exceeds the 32-offer limit"));
+    }
+    let index = 0;
+    while index < policy.accept.length {
+        _parseMediaPart(&policy.accept[index], false, "web.negotiation.accept.offer")?;
+        index += 1;
+    }
+    if !_unique(&policy.accept) {
+        return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.accept.duplicate", "Accept policy contains a duplicate offer"));
+    }
+    if policy.contentTypes.length > NEGOTIATION_MAX_OFFERS {
+        return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.content-type.offers", "Content-Type policy exceeds the 32-offer limit"));
+    }
+    index = 0;
+    while index < policy.contentTypes.length {
+        mediaTypeBase(&policy.contentTypes[index])?;
+        index += 1;
+    }
+    if !_unique(&policy.contentTypes) {
+        return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.content-type.duplicate", "Content-Type policy contains a duplicate offer"));
+    }
+    if policy.bodyMethods.length < 1 || policy.bodyMethods.length > 8 {
+        return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.methods", "body method policy must contain one to eight methods"));
+    }
+    index = 0;
+    while index < policy.bodyMethods.length {
+        if !_validMethod(&policy.bodyMethods[index]) {
+            return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.method.invalid", "body method policy contains an invalid method"));
+        }
+        index += 1;
+    }
+    if !_unique(&policy.bodyMethods) {
+        return Err(_error(NegotiationErrorKind.InvalidPolicy, "web.negotiation.method.duplicate", "body method policy contains a duplicate method"));
+    }
+    return Ok(null);
+}
+fn _contentTypeAllowed(value: &string, allowed: &string[]): Result<bool, NegotiationError> {
+    const base = mediaTypeBase(value)?;
+    let index = 0;
+    while index < allowed.length {
+        const candidate = mediaTypeBase(&allowed[index])?;
+        if candidate == base {
+            return Ok(true);
+        }
+        index += 1;
+    }
+    return Ok(false);
+}
+
+/// Applies the optional Accept and Content-Type policy to one request. Returns
+/// a typed 406/415 failure and performs no response rewriting.
+export fn negotiationCheck(request: &NegotiationRequest, policy: &NegotiationPolicy): Result<null, NegotiationError> {
+    validateNegotiationPolicy(policy)?;
+    if !_validMethod(&request.method) {
+        return Err(_error(NegotiationErrorKind.InvalidRequest, "web.negotiation.method", "request method is not a bounded ASCII method"));
+    }
+    if policy.accept.length > 0 {
+        const header = _singleHeader(&request.headers, "Accept")?;
+        match header {
+            value: string => {
+                const selected = selectMedia(value, &policy.accept)?;
+                if selected == null {
+                    return Err(_error(NegotiationErrorKind.NotAcceptable, "web.negotiation.accept.unmatched", "request Accept header does not accept an available response type"));
+                }
+            }, null => {
+                if policy.requireAccept {
+                    return Err(_error(NegotiationErrorKind.NotAcceptable, "web.negotiation.accept.missing", "request is missing a required Accept header"));
+                }
+            }
+        }
+    }
+    if policy.contentTypes.length > 0 && _methodIn(&request.method, &policy.bodyMethods) {
+        const header = _singleHeader(&request.headers, "Content-Type")?;
+        match header {
+            value: string => {
+                if value.length == 0 {
+                    return Err(_error(NegotiationErrorKind.UnsupportedMediaType, "web.negotiation.content-type.empty", "request Content-Type header is empty"));
+                }
+                const accepted = _contentTypeAllowed(value, &policy.contentTypes)?;
+                if !accepted {
+                    return Err(_error(NegotiationErrorKind.UnsupportedMediaType, "web.negotiation.content-type.unmatched", "request Content-Type is not supported"));
+                }
+            }, null => {
+                return Err(_error(NegotiationErrorKind.UnsupportedMediaType, "web.negotiation.content-type.missing", "request is missing a Content-Type header"));
+            }
+        }
+    }
+    return Ok(null);
+}
+
+/// Portable request view used by the pure policy check and HTTP adapters.
+export struct NegotiationRequest {
+    method: string;
+    headers: HttpHeader[] = [];
+}
+fn _responseStatus(kind: NegotiationErrorKind): int => match clone(kind) {
+    NegotiationErrorKind.NotAcceptable => 406, NegotiationErrorKind.UnsupportedMediaType => 415, NegotiationErrorKind.LimitExceeded => 413, NegotiationErrorKind.InvalidRequest => 400, NegotiationErrorKind.InvalidHeader => 400, NegotiationErrorKind.InvalidQValue => 400, NegotiationErrorKind.InvalidMediaType => 400, NegotiationErrorKind.InvalidLanguage => 400, NegotiationErrorKind.InvalidEncoding => 400, NegotiationErrorKind.InvalidPolicy => 500
+};
+fn _json(text: &string): u8[] {
+    let output: u8[] = [];
+    let index = 0;
+    while index < text.length {
+        match text.codeUnitAt(index) {
+            Ok(unit) => {
+                output.push(u8(unit % 256));
+            }, Err(_) => {}
+        }
+        index += 1;
+    }
+    return output;
+}
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+    import {
+        HttpRequest
+    }
+    from "std/http1_request";
+    import {
+        HttpResponse, HttpResponseHeader
+    }
+    from "std/tcp_server";
+    import {
+        HttpHandler, HttpMiddleware
+    }
+    from "std/server";
+    import {
+        Plugin
+    }
+    from "std/app";
+    fn _headerNameEquals(left: &string, right: &string): bool => toLowerCase(left) == toLowerCase(right);
+    fn _withHeader(headers: &HttpResponseHeader[], name: &string, value: &string): HttpResponseHeader[] {
+        let result: HttpResponseHeader[] = [];
+        let index = 0;
+        while index < headers.length {
+            if !_headerNameEquals(&headers[index].name, name) {
+                result.push(clone(headers[index]));
+            }
+            index += 1;
+        }
+        result.push(new HttpResponseHeader {
+            name: clone(name), value: clone(value)
+        });
+        return result;
+    }
+    fn _responseHeader(headers: &HttpResponseHeader[], name: &string): string | null {
+        let found: string | null = null;
+        let index = 0;
+        while index < headers.length {
+            if _headerNameEquals(&headers[index].name, name) {
+                found = headers[index].value;
+                break;
+            }
+            index += 1;
+        }
+        return found;
+    }
+    fn _appendVary(headers: &HttpResponseHeader[], token: &string): HttpResponseHeader[] {
+        const current = _responseHeader(headers, "Vary");
+        match current {
+            value: string => {
+                if value == "*" {
+                    return clone(headers);
+                }
+                let index = 0;
+                while index < value.length {
+                    const comma = value.indexOf(",", index);
+                    let end = value.length;
+                    if comma >= 0 {
+                        end = comma;
+                    }
+                    if toLowerCase(trim(slice(&value, index, end))) == toLowerCase(token) {
+                        return clone(headers);
+                    }
+                    if comma < 0 {
+                        break;
+                    }
+                    index = comma + 1;
+                }
+                let next = clone(value);
+                if next.length > 0 {
+                    next += ", ";
+                }
+                next += token;
+                if next.length > 4096 {
+                    return clone(headers);
+                }
+                return _withHeader(headers, "Vary", &next);
+            }, null => {
+                return _withHeader(headers, "Vary", token);
+            }
+        }
+    }
+
+    /// Builds a JSON rejection response for a negotiation failure.
+    export fn negotiationRejection(error: &NegotiationError): HttpResponse {
+        let code = "NegotiationError";
+        match clone(error.kind) {
+            NegotiationErrorKind.NotAcceptable => {
+                code = "NotAcceptable";
+            }, NegotiationErrorKind.UnsupportedMediaType => {
+                code = "UnsupportedMediaType";
+            }, NegotiationErrorKind.LimitExceeded => {
+                code = "LimitExceeded";
+            }, NegotiationErrorKind.InvalidRequest => {
+                code = "InvalidRequest";
+            }, NegotiationErrorKind.InvalidHeader => {
+                code = "InvalidHeader";
+            }, NegotiationErrorKind.InvalidQValue => {
+                code = "InvalidQuality";
+            }, NegotiationErrorKind.InvalidMediaType => {
+                code = "InvalidMediaType";
+            }, NegotiationErrorKind.InvalidLanguage => {
+                code = "InvalidLanguage";
+            }, NegotiationErrorKind.InvalidEncoding => {
+                code = "InvalidEncoding";
+            }, NegotiationErrorKind.InvalidPolicy => {
+                code = "InvalidPolicy";
+            }
+        }
+        const body = "{\"error\":\"" + code + "\"}";
+        return new HttpResponse {
+            status: _responseStatus(error.kind), body: _json(&body), headers: [new HttpResponseHeader {
+                name: "Content-Type", value: "application/json; charset=utf-8"
+            }]
+        };
+    }
+
+    /// A 406 response with a stable JSON body.
+    export fn notAcceptableResponse(): HttpResponse => negotiationRejection(_error(NegotiationErrorKind.NotAcceptable, "web.negotiation.accept.unmatched", "request Accept header does not accept an available response type"));
+
+    /// A 415 response with a stable JSON body.
+    export fn unsupportedMediaTypeResponse(): HttpResponse => negotiationRejection(_error(NegotiationErrorKind.UnsupportedMediaType, "web.negotiation.content-type.unmatched", "request Content-Type is not supported"));
+    fn _portable(request: &HttpRequest): NegotiationRequest => new NegotiationRequest {
+        method: clone(request.method), headers: clone(request.headers)
+    };
+    fn _applyVary(response: HttpResponse, add: bool): HttpResponse {
+        if !add {
+            return response;
+        }
+        let result = clone(response);
+        result.headers = _appendVary(&result.headers, "Accept");
+        return result;
+    }
+
+    /// Router middleware: rejects a request that cannot satisfy the Accept or
+    /// Content-Type policy. A passing request continues with `null`.
+    export fn negotiationMiddleware(policy: &NegotiationPolicy): Result<HttpMiddleware, NegotiationError> {
+        validateNegotiationPolicy(policy)?;
+        const settings = clone(policy);
+        return Ok(request => {
+            const portable = _portable(request); return match negotiationCheck(&portable, &settings) {
+                Ok(_) => Ok(null), Err(error) => Ok(negotiationRejection(&error))
+            };
+        });
+    }
+
+    /// Handler wrapper: applies the same policy and adds `Vary: Accept` when an
+    /// Accept offer list is configured. This is the response-aware router form.
+    export fn negotiationHandler(next: HttpHandler, policy: &NegotiationPolicy): Result<HttpHandler, NegotiationError> {
+        validateNegotiationPolicy(policy)?;
+        const settings = clone(policy);
+        const addVary = settings.accept.length > 0;
+        return Ok(request => {
+            const portable = _portable(request); match negotiationCheck(&portable, &settings) {
+                Ok(_) => {}, Err(error) => {
+                    return Ok(negotiationRejection(&error));
+                }
+            }
+            return match next(request) {
+                Ok(response) => Ok(_applyVary(response, addVary)), Err(message) => Err(message)
+            };
+        });
+    }
+
+    /// App plugin: enforces the policy around the complete application pipeline
+    /// and adds `Vary: Accept` when an Accept offer list is configured.
+    export fn negotiationPlugin(policy: &NegotiationPolicy): Result<Plugin, NegotiationError> {
+        validateNegotiationPolicy(policy)?;
+        const settings = clone(policy);
+        const addVary = settings.accept.length > 0;
+        return Ok(Plugin.make("negotiation").instrument((request, info, next) => {
+            const portable = _portable(request); match negotiationCheck(&portable, &settings) {
+                Ok(_) => {}, Err(error) => {
+                    return negotiationRejection(&error);
+                }
+            }
+            return _applyVary(next(request, info), addVary);
+        }));
+    }
+}

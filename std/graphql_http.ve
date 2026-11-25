@@ -1,10 +1,15 @@
 @cfg(os == "macos" || os == "linux") {
-import {GraphqlField,GraphqlInputObject,executeNamedGraphql} from "std/graphql/execute";
+import {GraphqlField,GraphqlInputObject,GraphqlExecution,executeNamedGraphql} from "std/graphql/execute";
+import {
+    GraphqlLimits,GraphqlTelemetry,GraphqlPersistedStore,GraphqlPersistedMode,GraphqlDocumentRequest,
+    validateGraphqlLimits,executePersistedGraphql,executePersistedGraphqlBatch
+}
+from "std/graphql/limits";
 import {Router} from "std/server";
 import {HttpRequest} from "std/http1_request";
 import {HttpResponse,HttpResponseHeader} from "std/tcp_server";
 import {Json,JsonEntry,parse,stringify} from "std/json";
-import {fromUtf8,toLowerCase,trim,utf8Lossy} from "std/text";
+import {fromUtf8,toLowerCase,toString,trim,utf8Lossy} from "std/text";
 import {clone} from "std/memory";
 fn response(code:int,value:&Json):HttpResponse{
     const text=match stringify(value){Ok(text)=>text,Err(_)=>{return new HttpResponse{status:500,body:[]};}};
@@ -59,6 +64,182 @@ export fn mountGraphqlHttp(router:&mut Router,path:string,fields:GraphqlField[],
             },Err(message)=>{return Ok(problem(400,message));}
         }
     });
+}
+
+// --- bounded, persisted-query and batch profile ---------------------------
+export struct GraphqlHttpLimitsOptions {
+    maxBytes:int=65536;
+    maxResponseBytes:int=1048576;
+    limits:GraphqlLimits=new GraphqlLimits{};
+    store:GraphqlPersistedStore|null=null;
+    persistedMode:GraphqlPersistedMode=GraphqlPersistedMode.Optional;
+    telemetry:GraphqlTelemetry=new GraphqlTelemetry{};
+}
+fn limitedJson(status:int,value:&Json,maxBytes:int):HttpResponse{
+    const text=match stringify(value){Ok(output)=>output,Err(_)=>{return new HttpResponse{status:500,body:[]};}};
+    if text.length>maxBytes{return new HttpResponse{status:500,body:[]};}
+    return new HttpResponse{status:status,body:utf8Lossy(text),
+        headers:[new HttpResponseHeader{name:"Content-Type",value:"application/json; charset=utf-8"}]};
+}
+fn limitedProblem(status:int,code:&string,message:&string,maxBytes:int):HttpResponse{
+    const value=Json.Object([new JsonEntry{key:"errors",value:Json.Array([Json.Object([
+        new JsonEntry{key:"message",value:Json.String(clone(message))},
+        new JsonEntry{key:"extensions",value:Json.Object([new JsonEntry{key:"code",value:Json.String(clone(code))}])}
+    ])])}]);
+    return limitedJson(status,&value,maxBytes);
+}
+fn persistedIdOf(input:&Json):Result<string|null,string>{
+    const extensions=match input.get("extensions"){value:Json=>value,null=>{return Ok(null);}};
+    match extensions {
+        Json.Null=>{return Ok(null);},Json.Object(fields)=>{
+            let persisted:Json|null=null;
+            let seen=false;
+            let index=0;
+            while index<fields.length {
+                if fields[index].key=="persistedQuery" {
+                    if seen{return Err("duplicate persistedQuery extension");}
+                    seen=true;
+                    persisted=clone(fields[index].value);
+                }
+                index+=1;
+            }
+            match persisted {
+                value:Json=>{
+                    match value {
+                        Json.Object(entries)=>{
+                            let hash:string|null=null;
+                            let version:string|null=null;
+                            let i=0;
+                            while i<entries.length {
+                                if entries[i].key=="sha256Hash" {
+                                    match &entries[i].value {Json.String(text)=>{hash=clone(text);},_=>{return Err("persisted query hash must be text");}}
+                                } else if entries[i].key=="version" {
+                                    match &entries[i].value {Json.Number(raw)=>{version=clone(raw);},_=>{return Err("persisted query version must be a number");}}
+                                } else {
+                                    return Err("persisted query extension has an unknown field");
+                                }
+                                i+=1;
+                            }
+                            if version!=null && version!="1" {return Err("unsupported persisted query version");}
+                            match hash {value:string=>{return Ok(value);},null=>{return Ok(null);}}
+                        },_=>{return Err("persistedQuery extension must be an object");}
+                    }
+                },null=>{return Ok(null);}
+            }
+        },_=>{return Err("extensions must be an object or null");}
+    }
+}
+fn boundedRequest(input:&Json):Result<GraphqlDocumentRequest,string>{
+    match input.checkRecordKeys(["query","operationName","variables","extensions"]) {
+        Err(_)=>{return Err("invalid GraphQL request fields");},Ok(_)=>{}
+    }
+    let query:string|null=null;
+    match input.get("query") {
+        value:Json=>{match value {Json.String(text)=>{query=text;},Json.Null=>{},
+            _=>{return Err("GraphQL query must be a string");}};},null=>{}
+    }
+    let operationName:string|null=null;
+    match input.get("operationName") {
+        value:Json=>{match value {Json.String(text)=>{operationName=text;},Json.Null=>{},
+            _=>{return Err("GraphQL operationName must be a string or null");}};},null=>{}
+    }
+    let variables:Json|null=null;
+    match input.get("variables") {
+        value:Json=>{match value {Json.Null=>{},Json.Object(entries)=>{variables=Json.Object(entries);},
+            _=>{return Err("GraphQL variables must be an object");}};},null=>{}
+    }
+    const persistedId=persistedIdOf(input)?;
+    return Ok(new GraphqlDocumentRequest{query:query,persistedId:persistedId,
+        operationName:operationName,variables:variables});
+}
+fn executionJson(result:&GraphqlExecution,maxBytes:int):Result<Json,string>{
+    let entries=[new JsonEntry{key:"data",value:clone(result.data)}];
+    if result.errors.length>0{entries.push(new JsonEntry{key:"errors",value:Json.Array(clone(result.errors))});}
+    const value=Json.Object(entries);
+    const text=stringify(&value)?;
+    if text.length>maxBytes{return Err("response exceeds its byte limit");}
+    return Ok(value);
+}
+fn executeBoundedRequests(fields:&GraphqlField[],objects:&GraphqlInputObject[],
+    context:&fn(&HttpRequest):Result<Json,HttpResponse>,request:&HttpRequest,options:&GraphqlHttpLimitsOptions):HttpResponse{
+    if !acceptsJson(request){return limitedProblem(415,"UNSUPPORTED_MEDIA_TYPE","expected application/json",options.maxResponseBytes);}
+    if request.body.length>options.maxBytes {
+        return limitedProblem(413,"PAYLOAD_TOO_LARGE","GraphQL request exceeds its byte limit",options.maxResponseBytes);
+    }
+    const root=match context(request){Ok(value)=>value,Err(denied)=>{return denied;}};
+    const text=match fromUtf8(request.body){Ok(value)=>value,Err(_)=>{return limitedProblem(400,"INVALID_UTF8","invalid UTF-8 request",options.maxResponseBytes);}};
+    const input=match parse(&text){Ok(value)=>value,Err(_)=>{return limitedProblem(400,"INVALID_JSON","invalid JSON request",options.maxResponseBytes);}};
+    match &input {
+        Json.Array(items)=>{
+            if items.length<1 || items.length>options.limits.maxBatch {
+                return limitedProblem(413,"GRAPHQL_BATCH_LIMIT",
+                    "GraphQL batch exceeds the request limit of "+toString(options.limits.maxBatch),options.maxResponseBytes);
+            }
+            let requests:GraphqlDocumentRequest[]=[];
+            let index=0;
+            while index<items.length {
+                const parsed=match boundedRequest(&items[index]) {
+                    Ok(value)=>value,Err(message)=>{return limitedProblem(400,"INVALID_REQUEST",message,options.maxResponseBytes);}
+                };
+                requests.push(parsed);
+                index+=1;
+            }
+            const batch=match executePersistedGraphqlBatch(fields,objects,&options.store,options.persistedMode,
+                &requests,&root,&options.limits,&options.telemetry) {
+                Ok(value)=>value,
+                Err(error)=>{return limitedProblem(error.status,&error.code,&error.message,options.maxResponseBytes);}
+            };
+            let results:Json[]=[];
+            index=0;
+            while index<batch.results.length {
+                const encoded=match executionJson(&batch.results[index],options.maxResponseBytes) {
+                    Ok(value)=>value,Err(_)=>{return limitedProblem(500,"RESPONSE_TOO_LARGE",
+                        "GraphQL response exceeds its byte limit",options.maxResponseBytes);}
+                };
+                results.push(encoded);
+                index+=1;
+            }
+            const value=Json.Array(results);
+            return limitedJson(200,&value,options.maxResponseBytes);
+        },
+        _=>{
+            const parsed=match boundedRequest(&input) {
+                Ok(value)=>value,Err(message)=>{return limitedProblem(400,"INVALID_REQUEST",message,options.maxResponseBytes);}
+            };
+            const result=match executePersistedGraphql(fields,objects,&options.store,options.persistedMode,
+                &parsed,&root,&options.limits,&options.telemetry) {
+                Ok(value)=>value,
+                Err(error)=>{return limitedProblem(error.status,&error.code,&error.message,options.maxResponseBytes);}
+            };
+            const encoded=match executionJson(&result,options.maxResponseBytes) {
+                Ok(value)=>value,Err(_)=>{return limitedProblem(500,"RESPONSE_TOO_LARGE",
+                    "GraphQL response exceeds its byte limit",options.maxResponseBytes);}
+            };
+            return limitedJson(200,&encoded,options.maxResponseBytes);
+        }
+    }
+}
+export fn mountGraphqlHttpBounded(router:&mut Router,path:string,fields:GraphqlField[],
+    context:fn(&HttpRequest):Result<Json,HttpResponse>,options:GraphqlHttpLimitsOptions):Result<null,string>{
+    return mountGraphqlHttpBounded(router,path,fields,[],context,options);
+}
+export fn mountGraphqlHttpBounded(router:&mut Router,path:string,fields:GraphqlField[],objects:GraphqlInputObject[],
+    context:fn(&HttpRequest):Result<Json,HttpResponse>,options:GraphqlHttpLimitsOptions):Result<null,string>{
+    if options.maxBytes<1 || options.maxBytes>1048576 || options.maxResponseBytes<64 || options.maxResponseBytes>1048576 {
+        return Err("invalid GraphQL HTTP byte limits");
+    }
+    match validateGraphqlLimits(&options.limits) {
+        Ok(_)=>{},Err(message)=>{return Err(message);}
+    }
+    if options.persistedMode==GraphqlPersistedMode.Required && options.store==null {
+        return Err("GraphQL production persisted-query mode requires a store");
+    }
+    const routeOptions=clone(options);
+    const routeFields=clone(fields);
+    const routeObjects=clone(objects);
+    const routeContext=clone(context);
+    return router.add("POST",path,request=>Ok(executeBoundedRequests(&routeFields,&routeObjects,
+        &routeContext,request,&routeOptions)));
 }
 
 }

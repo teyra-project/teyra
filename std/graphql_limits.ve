@@ -1,0 +1,542 @@
+// Bounded GraphQL request policy, persisted documents, public error mapping
+// and an instrumentation seam. The module is pure: it owns no transport, no
+// clock and no global registry. All counts are checked before a resolver runs.
+import {GraphqlOperation,GraphqlSelection,selectGraphqlOperation} from "std/graphql/language";
+import {
+    GraphqlField,GraphqlInputObject,GraphqlExecution,executeGraphqlOperation
+}
+from "std/graphql/execute";
+import {GraphqlWsSubscribe} from "std/graphql/transport_ws";
+import {Json,JsonEntry} from "std/json";
+import {Map} from "std/maps";
+import {clone,share,read,write} from "std/memory";
+import {toString,utf8} from "std/text";
+import {sha256,hex} from "std/crypto/sha256_stream";
+
+// Static declaration order limits are part of the public policy. A caller can
+// raise a bound only up to the hard ceiling enforced by validateGraphqlLimits.
+export struct GraphqlLimits {
+    maxDocumentBytes:int=65536;
+    maxDepth:int=16;
+    maxComplexity:int=1024;
+    maxAliases:int=64;
+    maxDirectives:int=64;
+    maxWork:int=4096;
+    maxBatch:int=8;
+    fieldWeight:int=1;
+    objectWeight:int=2;
+    listWeight:int=4;
+}
+
+export struct GraphqlCost {
+    operationKind:string;
+    depth:int;
+    complexity:int;
+    aliases:int;
+    directives:int;
+    fields:int;
+}
+
+// A request-level failure. The message is chosen by this module, never copied
+// from a resolver, parser stack or schema inspection.
+export struct GraphqlRequestError {
+    code:string;
+    message:string;
+    status:int;
+    path:Json[]=[];
+}
+
+export struct GraphqlPreparedDocument {
+    operation:GraphqlOperation;
+    cost:GraphqlCost;
+    documentId:string;
+}
+
+export struct GraphqlSpanAttributes {
+    operationKind:string;
+    operationName:string;
+    documentId:string;
+    depth:int;
+    complexity:int;
+    aliases:int;
+    directives:int;
+    fields:int;
+    persisted:bool;
+    batchSize:int;
+}
+
+// The OpenTelemetry integration is deliberately a seam: a host adapter can
+// copy these attributes into its own span. No exporter, clock or global
+// provider is created here.
+export struct GraphqlTelemetry {
+    onStart:(fn(&GraphqlSpanAttributes):void)|null=null;
+    onFinish:(fn(&GraphqlSpanAttributes,int):void)|null=null;
+}
+
+fn _limitError(code:&string,message:&string,status:int):GraphqlRequestError =>
+    new GraphqlRequestError{code:code,message:message,status:status,path:[]};
+fn _invalid(message:&string):GraphqlRequestError =>
+    _limitError("INVALID_GRAPHQL_DOCUMENT",message,400);
+
+export fn validateGraphqlLimits(limits:&GraphqlLimits):Result<null,string>{
+    if limits.maxDocumentBytes<1 || limits.maxDocumentBytes>65536 {
+        return Err("GraphQL maxDocumentBytes must be in 1..65536");
+    }
+    if limits.maxDepth<1 || limits.maxDepth>32 {
+        return Err("GraphQL maxDepth must be in 1..32");
+    }
+    if limits.maxComplexity<1 || limits.maxComplexity>65536 {
+        return Err("GraphQL maxComplexity must be in 1..65536");
+    }
+    if limits.maxAliases<0 || limits.maxAliases>4096 {
+        return Err("GraphQL maxAliases must be in 0..4096");
+    }
+    if limits.maxDirectives<0 || limits.maxDirectives>4096 {
+        return Err("GraphQL maxDirectives must be in 0..4096");
+    }
+    if limits.maxWork<1 || limits.maxWork>65536 {
+        return Err("GraphQL maxWork must be in 1..65536");
+    }
+    if limits.maxBatch<1 || limits.maxBatch>64 {
+        return Err("GraphQL maxBatch must be in 1..64");
+    }
+    if limits.fieldWeight<1 || limits.fieldWeight>64
+        || limits.objectWeight<1 || limits.objectWeight>64
+        || limits.listWeight<1 || limits.listWeight>64 {
+        return Err("GraphQL complexity weights must be in 1..64");
+    }
+    return Ok(null);
+}
+
+fn _scalar(name:&string):bool =>
+    name=="Int" || name=="Float" || name=="String" || name=="Boolean" || name=="ID";
+
+fn _findField(fields:&GraphqlField[],parent:&string,name:&string):int{
+    let index=0;
+    while index<fields.length {
+        if fields[index].parent==parent && fields[index].name==name {return index;}
+        index+=1;
+    }
+    return -1;
+}
+fn _saturating(value:int,delta:int):int{
+    const ceiling=1000000000;
+    if value>=ceiling-delta {return ceiling;}
+    return value+delta;
+}
+fn _max(left:int,right:int):int{if left>right{return left;}return right;}
+
+fn _measureNodes(nodes:&GraphqlSelection[],fields:&GraphqlField[],parent:&string,depth:int,
+    cost:&mut GraphqlCost,limits:&GraphqlLimits):void{
+    let index=0;
+    while index<nodes.length {
+        const node=&nodes[index];
+        cost.depth=_max(cost.depth,depth);
+        cost.directives=_saturating(cost.directives,node.directives.length);
+        if node.fragment {
+            _measureNodes(&node.children,fields,parent,depth,cost,limits);
+            index+=1;
+            continue;
+        }
+        cost.fields=_saturating(cost.fields,1);
+        if node.alias!=node.name {cost.aliases=_saturating(cost.aliases,1);}
+        let weight=limits.fieldWeight;
+        const found=_findField(fields,parent,node.name);
+        if found>=0 {
+            if fields[found].list {weight=limits.listWeight;}
+            else if !_scalar(fields[found].resultType) {weight=limits.objectWeight;}
+        }
+        cost.complexity=_saturating(cost.complexity,weight);
+        if node.children.length>0 {
+            cost.depth=_max(cost.depth,depth+1);
+            let childParent=clone(parent);
+            if found>=0 {childParent=fields[found].resultType;}
+            _measureNodes(&node.children,fields,&childParent,depth+1,cost,limits);
+        }
+        index+=1;
+    }
+}
+
+export fn measureGraphqlOperation(operation:&GraphqlOperation,fields:&GraphqlField[],
+    limits:&GraphqlLimits):GraphqlCost{
+    return _measureForKind(operation,fields,limits);
+}
+fn _measureForKind(operation:&GraphqlOperation,fields:&GraphqlField[],limits:&GraphqlLimits):GraphqlCost{
+    let cost=new GraphqlCost{operationKind:clone(operation.kind),depth:1,complexity:0,aliases:0,directives:0,fields:0};
+    let parent="Query";
+    if operation.kind=="mutation" {parent="Mutation";}
+    if operation.kind=="subscription" {parent="Subscription";}
+    _measureNodes(&operation.selections,fields,parent,1,cost,limits);
+    return cost;
+}
+
+fn _documentId(document:&string):Result<string,GraphqlRequestError>{
+    const bytes=match utf8(document) {
+        Ok(value)=>value,
+        Err(_)=>{return Err(_invalid("GraphQL document is not valid UTF-8"));},
+    };
+    return Ok(hex(sha256(&bytes)));
+}
+
+export fn graphqlDocumentId(document:&string):Result<string,string>{
+    const bytes=utf8(document)?;
+    return Ok(hex(sha256(&bytes)));
+}
+
+fn _limitCost(cost:&GraphqlCost,limits:&GraphqlLimits):Result<null,GraphqlRequestError>{
+    if cost.depth>limits.maxDepth {
+        return Err(_limitError("GRAPHQL_DEPTH_LIMIT",
+            "GraphQL document exceeds the maximum depth of "+toString(limits.maxDepth),400));
+    }
+    if cost.complexity>limits.maxComplexity {
+        return Err(_limitError("GRAPHQL_COMPLEXITY_LIMIT",
+            "GraphQL document exceeds the maximum complexity of "+toString(limits.maxComplexity),400));
+    }
+    if cost.aliases>limits.maxAliases {
+        return Err(_limitError("GRAPHQL_ALIAS_LIMIT",
+            "GraphQL document exceeds the alias limit of "+toString(limits.maxAliases),400));
+    }
+    if cost.directives>limits.maxDirectives {
+        return Err(_limitError("GRAPHQL_DIRECTIVE_LIMIT",
+            "GraphQL document exceeds the directive limit of "+toString(limits.maxDirectives),400));
+    }
+    if cost.fields>limits.maxWork {
+        return Err(_limitError("GRAPHQL_WORK_LIMIT",
+            "GraphQL document exceeds the work budget of "+toString(limits.maxWork),400));
+    }
+    return Ok(null);
+}
+
+// Parses, measures and rejects a document before any resolver can run.
+export fn prepareGraphqlDocument(document:&string,operationName:string|null,fields:&GraphqlField[],
+    limits:&GraphqlLimits):Result<GraphqlPreparedDocument,GraphqlRequestError>{
+    match validateGraphqlLimits(limits) {
+        Ok(_)=>{},
+        Err(message)=>{return Err(_limitError("GRAPHQL_LIMIT_CONFIGURATION",message,500));},
+    }
+    if document.length>limits.maxDocumentBytes {
+        return Err(_limitError("GRAPHQL_DOCUMENT_TOO_LARGE",
+            "GraphQL document exceeds the byte limit of "+toString(limits.maxDocumentBytes),413));
+    }
+    const operation=match selectGraphqlOperation(document,operationName) {
+        Ok(value)=>value,
+        Err(message)=>{return Err(_invalid(message));},
+    };
+    const cost=_measureForKind(&operation,fields,limits);
+    match _limitCost(&cost,limits) {
+        Ok(_)=>{},
+        Err(error)=>{return Err(error);},
+    }
+    const id=match _documentId(document) {
+        Ok(value)=>value,
+        Err(error)=>{return Err(error);},
+    };
+    return Ok(new GraphqlPreparedDocument{operation:operation,cost:cost,documentId:id});
+}
+
+export fn prepareGraphqlSubscription(document:&string,operationName:string|null,fields:&GraphqlField[],
+    limits:&GraphqlLimits):Result<GraphqlPreparedDocument,GraphqlRequestError>{
+    const prepared=prepareGraphqlDocument(document,operationName,fields,limits)?;
+    if prepared.operation.kind!="subscription" {
+        return Err(_limitError("GRAPHQL_NOT_A_SUBSCRIPTION",
+            "GraphQL operation is not a subscription",400));
+    }
+    return Ok(prepared);
+}
+
+// Convenience adapter for GraphqlWsSessionHandlers.validateSubscribe. It
+// rejects an oversized or non-subscription document before a stream is
+// registered, while the caller keeps ownership of event-source creation.
+export fn validateGraphqlSubscriptionMessage(message:&GraphqlWsSubscribe,fields:&GraphqlField[],
+    limits:&GraphqlLimits):Result<GraphqlPreparedDocument,GraphqlRequestError>{
+    return prepareGraphqlSubscription(&message.query,message.operationName,fields,limits);
+}
+
+fn _span(prepared:&GraphqlPreparedDocument,persisted:bool,batchSize:int):GraphqlSpanAttributes =>
+    new GraphqlSpanAttributes{operationKind:clone(prepared.cost.operationKind),
+        operationName:clone(prepared.operation.name),documentId:clone(prepared.documentId),
+        depth:prepared.cost.depth,complexity:prepared.cost.complexity,aliases:prepared.cost.aliases,
+        directives:prepared.cost.directives,fields:prepared.cost.fields,persisted:persisted,
+        batchSize:batchSize};
+
+fn _startSpan(telemetry:&GraphqlTelemetry,attributes:&GraphqlSpanAttributes):void{
+    match &telemetry.onStart {
+        callback:fn(&GraphqlSpanAttributes):void=>{callback(attributes);},null=>{}
+    }
+}
+fn _finishSpan(telemetry:&GraphqlTelemetry,attributes:&GraphqlSpanAttributes,status:int):void{
+    match &telemetry.onFinish {
+        callback:fn(&GraphqlSpanAttributes,int):void=>{callback(attributes,status);},null=>{}
+    }
+}
+
+fn _safeMessage(message:&string):bool{
+    return message=="GraphQL resolver failed" || message=="invalid GraphQL scalar result"
+        || message=="invalid GraphQL object result" || message=="invalid GraphQL list result"
+        || message=="non-null GraphQL item resolved to null"
+        || message=="non-null GraphQL field resolved to null"
+        || message=="GraphQL result exceeds its operation work limit"
+        || message=="GraphQL operation work limit exceeded";
+}
+fn _errorCode(message:&string):string{
+    if message=="GraphQL resolver failed" {return "RESOLVER_ERROR";}
+    if message=="non-null GraphQL item resolved to null"
+        || message=="non-null GraphQL field resolved to null" {return "NON_NULL_VIOLATION";}
+    if message=="GraphQL result exceeds its operation work limit"
+        || message=="GraphQL operation work limit exceeded" {return "WORK_LIMIT";}
+    if message=="invalid GraphQL scalar result" || message=="invalid GraphQL object result"
+        || message=="invalid GraphQL list result" {return "INVALID_RESULT";}
+    return "INTERNAL_SERVER_ERROR";
+}
+fn _maskedError(value:&Json):Json{
+    const candidate=value.textOr("message","");
+    let message="GraphQL execution failed";
+    let code="INTERNAL_SERVER_ERROR";
+    if _safeMessage(&candidate) {
+        message=candidate;
+        code=_errorCode(&candidate);
+    }
+    let entries=[new JsonEntry{key:"message",value:Json.String(message)},
+        new JsonEntry{key:"code",value:Json.String(code)}];
+    match value.get("path") {
+        path:Json=>{entries.push(new JsonEntry{key:"path",value:clone(path)});},null=>{}
+    }
+    return Json.Object(entries);
+}
+
+// Execution errors keep their GraphQL path but messages are whitelisted. Any
+// future or unexpected resolver text becomes an opaque internal error.
+export fn maskGraphqlExecution(result:&GraphqlExecution):GraphqlExecution{
+    let errors:Json[]=[];
+    let index=0;
+    while index<result.errors.length {
+        errors.push(_maskedError(&result.errors[index]));
+        index+=1;
+    }
+    return new GraphqlExecution{data:clone(result.data),errors:errors};
+}
+
+fn _executionFailure():GraphqlRequestError =>
+    _limitError("GRAPHQL_VALIDATION_FAILED","GraphQL request is invalid",400);
+
+export fn executePreparedGraphql(fields:&GraphqlField[],objects:&GraphqlInputObject[],
+    prepared:&GraphqlPreparedDocument,variables:&Json,root:&Json,limits:&GraphqlLimits,
+    telemetry:&GraphqlTelemetry):Result<GraphqlExecution,GraphqlRequestError>{
+    const attributes=_span(prepared,false,1);
+    _startSpan(telemetry,&attributes);
+    match executeGraphqlOperation(fields,objects,&prepared.operation,variables,root,limits.maxWork) {
+        Ok(result)=>{_finishSpan(telemetry,&attributes,200);return Ok(maskGraphqlExecution(&result));},
+        Err(_)=>{_finishSpan(telemetry,&attributes,400);return Err(_executionFailure());},
+    }
+}
+
+export fn executeBoundedGraphql(fields:&GraphqlField[],objects:&GraphqlInputObject[],document:&string,
+    operationName:string|null,variables:&Json,root:&Json,limits:&GraphqlLimits,
+    telemetry:&GraphqlTelemetry):Result<GraphqlExecution,GraphqlRequestError>{
+    const prepared=prepareGraphqlDocument(document,operationName,fields,limits)?;
+    return executePreparedGraphql(fields,objects,&prepared,variables,root,limits,telemetry);
+}
+
+// --- persisted documents -------------------------------------------------
+
+struct PersistedState {
+    entries:Map<string,string>;
+    order:string[];
+    bytes:int;
+}
+export struct GraphqlPersistedStore {
+    private state:Shared<PersistedState>;
+    private maxEntries:int;
+    private maxBytes:int;
+}
+
+export fn newGraphqlPersistedStore(maxEntries:int,maxBytes:int):Result<GraphqlPersistedStore,string>{
+    if maxEntries<1 || maxEntries>4096 {return Err("GraphQL persisted store entries must be in 1..4096");}
+    if maxBytes<64 || maxBytes>16777216 {return Err("GraphQL persisted store bytes must be in 64..16777216");}
+    return Ok(new GraphqlPersistedStore{state:share(new PersistedState{
+        entries:Map<string,string>.make(),order:[],bytes:0}),maxEntries:maxEntries,maxBytes:maxBytes});
+}
+fn _validDocumentId(id:&string):bool{
+    if id.length!=64 {return false;}
+    let index=0;
+    while index<id.length {
+        const unit=match id.codeUnitAt(index){Ok(value)=>value,Err(_)=>{return false;}};
+        if !(unit>=48&&unit<=57) && !(unit>=97&&unit<=102) {return false;}
+        index+=1;
+    }
+    return true;
+}
+export fn GraphqlPersistedStore.size(self:&Self):int => read(self.state,state=>state.entries.size());
+
+export fn GraphqlPersistedStore.put(self:&Self,document:&string,
+    limits:&GraphqlLimits):Result<string,GraphqlRequestError>{
+    if document.length>limits.maxDocumentBytes {
+        return Err(_limitError("GRAPHQL_DOCUMENT_TOO_LARGE",
+            "GraphQL document exceeds the byte limit of "+toString(limits.maxDocumentBytes),413));
+    }
+    const bytes=match utf8(document) {
+        Ok(value)=>value,
+        Err(_)=>{return Err(_invalid("GraphQL document is not valid UTF-8"));},
+    };
+    const id=hex(sha256(&bytes));
+    const maxEntries=self.maxEntries;
+    const maxBytes=self.maxBytes;
+    if bytes.length>maxBytes {
+        return Err(_limitError("GRAPHQL_PERSISTED_STORE_FULL",
+            "GraphQL document exceeds the persisted store byte budget",413));
+    }
+    write(self.state,state=>{
+        if state.entries.has(&id) {return;}
+        while state.order.length>0 && (state.order.length>=maxEntries || state.bytes+bytes.length>maxBytes) {
+            const oldest=state.order[0];
+            match state.entries.get(&oldest) {
+                value:string=>{state.bytes-=value.length;state.entries.delete(&oldest);},null=>{}
+            }
+            state.order=state.order.slice(1,state.order.length);
+        }
+        state.entries.set(clone(id),clone(document));
+        state.order.push(clone(id));
+        state.bytes+=bytes.length;
+    });
+    return Ok(id);
+}
+
+export fn GraphqlPersistedStore.get(self:&Self,id:&string):Result<string,GraphqlRequestError>{
+    if !_validDocumentId(id) {
+        return Err(_limitError("INVALID_PERSISTED_QUERY_ID",
+            "Persisted query ID must be a lowercase SHA-256 digest",400));
+    }
+    return read(self.state,state=>match state.entries.get(id) {
+        document:string=>Ok(clone(document)),
+        null=>Err(_limitError("PERSISTED_QUERY_NOT_FOUND","Persisted GraphQL query was not found",400)),
+    });
+}
+
+export enum GraphqlPersistedMode { Optional, Required }
+
+export struct GraphqlDocumentRequest {
+    query:string|null=null;
+    persistedId:string|null=null;
+    operationName:string|null=null;
+    variables:Json|null=null;
+}
+
+export struct GraphqlBatchExecution { results:GraphqlExecution[]; }
+
+fn _documentFor(store:&(GraphqlPersistedStore|null),mode:GraphqlPersistedMode,
+    request:&GraphqlDocumentRequest):Result<string,GraphqlRequestError>{
+    if mode==GraphqlPersistedMode.Required && request.persistedId==null {
+        return Err(_limitError("PERSISTED_QUERY_REQUIRED",
+            "GraphQL persisted query ID is required in production mode",400));
+    }
+    match &request.query {
+        text:string=>{
+            match &request.persistedId {
+                expected:string=>{
+                    if !_validDocumentId(&expected) {
+                        return Err(_limitError("INVALID_PERSISTED_QUERY_ID",
+                            "Persisted query ID must be a lowercase SHA-256 digest",400));
+                    }
+                    const actual=match _documentId(&text) {
+                        Ok(value)=>value,Err(error)=>{return Err(error);},
+                    };
+                    if actual!=expected {
+                        return Err(_limitError("PERSISTED_QUERY_MISMATCH",
+                            "GraphQL document does not match the persisted query ID",400));
+                    }
+                    match &store {
+                        item:GraphqlPersistedStore=>{
+                            match item.get(&expected) {
+                                Ok(stored)=>{
+                                    const storedId=match _documentId(&stored) {
+                                        Ok(value)=>value,Err(error)=>{return Err(error);},
+                                    };
+                                    if storedId!=expected {
+                                        return Err(_limitError("PERSISTED_QUERY_CORRUPT",
+                                            "Persisted GraphQL query failed its integrity check",500));
+                                    }
+                                },Err(error)=>{
+                                    // Development may register a new document by
+                                    // sending query and hash together. Production
+                                    // still requires the stored copy.
+                                    if mode==GraphqlPersistedMode.Required {return Err(error);}
+                                }
+                            }
+                        },null=>{
+                            if mode==GraphqlPersistedMode.Required {
+                                return Err(_limitError("PERSISTED_QUERY_NOT_FOUND",
+                                    "Persisted GraphQL query was not found",400));
+                            }
+                        }
+                    }
+                    return Ok(clone(&text));
+                },null=>{return Ok(clone(&text));}
+            }
+        },null=>{}
+    }
+    if mode==GraphqlPersistedMode.Required && request.persistedId==null {
+        return Err(_limitError("PERSISTED_QUERY_REQUIRED",
+            "GraphQL persisted query ID is required in production mode",400));
+    }
+    match &request.persistedId {
+        expected:string=>{
+            match &store {
+                item:GraphqlPersistedStore=>{
+                    return match item.get(&expected) {Ok(value)=>Ok(value),Err(error)=>Err(error)};
+                },null=>{return Err(_limitError("PERSISTED_QUERY_NOT_FOUND",
+                    "Persisted GraphQL query was not found",400));}
+            }
+        },null=>{return Err(_limitError("MISSING_GRAPHQL_QUERY",
+            "GraphQL request requires a query or persisted query ID",400));}
+    }
+}
+
+export fn executePersistedGraphql(fields:&GraphqlField[],objects:&GraphqlInputObject[],
+    store:&(GraphqlPersistedStore|null),mode:GraphqlPersistedMode,request:&GraphqlDocumentRequest,
+    root:&Json,limits:&GraphqlLimits,telemetry:&GraphqlTelemetry):Result<GraphqlExecution,GraphqlRequestError>{
+    const document=_documentFor(store,mode,request)?;
+    const prepared=prepareGraphqlDocument(&document,request.operationName,fields,limits)?;
+    const variables=match &request.variables {
+        value:Json=>clone(value),null=>Json.Object([])
+    };
+    const attributes=_span(&prepared,request.query==null,1);
+    _startSpan(telemetry,&attributes);
+    match executeGraphqlOperation(fields,objects,&prepared.operation,&variables,root,limits.maxWork) {
+        Ok(result)=>{_finishSpan(telemetry,&attributes,200);return Ok(maskGraphqlExecution(&result));},
+        Err(_)=>{_finishSpan(telemetry,&attributes,400);return Err(_executionFailure());},
+    }
+}
+
+// A batch is screened in full before its first resolver runs. A bad member
+// rejects the whole batch and no partial side effects are produced.
+export fn executePersistedGraphqlBatch(fields:&GraphqlField[],objects:&GraphqlInputObject[],
+    store:&(GraphqlPersistedStore|null),mode:GraphqlPersistedMode,requests:&GraphqlDocumentRequest[],
+    root:&Json,limits:&GraphqlLimits,telemetry:&GraphqlTelemetry):Result<GraphqlBatchExecution,GraphqlRequestError>{
+    if requests.length<1 || requests.length>limits.maxBatch {
+        return Err(_limitError("GRAPHQL_BATCH_LIMIT",
+            "GraphQL batch exceeds the request limit of "+toString(limits.maxBatch),413));
+    }
+    let prepared:GraphqlPreparedDocument[]=[];
+    let index=0;
+    while index<requests.length {
+        const document=_documentFor(store,mode,&requests[index])?;
+        const item=prepareGraphqlDocument(&document,requests[index].operationName,fields,limits)?;
+        prepared.push(item);
+        index+=1;
+    }
+    let results:GraphqlExecution[]=[];
+    index=0;
+    while index<requests.length {
+        const variables=match &requests[index].variables {
+            value:Json=>clone(value),null=>Json.Object([])
+        };
+        const attributes=_span(&prepared[index],requests[index].query==null,requests.length);
+        _startSpan(telemetry,&attributes);
+        match executeGraphqlOperation(fields,objects,&prepared[index].operation,&variables,root,limits.maxWork) {
+            Ok(result)=>{_finishSpan(telemetry,&attributes,200);results.push(maskGraphqlExecution(&result));},
+            Err(_)=>{_finishSpan(telemetry,&attributes,400);return Err(_executionFailure());},
+        }
+        index+=1;
+    }
+    return Ok(new GraphqlBatchExecution{results:results});
+}

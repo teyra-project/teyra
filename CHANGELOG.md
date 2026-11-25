@@ -39,6 +39,13 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
   OpenAPI 3.1 `/docs` page with search, deep links, schema trees and cURL
   snippets, plus an explicitly enabled, development-only, loopback-first
   same-origin `/playground` with bounded execution and no external requests.
+- GraphQL limits, persisted queries and playground (`std/graphql/limits`,
+  `std/graphql/playground`, `std/graphql/playground_assets`): pre-execution
+  depth/complexity/alias/directive/work bounds, a bounded SHA-256 persisted
+  document store with production-only execution, opaque error masking and
+  path-preserving execution errors, batch and subscription guards, an
+  OpenTelemetry span seam, and a self-contained GraphiQL-style page with no
+  external assets or secret persistence.
 - Native compiler identity: CommonCrypto/OpenSSL/BCrypt SHA-256 with a
   known-answer self-test and pure-Veyra fallback; identity cost 22 ms instead
   of 2.37 s, warm compiler check 0.51 s with 505/505 parsed headers.

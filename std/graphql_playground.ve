@@ -1,0 +1,489 @@
+@cfg(os == "macos" || os == "linux") {
+// A self-contained GraphQL playground. The page is generated in memory and
+// served from the application; it never loads a CDN, font, icon or remote
+// schema. Its executor is a same-origin GraphQL endpoint: the request model has
+// no URL, host or arbitrary path field, so a browser cannot use it as a proxy.
+// The page is disabled by default, development-only by default and
+// loopback-first. An optional token is checked in constant time and is never
+// embedded in the page or written to storage.
+import {
+    GraphqlField,GraphqlInputObject,generateGraphqlSchema,withGraphqlIntrospection
+}
+from "std/graphql/execute";
+import {
+    GraphqlLimits,GraphqlTelemetry,validateGraphqlLimits,prepareGraphqlDocument,executePreparedGraphql
+}
+from "std/graphql/limits";
+import {Router} from "std/server";
+import {HttpRequest} from "std/http1_request";
+import {HttpResponse,HttpResponseHeader} from "std/tcp_server";
+import {Json,JsonEntry,parse,stringify} from "std/json";
+import {Map} from "std/maps";
+import {clone,share,read,write} from "std/memory";
+import {TextBuilder,fromUtf8,startsWith,toLowerCase,toString,trim,utf8Lossy} from "std/text";
+import {monotonicNanos} from "std/time";
+import {constantTimeEquals} from "std/security/secrets";
+import {validateFeaturePath} from "std/app_docs";
+import {graphqlPlaygroundCss,graphqlPlaygroundJs} from "std/graphql/playground_assets";
+
+export struct GraphqlPlaygroundOptions {
+    path:string="/graphql/playground";
+    // Explicit enablement and a second development-only switch, mirroring the
+    // application playground. Production requires both deliberate overrides.
+    enabled:bool=false;
+    developmentOnly:bool=true;
+    allowRemote:bool=false;
+    token:string|null=null;
+    maxBodyBytes:int=65536;
+    maxResponseBytes:int=262144;
+    requestBudgetMillis:int=5000;
+    maxRequestsPerMinute:int=60;
+    maxHeaders:int=32;
+    introspection:bool=true;
+    limits:GraphqlLimits=new GraphqlLimits{};
+    telemetry:GraphqlTelemetry=new GraphqlTelemetry{};
+}
+
+export struct GraphqlPlaygroundFault {status:int;code:string;message:string;}
+
+fn _fault(status:int,code:&string,message:&string):GraphqlPlaygroundFault =>
+    new GraphqlPlaygroundFault{status:status,code:code,message:message};
+
+fn _validToken(token:&string):bool{
+    if token.length<16 || token.length>512 {return false;}
+    let index=0;
+    while index<token.length {
+        const unit=match token.codeUnitAt(index){Ok(value)=>value,Err(_)=>{return false;}};
+        if unit<33 || unit>126 {return false;}
+        index+=1;
+    }
+    return true;
+}
+
+export fn validateGraphqlPlaygroundOptions(options:&GraphqlPlaygroundOptions,
+    isDevelopment:bool):Result<null,string>{
+    validateFeaturePath(&options.path,"GraphQL playground path")?;
+    if options.path=="/" {return Err("GraphQL playground path cannot be the application root");}
+    if options.developmentOnly && !isDevelopment {
+        return Err("GraphQL playground is development-only; set developmentOnly=false to override");
+    }
+    if options.allowRemote {
+        match &options.token {
+            token:string=>{if !_validToken(&token) {
+                return Err("GraphQL playground token must be 16..512 printable ASCII characters");
+            }},null=>{return Err("GraphQL playground allowRemote requires an explicit token");}
+        }
+    } else {
+        match &options.token {
+            token:string=>{if !_validToken(&token) {
+                return Err("GraphQL playground token must be 16..512 printable ASCII characters");
+            }},null=>{}
+        }
+    }
+    if options.maxBodyBytes<1 || options.maxBodyBytes>1048576 {
+        return Err("GraphQL playground maxBodyBytes must be in 1..1048576");
+    }
+    if options.maxResponseBytes<64 || options.maxResponseBytes>1048576 {
+        return Err("GraphQL playground maxResponseBytes must be in 64..1048576");
+    }
+    if options.requestBudgetMillis<1 || options.requestBudgetMillis>60000 {
+        return Err("GraphQL playground requestBudgetMillis must be in 1..60000");
+    }
+    if options.maxRequestsPerMinute<1 || options.maxRequestsPerMinute>100000 {
+        return Err("GraphQL playground maxRequestsPerMinute must be in 1..100000");
+    }
+    if options.maxHeaders<0 || options.maxHeaders>64 {
+        return Err("GraphQL playground maxHeaders must be in 0..64");
+    }
+    validateGraphqlLimits(&options.limits)?;
+    return Ok(null);
+}
+
+fn _loopback(host:&string):bool =>
+    host=="127.0.0.1" || host=="localhost" || host=="::1" || host=="[::1]";
+
+// Router does not own the listener. A caller that binds a socket should call
+// this before listening, and the page/executor also reject a non-loopback Host
+// header unless allowRemote and a token are configured.
+export fn validateGraphqlPlaygroundBinding(options:&GraphqlPlaygroundOptions,
+    host:&string):Result<null,string>{
+    let bare=host;
+    if bare.startsWith("[") {
+        const close=bare.indexOf("]");
+        if close>=0 {bare=bare.slice(1,close);}
+    } else {
+        const colon=bare.indexOf(":");
+        if colon>=0 {bare=bare.slice(0,colon);}
+    }
+    if _loopback(&bare) {return Ok(null);}
+    if !options.allowRemote {
+        return Err("GraphQL playground is loopback-only; set allowRemote=true and a token before listening on a non-loopback interface");
+    }
+    if options.token==null {
+        return Err("GraphQL playground allowRemote requires an explicit token");
+    }
+    return Ok(null);
+}
+
+fn _header(request:&HttpRequest,name:&string):string|null{
+    let index=0;
+    while index<request.headers.length {
+        if toLowerCase(request.headers[index].name)==name {return request.headers[index].value;}
+        index+=1;
+    }
+    return null;
+}
+fn _bareHost(value:&string):string{
+    let bare=value;
+    if bare.startsWith("[") {
+        const close=bare.indexOf("]");
+        if close>=0 {bare=bare.slice(1,close);}
+    } else {
+        const colon=bare.indexOf(":");
+        if colon>=0 {bare=bare.slice(0,colon);}
+    }
+    return toLowerCase(bare);
+}
+fn _hostAllowed(request:&HttpRequest,options:&GraphqlPlaygroundOptions):bool{
+    const host=_header(request,"host");
+    match host {
+        value:string=>{const bare=_bareHost(&value);
+            if _loopback(&bare) {return true;}
+            return options.allowRemote && options.token!=null;
+        },null=>{return true;}
+    }
+}
+// Browser same-origin execution: when an Origin header is present its host must
+// match the Host that reached this application. The executor has no URL field,
+// so a cross-origin page cannot redirect it to another service.
+fn _sameOrigin(request:&HttpRequest):bool{
+    const origin=_header(request,"origin");
+    match origin {
+        value:string=>{
+            const marker=value.indexOf("://");
+            if marker<0 {return false;}
+            const remote=value.slice(marker+3,value.length);
+            if remote.length==0 {return false;}
+            const host=_header(request,"host");
+            match host {
+                local:string=>{return _bareHost(&remote)==_bareHost(&local);},null=>{return false;}
+            }
+        },null=>{return true;}
+    }
+}
+fn _sessionKey(request:&HttpRequest):string{
+    match _header(request,"x-graphql-playground-session") {
+        value:string=>{
+            if value.length<1 || value.length>64 {return "anonymous";}
+            let index=0;
+            while index<value.length {
+                const unit=match value.codeUnitAt(index){Ok(item)=>item,Err(_)=>{return "anonymous";}};
+                const alpha=unit>=65&&unit<=90 || unit>=97&&unit<=122;
+                const digit=unit>=48&&unit<=57;
+                if !alpha && !digit && unit!=45 && unit!=95 {return "anonymous";}
+                index+=1;
+            }
+            return value;
+        },null=>{return "anonymous";}
+    }
+}
+struct PlaygroundRate {windowStart:u64;total:int;sessions:Map<string,int>;}
+fn _rateAllowed(rate:&Shared<PlaygroundRate>,session:&string,limit:int,now:u64):bool{
+    return write(rate,state=>{
+        const window=u64(60000000000);
+        if state.windowStart==0 || now<state.windowStart || now-state.windowStart>=window {
+            state.windowStart=now;
+            state.total=0;
+            state.sessions.clear();
+        }
+        if state.total>=limit*8 {return false;}
+        const current=match state.sessions.get(session) {value:int=>value,null=>0};
+        if current>=limit {return false;}
+        if current==0 && state.sessions.size()>=256 {return false;}
+        state.sessions.set(clone(session),current+1);
+        state.total+=1;
+        return true;
+    });
+}
+fn _jsonEscapeScript(text:&string):string{
+    let output=TextBuilder.make();
+    let index=0;
+    while index<text.length {
+        const unit=match text.codeUnitAt(index){Ok(value)=>value,Err(_)=>{break;}};
+        match unit {
+            60=>{output.append("\\u003c");},62=>{output.append("\\u003e");},38=>{output.append("\\u0026");},
+            8232=>{output.append("\\u2028");},8233=>{output.append("\\u2029");},
+            _=>{output.appendUnit(u16(unit));}
+        }
+        index+=1;
+    }
+    return output.finish();
+}
+fn _escapeJsonText(text:&string):string{
+    let output=TextBuilder.make();
+    let index=0;
+    while index<text.length {
+        const unit=match text.codeUnitAt(index){Ok(value)=>value,Err(_)=>{break;}};
+        match unit {
+            34=>{output.append("\\\"");},92=>{output.append("\\\\");},10=>{output.append("\\n");},
+            13=>{output.append("\\r");},9=>{output.append("\\t");},
+            _=>{if unit<32 {output.append(" ");} else {output.appendUnit(u16(unit));}}
+        }
+        index+=1;
+    }
+    return output.finish();
+}
+fn _headers(contentType:&string):HttpResponseHeader[]=>[
+    new HttpResponseHeader{name:"Content-Type",value:contentType},
+    new HttpResponseHeader{name:"Cache-Control",value:"no-store"},
+    new HttpResponseHeader{name:"X-Content-Type-Options",value:"nosniff"},
+    new HttpResponseHeader{name:"Referrer-Policy",value:"no-referrer"},
+    new HttpResponseHeader{name:"Content-Security-Policy",
+        value:"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}];
+fn _pageResponse(page:&string,maxBytes:int):HttpResponse{
+    if page.length>maxBytes {return new HttpResponse{status:500,body:[]};}
+    return new HttpResponse{status:200,body:utf8Lossy(page),headers:_headers("text/html; charset=utf-8")};
+}
+fn _jsonResponse(status:int,value:&Json,maxBytes:int):HttpResponse{
+    const text=match stringify(value) {Ok(output)=>output,Err(_)=>{return new HttpResponse{status:500,body:[]};}};
+    if text.length>maxBytes {return new HttpResponse{status:500,body:[]};}
+    return new HttpResponse{status:status,body:utf8Lossy(text),headers:_headers("application/json; charset=utf-8")};
+}
+fn _problem(status:int,code:&string,message:&string,maxBytes:int):HttpResponse{
+    const value=Json.Object([new JsonEntry{key:"errors",value:Json.Array([Json.Object([
+        new JsonEntry{key:"message",value:Json.String(clone(message))},
+        new JsonEntry{key:"extensions",value:Json.Object([new JsonEntry{key:"code",value:Json.String(clone(code))}])}
+    ])])}]);
+    return _jsonResponse(status,&value,maxBytes);
+}
+fn _acceptsJson(request:&HttpRequest):bool{
+    let count=0;
+    let index=0;
+    while index<request.headers.length {
+        const header=&request.headers[index];
+        if toLowerCase(header.name)=="content-type" {
+            count+=1;
+            const parts=header.value.split(";");
+            if toLowerCase(trim(parts[0]))!="application/json" {return false;}
+        }
+        index+=1;
+    }
+    return count==1;
+}
+fn _tokenMatches(provided:&string,expected:&string):bool{
+    if provided.length==0 || provided.length>512 {return false;}
+    const left=utf8Lossy(provided);
+    const right=utf8Lossy(expected);
+    return constantTimeEquals(&left,&right);
+}
+fn _hasRequestMarker(request:&HttpRequest):bool{
+    match _header(request,"x-graphql-playground-request") {
+        value:string=>{if value=="1" {return true;}},null=>{}
+    }
+    match _header(request,"x-playground-request") {
+        value:string=>{if value=="1" {return true;}},null=>{}
+    }
+    return false;
+}
+fn _providedToken(request:&HttpRequest):string{
+    match _header(request,"x-graphql-playground-token") {
+        value:string=>{return value;},null=>{}
+    }
+    match _header(request,"x-playground-token") {
+        value:string=>{return value;},null=>{}
+    }
+    match _header(request,"authorization") {
+        value:string=>{
+            const lower=toLowerCase(&value);
+            if value.length>7 && startsWith(&lower,"bearer ") {
+                return value.slice(7,value.length);
+            }
+        },null=>{}
+    }
+    return "";
+}
+
+// Builds the page from the same field table used for execution. The schema is
+// emitted by generateGraphqlSchema; introspection is enabled on the executor
+// through withGraphqlIntrospection unless explicitly disabled.
+export fn buildGraphqlPlaygroundPage(fields:&GraphqlField[],objects:&GraphqlInputObject[],
+    options:&GraphqlPlaygroundOptions,isDevelopment:bool):Result<string,string>{
+    validateGraphqlPlaygroundOptions(options,isDevelopment)?;
+    const sdl=generateGraphqlSchema(fields,objects)?;
+    const executePath=options.path+"/execute";
+    let config=TextBuilder.make();
+    config.append("{\"executePath\":\"");
+    config.append(_escapeJsonText(&executePath));
+    config.append("\",\"maxBodyBytes\":");
+    config.append(toString(options.maxBodyBytes));
+    config.append(",\"maxResponseBytes\":");
+    config.append(toString(options.maxResponseBytes));
+    config.append(",\"requestBudgetMillis\":");
+    config.append(toString(options.requestBudgetMillis));
+    config.append(",\"maxHeaders\":");
+    config.append(toString(options.maxHeaders));
+    config.append(",\"tokenRequired\":");
+    if options.token!=null {config.append("true");} else {config.append("false");}
+    config.append("}");
+    let output=TextBuilder.make();
+    output.append("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'\">\n<title>GraphQL playground</title>\n<style>");
+    output.append(graphqlPlaygroundCss());
+    output.append("</style>\n</head>\n<body>\n<a class=\"skip-link\" href=\"#query\">Skip to query editor</a>\n<header class=\"topbar\"><div class=\"topbar-inner\"><span class=\"brand\">GraphQL playground</span><span class=\"pill\">same-origin executor</span><span class=\"pill\">development only</span><span class=\"spacer\"></span></div></header>\n<main class=\"layout\">\n<section class=\"card\">\n<p class=\"notice");
+    if !isDevelopment {output.append(" notice-warn");}
+    output.append("\">Executes against this application's registered GraphQL fields only. There is no target URL, host or route picker. Limits: ");
+    output.append(toString(options.maxBodyBytes));
+    output.append(" B request, ");
+    output.append(toString(options.maxResponseBytes));
+    output.append(" B response, ");
+    output.append(toString(options.requestBudgetMillis));
+    output.append(" ms budget, ");
+    output.append(toString(options.maxRequestsPerMinute));
+    output.append(" requests/minute. Depth ");
+    output.append(toString(options.limits.maxDepth));
+    output.append(", complexity ");
+    output.append(toString(options.limits.maxComplexity));
+    output.append(", aliases ");
+    output.append(toString(options.limits.maxAliases));
+    output.append(", directives ");
+    output.append(toString(options.limits.maxDirectives));
+    output.append(". Secrets are not persisted.</p>\n<form id=\"graphql-form\" autocomplete=\"off\">\n<label class=\"field\"><span>GraphQL document</span><textarea id=\"query\" spellcheck=\"false\" placeholder=\"query { field }\"></textarea></label>\n<div class=\"grid\">\n<label class=\"field\"><span>Variables (JSON)</span><textarea id=\"variables\" class=\"io\" spellcheck=\"false\">{}</textarea></label>\n<label class=\"field\"><span>Headers (one per line)</span><textarea id=\"headers\" class=\"io\" spellcheck=\"false\" placeholder=\"Authorization: Bearer ...\"></textarea></label>\n<label class=\"field\"><span>Operation name</span><input id=\"operation-name\" type=\"text\" spellcheck=\"false\" placeholder=\"Optional\"></label>\n<label class=\"field\"><span>Playground token (optional)</span><input id=\"playground-token\" type=\"password\" autocomplete=\"off\" spellcheck=\"false\"></label>\n</div>\n<div class=\"actions\"><button class=\"btn btn-primary\" id=\"execute-button\" type=\"submit\">Execute</button><button class=\"btn\" id=\"copy-curl\" type=\"button\">Copy as cURL</button><button class=\"btn\" id=\"clear-button\" type=\"button\">Clear</button><span class=\"status\" id=\"status\" role=\"status\"></span></div>\n</form>\n</section>\n<section class=\"card\">\n<div class=\"response-head\"><h2>Response</h2><span class=\"meta\" id=\"response-meta\">Not executed</span></div>\n<pre id=\"response-data\"></pre>\n<div id=\"errors-wrap\" hidden><h3>Errors</h3><pre id=\"response-errors\"></pre></div>\n</section>\n<aside class=\"card schema\">\n<div class=\"response-head\"><h2>Schema</h2><span class=\"meta\">generated locally</span></div>\n<pre id=\"schema-view\"></pre>\n</aside>\n</main>\n<script type=\"application/json\" id=\"graphql-playground-config\">");
+    const configText=config.finish();
+    output.append(_jsonEscapeScript(&configText));
+    output.append("</script>\n<script type=\"application/json\" id=\"graphql-playground-schema\">");
+    let schemaJson=TextBuilder.make();
+    schemaJson.append("{\"sdl\":\"");
+    schemaJson.append(_escapeJsonText(&sdl));
+    schemaJson.append("\"}");
+    const schemaText=schemaJson.finish();
+    output.append(_jsonEscapeScript(&schemaText));
+    output.append("</script>\n<script>");
+    output.append(graphqlPlaygroundJs());
+    output.append("</script>\n</body>\n</html>\n");
+    const page=output.finish();
+    if page.length>524288 {return Err("GraphQL playground page exceeds 512 KiB");}
+    return Ok(page);
+}
+
+fn _executePage(request:&HttpRequest,fields:&GraphqlField[],objects:&GraphqlInputObject[],
+    context:&fn(&HttpRequest):Result<Json,HttpResponse>,options:&GraphqlPlaygroundOptions,
+    rate:&Shared<PlaygroundRate>):HttpResponse{
+    const limit=options.maxResponseBytes;
+    if !_hostAllowed(request,options) {
+        return _problem(403,"PLAYGROUND_FORBIDDEN","GraphQL playground is loopback-only on this listener",limit);
+    }
+    if !_sameOrigin(request) {
+        return _problem(403,"PLAYGROUND_FORBIDDEN","GraphQL playground requires a same-origin request",limit);
+    }
+    if !_hasRequestMarker(request) {
+        return _problem(403,"PLAYGROUND_FORBIDDEN","executor requires X-Graphql-Playground-Request: 1",limit);
+    }
+    if !_acceptsJson(request) {return _problem(415,"UNSUPPORTED_MEDIA_TYPE","executor requires application/json",limit);}
+    match &options.token {
+        token:string=>{
+            const provided=_providedToken(request);
+            if !_tokenMatches(&provided,&token) {
+                return _problem(401,"UNAUTHORIZED","GraphQL playground token is missing or invalid",limit);
+            }
+        },null=>{}
+    }
+    if request.body.length>options.maxBodyBytes {
+        return _problem(413,"PAYLOAD_TOO_LARGE","GraphQL playground request exceeds its byte limit",limit);
+    }
+    if request.headers.length>options.maxHeaders {
+        return _problem(431,"TOO_MANY_HEADERS","GraphQL playground request exceeds its header limit",limit);
+    }
+    const session=_sessionKey(request);
+    if !_rateAllowed(rate,&session,options.maxRequestsPerMinute,monotonicNanos()) {
+        return _problem(429,"RATE_LIMITED","GraphQL playground request budget is exhausted",limit);
+    }
+    const text=match fromUtf8(&request.body) {Ok(value)=>value,Err(_)=>{return _problem(400,"INVALID_UTF8","request body is not valid UTF-8",limit);}};
+    const input=match parse(&text) {Ok(value)=>value,Err(_)=>{return _problem(400,"INVALID_JSON","request body is not valid JSON",limit);}};
+    match input.checkRecordKeys(["query","operationName","variables"]) {
+        Err(_)=>{return _problem(400,"INVALID_REQUEST","GraphQL playground request fields are invalid",limit);},Ok(_)=>{}
+    }
+    let document="";
+    match input.get("query") {
+        value:Json=>{match value {
+            Json.String(text)=>{document=text;},Json.Null=>{},
+            _=>{return _problem(400,"INVALID_QUERY","query must be a string",limit);}
+        };},null=>{}
+    }
+    if document.length==0 {return _problem(400,"MISSING_QUERY","GraphQL playground request requires a query",limit);}
+    let operationName:string|null=null;
+    match input.get("operationName") {
+        value:Json=>{match value {
+            Json.String(name)=>{operationName=name;},Json.Null=>{},
+            _=>{return _problem(400,"INVALID_OPERATION_NAME","operationName must be a string or null",limit);}
+        };},null=>{}
+    }
+    let variables=Json.Object([]);
+    match input.get("variables") {
+        value:Json=>{match value {
+            Json.Null=>{},Json.Object(entries)=>{variables=Json.Object(entries);},
+            _=>{return _problem(400,"INVALID_VARIABLES","variables must be an object",limit);}
+        };},null=>{}
+    }
+    const prepared=match prepareGraphqlDocument(&document,operationName,fields,&options.limits) {
+        Ok(value)=>value,
+        Err(error)=>{return _problem(error.status,&error.code,&error.message,limit);}
+    };
+    const root=match context(request) {
+        Ok(value)=>value,Err(response)=>{return response;}
+    };
+    const started=monotonicNanos();
+    const result=match executePreparedGraphql(fields,objects,&prepared,&variables,&root,&options.limits,&options.telemetry) {
+        Ok(value)=>value,
+        Err(error)=>{return _problem(error.status,&error.code,&error.message,limit);}
+    };
+    const elapsed=monotonicNanos()-started;
+    const budget=u64(options.requestBudgetMillis)*u64(1000000);
+    // Execution is synchronous and cannot be preempted. The budget is a
+    // post-execution deadline; a late result is discarded with a typed 504.
+    if elapsed>budget {return _problem(504,"TIMEOUT","GraphQL playground request exceeded its budget",limit);}
+    let entries=[new JsonEntry{key:"data",value:clone(result.data)}];
+    if result.errors.length>0 {entries.push(new JsonEntry{key:"errors",value:Json.Array(clone(result.errors))});}
+    const body=Json.Object(entries);
+    const encoded=match stringify(&body) {Ok(value)=>value,Err(_)=>{return _problem(500,"ENCODE_FAILED","GraphQL playground response could not be encoded",limit);}};
+    if encoded.length>limit {
+        return _problem(500,"RESPONSE_TOO_LARGE","GraphQL playground response exceeds its byte limit",limit);
+    }
+    return _jsonResponse(200,&body,limit);
+}
+
+export fn mountGraphqlPlayground(router:&mut Router,fields:GraphqlField[],
+    options:GraphqlPlaygroundOptions,isDevelopment:bool):Result<null,string>{
+    return mountGraphqlPlayground(router,fields,[],options,isDevelopment);
+}
+export fn mountGraphqlPlayground(router:&mut Router,fields:GraphqlField[],objects:GraphqlInputObject[],
+    options:GraphqlPlaygroundOptions,isDevelopment:bool):Result<null,string>{
+    return mountGraphqlPlayground(router,fields,objects,request=>Ok(Json.Object([])),options,isDevelopment);
+}
+export fn mountGraphqlPlayground(router:&mut Router,fields:GraphqlField[],objects:GraphqlInputObject[],
+    context:fn(&HttpRequest):Result<Json,HttpResponse>,options:GraphqlPlaygroundOptions,
+    isDevelopment:bool):Result<null,string>{
+    if !options.enabled {return Ok(null);}
+    validateGraphqlPlaygroundOptions(&options,isDevelopment)?;
+    // Introspection is generated by the same checked schema builder used for
+    // the page; it never reflects over the running program.
+    let executable=clone(fields);
+    if options.introspection {executable=withGraphqlIntrospection(&fields,&objects)?;}
+    const page=buildGraphqlPlaygroundPage(&fields,&objects,&options,isDevelopment)?;
+    const executePath=options.path+"/execute";
+    const rate=share(new PlaygroundRate{windowStart:0,total:0,sessions:Map<string,int>.make()});
+    const pageOptions=clone(options);
+    router.add("GET",options.path,request=>{
+        if !_hostAllowed(request,&pageOptions) {
+            return Ok(_problem(403,"PLAYGROUND_FORBIDDEN",
+                "GraphQL playground is loopback-only on this listener",pageOptions.maxResponseBytes));
+        }
+        return Ok(_pageResponse(&page,524288));
+    })?;
+    const routeOptions=clone(options);
+    const routeObjects=clone(objects);
+    const routeFields=clone(executable);
+    const routeContext=clone(context);
+    router.add("POST",&executePath,request=>Ok(_executePage(request,&routeFields,&routeObjects,
+        &routeContext,&routeOptions,&rate)))?;
+    return Ok(null);
+}
+}

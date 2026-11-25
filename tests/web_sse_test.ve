@@ -1,0 +1,292 @@
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+import { expect } from "std/testing";
+import {
+    SseConnection, SseError, SseErrorKind, SseEvent, SseLimits, SseParser,
+    encodeComment, encodeEvent, mount
+} from "std/web/sse";
+import { Router } from "std/server";
+import { App } from "std/app";
+import { TcpListener } from "std/tcp_server";
+import { IoLoop } from "std/io_loop";
+import { Poll } from "std/tasks";
+import { TcpSocket, closeTcp, connectTcp, tcpReadUntil, tcpWriteAll } from "std/net/tcp";
+import { monotonicNanos } from "std/time";
+import { utf8Lossy } from "std/text";
+import { HttpResponseChunk } from "std/tcp_server";
+import { HttpRequest } from "std/http1_request";
+import { fromUtf8, utf8 } from "std/text";
+import { clone } from "std/memory";
+
+fn _request(target: string): HttpRequest => new HttpRequest {
+    method: "GET", target: target, version: "HTTP/1.1", headers: [], body: [], keepAlive: false
+};
+fn _readWire(socket: &TcpSocket): Result<string, string> {
+    let data: u8[] = [];
+    const deadline = monotonicNanos() + u64(4000000000);
+    while true {
+        const read = tcpReadUntil(socket, 4096, deadline)?;
+        if read.bytes.length > 0 {
+            data.pushAll(&read.bytes);
+        }
+        if read.eof {
+            break;
+        }
+        if data.length > 65536 {
+            return Err("SSE wire response exceeded 64 KiB");
+        }
+    }
+    return fromUtf8(&data);
+}
+fn _text(bytes: &u8[]): string => match fromUtf8(bytes) {
+    Ok(value) => value,
+    Err(_) => ""
+};
+fn _errorKind(result: Result<u8[], SseError>): SseErrorKind {
+    return match result {
+        Ok(_) => SseErrorKind.Malformed,
+        Err(error) => error.kind
+    };
+}
+fn _encode(value: &SseEvent, limits: &SseLimits): Result<u8[], SseError> => encodeEvent(value, limits);
+fn _parserEvent(parser: &SseParser, bytes: &u8[]): Result<SseEvent[], SseError> => parser.feed(bytes);
+fn _eventsKind(result: Result<SseEvent[], SseError>): SseErrorKind {
+    return match result {
+        Ok(_) => SseErrorKind.Malformed,
+        Err(error) => error.kind
+    };
+}
+fn _sendKind(result: Result<int, SseError>): SseErrorKind {
+    return match result {
+        Ok(_) => SseErrorKind.Malformed,
+        Err(error) => error.kind
+    };
+}
+
+test "sse frames event, id, retry and multi-line data deterministically" {
+    const limits = new SseLimits {};
+    const frame = match encodeEvent(new SseEvent {
+        data: "line1\nline2", event: "update", id: "7", retry: 1000
+    }, &limits) {
+        Ok(value) => value,
+        Err(_) => panic("event encoding failed")
+    };
+    expect(_text(&frame)).toBe("id: 7\nevent: update\nretry: 1000\ndata: line1\ndata: line2\n\n");
+    const heartbeat = match encodeComment("ping", &limits) {
+        Ok(value) => value,
+        Err(_) => panic("comment encoding failed")
+    };
+    expect(_text(&heartbeat)).toBe(": ping\n\n");
+    const idOnly = match encodeEvent(new SseEvent { id: "9" }, &limits) {
+        Ok(value) => value,
+        Err(_) => panic("id encoding failed")
+    };
+    expect(_text(&idOnly)).toBe("id: 9\n\n");
+}
+
+test "sse rejects control characters and bounded fields" {
+    const limits = new SseLimits {};
+    expect(_errorKind(_encode(new SseEvent { event: "bad\nname" }, &limits))).toBe(SseErrorKind.InvalidEvent);
+    expect(_errorKind(_encode(new SseEvent { id: "bad\nid" }, &limits))).toBe(SseErrorKind.InvalidId);
+    expect(_errorKind(_encode(new SseEvent { comment: "bad\ncomment" }, &limits))).toBe(SseErrorKind.InvalidComment);
+    expect(_errorKind(_encode(new SseEvent { retry: -1 }, &limits))).toBe(SseErrorKind.InvalidRetry);
+    expect(_errorKind(_encode(new SseEvent { retry: 4000000 }, &limits))).toBe(SseErrorKind.InvalidRetry);
+    const small = new SseLimits { maxDataBytes: 3, maxCommentBytes: 3, maxFrameBytes: 16 };
+    expect(_errorKind(_encode(new SseEvent { data: "abcd" }, &small))).toBe(SseErrorKind.LimitExceeded);
+    expect(_errorKind(_encode(new SseEvent { comment: "abcd" }, &small))).toBe(SseErrorKind.LimitExceeded);
+    expect(_errorKind(_encode(new SseEvent { data: "abcdef" }, &small))).toBe(SseErrorKind.LimitExceeded);
+}
+
+test "sse queue applies frame and byte backpressure without growth" {
+    const frames = new SseLimits { maxQueueFrames: 1 };
+    const connection = match SseConnection.make(&frames) { Ok(value) => value, Err(_) => panic("connection") };
+    const event = new SseEvent { data: "value" };
+    match connection.send(&event) { Ok(_) => {}, Err(_) => panic("first send") }
+    expect(connection.queuedFrames()).toBe(1);
+    const rejected = _sendKind(connection.send(&event));
+    expect(rejected).toBe(SseErrorKind.Backpressure);
+    expect(connection.queuedFrames()).toBe(1);
+    const bytes = new SseLimits { maxQueueFrames: 8, maxQueueBytes: 4 };
+    const small = match SseConnection.make(&bytes) { Ok(value) => value, Err(_) => panic("connection") };
+    const byteRejected = _sendKind(small.send(&event));
+    expect(byteRejected).toBe(SseErrorKind.Backpressure);
+    expect(small.queuedBytes()).toBe(0);
+}
+
+test "sse close drains and cancel discards queued frames" {
+    const limits = new SseLimits {};
+    const connection = match SseConnection.make(&limits) { Ok(value) => value, Err(_) => panic("connection") };
+    match connection.send(new SseEvent { data: "one" }) { Ok(_) => {}, Err(_) => panic("send") }
+    match connection.send(new SseEvent { data: "two" }) { Ok(_) => {}, Err(_) => panic("send") }
+    expect(connection.close()).toBeTrue();
+    const first = match connection.next() { Ok(value) => value, Err(_) => panic("next") };
+    expect(first.final).toBeFalse();
+    const second = match connection.next() { Ok(value) => value, Err(_) => panic("next") };
+    expect(second.final).toBeFalse();
+    const last = match connection.next() { Ok(value) => value, Err(_) => panic("next") };
+    expect(last.final).toBeTrue();
+    const closedSend = _sendKind(connection.send(new SseEvent { data: "late" }));
+    expect(closedSend).toBe(SseErrorKind.Closed);
+
+    const cancelled = match SseConnection.make(&limits) { Ok(value) => value, Err(_) => panic("connection") };
+    match cancelled.send(new SseEvent { data: "one" }) { Ok(_) => {}, Err(_) => panic("send") }
+    expect(cancelled.cancel()).toBeTrue();
+    expect(cancelled.queuedFrames()).toBe(0);
+    expect(cancelled.queuedBytes()).toBe(0);
+    const end = match cancelled.next() { Ok(value) => value, Err(_) => panic("next") };
+    expect(end.final).toBeTrue();
+}
+
+test "sse heartbeat is due only after the configured interval" {
+    const limits = new SseLimits { heartbeatMillis: 500 };
+    const connection = match SseConnection.make(&limits) { Ok(value) => value, Err(_) => panic("connection") };
+    match connection.sendAt(new SseEvent { data: "scan" }, 1000) { Ok(_) => {}, Err(_) => panic("send") }
+    expect(match connection.heartbeatIfDue(1200, "beat") { Ok(value) => value, Err(_) => panic("heartbeat") }).toBeFalse();
+    expect(connection.queuedFrames()).toBe(1);
+    expect(match connection.heartbeatIfDue(1501, "beat") { Ok(value) => value, Err(_) => panic("heartbeat") }).toBeTrue();
+    expect(connection.queuedFrames()).toBe(2);
+    const first = match connection.next() { Ok(value) => value, Err(_) => panic("next") };
+    const second = match connection.next() { Ok(value) => value, Err(_) => panic("next") };
+    expect(_text(&second.body)).toBe(": beat\n\n");
+    expect(first.final).toBeFalse();
+    expect(match connection.heartbeatIfDue(1600, "beat") { Ok(value) => value, Err(_) => panic("heartbeat") }).toBeFalse();
+}
+
+test "sse client parser accepts split chunks, comments and retry" {
+    const limits = new SseLimits {};
+    const parser = match SseParser.make(&limits) { Ok(value) => value, Err(_) => panic("parser") };
+    const frame = match encodeEvent(new SseEvent {
+        data: "a\nb", event: "tick", id: "42", retry: 250
+    }, &limits) {
+        Ok(value) => value,
+        Err(_) => panic("encode")
+    };
+    let events: SseEvent[] = [];
+    let index = 0;
+    while index < frame.length {
+        const part = frame.slice(index, index + 1);
+        const produced = match _parserEvent(&parser, &part) {
+            Ok(value) => value,
+            Err(_) => panic("parser rejected a split frame")
+        };
+        events.pushAll(&produced);
+        index += 1;
+    }
+    expect(events.length).toBe(1);
+    expect(events[0].data).toBe("a\nb");
+    const eventName = match events[0].event { value: string => value, null => "" };
+    const eventId = match events[0].id { value: string => value, null => "" };
+    expect(eventName).toBe("tick");
+    expect(eventId).toBe("42");
+    const retry = match events[0].retry { value: int => value, null => -1 };
+    expect(retry).toBe(250);
+    expect(parser.lastEventId()).toBe("42");
+
+    const comment = match _parserEvent(&parser, _bytes(": ping\n\n")) {
+        Ok(value) => value,
+        Err(_) => panic("comment")
+    };
+    expect(comment.length).toBe(1);
+    const commentText = match comment[0].comment { value: string => value, null => "" };
+    expect(commentText).toBe("ping");
+    expect(comment[0].data).toBe("");
+}
+
+fn _bytes(text: &string): u8[] => match utf8(text) {
+    Ok(value) => value,
+    Err(_) => []
+};
+
+test "sse parser rejects incomplete and malformed streams" {
+    const limits = new SseLimits {};
+    const parser = match SseParser.make(&limits) { Ok(value) => value, Err(_) => panic("parser") };
+    match parser.feed(_bytes("data: value\n")) { Ok(_) => {}, Err(_) => panic("partial line") }
+    const incomplete = _eventsKind(parser.finish());
+    expect(incomplete).toBe(SseErrorKind.Malformed);
+    const retryParser = match SseParser.make(&limits) { Ok(value) => value, Err(_) => panic("parser") };
+    const malformed = _eventsKind(retryParser.feed(_bytes("retry: nope\n\n")));
+    expect(malformed).toBe(SseErrorKind.InvalidRetry);
+    const small = new SseLimits { maxLineBytes: 4 };
+    const bounded = match SseParser.make(&small) { Ok(value) => value, Err(_) => panic("parser") };
+    const overflow = _eventsKind(bounded.feed(_bytes("data: too long\n")));
+    expect(overflow).toBe(SseErrorKind.LimitExceeded);
+    const cumulativeLimits = new SseLimits { maxDataBytes: 4 };
+    const cumulative = match SseParser.make(&cumulativeLimits) { Ok(value) => value, Err(_) => panic("parser") };
+    const tooMuch = _eventsKind(cumulative.feed(_bytes("data: abc\ndata: def\n\n")));
+    expect(tooMuch).toBe(SseErrorKind.LimitExceeded);
+}
+
+test "sse router mount and transport adapters expose headers and frames" {
+    const connection = match SseConnection.make(new SseLimits {}) { Ok(value) => value, Err(_) => panic("connection") };
+    match connection.send(new SseEvent { data: "router" }) { Ok(_) => {}, Err(_) => panic("send") }
+    const router = match mount(Router.make(), "/events", _ => Ok(clone(&connection))) {
+        Ok(value) => value, Err(_) => panic("mount")
+    };
+    const response = router.dispatchStream(_request("/events"));
+    expect(response.status).toBe(200);
+    let foundType = false;
+    let index = 0;
+    while index < response.headers.length {
+        if response.headers[index].name == "Content-Type" && response.headers[index].value == "text/event-stream" {
+            foundType = true;
+        }
+        index += 1;
+    }
+    expect(foundType).toBeTrue();
+    const first = match response.next() { Ok(value) => value, Err(_) => panic("next") };
+    expect(_text(&first.body)).toContain("data: router");
+    const transport = match SseConnection.make(new SseLimits {}) { Ok(value) => value, Err(_) => panic("connection") };
+    match transport.send(new SseEvent { data: "socket" }) { Ok(_) => {}, Err(_) => panic("send") }
+    const http = transport.httpResponse(200);
+    expect(http.status).toBe(200);
+    const chunk = match http.next() { Ok(value) => value, Err(_) => panic("next") };
+    expect(_text(&chunk.body)).toContain("data: socket");
+}
+
+test "sse App streaming route uses the explicit dispatchStream pipeline" {
+    const connection = match SseConnection.make(new SseLimits {}) { Ok(value) => value, Err(_) => panic("connection") };
+    match connection.send(new SseEvent { data: "app" }) { Ok(_) => {}, Err(_) => panic("send") }
+    const app = App.make("sse-app").stream("/events", _ctx => Ok(connection.serverResponse(200)));
+    const response = app.dispatchStream(_request("/events"));
+    expect(response.status).toBe(200);
+    const first = match response.next() { Ok(value) => value, Err(_) => panic("next") };
+    expect(_text(&first.body)).toContain("data: app");
+    const missing = app.dispatchStream(_request("/missing"));
+    expect(missing.status).toBe(404);
+}
+
+test "sse App serveStream writes a chunked event stream on loopback" {
+    const connection = match SseConnection.make(new SseLimits {}) { Ok(value) => value, Err(_) => panic("connection") };
+    match connection.send(new SseEvent { data: "wire" }) { Ok(_) => {}, Err(_) => panic("send") }
+    let ignored = connection.close();
+    const app = App.make("sse-wire").stream("/events", _ctx => Ok(connection.serverResponse(200)));
+    const loop = IoLoop.make();
+    defer { loop.close(); }
+    const listener = TcpListener.bindIpv4("127.0.0.1", 0)?;
+    defer { let closed = listener.close(); }
+    let socket = connectTcp("127.0.0.1", listener.localPort())?;
+    defer { let owned = clone(socket); closeTcp(owned); }
+    tcpWriteAll(&socket, utf8Lossy("GET /events HTTP/1.1\r\nHost: sse.test\r\n\r\n"))?;
+    const server = app.serveStream(&listener, &loop);
+    match loop.driveFuture<Result<HttpRequest, string>>(&server, 3000, 64) {
+        Ok(poll) => {
+            match poll {
+                Poll.Ready(result) => {
+                    const ignoredRequest = result?;
+                },
+                _ => {
+                    panic("SSE wire listener did not settle");
+                }
+            }
+        },
+        Err(_) => {
+            panic("SSE wire listener loop failed");
+        }
+    }
+    const wire = _readWire(&socket)?;
+    expect(wire).toContain("HTTP/1.1 200");
+    expect(wire).toContain("Content-Type: text/event-stream");
+    expect(wire).toContain("Transfer-Encoding: chunked");
+    expect(wire).toContain("data: wire");
+    expect(wire).toContain("0\r\n\r\n");
+}
+}

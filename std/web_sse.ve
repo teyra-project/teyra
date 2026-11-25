@@ -1,0 +1,735 @@
+// Bounded server and client helpers for `text/event-stream`.
+//
+// `SseConnection` is the server-side producer. Events are encoded once into
+// UTF-8 frames and placed in a queue whose frame count and byte total are both
+// bounded. A producer that exceeds either bound receives a deterministic
+// Backpressure error; no queue grows without a limit. `close` drains queued
+// frames and then emits a final chunk; `cancel` discards queued data and ends
+// on the next pull, which models a disconnected client without retaining work.
+//
+// `SseParser` is the client-side test/consumer parser. It accepts arbitrary
+// byte chunks, buffers at most one bounded line, and dispatches an event on a
+// blank line. Comments are surfaced as events with `comment` set and empty
+// data so heartbeat tests can observe them without a special path.
+//
+// Router integration returns `ServerStreamResponse`; transport integration
+// returns `HttpStreamResponse` for `TcpListener.serveOneStreamWith`. The
+// producer is pull-based: a pull with no queued frame and an open connection
+// returns `WouldBlock`, so the adapter cannot spin or invent bytes.
+import {
+    HttpResponseChunk, HttpResponseHeader, HttpStreamResponse
+}
+from "std/tcp_server";
+import {
+    Router, ServerStreamChunk, ServerStreamResponse
+}
+from "std/server";
+import {
+    HttpRequest
+}
+from "std/http1_request";
+import {
+    fromUtf8, slice, split, startsWith, toString, trim, utf8
+}
+from "std/text";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+
+/// Maximum event data bytes.
+export const SSE_MAX_DATA_BYTES: int = 65536;
+/// Maximum encoded frame bytes.
+export const SSE_MAX_FRAME_BYTES: int = 131072;
+/// Maximum comment bytes.
+export const SSE_MAX_COMMENT_BYTES: int = 4096;
+/// Maximum event name units.
+export const SSE_MAX_EVENT_NAME_UNITS: int = 256;
+/// Maximum id units.
+export const SSE_MAX_ID_UNITS: int = 256;
+/// Maximum queued frames in one connection.
+export const SSE_MAX_QUEUE_FRAMES: int = 64;
+/// Maximum queued frame bytes in one connection.
+export const SSE_MAX_QUEUE_BYTES: int = 262144;
+/// Maximum retry field milliseconds.
+export const SSE_MAX_RETRY_MILLIS: int = 3600000;
+/// Maximum client parser line bytes.
+export const SSE_MAX_LINE_BYTES: int = 65536;
+
+export enum SseErrorKind {
+    InvalidEvent, InvalidData, InvalidComment, InvalidId, InvalidRetry,
+    LimitExceeded, Backpressure, Closed, WouldBlock, Malformed, InvalidOptions
+}
+export struct SseError {
+    kind: SseErrorKind;
+    rule: string;
+    message: string;
+}
+
+export struct SseLimits {
+    maxDataBytes: int = SSE_MAX_DATA_BYTES;
+    maxFrameBytes: int = SSE_MAX_FRAME_BYTES;
+    maxCommentBytes: int = SSE_MAX_COMMENT_BYTES;
+    maxEventNameUnits: int = SSE_MAX_EVENT_NAME_UNITS;
+    maxIdUnits: int = SSE_MAX_ID_UNITS;
+    maxQueueFrames: int = SSE_MAX_QUEUE_FRAMES;
+    maxQueueBytes: int = SSE_MAX_QUEUE_BYTES;
+    maxRetryMillis: int = SSE_MAX_RETRY_MILLIS;
+    heartbeatMillis: int = 15000;
+    maxLineBytes: int = SSE_MAX_LINE_BYTES;
+}
+
+export struct SseEvent {
+    data: string = "";
+    event: string | null = null;
+    id: string | null = null;
+    retry: int | null = null;
+    comment: string | null = null;
+}
+
+/// One pull result. A final chunk has an empty body.
+export struct SseChunk {
+    body: u8[];
+    final: bool;
+}
+
+fn _error(kind: SseErrorKind, rule: &string, message: &string): SseError => new SseError {
+    kind: kind, rule: rule, message: message
+};
+fn _unit(text: &string, index: int): int {
+    return match text.codeUnitAt(index) {
+        Ok(value) => value,
+        Err(_) => - 1
+    };
+}
+fn _validField(value: &string, maxUnits: int, kind: SseErrorKind, rule: &string): Result<null, SseError> {
+    if value.length > maxUnits {
+        return Err(_error(SseErrorKind.LimitExceeded, rule, "field exceeds its text bound"));
+    }
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        if unit == 0 || unit == 10 || unit == 13 || unit == 127 || unit < 32 {
+            return Err(_error(kind, rule, "field contains a forbidden control character"));
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _validData(value: &string, maxUnits: int): Result<null, SseError> {
+    if value.length > maxUnits {
+        return Err(_error(SseErrorKind.LimitExceeded, "sse.data", "event data exceeds its byte bound"));
+    }
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        if unit == 0 || unit == 127 || (unit < 32 && unit != 9 && unit != 10 && unit != 13) {
+            return Err(_error(SseErrorKind.InvalidData, "sse.data", "event data contains a forbidden control character"));
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _validateLimits(limits: &SseLimits): Result<null, SseError> {
+    if limits.maxDataBytes < 0 || limits.maxDataBytes > SSE_MAX_DATA_BYTES {
+        return Err(_error(SseErrorKind.InvalidOptions, "sse.options.data", "maxDataBytes is outside its bound"));
+    }
+    if limits.maxFrameBytes < 1 || limits.maxFrameBytes > SSE_MAX_FRAME_BYTES {
+        return Err(_error(SseErrorKind.InvalidOptions, "sse.options.frame", "maxFrameBytes is outside its bound"));
+    }
+    if limits.maxCommentBytes < 0 || limits.maxCommentBytes > SSE_MAX_COMMENT_BYTES {
+        return Err(_error(SseErrorKind.InvalidOptions, "sse.options.comment", "maxCommentBytes is outside its bound"));
+    }
+    if limits.maxEventNameUnits < 1 || limits.maxEventNameUnits > SSE_MAX_EVENT_NAME_UNITS {
+        return Err(_error(SseErrorKind.InvalidOptions, "sse.options.event", "maxEventNameUnits is outside its bound"));
+    }
+    if limits.maxIdUnits < 0 || limits.maxIdUnits > SSE_MAX_ID_UNITS {
+        return Err(_error(SseErrorKind.InvalidOptions, "sse.options.id", "maxIdUnits is outside its bound"));
+    }
+    if limits.maxQueueFrames < 1 || limits.maxQueueFrames > SSE_MAX_QUEUE_FRAMES {
+        return Err(_error(SseErrorKind.InvalidOptions, "sse.options.queue-frames", "maxQueueFrames is outside its bound"));
+    }
+    if limits.maxQueueBytes < 1 || limits.maxQueueBytes > SSE_MAX_QUEUE_BYTES {
+        return Err(_error(SseErrorKind.InvalidOptions, "sse.options.queue-bytes", "maxQueueBytes is outside its bound"));
+    }
+    if limits.maxRetryMillis < 0 || limits.maxRetryMillis > SSE_MAX_RETRY_MILLIS {
+        return Err(_error(SseErrorKind.InvalidOptions, "sse.options.retry", "maxRetryMillis is outside its bound"));
+    }
+    if limits.heartbeatMillis < 1 || limits.heartbeatMillis > 2147483647 {
+        return Err(_error(SseErrorKind.InvalidOptions, "sse.options.heartbeat", "heartbeatMillis is outside its bound"));
+    }
+    if limits.maxLineBytes < 1 || limits.maxLineBytes > SSE_MAX_LINE_BYTES {
+        return Err(_error(SseErrorKind.InvalidOptions, "sse.options.line", "maxLineBytes is outside its bound"));
+    }
+    return Ok(null);
+}
+fn _encode(event: &SseEvent, limits: &SseLimits): Result<u8[], SseError> {
+    if event.data.length > 0 {
+        _validData(&event.data, limits.maxDataBytes)?;
+    }
+    match &event.event {
+        value: string => {
+            _validField(value, limits.maxEventNameUnits, SseErrorKind.InvalidEvent, "sse.event")?;
+        }, null => {}
+    }
+    match &event.id {
+        value: string => {
+            _validField(value, limits.maxIdUnits, SseErrorKind.InvalidId, "sse.id")?;
+        }, null => {}
+    }
+    match &event.comment {
+        value: string => {
+            _validField(value, limits.maxCommentBytes, SseErrorKind.InvalidComment, "sse.comment")?;
+        }, null => {}
+    }
+    match &event.retry {
+        value: int => {
+            if value < 0 || value > limits.maxRetryMillis {
+                return Err(_error(SseErrorKind.InvalidRetry, "sse.retry", "retry milliseconds are outside its bound"));
+            }
+        }, null => {}
+    }
+    let output: u8[] = [];
+    match &event.comment {
+        value: string => {
+            const lines = _splitLines(value);
+            let index = 0;
+            while index < lines.length {
+                const encoded = match utf8(": " + lines[index] + "\n") {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return Err(_error(SseErrorKind.InvalidComment, "sse.comment.utf8", "comment is not valid UTF-8"));
+                    }
+                };
+                output.pushAll(&encoded);
+                index += 1;
+            }
+        }, null => {}
+    }
+    match &event.id {
+        value: string => {
+            const text = "id: " + value + "\n";
+            const bytes = match utf8(&text) {
+                Ok(item) => item, Err(_) => {
+                    return Err(_error(SseErrorKind.InvalidId, "sse.id.utf8", "id is not valid UTF-8"));
+                }
+            };
+            output.pushAll(&bytes);
+        }, null => {}
+    }
+    match &event.event {
+        value: string => {
+            const text = "event: " + value + "\n";
+            const bytes = match utf8(&text) {
+                Ok(item) => item, Err(_) => {
+                    return Err(_error(SseErrorKind.InvalidEvent, "sse.event.utf8", "event name is not valid UTF-8"));
+                }
+            };
+            output.pushAll(&bytes);
+        }, null => {}
+    }
+    match &event.retry {
+        value: int => {
+            const text = "retry: " + toString(value) + "\n";
+            const bytes = match utf8(&text) {
+                Ok(item) => item, Err(_) => {
+                    return Err(_error(SseErrorKind.InvalidRetry, "sse.retry.utf8", "retry is not valid UTF-8"));
+                }
+            };
+            output.pushAll(&bytes);
+        }, null => {}
+    }
+    if event.data.length > 0 {
+        const dataLines = _splitLines(&event.data);
+        let index = 0;
+        while index < dataLines.length {
+            const text = "data: " + dataLines[index] + "\n";
+            const bytes = match utf8(&text) {
+                Ok(item) => item, Err(_) => {
+                    return Err(_error(SseErrorKind.InvalidData, "sse.data.utf8", "event data is not valid UTF-8"));
+                }
+            };
+            output.pushAll(&bytes);
+            index += 1;
+        }
+    }
+    const terminator = match utf8("\n") {
+        Ok(item) => item, Err(_) => {
+            return Err(_error(SseErrorKind.InvalidData, "sse.frame.bytes", "event framing failed"));
+        }
+    };
+    output.pushAll(&terminator);
+    if output.length > limits.maxFrameBytes {
+        return Err(_error(SseErrorKind.LimitExceeded, "sse.frame.bytes", "encoded event exceeds its frame byte limit"));
+    }
+    return Ok(output);
+}
+fn _splitLines(value: &string): string[] {
+    let result: string[] = [];
+    let start = 0;
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        if unit == 10 || unit == 13 {
+            result.push(slice(value, start, index));
+            if unit == 13 && index + 1 < value.length && _unit(value, index + 1) == 10 {
+                index += 1;
+            }
+            start = index + 1;
+        }
+        index += 1;
+    }
+    if start <= value.length {
+        result.push(slice(value, start, value.length));
+    }
+    return result;
+}
+
+/// Encodes one event into the SSE wire format.
+export fn encodeEvent(event: &SseEvent, limits: &SseLimits): Result<u8[], SseError> {
+    match _validateLimits(limits) {
+        Ok(_) => {}, Err(error) => {
+            return Err(error);
+        }
+    }
+    return _encode(event, limits);
+}
+/// Encodes a comment-only heartbeat frame.
+export fn encodeComment(comment: &string, limits: &SseLimits): Result<u8[], SseError> {
+    return encodeEvent(new SseEvent { comment: comment, data: "" }, limits);
+}
+
+struct _ConnectionState {
+    limits: SseLimits;
+    frames: u8[][];
+    bytes: int;
+    closed: bool;
+    cancelled: bool;
+    lastActivityMillis: i64;
+}
+/// A bounded, pull-based server event stream.
+export struct SseConnection {
+    private _state: Shared<_ConnectionState>;
+}
+export fn SseConnection.make(limits: &SseLimits): Result<Self, SseError> {
+    match _validateLimits(limits) {
+        Ok(_) => {}, Err(error) => {
+            return Err(error);
+        }
+    }
+    return Ok(new Self {
+        _state: share(new _ConnectionState {
+            limits: clone(limits), frames: [], bytes: 0, closed: false,
+            cancelled: false, lastActivityMillis: 0
+        })
+    });
+}
+fn _enqueue(connection: &SseConnection, event: &SseEvent, nowMillis: i64): Result<int, SseError> {
+    return write(connection._state, state => {
+        if state.cancelled {
+            return Err(_error(SseErrorKind.Closed, "sse.queue.cancelled", "connection was cancelled"));
+        }
+        if state.closed {
+            return Err(_error(SseErrorKind.Closed, "sse.queue.closed", "connection is closed"));
+        }
+        if state.frames.length >= state.limits.maxQueueFrames {
+            return Err(_error(SseErrorKind.Backpressure, "sse.queue.frames", "SSE frame queue is full"));
+        }
+        const frame = _encode(event, &state.limits)?;
+        if frame.length > state.limits.maxQueueBytes - state.bytes {
+            return Err(_error(SseErrorKind.Backpressure, "sse.queue.bytes", "SSE byte queue is full"));
+        }
+        const length = frame.length;
+        state.frames.push(frame);
+        state.bytes += length;
+        if nowMillis > 0 {
+            state.lastActivityMillis = nowMillis;
+        }
+        return Ok(length);
+    });
+}
+/// Enqueues one event. Returns the encoded byte length or a deterministic
+/// backpressure/closed error.
+export fn SseConnection.send(self: &Self, event: &SseEvent): Result<int, SseError> => _enqueue(self, event, 0);
+/// Enqueues one event and records the caller-supplied activity millisecond.
+export fn SseConnection.sendAt(self: &Self, event: &SseEvent, nowMillis: i64): Result<int, SseError> => _enqueue(self, event, nowMillis);
+/// Enqueues a comment heartbeat.
+export fn SseConnection.heartbeat(self: &Self, comment: &string): Result<int, SseError> => _enqueue(self, new SseEvent { comment: comment, data: "" }, 0);
+/// Emits a heartbeat only when at least `heartbeatMillis` has elapsed since the
+/// last explicit `sendAt`/heartbeat call. The first call initializes the clock.
+export fn SseConnection.heartbeatIfDue(self: &Self, nowMillis: i64, comment: &string): Result<bool, SseError> {
+    return write(self._state, state => {
+        if state.lastActivityMillis == 0 {
+            state.lastActivityMillis = nowMillis;
+            return Ok(false);
+        }
+        if nowMillis < state.lastActivityMillis {
+            state.lastActivityMillis = nowMillis;
+            return Ok(false);
+        }
+        if nowMillis - state.lastActivityMillis < i64(state.limits.heartbeatMillis) {
+            return Ok(false);
+        }
+        const frame = _encode(new SseEvent { comment: comment, data: "" }, &state.limits)?;
+        if state.frames.length >= state.limits.maxQueueFrames {
+            return Err(_error(SseErrorKind.Backpressure, "sse.queue.frames", "SSE frame queue is full"));
+        }
+        if frame.length > state.limits.maxQueueBytes - state.bytes {
+            return Err(_error(SseErrorKind.Backpressure, "sse.queue.bytes", "SSE byte queue is full"));
+        }
+        const length = frame.length;
+        state.frames.push(frame);
+        state.bytes += length;
+        state.lastActivityMillis = nowMillis;
+        return Ok(true);
+    });
+}
+fn _pull(connection: &SseConnection): Result<SseChunk, SseError> {
+    return write(connection._state, state => {
+        if state.cancelled {
+            state.frames = [];
+            state.bytes = 0;
+            return Ok(new SseChunk { body: [], final: true });
+        }
+        if state.frames.length > 0 {
+            const frame = clone(state.frames[0]);
+            state.frames.splice(0, 1);
+            state.bytes -= frame.length;
+            return Ok(new SseChunk { body: frame, final: false });
+        }
+        if state.closed {
+            return Ok(new SseChunk { body: [], final: true });
+        }
+        return Err(_error(SseErrorKind.WouldBlock, "sse.queue.empty", "no SSE frame is queued"));
+    });
+}
+/// Pulls the next queued frame. An open empty connection returns WouldBlock.
+export fn SseConnection.next(self: &Self): Result<SseChunk, SseError> => _pull(self);
+/// Pulls one frame, or null when the connection is open and empty.
+export fn SseConnection.tryNext(self: &Self): SseChunk | null {
+    return match _pull(self) {
+        Ok(value) => {
+            if value.final {
+                return null;
+            }
+            value
+        }, Err(_) => null
+    };
+}
+/// Stops accepting events. Queued frames remain drainable.
+export fn SseConnection.close(self: &Self): bool {
+    return write(self._state, state => {
+        if state.closed {
+            return false;
+        }
+        state.closed = true;
+        return true;
+    });
+}
+/// Cancels the stream and discards all queued work. The next pull is final.
+export fn SseConnection.cancel(self: &Self): bool {
+    return write(self._state, state => {
+        if state.cancelled {
+            return false;
+        }
+        state.cancelled = true;
+        state.closed = true;
+        state.frames = [];
+        state.bytes = 0;
+        return true;
+    });
+}
+export fn SseConnection.closed(self: &Self): bool => read(self._state, state => state.closed);
+export fn SseConnection.cancelled(self: &Self): bool => read(self._state, state => state.cancelled);
+export fn SseConnection.queuedFrames(self: &Self): int => read(self._state, state => state.frames.length);
+export fn SseConnection.queuedBytes(self: &Self): int => read(self._state, state => state.bytes);
+fn _serverNext(state: Shared<_ConnectionState>): Result<ServerStreamChunk, string> {
+    return match write(state, value => _pullFrom(value)) {
+        Ok(chunk) => Ok(new ServerStreamChunk { body: clone(chunk.body), final: chunk.final }),
+        Err(_) => Err("SSE stream has no queued event")
+    };
+}
+fn _pullFrom(state: &mut _ConnectionState): Result<SseChunk, SseError> {
+    if state.cancelled {
+        state.frames = [];
+        state.bytes = 0;
+        return Ok(new SseChunk { body: [], final: true });
+    }
+    if state.frames.length > 0 {
+        const frame = clone(state.frames[0]);
+        state.frames.splice(0, 1);
+        state.bytes -= frame.length;
+        return Ok(new SseChunk { body: frame, final: false });
+    }
+    if state.closed {
+        return Ok(new SseChunk { body: [], final: true });
+    }
+    return Err(_error(SseErrorKind.WouldBlock, "sse.queue.empty", "no SSE frame is queued"));
+}
+fn _tcpNext(state: Shared<_ConnectionState>): Result<HttpResponseChunk, string> {
+    return match write(state, value => _pullFrom(value)) {
+        Ok(chunk) => Ok(new HttpResponseChunk { body: clone(chunk.body), final: chunk.final }),
+        Err(_) => Err("SSE stream has no queued event")
+    };
+}
+/// Router stream response for `Router.addStream`/`Router.dispatchStream`.
+export fn SseConnection.serverResponse(self: &Self, status: int): ServerStreamResponse {
+    const state = clone(self._state);
+    return new ServerStreamResponse {
+        status: status,
+        headers: [
+            new HttpResponseHeader { name: "Content-Type", value: "text/event-stream" },
+            new HttpResponseHeader { name: "Cache-Control", value: "no-cache, no-store" },
+            new HttpResponseHeader { name: "X-Accel-Buffering", value: "no" }
+        ],
+        next: (): Result<ServerStreamChunk, string> => _serverNext(clone(state))
+    };
+}
+/// Plain TCP stream response for `TcpListener.serveOneStreamWith`.
+export fn SseConnection.httpResponse(self: &Self, status: int): HttpStreamResponse {
+    const state = clone(self._state);
+    return new HttpStreamResponse {
+        status: status,
+        headers: [
+            new HttpResponseHeader { name: "Content-Type", value: "text/event-stream" },
+            new HttpResponseHeader { name: "Cache-Control", value: "no-cache, no-store" },
+            new HttpResponseHeader { name: "X-Accel-Buffering", value: "no" }
+        ],
+        next: (): Result<HttpResponseChunk, string> => _tcpNext(clone(state))
+    };
+}
+/// Registers a GET stream route on a Router.
+struct _RouteHandler {
+    invoke: fn(&HttpRequest): Result<SseConnection, string>;
+}
+export fn mount(router: Router, path: &string, handler: fn(&HttpRequest): Result<SseConnection, string>): Result<Router, string> {
+    const box = new _RouteHandler { invoke: handler };
+    const route = (request: &HttpRequest): Result<ServerStreamResponse, string> => {
+        return match box.invoke(request) {
+            Ok(connection) => Ok(connection.serverResponse(200)),
+            Err(message) => Err(message)
+        };
+    };
+    let owned = router;
+    owned.addStream("GET", path, route)?;
+    return Ok(owned);
+}
+
+/// Client/parser state. Feed arbitrary chunks; a blank line dispatches.
+struct _ParserState {
+    limits: SseLimits;
+    buffer: u8[];
+    data: string[];
+    event: string | null;
+    id: string | null;
+    retry: int | null;
+    comment: string | null;
+    lastId: string;
+    dataBytes: int;
+    commentBytes: int;
+    events: SseEvent[];
+}
+export struct SseParser {
+    private _state: Shared<_ParserState>;
+}
+export fn SseParser.make(limits: &SseLimits): Result<Self, SseError> {
+    match _validateLimits(limits) {
+        Ok(_) => {}, Err(error) => {
+            return Err(error);
+        }
+    }
+    return Ok(new Self {
+        _state: share(new _ParserState {
+            limits: clone(limits), buffer: [], data: [], event: null,
+            id: null, retry: null, comment: null, lastId: "", dataBytes: 0,
+            commentBytes: 0, events: []
+        })
+    });
+}
+fn _findByte(bytes: &u8[], value: u8): int {
+    let index = 0;
+    while index < bytes.length {
+        if bytes[index] == value {
+            return index;
+        }
+        index += 1;
+    }
+    return - 1;
+}
+fn _trimCr(line: &u8[]): u8[] {
+    if line.length > 0 && line[line.length - 1] == u8(13) {
+        return line.slice(0, line.length - 1);
+    }
+    return clone(line);
+}
+fn _dispatch(parser: &mut _ParserState) -> Result<null, SseError> {
+    const hasData = parser.data.length > 0;
+    const hasFields = parser.event != null || parser.id != null || parser.retry != null || parser.comment != null;
+    if !hasData && !hasFields {
+        return Ok(null);
+    }
+    let data = "";
+    let index = 0;
+    while index < parser.data.length {
+        if index > 0 {
+            data = data + "\n";
+        }
+        data = data + parser.data[index];
+        index += 1;
+    }
+    let comment: string | null = null;
+    match &parser.comment {
+        value: string => {
+            comment = clone(value);
+        }, null => {}
+    }
+    let id: string | null = null;
+    match &parser.id {
+        value: string => {
+            parser.lastId = clone(value);
+            id = clone(value);
+        }, null => {}
+    }
+    let eventName: string | null = null;
+    match &parser.event {
+        value: string => {
+            eventName = clone(value);
+        }, null => {}
+    }
+    const retryValue = parser.retry;
+    parser.events.push(new SseEvent {
+        data: data, event: eventName, id: id,
+        retry: retryValue, comment: comment
+    });
+    parser.data = [];
+    parser.event = null;
+    parser.id = null;
+    parser.retry = null;
+    parser.comment = null;
+    parser.dataBytes = 0;
+    parser.commentBytes = 0;
+    return Ok(null);
+}
+fn _line(parser: &mut _ParserState, lineBytes: &u8[]) -> Result<null, SseError> {
+    const line = match fromUtf8(lineBytes) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(_error(SseErrorKind.Malformed, "sse.line.utf8", "SSE line is not valid UTF-8"));
+        }
+    };
+    if line.length == 0 {
+        return _dispatch(parser);
+    }
+    if _unit(&line, 0) == 58 {
+        let comment = slice(&line, 1, line.length);
+        if startsWith(&comment, " ") {
+            comment = slice(&comment, 1, comment.length);
+        }
+        _validField(&comment, parser.limits.maxCommentBytes, SseErrorKind.InvalidComment, "sse.comment")?;
+        if parser.commentBytes > parser.limits.maxCommentBytes - comment.length {
+            return Err(_error(SseErrorKind.LimitExceeded, "sse.comment.bytes", "event comments exceed their byte bound"));
+        }
+        parser.commentBytes += comment.length;
+        if parser.comment == null {
+            parser.comment = comment;
+        } else {
+            const previous = match &parser.comment {
+                value: string => value,
+                null => ""
+            };
+            parser.comment = previous + "\n" + comment;
+        }
+        return Ok(null);
+    }
+    const colon = line.indexOf(":");
+    let field = line;
+    let value = "";
+    if colon >= 0 {
+        field = slice(&line, 0, colon);
+        value = slice(&line, colon + 1, line.length);
+        if startsWith(&value, " ") {
+            value = slice(&value, 1, value.length);
+        }
+    }
+    if field == "data" {
+        _validData(&value, parser.limits.maxDataBytes)?;
+        if parser.data.length >= 1024 {
+            return Err(_error(SseErrorKind.LimitExceeded, "sse.data.lines", "event has too many data lines"));
+        }
+        if parser.dataBytes > parser.limits.maxDataBytes - value.length {
+            return Err(_error(SseErrorKind.LimitExceeded, "sse.data.bytes", "event data exceeds its byte bound"));
+        }
+        parser.dataBytes += value.length;
+        parser.data.push(value);
+    } else if field == "event" {
+        _validField(&value, parser.limits.maxEventNameUnits, SseErrorKind.InvalidEvent, "sse.event")?;
+        parser.event = value;
+    } else if field == "id" {
+        _validField(&value, parser.limits.maxIdUnits, SseErrorKind.InvalidId, "sse.id")?;
+        parser.id = value;
+    } else if field == "retry" {
+        if value.length == 0 || value.length > 10 {
+            return Err(_error(SseErrorKind.InvalidRetry, "sse.retry.value", "retry is not a bounded decimal"));
+        }
+        let parsed = 0;
+        let index = 0;
+        while index < value.length {
+            const unit = _unit(&value, index);
+            if unit < 48 || unit > 57 {
+                return Err(_error(SseErrorKind.InvalidRetry, "sse.retry.value", "retry is not a decimal integer"));
+            }
+            parsed = parsed * 10 + (unit - 48);
+            index += 1;
+        }
+        if parsed > parser.limits.maxRetryMillis {
+            return Err(_error(SseErrorKind.InvalidRetry, "sse.retry.value", "retry exceeds its bound"));
+        }
+        parser.retry = parsed;
+    }
+    return Ok(null);
+}
+fn _feed(parser: &mut _ParserState, bytes: &u8[]): Result<SseEvent[], SseError> {
+    if bytes.length == 0 {
+        return Ok([]);
+    }
+    if bytes.length > parser.limits.maxLineBytes || parser.buffer.length > parser.limits.maxLineBytes - bytes.length {
+        return Err(_error(SseErrorKind.LimitExceeded, "sse.parser.buffer", "parser line buffer exceeds its bound"));
+    }
+    parser.buffer.pushAll(bytes);
+    parser.events = [];
+    while true {
+        const newline = _findByte(&parser.buffer, u8(10));
+        if newline < 0 {
+            if parser.buffer.length > parser.limits.maxLineBytes {
+                return Err(_error(SseErrorKind.LimitExceeded, "sse.parser.line", "SSE line exceeds its byte bound"));
+            }
+            break;
+        }
+        const raw = parser.buffer.slice(0, newline);
+        parser.buffer = parser.buffer.slice(newline + 1, parser.buffer.length);
+        const line = _trimCr(&raw);
+        if line.length > parser.limits.maxLineBytes {
+            return Err(_error(SseErrorKind.LimitExceeded, "sse.parser.line", "SSE line exceeds its byte bound"));
+        }
+        _line(parser, &line)?;
+    }
+    const result = clone(parser.events);
+    parser.events = [];
+    return Ok(result);
+}
+/// Feeds one chunk and returns events completed by it.
+export fn SseParser.feed(self: &Self, bytes: &u8[]): Result<SseEvent[], SseError> {
+    return write(self._state, state => _feed(state, bytes));
+}
+/// Rejects an incomplete trailing line or undispatched event.
+export fn SseParser.finish(self: &Self): Result<SseEvent[], SseError> {
+    return write(self._state, state => {
+        if state.buffer.length > 0 || state.data.length > 0 || state.event != null || state.id != null
+            || state.retry != null || state.comment != null {
+            return Err(_error(SseErrorKind.Malformed, "sse.parser.incomplete", "SSE input ended inside a line or event"));
+        }
+        return Ok([]);
+    });
+}
+/// Last event id seen by the parser.
+export fn SseParser.lastEventId(self: &Self): string => read(self._state, state => clone(state.lastId));

@@ -1,0 +1,361 @@
+// OpenTelemetry client spans for std/net/libcurl.
+//
+// `CurlClient.perform` is the single synchronous call boundary in the libcurl
+// wrapper, so this adapter can wrap it without changing transport, provider or
+// error behavior. The wrapper clones the request, injects W3C `traceparent`
+// (and optionally `tracestate`/`baggage`) only when the caller has not supplied
+// those headers, measures the call and ends a Client span on both Ok and Err.
+//
+// The current request trace is read from `std/observability/propagation`. A
+// client call outside a request starts a new root trace using the sampler in
+// the supplied `OtelHttp`. No global client registry exists: the caller owns
+// one OtelClient value and passes the CurlClient explicitly.
+//
+// Spans never include the query string, user information or request body.
+// `url.path` is bounded and `error.type` names only the stable CurlError kind.
+// The adapter compiles only where libcurl is a supported vendor (macOS, Linux,
+// Windows); other targets keep the seam in `std/app_otel` and do not import the
+// vendor module.
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+import {
+    CURL_MAX_REQUEST_HEADERS, CurlClient, CurlError, CurlErrorKind, CurlHeader, CurlMethod,
+    CurlRequest, CurlResponse, curlMethodName
+}
+from "std/net/libcurl";
+import {
+    OtelHttp, OtelHttpError, OtelHttpErrorKind, OtelHttpConfig, SpanScope
+}
+from "std/app_otel";
+import {
+    BAGGAGE_HEADER, BaggageEntry, TRACEPARENT_HEADER, TRACESTATE_HEADER, TraceContext,
+    formatTraceParent
+}
+from "std/observability/propagation";
+import {
+    OtelAttribute, OtelSpanKind, OtelStatusCode
+}
+from "std/observability/otel";
+import {
+    isWellFormed, toLowerCase, toString, utf8
+}
+from "std/text";
+import {
+    clone, read, share
+}
+from "std/memory";
+export struct OtelClientConfig {
+    injectTraceparent: bool = true;
+    injectTracestate: bool = true;
+    propagateBaggage: bool = false;
+    maxUrlPathBytes: int = 2048;
+    maxHeaderCount: int = CURL_MAX_REQUEST_HEADERS;
+}
+fn _bytes(text: &string): int {
+    if !isWellFormed(text) {
+        return - 1;
+    }
+    return match utf8(text) {
+        Ok(value) => value.length,
+        Err(_) => - 1
+    };
+}
+fn _bounded(text: &string, maximum: int): string {
+    if text.length <= maximum {
+        return clone(text);
+    }
+    return text.slice(0, maximum);
+}
+fn _validConfig(config: &OtelClientConfig): bool {
+    if config.maxUrlPathBytes < 1 || config.maxUrlPathBytes > 8192 {
+        return false;
+    }
+    return config.maxHeaderCount >= 1 && config.maxHeaderCount <= CURL_MAX_REQUEST_HEADERS;
+}
+fn _kind(error: &CurlError): string {
+    return match error.kind {
+        CurlErrorKind.ProviderUnavailable => "curl.provider_unavailable",
+        CurlErrorKind.VersionUnsupported => "curl.version_unsupported",
+        CurlErrorKind.GlobalInitFailed => "curl.global_init_failed",
+        CurlErrorKind.GlobalInUse => "curl.global_in_use",
+        CurlErrorKind.ResourceClosed => "curl.resource_closed",
+        CurlErrorKind.ResourceBusy => "curl.resource_busy",
+        CurlErrorKind.InvalidRequest => "curl.invalid_request",
+        CurlErrorKind.InvalidUrl => "curl.invalid_url",
+        CurlErrorKind.CredentialsRejected => "curl.credentials_rejected",
+        CurlErrorKind.InvalidMethod => "curl.invalid_method",
+        CurlErrorKind.InvalidHeader => "curl.invalid_header",
+        CurlErrorKind.InvalidProxy => "curl.invalid_proxy",
+        CurlErrorKind.LimitExceeded => "curl.limit_exceeded",
+        CurlErrorKind.Timeout => "curl.timeout",
+        CurlErrorKind.RedirectLimit => "curl.redirect_limit",
+        CurlErrorKind.TlsVerification => "curl.tls_verification",
+        CurlErrorKind.TlsFailure => "curl.tls_failure",
+        CurlErrorKind.ProxyFailure => "curl.proxy_failure",
+        CurlErrorKind.DnsFailure => "curl.dns_failure",
+        CurlErrorKind.ConnectFailure => "curl.connect_failure",
+        CurlErrorKind.NetworkFailure => "curl.network_failure",
+        CurlErrorKind.ProtocolFailure => "curl.protocol_failure",
+        CurlErrorKind.ResponseTooLarge => "curl.response_too_large",
+        CurlErrorKind.HeaderTooLarge => "curl.header_too_large",
+        CurlErrorKind.UploadTooLarge => "curl.upload_too_large",
+        CurlErrorKind.MalformedResponse => "curl.malformed_response",
+        CurlErrorKind.NativeFailure => "curl.native_failure"
+    };
+}
+struct _Target {
+    host: string;
+    port: int;
+    path: string;
+}
+fn _target(url: &string, maximumPath: int): _Target {
+    let schemeEnd = url.indexOf("://");
+    if schemeEnd < 0 {
+        return new _Target {
+            host: "", port: 0, path: "/"
+        };
+    }
+    const start = schemeEnd + 3;
+    let end = start;
+    while end < url.length {
+        const unit = match url.codeUnitAt(end) {
+            Ok(value) => value,
+            Err(_) => {
+                return new _Target {
+                    host: "", port: 0, path: "/"
+                };
+            }
+        };
+        if unit == 47 || unit == 63 || unit == 35 {
+            break;
+        }
+        end += 1;
+    }
+    let authority = url.slice(start, end);
+    const at = authority.lastIndexOf("@");
+    if at >= 0 {
+        authority = authority.slice(at + 1, authority.length);
+    }
+    let host = authority;
+    let port = 0;
+    if authority.length > 0 && authority.slice(0, 1) == "[" {
+        const closing = authority.indexOf("]");
+        if closing > 0 {
+            host = authority.slice(1, closing);
+            if closing + 1 < authority.length && authority.slice(closing + 1, closing + 2) == ":" {
+                port = _port(authority.slice(closing + 2, authority.length));
+            }
+        }
+    } else {
+        const colon = authority.lastIndexOf(":");
+        if colon > 0 {
+            host = authority.slice(0, colon);
+            port = _port(authority.slice(colon + 1, authority.length));
+        }
+    }
+    let rawPath = "/";
+    if end < url.length {
+        let pathEnd = end;
+        while pathEnd < url.length {
+            const unit = match url.codeUnitAt(pathEnd) {
+                Ok(value) => value,
+                Err(_) => 63
+            };
+            if unit == 63 || unit == 35 {
+                break;
+            }
+            pathEnd += 1;
+        }
+        rawPath = url.slice(end, pathEnd);
+        if rawPath.length == 0 {
+            rawPath = "/";
+        }
+    }
+    if _bytes(&host) < 1 || _bytes(&host) > 255 {
+        host = "";
+    }
+    return new _Target {
+        host: host, port: port, path: _bounded(&rawPath, maximumPath)
+    };
+}
+fn _port(text: &string): int {
+    if text.length < 1 || text.length > 5 {
+        return 0;
+    }
+    let value = 0;
+    let index = 0;
+    while index < text.length {
+        const unit = match text.codeUnitAt(index) {
+            Ok(value) => value,
+            Err(_) => {
+                return 0;
+            }
+        };
+        if unit < 48 || unit > 57 {
+            return 0;
+        }
+        value = value * 10 + unit - 48;
+        index += 1;
+    }
+    if value < 1 || value > 65535 {
+        return 0;
+    }
+    return value;
+}
+struct _OtelClientState {
+    otel: OtelHttp;
+    config: OtelClientConfig;
+}
+export struct OtelClient {
+    private _state: Shared<_OtelClientState>;
+}
+export fn OtelClient.make(otel: OtelHttp, config: OtelClientConfig): Result<Self, OtelHttpError> {
+    if !_validConfig(&config) {
+        return Err(new OtelHttpError {
+            kind: OtelHttpErrorKind.InvalidConfig, rule: "otel.client.config", message: "client instrumentation configuration is outside the supported range"
+        });
+    }
+    return Ok(new OtelClient {
+        _state: share(new _OtelClientState {
+            otel: otel, config: config
+        })
+    });
+}
+fn _safeHeaderValue(value: &string): bool {
+    const size = _bytes(value);
+    if size < 0 || size > 8192 {
+        return false;
+    }
+    let index = 0;
+    while index < value.length {
+        const unit = match value.codeUnitAt(index) {
+            Ok(found) => found,
+            Err(_) => {
+                return false;
+            }
+        };
+        if (unit < 32 && unit != 9) || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _hasHeader(headers: &CurlHeader[], name: &string): bool {
+    const wanted = toLowerCase(name);
+    let index = 0;
+    while index < headers.length {
+        if toLowerCase(&headers[index].name) == wanted {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _baggageText(entries: &BaggageEntry[]): string {
+    let output = "";
+    let index = 0;
+    while index < entries.length {
+        if index > 0 {
+            output += ",";
+        }
+        output += entries[index].key;
+        output += "=";
+        output += entries[index].value;
+        index += 1;
+    }
+    return output;
+}
+fn _withHeaders(request: &CurlRequest, trace: &TraceContext, config: &OtelClientConfig): CurlRequest {
+    let headers = clone(request.headers);
+    if headers.length < config.maxHeaderCount {
+        if config.injectTraceparent && !_hasHeader(&headers, TRACEPARENT_HEADER) {
+            match formatTraceParent(&trace.traceId, &trace.spanId, trace.traceFlags) {
+                Ok(value) => {
+                    headers.push(new CurlHeader {
+                        name: TRACEPARENT_HEADER, value: value
+                    });
+                }, Err(_) => {}
+            }
+        }
+        if config.injectTracestate && trace.tracestate.length > 0 && _safeHeaderValue(&trace.tracestate) && !_hasHeader(&headers, TRACESTATE_HEADER) && headers.length < config.maxHeaderCount {
+            headers.push(new CurlHeader {
+                name: TRACESTATE_HEADER, value: trace.tracestate
+            });
+        }
+        if config.propagateBaggage && trace.baggage.length > 0 && !_hasHeader(&headers, BAGGAGE_HEADER) && headers.length < config.maxHeaderCount {
+            const baggage = _baggageText(&trace.baggage);
+            if _safeHeaderValue(&baggage) {
+                headers.push(new CurlHeader {
+                    name: BAGGAGE_HEADER, value: baggage
+                });
+            }
+        }
+    }
+    return new CurlRequest {
+        method: request.method, url: clone(request.url), headers: headers,
+        body: clone(request.body), connectTimeoutMillis: request.connectTimeoutMillis,
+        timeoutMillis: request.timeoutMillis, redirect: request.redirect,
+        maxRedirects: request.maxRedirects, proxy: clone(request.proxy),
+        noProxy: clone(request.noProxy), tls: request.tls, limits: clone(request.limits)
+    };
+}
+// Returns a copy of the request with the propagation headers for `trace`
+// added when they are absent and the header budget permits. Useful for
+// transports other than CurlClient; `perform` uses the same seam.
+export fn OtelClient.inject(self: &Self, request: &CurlRequest, trace: &TraceContext): CurlRequest {
+    const config = read(self._state, value => clone(value.config));
+    return _withHeaders(request, trace, &config);
+}
+// Wraps one CurlClient.perform call. The returned Result and CurlResponse are
+// exactly the transport result; only the cloned request headers differ.
+export fn OtelClient.perform(self: &Self, client: &CurlClient, request: &CurlRequest): Result<CurlResponse, CurlError> {
+    const state = read(self._state, value => new _OtelClientView {
+        otel: clone(value.otel), config: clone(value.config)
+    });
+    const target = _target(&request.url, state.config.maxUrlPathBytes);
+    const method = curlMethodName(request.method);
+    const combinedName = method + " " + target.host;
+    const maxName = state.otel.config().maxSpanNameBytes;
+    const spanName = _bounded(&combinedName, maxName);
+    let attributes: OtelAttribute[] = [OtelAttribute.string("http.request.method", method)];
+    if target.host.length > 0 {
+        attributes.push(OtelAttribute.string("server.address", target.host));
+    }
+    if target.port > 0 {
+        attributes.push(OtelAttribute.integer("server.port", i64(target.port)));
+    }
+    attributes.push(OtelAttribute.string("url.path", target.path));
+    let scope: SpanScope | null = null;
+    match state.otel.startSpan(&spanName, OtelSpanKind.Client, attributes) {
+        Ok(value) => {
+            scope = value;
+        }, Err(_) => {}
+    }
+    let outgoing = clone(request);
+    match &scope {
+        value: SpanScope => {
+            const trace = value.context();
+            outgoing = _withHeaders(request, &trace, &state.config);
+        }, null => {}
+    }
+    const result = client.perform(&outgoing);
+    match &scope {
+        value: SpanScope => {
+            match &result {
+                Ok(response) => {
+                    const ignoredStatus = value.setAttribute(OtelAttribute.integer("http.response.status_code", i64(response.status)));
+                    const ignored = value.endWith(OtelStatusCode.Unset, "");
+                }, Err(error) => {
+                    const errorType = _kind(&error);
+                    const ignored = value.endWith(OtelStatusCode.Error, &errorType);
+                }
+            }
+        }, null => {}
+    }
+    return result;
+}
+struct _OtelClientView {
+    otel: OtelHttp;
+    config: OtelClientConfig;
+}
+}

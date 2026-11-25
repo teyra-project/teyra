@@ -1,0 +1,378 @@
+// Bounded Prometheus text exposition (version 0.0.4) for the metrics registry.
+//
+// The adapter is a renderer, not a server: it performs no I/O, owns no timer
+// and never mutates the registry. `render` takes an immutable snapshot, so a
+// concurrent producer cannot interleave a partial series into the output.
+//
+// Metric and label names are normalized deterministically (`.` and `-` become
+// `_`), and a normalized collision is rejected instead of silently merging two
+// series. Label values escape backslash, quote and newline; other control
+// characters are rejected. Output is bounded by byte count, distinct series and
+// label value size, and every bound fails closed with a stable
+// `observability.prometheus.*` rule. Error messages never include a metric
+// name or a label value.
+import {
+    TextBuilder, isWellFormed, toString, utf8
+}
+from "std/text";
+import {
+    CounterSnapshot, GaugeSnapshot, HistogramSnapshot, MetricLabel, MetricValue, Metrics, MetricsSnapshot
+}
+from "std/observability/metrics";
+import {
+    Map
+}
+from "std/maps";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+export const PROMETHEUS_CONTENT_TYPE: string = "text/plain; version=0.0.4; charset=utf-8";
+export enum PrometheusErrorKind {
+    InvalidConfig, InvalidName, InvalidLabel, DuplicateName, LimitExceeded
+}
+export struct PrometheusError {
+    kind: PrometheusErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: PrometheusErrorKind, rule: &string, message: &string): PrometheusError => new PrometheusError {
+    kind: kind, rule: rule, message: message
+};
+export struct PrometheusConfig {
+    maxBytes: int = 1048576;
+    maxSeries: int = 4096;
+    maxLabelValueBytes: int = 1024;
+    namespace: string = "";
+}
+export fn defaultPrometheusConfig(): PrometheusConfig => new PrometheusConfig {};
+fn _bytes(text: &string): int {
+    if !isWellFormed(text) {
+        return - 1;
+    }
+    return match utf8(text) {
+        Ok(value) => {
+            return value.length;
+        }, Err(_) => {
+            return - 1;
+        }
+    };
+}
+fn _validConfig(config: &PrometheusConfig): bool {
+    if config.maxBytes < 0 || config.maxBytes > 16777216 {
+        return false;
+    }
+    if config.maxSeries < 1 || config.maxSeries > 65536 {
+        return false;
+    }
+    if config.maxLabelValueBytes < 0 || config.maxLabelValueBytes > 1048576 {
+        return false;
+    }
+    return config.namespace.length <= 128;
+}
+fn _isNameStart(unit: int, colon: bool): bool {
+    return (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122) || unit == 95 || (colon && unit == 58);
+}
+fn _isNameUnit(unit: int, colon: bool): bool {
+    return _isNameStart(unit, colon) || (unit >= 48 && unit <= 57);
+}
+fn _unit(text: &string, at: int): int {
+    return match text.codeUnitAt(at) {
+        Ok(value) => value,
+        Err(_) => - 1
+    };
+}
+fn _normalizedName(text: &string, colon: bool, what: &string, rule: &string): Result<string, PrometheusError> {
+    const bytes = _bytes(text);
+    if bytes < 1 {
+        return Err(_error(PrometheusErrorKind.InvalidName, rule, what + " is empty or is not well-formed text"));
+    }
+    let output = "";
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if _isNameUnit(unit, colon) {
+            output += _oneUnit(unit);
+        } else if unit == 46 || unit == 45 || unit == 47 {
+            output += "_";
+        } else {
+            return Err(_error(PrometheusErrorKind.InvalidName, rule, what + " contains an unsupported character"));
+        }
+        index += 1;
+    }
+    if !_isNameStart(_unit(&output, 0), colon) {
+        output = "_" + output;
+    }
+    return Ok(output);
+}
+fn _oneUnit(unit: int): string {
+    const table = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_:";
+    if unit >= 48 && unit <= 57 {
+        return table.slice(unit - 48, unit - 47);
+    }
+    if unit >= 65 && unit <= 90 {
+        return table.slice(10 + unit - 65, 11 + unit - 65);
+    }
+    if unit >= 97 && unit <= 122 {
+        return table.slice(36 + unit - 97, 37 + unit - 97);
+    }
+    if unit == 95 {
+        return "_";
+    }
+    if unit == 58 {
+        return ":";
+    }
+    return "";
+}
+fn _escapedLabel(text: &string, maximum: int): Result<string, PrometheusError> {
+    const size = _bytes(text);
+    if size < 0 {
+        return Err(_error(PrometheusErrorKind.InvalidLabel, "observability.prometheus.label.encoding", "label value must be well-formed UTF-16"));
+    }
+    let output = "";
+    let escapedBytes = 0;
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit == 10 {
+            output += "\\n";
+            escapedBytes += 2;
+        } else if unit < 32 || unit == 127 {
+            return Err(_error(PrometheusErrorKind.InvalidLabel, "observability.prometheus.label.control", "label value contains a control character"));
+        } else if unit == 92 {
+            output += "\\\\";
+            escapedBytes += 2;
+        } else if unit == 34 {
+            output += "\\\"";
+            escapedBytes += 2;
+        } else {
+            const character = text.slice(index, index + 1);
+            output += character;
+            const count = _bytes(&character);
+            if count < 0 {
+                return Err(_error(PrometheusErrorKind.InvalidLabel, "observability.prometheus.label.encoding", "label value must be well-formed UTF-16"));
+            }
+            escapedBytes += count;
+        }
+        index += 1;
+    }
+    if escapedBytes > maximum {
+        return Err(_error(PrometheusErrorKind.LimitExceeded, "observability.prometheus.label.bytes", "label value exceeds its escaped byte limit"));
+    }
+    return Ok(output);
+}
+fn _labelText(labels: &MetricLabel[], maximum: int): Result<string, PrometheusError> {
+    if labels.length == 0 {
+        return Ok("");
+    }
+    let output = "{";
+    let keys: string[] = [];
+    let index = 0;
+    while index < labels.length {
+        const key = _normalizedName(&labels[index].key, false, "label name", "observability.prometheus.label.name")?;
+        let other = 0;
+        while other < keys.length {
+            if keys[other] == key {
+                return Err(_error(PrometheusErrorKind.DuplicateName, "observability.prometheus.label.collision", "normalized label names collide"));
+            }
+            other += 1;
+        }
+        keys.push(clone(key));
+        output += key;
+        output += "=\"";
+        output += _labelValue(&labels[index], maximum)?;
+        output += "\"";
+        if index + 1 < labels.length {
+            output += ",";
+        }
+        index += 1;
+    }
+    output += "}";
+    return Ok(output);
+}
+fn _labelValue(label: &MetricLabel, maximum: int): Result<string, PrometheusError> {
+    return match &label.value {
+        MetricValue.Text(text) => _escapedLabel(text, maximum),
+        MetricValue.Bool(flag) => Ok(match flag {
+            true => "true",
+            false => "false"
+        }),
+        MetricValue.Integer(number) => Ok(toString(number)),
+        MetricValue.Unsigned(number) => Ok(toString(number)),
+        MetricValue.Float(number) => Ok(toString(number))
+    };
+}
+struct _Writer {
+    out: TextBuilder;
+    bytes: int;
+    maxBytes: int;
+}
+fn _write(writer: &Shared<_Writer>, text: &string): Result<null, PrometheusError> {
+    const size = _bytes(text);
+    if size < 0 {
+        return Err(_error(PrometheusErrorKind.InvalidName, "observability.prometheus.render.encoding", "rendered text is not well-formed"));
+    }
+    const failure = write(writer, (value: &mut _Writer): PrometheusError | null => {
+        if value.bytes > value.maxBytes - size {
+            return _error(PrometheusErrorKind.LimitExceeded, "observability.prometheus.bytes", "Prometheus output exceeds its byte limit");
+        }
+        value.out.append(text);
+        value.bytes += size;
+        return null;
+    });
+    return match failure {
+        error: PrometheusError => Err(error),
+        null => Ok(null)
+    };
+}
+fn _metricName(namespace: &string, name: &string, colon: bool): Result<string, PrometheusError> {
+    const normalized = _normalizedName(name, colon, "metric name", "observability.prometheus.name")?;
+    if namespace.length == 0 {
+        return Ok(normalized);
+    }
+    const prefix = _normalizedName(namespace, false, "namespace", "observability.prometheus.namespace")?;
+    return Ok(prefix + "_" + normalized);
+}
+fn _number(value: float): string => toString(value);
+fn _counter(writer: &Shared<_Writer>, series: &CounterSnapshot, labels: &string): Result<null, PrometheusError> {
+    _write(writer, &series.name)?;
+    _write(writer, labels)?;
+    _write(writer, " ")?;
+    _write(writer, toString(series.value))?;
+    return _write(writer, "\n");
+}
+fn _gauge(writer: &Shared<_Writer>, series: &GaugeSnapshot, labels: &string): Result<null, PrometheusError> {
+    _write(writer, &series.name)?;
+    _write(writer, labels)?;
+    _write(writer, " ")?;
+    _write(writer, _number(series.value))?;
+    return _write(writer, "\n");
+}
+fn _histogramLabels(labels: &string, le: &string): string {
+    if labels == "{}" {
+        return "{le=\"" + le + "\"}";
+    }
+    if labels.length == 0 {
+        return "{le=\"" + le + "\"}";
+    }
+    return labels.slice(0, labels.length - 1) + ",le=\"" + le + "\"}";
+}
+fn _histogram(writer: &Shared<_Writer>, series: &HistogramSnapshot, labels: &string): Result<null, PrometheusError> {
+    let index = 0;
+    while index < series.buckets.length {
+        _write(writer, &series.name)?;
+        _write(writer, "_bucket")?;
+        const bucketLabel = _histogramLabels(labels, _number(series.buckets[index]));
+        _write(writer, &bucketLabel)?;
+        _write(writer, " ")?;
+        _write(writer, toString(series.bucketCounts[index]))?;
+        _write(writer, "\n")?;
+        index += 1;
+    }
+    _write(writer, &series.name)?;
+    _write(writer, "_bucket")?;
+    const infinityLabel = _histogramLabels(labels, "+Inf");
+    _write(writer, &infinityLabel)?;
+    _write(writer, " ")?;
+    _write(writer, toString(series.count))?;
+    _write(writer, "\n")?;
+    _write(writer, &series.name)?;
+    _write(writer, "_sum")?;
+    _write(writer, labels)?;
+    _write(writer, " ")?;
+    _write(writer, _number(series.sum))?;
+    _write(writer, "\n")?;
+    _write(writer, &series.name)?;
+    _write(writer, "_count")?;
+    _write(writer, labels)?;
+    _write(writer, " ")?;
+    _write(writer, toString(series.count))?;
+    return _write(writer, "\n");
+}
+export fn render(snapshot: &MetricsSnapshot, config: PrometheusConfig): Result<string, PrometheusError> {
+    if !_validConfig(&config) {
+        return Err(_error(PrometheusErrorKind.InvalidConfig, "observability.prometheus.config", "Prometheus configuration is outside the supported range"));
+    }
+    const writer = share(new _Writer {
+        out: TextBuilder.make(), bytes: 0, maxBytes: config.maxBytes
+    });
+    let seen = Map<string, string>.make();
+    let seriesCount = snapshot.counters.length + snapshot.gauges.length + snapshot.histograms.length;
+    if seriesCount > config.maxSeries {
+        return Err(_error(PrometheusErrorKind.LimitExceeded, "observability.prometheus.series", "metric series count exceeds the Prometheus limit"));
+    }
+    let index = 0;
+    while index < snapshot.counters.length {
+        const series = &snapshot.counters[index];
+        const name = _metricName(&config.namespace, &series.name, true)?;
+        const labels = _labelText(&series.labels, config.maxLabelValueBytes)?;
+        match seen.get(name) {
+            previous: string => {
+                if previous != "counter" {
+                    return Err(_error(PrometheusErrorKind.DuplicateName, "observability.prometheus.name.collision", "normalized metric names collide across metric kinds"));
+                }
+            }, null => {
+                seen.set(clone(name), "counter");
+                _write(writer, "# TYPE ")?;
+                _write(writer, &name)?;
+                _write(writer, " counter\n")?;
+            }
+        }
+        let value = new CounterSnapshot {
+            name: name, labels: clone(series.labels), value: series.value
+        };
+        _counter(&writer, &value, &labels)?;
+        index += 1;
+    }
+    index = 0;
+    while index < snapshot.gauges.length {
+        const series = &snapshot.gauges[index];
+        const name = _metricName(&config.namespace, &series.name, true)?;
+        const labels = _labelText(&series.labels, config.maxLabelValueBytes)?;
+        match seen.get(name) {
+            previous: string => {
+                if previous != "gauge" {
+                    return Err(_error(PrometheusErrorKind.DuplicateName, "observability.prometheus.name.collision", "normalized metric names collide across metric kinds"));
+                }
+            }, null => {
+                seen.set(clone(name), "gauge");
+                _write(writer, "# TYPE ")?;
+                _write(writer, &name)?;
+                _write(writer, " gauge\n")?;
+            }
+        }
+        let value = new GaugeSnapshot {
+            name: name, labels: clone(series.labels), value: series.value
+        };
+        _gauge(&writer, &value, &labels)?;
+        index += 1;
+    }
+    index = 0;
+    while index < snapshot.histograms.length {
+        const series = &snapshot.histograms[index];
+        const name = _metricName(&config.namespace, &series.name, true)?;
+        const labels = _labelText(&series.labels, config.maxLabelValueBytes)?;
+        match seen.get(name) {
+            previous: string => {
+                if previous != "histogram" {
+                    return Err(_error(PrometheusErrorKind.DuplicateName, "observability.prometheus.name.collision", "normalized metric names collide across metric kinds"));
+                }
+            }, null => {
+                seen.set(clone(name), "histogram");
+                _write(writer, "# TYPE ")?;
+                _write(writer, &name)?;
+                _write(writer, " histogram\n")?;
+            }
+        }
+        let value = new HistogramSnapshot {
+            name: name, labels: clone(series.labels), buckets: clone(series.buckets), bucketCounts: clone(series.bucketCounts), count: series.count, sum: series.sum, minimum: clone<float | null>(series.minimum), maximum: clone<float | null>(series.maximum)
+        };
+        _histogram(&writer, &value, &labels)?;
+        index += 1;
+    }
+    return Ok(read(writer, value => value.out.build()));
+}
+export fn renderMetrics(metrics: &Metrics, config: PrometheusConfig): Result<string, PrometheusError> {
+    const snapshot = metrics.snapshot();
+    return render(&snapshot, config);
+}

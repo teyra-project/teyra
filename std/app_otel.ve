@@ -1,0 +1,1225 @@
+// OpenTelemetry HTTP instrumentation for the backend application builder.
+//
+// The integration is a plugin value, not process-wide magic. An application
+// opts in with `App.use(OtelHttp.plugin())`; without it no span is created, no
+// header is read, no metric series is registered and dispatch stays on its
+// original path. The plugin registers one `DispatchInterceptor`, the generic
+// seam owned by `std/app`, so a span surrounds every exit from the pipeline:
+// success, handler error, short-circuit, 404, oversized body and opaque 500.
+//
+// Server spans use W3C trace context. `traceparent`, `tracestate` and `baggage`
+// are extracted through `std/observability/propagation` with per-header and
+// aggregate byte limits. A malformed, duplicate, oversized or all-zero context
+// starts a new trace; an incoming identifier is never repaired. Sampling is
+// parent-based and deterministic: a valid sampled parent keeps its decision, a
+// valid unsampled parent is respected, and an absent/invalid parent uses a
+// deterministic ratio derived from the new trace id. Ids and the clock are
+// injected, so tests and replays reproduce the exact decisions.
+//
+// Metrics live in the existing bounded registry (`std/observability/metrics`):
+// request count, in-flight gauge, duration histogram and 5xx error count. Labels
+// are limited to the HTTP method, the registered route when known and the
+// response status for errors; request paths are never metric labels, so
+// cardinality stays under the route table's bound. A Prometheus handler is
+// exposed as an ordinary app route.
+//
+// The current trace is installed in a lexical `std/context` channel for the
+// duration of the request. `currentTrace()` exposes it to application code and
+// `requestLogFields()` exposes only `trace_id`, `span_id` and `trace_sampled`.
+// Baggage values are never logged, redacted or exported by this module. A
+// 5xx sets `error.type` to the decimal status and span status Error; 2xx/3xx/
+// 4xx remain Unset. Response `traceparent` injection is off by default.
+//
+// Client and DB seams: `startSpan()` and `databaseSpan()` create child spans
+// from the current request trace. The libcurl adapter lives in
+// `std/app_otel_client`; it wraps `CurlClient.perform` without changing
+// `std/net/libcurl`. The DB clients have no single shared call boundary
+// (module-level query functions, pools, async variants and transactions all
+// enter differently), so no driver is auto-wrapped here. Exact remaining work:
+// add one wrapper per driver entry point (Postgres query/queryAsync, MySQL
+// query, SQLite prepare/step, Redis command, Mongo execute command) that calls
+// `OtelHttp.databaseSpan`, records the driver error class and ends the span on
+// every transaction branch. A driver-wide wrapper without that per-call work
+// would miss async cancellation and transaction outcomes.
+import {
+    Context, HttpError, Handler, Plugin, Response
+}
+from "std/app";
+import {
+    DispatchInfo, DispatchInterceptor, DispatchNext
+}
+from "std/app";
+import {
+    HttpRequest
+}
+from "std/http1_request";
+import {
+    HttpResponse, HttpResponseHeader
+}
+from "std/tcp_server";
+import {
+    OtelAttribute, OtelAttributeValue, OtelConfig, OtelError, OtelErrorKind, OtelIds,
+    OtelInstrumentationScope, OtelResource, OtelSpan, OtelSpanKind, OtelSpanStatus, OtelStatusCode,
+    spanIdText, traceIdText, validateConfig as validateOtelConfig, validateSpan
+}
+from "std/observability/otel";
+import {
+    Counter, Gauge, Histogram, MetricLabel, Metrics, MetricsConfig, MetricsSnapshot
+}
+from "std/observability/metrics";
+import {
+    PROMETHEUS_CONTENT_TYPE, PrometheusConfig, PrometheusError, renderMetrics
+}
+from "std/observability/prometheus";
+import {
+    BAGGAGE_HEADER, BaggageEntry, PropagationLimits, TRACEPARENT_HEADER, TRACESTATE_HEADER,
+    TraceContext, TraceParent, TraceStateLimits, current as currentTraceContext, formatTraceParent,
+    isSpanId, isTraceId, parseBaggage, parseTraceParent, parseTraceState, with as withTrace
+}
+from "std/observability/propagation";
+import {
+    LogField
+}
+from "std/observability/log";
+import {
+    decodeHex, encodeHex
+}
+from "std/encoding";
+import {
+    bytes as randomBytes
+}
+from "std/crypto/random";
+import {
+    monotonicNanos
+}
+from "std/time";
+import {
+    isWellFormed, toString, toLowerCase, utf8
+}
+from "std/text";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+export const OTEL_HTTP_METRIC_REQUESTS: string = "http.server.request.count";
+export const OTEL_HTTP_METRIC_ACTIVE: string = "http.server.request.active";
+export const OTEL_HTTP_METRIC_DURATION: string = "http.server.request.duration";
+export const OTEL_HTTP_METRIC_ERRORS: string = "http.server.request.errors";
+export const OTEL_HTTP_SCOPE_NAME: string = "veyra.app_otel";
+export const OTEL_HTTP_SCOPE_VERSION: string = "0.1.0";
+export enum OtelHttpErrorKind {
+    InvalidConfig, InvalidId, IdGeneration, InvalidSpan, LimitExceeded, Metrics
+}
+export struct OtelHttpError {
+    kind: OtelHttpErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: OtelHttpErrorKind, rule: &string, message: &string): OtelHttpError => new OtelHttpError {
+    kind: kind, rule: rule, message: message
+};
+fn _bytes(text: &string): int {
+    if !isWellFormed(text) {
+        return - 1;
+    }
+    return match utf8(text) {
+        Ok(value) => {
+            return value.length;
+        }, Err(_) => {
+            return - 1;
+        }
+    };
+}
+fn _finite(value: float): bool {
+    if value != value {
+        return false;
+    }
+    return value - value == float(0.0);
+}
+fn _bounded(text: &string, maximum: int): string {
+    if maximum < 0 {
+        return "";
+    }
+    if text.length <= maximum {
+        return clone(text);
+    }
+    return text.slice(0, maximum);
+}
+fn _unit(text: &string, at: int): int {
+    return match text.codeUnitAt(at) {
+        Ok(value) => value,
+        Err(_) => - 1
+    };
+}
+fn _hexValue(unit: int): int {
+    if unit >= 48 && unit <= 57 {
+        return unit - 48;
+    }
+    return unit - 87;
+}
+fn _otelFailure(error: &OtelError): OtelHttpError {
+    if error.kind == OtelErrorKind.LimitExceeded {
+        return _error(OtelHttpErrorKind.LimitExceeded, &error.rule, &error.message);
+    }
+    return _error(OtelHttpErrorKind.InvalidSpan, &error.rule, &error.message);
+}
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+export struct OtelHttpConfig {
+    serviceName: string = "veyra-app";
+    serviceVersion: string = "";
+    serviceNamespace: string = "";
+    sampleRatio: float = 1.0;
+    parentBased: bool = true;
+    maxPropagationBytes: int = 16384;
+    maxPathBytes: int = 2048;
+    maxRouteBytes: int = 2048;
+    maxSpanNameBytes: int = 512;
+    maxStatementBytes: int = 1024;
+    injectTraceparent: bool = false;
+    serverAddress: string = "";
+    serverPort: int = 0;
+    recordMetrics: bool = true;
+    maxMetricSeries: int = 2048;
+    durationBuckets: float[] = [1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0];
+    model: OtelConfig = new OtelConfig {};
+}
+fn _validServiceText(text: &string, maximum: int, allowEmpty: bool): bool {
+    const size = _bytes(text);
+    if size < 0 {
+        return false;
+    }
+    if allowEmpty && size == 0 {
+        return true;
+    }
+    return size >= 1 && size <= maximum;
+}
+fn _validBuckets(buckets: &float[]): bool {
+    if buckets.length < 1 || buckets.length > 64 {
+        return false;
+    }
+    let index = 0;
+    while index < buckets.length {
+        if !_finite(buckets[index]) || buckets[index] < float(0.0) {
+            return false;
+        }
+        if index > 0 && buckets[index] <= buckets[index - 1] {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validateConfig(config: &OtelHttpConfig): Result<null, OtelHttpError> {
+    if !_validServiceText(&config.serviceName, 256, false) || !_validServiceText(&config.serviceVersion, 128, true) || !_validServiceText(&config.serviceNamespace, 128, true) {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.service", "service name, version or namespace is outside its byte limit"));
+    }
+    if !_finite(config.sampleRatio) || config.sampleRatio < float(0.0) || config.sampleRatio > float(1.0) {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.sample-ratio", "sample ratio must be finite and between 0 and 1"));
+    }
+    if config.maxPropagationBytes < 55 || config.maxPropagationBytes > 1048576 {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.propagation-bytes", "propagation byte limit is outside the supported range"));
+    }
+    if config.maxPathBytes < 1 || config.maxPathBytes > 8192 || config.maxRouteBytes < 1 || config.maxRouteBytes > 8192 {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.path-bytes", "path and route byte limits are outside the supported range"));
+    }
+    if config.maxSpanNameBytes < 1 || config.maxSpanNameBytes > 4096 || config.maxSpanNameBytes > config.model.maxSpanNameBytes {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.span-name-bytes", "span name byte limit is outside the supported range"));
+    }
+    if config.maxStatementBytes < 0 || config.maxStatementBytes > 65536 || config.maxStatementBytes > config.model.maxAttributeStringBytes {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.statement-bytes", "statement byte limit is outside the supported range"));
+    }
+    if config.maxPathBytes > config.model.maxAttributeStringBytes || config.maxRouteBytes > config.model.maxAttributeStringBytes {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.path-bytes", "path and route byte limits exceed the attribute string bound"));
+    }
+    if _bytes(&config.serverAddress) < 0 || config.serverAddress.length > 255 || config.serverPort < 0 || config.serverPort > 65535 {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.server", "server address or port is outside the supported range"));
+    }
+    if config.maxMetricSeries < 1 || config.maxMetricSeries > 65536 {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.metric-series", "metric series limit is outside the supported range"));
+    }
+    if !_validBuckets(&config.durationBuckets) {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.duration-buckets", "duration buckets must be bounded, finite and strictly increasing"));
+    }
+    return match validateOtelConfig(&config.model) {
+        Ok(_) => Ok(null),
+        Err(error) => Err(_otelFailure(&error))
+    };
+}
+// ---------------------------------------------------------------------------
+// Injected clock, identifiers and exporter
+// ---------------------------------------------------------------------------
+export type OtelSpanExporter = fn(&OtelSpan): void;
+export struct OtelIdsSource {
+    newTraceId: fn(): Result<u8[], string>;
+    newSpanId: fn(): Result<u8[], string>;
+}
+fn _randomId(length: int): Result<u8[], string> {
+    let attempt = 0;
+    while attempt < 4 {
+        match randomBytes(length) {
+            Ok(value) => {
+                let nonzero = false;
+                let index = 0;
+                while index < value.length {
+                    if value[index] != u8(0) {
+                        nonzero = true;
+                    }
+                    index += 1;
+                }
+                if value.length == length && nonzero {
+                    return Ok(value);
+                }
+            }, Err(_) => {}
+        }
+        attempt += 1;
+    }
+    return Err("platform entropy did not produce a non-zero identifier");
+}
+export fn OtelIdsSource.system(): OtelIdsSource {
+    return new OtelIdsSource {
+        newTraceId: () => _randomId(16),
+        newSpanId: () => _randomId(8)
+    };
+}
+export fn OtelIdsSource.fixed(seed: &string): OtelIdsSource {
+    const traceSequence = share(u64(0));
+    const spanSequence = share(u64(0));
+    return new OtelIdsSource {
+        newTraceId: () => {
+            const sequence = write(traceSequence, value => {
+                value += u64(1);
+                return value;
+            });
+            return match OtelIds.traceId(seed, sequence) {
+                Ok(value) => Ok(value),
+                Err(_) => Err("fixed trace id generation failed")
+            };
+        },
+        newSpanId: () => {
+            const sequence = write(spanSequence, value => {
+                value += u64(1);
+                return value;
+            });
+            return match OtelIds.spanId(seed, sequence) {
+                Ok(value) => Ok(value),
+                Err(_) => Err("fixed span id generation failed")
+            };
+        }
+    };
+}
+export struct OtelDeps {
+    nowNanos: fn(): u64;
+    ids: OtelIdsSource;
+    exporter: OtelSpanExporter;
+}
+export fn OtelDeps.system(): OtelDeps {
+    return new OtelDeps {
+        nowNanos: () => monotonicNanos(),
+        ids: OtelIdsSource.system(),
+        exporter: (_span: &OtelSpan): void => {}
+    };
+}
+export fn OtelDeps.fixed(nowNanos: u64, seed: &string): OtelDeps {
+    return new OtelDeps {
+        nowNanos: () => nowNanos,
+        ids: OtelIdsSource.fixed(seed),
+        exporter: (_span: &OtelSpan): void => {}
+    };
+}
+export fn OtelDeps.withExporter(self: &Self, exporter: OtelSpanExporter): Self {
+    return new OtelDeps {
+        nowNanos: clone(self.nowNanos), ids: clone(self.ids), exporter: clone(exporter)
+    };
+}
+struct _MemoryExporterState {
+    spans: OtelSpan[];
+    maxSpans: int;
+    dropped: u64;
+}
+export struct OtelMemoryExporter {
+    private _state: Shared<_MemoryExporterState>;
+}
+export fn OtelMemoryExporter.make(maxSpans: int): Result<Self, OtelHttpError> {
+    if maxSpans < 1 || maxSpans > 1048576 {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.memory-exporter.capacity", "in-memory exporter capacity is outside the supported range"));
+    }
+    return Ok(new OtelMemoryExporter {
+        _state: share(new _MemoryExporterState {
+            spans: [], maxSpans: maxSpans, dropped: u64(0)
+        })
+    });
+}
+export fn OtelMemoryExporter.exporter(self: &Self): OtelSpanExporter {
+    const state = clone(self._state);
+    return (span: &OtelSpan): void => {
+        write(state, value => {
+            if value.spans.length >= value.maxSpans {
+                value.dropped += u64(1);
+                return;
+            }
+            value.spans.push(clone(span));
+        });
+    };
+}
+export fn OtelMemoryExporter.count(self: &Self): int => read(self._state, value => value.spans.length);
+export fn OtelMemoryExporter.dropped(self: &Self): u64 => read(self._state, value => value.dropped);
+export fn OtelMemoryExporter.spans(self: &Self): OtelSpan[] => read(self._state, value => clone(value.spans));
+export fn OtelMemoryExporter.clear(self: &Self): void {
+    write(self._state, value => {
+        value.spans.clear();
+    });
+}
+// ---------------------------------------------------------------------------
+// Sampling
+// ---------------------------------------------------------------------------
+export fn ratioDecision(traceId: &string, ratio: float): bool {
+    if !isTraceId(traceId) || !_finite(ratio) || ratio < float(0.0) {
+        return false;
+    }
+    if ratio <= float(0.0) {
+        return false;
+    }
+    if ratio >= float(1.0) {
+        return true;
+    }
+    let value = u64(0);
+    let index = 0;
+    while index < 8 {
+        value = value * u64(16) + u64(_hexValue(_unit(traceId, index)));
+        index += 1;
+    }
+    return float(value) / float(4294967296.0) < ratio;
+}
+// ---------------------------------------------------------------------------
+// Span scope
+// ---------------------------------------------------------------------------
+struct _OtelCounters {
+    requests: u64;
+    spans: u64;
+    failed: u64;
+}
+struct _SpanScopeState {
+    span: OtelSpan;
+    trace: TraceContext;
+    sampled: bool;
+    closed: bool;
+    exported: bool;
+    config: OtelConfig;
+    exporter: OtelSpanExporter;
+    nowNanos: fn(): u64;
+    counters: Shared<_OtelCounters>;
+    attributeBytes: int;
+}
+export struct SpanScope {
+    private _state: Shared<_SpanScopeState>;
+}
+fn _scopeFromSpan(span: OtelSpan, trace: TraceContext, sampled: bool, config: OtelConfig, exporter: OtelSpanExporter, nowNanos: fn(): u64, counters: Shared<_OtelCounters>): SpanScope {
+    return new SpanScope {
+        _state: share(new _SpanScopeState {
+            span: span, trace: trace, sampled: sampled, closed: false, exported: false,
+            config: config, exporter: clone(exporter), nowNanos: clone(nowNanos), counters: clone(counters), attributeBytes: 0
+        })
+    };
+}
+fn _validAttribute(attribute: &OtelAttribute, config: &OtelConfig): OtelHttpError | null {
+    const keyBytes = _bytes(&attribute.key);
+    if keyBytes < 1 || keyBytes > config.maxAttributeKeyBytes {
+        return _error(OtelHttpErrorKind.LimitExceeded, "otel.span.attribute.key", "span attribute key is empty or exceeds its byte limit");
+    }
+    return match &attribute.value {
+        OtelAttributeValue.String(text) => {
+            const size = _bytes(text);
+            if size < 0 || size > config.maxAttributeStringBytes {
+                return _error(OtelHttpErrorKind.LimitExceeded, "otel.span.attribute.value", "span string attribute exceeds its byte limit");
+            }
+            return null;
+        }, OtelAttributeValue.Bytes(bytes) => {
+            if bytes.length > config.maxAttributeStringBytes {
+                return _error(OtelHttpErrorKind.LimitExceeded, "otel.span.attribute.value", "span byte attribute exceeds its byte limit");
+            }
+            return null;
+        }, OtelAttributeValue.Double(number) => {
+            if !_finite(number) {
+                return _error(OtelHttpErrorKind.InvalidSpan, "otel.span.attribute.nonfinite", "span double attribute must be finite");
+            }
+            return null;
+        }, _ => {
+            return null;
+        }
+    };
+}
+fn _attributeSize(attribute: &OtelAttribute): int {
+    const keyBytes = _bytes(&attribute.key);
+    if keyBytes < 0 {
+        return 0;
+    }
+    return match &attribute.value {
+        OtelAttributeValue.String(text) => keyBytes + _bytes(text),
+        OtelAttributeValue.Bytes(bytes) => keyBytes + bytes.length,
+        _ => keyBytes
+    };
+}
+export fn SpanScope.setAttribute(self: &Self, attribute: OtelAttribute): Result<null, OtelHttpError> {
+    const config = read(self._state, value => clone(value.config));
+    match _validAttribute(&attribute, &config) {
+        error: OtelHttpError => {
+            return Err(error);
+        }, null => {}
+    }
+    const size = _attributeSize(&attribute);
+    const failure = write(self._state, (value: &mut _SpanScopeState): OtelHttpError | null => {
+        if value.closed {
+            return _error(OtelHttpErrorKind.InvalidSpan, "otel.span.closed", "span is already closed");
+        }
+        let index = 0;
+        while index < value.span.attributes.length {
+            if value.span.attributes[index].key == attribute.key {
+                value.attributeBytes -= _attributeSize(&value.span.attributes[index]);
+                if value.attributeBytes + size > value.config.maxAttributeTotalBytes {
+                    value.attributeBytes += _attributeSize(&value.span.attributes[index]);
+                    return _error(OtelHttpErrorKind.LimitExceeded, "otel.span.attribute.total-bytes", "span attributes exceed their total byte limit");
+                }
+                value.span.attributes[index] = clone(attribute);
+                value.attributeBytes += size;
+                return null;
+            }
+            index += 1;
+        }
+        if value.span.attributes.length >= value.config.maxAttributes {
+            return _error(OtelHttpErrorKind.LimitExceeded, "otel.span.attribute.count", "span attribute count exceeds its limit");
+        }
+        if value.attributeBytes > value.config.maxAttributeTotalBytes - size {
+            return _error(OtelHttpErrorKind.LimitExceeded, "otel.span.attribute.total-bytes", "span attributes exceed their total byte limit");
+        }
+        value.span.attributes.push(clone(attribute));
+        value.attributeBytes += size;
+        return null;
+    });
+    return match failure {
+        error: OtelHttpError => Err(error),
+        null => Ok(null)
+    };
+}
+export fn SpanScope.setName(self: &Self, name: &string): Result<null, OtelHttpError> {
+    if _bytes(name) < 1 {
+        return Err(_error(OtelHttpErrorKind.InvalidSpan, "otel.span.name", "span name is empty or not well-formed"));
+    }
+    const failure = write(self._state, (value: &mut _SpanScopeState): OtelHttpError | null => {
+        if value.closed {
+            return _error(OtelHttpErrorKind.InvalidSpan, "otel.span.closed", "span is already closed");
+        }
+        if _bytes(name) > value.config.maxSpanNameBytes {
+            return _error(OtelHttpErrorKind.LimitExceeded, "otel.span.name-bytes", "span name exceeds its byte limit");
+        }
+        value.span.name = clone(name);
+        return null;
+    });
+    return match failure {
+        error: OtelHttpError => Err(error),
+        null => Ok(null)
+    };
+}
+fn _endScope(state: Shared<_SpanScopeState>, endNanos: u64, status: OtelStatusCode, errorType: &string): bool {
+    return write(state, (value: &mut _SpanScopeState): bool => {
+        if value.closed {
+            return false;
+        }
+        value.closed = true;
+        value.span.endNanos = match endNanos < value.span.startNanos {
+            true => value.span.startNanos,
+            false => endNanos
+        };
+        value.span.status = new OtelSpanStatus {
+            code: status
+        };
+        if status == OtelStatusCode.Error && errorType.length > 0 {
+            const attribute = OtelAttribute.string("error.type", clone(errorType));
+            let index = 0;
+            while index < value.span.attributes.length {
+                if value.span.attributes[index].key == "error.type" {
+                    value.span.attributes[index] = clone(attribute);
+                    index = value.span.attributes.length + 1;
+                } else {
+                    index += 1;
+                }
+            }
+            if index == value.span.attributes.length && value.span.attributes.length < value.config.maxAttributes {
+                value.span.attributes.push(attribute);
+            }
+        }
+        if !value.sampled {
+            return true;
+        }
+        match validateSpan(&value.span, &value.config) {
+            Ok(_) => {}, Err(_) => {
+                write(value.counters, counters => {
+                    counters.failed += u64(1);
+                });
+                return false;
+            }
+        }
+        value.exporter(&value.span);
+        value.exported = true;
+        write(value.counters, counters => {
+            counters.spans += u64(1);
+        });
+        return true;
+    });
+}
+export fn SpanScope.end(self: &Self): bool {
+    const now = read(self._state, value => value.nowNanos());
+    return _endScope(clone(self._state), now, OtelStatusCode.Unset, "");
+}
+export fn SpanScope.endWith(self: &Self, status: OtelStatusCode, errorType: &string): bool {
+    const now = read(self._state, value => value.nowNanos());
+    return _endScope(clone(self._state), now, status, errorType);
+}
+export fn SpanScope.endAt(self: &Self, endNanos: u64, status: OtelStatusCode, errorType: &string): bool => _endScope(clone(self._state), endNanos, status, errorType);
+export fn SpanScope.traceId(self: &Self): string => read(self._state, value => clone(value.trace.traceId));
+export fn SpanScope.spanId(self: &Self): string => read(self._state, value => clone(value.trace.spanId));
+export fn SpanScope.sampled(self: &Self): bool => read(self._state, value => value.sampled);
+export fn SpanScope.closed(self: &Self): bool => read(self._state, value => value.closed);
+export fn SpanScope.exported(self: &Self): bool => read(self._state, value => value.exported);
+export fn SpanScope.context(self: &Self): TraceContext => read(self._state, value => clone(value.trace));
+// ---------------------------------------------------------------------------
+// HTTP instrumentation
+// ---------------------------------------------------------------------------
+struct _OtelHttpState {
+    config: OtelHttpConfig;
+    deps: OtelDeps;
+    metrics: Metrics;
+    active: Gauge;
+    counters: Shared<_OtelCounters>;
+}
+export struct OtelHttp {
+    private _state: Shared<_OtelHttpState>;
+}
+export struct OtelHttpStats {
+    requests: u64;
+    spans: u64;
+    failed: u64;
+}
+export fn OtelHttp.make(config: OtelHttpConfig, deps: OtelDeps): Result<Self, OtelHttpError> {
+    match _validateConfig(&config) {
+        Ok(_) => {}, Err(error) => {
+            return Err(error);
+        }
+    }
+    const metrics = match Metrics.make(new MetricsConfig {
+        maxSeries: config.maxMetricSeries,
+        maxLabels: 8,
+        maxNameBytes: 128,
+        maxLabelKeyBytes: 128,
+        maxLabelValueBytes: 1024,
+        maxBuckets: 64
+    }) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(_error(OtelHttpErrorKind.Metrics, &error.rule, &error.message));
+        }
+    };
+    const active = match metrics.gauge(OTEL_HTTP_METRIC_ACTIVE, []) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(_error(OtelHttpErrorKind.Metrics, &error.rule, &error.message));
+        }
+    };
+    return Ok(new OtelHttp {
+        _state: share(new _OtelHttpState {
+            config: config, deps: deps, metrics: metrics, active: active,
+            counters: share(new _OtelCounters {
+                requests: u64(0), spans: u64(0), failed: u64(0)
+            })
+        })
+    });
+}
+export fn OtelHttp.makeDefault(config: OtelHttpConfig): Result<Self, OtelHttpError> => OtelHttp.make(config, OtelDeps.system());
+export fn OtelHttp.config(self: &Self): OtelHttpConfig => read(self._state, value => clone(value.config));
+export fn OtelHttp.metrics(self: &Self): Metrics => read(self._state, value => clone(value.metrics));
+export fn OtelHttp.snapshot(self: &Self): MetricsSnapshot => read(self._state, value => value.metrics.snapshot());
+export fn OtelHttp.stats(self: &Self): OtelHttpStats {
+    return read(self._state, value => read(value.counters, counters => new OtelHttpStats {
+        requests: counters.requests, spans: counters.spans, failed: counters.failed
+    }));
+}
+export fn OtelHttp.resource(self: &Self): OtelResource {
+    const config = read(self._state, value => clone(value.config));
+    let attributes: OtelAttribute[] = [OtelAttribute.string("service.name", config.serviceName), OtelAttribute.string("telemetry.sdk.name", "veyra"), OtelAttribute.string("telemetry.sdk.language", "veyra")];
+    if config.serviceVersion.length > 0 {
+        attributes.push(OtelAttribute.string("service.version", config.serviceVersion));
+    }
+    if config.serviceNamespace.length > 0 {
+        attributes.push(OtelAttribute.string("service.namespace", config.serviceNamespace));
+    }
+    return new OtelResource {
+        attributes: attributes
+    };
+}
+export fn OtelHttp.scope(self: &Self): OtelInstrumentationScope => new OtelInstrumentationScope {
+    name: OTEL_HTTP_SCOPE_NAME, version: OTEL_HTTP_SCOPE_VERSION, attributes: []
+};
+fn _nextTraceId(state: &Shared<_OtelHttpState>): Result<string, OtelHttpError> {
+    const ids = read(state, value => clone(value.deps.ids));
+    return match ids.newTraceId() {
+        Ok(value) => {
+            const parsed: Result<string, OtelHttpError> = match traceIdText(&value) {
+                Ok(text) => Ok(text),
+                Err(error) => Err(_error(OtelHttpErrorKind.IdGeneration, &error.rule, "generated trace id is invalid"))
+            };
+            return parsed;
+        }, Err(_) => {
+            return Err(_error(OtelHttpErrorKind.IdGeneration, "otel.http.id.entropy", "trace id generation failed"));
+        }
+    };
+}
+fn _nextSpanId(state: &Shared<_OtelHttpState>): Result<string, OtelHttpError> {
+    const ids = read(state, value => clone(value.deps.ids));
+    return match ids.newSpanId() {
+        Ok(value) => {
+            const parsed: Result<string, OtelHttpError> = match spanIdText(&value) {
+                Ok(text) => Ok(text),
+                Err(error) => Err(_error(OtelHttpErrorKind.IdGeneration, &error.rule, "generated span id is invalid"))
+            };
+            return parsed;
+        }, Err(_) => {
+            return Err(_error(OtelHttpErrorKind.IdGeneration, "otel.http.id.entropy", "span id generation failed"));
+        }
+    };
+}
+fn _traceFlags(sampled: bool): u8 => match sampled {
+    true => u8(1),
+    false => u8(0)
+};
+fn _spanFromTrace(trace: &TraceContext, name: &string, kind: OtelSpanKind, startNanos: u64, attributes: OtelAttribute[]): Result<OtelSpan, OtelHttpError> {
+    const traceBytes = match decodeHex(&trace.traceId) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(_error(OtelHttpErrorKind.InvalidId, "otel.http.trace-id", "trace id is not valid lower-case hexadecimal"));
+        }
+    };
+    const spanBytes = match decodeHex(&trace.spanId) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(_error(OtelHttpErrorKind.InvalidId, "otel.http.span-id", "span id is not valid lower-case hexadecimal"));
+        }
+    };
+    let parentBytes: u8[] = [];
+    if trace.parentSpanId.length > 0 {
+        parentBytes = match decodeHex(&trace.parentSpanId) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(_error(OtelHttpErrorKind.InvalidId, "otel.http.parent-span-id", "parent span id is not valid lower-case hexadecimal"));
+            }
+        };
+    }
+    return Ok(new OtelSpan {
+        traceId: traceBytes,
+        spanId: spanBytes,
+        parentSpanId: parentBytes,
+        name: clone(name),
+        kind: kind,
+        startNanos: startNanos,
+        endNanos: startNanos,
+        attributes: clone(attributes),
+        events: [],
+        links: [],
+        status: new OtelSpanStatus {}
+    });
+}
+fn _newScope(state: &Shared<_OtelHttpState>, trace: TraceContext, name: &string, kind: OtelSpanKind, startNanos: u64, attributes: OtelAttribute[]): Result<SpanScope, OtelHttpError> {
+    const details = read(state, value => new _ScopeDetails {
+        config: clone(value.config.model), exporter: clone(value.deps.exporter), nowNanos: clone(value.deps.nowNanos), counters: clone(value.counters), maxSpanNameBytes: value.config.maxSpanNameBytes
+    });
+    if _bytes(name) < 1 || _bytes(name) > details.maxSpanNameBytes {
+        return Err(_error(OtelHttpErrorKind.InvalidSpan, "otel.http.span-name", "span name is empty or exceeds its byte limit"));
+    }
+    const span = match _spanFromTrace(&trace, name, kind, startNanos, attributes) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(error);
+        }
+    };
+    const sampled = trace.sampled();
+    return Ok(_scopeFromSpan(span, trace, sampled, clone(details.config), clone(details.exporter), clone(details.nowNanos), clone(details.counters)));
+}
+struct _ScopeDetails {
+    config: OtelConfig;
+    exporter: OtelSpanExporter;
+    nowNanos: fn(): u64;
+    counters: Shared<_OtelCounters>;
+    maxSpanNameBytes: int;
+}
+fn _rootTrace(state: &Shared<_OtelHttpState>): Result<TraceContext, OtelHttpError> {
+    const ratio = read(state, value => value.config.sampleRatio);
+    const traceId = _nextTraceId(state)?;
+    const spanId = _nextSpanId(state)?;
+    const sampled = ratioDecision(&traceId, ratio);
+    return Ok(new TraceContext {
+        traceId: traceId, spanId: spanId, parentSpanId: "", traceFlags: _traceFlags(sampled),
+        tracestate: "", baggage: []
+    });
+}
+fn _childTrace(state: &Shared<_OtelHttpState>, parent: &TraceContext): Result<TraceContext, OtelHttpError> {
+    const config = read(state, value => clone(value.config));
+    const spanId = _nextSpanId(state)?;
+    const sampled = match config.parentBased {
+        true => parent.sampled(),
+        false => ratioDecision(&parent.traceId, config.sampleRatio)
+    };
+    return Ok(new TraceContext {
+        traceId: clone(parent.traceId), spanId: spanId, parentSpanId: clone(parent.spanId),
+        traceFlags: _traceFlags(sampled), tracestate: clone(parent.tracestate), baggage: clone(parent.baggage)
+    });
+}
+// Creates a child of the current request trace, or a new root when no request
+// trace is installed. The returned scope ends and exports explicitly.
+export fn OtelHttp.startSpan(self: &Self, name: &string, kind: OtelSpanKind, attributes: OtelAttribute[]): Result<SpanScope, OtelHttpError> {
+    const state = clone(self._state);
+    const now = read(state, value => value.deps.nowNanos());
+    const parent = currentTraceContext();
+    return match &parent {
+        value: TraceContext => {
+            const trace = _childTrace(&state, &value)?;
+            _newScope(&state, trace, name, kind, now, attributes)
+        }, null => {
+            const trace = _rootTrace(&state)?;
+            _newScope(&state, trace, name, kind, now, attributes)
+        }
+    };
+}
+export struct DatabaseSpanOptions {
+    system: string;
+    operation: string;
+    namespace: string = "";
+    serverAddress: string = "";
+    serverPort: int = 0;
+    statement: string = "";
+}
+// DB seam: the caller names the operation and ends the span on every branch.
+// No driver is wrapped implicitly; see the module header for the exact work.
+export fn OtelHttp.databaseSpan(self: &Self, options: DatabaseSpanOptions): Result<SpanScope, OtelHttpError> {
+    if _bytes(&options.system) < 1 || options.system.length > 64 || _bytes(&options.operation) < 1 || options.operation.length > 128 {
+        return Err(_error(OtelHttpErrorKind.InvalidConfig, "otel.http.database", "database system or operation is empty or exceeds its byte limit"));
+    }
+    let attributes: OtelAttribute[] = [OtelAttribute.string("db.system", _bounded(&options.system, 64)), OtelAttribute.string("db.operation", _bounded(&options.operation, 128))];
+    if options.namespace.length > 0 && _bytes(&options.namespace) <= 256 {
+        attributes.push(OtelAttribute.string("db.namespace", options.namespace));
+    }
+    if options.serverAddress.length > 0 && _bytes(&options.serverAddress) <= 255 {
+        attributes.push(OtelAttribute.string("server.address", options.serverAddress));
+    }
+    if options.serverPort > 0 && options.serverPort <= 65535 {
+        attributes.push(OtelAttribute.integer("server.port", i64(options.serverPort)));
+    }
+    if options.statement.length > 0 {
+        const maximum = read(self._state, value => value.config.maxStatementBytes);
+        if maximum > 0 {
+            attributes.push(OtelAttribute.string("db.statement", _bounded(&options.statement, maximum)));
+        }
+    }
+    const name = _bounded(&options.system, 64) + " " + _bounded(&options.operation, 128);
+    return self.startSpan(&name, OtelSpanKind.Client, attributes);
+}
+// ---------------------------------------------------------------------------
+// Request extraction
+// ---------------------------------------------------------------------------
+struct _HeaderLookup {
+    present: bool;
+    value: string;
+    valid: bool;
+}
+fn _singleHeader(request: &HttpRequest, name: &string, maximum: int): _HeaderLookup {
+    const wanted = toLowerCase(name);
+    let found = -1;
+    let index = 0;
+    while index < request.headers.length {
+        if toLowerCase(&request.headers[index].name) == wanted {
+            if found >= 0 {
+                return new _HeaderLookup {
+                    present: true, value: "", valid: false
+                };
+            }
+            found = index;
+        }
+        index += 1;
+    }
+    if found < 0 {
+        return new _HeaderLookup {
+            present: false, value: "", valid: true
+        };
+    }
+    const value = request.headers[found].value;
+    if _bytes(&value) < 0 || _bytes(&value) > maximum {
+        return new _HeaderLookup {
+            present: true, value: "", valid: false
+        };
+    }
+    return new _HeaderLookup {
+        present: true, value: value, valid: true
+    };
+}
+struct _ExtractedContext {
+    parent: TraceParent | null;
+    tracestate: string;
+    baggage: BaggageEntry[];
+}
+fn _extractContext(request: &HttpRequest, config: &OtelHttpConfig): _ExtractedContext {
+    const traceParentHeader = _singleHeader(request, TRACEPARENT_HEADER, 128);
+    let parent: TraceParent | null = null;
+    if traceParentHeader.valid && traceParentHeader.present {
+        parent = match parseTraceParent(&traceParentHeader.value) {
+            Ok(value) => value,
+            Err(_) => null
+        };
+    }
+    let total = traceParentHeader.value.length;
+    let tracestate = "";
+    if parent != null {
+        const stateHeader = _singleHeader(request, TRACESTATE_HEADER, config.maxPropagationBytes);
+        if stateHeader.valid && stateHeader.present {
+            total += stateHeader.value.length;
+            if total <= config.maxPropagationBytes {
+                const limits = new TraceStateLimits {};
+                tracestate = match parseTraceState(&stateHeader.value, &limits) {
+                    Ok(value) => value,
+                    Err(_) => ""
+                };
+            }
+        }
+    }
+    let baggage: BaggageEntry[] = [];
+    const baggageHeader = _singleHeader(request, BAGGAGE_HEADER, config.maxPropagationBytes);
+    if baggageHeader.valid && baggageHeader.present {
+        if total + baggageHeader.value.length <= config.maxPropagationBytes {
+            const limits = new PropagationLimits {};
+            baggage = match parseBaggage(&baggageHeader.value, &limits.baggage) {
+                Ok(value) => value,
+                Err(_) => []
+            };
+        }
+    }
+    return new _ExtractedContext {
+        parent: parent, tracestate: tracestate, baggage: baggage
+    };
+}
+struct _ServerAddress {
+    address: string;
+    port: int;
+}
+fn _hostHeader(request: &HttpRequest): _ServerAddress {
+    const lookup = _singleHeader(request, "host", 512);
+    if !lookup.valid || !lookup.present || lookup.value.length == 0 {
+        return new _ServerAddress {
+            address: "", port: 0
+        };
+    }
+    const value = lookup.value;
+    let address = value;
+    let port = 0;
+    const colon = value.lastIndexOf(":");
+    if colon > 0 {
+        const closing = value.lastIndexOf("]");
+        const explicit = colon > closing;
+        if explicit {
+            address = value.slice(0, colon);
+            const portText = value.slice(colon + 1, value.length);
+            if portText.length >= 1 && portText.length <= 5 {
+                let number = 0;
+                let index = 0;
+                let valid = true;
+                while index < portText.length {
+                    const unit = _unit(&portText, index);
+                    if unit < 48 || unit > 57 {
+                        valid = false;
+                    } else {
+                        number = number * 10 + unit - 48;
+                    }
+                    index += 1;
+                }
+                if valid && number >= 1 && number <= 65535 {
+                    port = number;
+                } else {
+                    address = value;
+                }
+            }
+        }
+    }
+    if address.length >= 2 && address.slice(0, 1) == "[" && address.slice(address.length - 1, address.length) == "]" {
+        address = address.slice(1, address.length - 1);
+    }
+    if _bytes(&address) < 1 || _bytes(&address) > 255 {
+        return new _ServerAddress {
+            address: "", port: 0
+        };
+    }
+    return new _ServerAddress {
+        address: address, port: port
+    };
+}
+fn _serverAddress(request: &HttpRequest, config: &OtelHttpConfig): _ServerAddress {
+    if config.serverAddress.length > 0 {
+        return new _ServerAddress {
+            address: config.serverAddress, port: config.serverPort
+        };
+    }
+    return _hostHeader(request);
+}
+fn _path(request: &HttpRequest): string {
+    const target = request.target;
+    const query = target.indexOf("?");
+    let path = target;
+    if query >= 0 {
+        path = target.slice(0, query);
+    }
+    const hash = path.indexOf("#");
+    if hash >= 0 {
+        path = path.slice(0, hash);
+    }
+    if path.length == 0 {
+        return "/";
+    }
+    return path;
+}
+fn _httpAttributes(request: &HttpRequest, config: &OtelHttpConfig): OtelAttribute[] {
+    const method = _bounded(&request.method, 32);
+    const rawPath = _path(request);
+    const path = _bounded(&rawPath, config.maxPathBytes);
+    let attributes: OtelAttribute[] = [OtelAttribute.string("http.request.method", method), OtelAttribute.string("url.path", path)];
+    const address = _serverAddress(request, config);
+    if address.address.length > 0 {
+        attributes.push(OtelAttribute.string("server.address", address.address));
+    }
+    if address.port > 0 {
+        attributes.push(OtelAttribute.integer("server.port", i64(address.port)));
+    }
+    return attributes;
+}
+fn _spanName(request: &HttpRequest, route: string | null, config: &OtelHttpConfig): string {
+    const boundedMethod = _bounded(&request.method, 32);
+    let method = "HTTP";
+    if boundedMethod.length > 0 {
+        method = boundedMethod;
+    }
+    const rawPath = _path(request);
+    const boundedPath = _bounded(&rawPath, config.maxPathBytes);
+    let target = match &route {
+        value: string => match value.length > 0 {
+            true => _bounded(value, config.maxRouteBytes),
+            false => boundedPath
+        }, null => boundedPath
+    };
+    const combined = method + " " + target;
+    return _bounded(&combined, config.maxSpanNameBytes);
+}
+fn _serverTrace(state: &Shared<_OtelHttpState>, request: &HttpRequest, config: &OtelHttpConfig): Result<TraceContext, OtelHttpError> {
+    const extracted = _extractContext(request, config);
+    return match &extracted.parent {
+        parent: TraceParent => {
+            const spanId = _nextSpanId(state)?;
+            const sampled = match config.parentBased {
+                true => parent.sampled(),
+                false => ratioDecision(&parent.traceId, config.sampleRatio)
+            };
+            return Ok(new TraceContext {
+                traceId: clone(parent.traceId), spanId: spanId, parentSpanId: clone(parent.spanId),
+                traceFlags: _traceFlags(sampled), tracestate: clone(extracted.tracestate), baggage: clone(extracted.baggage)
+            });
+        }, null => {
+            const traceId = _nextTraceId(state)?;
+            const spanId = _nextSpanId(state)?;
+            const sampled = ratioDecision(&traceId, config.sampleRatio);
+            return Ok(new TraceContext {
+                traceId: traceId, spanId: spanId, parentSpanId: "", traceFlags: _traceFlags(sampled),
+                tracestate: "", baggage: clone(extracted.baggage)
+            });
+        }
+    };
+}
+fn _startServerScope(state: &Shared<_OtelHttpState>, request: &HttpRequest, started: u64): Result<SpanScope, OtelHttpError> {
+    const config = read(state, value => clone(value.config));
+    const trace = _serverTrace(state, request, &config)?;
+    const name = _spanName(request, null, &config);
+    const attributes = _httpAttributes(request, &config);
+    return _newScope(state, trace, &name, OtelSpanKind.Server, started, attributes);
+}
+fn _recordMetrics(state: &Shared<_OtelHttpState>, request: &HttpRequest, info: &Shared<DispatchInfo>, status: int, elapsedNanos: u64) {
+    const config = read(state, value => clone(value.config));
+    if !config.recordMetrics {
+        return;
+    }
+    let method = _bounded(&request.method, 32);
+    if method.length == 0 {
+        method = "OTHER";
+    }
+    let labels: MetricLabel[] = [MetricLabel.text("http.request.method", method)];
+    const route = read(info, value => clone(value.route));
+    match &route {
+        value: string => {
+            if value.length > 0 {
+                const routeText = value;
+                labels.push(MetricLabel.text("http.route", _bounded(&routeText, 256)));
+            }
+        }, null => {}
+    }
+    const metrics = read(state, value => clone(value.metrics));
+    match metrics.counter(OTEL_HTTP_METRIC_REQUESTS, clone(labels)) {
+        Ok(counter) => {
+            const ignored = counter.increment();
+        }, Err(_) => {
+            write(read(state, value => clone(value.counters)), counters => {
+                counters.failed += u64(1);
+            });
+        }
+    }
+    match metrics.histogram(OTEL_HTTP_METRIC_DURATION, clone(labels), clone(config.durationBuckets)) {
+        Ok(histogram) => {
+            const milliseconds = float(elapsedNanos) / float(1000000.0);
+            const ignored = histogram.observe(milliseconds);
+        }, Err(_) => {
+            write(read(state, value => clone(value.counters)), counters => {
+                counters.failed += u64(1);
+            });
+        }
+    }
+    if status >= 500 {
+        let errorLabels = clone(labels);
+        errorLabels.push(MetricLabel.text("http.response.status_code", toString(status)));
+        match metrics.counter(OTEL_HTTP_METRIC_ERRORS, errorLabels) {
+            Ok(counter) => {
+                const ignored = counter.increment();
+            }, Err(_) => {
+                write(read(state, value => clone(value.counters)), counters => {
+                    counters.failed += u64(1);
+                });
+            }
+        }
+    }
+}
+fn _withResponseHeader(response: &HttpResponse, name: &string, value: &string): HttpResponse {
+    let headers = clone(response.headers);
+    let index = 0;
+    while index < headers.length {
+        if toLowerCase(&headers[index].name) == toLowerCase(name) {
+            headers[index].value = clone(value);
+            return new HttpResponse {
+                status: response.status, body: clone(response.body), headers: headers
+            };
+        }
+        index += 1;
+    }
+    if headers.length < 64 {
+        headers.push(new HttpResponseHeader {
+            name: clone(name), value: clone(value)
+        });
+    }
+    return new HttpResponse {
+        status: response.status, body: clone(response.body), headers: headers
+    };
+}
+fn _intercept(state: Shared<_OtelHttpState>, request: &HttpRequest, info: &Shared<DispatchInfo>, next: &DispatchNext): HttpResponse {
+    write(read(state, value => clone(value.counters)), counters => {
+        counters.requests += u64(1);
+    });
+    const config = read(state, value => clone(value.config));
+    const started = read(state, value => value.deps.nowNanos());
+    if config.recordMetrics {
+        const active = read(state, value => clone(value.active));
+        const ignored = active.add(float(1.0));
+    }
+    let scope: SpanScope | null = null;
+    match _startServerScope(&state, request, started) {
+        Ok(value) => {
+            scope = value;
+        }, Err(_) => {
+            write(read(state, value => clone(value.counters)), counters => {
+                counters.failed += u64(1);
+            });
+        }
+    }
+    let response = match &scope {
+        value: SpanScope => withTrace(value.context(), () => next(request, info)),
+        null => next(request, info)
+    };
+    const ended = read(state, value => value.deps.nowNanos());
+    if config.recordMetrics {
+        const active = read(state, value => clone(value.active));
+        const ignored = active.add(float(-1.0));
+    }
+    const route = read(info, value => clone(value.route));
+    match &scope {
+        value: SpanScope => {
+            const spanName = _spanName(request, route, &config);
+            const ignoredName = value.setName(&spanName);
+            match &route {
+                path: string => {
+                    if path.length > 0 {
+                        const ignoredRoute = value.setAttribute(OtelAttribute.string("http.route", _bounded(path, config.maxRouteBytes)));
+                    }
+                }, null => {}
+            }
+            const ignoredStatus = value.setAttribute(OtelAttribute.integer("http.response.status_code", i64(response.status)));
+            if response.status >= 500 {
+                const ignored = value.endAt(ended, OtelStatusCode.Error, toString(response.status));
+            } else {
+                const ignored = value.endAt(ended, OtelStatusCode.Unset, "");
+            }
+        }, null => {}
+    }
+    _recordMetrics(&state, request, info, response.status, match ended < started {
+        true => u64(0),
+        false => ended - started
+    });
+    if config.injectTraceparent {
+        match &scope {
+            value: SpanScope => {
+                const trace = value.context();
+                match formatTraceParent(&trace.traceId, &trace.spanId, trace.traceFlags) {
+                    Ok(text) => {
+                        response = _withResponseHeader(&response, TRACEPARENT_HEADER, &text);
+                    }, Err(_) => {}
+                }
+            }, null => {}
+        }
+    }
+    return response;
+}
+export fn OtelHttp.interceptor(self: &Self): DispatchInterceptor {
+    const state = clone(self._state);
+    return (request: &HttpRequest, info: &Shared<DispatchInfo>, next: &DispatchNext): HttpResponse => _intercept(clone(state), request, info, next);
+}
+export fn OtelHttp.plugin(self: &Self): Plugin => Plugin.make("otel").instrument(self.interceptor());
+// ---------------------------------------------------------------------------
+// Metrics serving and log correlation
+// ---------------------------------------------------------------------------
+export fn OtelHttp.prometheusHandler(self: &Self, options: PrometheusConfig): Handler {
+    const state = clone(self._state);
+    return (_ctx: &Context): Result<Response, HttpError> => {
+        const metrics = read(state, value => clone(value.metrics));
+        const text = match renderMetrics(&metrics, clone(options)) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(HttpError.internal());
+            }
+        };
+        let response = match Response.text(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(error);
+            }
+        };
+        response.setHeader("Content-Type", PROMETHEUS_CONTENT_TYPE);
+        response.setHeader("Cache-Control", "no-store");
+        return Ok(response);
+    };
+}
+export fn OtelHttp.metricsPlugin(self: &Self, path: &string, options: PrometheusConfig): Plugin => Plugin.make("otel-metrics").get(path, self.prometheusHandler(options));
+export fn currentTrace(): TraceContext | null => currentTraceContext();
+export fn requestLogFields(): LogField[] {
+    const trace = currentTraceContext();
+    return match &trace {
+        value: TraceContext => [LogField.text("trace_id", value.traceId), LogField.text("span_id", value.spanId), LogField.boolean("trace_sampled", value.sampled())],
+        null => []
+    };
+}

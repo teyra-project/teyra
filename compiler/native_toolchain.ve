@@ -4,10 +4,11 @@ export {consumerRpathLinkArgs,consumerRpathLinkArgsForTarget};
 // This layer never invokes another Veyra compiler or a shell. A later build
 // manager owns cache locking, publication and dev-host integration.
 import { Map } from "std/maps";
-import { TextBuilder, codeUnitAt, endsWith, includes, split, toLowerCase, toString, trim } from "std/text";
+import { TextBuilder, codeUnitAt, endsWith, includes, slice, split, toLowerCase, toString, trim } from "std/text";
 import { join, nativeStyle, PathStyle } from "std/path";
-import { createDirectory, writeText, kind, FileKind } from "std/fs";
-import { run as runProcess } from "std/process";
+import { createDirectory, writeText, readText, readBytes, readDirectory, removeFile, kind, FileKind } from "std/fs";
+import { writeBytesAtomic, writeTextAtomic, AtomicWriteMode } from "std/fs/atomic";
+import { run as runProcess, output as outputProcess } from "std/process";
 import { TypeStore } from "./semantic_types";
 import { NativeTypeCatalog } from "./llvm_types";
 import { FfiPlan, validateFfiPlan } from "./semantic_ffi";
@@ -26,10 +27,28 @@ import { clone } from "std/memory";
 import { memoryProgram, memoryRuntime, memoryBridge, usesMemoryChecks } from "./memory_instrumentation";
 import { CheckedTargetToolBundle, revalidateTargetToolBundle } from "./native_target_bundle";
 import { NativeObject, nativeObjectParse, mergeNativeObjects } from "./native_object";
+import { HashSeed, hashBytes } from "std/hash";
+import { summaryDigest } from "./interface_summary";
+import { runProcessJobs, ProcessJob } from "./process_pool";
+import { NativeIrSplit, NativeIrUnit, splitNativeIr } from "./native_ir_split";
 
 export struct NativeToolchainOptions {
     clang: string; dsymutil: string; target: string | null; windowsGnu: bool;
     release: bool; library: bool; dev: bool; publicName: string; memoryCheck: bool; consumerRpaths:string[] = []; nativeIncludePaths:string[] = [];
+    // Optimized development builds trade full debug metadata for faster Clang
+    // passes: O2 with line tables, while --release keeps O3 and full DWARF.
+    devProfile: bool = false;
+    // Development object split. Zero keeps the single-module path. Values above
+    // one require --dev (no debug metadata) and a non-library executable.
+    splitParts: int = 0;
+    // Content-addressed object cache root. Empty disables object reuse.
+    objectCache: string = "";
+    // Checked function symbols in emission order and the entry symbol. The IR
+    // splitter needs the exact set; the LLVM text itself is unchanged.
+    nativeFunctions: string[] = [];
+    entrySymbol: string = "";
+    // Bounded number of concurrent Clang compile processes.
+    splitJobs: int = 16;
     targetToolBundle: CheckedTargetToolBundle | null = null;
     // KERNEL-01: optional freestanding profile selection. The hosted and
     // PLATFORM-03 object/link paths keep ProfileEntryKind.None.
@@ -38,11 +57,18 @@ export struct NativeToolchainOptions {
 }
 export const freestandingWasmMemoryLimit = 1048576;
 export struct NativeFile { path: string; text: string; }
-export struct NativeCommand { program: string; arguments: string[]; stage: string; }
+export struct NativeCommand {
+    program: string; arguments: string[]; stage: string;
+    // Positive groups run concurrently. Cache fields are empty for commands
+    // that do not publish a content-addressed object.
+    parallel: int = 0; cacheKey: string = ""; cacheObject: string = "";
+}
 export struct NativeToolchainPlan {
     private _directory: string; private _artifact: string; private _header: string | null;
     private _files: NativeFile[]; private _commands: NativeCommand[];
     private _toolBundle: CheckedTargetToolBundle | null = null;
+    private _parallelJobs: int = 1;
+    private _objectCache: string = "";
 }
 export fn NativeToolchainPlan.artifact(self: &Self): string => self._artifact;
 export fn NativeToolchainPlan.header(self: &Self): string | null => self._header;
@@ -177,9 +203,9 @@ fn isolatedToolCommand(program: &string, arguments: &string[], stage: &string): 
     exact.pushAll(clone<string[]>(arguments));
     return command("/usr/bin/env", exact, stage);
 }
-fn bundledCompileArguments(bundle: &CheckedTargetToolBundle, optimization: &string, relocation: &string, c: bool): string[] {
+fn bundledCompileArguments(bundle: &CheckedTargetToolBundle, optimization: &string, debugInfo: &string, relocation: &string, c: bool): string[] {
     let result = ["--no-default-config", "--target=" + bundle.target(), "-resource-dir", bundle.resourceDirectory(),
-        "-c", optimization, "-g", relocation];
+        "-c", optimization, debugInfo, relocation];
     if c {
         result.pushAll(["-std=c11", "-ffunction-sections", "-fdata-sections", "-nostdinc"]);
         const roots = bundle.includeRoots();
@@ -189,7 +215,7 @@ fn bundledCompileArguments(bundle: &CheckedTargetToolBundle, optimization: &stri
 }
 fn planBundledLinux(store: &TypeStore, records: &NativeTypeCatalog, options: &NativeToolchainOptions,
     bundle: &CheckedTargetToolBundle, directory: &string, files: &NativeFile[], hasFfi: bool,
-    header: string | null, boundaries: &FfiPlan[], optimization: &string): Result<NativeToolchainPlan, string> {
+    header: string | null, boundaries: &FfiPlan[], optimization: &string, debugInfo: &string): Result<NativeToolchainPlan, string> {
     const clang = bundle.file("clang")?;
     if options.clang != clang { return Err("native compiler differs from its checked target tool bundle"); }
     validateLinuxConsumerRpaths(options.consumerRpaths)?;
@@ -199,14 +225,14 @@ fn planBundledLinux(store: &TypeStore, records: &NativeTypeCatalog, options: &Na
     const ffiObject = join(directory, "ffi.o")?;
     let relocation = "-fPIE";
     if options.library { relocation = "-fPIC"; }
-    let program = bundledCompileArguments(bundle, optimization, relocation, false);
+    let program = bundledCompileArguments(bundle, optimization, debugInfo, relocation, false);
     program.pushAll([join(directory, "program.ll")?, "-o", object]);
-    let runtime = bundledCompileArguments(bundle, optimization, relocation, true);
+    let runtime = bundledCompileArguments(bundle, optimization, debugInfo, relocation, true);
     runtime.pushAll([join(directory, "runtime.c")?, "-o", runtimeObject]);
     let commands = [isolatedToolCommand(clang, program, "pinned Linux LLVM IR compilation"),
         isolatedToolCommand(clang, runtime, "pinned Linux runtime compilation")];
     if hasFfi {
-        let bridge = bundledCompileArguments(bundle, optimization, relocation, true);
+        let bridge = bundledCompileArguments(bundle, optimization, debugInfo, relocation, true);
         for (let i = 0; i < options.nativeIncludePaths.length; i += 1) {
             bridge.pushAll(["-I", options.nativeIncludePaths[i]]);
         }
@@ -584,6 +610,219 @@ fn planFreestanding64(store: &TypeStore, records: &NativeTypeCatalog, options: &
     return Ok(new NativeToolchainPlan { _directory: directory, _artifact: artifact, _header: null, _files: files, _commands: commands });
 }
 
+// Development split compilation. The checked LLVM module is partitioned into
+// one shared unit (globals and helper bodies) plus bounded function units. Each
+// unit is a separate Clang process; objects are content-addressed by unit IR,
+// target flags and the exact Clang version. A unit hit skips Clang entirely and
+// links the cached object. The path is restricted to non-library executables
+// without debug metadata, so release artifacts and the single-module path are
+// unchanged.
+fn hexU64(value: u64): string {
+    const digits = "0123456789abcdef";
+    let output = TextBuilder.make();
+    let shift = 60;
+    while shift >= 0 {
+        const digit = int((value >> u64(shift)) & u64(15));
+        output.append(slice(digits, digit, digit + 1));
+        shift -= 4;
+    }
+    return output.finish();
+}
+fn objectDigest(bytes: &u8[]): string {
+    const first = hashBytes(bytes, new HashSeed { k0: u64(11400714819323198485), k1: u64(13787848793156543929) });
+    const second = hashBytes(bytes, new HashSeed { k0: u64(15304787302293253732), k1: u64(10723151780598845931) });
+    return hexU64(first) + hexU64(second);
+}
+fn cacheDigits(text: &string): int {
+    if text.length == 0 || text.length > 18 { return -1; }
+    let value: u64 = 0;
+    let index = 0;
+    while index < text.length {
+        let unit = 0;
+        match codeUnitAt(text, index) { Ok(found) => { unit = found; }, Err(_) => { return -1; } }
+        if unit < 48 || unit > 57 { return -1; }
+        value = value * u64(10) + u64(unit - 48);
+        index += 1;
+    }
+    if value > u64(9223372036854775807) { return -1; }
+    return int(value);
+}
+
+fn cacheVersion(clang: &string): string {
+    match outputProcess(clang, ["--version"], ".", 60000) {
+        Ok(result) => { if result.status == 0 { return trim(result.stdout); } },
+        Err(_) => {},
+    }
+    return "";
+}
+
+fn cacheKey(version: &string, flags: &string, text: &string): Result<string, string> {
+    if version.length == 0 { return Err("Clang version is unavailable for object caching"); }
+    return summaryDigest("veyra-native-object-v1\n" + version + "\n" + flags + "\n" + text);
+}
+
+fn cachedObjectPath(cache: &string, key: &string): Result<string | null, string> {
+    if cache.length == 0 || key.length == 0 { return Ok(null); }
+    const object = join(cache, key + ".o")?;
+    match kind(object)? { FileKind.File => {}, _ => { return Ok(null); } }
+    let text = "";
+    match readText(join(cache, key + ".meta")?) { Ok(value) => { text = value; }, Err(_) => { return Ok(null); } }
+    const parts = split(trim(text), " ");
+    if parts.length != 4 || parts[0] != "veyra-object-v1" || parts[1] != key { return Ok(null); }
+    let bytes: u8[] = [];
+    match readBytes(object) { Ok(value) => { bytes = value; }, Err(_) => { return Ok(null); } }
+    const size = cacheDigits(parts[2]);
+    if size != bytes.length { return Ok(null); }
+    if objectDigest(bytes) != parts[3] { return Ok(null); }
+    return Ok(object);
+}
+
+// The object cache is bounded by a fixed file count. Pruning removes whole
+// entries from the oldest directory-order half; a removed entry is simply a
+// future miss and can never make a stale object visible.
+fn trimObjectCache(cache: &string, keep: &string): Result<null, string> {
+    const names = match readDirectory(cache) { Ok(value) => value, Err(_) => { return Ok(null); } };
+    let objects: string[] = []; let index = 0;
+    while index < names.length {
+        if endsWith(names[index], ".o") { objects.push(names[index]); }
+        index += 1;
+    }
+    if objects.length <= 512 { return Ok(null); }
+    let removeCount = objects.length / 2;
+    index = 0;
+    while index < objects.length && removeCount > 0 {
+        const name = objects[index];
+        if name != keep + ".o" {
+            const object = join(cache, name)?;
+            removeFile(object)?;
+            const meta = slice(object, 0, object.length - 2) + ".meta";
+            removeFile(meta)?;
+            removeCount -= 1;
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+fn publishCachedObject(cache: &string, key: &string, object: &string): Result<null, string> {
+    if cache.length == 0 || key.length == 0 { return Ok(null); }
+    const bytes = readBytes(object)?;
+    const digest = objectDigest(bytes);
+    writeBytesAtomic(join(cache, key + ".o")?, bytes, AtomicWriteMode.Replace)?;
+    writeTextAtomic(join(cache, key + ".meta")?, "veyra-object-v1 " + key + " " + toString(bytes.length) + " " + digest + "\n", AtomicWriteMode.Replace)?;
+    match trimObjectCache(cache, key) { Ok(_) => {}, Err(_) => {} }
+    return Ok(null);
+}
+
+fn splitCompileFlags(options: &NativeToolchainOptions, optimization: &string): string {
+    let flags = "-x ir -c " + optimization + " -g0 -ffunction-sections -fdata-sections";
+    match options.target { value: string => { flags = flags + " --target=" + value; }, null => {} }
+    return flags;
+}
+
+fn planSplitHosted(store: &TypeStore, records: &NativeTypeCatalog, options: &NativeToolchainOptions,
+    directory: &string, source: &string, ir: &string, ffi: &string, header: &string,
+    boundaries: &FfiPlan[], files: &NativeFile[], optimization: &string): Result<NativeToolchainPlan, string> {
+    if options.library || options.dev { return Err("split native compilation requires a standalone executable"); }
+    if options.splitParts < 2 { return Err("split native compilation requires at least two units"); }
+    if options.splitParts > 64 { return Err("split native compilation accepts at most 64 units"); }
+    const split = splitNativeIr(ir, options.nativeFunctions, options.entrySymbol, options.splitParts)?;
+    const chosen = target(options)?;
+    const apple = appleTarget(chosen, options.target); const windows = windowsTarget(chosen, options.target);
+    const artifact = join(directory, options.publicName)?;
+    const runtimeObject = join(directory, "runtime.o")?;
+    const ffiObject = join(directory, "ffi.o")?;
+    const version = cacheVersion(options.clang);
+    const cache = enableObjectCache(options.objectCache);
+    let objects: string[] = [];
+    let commands: NativeCommand[] = [];
+    let filesOut: NativeFile[] = [];
+    // The full program.ll and the IR-sized native container are not inputs to
+    // the split link. Skipping them removes hundreds of MiB of staging I/O.
+    let fileIndex = 0;
+    while fileIndex < files.length {
+        const file = &files[fileIndex];
+        if file.path != source && !endsWith(file.path, ".vobj") { filesOut.push(new NativeFile { path: clone(file.path), text: clone(file.text) }); }
+        fileIndex += 1;
+    }
+    const flags = splitCompileFlags(options, optimization);
+    let unitIndex = 0;
+    let units: NativeIrUnit[] = [clone(split.shared)];
+    unitIndex = 0; while unitIndex < split.functions.length { units.push(clone(split.functions[unitIndex])); unitIndex += 1; }
+    unitIndex = 0;
+    while unitIndex < units.length {
+        const unit = &units[unitIndex];
+        let key = "";
+        if cache.length > 0 {
+            match cacheKey(&version, &flags, &unit.text) { Ok(value) => { key = value; }, Err(_) => { key = ""; } }
+        }
+        let cached: string | null = null;
+        if key.length > 0 {
+            match cachedObjectPath(cache, key) { Ok(value) => { cached = value; }, Err(_) => { cached = null; } }
+        }
+        match cached {
+            path: string => { objects.push(clone(path)); },
+            null => {
+                const irPath = join(directory, "unit_" + unit.name + ".ll")?;
+                const objectPath = join(directory, "unit_" + unit.name + ".o")?;
+                filesOut.push(new NativeFile { path: irPath, text: unit.text });
+                let arguments = ["-x", "ir", "-c", optimization, "-g0", "-ffunction-sections", "-fdata-sections"];
+                addTarget(arguments, options); arguments.push(irPath); arguments.push("-o"); arguments.push(objectPath);
+                commands.push(new NativeCommand { program: options.clang, arguments: arguments, stage: "split LLVM IR compilation (" + unit.name + ")", parallel: 1, cacheKey: key, cacheObject: objectPath });
+                objects.push(objectPath);
+            },
+        }
+        unitIndex += 1;
+    }
+    let runtimeArguments = ["-std=c11", "-c", optimization, "-g0", "-ffunction-sections", "-fdata-sections"];
+    addTarget(runtimeArguments, options);
+    const runtimeSource = join(directory, "runtime.c")?;
+    runtimeArguments.push(runtimeSource); runtimeArguments.push("-o"); runtimeArguments.push(runtimeObject);
+    commands.push(new NativeCommand { program: options.clang, arguments: runtimeArguments, stage: "split runtime compilation", parallel: 1 });
+    if ffi.length > 0 {
+        let ffiArguments = ["-std=c11", "-c", optimization, "-g0", "-ffunction-sections", "-fdata-sections"];
+        addTarget(ffiArguments, options);
+        let includeIndex = 0;
+        while includeIndex < options.nativeIncludePaths.length { ffiArguments.push("-I"); ffiArguments.push(options.nativeIncludePaths[includeIndex]); includeIndex += 1; }
+        ffiArguments.push(join(directory, "ffi.c")?); ffiArguments.push("-o"); ffiArguments.push(ffiObject);
+        commands.push(new NativeCommand { program: options.clang, arguments: ffiArguments, stage: "split C ABI bridge compilation", parallel: 1 });
+    }
+    let link: string[] = [];
+    addTarget(link, options);
+    const consumerArgs = consumerRpathLinkArgsForTarget(&options.consumerRpaths, chosen)?;
+    let consumerIndex = 0; while consumerIndex < consumerArgs.length { link.push(consumerArgs[consumerIndex]); consumerIndex += 1; }
+    if apple { link.push("-Wl,-dead_strip"); } else if windows && !options.windowsGnu { link.push("-Xlinker"); link.push("/OPT:REF"); } else { link.push("-Wl,--gc-sections"); }
+    const names = publicNames(store, records, boundaries, false)?;
+    if names.length > 0 {
+        if apple {
+            let nameIndex = 0; while nameIndex < names.length { link.push("-Xlinker"); link.push("-exported_symbol"); link.push("-Xlinker"); link.push("_" + names[nameIndex]); nameIndex += 1; }
+        } else if windows {
+            if options.windowsGnu {
+                const definitions = join(directory, "exports.def")?; let content = "EXPORTS\n";
+                let nameIndex = 0; while nameIndex < names.length { content = content + names[nameIndex] + "\n"; nameIndex += 1; }
+                filesOut.push(new NativeFile { path: definitions, text: content }); link.push(definitions);
+            } else { let nameIndex = 0; while nameIndex < names.length { link.push("-Xlinker"); link.push("/EXPORT:" + names[nameIndex]); nameIndex += 1; } }
+        } else {
+            const dynamic = join(directory, "exports.dynamic")?; let content = "{\n";
+            let nameIndex = 0; while nameIndex < names.length { content = content + names[nameIndex] + ";\n"; link.push("-Wl,--undefined=" + names[nameIndex]); nameIndex += 1; }
+            content = content + "};\n"; filesOut.push(new NativeFile { path: dynamic, text: content }); link.push("-Wl,--dynamic-list=" + dynamic);
+        }
+    }
+    if ffi.length > 0 { link.push(ffiObject); }
+    let objectIndex = 0; while objectIndex < objects.length { link.push(objects[objectIndex]); objectIndex += 1; }
+    link.push(runtimeObject); link.push("-o"); link.push(artifact);
+    if linuxTarget(chosen, options.target) { link.push("-ldl"); }
+    if windows { link.push("-lshell32"); link.push("-lbcrypt"); } else { link.push("-lm"); }
+    commands.push(new NativeCommand { program: options.clang, arguments: link, stage: "split native linking" });
+    let jobs = options.splitJobs; if jobs < 1 { jobs = 1; } if jobs > 64 { jobs = 64; }
+    return Ok(new NativeToolchainPlan { _directory: directory, _artifact: artifact, _header: null, _files: filesOut, _commands: commands, _parallelJobs: jobs, _objectCache: cache });
+}
+
+fn enableObjectCache(cache: &string): string {
+    if cache.length == 0 { return ""; }
+    match createDirectory(cache) { Ok(_) => { return cache; }, Err(_) => { return ""; } }
+}
+
 export fn planNativeToolchain(store: &TypeStore, records: &NativeTypeCatalog, options: &NativeToolchainOptions,
     directory: &string, ir: &string, ffi: &string, header: &string, boundaries: &FfiPlan[], nativeObject: &string): Result<NativeToolchainPlan, string> {
     // Match the module emitter's finite 512 Mi UTF-16-unit output limit.
@@ -651,31 +890,38 @@ export fn planNativeToolchain(store: &TypeStore, records: &NativeTypeCatalog, op
     if ffi.length > 0 { files.push(new NativeFile { path: ffiPath, text: ffiText }); }
     let headerPath: string | null = null;
     if options.library { headerPath = join(directory, "api.h")?; match headerPath { path: string => { files.push(new NativeFile { path: path, text: header }); }, null => {} } }
-    let optimization = "-O0"; if options.release { optimization = "-O3"; }
+    let optimization = "-O0"; let debugInfo = "-g"; if options.release { optimization = "-O3"; }
+    else if options.devProfile { optimization = "-O2"; debugInfo = "-g0"; }
+    if options.splitParts > 1 {
+        if options.targetToolBundle != null { return Err("split native compilation does not support target tool bundles"); }
+        if options.memoryCheck { return Err("split native compilation does not support memory checks"); }
+        if debugInfo != "-g0" { return Err("split native compilation requires debug metadata to be disabled; use --dev"); }
+        return planSplitHosted(store, records, options, directory, source, program, ffiText, header, boundaries, files, optimization);
+    }
     match &options.targetToolBundle {
         bundle: CheckedTargetToolBundle => {
-            return planBundledLinux(store, records, options, bundle, directory, files, ffi.length > 0, headerPath, boundaries, optimization);
+            return planBundledLinux(store, records, options, bundle, directory, files, ffi.length > 0, headerPath, boundaries, optimization, debugInfo);
         },
         null => {},
     }
     const pic = options.library || options.dev; let commands: NativeCommand[] = [];
-    let llvmArgs: string[] = ["-x", "ir", "-c", optimization, "-g"];
+    let llvmArgs: string[] = ["-x", "ir", "-c", optimization, debugInfo];
     if pic { llvmArgs.push("-fPIC"); } addTarget(llvmArgs, options);
     llvmArgs.push(source); llvmArgs.push("-o"); llvmArgs.push(object);
     commands.push(command(options.clang, llvmArgs, "LLVM IR compilation"));
-    let runtimeArgs: string[] = ["-std=c11", "-c", optimization, "-ffunction-sections", "-fdata-sections", "-g"];
+    let runtimeArgs: string[] = ["-std=c11", "-c", optimization, "-ffunction-sections", "-fdata-sections", debugInfo];
     if pic { runtimeArgs.push("-fPIC"); } if options.dev { runtimeArgs.push("-DVEYRA_DEV_MODULE=1"); }
     addTarget(runtimeArgs, options); runtimeArgs.push(runtime); runtimeArgs.push("-o"); runtimeArgs.push(runtimeObject);
     commands.push(command(options.clang, runtimeArgs, "runtime compilation"));
     if ffi.length > 0 {
-        let ffiArgs: string[] = ["-std=c11", "-c", optimization, "-g", "-ffunction-sections", "-fdata-sections"];
+        let ffiArgs: string[] = ["-std=c11", "-c", optimization, debugInfo, "-ffunction-sections", "-fdata-sections"];
         if pic { ffiArgs.push("-fPIC"); } addTarget(ffiArgs, options);
         if options.nativeIncludePaths.length>64{return Err("native field accessor include root count exceeds 64");}
         let includeSeen=Map<string,bool>.make();let includeIndex=0;while includeIndex<options.nativeIncludePaths.length{const includePath=options.nativeIncludePaths[includeIndex];if includePath.length==0||!includePath.startsWith("/")||includePath.indexOf("\n")>=0||includePath.indexOf("\r")>=0||includeSeen.has(includePath){return Err("native field accessor include roots must be unique canonical absolute paths");}includeSeen.set(includePath,true);ffiArgs.push("-I");ffiArgs.push(includePath);includeIndex+=1;}
         ffiArgs.push(ffiPath); ffiArgs.push("-o"); ffiArgs.push(ffiObject);
         commands.push(command(options.clang, ffiArgs, "C ABI bridge compilation"));
     }
-    let link: string[] = ["-g"]; addTarget(link, options);
+    let link: string[] = [debugInfo]; addTarget(link, options);
     const consumerArgs=consumerRpathLinkArgsForTarget(&options.consumerRpaths,chosen)?;let consumerIndex=0;while consumerIndex<consumerArgs.length{link.push(consumerArgs[consumerIndex]);consumerIndex+=1;}
     if pic { if apple { link.push("-dynamiclib"); } else { link.push("-shared"); } }
     if options.dev && windows {
@@ -729,7 +975,7 @@ export fn planNativeToolchain(store: &TypeStore, records: &NativeTypeCatalog, op
     if linuxTarget(chosen, options.target) { link.push("-ldl"); }
     if windows { link.push("-lshell32"); link.push("-lbcrypt"); } else { link.push("-lm"); }
     commands.push(command(options.clang, link, "native linking"));
-    if apple {
+    if apple && debugInfo != "-g0" {
         if options.dsymutil.length == 0 { return Err( "Apple native builds require dsymutil"); }
         commands.push(command(options.dsymutil, [artifact, "-o", artifact + ".dSYM"], "debug symbol generation"));
     }
@@ -737,6 +983,11 @@ export fn planNativeToolchain(store: &TypeStore, records: &NativeTypeCatalog, op
 }
 // New-directory creation is exclusive. Failed builds keep their private
 // directory for diagnostics; the build manager may remove it after inspection.
+fn publishNativeObject(plan: &NativeToolchainPlan, item: &NativeCommand) {
+    if item.cacheKey.length == 0 || item.cacheObject.length == 0 || plan._objectCache.length == 0 { return; }
+    match publishCachedObject(plan._objectCache, item.cacheKey, item.cacheObject) { Ok(_) => {}, Err(_) => {} }
+}
+
 export fn executeNativeToolchain(plan: &NativeToolchainPlan): Result<string, string> {
     match &plan._toolBundle { bundle: CheckedTargetToolBundle => { revalidateTargetToolBundle(bundle)?; }, null => {} }
     if !createDirectory(plan._directory)? { return Err( "native build directory already exists: " + plan._directory); }
@@ -746,9 +997,28 @@ export fn executeNativeToolchain(plan: &NativeToolchainPlan): Result<string, str
     }
     index = 0;
     while index < plan._commands.length {
+        if plan._commands[index].parallel > 0 {
+            let jobs: ProcessJob[] = []; let items: NativeCommand[] = [];
+            while index < plan._commands.length && plan._commands[index].parallel > 0 {
+                const item = clone(plan._commands[index]);
+                jobs.push(new ProcessJob { label: clone(item.stage), program: clone(item.program), arguments: clone(item.arguments), directory: plan._directory });
+                items.push(item); index += 1;
+            }
+            const outcomes = runProcessJobs(&jobs, plan._parallelJobs, 1048576)?;
+            let position = 0;
+            while position < outcomes.length {
+                const outcome = &outcomes[position];
+                if outcome.timedOut { return Err( items[position].stage + " timed out (build directory: " + plan._directory + ")"); }
+                if outcome.status != 0 { return Err( items[position].stage + " failed with status " + toString(outcome.status) + " (build directory: " + plan._directory + "): " + outcome.stderr); }
+                publishNativeObject(plan, &items[position]);
+                position += 1;
+            }
+            continue;
+        }
         const item = clone(plan._commands[index]); let status = 0;
         match runProcess(item.program, item.arguments) { Ok(value) => { status = value; }, Err(message) => { return Err( item.stage + ": " + message); } }
         if status != 0 { return Err( item.stage + " failed with status " + toString(status) + " (build directory: " + plan._directory + ")"); }
+        publishNativeObject(plan, &item);
         index += 1;
     }
     match &plan._toolBundle { bundle: CheckedTargetToolBundle => { revalidateTargetToolBundle(bundle)?; }, null => {} }

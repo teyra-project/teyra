@@ -1,0 +1,1548 @@
+// Library-only application builder for HTTP services.
+//
+// This module is a thin application layer over std/server.Router,
+// std/tcp_server.TcpListener and std/io_loop.IoLoop. It adds a chainable route
+// table, typed errors, ordered lifecycle hooks, plugins, a socket-free
+// dispatch path and an owned listen loop. The HTTP/1 parser and transport stay
+// in their existing modules.
+import {
+    Json, JsonEntry, parse as parseJson, stringify as stringifyJson, integer as jsonInteger
+}
+from "std/json";
+import {
+    HttpRequest, HttpHeader
+}
+from "std/http1_request";
+import {
+    HttpResponse, HttpResponseHeader, TcpListener, HttpServeStats
+}
+from "std/tcp_server";
+import {
+    IoLoop, IoLoopError
+}
+from "std/io_loop";
+import {
+    Future, Poll
+}
+from "std/tasks";
+import {
+    Params, decodeComponent
+}
+from "std/routing/params";
+import {
+    Map
+}
+from "std/maps";
+import {
+    clone, share, read, write
+}
+from "std/memory";
+import {
+    startsWith, endsWith, toLowerCase, fromUtf8, utf8 as encodeUtf8, split, toString
+}
+from "std/text";
+import {
+    join
+}
+from "std/collections";
+import {
+    Router
+}
+from "std/server";
+const _MAX_ROUTES = 256;
+const _MAX_HOOKS = 64;
+const _MAX_BODY = 1048576;
+const _MAX_RESPONSE_BODY = 1048576;
+const _MAX_PATH = 2048;
+const _MAX_QUERY = 1024;
+const _MAX_QUERY_PARAMS = 64;
+const _MAX_HEADERS = 64;
+const _MAX_HEADER_NAME = 128;
+const _MAX_HEADER_VALUE = 8192;
+const _DEFAULT_MAX_REQUESTS = 16;
+// A client-visible, typed HTTP failure. `message` and `details` are intended
+// for the client; unexpected framework failures never become this value.
+export struct HttpError {
+    status: int;
+    code: string;
+    message: string;
+    details: Json | null = null;
+}
+export fn HttpError.make(status: int, code: &string, message: &string): Self => new Self {
+    status: status, code: code, message: message, details: null
+};
+export fn HttpError.withDetails(self: &move Self, details: Json): Self {
+    self.details = details;
+    return self;
+}
+export fn HttpError.badRequest(code: &string, message: &string): Self => HttpError.make(400, code, message);
+export fn HttpError.notFound(message: &string): Self => HttpError.make(404, "NotFound", message);
+export fn HttpError.internal(): Self => HttpError.make(500, "InternalServerError", "internal server error");
+// Aggregated builder failures. compile()/listen() report every invalid route
+// in registration order instead of stopping at the first chain call.
+export struct AppError {
+    messages: string[];
+}
+export fn AppError.message(self: &Self): string => join(self.messages, "; ");
+fn _appError(message: &string): AppError => new AppError {
+    messages: [message]
+};
+// The Phase 1 handler result. Schema-driven typed outputs arrive with the
+// schema phase; handlers construct this explicitly with Response helpers.
+export struct Response {
+    status: int;
+    headers: HttpResponseHeader[];
+    body: u8[];
+}
+export fn Response.make(status: int): Self => new Self {
+    status: status, headers: [], body: []
+};
+export fn Response.empty(status: int): Self => Response.make(status);
+export fn Response.text(text: &string): Result<Self, HttpError> {
+    const body = match encodeUtf8(text) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(HttpError.internal());
+        }
+    };
+    return Ok(new Self {
+        status: 200,
+        headers: [new HttpResponseHeader {
+            name: "Content-Type", value: "text/plain; charset=utf-8"
+        }],
+        body: body
+    });
+}
+export fn Response.html(text: &string): Result<Self, HttpError> {
+    const body = match encodeUtf8(text) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(HttpError.internal());
+        }
+    };
+    return Ok(new Self {
+        status: 200,
+        headers: [new HttpResponseHeader {
+            name: "Content-Type", value: "text/html; charset=utf-8"
+        }],
+        body: body
+    });
+}
+export fn Response.json(value: &Json): Result<Self, HttpError> {
+    const text = match stringifyJson(value) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(HttpError.internal());
+        }
+    };
+    return _jsonResponse(200, &text);
+}
+export fn Response.jsonText(text: &string): Result<Self, HttpError> {
+    match parseJson(text) {
+        Ok(_) => {}, Err(_) => {
+            return Err(HttpError.make(500, "InvalidResponse", "response JSON is invalid"));
+        }
+    }
+    return _jsonResponse(200, text);
+}
+fn _jsonResponse(status: int, text: &string): Result<Response, HttpError> {
+    const body = match encodeUtf8(text) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(HttpError.internal());
+        }
+    };
+    return Ok(new Response {
+        status: status,
+        headers: [new HttpResponseHeader {
+            name: "Content-Type", value: "application/json; charset=utf-8"
+        }],
+        body: body
+    });
+}
+export fn Response.bytes(body: &u8[]): Self => new Self {
+    status: 200, headers: [], body: clone(body)
+};
+// The last call for a given case-insensitive name wins. Transport framing
+// headers are rejected when the response leaves the application.
+export fn Response.withHeader(self: &move Self, name: &string, value: &string): Self {
+    _setHeader(self.headers, name, value);
+    return self;
+}
+export fn Response.setHeader(self: &mut Self, name: &string, value: &string): void {
+    _setHeader(self.headers, name, value);
+}
+export fn Response.withStatus(self: &move Self, status: int): Self {
+    self.status = status;
+    return self;
+}
+fn _setHeader(headers: &mut HttpResponseHeader[], name: &string, value: &string) {
+    const lower = toLowerCase(name);
+    let index = 0;
+    while index < headers.length {
+        if toLowerCase(&headers[index].name) == lower {
+            headers[index].value = value;
+            return;
+        }
+        index += 1;
+    }
+    headers.push(new HttpResponseHeader {
+        name: name, value: value
+    });
+}
+fn _errorResponse(error: &HttpError): Response {
+    let status = error.status;
+    if status < 400 || status > 599 {
+        status = 500;
+    }
+    let message = error.message;
+    let code = error.code;
+    if code.length == 0 {
+        code = "HttpError";
+    }
+    if message.length > 1024 {
+        message = message.slice(0, 1024);
+    }
+    let entries: JsonEntry[] = [new JsonEntry {
+        key: "error", value: Json.String(code)
+    }, new JsonEntry {
+        key: "message", value: Json.String(message)
+    }];
+    match &error.details {
+        details: Json => {
+            entries.push(new JsonEntry {
+                key: "details", value: clone(details)
+            });
+        }, null => {}
+    }
+    const value = Json.Object(entries);
+    const text = match stringifyJson(&value) {
+        Ok(value) => value,
+        Err(_) => {
+            return _opaque500();
+        }
+    };
+    const body = match encodeUtf8(&text) {
+        Ok(value) => value,
+        Err(_) => {
+            return _opaque500();
+        }
+    };
+    return new Response {
+        status: status,
+        headers: [new HttpResponseHeader {
+            name: "Content-Type", value: "application/json; charset=utf-8"
+        }],
+        body: body
+    };
+}
+fn _opaque500(): Response {
+    return new Response {
+        status: 500,
+        headers: [new HttpResponseHeader {
+            name: "Content-Type", value: "application/json; charset=utf-8"
+        }],
+        body: _encodeAscii("{\"error\":\"InternalServerError\",\"message\":\"internal server error\"}")
+    };
+}
+fn _encodeAscii(text: &string): u8[] {
+    let result: u8[] = [];
+    let index = 0;
+    while index < text.length {
+        match text.codeUnitAt(index) {
+            Ok(unit) => {
+                result.push(u8(unit % 256));
+            }, Err(_) => {}
+        }
+        index += 1;
+    }
+    return result;
+}
+// The request-scoped context. Phase 1 deliberately exposes no string-keyed
+// mutable state: typed derive/resolve state is a later phase. Request data is
+// read-only, and params/query are nominal maps populated before hooks run.
+export struct Context {
+    request: HttpRequest;
+    path: string;
+    query: Params;
+    params: Params;
+    private _error: HttpError | null;
+}
+export fn Context.method(self: &Self): &string => self.request.method;
+export fn Context.target(self: &Self): &string => self.request.target;
+export fn Context.version(self: &Self): &string => self.request.version;
+export fn Context.headers(self: &Self): &HttpHeader[] => self.request.headers;
+export fn Context.body(self: &Self): &u8[] => self.request.body;
+export fn Context.bodyLength(self: &Self): int => self.request.body.length;
+fn _headerValue(request: &HttpRequest, name: &string): string | null {
+    const lower = toLowerCase(name);
+    let index = 0;
+    while index < request.headers.length {
+        if toLowerCase(&request.headers[index].name) == lower {
+            return request.headers[index].value;
+        }
+        index += 1;
+    }
+    return null;
+}
+export fn Context.header(self: &Self, name: &string): string | null => _headerValue(self.request, name);
+export fn Context.param(self: &Self, name: &string): string | null => self.params.get(name);
+export fn Context.queryParam(self: &Self, name: &string): string | null => self.query.get(name);
+export fn Context.queryValue(self: &Self, name: &string): string | null => self.query.get(name);
+export fn Context.bodyText(self: &Self): Result<string, HttpError> {
+    match fromUtf8(self.request.body) {
+        Ok(text) => {
+            return Ok(text);
+        }, Err(_) => {
+            return Err(HttpError.badRequest("InvalidBodyEncoding", "request body is not valid UTF-8"));
+        }
+    }
+}
+export fn Context.bodyJson(self: &Self): Result<Json, HttpError> {
+    const text = self.bodyText()?;
+    match parseJson(&text) {
+        Ok(value) => {
+            return Ok(value);
+        }, Err(message) => {
+            return Err(HttpError.make(400, "InvalidJson", message));
+        }
+    }
+}
+fn _unitAt(text: &string, index: int): int {
+    return match text.codeUnitAt(index) {
+        Ok(value) => value,
+        Err(_) => -1
+    };
+}
+fn _parseCanonicalInt(text: &string): Result<int, HttpError> {
+    if text.length == 0 || text.length > 11 {
+        return Err(HttpError.badRequest("InvalidNumber", "number must be a canonical decimal integer"));
+    }
+    let start = 0;
+    let negative = false;
+    if _unitAt(text, 0) == 45 {
+        negative = true;
+        start = 1;
+        if text.length == 1 {
+            return Err(HttpError.badRequest("InvalidNumber", "number contains only a sign"));
+        }
+    }
+    if text.length - start > 1 && _unitAt(text, start) == 48 {
+        return Err(HttpError.badRequest("InvalidNumber", "number has a leading zero"));
+    }
+    let value = 0;
+    let index = start;
+    const limit = 214748364;
+    const bound = match negative {
+        true => 8,
+        false => 7
+    };
+    while index < text.length {
+        const unit = _unitAt(text, index);
+        if unit < 48 || unit > 57 {
+            return Err(HttpError.badRequest("InvalidNumber", "number is not ASCII decimal"));
+        }
+        const digit = unit - 48;
+        if value > limit || (value == limit && digit > bound) {
+            return Err(HttpError.badRequest("InvalidNumber", "number is outside the signed 32-bit range"));
+        }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    if negative {
+        value = -value;
+    }
+    return Ok(value);
+}
+export fn Context.paramInt(self: &Self, name: &string): Result<int, HttpError> {
+    return match self.params.get(name) {
+        value: string => _parseCanonicalInt(&value),
+        null => Err(HttpError.badRequest("MissingParameter", "missing path parameter: " + name))
+    };
+}
+export fn Context.queryInt(self: &Self, name: &string): Result<int, HttpError> {
+    return match self.query.get(name) {
+        value: string => _parseCanonicalInt(&value),
+        null => Err(HttpError.badRequest("MissingParameter", "missing query parameter: " + name))
+    };
+}
+export type Handler = fn(&Context): Result<Response, HttpError>;
+export type RequestHook = fn(&Context): Result<Response | null, HttpError>;
+export type AfterHandleHook = fn(&Context, &Response): Result<Response, HttpError>;
+export type ErrorHook = fn(&Context, &HttpError): Result<Response, HttpError>;
+struct _Hooks {
+    request: RequestHook[];
+    before: RequestHook[];
+    after: AfterHandleHook[];
+    error: ErrorHook[];
+}
+fn _emptyHooks(): _Hooks => new _Hooks {
+    request: [], before: [], after: [], error: []
+};
+enum _RouteKind { Exact, Integer }
+struct _RouteDef {
+    method: string;
+    path: string;
+    kind: _RouteKind;
+    handler: Handler;
+}
+struct _AppState {
+    name: string;
+    routes: _RouteDef[];
+    hooks: _Hooks;
+    errors: string[];
+    fallback: Handler | null;
+    prefix: string;
+    compiled: Router | null;
+    listener: TcpListener | null;
+}
+// App is a shared builder handle: fluent calls mutate its route table and
+// return the same handle, so a derived value and its source observe one
+// registration order. The compile cache is per handle owner, not global.
+export struct App {
+    private _state: Shared<_AppState>;
+}
+export fn App.make(name: &string): Self => new Self {
+    _state: share(new _AppState {
+        name: name, routes: [], hooks: _emptyHooks(), errors: [], fallback: null, prefix: "", compiled: null, listener: null
+    })
+};
+export fn App.name(self: &Self): string => read(self._state, state => state.name);
+fn _targetPath(target: &string): string {
+    const marker = target.indexOf("?");
+    if marker < 0 {
+        return target;
+    }
+    return target.slice(0, marker);
+}
+fn _pathUnitValid(unit: int): bool => unit >= 32 && unit != 92;
+fn _routeShape(path: &string): Result<_RouteKind, string> {
+    if path.length == 0 || path.length > _MAX_PATH || !startsWith(path, "/") {
+        return Err("route path must be an absolute path of at most 2048 code units");
+    }
+    if path.indexOf("?") >= 0 || path.indexOf("#") >= 0 {
+        return Err("route path cannot contain a query or fragment");
+    }
+    let index = 0;
+    while index < path.length {
+        const unit = match path.codeUnitAt(index) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err("route path is not valid text");
+            }
+        };
+        if !_pathUnitValid(unit) {
+            return Err("route path contains a control character or backslash");
+        }
+        index += 1;
+    }
+    const open = path.indexOf("{");
+    if open < 0 {
+        if path.indexOf("}") >= 0 {
+            return Err("route path has an unmatched closing brace");
+        }
+        return Ok(_RouteKind.Exact);
+    }
+    // Phase 1 intentionally reuses the Router's single terminal integer
+    // parameter. General path patterns belong to the schema phase.
+    if !endsWith(path, "/{id}") || open != path.length - 4 || path.indexOf("{", open + 1) >= 0 || path.indexOf("}") != open + 3 {
+        return Err("route path parameters are limited to one terminal /{id}");
+    }
+    return Ok(_RouteKind.Integer);
+}
+fn _joinPath(prefix: &string, path: &string): string {
+    if path == "/" {
+        if prefix.length == 0 {
+            return "/";
+        }
+        return prefix;
+    }
+    if prefix.length == 0 || prefix == "/" {
+        return path;
+    }
+    if endsWith(prefix, "/") {
+        return prefix + path.slice(1, path.length);
+    }
+    return prefix + path;
+}
+fn _normalizePrefix(prefix: &string): Result<string, string> {
+    if prefix.length == 0 || !startsWith(prefix, "/") || prefix.length > _MAX_PATH {
+        return Err("group prefix must be an absolute path of at most 2048 code units");
+    }
+    if prefix.indexOf("?") >= 0 || prefix.indexOf("#") >= 0 || prefix.indexOf("{") >= 0 || prefix.indexOf("}") >= 0 {
+        return Err("group prefix cannot contain a query, fragment or path parameter");
+    }
+    let index = 0;
+    while index < prefix.length {
+        const unit = match prefix.codeUnitAt(index) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err("group prefix is not valid text");
+            }
+        };
+        if !_pathUnitValid(unit) {
+            return Err("group prefix contains a control character or backslash");
+        }
+        index += 1;
+    }
+    if prefix == "/" {
+        return Ok("/");
+    }
+    if endsWith(prefix, "/") {
+        return Ok(prefix.slice(0, prefix.length - 1));
+    }
+    return Ok(prefix);
+}
+fn _combinePrefix(current: &string, prefix: &string): Result<string, string> {
+    const normalized = _normalizePrefix(prefix)?;
+    if normalized == "/" {
+        return Ok(current);
+    }
+    if current.length == 0 || current == "/" {
+        return Ok(normalized);
+    }
+    return Ok(current + normalized);
+}
+fn _sameRoute(left: &_RouteDef, method: &string, path: &string, kind: _RouteKind): bool {
+    if left.method != method || left.path != path {
+        return false;
+    }
+    return match left.kind {
+        _RouteKind.Exact => match kind {
+            _RouteKind.Exact => true,
+            _RouteKind.Integer => false
+        },
+        _RouteKind.Integer => match kind {
+            _RouteKind.Integer => true,
+            _RouteKind.Exact => false
+        }
+    };
+}
+fn _recordRouteError(state: &mut _AppState, method: &string, path: &string, message: &string) {
+    state.errors.push("route " + method + " " + path + ": " + message);
+    state.compiled = null;
+}
+// Registers one route. Validation failures are recorded on the builder and
+// reported later by compile/listen; tryGet-style callers receive the same
+// message immediately.
+fn _registerRoute(state: &Shared<_AppState>, method: &string, rawPath: &string, handler: Handler): Result<null, string> {
+    const failure = write(state, state => {
+        const path = _joinPath(state.prefix, rawPath);
+        const kind = match _routeShape(&path) {
+            Ok(value) => value,
+            Err(message) => {
+                _recordRouteError(state, method, &path, &message);
+                return message;
+            }
+        };
+        let index = 0;
+        while index < state.routes.length {
+            if _sameRoute(&state.routes[index], method, &path, kind) {
+                const message = "duplicate method and path";
+                _recordRouteError(state, method, &path, &message);
+                return message;
+            }
+            index += 1;
+        }
+        if state.routes.length >= _MAX_ROUTES {
+            const message = "route limit exceeded";
+            _recordRouteError(state, method, &path, &message);
+            return message;
+        }
+        state.routes.push(new _RouteDef {
+            method: method, path: path, kind: kind, handler: clone(handler)
+        });
+        state.compiled = null;
+        return "";
+    });
+    if failure.length > 0 {
+        return Err(failure);
+    }
+    return Ok(null);
+}
+fn _addRequestHook(hooks: &mut RequestHook[], hook: RequestHook, errors: &mut string[], label: &string) {
+    if hooks.length >= _MAX_HOOKS {
+        errors.push(label + " limit exceeded");
+        return;
+    }
+    hooks.push(clone(hook));
+}
+fn _addAfterHook(hooks: &mut AfterHandleHook[], hook: AfterHandleHook, errors: &mut string[], label: &string) {
+    if hooks.length >= _MAX_HOOKS {
+        errors.push(label + " limit exceeded");
+        return;
+    }
+    hooks.push(clone(hook));
+}
+fn _addErrorHook(hooks: &mut ErrorHook[], hook: ErrorHook, errors: &mut string[], label: &string) {
+    if hooks.length >= _MAX_HOOKS {
+        errors.push(label + " limit exceeded");
+        return;
+    }
+    hooks.push(clone(hook));
+}
+export fn App.get(self: &Self, path: &string, handler: Handler): Self {
+    let ignored = _registerRoute(self._state, "GET", path, handler);
+    return clone(self);
+}
+export fn App.post(self: &Self, path: &string, handler: Handler): Self {
+    let ignored = _registerRoute(self._state, "POST", path, handler);
+    return clone(self);
+}
+export fn App.put(self: &Self, path: &string, handler: Handler): Self {
+    let ignored = _registerRoute(self._state, "PUT", path, handler);
+    return clone(self);
+}
+export fn App.patch(self: &Self, path: &string, handler: Handler): Self {
+    let ignored = _registerRoute(self._state, "PATCH", path, handler);
+    return clone(self);
+}
+export fn App.delete(self: &Self, path: &string, handler: Handler): Self {
+    let ignored = _registerRoute(self._state, "DELETE", path, handler);
+    return clone(self);
+}
+fn _tryRoute(self: &App, method: &string, path: &string, handler: Handler): Result<App, AppError> {
+    match _registerRoute(self._state, method, path, handler) {
+        Ok(_) => {
+            return Ok(clone(self));
+        }, Err(message) => {
+            // try variants return the failure immediately, so it must not
+            // poison a later compile() of the surviving builder.
+            write(self._state, state => {
+                if state.errors.length > 0 {
+                    const last = state.errors.length - 1;
+                    state.errors.splice(last, 1);
+                }
+            });
+            return Err(_appError(message));
+        }
+    }
+}
+export fn App.tryGet(self: &Self, path: &string, handler: Handler): Result<Self, AppError> => _tryRoute(self, "GET", path, handler);
+export fn App.tryPost(self: &Self, path: &string, handler: Handler): Result<Self, AppError> => _tryRoute(self, "POST", path, handler);
+export fn App.tryPut(self: &Self, path: &string, handler: Handler): Result<Self, AppError> => _tryRoute(self, "PUT", path, handler);
+export fn App.tryPatch(self: &Self, path: &string, handler: Handler): Result<Self, AppError> => _tryRoute(self, "PATCH", path, handler);
+export fn App.tryDelete(self: &Self, path: &string, handler: Handler): Result<Self, AppError> => _tryRoute(self, "DELETE", path, handler);
+export fn App.onRequest(self: &Self, hook: RequestHook): Self {
+    write(self._state, state => {
+        let hooks = clone(state.hooks.request);
+        let errors = clone(state.errors);
+        _addRequestHook(hooks, clone(hook), errors, "onRequest");
+        state.hooks.request = hooks;
+        state.errors = errors;
+        state.compiled = null;
+    });
+    return clone(self);
+}
+export fn App.onBeforeHandle(self: &Self, hook: RequestHook): Self {
+    write(self._state, state => {
+        let hooks = clone(state.hooks.before);
+        let errors = clone(state.errors);
+        _addRequestHook(hooks, clone(hook), errors, "onBeforeHandle");
+        state.hooks.before = hooks;
+        state.errors = errors;
+        state.compiled = null;
+    });
+    return clone(self);
+}
+export fn App.onAfterHandle(self: &Self, hook: AfterHandleHook): Self {
+    write(self._state, state => {
+        let hooks = clone(state.hooks.after);
+        let errors = clone(state.errors);
+        _addAfterHook(hooks, clone(hook), errors, "onAfterHandle");
+        state.hooks.after = hooks;
+        state.errors = errors;
+        state.compiled = null;
+    });
+    return clone(self);
+}
+export fn App.onError(self: &Self, hook: ErrorHook): Self {
+    write(self._state, state => {
+        let hooks = clone(state.hooks.error);
+        let errors = clone(state.errors);
+        _addErrorHook(hooks, clone(hook), errors, "onError");
+        state.hooks.error = hooks;
+        state.errors = errors;
+        state.compiled = null;
+    });
+    return clone(self);
+}
+export fn App.fallback(self: &Self, handler: Handler): Self {
+    write(self._state, state => {
+        state.fallback = clone(handler);
+        state.compiled = null;
+    });
+    return clone(self);
+}
+export fn App.group(self: &Self, prefix: &string, builder: &fn(App): App): Self {
+    const previous = read(self._state, state => state.prefix);
+    const combined = match _combinePrefix(&previous, prefix) {
+        Ok(value) => value,
+        Err(message) => {
+            write(self._state, state => {
+                state.errors.push("group " + prefix + ": " + message);
+                state.compiled = null;
+            });
+            return clone(self);
+        }
+    };
+    write(self._state, state => {
+        state.prefix = combined;
+        state.compiled = null;
+    });
+    const result = builder(clone(self));
+    write(self._state, state => {
+        state.prefix = previous;
+        state.compiled = null;
+    });
+    return result;
+}
+// A plugin is a reusable builder value. It owns routes and hooks until use();
+// applying it appends them at the current registration point.
+export struct Plugin {
+    private _state: Shared<_PluginState>;
+}
+struct _PluginState {
+    name: string;
+    routes: _RouteDef[];
+    hooks: _Hooks;
+    errors: string[];
+    prefix: string;
+}
+export fn Plugin.make(name: &string): Self => new Self {
+    _state: share(new _PluginState {
+        name: name, routes: [], hooks: _emptyHooks(), errors: [], prefix: ""
+    })
+};
+export fn Plugin.name(self: &Self): string => read(self._state, state => state.name);
+fn _registerPluginRoute(state: &Shared<_PluginState>, method: &string, rawPath: &string, handler: Handler): Result<null, string> {
+    const failure = write(state, state => {
+        const path = _joinPath(state.prefix, rawPath);
+        const kind = match _routeShape(&path) {
+            Ok(value) => value,
+            Err(message) => {
+                state.errors.push("route " + method + " " + path + ": " + message);
+                return message;
+            }
+        };
+        let index = 0;
+        while index < state.routes.length {
+            if _sameRoute(&state.routes[index], method, &path, kind) {
+                const message = "duplicate method and path";
+                state.errors.push("route " + method + " " + path + ": " + message);
+                return message;
+            }
+            index += 1;
+        }
+        if state.routes.length >= _MAX_ROUTES {
+            const message = "route limit exceeded";
+            state.errors.push("route " + method + " " + path + ": " + message);
+            return message;
+        }
+        state.routes.push(new _RouteDef {
+            method: method, path: path, kind: kind, handler: clone(handler)
+        });
+        return "";
+    });
+    if failure.length > 0 {
+        return Err(failure);
+    }
+    return Ok(null);
+}
+export fn Plugin.get(self: &Self, path: &string, handler: Handler): Self {
+    let ignored = _registerPluginRoute(self._state, "GET", path, handler);
+    return clone(self);
+}
+export fn Plugin.post(self: &Self, path: &string, handler: Handler): Self {
+    let ignored = _registerPluginRoute(self._state, "POST", path, handler);
+    return clone(self);
+}
+export fn Plugin.put(self: &Self, path: &string, handler: Handler): Self {
+    let ignored = _registerPluginRoute(self._state, "PUT", path, handler);
+    return clone(self);
+}
+export fn Plugin.patch(self: &Self, path: &string, handler: Handler): Self {
+    let ignored = _registerPluginRoute(self._state, "PATCH", path, handler);
+    return clone(self);
+}
+export fn Plugin.delete(self: &Self, path: &string, handler: Handler): Self {
+    let ignored = _registerPluginRoute(self._state, "DELETE", path, handler);
+    return clone(self);
+}
+export fn Plugin.onRequest(self: &Self, hook: RequestHook): Self {
+    write(self._state, state => {
+        let hooks = clone(state.hooks.request);
+        let errors = clone(state.errors);
+        _addRequestHook(hooks, clone(hook), errors, "onRequest");
+        state.hooks.request = hooks;
+        state.errors = errors;
+    });
+    return clone(self);
+}
+export fn Plugin.onBeforeHandle(self: &Self, hook: RequestHook): Self {
+    write(self._state, state => {
+        let hooks = clone(state.hooks.before);
+        let errors = clone(state.errors);
+        _addRequestHook(hooks, clone(hook), errors, "onBeforeHandle");
+        state.hooks.before = hooks;
+        state.errors = errors;
+    });
+    return clone(self);
+}
+export fn Plugin.onAfterHandle(self: &Self, hook: AfterHandleHook): Self {
+    write(self._state, state => {
+        let hooks = clone(state.hooks.after);
+        let errors = clone(state.errors);
+        _addAfterHook(hooks, clone(hook), errors, "onAfterHandle");
+        state.hooks.after = hooks;
+        state.errors = errors;
+    });
+    return clone(self);
+}
+export fn Plugin.onError(self: &Self, hook: ErrorHook): Self {
+    write(self._state, state => {
+        let hooks = clone(state.hooks.error);
+        let errors = clone(state.errors);
+        _addErrorHook(hooks, clone(hook), errors, "onError");
+        state.hooks.error = hooks;
+        state.errors = errors;
+    });
+    return clone(self);
+}
+export fn Plugin.group(self: &Self, prefix: &string, builder: &fn(Plugin): Plugin): Self {
+    const previous = read(self._state, state => state.prefix);
+    const combined = match _combinePrefix(&previous, prefix) {
+        Ok(value) => value,
+        Err(message) => {
+            write(self._state, state => {
+                state.errors.push("group " + prefix + ": " + message);
+            });
+            return clone(self);
+        }
+    };
+    write(self._state, state => {
+        state.prefix = combined;
+    });
+    const result = builder(clone(self));
+    write(self._state, state => {
+        state.prefix = previous;
+    });
+    return result;
+}
+export fn Plugin.use(self: &Self, plugin: Plugin): Self {
+    const routes = read(plugin._state, state => clone(state.routes));
+    const hooks = read(plugin._state, state => clone(state.hooks));
+    const errors = read(plugin._state, state => clone(state.errors));
+    const pluginName = read(plugin._state, state => state.name);
+    write(self._state, state => {
+        let requestHooks = clone(state.hooks.request);
+        let beforeHooks = clone(state.hooks.before);
+        let afterHooks = clone(state.hooks.after);
+        let errorHooks = clone(state.hooks.error);
+        let mergedErrors = clone(state.errors);
+        let index = 0;
+        while index < errors.length {
+            mergedErrors.push("plugin " + pluginName + ": " + errors[index]);
+            index += 1;
+        }
+        index = 0;
+        while index < hooks.request.length {
+            _addRequestHook(requestHooks, clone(&hooks.request[index]), mergedErrors, "onRequest");
+            index += 1;
+        }
+        index = 0;
+        while index < hooks.before.length {
+            _addRequestHook(beforeHooks, clone(&hooks.before[index]), mergedErrors, "onBeforeHandle");
+            index += 1;
+        }
+        index = 0;
+        while index < hooks.after.length {
+            _addAfterHook(afterHooks, clone(&hooks.after[index]), mergedErrors, "onAfterHandle");
+            index += 1;
+        }
+        index = 0;
+        while index < hooks.error.length {
+            _addErrorHook(errorHooks, clone(&hooks.error[index]), mergedErrors, "onError");
+            index += 1;
+        }
+        state.hooks.request = requestHooks;
+        state.hooks.before = beforeHooks;
+        state.hooks.after = afterHooks;
+        state.hooks.error = errorHooks;
+        state.errors = mergedErrors;
+    });
+    let index = 0;
+    while index < routes.length {
+        const route = &routes[index];
+        let ignored = _registerPluginRoute(self._state, route.method, route.path, clone(route.handler));
+        index += 1;
+    }
+    return clone(self);
+}
+export fn App.use(self: &Self, plugin: Plugin): Self {
+    const routes = read(plugin._state, state => clone(state.routes));
+    const hooks = read(plugin._state, state => clone(state.hooks));
+    const errors = read(plugin._state, state => clone(state.errors));
+    const pluginName = read(plugin._state, state => state.name);
+    write(self._state, state => {
+        let requestHooks = clone(state.hooks.request);
+        let beforeHooks = clone(state.hooks.before);
+        let afterHooks = clone(state.hooks.after);
+        let errorHooks = clone(state.hooks.error);
+        let mergedErrors = clone(state.errors);
+        let index = 0;
+        while index < errors.length {
+            mergedErrors.push("plugin " + pluginName + ": " + errors[index]);
+            index += 1;
+        }
+        index = 0;
+        while index < hooks.request.length {
+            _addRequestHook(requestHooks, clone(&hooks.request[index]), mergedErrors, "onRequest");
+            index += 1;
+        }
+        index = 0;
+        while index < hooks.before.length {
+            _addRequestHook(beforeHooks, clone(&hooks.before[index]), mergedErrors, "onBeforeHandle");
+            index += 1;
+        }
+        index = 0;
+        while index < hooks.after.length {
+            _addAfterHook(afterHooks, clone(&hooks.after[index]), mergedErrors, "onAfterHandle");
+            index += 1;
+        }
+        index = 0;
+        while index < hooks.error.length {
+            _addErrorHook(errorHooks, clone(&hooks.error[index]), mergedErrors, "onError");
+            index += 1;
+        }
+        state.hooks.request = requestHooks;
+        state.hooks.before = beforeHooks;
+        state.hooks.after = afterHooks;
+        state.hooks.error = errorHooks;
+        state.errors = mergedErrors;
+    });
+    let index = 0;
+    while index < routes.length {
+        const route = &routes[index];
+        let ignored = _registerRoute(self._state, route.method, route.path, clone(route.handler));
+        index += 1;
+    }
+    return clone(self);
+}
+fn _parseQuery(text: &string): Result<Params, HttpError> {
+    let result = Params.make();
+    if text.length == 0 {
+        return Ok(result);
+    }
+    if text.length > _MAX_QUERY {
+        return Err(HttpError.badRequest("InvalidQuery", "query string exceeds 1024 code units"));
+    }
+    const pairs = split(text, "&");
+    if pairs.length > _MAX_QUERY_PARAMS {
+        return Err(HttpError.badRequest("InvalidQuery", "query string has more than 64 parameters"));
+    }
+    let index = 0;
+    while index < pairs.length {
+        const pair = &pairs[index];
+        const equals = pair.indexOf("=");
+        if equals <= 0 || pair.indexOf("=", equals + 1) >= 0 {
+            return Err(HttpError.badRequest("InvalidQuery", "query parameter must be one nonempty name=value pair"));
+        }
+        const rawName = pair.slice(0, equals);
+        const rawValue = pair.slice(equals + 1, pair.length);
+        const name = match decodeComponent(&rawName) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(HttpError.badRequest("InvalidQuery", "query parameter name is not valid percent-encoded UTF-8"));
+            }
+        };
+        const value = match decodeComponent(&rawValue) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(HttpError.badRequest("InvalidQuery", "query parameter value is not valid percent-encoded UTF-8"));
+            }
+        };
+        if name.length == 0 {
+            return Err(HttpError.badRequest("InvalidQuery", "query parameter name is empty"));
+        }
+        if result.has(&name) {
+            return Err(HttpError.badRequest("InvalidQuery", "duplicate query parameter: " + name));
+        }
+        result.set(name, value);
+        index += 1;
+    }
+    return Ok(result);
+}
+fn _contextError(request: &HttpRequest, params: Params): Context {
+    let path = request.target;
+    let queryText = "";
+    let error: HttpError | null = null;
+    const marker = request.target.indexOf("?");
+    if marker >= 0 {
+        path = request.target.slice(0, marker);
+        queryText = request.target.slice(marker + 1, request.target.length);
+    }
+    if request.target.indexOf("#") >= 0 {
+        error = HttpError.badRequest("InvalidPath", "request target cannot contain a fragment");
+    } else if path.length == 0 || path.length > _MAX_PATH || !startsWith(&path, "/") {
+        error = HttpError.badRequest("InvalidPath", "request target must use an absolute path");
+    }
+    let query = Params.make();
+    if error == null {
+        match _parseQuery(&queryText) {
+            Ok(value) => {
+                query = value;
+            }, Err(failure) => {
+                error = failure;
+            }
+        }
+    }
+    return new Context {
+        request: clone(request), path: path, query: query, params: params, _error: error
+    };
+}
+fn _paramsForId(id: int): Params {
+    let params = Params.make();
+    params.set("id", toString(id));
+    return params;
+}
+struct _RouteMatch {
+    index: int;
+    params: Params;
+}
+fn _emptyMatch(): _RouteMatch => new _RouteMatch {
+    index: -1, params: Params.make()
+};
+fn _positiveId(path: &string, base: &string): int {
+    if path.length <= base.length + 1 || !startsWith(path, base) || path.slice(base.length, base.length + 1) != "/" {
+        return -1;
+    }
+    const raw = path.slice(base.length + 1, path.length);
+    if raw.length > 10 {
+        return -1;
+    }
+    let value = 0;
+    let index = 0;
+    while index < raw.length {
+        const unit = match raw.codeUnitAt(index) {
+            Ok(unit) => unit,
+            Err(_) => {
+                return -1;
+            }
+        };
+        if unit < 48 || unit > 57 {
+            return -1;
+        }
+        const digit = unit - 48;
+        if value > (2147483647 - digit) / 10 {
+            return -1;
+        }
+        value = value * 10 + digit;
+        index += 1;
+    }
+    if value <= 0 {
+        return -1;
+    }
+    return value;
+}
+fn _matchRoute(state: &_AppState, request: &HttpRequest): _RouteMatch {
+    const path = _targetPath(&request.target);
+    let index = 0;
+    while index < state.routes.length {
+        const route = &state.routes[index];
+        if route.method == request.method {
+            match route.kind {
+                _RouteKind.Exact => {
+                    if route.path == path {
+                        return new _RouteMatch {
+                            index: index, params: Params.make()
+                        };
+                    }
+                }, _RouteKind.Integer => {
+                    const base = route.path.slice(0, route.path.length - 5);
+                    const id = _positiveId(&path, &base);
+                    if id > 0 {
+                        return new _RouteMatch {
+                            index: index, params: _paramsForId(id)
+                        };
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    return _emptyMatch();
+}
+fn _runErrorHooks(context: &Context, error: &HttpError, hooks: &ErrorHook[]): Response {
+    let response: Response | null = null;
+    const items = clone(hooks);
+    let index = 0;
+    while index < items.length {
+        match items[index](context, error) {
+            Ok(value) => {
+                response = value;
+            }, Err(_) => {
+                // A hook may observe an error and decline to map it; the
+                // next registered hook still gets a chance.
+            }
+        }
+        index += 1;
+    }
+    match &response {
+        value: Response => {
+            return clone(value);
+        }, null => {
+            return _errorResponse(error);
+        }
+    }
+}
+fn _runBeforeHooks(context: &Context, hooks: &RequestHook[], errorHooks: &ErrorHook[]): Response | null {
+    const items = clone(hooks);
+    let index = 0;
+    while index < items.length {
+        match items[index](context) {
+            Ok(value) => {
+                match value {
+                    response: Response => {
+                        return response;
+                    }, null => {}
+                }
+            }, Err(error) => {
+                return _runErrorHooks(context, &error, errorHooks);
+            }
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _runAfterHooks(context: &Context, response: &Response, hooks: &AfterHandleHook[], errorHooks: &ErrorHook[]): Response {
+    const items = clone(hooks);
+    let current = clone(response);
+    let index = 0;
+    while index < items.length {
+        match items[index](context, &current) {
+            Ok(value) => {
+                current = value;
+            }, Err(error) => {
+                return _runErrorHooks(context, &error, errorHooks);
+            }
+        }
+        index += 1;
+    }
+    return current;
+}
+fn _validHeaderName(name: &string): bool {
+    if name.length == 0 || name.length > _MAX_HEADER_NAME {
+        return false;
+    }
+    let index = 0;
+    while index < name.length {
+        const unit = match name.codeUnitAt(index) {
+            Ok(value) => value,
+            Err(_) => {
+                return false;
+            }
+        };
+        const alpha = unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122;
+        const digit = unit >= 48 && unit <= 57;
+        const mark = unit == 33 || unit == 35 || unit == 36 || unit == 37 || unit == 38 || unit == 39 || unit == 42 || unit == 43 || unit == 45 || unit == 46 || unit == 94 || unit == 95 || unit == 96 || unit == 124 || unit == 126;
+        if !alpha && !digit && !mark {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validHeaderValue(value: &string): bool {
+    if value.length > _MAX_HEADER_VALUE {
+        return false;
+    }
+    let index = 0;
+    while index < value.length {
+        const unit = match value.codeUnitAt(index) {
+            Ok(value) => value,
+            Err(_) => {
+                return false;
+            }
+        };
+        if (unit < 32 && unit != 9) || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _forbiddenHeader(name: &string): bool {
+    const lower = toLowerCase(name);
+    return lower == "content-length" || lower == "transfer-encoding" || lower == "connection";
+}
+fn _responseToHttp(response: &Response): Result<HttpResponse, string> {
+    if response.status < 200 || response.status > 599 {
+        return Err("response status must be in 200..599");
+    }
+    if response.body.length > _MAX_RESPONSE_BODY {
+        return Err("response body exceeds its byte limit");
+    }
+    if (response.status == 204 || response.status == 205 || response.status == 304) && response.body.length > 0 {
+        return Err("response status forbids content");
+    }
+    if response.headers.length > _MAX_HEADERS {
+        return Err("response has more than 64 headers");
+    }
+    let index = 0;
+    while index < response.headers.length {
+        const header = &response.headers[index];
+        if !_validHeaderName(&header.name) || !_validHeaderValue(&header.value) {
+            return Err("response header is invalid");
+        }
+        if _forbiddenHeader(&header.name) {
+            return Err("response cannot override transport framing headers");
+        }
+        index += 1;
+    }
+    return Ok(new HttpResponse {
+        status: response.status, body: clone(response.body), headers: clone(response.headers)
+    });
+}
+fn _httpToResponse(response: HttpResponse): Response => new Response {
+    status: response.status, headers: clone(response.headers), body: clone(response.body)
+};
+fn _opaqueHttp(): HttpResponse => new HttpResponse {
+    status: 500,
+    headers: [new HttpResponseHeader {
+        name: "Content-Type", value: "application/json; charset=utf-8"
+    }],
+    body: _encodeAscii("{\"error\":\"InternalServerError\",\"message\":\"internal server error\"}")
+};
+fn _responseOrOpaque(response: &Response): HttpResponse {
+    return match _responseToHttp(response) {
+        Ok(value) => value,
+        Err(_) => _opaqueHttp()
+    };
+}
+fn _routeHandler(request: &HttpRequest, route: &Handler, before: &RequestHook[], errorHooks: &ErrorHook[], params: Params): HttpResponse {
+    const context = _contextError(request, params);
+    match &context._error {
+        error: HttpError => {
+            const mapped = _runErrorHooks(&context, &error, errorHooks);
+            return _responseOrOpaque(&mapped);
+        }, null => {}
+    }
+    match _runBeforeHooks(&context, before, errorHooks) {
+        early: Response => {
+            return _responseOrOpaque(&early);
+        }, null => {}
+    }
+    const response = match route(&context) {
+        Ok(value) => value,
+        Err(error) => _runErrorHooks(&context, &error, errorHooks)
+    };
+    return _responseOrOpaque(&response);
+}
+struct _CompileOutcome {
+    router: Router | null;
+    errors: string[];
+}
+// compile() validates every registered route at once and caches the Router.
+// Invalid routes never partially replace a previously compiled table.
+export fn App.compile(self: &Self): Result<Self, AppError> {
+    const outcome = write(self._state, state => {
+        match &state.compiled {
+            router: Router => {
+                return new _CompileOutcome {
+                    router: clone(router), errors: []
+                };
+            }, null => {}
+        }
+        let errors = clone(state.errors);
+        let router = Router.make();
+        const before = clone(state.hooks.before);
+        const errorHooks = clone(state.hooks.error);
+        let index = 0;
+        while index < state.routes.length {
+            const route = &state.routes[index];
+            const handler = clone(route.handler);
+            const path = clone(route.path);
+            const method = clone(route.method);
+            const added = match route.kind {
+                _RouteKind.Exact => {
+                    const routeBefore = clone(before);
+                    const routeErrors = clone(errorHooks);
+                    router.add(method, path, request => Ok(_routeHandler(request, &handler, &routeBefore, &routeErrors, Params.make())))
+                }, _RouteKind.Integer => {
+                    const routeBefore = clone(before);
+                    const routeErrors = clone(errorHooks);
+                    router.addIntRoute(method, path, (request, id) => Ok(_routeHandler(request, &handler, &routeBefore, &routeErrors, _paramsForId(id))))
+                }
+            };
+            match added {
+                Ok(_) => {}, Err(message) => {
+                    errors.push("route " + method + " " + path + ": " + message);
+                }
+            }
+            index += 1;
+        }
+        if errors.length > 0 {
+            return new _CompileOutcome {
+                router: null, errors: errors
+            };
+        }
+        state.compiled = clone(router);
+        return new _CompileOutcome {
+            router: router, errors: []
+        };
+    });
+    const messages = clone(outcome.errors);
+    if messages.length > 0 {
+        return Err(new AppError {
+            messages: messages
+        });
+    }
+    return Ok(clone(self));
+}
+fn _compiledRouter(self: &App): Result<Router, AppError> {
+    const compiled = self.compile()?;
+    return read(compiled._state, state => match &state.compiled {
+        router: Router => Ok(clone(router)),
+        null => Err(_appError("application is not compiled"))
+    });
+}
+// dispatch() runs the complete pipeline without a socket. Compile failures are
+// represented as an opaque 500; use compile() to inspect typed diagnostics.
+export fn App.dispatch(self: &Self, request: &HttpRequest): HttpResponse {
+    const compiled = match self.compile() {
+        Ok(value) => value,
+        Err(_) => {
+            return _opaqueHttp();
+        }
+    };
+    const router = match read(compiled._state, state => clone(state.compiled)) {
+        router: Router => router,
+        null => {
+            return _opaqueHttp();
+        }
+    };
+    const hooks = read(self._state, state => clone(state.hooks));
+    const fallback = read(self._state, state => clone(state.fallback));
+    const matchResult = read(self._state, state => _matchRoute(state, request));
+    const context = _contextError(request, clone(matchResult.params));
+    match &context._error {
+        error: HttpError => {
+            const mapped = _runErrorHooks(&context, &error, hooks.error);
+            return _responseOrOpaque(&mapped);
+        }, null => {}
+    }
+    if request.body.length > _MAX_BODY {
+        const error = HttpError.make(413, "PayloadTooLarge", "request body exceeds the 1 MiB limit");
+        const mapped = _runErrorHooks(&context, &error, hooks.error);
+        return _responseOrOpaque(&mapped);
+    }
+    let early: Response | null = null;
+    const requestHooks = clone(hooks.request);
+    let hookIndex = 0;
+    while hookIndex < requestHooks.length {
+        match requestHooks[hookIndex](&context) {
+            Ok(value) => {
+                match value {
+                    response: Response => {
+                        early = response;
+                        hookIndex = requestHooks.length;
+                        continue;
+                    }, null => {}
+                }
+            }, Err(error) => {
+                early = _runErrorHooks(&context, &error, hooks.error);
+                hookIndex = requestHooks.length;
+                continue;
+            }
+        }
+        hookIndex += 1;
+    }
+    let response: Response = _opaque500();
+    let haveEarly = false;
+    match &early {
+        value: Response => {
+            response = clone(value);
+            haveEarly = true;
+        }, null => {}
+    }
+    if !haveEarly {
+        if matchResult.index >= 0 {
+            response = _httpToResponse(router.dispatch(request));
+        } else {
+            match &fallback {
+                handler: Handler => {
+                    match handler(&context) {
+                        Ok(value) => {
+                            response = value;
+                        }, Err(error) => {
+                            response = _runErrorHooks(&context, &error, hooks.error);
+                        }
+                    }
+                }, null => {
+                    const missing = HttpError.notFound("no route matches this request");
+                    response = _runErrorHooks(&context, &missing, hooks.error);
+                }
+            }
+        }
+    }
+    response = _runAfterHooks(&context, &response, hooks.after, hooks.error);
+    return _responseOrOpaque(&response);
+}
+// ListenOptions controls the owned listener loop. The default accepts
+// connections until shutdown and allows 16 ordered keep-alive requests per
+// connection. A bounded batch is useful for tests and scripted servers.
+export struct ListenOptions {
+    maxConnections: int | null = null;
+    maxRequestsPerConnection: int = 16;
+}
+fn _validateListenOptions(options: &ListenOptions): Result<null, AppError> {
+    match options.maxConnections {
+        limit: int => {
+            if limit < 1 || limit > 65536 {
+                return Err(_appError("listen maxConnections must be null or in 1..65536"));
+            }
+        }, null => {}
+    }
+    if options.maxRequestsPerConnection < 1 || options.maxRequestsPerConnection > 16 {
+        return Err(_appError("listen maxRequestsPerConnection must be in 1..16"));
+    }
+    return Ok(null);
+}
+struct _BoundAddress {
+    host: string;
+    port: int;
+}
+fn _parsePort(text: &string): Result<int, string> {
+    if text.length == 0 || text.length > 5 {
+        return Err("address port must be a canonical decimal in 0..65535");
+    }
+    if text.length > 1 && text.codeUnitAt(0)? == 48 {
+        return Err("address port has a leading zero");
+    }
+    let value = 0;
+    let index = 0;
+    while index < text.length {
+        const unit = text.codeUnitAt(index)?;
+        if unit < 48 || unit > 57 {
+            return Err("address port must be ASCII decimal");
+        }
+        value = value * 10 + (unit - 48);
+        index += 1;
+    }
+    if value > 65535 {
+        return Err("address port is outside 0..65535");
+    }
+    return Ok(value);
+}
+fn _parseAddress(address: &string): Result<_BoundAddress, string> {
+    const colon = address.indexOf(":");
+    if colon <= 0 || address.indexOf(":", colon + 1) >= 0 {
+        return Err("listen address must be an IPv4 literal and port, for example 127.0.0.1:8080");
+    }
+    const host = address.slice(0, colon);
+    const portText = address.slice(colon + 1, address.length);
+    if host.length > 15 {
+        return Err("listen address host must be an IPv4 literal");
+    }
+    const port = _parsePort(&portText)?;
+    return Ok(new _BoundAddress {
+        host: host, port: port
+    });
+}
+fn _driveServe(loop: &IoLoop, future: &Future<Result<HttpServeStats, string>>): Result<HttpServeStats, string> {
+    let poll = future.poll();
+    while true {
+        match poll {
+            Poll.Ready(result) => {
+                return result;
+            }, Poll.Cancelled => {
+                return Err("HTTP listener was cancelled");
+            }, Poll.Pending => {}
+        }
+        match loop.drive(64) {
+            Ok(_) => {}, Err(error) => {
+                match error {
+                    IoLoopError.Stalled => {
+                        return Err("HTTP listener has pending work without readiness");
+                    }, _ => {
+                        return Err("HTTP listener I/O loop failed");
+                    }
+                }
+            }
+        }
+        poll = future.poll();
+    }
+}
+fn _runOwnedListener(self: &App, listener: &TcpListener, options: &ListenOptions): Result<HttpServeStats, AppError> {
+    const compiled = self.compile()?;
+    write(self._state, state => {
+        state.listener = clone(listener);
+    });
+    const loop = IoLoop.make();
+    defer {
+        write(self._state, state => {
+            state.listener = null;
+        });
+        loop.close();
+    }
+    const future = listener.serveConnectionsKeepAliveWith(&loop, options.maxConnections, options.maxRequestsPerConnection, request => Ok(compiled.dispatch(request)));
+    return match _driveServe(&loop, &future) {
+        Ok(stats) => Ok(stats),
+        Err(message) => Err(_appError(message))
+    };
+}
+// listen() owns the IoLoop and serves until app.shutdown() or a bounded
+// maxConnections batch completes. The application never drives a Future.
+export fn App.listen(self: &Self, address: &string): Result<HttpServeStats, AppError> => self.listenWith(address, new ListenOptions {});
+export fn App.listenWith(self: &Self, address: &string, options: ListenOptions): Result<HttpServeStats, AppError> {
+    _validateListenOptions(&options)?;
+    self.compile()?;
+    const target = match _parseAddress(address) {
+        Ok(value) => value,
+        Err(message) => {
+            return Err(_appError(message));
+        }
+    };
+    const listener = match TcpListener.bindIpv4(&target.host, target.port) {
+        Ok(value) => value,
+        Err(message) => {
+            return Err(_appError(message));
+        }
+    };
+    defer {
+        let ignored = listener.close();
+    }
+    return _runOwnedListener(self, &listener, &options);
+}
+// listenOn() is the embedding/test form: the caller supplies a bound listener,
+// the application still owns the IoLoop, keep-alive loop and stats.
+export fn App.listenOn(self: &Self, listener: &TcpListener, options: ListenOptions): Result<HttpServeStats, AppError> {
+    _validateListenOptions(&options)?;
+    return _runOwnedListener(self, listener, &options);
+}
+export fn App.localPort(self: &Self): int {
+    return read(self._state, state => match &state.listener {
+        value: TcpListener => value.localPort(),
+        null => 0
+    });
+}
+// shutdown() retires the listening descriptor of an active listen/listenOn
+// call. An accepted connection may finish its current response.
+export fn App.shutdown(self: &Self): bool {
+    return read(self._state, state => match &state.listener {
+        value: TcpListener => value.shutdown(),
+        null => false
+    });
+}
+// serve() is the embedding form: the caller keeps the IoLoop and drives the
+// returned Future. Normal applications use listen().
+export fn App.serve(self: &Self, listener: &TcpListener, loop: &IoLoop): Future<Result<HttpServeStats, string>> {
+    match self.compile() {
+        Ok(_) => {}, Err(error) => {
+            return Future.ready(Err(error.message()));
+        }
+    }
+    const app = clone(self);
+    return listener.serveConnectionsKeepAliveWith(loop, null, _DEFAULT_MAX_REQUESTS, request => Ok(app.dispatch(request)));
+}

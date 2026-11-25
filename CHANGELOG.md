@@ -34,6 +34,11 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 
 ### Standard library and developer experience
 
+- Backend API reference and playground (`std/app_docs`, `std/app_docs_assets`,
+  `std/app_playground`, `App.docs`/`App.playground`): a self-contained,
+  OpenAPI 3.1 `/docs` page with search, deep links, schema trees and cURL
+  snippets, plus an explicitly enabled, development-only, loopback-first
+  same-origin `/playground` with bounded execution and no external requests.
 - Native compiler identity: CommonCrypto/OpenSSL/BCrypt SHA-256 with a
   known-answer self-test and pure-Veyra fallback; identity cost 22 ms instead
   of 2.37 s, warm compiler check 0.51 s with 505/505 parsed headers.

@@ -34,7 +34,7 @@ import {
 }
 from "std/maps";
 import {
-    clone, share, read, write
+    clone, share, read, write, downgrade, upgrade
 }
 from "std/memory";
 import {
@@ -49,6 +49,23 @@ import {
     Router
 }
 from "std/server";
+import {
+    DocsOptions, RouteFact, buildDocs
+}
+from "std/app_docs";
+import {
+    PlaygroundOptions, PlaygroundFault, buildPlaygroundPage,
+    encodePlaygroundResponse, matchesRoute, parsePlaygroundCall, tokenMatches,
+    validatePlaygroundOptions
+}
+from "std/app_playground";
+import {
+    monotonicNanos
+}
+from "std/time";
+export enum Environment {
+    Development, Production
+}
 const _MAX_ROUTES = 256;
 const _MAX_HOOKS = 64;
 const _MAX_BODY = 1048576;
@@ -386,8 +403,26 @@ struct _RouteDef {
     kind: _RouteKind;
     handler: Handler;
 }
+struct _DocsRuntime {
+    options: DocsOptions;
+    page: string;
+    openapi: string;
+    ready: bool;
+}
+struct _PlaygroundRate {
+    windowStart: u64;
+    total: int;
+    sessions: Map<string, int>;
+}
+struct _PlaygroundRuntime {
+    options: PlaygroundOptions;
+    page: string;
+    ready: bool;
+    rate: Shared<_PlaygroundRate>;
+}
 struct _AppState {
     name: string;
+    environment: Environment;
     routes: _RouteDef[];
     hooks: _Hooks;
     errors: string[];
@@ -395,6 +430,11 @@ struct _AppState {
     prefix: string;
     compiled: Router | null;
     listener: TcpListener | null;
+    listenHost: string;
+    listening: bool;
+    frameworkPaths: string[];
+    docs: _DocsRuntime | null;
+    playground: _PlaygroundRuntime | null;
 }
 // App is a shared builder handle: fluent calls mutate its route table and
 // return the same handle, so a derived value and its source observe one
@@ -404,10 +444,31 @@ export struct App {
 }
 export fn App.make(name: &string): Self => new Self {
     _state: share(new _AppState {
-        name: name, routes: [], hooks: _emptyHooks(), errors: [], fallback: null, prefix: "", compiled: null, listener: null
+        name: name, environment: Environment.Production, routes: [], hooks: _emptyHooks(), errors: [], fallback: null, prefix: "", compiled: null, listener: null,
+        listenHost: "", listening: false, frameworkPaths: [], docs: null, playground: null
     })
 };
 export fn App.name(self: &Self): string => read(self._state, state => state.name);
+export fn App.environment(self: &Self): Environment => read(self._state, state => state.environment);
+// Changing the environment invalidates the compiled router and regenerated
+// feature pages, but not the registered routes.
+export fn App.setEnvironment(self: &Self, environment: Environment): Self {
+    write(self._state, state => {
+        state.environment = environment;
+        state.compiled = null;
+        match &mut state.docs {
+            docs: _DocsRuntime => {
+                docs.ready = false;
+            }, null => {}
+        }
+        match &mut state.playground {
+            playground: _PlaygroundRuntime => {
+                playground.ready = false;
+            }, null => {}
+        }
+    });
+    return clone(self);
+}
 fn _targetPath(target: &string): string {
     const marker = target.indexOf("?");
     if marker < 0 {
@@ -929,6 +990,560 @@ export fn App.use(self: &Self, plugin: Plugin): Self {
     }
     return clone(self);
 }
+// ---------------------------------------------------------------------------
+// API reference and playground plugins
+//
+// Both are ordinary App methods that register routes on the same route table,
+// so auth, request ids and security hooks apply. Generated pages are built
+// once per compile from the registered route facts plus explicit OpenAPI
+// metadata; typed route schemas can fill that metadata in a later phase.
+// ---------------------------------------------------------------------------
+struct _DocsSnapshot {
+    ready: bool;
+    page: string;
+    openapi: string;
+}
+struct _PlaygroundSnapshot {
+    exists: bool;
+    ready: bool;
+    page: string;
+    options: PlaygroundOptions;
+    rate: Shared<_PlaygroundRate>;
+}
+struct _TransportState {
+    listening: bool;
+    host: string;
+}
+fn _hasString(values: &string[], wanted: &string): bool {
+    let index = 0;
+    while index < values.length {
+        if values[index] == wanted {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _markFrameworkPath(state: &mut _AppState, path: &string) {
+    if !_hasString(&state.frameworkPaths, path) {
+        state.frameworkPaths.push(clone(path));
+    }
+}
+fn _routeFacts(state: &_AppState): RouteFact[] {
+    let output: RouteFact[] = [];
+    let index = 0;
+    while index < state.routes.length {
+        const route = &state.routes[index];
+        if !_hasString(&state.frameworkPaths, &route.path) {
+            output.push(new RouteFact {
+                method: clone(route.method), path: clone(route.path)
+            });
+        }
+        index += 1;
+    }
+    return output;
+}
+fn _loopbackHost(host: &string): bool {
+    return host == "127.0.0.1" || host == "localhost";
+}
+fn _transportState(app: &App): _TransportState {
+    return read(app._state, state => new _TransportState {
+        listening: state.listening, host: state.listenHost
+    });
+}
+fn _docsSnapshot(app: &App): _DocsSnapshot {
+    return read(app._state, state => match &state.docs {
+        runtime: _DocsRuntime => new _DocsSnapshot {
+            ready: runtime.ready, page: clone(runtime.page), openapi: clone(runtime.openapi)
+        }, null => new _DocsSnapshot {
+            ready: false, page: "", openapi: ""
+        }
+    });
+}
+fn _playgroundSnapshot(app: &App): _PlaygroundSnapshot {
+    return read(app._state, state => match &state.playground {
+        runtime: _PlaygroundRuntime => new _PlaygroundSnapshot {
+            exists: true, ready: runtime.ready, page: clone(runtime.page),
+            options: clone(runtime.options), rate: clone(runtime.rate)
+        }, null => new _PlaygroundSnapshot {
+            exists: false, ready: false, page: "", options: new PlaygroundOptions {}, rate: share(new _PlaygroundRate {
+                windowStart: 0, total: 0, sessions: Map<string, int>.make()
+            })
+        }
+    });
+}
+fn _featureResponse(response: Response, policy: &string): Response {
+    let output = response.withHeader("Content-Security-Policy", policy);
+    output = output.withHeader("X-Content-Type-Options", "nosniff");
+    output = output.withHeader("X-Frame-Options", "DENY");
+    output = output.withHeader("Referrer-Policy", "no-referrer");
+    output = output.withHeader("Cache-Control", "no-store");
+    return output;
+}
+fn _serveDocs(app: &App, openapi: bool): Result<Response, HttpError> {
+    const snapshot = _docsSnapshot(app);
+    if !snapshot.ready {
+        return Err(HttpError.internal());
+    }
+    if openapi {
+        const response = Response.jsonText(&snapshot.openapi)?;
+        return Ok(_featureResponse(response, "default-src 'none'; frame-ancestors 'none'"));
+    }
+    const page = Response.html(&snapshot.page)?;
+    return Ok(_featureResponse(page, "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"));
+}
+fn _playgroundTransportAllowed(app: &App, options: &PlaygroundOptions): bool {
+    const transport = _transportState(app);
+    if !transport.listening {
+        return true;
+    }
+    if _loopbackHost(&transport.host) {
+        return true;
+    }
+    if !options.allowRemote {
+        return false;
+    }
+    return options.token != null;
+}
+fn _playgroundError(status: int, code: &string, message: &string): Result<Response, HttpError> {
+    const value = Json.Object([new JsonEntry {
+        key: "error", value: Json.String(code)
+    }, new JsonEntry {
+        key: "message", value: Json.String(message)
+    }]);
+    let response = Response.json(&value)?;
+    response.status = status;
+    return Ok(_featureResponse(response, "default-src 'none'; frame-ancestors 'none'"));
+}
+fn _playgroundFaultResponse(failure: &PlaygroundFault): Result<Response, HttpError> {
+    return _playgroundError(failure.status, &failure.code, &failure.message);
+}
+fn _sessionKey(ctx: &Context): string {
+    match ctx.header("X-Playground-Session") {
+        value: string => {
+            if value.length == 0 || value.length > 64 {
+                return "anonymous";
+            }
+            let index = 0;
+            while index < value.length {
+                const unit = match value.codeUnitAt(index) {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return "anonymous";
+                    }
+                };
+                const alpha = unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122;
+                const digit = unit >= 48 && unit <= 57;
+                if !alpha && !digit && unit != 45 && unit != 95 {
+                    return "anonymous";
+                }
+                index += 1;
+            }
+            return value;
+        }, null => {
+            return "anonymous";
+        }
+    }
+}
+fn _rateAllowed(rate: &Shared<_PlaygroundRate>, session: &string, limit: int, now: u64): bool {
+    return write(rate, state => {
+        const window = u64(60000000000);
+        if state.windowStart == 0 || now < state.windowStart || now - state.windowStart >= window {
+            state.windowStart = now;
+            state.total = 0;
+            state.sessions.clear();
+        }
+        if state.total >= limit * 8 {
+            return false;
+        }
+        const current = match state.sessions.get(session) {
+            value: int => value,
+            null => 0
+        };
+        if current >= limit {
+            return false;
+        }
+        if current == 0 && state.sessions.size() >= 256 {
+            return false;
+        }
+        state.sessions.set(clone(session), current + 1);
+        state.total += 1;
+        return true;
+    });
+}
+fn _servePlaygroundPage(app: &App): Result<Response, HttpError> {
+    const snapshot = _playgroundSnapshot(app);
+    if !snapshot.exists || !snapshot.ready {
+        return Err(HttpError.internal());
+    }
+    if !_playgroundTransportAllowed(app, &snapshot.options) {
+        return Err(HttpError.make(403, "PlaygroundForbidden", "playground is loopback-only on this listener"));
+    }
+    const page = Response.html(&snapshot.page)?;
+    return Ok(_featureResponse(page, "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"));
+}
+fn _jsonContentType(ctx: &Context): bool {
+    match ctx.header("Content-Type") {
+        value: string => {
+            const lower = toLowerCase(&value);
+            return startsWith(&lower, "application/json");
+        }, null => {
+            return false;
+        }
+    }
+}
+fn _servePlaygroundExecute(app: &App, ctx: &Context): Result<Response, HttpError> {
+    const snapshot = _playgroundSnapshot(app);
+    if !snapshot.exists || !snapshot.ready {
+        return Err(HttpError.internal());
+    }
+    if !_playgroundTransportAllowed(app, &snapshot.options) {
+        return Err(HttpError.make(403, "PlaygroundForbidden", "playground is loopback-only on this listener"));
+    }
+    match ctx.header("X-Playground-Request") {
+        value: string => {
+            if value != "1" {
+                return Err(HttpError.make(403, "PlaygroundForbidden", "executor requires X-Playground-Request: 1"));
+            }
+        }, null => {
+            return Err(HttpError.make(403, "PlaygroundForbidden", "executor requires X-Playground-Request: 1"));
+        }
+    }
+    if !_jsonContentType(ctx) {
+        return Err(HttpError.make(415, "UnsupportedMediaType", "executor requires Content-Type: application/json"));
+    }
+    match &snapshot.options.token {
+        token: string => {
+            const provided = match ctx.header("X-Playground-Token") {
+                value: string => value,
+                null => ""
+            };
+            if !tokenMatches(&provided, &token) {
+                return Err(HttpError.make(401, "Unauthorized", "playground token is missing or invalid"));
+            }
+        }, null => {}
+    }
+    if ctx.bodyLength() > snapshot.options.maxBodyBytes {
+        return Err(HttpError.make(413, "PayloadTooLarge", "request body exceeds the playground limit"));
+    }
+    const session = _sessionKey(ctx);
+    if !_rateAllowed(&snapshot.rate, &session, snapshot.options.maxRequestsPerMinute, monotonicNanos()) {
+        let limited = _playgroundError(429, "RateLimited", "playground request budget is exhausted")?;
+        limited = limited.withHeader("Retry-After", "60");
+        return Ok(limited);
+    }
+    const body = ctx.bodyText()?;
+    const call = match parsePlaygroundCall(&body, snapshot.options.maxBodyBytes, snapshot.options.maxHeaders) {
+        Ok(value) => value,
+        Err(failure) => {
+            return _playgroundFaultResponse(&failure);
+        }
+    };
+    const facts = read(app._state, state => _routeFacts(state));
+    if !matchesRoute(&facts, &call.method, &call.path) {
+        return _playgroundError(404, "UnknownRoute", "target is not a registered application route");
+    }
+    let target = call.path;
+    if call.query.length > 0 {
+        target = target + "?" + call.query;
+    }
+    let headers: HttpHeader[] = [];
+    let headerIndex = 0;
+    while headerIndex < call.headers.length {
+        headers.push(new HttpHeader {
+            name: call.headers[headerIndex].name,
+            value: call.headers[headerIndex].value
+        });
+        headerIndex += 1;
+    }
+    const request = new HttpRequest {
+        method: call.method,
+        target: target,
+        version: "HTTP/1.1",
+        headers: headers,
+        body: clone(&call.body),
+        keepAlive: false
+    };
+    const started = monotonicNanos();
+    const response = app.dispatch(&request);
+    const elapsed = monotonicNanos() - started;
+    const budget = u64(snapshot.options.requestBudgetMillis) * u64(1000000);
+    // App.dispatch is synchronous and cannot be preempted safely. The budget
+    // is enforced as a post-dispatch deadline: a late response is discarded and
+    // the caller receives a typed 504. Long-running routes must also enforce
+    // their own cooperative deadlines.
+    if elapsed > budget {
+        return _playgroundError(504, "Timeout", "target exceeded the playground request budget");
+    }
+    const encoded = match encodePlaygroundResponse(response.status, elapsed, &response.headers, &response.body, snapshot.options.maxResponseBytes) {
+        Ok(value) => value,
+        Err(failure) => {
+            return _playgroundFaultResponse(&failure);
+        }
+    };
+    const json = Response.jsonText(&encoded)?;
+    return Ok(_featureResponse(json, "default-src 'none'; frame-ancestors 'none'"));
+}
+// Builds every enabled feature page and validates the explicit metadata. This
+// runs inside compile(), so invalid docs/playground configuration fails the
+// same way an invalid route does instead of surfacing as a runtime surprise.
+fn _prepareFeatures(state: &mut _AppState): string[] {
+    let errors = clone(state.errors);
+    const facts = _routeFacts(state);
+    const isDevelopment = state.environment == Environment.Development;
+    match &mut state.docs {
+        runtime: _DocsRuntime => {
+            match buildDocs(&facts, &runtime.options) {
+                Ok(bundle) => {
+                    runtime.page = bundle.html;
+                    runtime.openapi = bundle.openApiJson;
+                    runtime.ready = true;
+                }, Err(message) => {
+                    errors.push("docs: " + message);
+                    runtime.ready = false;
+                }
+            }
+        }, null => {}
+    }
+    match &mut state.playground {
+        runtime: _PlaygroundRuntime => {
+            match validatePlaygroundOptions(&runtime.options, isDevelopment) {
+                Ok(_) => {
+                    match buildPlaygroundPage(&facts, &runtime.options, isDevelopment, runtime.options.allowRemote) {
+                        Ok(page) => {
+                            runtime.page = page;
+                            runtime.ready = true;
+                        }, Err(message) => {
+                            errors.push("playground: " + message);
+                            runtime.ready = false;
+                        }
+                    }
+                }, Err(message) => {
+                    errors.push("playground: " + message);
+                    runtime.ready = false;
+                }
+            }
+        }, null => {}
+    }
+    return errors;
+}
+fn _validatePlaygroundExposure(app: &App): Result<null, AppError> {
+    const state = read(app._state, state => new _TransportState {
+        listening: state.listening, host: state.listenHost
+    });
+    const options = read(app._state, state => match &state.playground {
+        runtime: _PlaygroundRuntime => clone(runtime.options),
+        null => new PlaygroundOptions { enabled: false }
+    });
+    if !options.enabled || !state.listening {
+        return Ok(null);
+    }
+    if _loopbackHost(&state.host) {
+        return Ok(null);
+    }
+    if !options.allowRemote {
+        return Err(_appError("playground is loopback-only; set allowRemote=true and a token before listening on a non-loopback interface"));
+    }
+    match &options.token {
+        token: string => {
+            if token.length == 0 {
+                return Err(_appError("playground allowRemote requires an explicit token"));
+            }
+        }, null => {
+            return Err(_appError("playground allowRemote requires an explicit token"));
+        }
+    }
+    return Ok(null);
+}
+fn _upgradedApp(weak: &Weak<_AppState>): App | null {
+    return match upgrade(weak) {
+        state: Shared<_AppState> => new App {
+            _state: state
+        }, null => null
+    };
+}
+export fn App.docs(self: &Self, options: DocsOptions): Self {
+    if !options.enabled {
+        return clone(self);
+    }
+    let docsOptions = clone(options);
+    const linkedPlayground = read(self._state, state => match &state.playground {
+        runtime: _PlaygroundRuntime => runtime.options.path,
+        null => ""
+    });
+    const hasPlaygroundLink = match &docsOptions.playgroundPath {
+        path: string => true,
+        null => false
+    };
+    if !hasPlaygroundLink && linkedPlayground.length > 0 {
+        docsOptions.playgroundPath = linkedPlayground;
+    }
+    const docsPath = docsOptions.path;
+    const openApiPath = docsOptions.openApiPath;
+    const accepted = write(self._state, state => {
+        if state.docs != null {
+            state.errors.push("docs: documentation can be registered only once");
+            state.compiled = null;
+            return false;
+        }
+        state.docs = new _DocsRuntime {
+            options: clone(docsOptions), page: "", openapi: "", ready: false
+        };
+        match &mut state.playground {
+            runtime: _PlaygroundRuntime => {
+                const hasDocsLink = match &runtime.options.docsPath {
+                    path: string => true,
+                    null => false
+                };
+                if !hasDocsLink {
+                    runtime.options.docsPath = docsPath;
+                    runtime.ready = false;
+                }
+            }, null => {}
+        }
+        state.compiled = null;
+        return true;
+    });
+    if !accepted {
+        return clone(self);
+    }
+    const weak = downgrade(self._state);
+    match _registerRoute(self._state, "GET", &docsPath, ctx => {
+        const app = match _upgradedApp(&weak) {
+            value: App => value,
+            null => {
+                return Err(HttpError.internal());
+            }
+        };
+        return _serveDocs(&app, false);
+    }) {
+        Ok(_) => {
+            write(self._state, state => {
+                _markFrameworkPath(state, &docsPath);
+                state.compiled = null;
+            });
+        }, Err(_) => {}
+    }
+    if docsPath != openApiPath {
+        match _registerRoute(self._state, "GET", &openApiPath, ctx => {
+            const app = match _upgradedApp(&weak) {
+                value: App => value,
+                null => {
+                    return Err(HttpError.internal());
+                }
+            };
+            return _serveDocs(&app, true);
+        }) {
+            Ok(_) => {
+                write(self._state, state => {
+                    _markFrameworkPath(state, &openApiPath);
+                    state.compiled = null;
+                });
+            }, Err(_) => {}
+        }
+    }
+    return clone(self);
+}
+export fn App.playground(self: &Self, options: PlaygroundOptions): Self {
+    if !options.enabled {
+        return clone(self);
+    }
+    let playOptions = clone(options);
+    const linkedDocsOptions = read(self._state, state => match &state.docs {
+        runtime: _DocsRuntime => clone(runtime.options),
+        null => new DocsOptions {}
+    });
+    const linkedDocs = linkedDocsOptions.path;
+    if linkedDocs.length > 0 {
+        if playOptions.models.length == 0 {
+            playOptions.models = clone(linkedDocsOptions.models);
+        }
+        if playOptions.operations.length == 0 {
+            playOptions.operations = clone(linkedDocsOptions.operations);
+        }
+    }
+    let docsLink = "";
+    match &playOptions.docsPath {
+        path: string => {
+            docsLink = path;
+        }, null => {}
+    }
+    if docsLink == "/docs" {
+        if linkedDocs.length > 0 {
+            playOptions.docsPath = linkedDocs;
+        } else {
+            playOptions.docsPath = null;
+        }
+    }
+    const pagePath = playOptions.path;
+    const executePath = playOptions.path + "/execute";
+    const accepted = write(self._state, state => {
+        if state.playground != null {
+            state.errors.push("playground: playground can be registered only once");
+            state.compiled = null;
+            return false;
+        }
+        state.playground = new _PlaygroundRuntime {
+            options: clone(playOptions),
+            page: "",
+            ready: false,
+            rate: share(new _PlaygroundRate {
+                windowStart: 0, total: 0, sessions: Map<string, int>.make()
+            })
+        };
+        match &mut state.docs {
+            runtime: _DocsRuntime => {
+                const hasPlaygroundLink = match &runtime.options.playgroundPath {
+                    path: string => true,
+                    null => false
+                };
+                if !hasPlaygroundLink {
+                    runtime.options.playgroundPath = pagePath;
+                    runtime.ready = false;
+                }
+            }, null => {}
+        }
+        state.compiled = null;
+        return true;
+    });
+    if !accepted {
+        return clone(self);
+    }
+    const weak = downgrade(self._state);
+    match _registerRoute(self._state, "GET", &pagePath, ctx => {
+        const app = match _upgradedApp(&weak) {
+            value: App => value,
+            null => {
+                return Err(HttpError.internal());
+            }
+        };
+        return _servePlaygroundPage(&app);
+    }) {
+        Ok(_) => {
+            write(self._state, state => {
+                _markFrameworkPath(state, &pagePath);
+                state.compiled = null;
+            });
+        }, Err(_) => {}
+    }
+    match _registerRoute(self._state, "POST", &executePath, ctx => {
+        const app = match _upgradedApp(&weak) {
+            value: App => value,
+            null => {
+                return Err(HttpError.internal());
+            }
+        };
+        return _servePlaygroundExecute(&app, ctx);
+    }) {
+        Ok(_) => {
+            write(self._state, state => {
+                _markFrameworkPath(state, &executePath);
+                state.compiled = null;
+            });
+        }, Err(_) => {}
+    }
+    return clone(self);
+}
 fn _parseQuery(text: &string): Result<Params, HttpError> {
     let result = Params.make();
     if text.length == 0 {
@@ -1287,6 +1902,12 @@ export fn App.compile(self: &Self): Result<Self, AppError> {
                 router: null, errors: errors
             };
         }
+        errors = _prepareFeatures(state);
+        if errors.length > 0 {
+            return new _CompileOutcome {
+                router: null, errors: errors
+            };
+        }
         state.compiled = clone(router);
         return new _CompileOutcome {
             router: router, errors: []
@@ -1476,13 +2097,17 @@ fn _driveServe(loop: &IoLoop, future: &Future<Result<HttpServeStats, string>>): 
 }
 fn _runOwnedListener(self: &App, listener: &TcpListener, options: &ListenOptions): Result<HttpServeStats, AppError> {
     const compiled = self.compile()?;
+    _validatePlaygroundExposure(self)?;
     write(self._state, state => {
         state.listener = clone(listener);
+        state.listening = true;
     });
     const loop = IoLoop.make();
     defer {
         write(self._state, state => {
             state.listener = null;
+            state.listening = false;
+            state.listenHost = "";
         });
         loop.close();
     }
@@ -1504,6 +2129,16 @@ export fn App.listenWith(self: &Self, address: &string, options: ListenOptions):
             return Err(_appError(message));
         }
     };
+    write(self._state, state => {
+        state.listenHost = clone(target.host);
+        state.listening = true;
+    });
+    defer {
+        write(self._state, state => {
+            state.listenHost = "";
+            state.listening = false;
+        });
+    }
     const listener = match TcpListener.bindIpv4(&target.host, target.port) {
         Ok(value) => value,
         Err(message) => {
@@ -1516,9 +2151,22 @@ export fn App.listenWith(self: &Self, address: &string, options: ListenOptions):
     return _runOwnedListener(self, &listener, &options);
 }
 // listenOn() is the embedding/test form: the caller supplies a bound listener,
-// the application still owns the IoLoop, keep-alive loop and stats.
+// the application still owns the IoLoop, keep-alive loop and stats. An
+// externally supplied listener has no portable bound-address or peer data, so
+// the playground treats it as non-loopback and requires allowRemote plus a
+// token; use listen()/listenWith() for the loopback-only default.
 export fn App.listenOn(self: &Self, listener: &TcpListener, options: ListenOptions): Result<HttpServeStats, AppError> {
     _validateListenOptions(&options)?;
+    write(self._state, state => {
+        state.listenHost = "";
+        state.listening = true;
+    });
+    defer {
+        write(self._state, state => {
+            state.listenHost = "";
+            state.listening = false;
+        });
+    }
     return _runOwnedListener(self, listener, &options);
 }
 export fn App.localPort(self: &Self): int {
@@ -1540,6 +2188,18 @@ export fn App.shutdown(self: &Self): bool {
 export fn App.serve(self: &Self, listener: &TcpListener, loop: &IoLoop): Future<Result<HttpServeStats, string>> {
     match self.compile() {
         Ok(_) => {}, Err(error) => {
+            return Future.ready(Err(error.message()));
+        }
+    }
+    write(self._state, state => {
+        state.listenHost = "";
+        state.listening = true;
+    });
+    match _validatePlaygroundExposure(self) {
+        Ok(_) => {}, Err(error) => {
+            write(self._state, state => {
+                state.listening = false;
+            });
             return Future.ready(Err(error.message()));
         }
     }

@@ -42,16 +42,17 @@ now() { python3 -c 'import time; print(time.time())'; }
 since() { python3 -c 'import sys,time; print(f"{time.time()-float(sys.argv[1]):.3f}")' "$1"; }
 
 build_dev() {
-    start=$(now)
-    "$compiler" build "$project/compiler/main.ve" --dev --split-ir "$units" -o "$work/veyra-dev" >/dev/null 2>"$work/build.err"
+    /usr/bin/time -l "$compiler" build "$project/compiler/main.ve" --dev --split-ir "$units" -o "$work/veyra-dev" >/dev/null 2>"$work/build.time"
     status=$?
-    elapsed=$(since "$start")
     if [ "$status" -ne 0 ]; then
         echo "build failed:" >&2
-        cat "$work/build.err" >&2
+        cat "$work/build.time" >&2
         exit 1
     fi
-    printf '%s\n' "$elapsed"
+    real=$(awk '/ real /{print $1}' "$work/build.time")
+    user=$(awk '/ user /{print $1}' "$work/build.time")
+    rss=$(awk '/maximum resident set size/{print $1}' "$work/build.time")
+    printf '%s %s %s\n' "$real" "$user" "$rss"
 }
 
 cold=$(build_dev)
@@ -89,14 +90,14 @@ gen_start=$(now)
 std_generate=$(since "$gen_start")
 std_add=$(build_dev)
 
-printf 'compiler-benchmark cold_s=%s warm_s=%s module_edit_s=%s std_add_s=%s std_generate_s=%s units=%s\n' \
+printf 'compiler-benchmark cold="%s" warm="%s" module_edit="%s" std_add="%s" std_generate_s=%s units=%s\n' \
     "$cold" "$warm" "$module_edit" "$std_add" "$std_generate" "$units"
 
 failed=0
 if [ "$check" -eq 1 ]; then
     python3 - "$warm" "$module_edit" "$std_add" <<'PY'
 import sys
-warm, module_edit, std_add = (float(value) for value in sys.argv[1:4])
+warm, module_edit, std_add = (float(value.split()[0]) for value in sys.argv[1:4])
 bad = []
 if warm > 10.0: bad.append(f"warm {warm:.3f}s > 10s")
 if module_edit > 60.0: bad.append(f"module edit {module_edit:.3f}s > 60s")

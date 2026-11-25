@@ -1,0 +1,335 @@
+// Bounded retry with exponential backoff, deterministic jitter and explicit
+// time budgets. The policy is an ordinary value; retry state belongs to one
+// returned future, so there is no process-global scheduler or RNG.
+//
+// `clock` is a millisecond function supplied by the caller. Production code
+// uses the monotonic clock through `retry`; tests can pass a fake clock.
+// Jitter is deterministic through `BackoffPolicy.seed`. Cancellation is
+// cooperative: a signal cancels the returned future and every operation or
+// sleep it currently owns.
+import {
+    CancellationToken, Future, Poll, Step, Task, deferred, ownFuture, sleep, spawnStepMove
+}
+from "std/tasks";
+import {
+    TimeoutResult, withTimeout
+}
+from "std/channel";
+import {
+    BackoffPolicy, ResilienceError
+}
+from "std/resilience";
+import {
+    monotonicNanos
+}
+from "std/time";
+import {
+    clone
+}
+from "std/memory";
+export {
+    BackoffPolicy, ResilienceError
+}
+from "std/resilience";
+const _MAX_ATTEMPTS: int = 256;
+const _MAX_BUDGET_MS: int = 2147483647;
+export enum RetryError {
+    InvalidAttempts, InvalidAttemptBudget, InvalidTotalBudget
+}
+
+/// Immutable retry policy. `attemptBudgetMs` and `totalBudgetMs` are `-1` when
+/// unlimited. `retryOnTimeout` decides whether an attempt that exhausts its
+/// per-attempt budget enters the backoff path.
+export struct RetryPolicy {
+    maxAttempts: int;
+    backoff: BackoffPolicy;
+    attemptBudgetMs: int = - 1;
+    totalBudgetMs: int = - 1;
+    retryOnTimeout: bool = true;
+    observer: (fn(int, int): void) | null = null;
+}
+fn _validBudget(value: int): bool => value == - 1 || (value >= 0 && value <= _MAX_BUDGET_MS);
+export fn RetryPolicy.make(maxAttempts: int, backoff: BackoffPolicy): Result<Self, RetryError> {
+    return RetryPolicy.makeBounded(maxAttempts, backoff, - 1, - 1);
+}
+export fn RetryPolicy.makeBounded(maxAttempts: int, backoff: BackoffPolicy, attemptBudgetMs: int, totalBudgetMs: int): Result<Self, RetryError> {
+    if maxAttempts < 1 || maxAttempts > _MAX_ATTEMPTS {
+        return Err(RetryError.InvalidAttempts);
+    }
+    if !_validBudget(attemptBudgetMs) {
+        return Err(RetryError.InvalidAttemptBudget);
+    }
+    if !_validBudget(totalBudgetMs) {
+        return Err(RetryError.InvalidTotalBudget);
+    }
+    return Ok(new Self {
+        maxAttempts: maxAttempts, backoff: backoff, attemptBudgetMs: attemptBudgetMs, totalBudgetMs: totalBudgetMs, retryOnTimeout: true, observer: null
+    });
+}
+export fn RetryPolicy.withBudgets(self: &Self, attemptBudgetMs: int, totalBudgetMs: int): Result<Self, RetryError> {
+    let result = clone(self);
+    if !_validBudget(attemptBudgetMs) {
+        return Err(RetryError.InvalidAttemptBudget);
+    }
+    if !_validBudget(totalBudgetMs) {
+        return Err(RetryError.InvalidTotalBudget);
+    }
+    result.attemptBudgetMs = attemptBudgetMs;
+    result.totalBudgetMs = totalBudgetMs;
+    return Ok(result);
+}
+export fn RetryPolicy.withTimeoutHandling(self: &Self, retryOnTimeout: bool): Self {
+    let result = clone(self);
+    result.retryOnTimeout = retryOnTimeout;
+    return result;
+}
+
+/// The observer receives the one-based failed attempt ordinal and the capped
+/// backoff delay before the next attempt. It is a deterministic seam for
+/// metrics and tests; it is called outside every shared-state guard.
+export fn RetryPolicy.withObserver(self: &Self, observer: fn(int, int): void): Self {
+    let result = clone(self);
+    result.observer = observer;
+    return result;
+}
+
+/// Planned backoff delays. There are exactly `maxAttempts - 1` entries.
+export fn RetryPolicy.delaysMs(self: &Self): int[] {
+    let result: int[] = [];
+    let attempt = 1;
+    while attempt < self.maxAttempts && attempt <= _MAX_ATTEMPTS {
+        result.push(self.backoff.delayMs(attempt));
+        attempt += 1;
+    }
+    return result;
+}
+export struct RetryResult<T> {
+    value: T;
+    attempts: int;
+}
+export enum RetryFailure<E> {
+    Exhausted(E), NotRetryable(E), AttemptBudgetExceeded, TotalBudgetExceeded, Cancelled
+}
+fn _nowMs(): u64 => monotonicNanos() / u64(1000000);
+fn _elapsedMs(clock: fn(): u64, startedAt: u64): u64 {
+    const now = clock();
+    if now < startedAt {
+        return u64(0);
+    }
+    return now - startedAt;
+}
+
+// Returns -1 when the policy has no total budget, otherwise the remaining
+// milliseconds; zero means the budget is exhausted.
+fn _remainingMs(policy: &RetryPolicy, clock: fn(): u64, startedAt: u64): i64 {
+    if policy.totalBudgetMs < 0 {
+        return - 1;
+    }
+    const elapsed = _elapsedMs(clone(clock), startedAt);
+    const total = u64(policy.totalBudgetMs);
+    if elapsed >= total {
+        return i64(0);
+    }
+    return i64(total - elapsed);
+}
+fn _attemptLimit(policy: &RetryPolicy, remainingMs: i64): i64 {
+    const attemptBudget = i64(policy.attemptBudgetMs);
+    if remainingMs < 0 {
+        return attemptBudget;
+    }
+    if attemptBudget < 0 {
+        return remainingMs;
+    }
+    if remainingMs < attemptBudget {
+        return remainingMs;
+    }
+    return attemptBudget;
+}
+fn _notify(policy: &RetryPolicy, attempt: int, delayMs: int) {
+    match &policy.observer {
+        body: fn(int, int): void => {
+            body(attempt, delayMs);
+        }, null => {}
+    }
+}
+enum _WaitOutcome {
+    Ready, TotalBudgetExceeded
+}
+async fn _backoffWait(policy: RetryPolicy, clock: fn(): u64, startedAt: u64, attempt: int): _WaitOutcome {
+    const delay = policy.backoff.delayMs(attempt);
+    _notify(&policy, attempt, delay);
+    const remaining = _remainingMs(&policy, clone(clock), startedAt);
+    if remaining == 0 {
+        return _WaitOutcome.TotalBudgetExceeded;
+    }
+    if remaining > 0 {
+        let wait = delay;
+        if wait > int(remaining) {
+            wait = int(remaining);
+        }
+        if wait > 0 {
+            await ownFuture(sleep(wait));
+        }
+        const after = _remainingMs(&policy, clone(clock), startedAt);
+        if after == 0 {
+            return _WaitOutcome.TotalBudgetExceeded;
+        }
+        return _WaitOutcome.Ready;
+    }
+    if delay > 0 {
+        await ownFuture(sleep(delay));
+    }
+    return _WaitOutcome.Ready;
+}
+async fn _retry<T, E>(policy: RetryPolicy, operation: fn(): Future<Result<T, E>>, retryable: fn(&E): bool, clock: fn(): u64, signal: CancellationToken | null): Result<RetryResult<T>, RetryFailure<E>> {
+    const startedAt = clone(clock)();
+    let attempt = 1;
+    while true {
+        match &signal {
+            token: CancellationToken => {
+                if token.isCancelled() {
+                    return Err(RetryFailure<E>.Cancelled);
+                }
+            }, null => {}
+        }
+        const before = _remainingMs(&policy, clone(clock), startedAt);
+        if before == 0 {
+            return Err(RetryFailure<E>.TotalBudgetExceeded);
+        }
+        const limit = _attemptLimit(&policy, before);
+        let timedOut = false;
+        let result: Result<T, E> | null = null;
+        if limit == 0 {
+            // A zero attempt budget permits only an operation that has already
+            // completed; waiting for a timer would exceed the budget.
+            const immediate = operation();
+            match immediate.poll() {
+                Poll.Ready(value) => {
+                    result = value;
+                }, Poll.Cancelled => {
+                    return Err(RetryFailure<E>.Cancelled);
+                }, Poll.Pending => {
+                    immediate.cancel();
+                    timedOut = true;
+                }
+            }
+        } else if limit > 0 {
+            const budgeted = await ownFuture(withTimeout(operation(), int(limit)));
+            match budgeted {
+                Ok(outcome) => {
+                    match outcome {
+                        TimeoutResult.Ready(value) => {
+                            result = value;
+                        }, TimeoutResult.TimedOut => {
+                            timedOut = true;
+                        }, TimeoutResult.Cancelled => {
+                            return Err(RetryFailure<E>.Cancelled);
+                        }
+                    }
+                }, Err(_) => {
+                    timedOut = true;
+                }
+            }
+        } else {
+            result = await ownFuture(operation());
+        }
+        match &signal {
+            token: CancellationToken => {
+                if token.isCancelled() {
+                    return Err(RetryFailure<E>.Cancelled);
+                }
+            }, null => {}
+        }
+        if timedOut {
+            if !policy.retryOnTimeout {
+                return Err(RetryFailure<E>.AttemptBudgetExceeded);
+            }
+            if attempt >= policy.maxAttempts {
+                if _remainingMs(&policy, clone(clock), startedAt) == 0 {
+                    return Err(RetryFailure<E>.TotalBudgetExceeded);
+                }
+                return Err(RetryFailure<E>.AttemptBudgetExceeded);
+            }
+            match await ownFuture(_backoffWait(clone(policy), clone(clock), startedAt, attempt)) {
+                _WaitOutcome.Ready => {}, _WaitOutcome.TotalBudgetExceeded => {
+                    return Err(RetryFailure<E>.TotalBudgetExceeded);
+                }
+            }
+            attempt += 1;
+        } else {
+            const completed = match &result {
+                value: Result<T, E> => clone(value), null => {
+                    return Err(RetryFailure<E>.Cancelled);
+                }
+            };
+            match completed {
+                Ok(value) => {
+                    return Ok(new RetryResult<T> {
+                        value: value, attempts: attempt
+                    });
+                }, Err(error) => {
+                    if !retryable(&error) {
+                        return Err(RetryFailure<E>.NotRetryable(error));
+                    }
+                    if attempt >= policy.maxAttempts {
+                        if _remainingMs(&policy, clone(clock), startedAt) == 0 {
+                            return Err(RetryFailure<E>.TotalBudgetExceeded);
+                        }
+                        return Err(RetryFailure<E>.Exhausted(error));
+                    }
+                    match await ownFuture(_backoffWait(clone(policy), clone(clock), startedAt, attempt)) {
+                        _WaitOutcome.Ready => {}, _WaitOutcome.TotalBudgetExceeded => {
+                            return Err(RetryFailure<E>.TotalBudgetExceeded);
+                        }
+                    }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+}
+fn _cancelledFuture<T>(): Future<T> {
+    const pending = deferred<T>();
+    pending.cancel();
+    return pending.future();
+}
+fn _watchPoll<T, E>(target: Future<Result<RetryResult<T>, RetryFailure<E>>>, signal: CancellationToken): Step {
+    if signal.isCancelled() {
+        target.cancel();
+        return Step.Ready;
+    }
+    return Step.Pending;
+}
+export fn retry<T, E>(policy: RetryPolicy, operation: fn(): Future<Result<T, E>>, retryable: fn(&E): bool): Future<Result<RetryResult<T>, RetryFailure<E>>> {
+    return _retry<T, E>(policy, operation, retryable, _nowMs, null);
+}
+
+/// Retry with an injected millisecond clock. The clock must be nondecreasing;
+/// a regression is treated as zero elapsed time.
+export fn retryWithClock<T, E>(policy: RetryPolicy, operation: fn(): Future<Result<T, E>>, retryable: fn(&E): bool, clock: fn(): u64): Future<Result<RetryResult<T>, RetryFailure<E>>> {
+    return _retry<T, E>(policy, operation, retryable, clock, null);
+}
+
+/// Retry with a clock and a cancellation token. Cancelling the token cancels
+/// the returned future, the current operation and any backoff sleep.
+export fn retryWithSignal<T, E>(policy: RetryPolicy, operation: fn(): Future<Result<T, E>>, retryable: fn(&E): bool, clock: fn(): u64, signal: CancellationToken): Future<Result<RetryResult<T>, RetryFailure<E>>> {
+    if signal.isCancelled() {
+        return _cancelledFuture<Result<RetryResult<T>, RetryFailure<E>>>();
+    }
+    const running = _retry<T, E>(policy, operation, retryable, clock, clone(signal));
+    const watch = spawnStepMove(() => _watchPoll<T, E>(clone(running), clone(signal)));
+    signal.registerWake(&watch);
+    match running.task() {
+        task: Task => {
+            task.onFinish(() => {
+                watch.cancel();
+            });
+            if !task.pending() {
+                watch.cancel();
+            }
+        }, null => {
+            watch.cancel();
+        }
+    }
+    return running;
+}

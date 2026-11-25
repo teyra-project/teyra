@@ -50,9 +50,12 @@ for base in ("compiler", "extensions/jsx"):
             if relative in skip:
                 continue
             files.append(relative)
+exports = os.path.join("tools", "standard_exports.json")
+if os.path.exists(os.path.join(root, exports)):
+    files.append(exports)
 files.sort()
 digest = hashlib.sha256()
-digest.update(b"compiler-dev-v1\n")
+digest.update(b"compiler-dev-v2\n")
 for relative in files:
     digest.update(relative.encode("utf-8"))
     digest.update(b"\0")

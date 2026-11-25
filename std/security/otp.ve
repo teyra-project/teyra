@@ -1,0 +1,492 @@
+// One-time passwords: RFC 4226 HOTP and RFC 6238 TOTP.
+//
+// HOTP is HMAC(secret, 8-byte big-endian counter) with the RFC 4226 dynamic
+// truncation. TOTP derives the counter from an explicit Unix time:
+// floor((timeMillis - t0Seconds * 1000) / (stepSeconds * 1000)). The default is
+// six digits, a 30-second step and T0 = 0. SHA-1, SHA-256 and SHA-512 are
+// supported; SHA-1 is the RFC 4226 interoperable default.
+//
+// Time and replay state are caller inputs, never ambient globals. Every
+// generation and verification function takes an explicit millisecond value;
+// `OtpClock.fixed` and `totpWithClock`/`verifyTotpWithClock` are conveniences
+// for deterministic tests. `OtpReplayGuard` is the replay-prevention hook: a
+// successful code is accepted only when the guard records that counter for the
+// first time. `OtpReplayCache` is a small bounded in-memory implementation.
+//
+// Verification windows are bounded. HOTP checks the supplied counter and up to
+// `window` following counters (the RFC 4226 resynchronisation direction). TOTP
+// checks the expected step and up to `window` steps in both directions. A
+// matched but replayed counter returns `valid=false` with `replayed=true`; it
+// is not an error because the code itself was well formed.
+//
+// Secrets are raw bytes of 1..4096. Base32 secrets use the RFC 4648 alphabet,
+// accept either case and optional padding, and reject malformed characters,
+// length, padding and non-canonical trailing bits. Codes are compared through a
+// best-effort constant-time unit comparison with no payload-dependent early
+// exit.
+//
+// This is a pure-software reference implementation. It is not an audited
+// authenticator, has no rate limiter, no persistence and no secure storage; the
+// caller owns key custody, clock discipline and replay storage. Error messages
+// contain stable rule identifiers and fixed text, never secret or code bytes.
+import {
+    HmacAlgorithm, hmac
+}
+from "std/crypto/hmac";
+import {
+    constantTimeEqualsUnits
+}
+from "std/security/secrets";
+import {
+    TextBuilder, codeUnitAt, codeUnits, padStart
+}
+from "std/text";
+import {
+    unixMillis
+}
+from "std/time";
+
+/// Default number of decimal digits.
+export const OTP_DEFAULT_DIGITS: int = 6;
+/// Smallest accepted number of decimal digits.
+export const OTP_MIN_DIGITS: int = 6;
+/// Largest accepted number of decimal digits.
+export const OTP_MAX_DIGITS: int = 8;
+/// Default TOTP time step in seconds.
+export const OTP_DEFAULT_STEP_SECONDS: int = 30;
+/// Smallest accepted TOTP time step in seconds.
+export const OTP_MIN_STEP_SECONDS: int = 1;
+/// Largest accepted TOTP time step in seconds.
+export const OTP_MAX_STEP_SECONDS: int = 86400;
+/// Default TOTP epoch offset T0 in seconds.
+export const OTP_DEFAULT_T0_SECONDS: i64 = 0;
+/// Largest accepted T0 in seconds (9999-12-31T23:59:59Z).
+export const OTP_MAX_T0_SECONDS: i64 = 253402300799;
+/// Maximum raw secret length in bytes.
+export const OTP_MAX_SECRET_BYTES: int = 4096;
+/// Maximum base32 text length in UTF-16 units.
+export const OTP_MAX_BASE32_UNITS: int = 8192;
+/// Maximum verification window in counters or time steps.
+export const OTP_MAX_WINDOW: int = 10;
+/// Maximum entries retained by the in-memory replay cache.
+export const OTP_MAX_REPLAY_ENTRIES: int = 4096;
+/// Hotp/TOTP hash selection.
+export enum OtpAlgorithm {
+    Sha1, Sha256, Sha512
+}
+/// Failure classes for OTP construction and verification.
+export enum OtpErrorKind {
+    InvalidConfig, InvalidSecret, InvalidCode, InvalidWindow, InvalidBase32, LimitExceeded, CounterOverflow, TimeBeforeEpoch, PrimitiveFailure, ReplayCapacity
+}
+/// Typed OTP error. No field contains secret bytes, a generated code or a digest.
+export struct OtpError {
+    kind: OtpErrorKind;
+    rule: string;
+    message: string;
+}
+/// Digits, time step, epoch offset and hash selection.
+export struct OtpConfig {
+    digits: int = OTP_DEFAULT_DIGITS;
+    stepSeconds: int = OTP_DEFAULT_STEP_SECONDS;
+    t0Seconds: i64 = OTP_DEFAULT_T0_SECONDS;
+    algorithm: OtpAlgorithm = OtpAlgorithm.Sha1;
+}
+/// Result metadata for one HOTP/TOTP verification. `counter` is the matched
+/// counter when `matched` is true and the expected counter otherwise. `offset`
+/// is the signed distance from the expected counter (non-negative for HOTP).
+export struct OtpVerification {
+    valid: bool;
+    matched: bool;
+    replayed: bool;
+    counter: u64;
+    offset: int;
+}
+/// Injected clock for deterministic TOTP generation and verification.
+export struct OtpClock {
+    nowMillis: fn(): i64;
+}
+/// Caller-supplied replay state. Returning false means the counter has already
+/// been accepted, so the verification must fail closed.
+export interface OtpReplayGuard {
+    accept(self: &mut Self, counter: u64): bool;
+}
+/// Bounded first-use counter cache. When full, the oldest counter is evicted;
+/// callers that need an unbounded or durable history must provide their own
+/// `OtpReplayGuard`.
+export struct OtpReplayCache {
+    private _counters: u64[];
+    private _capacity: int;
+}
+fn _error(kind: OtpErrorKind, rule: &string, message: &string): OtpError => new OtpError {
+    kind: kind, rule: rule, message: message
+};
+fn _configError(rule: &string, message: &string): OtpError => _error(OtpErrorKind.InvalidConfig, rule, message);
+fn _secretError(rule: &string, message: &string): OtpError => _error(OtpErrorKind.InvalidSecret, rule, message);
+fn _base32Error(kind: OtpErrorKind, rule: &string, message: &string): OtpError => _error(kind, rule, message);
+fn _primitive(rule: &string): OtpError => _error(OtpErrorKind.PrimitiveFailure, rule, "validated OTP input was rejected by HMAC");
+fn _hmacAlgorithm(value: OtpAlgorithm): HmacAlgorithm => match value {
+    OtpAlgorithm.Sha1 => HmacAlgorithm.Sha1, OtpAlgorithm.Sha256 => HmacAlgorithm.Sha256, OtpAlgorithm.Sha512 => HmacAlgorithm.Sha512
+};
+fn _unit(text: &string, index: int): int => match codeUnitAt(text, index) {
+    Ok(value) => {
+        return int(value);
+    }, Err(_) => {
+        return - 1;
+    },
+};
+fn _validateConfig(config: &OtpConfig): Result<null, OtpError> {
+    if config.digits < OTP_MIN_DIGITS || config.digits > OTP_MAX_DIGITS {
+        return Err(_configError("otp.digits.range", "OTP digits must be between 6 and 8"));
+    }
+    if config.stepSeconds < OTP_MIN_STEP_SECONDS || config.stepSeconds > OTP_MAX_STEP_SECONDS {
+        return Err(_configError("otp.step.range", "TOTP step must be between 1 and 86400 seconds"));
+    }
+    if config.t0Seconds < 0 || config.t0Seconds > OTP_MAX_T0_SECONDS {
+        return Err(_configError("otp.t0.range", "TOTP T0 must be between 0 and 253402300799 seconds"));
+    }
+    return Ok(null);
+}
+fn _validateSecret(secret: &u8[]): Result<null, OtpError> {
+    if secret.length == 0 {
+        return Err(_secretError("otp.secret.empty", "OTP secret must not be empty"));
+    }
+    if secret.length > OTP_MAX_SECRET_BYTES {
+        return Err(_error(OtpErrorKind.LimitExceeded, "otp.secret.limit", "OTP secret exceeds the 4096-byte limit"));
+    }
+    return Ok(null);
+}
+fn _validateWindow(window: int): Result<null, OtpError> {
+    if window < 0 || window > OTP_MAX_WINDOW {
+        return Err(_error(OtpErrorKind.InvalidWindow, "otp.window.range", "OTP verification window must be between 0 and 10"));
+    }
+    return Ok(null);
+}
+fn _validCode(code: &string, digits: int): bool {
+    if code.length != digits {
+        return false;
+    }
+    let index = 0;
+    while index < code.length {
+        const unit = _unit(code, index);
+        if unit < 48 || unit > 57 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validateCode(code: &string, digits: int): Result<null, OtpError> {
+    if !_validCode(code, digits) {
+        return Err(_error(OtpErrorKind.InvalidCode, "otp.code.format", "OTP code must contain exactly the configured number of ASCII digits"));
+    }
+    return Ok(null);
+}
+fn _counterMessage(counter: u64): u8[] {
+    let message: u8[] = [];
+    message.reserve(8);
+    let shift = 56;
+    while shift >= 0 {
+        message.push(u8((counter >> u64(shift)) & u64(255)));
+        shift -= 8;
+    }
+    return message;
+}
+fn _modulus(digits: int): u64 => match digits {
+    6 => u64(1000000), 7 => u64(10000000), 8 => u64(100000000), _ => u64(0)
+};
+fn _generate(secret: &u8[], counter: u64, config: &OtpConfig): Result<string, OtpError> {
+    const message = _counterMessage(counter);
+    const digest = match hmac(_hmacAlgorithm(config.algorithm), secret, &message) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_primitive("otp.primitive.hmac"));
+        },
+    };
+    if digest.length < 20 {
+        return Err(_primitive("otp.primitive.length"));
+    }
+    const last = digest.length - 1;
+    const offset = int(digest[last] & u8(0x0f));
+    const binary = (u32(digest[offset]) & u32(0x7f)) << 24 | (u32(digest[offset + 1]) << 16) | (u32(digest[offset + 2]) << 8) | u32(digest[offset + 3]);
+    const code = u64(binary) % _modulus(config.digits);
+    return Ok(padStart(code.toString(), config.digits, "0"));
+}
+fn _sameCode(generated: &string, code: &string): bool {
+    const left = codeUnits(generated);
+    const right = codeUnits(code);
+    return constantTimeEqualsUnits(&left, &right);
+}
+fn _counterAt(timeMillis: i64, config: &OtpConfig): Result<u64, OtpError> {
+    const total = i128(timeMillis) - i128(config.t0Seconds) * i128(1000);
+    const step = i128(config.stepSeconds) * i128(1000);
+    let quotient = total / step;
+    const remainder = total % step;
+    if remainder < i128(0) {
+        quotient -= i128(1);
+    }
+    if quotient < i128(0) {
+        return Err(_error(OtpErrorKind.TimeBeforeEpoch, "otp.time.before-t0", "TOTP time precedes the configured T0 epoch"));
+    }
+    if quotient > i128(18446744073709551615) {
+        return Err(_error(OtpErrorKind.CounterOverflow, "otp.counter.overflow", "TOTP counter exceeds the unsigned 64-bit range"));
+    }
+    return Ok(u64(quotient));
+}
+/// Default configuration: 6 digits, 30 seconds, T0=0 and SHA-1.
+export fn defaultOtpConfig(): OtpConfig => new OtpConfig {};
+/// Fixed clock for tests and deterministic callers.
+export fn OtpClock.fixed(value: i64): OtpClock => new OtpClock {
+    nowMillis: () => value
+};
+/// System wall clock in Unix milliseconds. This is the only function in the
+/// module that reads the ambient clock.
+export fn OtpClock.system(): OtpClock => new OtpClock {
+    nowMillis: () => unixMillis()
+};
+/// Generates an RFC 4226 HOTP value for one counter.
+export fn hotp(secret: &u8[], counter: u64, config: &OtpConfig): Result<string, OtpError> {
+    _validateSecret(secret)?;
+    _validateConfig(config)?;
+    return _generate(secret, counter, config);
+}
+/// Generates an RFC 6238 TOTP value for an explicit Unix time in milliseconds.
+export fn totp(secret: &u8[], timeMillis: i64, config: &OtpConfig): Result<string, OtpError> {
+    _validateSecret(secret)?;
+    _validateConfig(config)?;
+    const counter = _counterAt(timeMillis, config)?;
+    return _generate(secret, counter, config);
+}
+/// Generates a TOTP value using an injected clock.
+export fn totpWithClock(secret: &u8[], clock: &OtpClock, config: &OtpConfig): Result<string, OtpError> {
+    return totp(secret, clock.nowMillis(), config);
+}
+fn _verifyHotpCore(secret: &u8[], counter: u64, code: &string, config: &OtpConfig, window: int): Result<OtpVerification, OtpError> {
+    _validateSecret(secret)?;
+    _validateConfig(config)?;
+    _validateWindow(window)?;
+    _validateCode(code, config.digits)?;
+    if u64(window) > u64(18446744073709551615) - counter {
+        return Err(_error(OtpErrorKind.CounterOverflow, "otp.counter.overflow", "HOTP verification window exceeds the unsigned 64-bit counter range"));
+    }
+    let offset = 0;
+    while offset <= window {
+        const candidate = counter + u64(offset);
+        const generated = _generate(secret, candidate, config)?;
+        if _sameCode(&generated, code) {
+            return Ok(new OtpVerification {
+                valid: true, matched: true, replayed: false, counter: candidate, offset: offset
+            });
+        }
+        offset += 1;
+    }
+    return Ok(new OtpVerification {
+        valid: false, matched: false, replayed: false, counter: counter, offset: 0
+    });
+}
+fn _verifyTotpCore(secret: &u8[], timeMillis: i64, code: &string, config: &OtpConfig, window: int): Result<OtpVerification, OtpError> {
+    _validateSecret(secret)?;
+    _validateConfig(config)?;
+    _validateWindow(window)?;
+    _validateCode(code, config.digits)?;
+    const base = _counterAt(timeMillis, config)?;
+    let offset = - window;
+    while offset <= window {
+        const candidate = i128(base) + i128(offset);
+        if candidate >= i128(0) {
+            if candidate > i128(18446744073709551615) {
+                return Err(_error(OtpErrorKind.CounterOverflow, "otp.counter.overflow", "TOTP verification window exceeds the unsigned 64-bit counter range"));
+            }
+            const matched = u64(candidate);
+            const generated = _generate(secret, matched, config)?;
+            if _sameCode(&generated, code) {
+                return Ok(new OtpVerification {
+                    valid: true, matched: true, replayed: false, counter: matched, offset: offset
+                });
+            }
+        }
+        offset += 1;
+    }
+    return Ok(new OtpVerification {
+        valid: false, matched: false, replayed: false, counter: base, offset: 0
+    });
+}
+// A matched code is accepted only after the guard records its counter. A guard
+// rejection is reported as a replay, not as a malformed code.
+fn _applyReplay<G: OtpReplayGuard>(result: OtpVerification, replay: &mut G): OtpVerification {
+    if result.matched && !replay.accept(result.counter) {
+        result.valid = false;
+        result.replayed = true;
+    }
+    return result;
+}
+/// Verifies a HOTP code at the supplied counter and a forward-only window.
+export fn verifyHotp(secret: &u8[], counter: u64, code: &string, config: &OtpConfig, window: int): Result<OtpVerification, OtpError> {
+    return _verifyHotpCore(secret, counter, code, config, window);
+}
+/// Verifies a HOTP code and records a successful counter through the guard.
+export fn verifyHotpWithReplay<G: OtpReplayGuard>(secret: &u8[], counter: u64, code: &string, config: &OtpConfig, window: int, replay: &mut G): Result<OtpVerification, OtpError> {
+    const result = _verifyHotpCore(secret, counter, code, config, window)?;
+    return Ok(_applyReplay(result, replay));
+}
+/// Verifies a TOTP code at an explicit Unix time in milliseconds.
+export fn verifyTotp(secret: &u8[], timeMillis: i64, code: &string, config: &OtpConfig, window: int): Result<OtpVerification, OtpError> {
+    return _verifyTotpCore(secret, timeMillis, code, config, window);
+}
+/// Verifies a TOTP code and records a successful counter through the guard.
+export fn verifyTotpWithReplay<G: OtpReplayGuard>(secret: &u8[], timeMillis: i64, code: &string, config: &OtpConfig, window: int, replay: &mut G): Result<OtpVerification, OtpError> {
+    const result = _verifyTotpCore(secret, timeMillis, code, config, window)?;
+    return Ok(_applyReplay(result, replay));
+}
+/// Verifies a TOTP code using an injected clock.
+export fn verifyTotpWithClock(secret: &u8[], clock: &OtpClock, code: &string, config: &OtpConfig, window: int): Result<OtpVerification, OtpError> {
+    return verifyTotp(secret, clock.nowMillis(), code, config, window);
+}
+/// Verifies a TOTP code using an injected clock and replay guard.
+export fn verifyTotpWithClockAndReplay<G: OtpReplayGuard>(secret: &u8[], clock: &OtpClock, code: &string, config: &OtpConfig, window: int, replay: &mut G): Result<OtpVerification, OtpError> {
+    return verifyTotpWithReplay(secret, clock.nowMillis(), code, config, window, replay);
+}
+fn _base32Code(value: int): u16 {
+    if value < 26 {
+        return u16(65 + value);
+    }
+    return u16(50 + (value - 26));
+}
+fn _base32Value(unit: int): int {
+    if unit >= 65 && unit <= 90 {
+        return unit - 65;
+    }
+    if unit >= 97 && unit <= 122 {
+        return unit - 97;
+    }
+    if unit >= 50 && unit <= 55 {
+        return unit - 50 + 26;
+    }
+    return - 1;
+}
+/// Encodes bytes as uppercase RFC 4648 base32 with standard padding.
+export fn encodeBase32(bytes: &u8[]): Result<string, OtpError> {
+    if bytes.length > OTP_MAX_SECRET_BYTES {
+        return Err(_error(OtpErrorKind.LimitExceeded, "otp.base32.limit", "base32 input exceeds the 4096-byte limit"));
+    }
+    let output = TextBuilder.make();
+    let emitted = 0;
+    let buffer = 0;
+    let bits = 0;
+    let index = 0;
+    while index < bytes.length {
+        buffer = (buffer << 8) | int(bytes[index]);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            output.appendUnit(_base32Code((buffer >> bits) & 31));
+            emitted += 1;
+        }
+        if bits == 0 {
+            buffer = 0;
+        } else {
+            buffer = buffer & ((1 << bits) - 1);
+        }
+        index += 1;
+    }
+    if bits > 0 {
+        output.appendUnit(_base32Code((buffer << (5 - bits)) & 31));
+        emitted += 1;
+    }
+    while emitted % 8 != 0 {
+        output.appendUnit(u16(61));
+        emitted += 1;
+    }
+    return Ok(output.finish());
+}
+/// Decodes RFC 4648 base32 with either case and optional standard padding.
+/// Invalid characters, impossible lengths, invalid padding and non-canonical
+/// trailing bits fail closed.
+export fn decodeBase32(text: &string): Result<u8[], OtpError> {
+    if text.length > OTP_MAX_BASE32_UNITS {
+        return Err(_error(OtpErrorKind.LimitExceeded, "otp.base32.limit", "base32 text exceeds the 8192-unit limit"));
+    }
+    let end = text.length;
+    let padding = 0;
+    while end > 0 && _unit(text, end - 1) == 61 {
+        padding += 1;
+        end -= 1;
+    }
+    const remainder = end % 8;
+    if remainder != 0 && remainder != 2 && remainder != 4 && remainder != 5 && remainder != 7 {
+        return Err(_base32Error(OtpErrorKind.InvalidBase32, "otp.base32.length", "base32 data length is not a valid encoded length"));
+    }
+    if padding > 0 {
+        if text.length % 8 != 0 || remainder == 0 || padding != 8 - remainder {
+            return Err(_base32Error(OtpErrorKind.InvalidBase32, "otp.base32.padding", "base32 padding does not match the encoded length"));
+        }
+    }
+    let output: u8[] = [];
+    let buffer = 0;
+    let bits = 0;
+    let index = 0;
+    while index < end {
+        const value = _base32Value(_unit(text, index));
+        if value < 0 {
+            return Err(_base32Error(OtpErrorKind.InvalidBase32, "otp.base32.character", "base32 text contains a character outside the RFC 4648 alphabet"));
+        }
+        buffer = (buffer << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(u8((buffer >> bits) & 255));
+            if output.length > OTP_MAX_SECRET_BYTES {
+                return Err(_error(OtpErrorKind.LimitExceeded, "otp.base32.limit", "decoded base32 secret exceeds the 4096-byte limit"));
+            }
+        }
+        if bits == 0 {
+            buffer = 0;
+        } else {
+            buffer = buffer & ((1 << bits) - 1);
+        }
+        index += 1;
+    }
+    if bits > 0 && buffer != 0 {
+        return Err(_base32Error(OtpErrorKind.InvalidBase32, "otp.base32.canonical", "base32 text has non-zero trailing bits"));
+    }
+    return Ok(output);
+}
+/// Creates a bounded first-use cache for replay prevention.
+export fn otpReplayCache(capacity: int): Result<OtpReplayCache, OtpError> {
+    if capacity < 1 || capacity > OTP_MAX_REPLAY_ENTRIES {
+        return Err(_error(OtpErrorKind.ReplayCapacity, "otp.replay.capacity", "OTP replay cache capacity must be between 1 and 4096"));
+    }
+    return Ok(new OtpReplayCache {
+        _counters: [], _capacity: capacity
+    });
+}
+/// Records a counter if it has not been seen. The cache is FIFO-bounded.
+export fn OtpReplayCache.accept(self: &mut Self, counter: u64): bool {
+    if self.contains(counter) {
+        return false;
+    }
+    if self._counters.length >= self._capacity {
+        self._counters.splice(0, 1);
+    }
+    self._counters.push(counter);
+    return true;
+}
+/// Reports whether a counter is currently in the cache.
+export fn OtpReplayCache.contains(self: &Self, counter: u64): bool {
+    let index = 0;
+    while index < self._counters.length {
+        if self._counters[index] == counter {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+/// Current number of retained counters.
+export fn OtpReplayCache.length(self: &Self): int => self._counters.length;
+/// Configured maximum number of retained counters.
+export fn OtpReplayCache.capacity(self: &Self): int => self._capacity;
+/// Forgets all retained counters.
+export fn OtpReplayCache.clear(self: &mut Self) {
+    self._counters.clear();
+}

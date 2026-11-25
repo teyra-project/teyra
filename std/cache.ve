@@ -1,0 +1,722 @@
+// Bounded in-memory LRU/TTL cache with in-flight load deduplication.
+//
+// Every piece of mutable state lives behind one `Shared` handle owned by the
+// cache instance. Reads and writes are serialized by the ordinary
+// `std/memory` `read`/`write` guards, so there is no process-global registry,
+// no background thread and no timer of its own. Time is supplied by the
+// caller (`nowMs`); the cache never reads the process clock.
+//
+// Bounds are enforced on every insertion:
+// - at most `maxEntries` live entries;
+// - at most `maxBytes` bytes as reported by the caller's weigher;
+// - at most `maxInFlight` concurrent load keys.
+//
+// Expired entries are removed lazily by `get`, `peek`, `contains`, `put`,
+// `purgeExpired` and `getOrLoad`. A `get` at exactly the expiry millisecond is
+// a miss. LRU eviction removes the entry with the smallest use sequence; a hit
+// refreshes that sequence when `touchOnGet` is enabled.
+//
+// `getOrLoad` deduplicates concurrent loads for one key. The producer result is
+// converted once to `Shared<V>`; every waiter receives the same immutable
+// handle. A waiter that leaves does not cancel the producer while siblings
+// remain. Failed loads are shared too and are never cached.
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    Map
+}
+from "std/maps";
+import {
+    CancellationToken, Deferred, Future, Poll, Step, Task, deferred, spawnStepMove
+}
+from "std/tasks";
+
+/// Hard upper bound on configured entries.
+export const CACHE_MAX_ENTRIES: int = 65536;
+/// Hard upper bound on configured in-flight load keys.
+export const CACHE_MAX_IN_FLIGHT: int = 65536;
+/// Default entry capacity for a new cache.
+export const CACHE_DEFAULT_ENTRIES: int = 256;
+/// Default in-flight load capacity for a new cache.
+export const CACHE_DEFAULT_IN_FLIGHT: int = 64;
+const _INT_MAX: int = 2147483647;
+const _U64_MAX: u64 = 18446744073709551615;
+export enum CacheErrorKind {
+    InvalidPolicy, Closed, InvalidTtl, InvalidWeight, EntryTooLarge, AtCapacity
+}
+
+/// A typed cache failure. Rules and messages are stable and never contain a
+/// key or a value.
+export struct CacheError {
+    kind: CacheErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: CacheErrorKind, rule: &string, message: &string): CacheError => new CacheError {
+    kind: kind, rule: rule, message: message
+};
+fn _closed(): CacheError => _error(CacheErrorKind.Closed, "cache.closed", "cache is closed");
+fn _invalidPolicy(rule: &string): CacheError => _error(CacheErrorKind.InvalidPolicy, rule, "cache policy is outside the accepted range");
+fn _invalidTtl(): CacheError => _error(CacheErrorKind.InvalidTtl, "cache.ttl.range", "cache ttl is outside the accepted range");
+fn _invalidWeight(): CacheError => _error(CacheErrorKind.InvalidWeight, "cache.weight.range", "cache entry weight must not be negative");
+fn _tooLarge(): CacheError => _error(CacheErrorKind.EntryTooLarge, "cache.weight.max", "cache entry exceeds the byte budget");
+fn _atCapacity(): CacheError => _error(CacheErrorKind.AtCapacity, "cache.load.capacity", "cache load table is at capacity");
+
+/// Immutable cache configuration. `maxBytes == 0` disables the byte bound;
+/// `defaultTtlMs < 0` means entries do not expire by default.
+export struct CachePolicy {
+    maxEntries: int = CACHE_DEFAULT_ENTRIES;
+    maxBytes: int = 0;
+    defaultTtlMs: i64 = - 1;
+    touchOnGet: bool = true;
+    maxInFlight: int = CACHE_DEFAULT_IN_FLIGHT;
+}
+export fn defaultCachePolicy(): CachePolicy => new CachePolicy {
+    maxEntries: CACHE_DEFAULT_ENTRIES, maxBytes: 0, defaultTtlMs: - 1, touchOnGet: true, maxInFlight: CACHE_DEFAULT_IN_FLIGHT
+};
+
+/// Per-put TTL. `-1` selects `CachePolicy.defaultTtlMs`, `0` disables expiry and
+/// a positive value is a millisecond TTL measured from the caller's `nowMs`.
+export struct CachePutOptions {
+    ttlMs: i64 = - 1;
+}
+
+/// Immutable counters plus the current live size. Reading stats never mutates
+/// the cache and never allocates an unbounded history.
+export struct CacheStats {
+    hits: int;
+    misses: int;
+    puts: int;
+    removes: int;
+    evictions: int;
+    expirations: int;
+    rejections: int;
+    loads: int;
+    loadHits: int;
+    loadMisses: int;
+    loadFailures: int;
+    loadDeduped: int;
+    entries: int;
+    bytes: int;
+    inFlight: int;
+}
+struct _CacheEntry<V> {
+    value: Shared<V>;
+    expiresAtMs: u64;
+    weight: int;
+    sequence: u64;
+}
+struct _CacheFlight<V> {
+    id: u64;
+    subscribers: int;
+    complete: bool;
+    result: Deferred<Result<Shared<V>, string>>;
+    source: Future<Result<V, string>> | null;
+    producer: Task | null;
+}
+struct _CacheState<K, V> {
+    entries: Map<K, _CacheEntry<V>>;
+    flights: Map<K, Shared<_CacheFlight<V>>>;
+    nextSequence: u64;
+    nextFlightId: u64;
+    closed: bool;
+    bytes: int;
+    hits: int;
+    misses: int;
+    puts: int;
+    removes: int;
+    evictions: int;
+    expirations: int;
+    rejections: int;
+    loads: int;
+    loadHits: int;
+    loadMisses: int;
+    loadFailures: int;
+    loadDeduped: int;
+}
+
+/// A bounded in-memory cache. `K` must be hashable by `std/maps`; `V` is any
+/// copyable value. `weigh` must be pure and must not call back into the cache.
+export struct Cache<K, V> {
+    private _state: Shared<_CacheState<K, V>>;
+    private _policy: CachePolicy;
+    private _weigh: fn(&K, &V): int;
+}
+fn _bump(value: int): int {
+    if value < _INT_MAX {
+        return value + 1;
+    }
+    return value;
+}
+fn _boundedAdd(value: int, delta: int): int {
+    if delta <= 0 {
+        return value;
+    }
+    if value > _INT_MAX - delta {
+        return _INT_MAX;
+    }
+    return value + delta;
+}
+fn _nextSequence<K, V>(state: &mut _CacheState<K, V>): u64 {
+    if state.nextSequence == _U64_MAX {
+        // Recency is renumbered once per 2^64 uses. Map order is unspecified,
+        // so only this practically unreachable wrap changes LRU ordering.
+        const keys = state.entries.keys();
+        let index = 0;
+        while index < keys.length {
+            const sequence = u64(index + 1);
+            state.entries.update(&keys[index], entry => {
+                entry.sequence = sequence;
+            });
+            index += 1;
+        }
+        state.nextSequence = u64(keys.length);
+    }
+    state.nextSequence += u64(1);
+    return state.nextSequence;
+}
+fn _nextFlightId<K, V>(state: &mut _CacheState<K, V>): u64 {
+    if state.nextFlightId == _U64_MAX {
+        state.nextFlightId = u64(0);
+    }
+    state.nextFlightId += u64(1);
+    return state.nextFlightId;
+}
+fn _expiresAt(nowMs: u64, ttlMs: i64): u64 {
+    if ttlMs <= 0 {
+        return u64(0);
+    }
+    const ttl = u64(ttlMs);
+    if nowMs > _U64_MAX - ttl {
+        return _U64_MAX;
+    }
+    return nowMs + ttl;
+}
+fn _expired<V>(entry: &_CacheEntry<V>, nowMs: u64): bool => entry.expiresAtMs != u64(0) && nowMs >= entry.expiresAtMs;
+fn _effectiveTtl(policy: &CachePolicy, options: &CachePutOptions): Result<i64, CacheError> {
+    if options.ttlMs < - 1 {
+        return Err(_invalidTtl());
+    }
+    let ttl = options.ttlMs;
+    if ttl == - 1 {
+        ttl = policy.defaultTtlMs;
+    }
+    if ttl < - 1 {
+        return Err(_invalidTtl());
+    }
+    return Ok(ttl);
+}
+fn _removeEntry<K, V>(state: &mut _CacheState<K, V>, key: &K) {
+    match state.entries.get(key) {
+        entry: _CacheEntry<V> => {
+            state.entries.remove(key);
+            state.bytes -= entry.weight;
+            if state.bytes < 0 {
+                state.bytes = 0;
+            }
+        }, null => {}
+    }
+}
+fn _purgeExpired<K, V>(state: &mut _CacheState<K, V>, nowMs: u64): int {
+    const keys = state.entries.keys();
+    let removed = 0;
+    let index = 0;
+    while index < keys.length {
+        const key = &keys[index];
+        let expired = false;
+        match state.entries.get(key) {
+            entry: _CacheEntry<V> => {
+                expired = _expired(entry, nowMs);
+            }, null => {}
+        }
+        if expired {
+            _removeEntry(state, key);
+            state.expirations = _bump(state.expirations);
+            removed += 1;
+        }
+        index += 1;
+    }
+    return removed;
+}
+fn _evictLru<K, V>(state: &mut _CacheState<K, V>): bool {
+    const keys = state.entries.keys();
+    if keys.length == 0 {
+        return false;
+    }
+    let victim = clone(keys[0]);
+    let oldest = _U64_MAX;
+    let index = 0;
+    while index < keys.length {
+        match state.entries.get(&keys[index]) {
+            entry: _CacheEntry<V> => {
+                if entry.sequence < oldest {
+                    oldest = entry.sequence;
+                    victim = clone(keys[index]);
+                }
+            }, null => {}
+        }
+        index += 1;
+    }
+    _removeEntry(state, &victim);
+    state.evictions = _bump(state.evictions);
+    return true;
+}
+fn _needsRoom<K, V>(state: &_CacheState<K, V>, policy: &CachePolicy, weight: int): bool {
+    if state.entries.size() >= policy.maxEntries {
+        return true;
+    }
+    if policy.maxBytes > 0 && weight > policy.maxBytes - state.bytes {
+        return true;
+    }
+    return false;
+}
+fn _makeRoom<K, V>(state: &mut _CacheState<K, V>, policy: &CachePolicy, weight: int) {
+    while _needsRoom(state, policy, weight) {
+        if !_evictLru(state) {
+            return;
+        }
+    }
+}
+fn _insert<K, V>(state: &mut _CacheState<K, V>, policy: &CachePolicy, key: &K, value: Shared<V>, weight: int, ttlMs: i64, nowMs: u64) {
+    _removeEntry(state, key);
+    _purgeExpired(state, nowMs);
+    _makeRoom(state, policy, weight);
+    const sequence = _nextSequence(state);
+    state.entries.set(clone(key), new _CacheEntry<V> {
+        value: clone(value), expiresAtMs: _expiresAt(nowMs, ttlMs), weight: weight, sequence: sequence
+    });
+    state.bytes = _boundedAdd(state.bytes, weight);
+}
+export fn Cache<K, V>.make(policy: CachePolicy, weigh: fn(&K, &V): int): Result<Self, CacheError> {
+    if policy.maxEntries < 1 || policy.maxEntries > CACHE_MAX_ENTRIES {
+        return Err(_invalidPolicy("cache.policy.entries"));
+    }
+    if policy.maxBytes < 0 {
+        return Err(_invalidPolicy("cache.policy.bytes"));
+    }
+    if policy.defaultTtlMs < - 1 {
+        return Err(_invalidPolicy("cache.policy.ttl"));
+    }
+    if policy.maxInFlight < 1 || policy.maxInFlight > CACHE_MAX_IN_FLIGHT {
+        return Err(_invalidPolicy("cache.policy.in-flight"));
+    }
+    return Ok(new Self {
+        _state: share(new _CacheState<K, V> {
+            entries: Map<K, _CacheEntry<V>>.make(), flights: Map<K, Shared<_CacheFlight<V>>>.make(), nextSequence: u64(0), nextFlightId: u64(0), closed: false, bytes: 0, hits: 0, misses: 0, puts: 0, removes: 0, evictions: 0, expirations: 0, rejections: 0, loads: 0, loadHits: 0, loadMisses: 0, loadFailures: 0, loadDeduped: 0
+        }), _policy: policy, _weigh: weigh
+    });
+}
+export fn Cache<K, V>.policy(self: &Self): CachePolicy => clone(self._policy);
+export fn Cache<K, V>.isClosed(self: &Self): bool => read(self._state, state => state.closed);
+
+/// Reads a value. A hit refreshes LRU recency when the policy enables it.
+export fn Cache<K, V>.get(self: &Self, key: &K, nowMs: u64): Result<V | null, CacheError> {
+    return write(self._state, (state): Result<V | null, CacheError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        match state.entries.get(key) {
+            entry: _CacheEntry<V> => {
+                if _expired(&entry, nowMs) {
+                    _removeEntry(state, key); state.expirations = _bump(state.expirations); state.misses = _bump(state.misses); return Ok(null);
+                }
+                state.hits = _bump(state.hits); if self._policy.touchOnGet {
+                    entry.sequence = _nextSequence(state); state.entries.set(clone(key), clone(entry));
+                }
+                return Ok(read(entry.value, value => clone(value)));
+            }, null => {
+                state.misses = _bump(state.misses); return Ok(null);
+            }
+        }
+    });
+}
+
+/// Reads without changing recency or hit/miss counters. Expired entries are
+/// still removed and counted.
+export fn Cache<K, V>.peek(self: &Self, key: &K, nowMs: u64): Result<V | null, CacheError> {
+    return write(self._state, (state): Result<V | null, CacheError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        match state.entries.get(key) {
+            entry: _CacheEntry<V> => {
+                if _expired(&entry, nowMs) {
+                    _removeEntry(state, key); state.expirations = _bump(state.expirations); return Ok(null);
+                }
+                return Ok(read(entry.value, value => clone(value)));
+            }, null => {
+                return Ok(null);
+            }
+        }
+    });
+}
+
+/// True when a live, unexpired entry exists. Does not count a hit or change
+/// recency.
+export fn Cache<K, V>.contains(self: &Self, key: &K, nowMs: u64): bool {
+    return read(self._state, state => {
+        if state.closed {
+            return false;
+        }
+        return match state.entries.get(key) {
+            entry: _CacheEntry<V> => !_expired(&entry, nowMs), null => false
+        };
+    });
+}
+
+/// Inserts or replaces a value. At capacity, expired entries are purged first
+/// and then the least-recently-used entry is evicted. An entry heavier than the
+/// whole byte budget is rejected without evicting other entries.
+export fn Cache<K, V>.put(self: &Self, key: K, value: V, options: CachePutOptions, nowMs: u64): Result<null, CacheError> {
+    const ttl = _effectiveTtl(&self._policy, &options)?;
+    const weight = self._weigh(&key, &value);
+    if weight < 0 {
+        return Err(_invalidWeight());
+    }
+    const sharedValue = share(value);
+    return write(self._state, (state): Result<null, CacheError> => {
+        if state.closed {
+            return Err(_closed());
+        }
+        if self._policy.maxBytes > 0 && weight > self._policy.maxBytes {
+            state.rejections = _bump(state.rejections); return Err(_tooLarge());
+        }
+        _insert(state, &self._policy, &key, clone(sharedValue), weight, ttl, nowMs); state.puts = _bump(state.puts); return Ok(null);
+    });
+}
+
+/// Inserts with an explicit TTL using the cache's default policy.
+export fn Cache<K, V>.putWithTtl(self: &Self, key: K, value: V, ttlMs: i64, nowMs: u64): Result<null, CacheError> => self.put(key, value, new CachePutOptions {
+    ttlMs: ttlMs
+}, nowMs);
+export fn Cache<K, V>.remove(self: &Self, key: &K): bool {
+    return write(self._state, state => {
+        if state.closed {
+            return false;
+        }
+        const found = state.entries.has(key); if found {
+            _removeEntry(state, key); state.removes = _bump(state.removes);
+        }
+        return found;
+    });
+}
+
+/// Removes every live entry and returns how many were removed. In-flight loads
+/// are not cancelled; a completed load may still insert its value.
+export fn Cache<K, V>.clear(self: &Self): int {
+    return write(self._state, state => {
+        const count = state.entries.size(); state.entries.clear(); state.bytes = 0; return count;
+    });
+}
+
+/// Removes expired entries eagerly. Normal reads also expire lazily.
+export fn Cache<K, V>.purgeExpired(self: &Self, nowMs: u64): int {
+    return write(self._state, state => {
+        if state.closed {
+            return 0;
+        }
+        return _purgeExpired(state, nowMs);
+    });
+}
+export fn Cache<K, V>.size(self: &Self): int => read(self._state, state => state.entries.size());
+export fn Cache<K, V>.bytes(self: &Self): int => read(self._state, state => state.bytes);
+export fn Cache<K, V>.activeLoads(self: &Self): int => read(self._state, state => state.flights.size());
+export fn Cache<K, V>.stats(self: &Self): CacheStats {
+    return read(self._state, (state): CacheStats => new CacheStats {
+        hits: state.hits, misses: state.misses, puts: state.puts, removes: state.removes, evictions: state.evictions, expirations: state.expirations, rejections: state.rejections, loads: state.loads, loadHits: state.loadHits, loadMisses: state.loadMisses, loadFailures: state.loadFailures, loadDeduped: state.loadDeduped, entries: state.entries.size(), bytes: state.bytes, inFlight: state.flights.size()
+    });
+}
+enum _LoadDecision<V> {
+    Hit(Shared<V>), Joined(Shared<_CacheFlight<V>>), Started(Shared<_CacheFlight<V>>), AtCapacity
+}
+fn _cancelledFuture<T>(): Future<T> {
+    const pending = deferred<T>();
+    pending.cancel();
+    return pending.future();
+}
+fn _admitLoad<K, V>(state: &Shared<_CacheState<K, V>>, policy: &CachePolicy, key: &K, nowMs: u64): _LoadDecision<V> {
+    return write(state, (state): _LoadDecision<V> => {
+        state.loads = _bump(state.loads); match state.entries.get(key) {
+            entry: _CacheEntry<V> => {
+                if !_expired(&entry, nowMs) {
+                    state.loadHits = _bump(state.loadHits); if policy.touchOnGet {
+                        entry.sequence = _nextSequence(state); state.entries.set(clone(key), clone(entry));
+                    }
+                    return _LoadDecision<V>.Hit(clone(entry.value));
+                }
+                _removeEntry(state, key); state.expirations = _bump(state.expirations);
+            }, null => {}
+        }
+        match state.flights.get(key) {
+            flight: Shared<_CacheFlight<V>> => {
+                const joined = write(flight, item => {
+                    if item.complete {
+                        return false;
+                    }
+                    item.subscribers += 1; return true;
+                }); if joined {
+                    state.loadDeduped = _bump(state.loadDeduped); return _LoadDecision<V>.Joined(clone(flight));
+                }
+                state.flights.remove(key);
+            }, null => {}
+        }
+        state.loadMisses = _bump(state.loadMisses); if state.flights.size() >= policy.maxInFlight {
+            state.rejections = _bump(state.rejections); return _LoadDecision<V>.AtCapacity;
+        }
+        const id = _nextFlightId(state); const created = share(new _CacheFlight<V> {
+            id: id, subscribers: 1, complete: false, result: deferred<Result<Shared<V>, string>>(), source: null, producer: null
+        }); state.flights.set(clone(key), clone(created)); return _LoadDecision<V>.Started(created);
+    });
+}
+fn _removeFlight<K, V>(state: &Shared<_CacheState<K, V>>, key: &K, id: u64) {
+    write(state, state => {
+        match state.flights.get(key) {
+            current: Shared<_CacheFlight<V>> => {
+                if read(current, flight => flight.id) == id {
+                    state.flights.remove(key);
+                }
+            }, null => {}
+        }
+    });
+}
+struct _FlightRelease<V> {
+    cancelled: bool;
+    completion: Deferred<Result<Shared<V>, string>>;
+    source: Future<Result<V, string>> | null;
+    producer: Task | null;
+}
+fn _cancelFlight<V>(flight: &Shared<_CacheFlight<V>>): bool {
+    const release = write(flight, (item): _FlightRelease<V> => {
+        const completion = clone(item.result); if item.complete {
+            return new _FlightRelease<V> {
+                cancelled: false, completion: completion, source: null, producer: null
+            };
+        }
+        item.complete = true; const source = clone(item.source); const producer = clone(item.producer); item.source = null; item.producer = null; return new _FlightRelease<V> {
+            cancelled: true, completion: completion, source: source, producer: producer
+        };
+    });
+    if !release.cancelled {
+        return false;
+    }
+    match &release.source {
+        future: Future<Result<V, string>> => {
+            future.cancel();
+        }, null => {}
+    }
+    match &release.producer {
+        task: Task => {
+            task.cancel();
+        }, null => {}
+    }
+    release.completion.cancel();
+    return true;
+}
+fn _storeLoaded<K, V>(cache: &Cache<K, V>, key: &K, value: &Shared<V>, nowMs: u64) {
+    const weight = read(value, item => cache._weigh(key, item));
+    if weight < 0 {
+        write(cache._state, state => {
+            state.rejections = _bump(state.rejections);
+        });
+        return;
+    }
+    write(cache._state, state => {
+        if state.closed {
+            return;
+        }
+        if cache._policy.maxBytes > 0 && weight > cache._policy.maxBytes {
+            state.rejections = _bump(state.rejections); return;
+        }
+        _insert(state, &cache._policy, key, clone(value), weight, cache._policy.defaultTtlMs, nowMs);
+    });
+}
+fn _finish<K, V>(cache: Cache<K, V>, state: Shared<_CacheState<K, V>>, key: K, id: u64, flight: Shared<_CacheFlight<V>>, result: Result<V, string>, nowMs: u64) {
+    const completion = read(flight, item => clone(item.result));
+    const finished = write(flight, item => {
+        if item.complete {
+            return false;
+        }
+        item.complete = true; item.source = null; item.producer = null; return true;
+    });
+    if !finished {
+        return;
+    }
+    _removeFlight(clone(state), &key, id);
+    match &result {
+        Ok(value) => {
+            const shared = share(clone(value));
+            _storeLoaded(clone(cache), &key, &shared, nowMs);
+            completion.resolveMove(Ok(clone(shared)));
+        }, Err(error) => {
+            write(clone(state), item => {
+                item.loadFailures = _bump(item.loadFailures);
+            });
+            completion.resolveMove(Err(clone(error)));
+        }
+    }
+}
+fn _producePoll<K, V>(cache: Cache<K, V>, state: Shared<_CacheState<K, V>>, key: K, id: u64, flight: Shared<_CacheFlight<V>>, source: Future<Result<V, string>>, nowMs: u64): Step {
+    match source.poll() {
+        Poll.Pending => {
+            return Step.Pending;
+        }, Poll.Ready(result) => {
+            _finish(clone(cache), clone(state), clone(key), id, clone(flight), result, nowMs);
+            return Step.Ready;
+        }, Poll.Cancelled => {
+            _cancelFlight(flight);
+            _removeFlight(clone(state), &key, id);
+            return Step.Ready;
+        }
+    }
+}
+fn _unsubscribe<K, V>(state: Shared<_CacheState<K, V>>, key: K, id: u64, flight: Shared<_CacheFlight<V>>) {
+    const last = write(flight, item => {
+        if item.subscribers > 0 {
+            item.subscribers -= 1;
+        }
+        if item.subscribers > 0 || item.complete {
+            return false;
+        }
+        item.complete = true; return true;
+    });
+    if !last {
+        return;
+    }
+    const source = write(flight, item => {
+        const found = clone(item.source); item.source = null; return found;
+    });
+    const producer = write(flight, item => {
+        const found = clone(item.producer); item.producer = null; return found;
+    });
+    const completion = read(flight, item => clone(item.result));
+    _removeFlight(state, &key, id);
+    match &source {
+        future: Future<Result<V, string>> => {
+            future.cancel();
+        }, null => {}
+    }
+    match &producer {
+        task: Task => {
+            task.cancel();
+        }, null => {}
+    }
+    completion.cancel();
+}
+fn _waiterPoll<K, V>(state: Shared<_CacheState<K, V>>, key: K, id: u64, flight: Shared<_CacheFlight<V>>, signal: CancellationToken | null, output: Deferred<Result<Shared<V>, string>>): Step {
+    match &signal {
+        token: CancellationToken => {
+            if token.isCancelled() {
+                output.cancel();
+                return Step.Ready;
+            }
+        }, null => {}
+    }
+    if output.future().isCancelled() {
+        return Step.Ready;
+    }
+    match read(flight, item => item.result.future()).poll() {
+        Poll.Pending => {
+            return Step.Pending;
+        }, Poll.Ready(result) => {
+            output.resolveMove(result);
+            return Step.Ready;
+        }, Poll.Cancelled => {
+            output.cancel();
+            return Step.Ready;
+        }
+    }
+}
+fn _waiter<K, V>(state: Shared<_CacheState<K, V>>, key: K, id: u64, flight: Shared<_CacheFlight<V>>, signal: CancellationToken | null): Future<Result<Shared<V>, string>> {
+    const output = deferred<Result<Shared<V>, string>>();
+    const task = spawnStepMove(() => _waiterPoll(clone(state), clone(key), id, clone(flight), clone<CancellationToken | null>(signal), clone(output)));
+    match &signal {
+        token: CancellationToken => {
+            token.registerWake(&task);
+        }, null => {}
+    }
+    output.bindTask(&task);
+    task.onFinish(() => {
+        _unsubscribe(clone(state), clone(key), id, clone(flight));
+    });
+    return output.future();
+}
+fn _load<K, V>(cache: &Cache<K, V>, key: K, signal: CancellationToken | null, nowMs: u64, loader: fn(): Future<Result<V, string>>): Result<Future<Result<Shared<V>, string>>, CacheError> {
+    match &signal {
+        token: CancellationToken => {
+            if token.isCancelled() {
+                return Ok(_cancelledFuture<Result<Shared<V>, string>>());
+            }
+        }, null => {}
+    }
+    const closed = read(cache._state, state => state.closed);
+    if closed {
+        return Err(_closed());
+    }
+    const decision = _admitLoad(cache._state, &cache._policy, &key, nowMs);
+    match &decision {
+        _LoadDecision.Hit(value) => {
+            return Ok(Future<Result<Shared<V>, string>>.ready(Ok(clone(value))));
+        }, _LoadDecision.AtCapacity => {
+            return Err(_atCapacity());
+        }, _LoadDecision.Joined(flight) => {
+            const id = read(flight, item => item.id);
+            return Ok(_waiter(clone(cache._state), clone(key), id, clone(flight), clone<CancellationToken | null>(signal)));
+        }, _LoadDecision.Started(flight) => {
+            const id = read(flight, item => item.id);
+            const source = loader();
+            const attached = write(flight, item => {
+                if item.complete || item.source != null {
+                    return false;
+                }
+                item.source = clone(source); return true;
+            });
+            if !attached {
+                source.cancel();
+                _cancelFlight(flight);
+                _removeFlight(clone(cache._state), &key, id);
+                return Ok(_cancelledFuture<Result<Shared<V>, string>>());
+            }
+            const producer = spawnStepMove(() => _producePoll(clone(cache), clone(cache._state), clone(key), id, clone(flight), clone(source), nowMs));
+            write(flight, item => {
+                item.producer = clone(producer);
+            });
+            producer.onFinish(() => {
+                _cancelFlight(clone(flight)); _removeFlight(clone(cache._state), &key, id);
+            });
+            return Ok(_waiter(clone(cache._state), clone(key), id, clone(flight), clone<CancellationToken | null>(signal)));
+        }
+    }
+}
+
+/// Returns a cached value or starts/joins the single in-flight load for `key`.
+/// A cache hit completes immediately. The loader error type is text, matching
+/// the other async std APIs; successful values are shared, not copied, between
+/// concurrent waiters and are inserted under the cache's default TTL.
+export fn Cache<K, V>.getOrLoad(self: &Self, key: K, nowMs: u64, loader: fn(): Future<Result<V, string>>): Result<Future<Result<Shared<V>, string>>, CacheError> {
+    return _load(self, key, null, nowMs, loader);
+}
+
+/// Loads with waiter-local cancellation. Cancelling one signal affects only
+/// that waiter; the producer stays alive while another waiter remains.
+export fn Cache<K, V>.getOrLoadWithSignal(self: &Self, key: K, signal: CancellationToken, nowMs: u64, loader: fn(): Future<Result<V, string>>): Result<Future<Result<Shared<V>, string>>, CacheError> {
+    return _load(self, key, signal, nowMs, loader);
+}
+
+/// Closes the cache, clears entries, cancels every in-flight producer and
+/// rejects later reads/writes/loads. Returns true when a load was cancelled.
+export fn Cache<K, V>.close(self: &Self): bool {
+    const flights = write(self._state, state => {
+        if state.closed {
+            let empty: Shared<_CacheFlight<V>>[] = []; return empty;
+        }
+        state.closed = true; state.entries.clear(); state.bytes = 0; const values = state.flights.values(); state.flights.clear(); return values;
+    });
+    let index = 0;
+    while index < flights.length {
+        _cancelFlight(clone(flights[index]));
+        index += 1;
+    }
+    return flights.length > 0;
+}

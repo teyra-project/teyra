@@ -1,0 +1,981 @@
+// Bounded static-file serving for std/app interceptors and std/server routers.
+//
+// A site owns one canonical root. Every request path is percent-decoded one
+// segment at a time, validated, joined below the root and canonicalized before
+// any bytes are read. The canonical result must remain below the canonical
+// root, so `..`, encoded separators, absolute subpaths and symlink escapes
+// fail closed. A directory is served only through an explicit index file; this
+// module never generates a directory listing.
+//
+// Responses are fully bounded by `StaticOptions.maxFileBytes`. GET and HEAD are
+// the only accepted methods. A single `Range: bytes=...` request produces 206
+// with `Content-Range`; malformed, multiple or unsatisfiable ranges produce
+// 416. `If-None-Match` and `If-Modified-Since` produce 304. Optional
+// precompressed `.br`, `.gz` and `.zst` siblings are selected from
+// `Accept-Encoding` and always add `Vary: Accept-Encoding`.
+//
+// The HTTP transport owns `Content-Length`, `Transfer-Encoding` and
+// `Connection`; this module never emits those framing headers. A HEAD response
+// therefore carries the representation bytes so the transport can compute the
+// same `Content-Length` as GET while suppressing the body.
+import {
+    HttpResponse, HttpResponseHeader
+}
+from "std/tcp_server";
+import {
+    HttpMiddleware
+}
+from "std/server";
+import {
+    App, DispatchInfo, DispatchNext, DispatchInterceptor
+}
+from "std/app";
+import {
+    HttpRequest
+}
+from "std/http1_request";
+import {
+    canonicalize, FileKind, FileMetadata, metadata as fileMetadata, readFileBounded
+}
+from "std/fs";
+import {
+    join
+}
+from "std/path";
+import {
+    padStart, slice, split, startsWith, toLowerCase, toString, trim
+}
+from "std/text";
+import {
+    decodeComponentBounded
+}
+from "std/routing/params";
+import {
+    contentTypeForPath
+}
+from "std/mime";
+import {
+    clone
+}
+from "std/memory";
+import {
+    PlainDate
+}
+from "std/time";
+
+/// Maximum accepted request path in UTF-16 units.
+export const STATIC_MAX_PATH_UNITS: int = 4096;
+/// Maximum accepted single path segment in UTF-16 units.
+export const STATIC_MAX_SEGMENT_UNITS: int = 255;
+/// Maximum path depth accepted below the root.
+export const STATIC_MAX_SEGMENTS: int = 128;
+/// Maximum representation size served by one request.
+export const STATIC_MAX_FILE_BYTES: int = 33554432;
+/// Maximum configured cache-control value in UTF-16 units.
+export const STATIC_MAX_CACHE_CONTROL_UNITS: int = 256;
+/// Maximum `Accept-Encoding` value considered for selection.
+export const STATIC_MAX_ACCEPT_ENCODING_UNITS: int = 1024;
+
+export struct StaticOptions {
+    prefix: string = "/";
+    indexFiles: string[] = ["index.html"];
+    cacheControl: string = "public, max-age=0, must-revalidate";
+    etag: bool = true;
+    lastModified: bool = true;
+    precompressed: bool = true;
+    ranges: bool = true;
+    maxFileBytes: int = 16777216;
+    maxPathUnits: int = STATIC_MAX_PATH_UNITS;
+    maxSegmentUnits: int = STATIC_MAX_SEGMENT_UNITS;
+    maxSegments: int = STATIC_MAX_SEGMENTS;
+}
+
+/// An immutable serving configuration with one canonical root.
+export struct StaticSite {
+    private _root: string;
+    private _options: StaticOptions;
+}
+
+struct _Resolved {
+    path: string;
+    logicalPath: string;
+    size: int;
+    modifiedSeconds: i64;
+    encoding: string;
+    metadata: FileMetadata;
+}
+
+fn _unit(text: &string, index: int): int {
+    return match text.codeUnitAt(index) {
+        Ok(value) => value,
+        Err(_) => - 1
+    };
+}
+fn _validText(value: &string): bool {
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        if unit < 32 || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _prefixError(prefix: &string): string {
+    if prefix.length == 0 || prefix.length > STATIC_MAX_PATH_UNITS || !startsWith(prefix, "/") {
+        return "static prefix must be an absolute path within the length limit";
+    }
+    if prefix.indexOf("?") >= 0 || prefix.indexOf("#") >= 0 || prefix.indexOf("\\") >= 0 {
+        return "static prefix cannot contain a query, fragment or backslash";
+    }
+    if prefix == "/" {
+        return "";
+    }
+    if !_validText(prefix) {
+        return "static prefix contains a control character";
+    }
+    const parts = split(prefix, "/");
+    let index = 1;
+    while index < parts.length {
+        const part = &parts[index];
+        if part.length == 0 {
+            if index != parts.length - 1 {
+                return "static prefix cannot contain an empty segment";
+            }
+            return "static prefix cannot end with a separator";
+        }
+        if part == "." || part == ".." {
+            return "static prefix cannot contain a traversal segment";
+        }
+        index += 1;
+    }
+    return "";
+}
+fn _validateOptions(options: &StaticOptions): string {
+    const prefixError = _prefixError(&options.prefix);
+    if prefixError.length > 0 {
+        return prefixError;
+    }
+    if options.maxFileBytes < 1 || options.maxFileBytes > STATIC_MAX_FILE_BYTES {
+        return "static maxFileBytes must be in 1..33554432";
+    }
+    if options.maxPathUnits < 1 || options.maxPathUnits > STATIC_MAX_PATH_UNITS {
+        return "static maxPathUnits must be in 1..4096";
+    }
+    if options.maxSegmentUnits < 1 || options.maxSegmentUnits > STATIC_MAX_SEGMENT_UNITS {
+        return "static maxSegmentUnits must be in 1..255";
+    }
+    if options.maxSegments < 1 || options.maxSegments > STATIC_MAX_SEGMENTS {
+        return "static maxSegments must be in 1..128";
+    }
+    if options.cacheControl.length > STATIC_MAX_CACHE_CONTROL_UNITS || !_validText(&options.cacheControl) {
+        return "static cacheControl exceeds its bounded text limit";
+    }
+    let index = 0;
+    while index < options.indexFiles.length {
+        const name = &options.indexFiles[index];
+        if name.length == 0 || name.length > STATIC_MAX_SEGMENT_UNITS {
+            return "static index file name exceeds its length limit";
+        }
+        if name == "." || name == ".." || name.indexOf("/") >= 0 || name.indexOf("\\") >= 0 || name.indexOf(":") >= 0 || !_validText(name) {
+            return "static index file name is not a safe base name";
+        }
+        index += 1;
+    }
+    return "";
+}
+fn _inside(root: &string, candidate: &string): bool {
+    if root == "/" {
+        return startsWith(candidate, "/");
+    }
+    if !startsWith(candidate, root) {
+        return false;
+    }
+    if candidate.length == root.length {
+        return false;
+    }
+    const unit = _unit(candidate, root.length);
+    return unit == 47 || unit == 92;
+}
+fn _normalizePrefix(prefix: &string): string {
+    if prefix.length > 1 && _unit(prefix, prefix.length - 1) == 47 {
+        return slice(prefix, 0, prefix.length - 1);
+    }
+    return prefix;
+}
+
+/// Creates a site from an existing directory. Configuration and filesystem
+/// errors are deterministic and do not echo the canonical root.
+export fn StaticSite.make(root: &string, options: &StaticOptions): Result<StaticSite, string> {
+    let normalized = clone(options);
+    normalized.prefix = _normalizePrefix(&options.prefix);
+    const failure = _validateOptions(&normalized);
+    if failure.length > 0 {
+        return Err(failure);
+    }
+    if root.length == 0 {
+        return Err("static root must not be empty");
+    }
+    let canonical = "";
+    match canonicalize(root) {
+        Ok(value) => {
+            canonical = value;
+        }, Err(_) => {
+            return Err("static root cannot be canonicalized");
+        }
+    }
+    match fileMetadata(&canonical) {
+        Ok(value) => {
+            match value {
+                entry: FileMetadata => {
+                    if entry.kind != FileKind.Directory {
+                        return Err("static root must be a directory");
+                    }
+                }, null => {
+                    return Err("static root does not exist");
+                }
+            }
+        }, Err(message) => {
+            return Err(message);
+        }
+    }
+    return Ok(new StaticSite {
+        _root: canonical, _options: normalized
+    });
+}
+/// The native canonicalization operation, isolated from request handling.
+export fn staticCanonicalize(path: &string): Result<string, string> => canonicalize(path);
+
+fn _requestPath(request: &HttpRequest, options: &StaticOptions): Result<string, int> {
+    const target = clone(request.target);
+    if target.indexOf("#") >= 0 {
+        return Err(400);
+    }
+    let path = target;
+    const query = target.indexOf("?");
+    if query >= 0 {
+        path = slice(target, 0, query);
+    }
+    if path.length == 0 || path.length > options.maxPathUnits || !startsWith(&path, "/") {
+        return Err(400);
+    }
+    const prefix = options.prefix;
+    if prefix != "/" {
+        if path == prefix {
+            path = "/";
+        } else if startsWith(&path, prefix + "/") {
+            path = slice(&path, prefix.length, path.length);
+        } else {
+            return Err(404);
+        }
+    }
+    const parts = split(&path, "/");
+    let decoded: string[] = [];
+    let index = 1;
+    while index < parts.length {
+        const raw = &parts[index];
+        if raw.length == 0 {
+            if index != parts.length - 1 {
+                return Err(400);
+            }
+            break;
+        }
+        if decoded.length >= options.maxSegments {
+            return Err(400);
+        }
+        const value = match decodeComponentBounded(raw, options.maxSegmentUnits) {
+            Ok(result) => result,
+            Err(_) => {
+                return Err(400);
+            }
+        };
+        if value.length == 0 || value.length > options.maxSegmentUnits {
+            return Err(400);
+        }
+        if value == "." || value == ".." {
+            return Err(404);
+        }
+        if value.indexOf("/") >= 0 || value.indexOf("\\") >= 0 || value.indexOf(":") >= 0 {
+            return Err(404);
+        }
+        let unitIndex = 0;
+        while unitIndex < value.length {
+            const unit = _unit(&value, unitIndex);
+            if unit < 32 || unit == 127 {
+                return Err(400);
+            }
+            unitIndex += 1;
+        }
+        decoded.push(value);
+        index += 1;
+    }
+    return Ok(joinSegments(&decoded));
+}
+fn joinSegments(segments: &string[]): string {
+    let result = "";
+    let index = 0;
+    while index < segments.length {
+        result = result + "/" + segments[index];
+        index += 1;
+    }
+    if result.length == 0 {
+        return "/";
+    }
+    return result;
+}
+fn _joinRoot(root: &string, relative: &string): Result<string, int> {
+    if relative == "/" {
+        return Ok(clone(root));
+    }
+    let current = clone(root);
+    const parts = split(relative, "/");
+    let index = 1;
+    while index < parts.length {
+        const part = &parts[index];
+        if part.length == 0 {
+            index += 1;
+            continue;
+        }
+        current = match join(&current, part) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(400);
+            }
+        };
+        index += 1;
+    }
+    return Ok(current);
+}
+fn _metadataFor(path: &string): Result<FileMetadata | null, int> {
+    return match fileMetadata(path) {
+        Ok(value) => Ok(value),
+        Err(_) => Err(500)
+    };
+}
+fn _resolveFile(site: &StaticSite, relative: &string): Result<_Resolved, int> {
+    const options = &site._options;
+    let candidate = _joinRoot(&site._root, relative)?;
+    let canonical = match staticCanonicalize(&candidate) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(404);
+        }
+    };
+    if !_inside(&site._root, &canonical) && canonical != site._root {
+        return Err(404);
+    }
+    let entry = match _metadataFor(&canonical)? {
+        value: FileMetadata => value,
+        null => {
+            return Err(404);
+        }
+    };
+    const directoryRequest = relative.length > 1 && _unit(relative, relative.length - 1) == 47;
+    if entry.kind == FileKind.Directory {
+        let found: _Resolved | null = null;
+        let index = 0;
+        while index < options.indexFiles.length && found == null {
+            const indexCandidate = match join(&canonical, &options.indexFiles[index]) {
+                Ok(value) => value,
+                Err(_) => {
+                    index += 1;
+                    continue;
+                }
+            };
+            const indexCanonical = match staticCanonicalize(&indexCandidate) {
+                Ok(value) => value,
+                Err(_) => {
+                    index += 1;
+                    continue;
+                }
+            };
+            if !_inside(&site._root, &indexCanonical) {
+                index += 1;
+                continue;
+            }
+            const indexEntry = match _metadataFor(&indexCanonical)? {
+                value: FileMetadata => value,
+                null => {
+                    index += 1;
+                    continue;
+                }
+            };
+            if indexEntry.kind == FileKind.File {
+                if indexEntry.size > i64(options.maxFileBytes) {
+                    index += 1;
+                    continue;
+                }
+                found = new _Resolved {
+                    path: indexCanonical,
+                    logicalPath: relative + options.indexFiles[index],
+                    size: int(indexEntry.size),
+                    modifiedSeconds: indexEntry.modifiedSeconds,
+                    encoding: "",
+                    metadata: indexEntry
+                };
+            }
+            index += 1;
+        }
+        return match found {
+            value: _Resolved => Ok(value),
+            null => Err(404)
+        };
+    }
+    if directoryRequest || entry.kind != FileKind.File {
+        return Err(404);
+    }
+    if entry.size > i64(options.maxFileBytes) || entry.size < i64(0) {
+        return Err(404);
+    }
+    return Ok(new _Resolved {
+        path: canonical, logicalPath: clone(relative), size: int(entry.size),
+        modifiedSeconds: entry.modifiedSeconds, encoding: "", metadata: entry
+    });
+}
+fn _selectEncoding(request: &HttpRequest, selected: &_Resolved, site: &StaticSite): Result<_Resolved, int> {
+    if !site._options.precompressed {
+        return Ok(clone(selected));
+    }
+    let header = "";
+    let index = 0;
+    while index < request.headers.length {
+        if toLowerCase(&request.headers[index].name) == "accept-encoding" {
+            if header.length > 0 {
+                header = header + "," + request.headers[index].value;
+            } else {
+                header = clone(request.headers[index].value);
+            }
+        }
+        index += 1;
+    }
+    if header.length > STATIC_MAX_ACCEPT_ENCODING_UNITS || !_validText(&header) {
+        return Ok(clone(selected));
+    }
+    const candidates = ["br", "gzip", "zstd"];
+    const suffixes = [".br", ".gz", ".zst"];
+    let choice = 0;
+    while choice < candidates.length {
+        if _acceptsEncoding(&header, candidates[choice]) {
+            const variant = selected.path + suffixes[choice];
+            const variantCanonical = match staticCanonicalize(&variant) {
+                Ok(value) => value,
+                Err(_) => {
+                    choice += 1;
+                    continue;
+                }
+            };
+            if !_inside(&site._root, &variantCanonical) {
+                choice += 1;
+                continue;
+            }
+            const entry = match _metadataFor(&variantCanonical)? {
+                value: FileMetadata => value,
+                null => {
+                    choice += 1;
+                    continue;
+                }
+            };
+            if entry.kind != FileKind.File || entry.size < i64(0) || entry.size > i64(site._options.maxFileBytes) {
+                choice += 1;
+                continue;
+            }
+            const headerName = match candidates[choice] {
+                "br" => "br",
+                "gzip" => "gzip",
+                _ => "zstd"
+            };
+            return Ok(new _Resolved {
+                path: variantCanonical,
+                logicalPath: clone(selected.logicalPath),
+                size: int(entry.size), modifiedSeconds: entry.modifiedSeconds,
+                encoding: headerName, metadata: entry
+            });
+        }
+        choice += 1;
+    }
+    return Ok(clone(selected));
+}
+fn _acceptsEncoding(header: &string, coding: &string): bool {
+    const items = split(header, ",");
+    let wildcard: bool | null = null;
+    let index = 0;
+    while index < items.length {
+        const item = trim(&items[index]);
+        if item.length == 0 {
+            index += 1;
+            continue;
+        }
+        const semicolon = item.indexOf(";");
+        let name = clone(&item);
+        if semicolon >= 0 {
+            name = slice(&item, 0, semicolon);
+        }
+        name = trim(&name);
+        let quality = 100;
+        if semicolon >= 0 {
+            const parameters = split(slice(&item, semicolon + 1, item.length), ";");
+            let parameterIndex = 0;
+            while parameterIndex < parameters.length {
+                const parameter = trim(&parameters[parameterIndex]);
+                if startsWith(&parameter, "q=") {
+                    const q = slice(&parameter, 2, parameter.length);
+                    if q == "0" {
+                        quality = 0;
+                    } else if q == "1" {
+                        quality = 100;
+                    } else if startsWith(&q, "0.") {
+                        const digits = slice(&q, 2, q.length);
+                        if digits.length == 0 {
+                            quality = 0;
+                        } else {
+                            let parsed = 0;
+                            let di = 0;
+                            while di < digits.length && di < 3 {
+                                const unit = _unit(&digits, di);
+                                if unit < 48 || unit > 57 {
+                                    quality = 0;
+                                    break;
+                                }
+                                parsed = parsed * 10 + (unit - 48);
+                                di += 1;
+                            }
+                            quality = parsed;
+                            if digits.length > 3 { quality = 0; }
+                        }
+                    } else {
+                        quality = 0;
+                    }
+                }
+                parameterIndex += 1;
+            }
+        }
+        const lower = toLowerCase(&name);
+        if lower == "*" {
+            wildcard = quality > 0;
+        } else if lower == coding {
+            return quality > 0;
+        }
+        index += 1;
+    }
+    return match wildcard {
+        value: bool => value,
+        null => false
+    };
+}
+fn _headerValues(request: &HttpRequest, name: &string, maxValue: int): string[] {
+    let values: string[] = [];
+    const lower = toLowerCase(name);
+    let index = 0;
+    while index < request.headers.length {
+        if toLowerCase(&request.headers[index].name) == lower {
+            if request.headers[index].value.length <= maxValue && _validText(&request.headers[index].value) {
+                values.push(clone(request.headers[index].value));
+            }
+        }
+        index += 1;
+    }
+    return values;
+}
+fn _etag(entry: &_Resolved, enabled: bool): string {
+    if !enabled {
+        return "";
+    }
+    let suffix = "";
+    if entry.encoding.length > 0 {
+        suffix = "-" + entry.encoding;
+    }
+    return "W/\"" + toString(entry.size) + "-" + toString(entry.modifiedSeconds) + suffix + "\"";
+}
+fn _weakTag(value: &string): string {
+    const trimmed = trim(value);
+    if startsWith(&trimmed, "W/") {
+        return slice(&trimmed, 2, trimmed.length);
+    }
+    return trimmed;
+}
+fn _ifNoneMatch(request: &HttpRequest, etag: &string): bool {
+    if etag.length == 0 {
+        return false;
+    }
+    const values = _headerValues(request, "If-None-Match", 4096);
+    let index = 0;
+    while index < values.length {
+        const tokens = split(&values[index], ",");
+        let tokenIndex = 0;
+        while tokenIndex < tokens.length {
+            const token = trim(&tokens[tokenIndex]);
+            if token == "*" || (token.length > 0 && _weakTag(&token) == _weakTag(&etag)) {
+                return true;
+            }
+            tokenIndex += 1;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _monthName(month: int): string {
+    const names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    if month < 1 || month > 12 {
+        return "Jan";
+    }
+    return names[month - 1];
+}
+fn _weekdayName(day: int): string {
+    const names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    if day < 1 || day > 7 {
+        return "Mon";
+    }
+    return names[day - 1];
+}
+/// Formats an epoch second as an RFC 7231 IMF-fixdate.
+export fn httpDate(seconds: i64): Result<string, string> {
+    let daySeconds = seconds % 86400;
+    if daySeconds < 0 {
+        daySeconds += 86400;
+    }
+    let days = seconds / 86400;
+    if seconds < 0 && daySeconds != 0 {
+        days -= 1;
+    }
+    let date = PlainDate.fromEpochDays(days)?;
+    const hour = int(daySeconds / 3600);
+    const minute = int((daySeconds % 3600) / 60);
+    const second = int(daySeconds % 60);
+    return Ok(_weekdayName(date.dayOfWeek()) + ", " + padStart(toString(date.day()), 2, "0") + " "
+        + _monthName(date.month()) + " " + padStart(toString(date.year()), 4, "0") + " "
+        + padStart(toString(hour), 2, "0") + ":" + padStart(toString(minute), 2, "0") + ":"
+        + padStart(toString(second), 2, "0") + " GMT");
+}
+fn _twoDigits(text: &string, at: int): int {
+    if at + 1 >= text.length {
+        return -1;
+    }
+    const first = _unit(text, at);
+    const second = _unit(text, at + 1);
+    if first < 48 || first > 57 || second < 48 || second > 57 {
+        return -1;
+    }
+    return (first - 48) * 10 + (second - 48);
+}
+fn _monthNumber(value: &string): int {
+    const names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let index = 0;
+    while index < names.length {
+        if value == names[index] {
+            return index + 1;
+        }
+        index += 1;
+    }
+    return 0;
+}
+/// Parses only the IMF-fixdate form emitted by `httpDate`. Other HTTP date
+/// forms and malformed values are rejected, and callers ignore them.
+export fn parseHttpDate(value: &string): Result<i64, string> {
+    if value.length != 29 || slice(value, 3, 5) != ", " || slice(value, 25, 29) != " GMT" {
+        return Err("HTTP date is not IMF-fixdate");
+    }
+    const day = _twoDigits(value, 5);
+    const year = _fourDigits(value, 12);
+    const hour = _twoDigits(value, 17);
+    const minute = _twoDigits(value, 20);
+    const second = _twoDigits(value, 23);
+    const month = _monthNumber(slice(value, 8, 11));
+    if day < 1 || year < 0 || hour < 0 || hour > 23 || minute < 0 || minute > 59
+        || second < 0 || second > 60 || month == 0 {
+        return Err("HTTP date has an invalid field");
+    }
+    const date = PlainDate.make(year, month, day)?;
+    return Ok(date.toEpochDays() * 86400 + i64(hour) * 3600 + i64(minute) * 60 + i64(second));
+}
+fn _fourDigits(text: &string, at: int): int {
+    if at + 3 >= text.length {
+        return -1;
+    }
+    let value = 0;
+    let index = 0;
+    while index < 4 {
+        const unit = _unit(text, at + index);
+        if unit < 48 || unit > 57 {
+            return -1;
+        }
+        value = value * 10 + (unit - 48);
+        index += 1;
+    }
+    return value;
+}
+fn _notModified(request: &HttpRequest, entry: &_Resolved, site: &StaticSite): bool {
+    const tag = _etag(entry, site._options.etag);
+    const tags = _headerValues(request, "If-None-Match", 4096);
+    if tags.length > 0 {
+        return _ifNoneMatch(request, &tag);
+    }
+    if !site._options.lastModified {
+        return false;
+    }
+    const dates = _headerValues(request, "If-Modified-Since", 128);
+    if dates.length != 1 {
+        return false;
+    }
+    const since = match parseHttpDate(&dates[0]) {
+        Ok(value) => value,
+        Err(_) => {
+            return false;
+        }
+    };
+    return entry.modifiedSeconds <= since;
+}
+struct _Range {
+    start: int;
+    end: int;
+}
+fn _decimal(text: &string, at: int, end: int): Result<i64, int> {
+    if at >= end || end - at > 18 {
+        return Err(416);
+    }
+    let value = i64(0);
+    let index = at;
+    while index < end {
+        const unit = _unit(text, index);
+        if unit < 48 || unit > 57 {
+            return Err(416);
+        }
+        value = value * i64(10) + i64(unit - 48);
+        index += 1;
+    }
+    return Ok(value);
+}
+fn _parseRange(request: &HttpRequest, size: int): Result<_Range | null, int> {
+    const values = _headerValues(request, "Range", 256);
+    if values.length == 0 {
+        return Ok(null);
+    }
+    if values.length != 1 {
+        return Err(416);
+    }
+    const text = trim(&values[0]);
+    if text.length <= 6 || text.indexOf(",") >= 0 {
+        return Err(416);
+    }
+    if toLowerCase(slice(&text, 0, 6)) != "bytes=" {
+        return Err(416);
+    }
+    const spec = slice(&text, 6, text.length);
+    const dash = spec.indexOf("-");
+    if dash < 0 || spec.indexOf("-", dash + 1) >= 0 {
+        return Err(416);
+    }
+    if size <= 0 {
+        return Err(416);
+    }
+    const startText = slice(&spec, 0, dash);
+    const endText = slice(&spec, dash + 1, spec.length);
+    if startText.length == 0 {
+        const suffix = _decimal(&spec, dash + 1, spec.length)?;
+        if suffix <= 0 {
+            return Err(416);
+        }
+        let start = i64(size) - suffix;
+        if start < 0 {
+            start = 0;
+        }
+        return Ok(new _Range {
+            start: int(start), end: size - 1
+        });
+    }
+    const start = _decimal(&spec, 0, dash)?;
+    if start >= i64(size) {
+        return Err(416);
+    }
+    let end = i64(size) - 1;
+    if endText.length > 0 {
+        end = _decimal(&spec, dash + 1, spec.length)?;
+        if end < start {
+            return Err(416);
+        }
+        if end >= i64(size) {
+            end = i64(size) - 1;
+        }
+    }
+    return Ok(new _Range {
+        start: int(start), end: int(end)
+    });
+}
+fn _header(name: &string, value: &string): HttpResponseHeader => new HttpResponseHeader {
+    name: name, value: value
+};
+fn _baseHeaders(entry: &_Resolved, site: &StaticSite, vary: bool): HttpResponseHeader[] {
+    let headers: HttpResponseHeader[] = [
+        _header("Content-Type", contentTypeForPath(&entry.logicalPath)),
+        _header("Cache-Control", clone(site._options.cacheControl)),
+        _header("Accept-Ranges", "bytes"),
+        _header("X-Content-Type-Options", "nosniff")
+    ];
+    if site._options.etag {
+        headers.push(_header("ETag", _etag(entry, true)));
+    }
+    if site._options.lastModified {
+        match httpDate(entry.modifiedSeconds) {
+            Ok(value) => {
+                headers.push(_header("Last-Modified", value));
+            }, Err(_) => {}
+        }
+    }
+    if vary {
+        headers.push(_header("Vary", "Accept-Encoding"));
+    }
+    if entry.encoding.length > 0 {
+        headers.push(_header("Content-Encoding", clone(entry.encoding)));
+    }
+    return headers;
+}
+fn _notFound(): HttpResponse => new HttpResponse {
+    status: 404, body: [], headers: [_header("Content-Type", "text/plain; charset=utf-8")]
+};
+fn _methodNotAllowed(): HttpResponse => new HttpResponse {
+    status: 405, body: [], headers: [_header("Allow", "GET, HEAD"), _header("Content-Type", "text/plain; charset=utf-8")]
+};
+fn _rangeNotSatisfiable(size: int): HttpResponse => new HttpResponse {
+    status: 416, body: [],
+    headers: [_header("Content-Range", "bytes */" + toString(size)), _header("Content-Type", "text/plain; charset=utf-8")]
+};
+fn _readEntry(entry: &_Resolved, site: &StaticSite): Result<u8[], int> {
+    return match readFileBounded(&entry.path, site._options.maxFileBytes) {
+        Ok(value) => {
+            if value.length != entry.size {
+                return Err(500);
+            }
+            Ok(value)
+        }, Err(_) => Err(404)
+    };
+}
+
+/// Handles one request. All client failures are ordinary HTTP statuses.
+export fn StaticSite.handle(self: &Self, request: &HttpRequest): HttpResponse {
+    if request.method != "GET" && request.method != "HEAD" {
+        return _methodNotAllowed();
+    }
+    const relative = match _requestPath(request, &self._options) {
+        Ok(value) => value,
+        Err(status) => {
+            if status == 404 {
+                return _notFound();
+            }
+            return new HttpResponse {
+                status: status, body: [], headers: [_header("Content-Type", "text/plain; charset=utf-8")]
+            };
+        }
+    };
+    let entry = match _resolveFile(self, &relative) {
+        Ok(value) => value,
+        Err(_) => {
+            return _notFound();
+        }
+    };
+    entry = match _selectEncoding(request, &entry, self) {
+        Ok(value) => value,
+        Err(status) => {
+            if status == 404 {
+                return _notFound();
+            }
+            return new HttpResponse {
+                status: status, body: [], headers: [_header("Content-Type", "text/plain; charset=utf-8")]
+            };
+        }
+    };
+    const vary = self._options.precompressed;
+    if _notModified(request, &entry, self) {
+        return new HttpResponse {
+            status: 304, body: [], headers: _baseHeaders(&entry, self, vary)
+        };
+    }
+    let range: _Range | null = null;
+    if self._options.ranges {
+        range = match _parseRange(request, entry.size) {
+            Ok(value) => value,
+            Err(_) => {
+                return _rangeNotSatisfiable(entry.size);
+            }
+        };
+    }
+    const body = match _readEntry(&entry, self) {
+        Ok(value) => value,
+        Err(status) => {
+            if status == 500 {
+                return new HttpResponse {
+                    status: 500, body: [], headers: [_header("Content-Type", "text/plain; charset=utf-8")]
+                };
+            }
+            return _notFound();
+        }
+    };
+    let headers = _baseHeaders(&entry, self, vary);
+    match &range {
+        selected: _Range => {
+            // Confirm bounds once more after the bounded read.
+            if selected.start < 0 || selected.end < selected.start || selected.end >= body.length {
+                return _rangeNotSatisfiable(entry.size);
+            }
+            const part = body.slice(selected.start, selected.end + 1);
+            headers.push(_header("Content-Range", "bytes " + toString(selected.start) + "-" + toString(selected.end) + "/" + toString(entry.size)));
+            return new HttpResponse {
+                status: 206, body: part, headers: headers
+            };
+        }, null => {}
+    }
+    return new HttpResponse {
+        status: 200, body: body, headers: headers
+    };
+}
+
+/// True when a request path is owned by this site. Other methods are still
+/// owned so a static prefix cannot fall through to an application handler.
+export fn StaticSite.matches(self: &Self, request: &HttpRequest): bool {
+    const target = clone(request.target);
+    if target.indexOf("#") >= 0 {
+        return false;
+    }
+    let path = target;
+    const query = target.indexOf("?");
+    if query >= 0 {
+        path = slice(target, 0, query);
+    }
+    if !startsWith(&path, "/") {
+        return false;
+    }
+    if self._options.prefix == "/" {
+        return true;
+    }
+    return path == self._options.prefix || startsWith(&path, self._options.prefix + "/");
+}
+
+/// Router middleware. Paths outside the prefix and non-GET/HEAD requests fall
+/// through to later middleware and routes.
+export fn StaticSite.middleware(self: &Self): HttpMiddleware {
+    const site = clone(self);
+    return (request: &HttpRequest): Result<HttpResponse | null, string> => {
+        if !site.matches(request) {
+            return Ok(null);
+        }
+        if request.method != "GET" && request.method != "HEAD" {
+            return Ok(null);
+        }
+        return Ok(site.handle(request));
+    };
+}
+
+/// App interceptor. A matching path short-circuits before the buffered
+/// App.Response body limit; all other requests continue through `next`.
+export fn StaticSite.install(self: &Self, app: &App): App {
+    const site = clone(self);
+    const interceptor: DispatchInterceptor = (request: &HttpRequest, info: &Shared<DispatchInfo>, next: &DispatchNext): HttpResponse => {
+        if !site.matches(request) {
+            return next(request, info);
+        }
+        if request.method != "GET" && request.method != "HEAD" {
+            return next(request, info);
+        }
+        return site.handle(request);
+    };
+    return app.instrument(interceptor);
+}

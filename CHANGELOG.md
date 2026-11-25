@@ -53,6 +53,16 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 - Fixed-array codegen: inline bounds checks and GEP instead of `vr_fixed_at`;
   SHA-256 9x, fixed-array kernels 15.3x.
 
+### Backend application framework
+
+- `std/app`: chainable application builder, groups, plugins, lifecycle hooks,
+  `HttpError`, `dispatch` and `listen`; request handling no longer touches
+  `IoLoop`, `Future` or `TcpListener`.
+- `std/app_docs`: offline OpenAPI 3.1 reference page with search, deep links,
+  schemas and cURL snippets (12.5 KiB gzip for 60 routes).
+- `std/app_playground`: development-only, loopback-first same-origin request
+  console with token/CSRF checks, route allowlist and body/timeout/rate limits.
+
 ### GPU
 
 - One portable `std/gpu` API now selects real native providers: Metal, Vulkan

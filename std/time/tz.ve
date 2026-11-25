@@ -1,0 +1,1180 @@
+// Bounded TZif (version 1, 2 and 3) time zone reader and UTC/local conversion.
+//
+// The parser reads the RFC 8536 binary layout directly. Version 1 uses 32-bit
+// transition times; version 2 and 3 use a 64-bit second block plus a POSIX TZ
+// footer that describes the future rule after the last explicit transition.
+// The footer is parsed and evaluated, so a lookup after 2037 remains correct
+// instead of freezing at the last transition of a slim tzdb file.
+//
+// Bounds:
+// - zone identifiers are ASCII, at most 255 units, at most 8 path segments,
+//   and never contain `.`/`..` segments, empty segments, backslashes, control
+//   characters or a leading slash. Loading joins a fixed zoneinfo root, resolves
+//   the canonical target once, rejects any target outside that root, and opens
+//   the result through `readFileBounded`; a caller cannot supply a root.
+// - the byte buffer, transition count, type count, abbreviation table, leap
+//   records, footer and abbreviation length have explicit limits. The default
+//   limits are intentionally far above every shipped tzdb file.
+//
+// Leap seconds: TZif leap-second records are validated for order and bounds and
+// then ignored. Conversion uses a POSIX 86400-second day, like `std/time`; no
+// leap second is ever inserted or removed and `23:59:60` is not a valid local
+// time. TAI, GPS and leap-smear timelines are outside this module.
+//
+// Local times:
+// - `LocalTimePolicy.Reject` fails on both a fold (ambiguous) and a gap
+//   (nonexistent) local time.
+// - `Earlier` picks the earlier UTC instant. In a gap that is the instant
+//   reached with the offset after the transition, so the wall clock moves
+//   backward. `Later` picks the later instant and moves the wall clock forward.
+// - `Compatible` picks the earlier instant in a fold and the later instant in a
+//   gap, matching the Temporal compatible policy.
+//
+// Errors are typed and carry a stable rule id. No function panics on hostile
+// bytes or hostile zone identifiers.
+import { join } from "std/path";
+import { clone } from "std/memory";
+import { TextBuilder, codeUnitAt, padStart, slice, startsWith, toString } from "std/text";
+import { Instant } from "std/time";
+
+const _MAX_BYTES: int = 16777216;
+const _MAX_TRANSITIONS: int = 1000000;
+const _MAX_TYPES: int = 4096;
+const _MAX_ABBREVIATION_CHARS: int = 65536;
+const _MAX_LEAPS: int = 1024;
+const _MAX_FOOTER: int = 256;
+const _MAX_NAME: int = 255;
+const _MAX_SEGMENTS: int = 16;
+const _MAX_ABBREVIATION_LENGTH: int = 64;
+const _MAX_POSIX_NAME: int = 32;
+const _SECONDS_PER_DAY: i64 = 86400;
+const _INSTANT_SECONDS_LIMIT: i64 = 8640000000000;
+
+// A duration of 48 hours on either side covers every regular and date-line
+// transition in the IANA database, including the 24-hour Samoa skip.
+const _LOCAL_PROBE_SECONDS: i64 = 172800;
+
+export struct TzifLimits {
+    maxBytes: int = 1048576;
+    maxTransitions: int = 100000;
+    maxTypes: int = 1024;
+    maxAbbreviationChars: int = 65536;
+    maxLeaps: int = 1024;
+    maxFooter: int = 256;
+    maxName: int = 255;
+    maxSegments: int = 8;
+}
+
+export fn defaultLimits(): TzifLimits => new TzifLimits {};
+
+export enum TzifErrorKind {
+    InvalidName, Io, Malformed, LimitExceeded, Unsupported,
+    Ambiguous, Nonexistent, Range
+}
+
+export struct TzifError {
+    kind: TzifErrorKind;
+    rule: string;
+    message: string;
+}
+
+fn _error(kind: TzifErrorKind, rule: &string, message: &string): TzifError =>
+    new TzifError { kind: kind, rule: clone(rule), message: clone(message) };
+
+fn _validateLimits(limits: &TzifLimits): Result<null, TzifError> {
+    if limits.maxBytes < 1 || limits.maxBytes > _MAX_BYTES {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.limits.bytes", "TZif byte limit is outside 1..16777216"));
+    }
+    if limits.maxTransitions < 1 || limits.maxTransitions > _MAX_TRANSITIONS {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.limits.transitions", "TZif transition limit is outside 1..1000000"));
+    }
+    if limits.maxTypes < 1 || limits.maxTypes > _MAX_TYPES {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.limits.types", "TZif type limit is outside 1..4096"));
+    }
+    if limits.maxAbbreviationChars < 1 || limits.maxAbbreviationChars > _MAX_ABBREVIATION_CHARS {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.limits.abbreviations", "TZif abbreviation limit is outside bounds"));
+    }
+    if limits.maxLeaps < 0 || limits.maxLeaps > _MAX_LEAPS {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.limits.leaps", "TZif leap-second limit is outside 0..1024"));
+    }
+    if limits.maxFooter < 1 || limits.maxFooter > _MAX_FOOTER {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.limits.footer", "TZif footer limit is outside 1..256"));
+    }
+    if limits.maxName < 1 || limits.maxName > _MAX_NAME {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.limits.name", "time zone name limit is outside 1..255"));
+    }
+    if limits.maxSegments < 1 || limits.maxSegments > _MAX_SEGMENTS {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.limits.depth", "time zone path depth limit is outside 1..16"));
+    }
+    return Ok(null);
+}
+
+fn _nameUnit(value: int): bool =>
+    (value >= 65 && value <= 90) || (value >= 97 && value <= 122) ||
+    (value >= 48 && value <= 57) || value == 95 || value == 45 ||
+    value == 43 || value == 46;
+
+fn _validName(id: &string, limits: &TzifLimits): bool {
+    if id.length == 0 || id.length > limits.maxName { return false; }
+    let index = 0;
+    let segmentLength = 0;
+    let segments = 1;
+    let segmentStart = 0;
+    while index < id.length {
+        const unit = match codeUnitAt(id, index) { Ok(value) => { value }, Err(_) => { return false; } };
+        if unit == 47 {
+            if segmentLength == 0 { return false; }
+            if match codeUnitAt(id, segmentStart) { Ok(value) => { value == 46 }, Err(_) => { true } } { return false; }
+            segments += 1;
+            if segments > limits.maxSegments { return false; }
+            segmentLength = 0;
+            segmentStart = index + 1;
+            index += 1;
+            continue;
+        }
+        if !_nameUnit(unit) { return false; }
+        segmentLength += 1;
+        index += 1;
+    }
+    if segmentLength == 0 { return false; }
+    if match codeUnitAt(id, segmentStart) { Ok(value) => { value == 46 }, Err(_) => { true } } { return false; }
+    return true;
+}
+
+export fn isValidZoneName(id: &string): bool {
+    const limits = defaultLimits();
+    return _validName(id, &limits);
+}
+export fn isValidZoneNameBounded(id: &string, limits: &TzifLimits): bool {
+    match _validateLimits(limits) {
+        Ok(_) => {}, Err(_) => { return false; }
+    }
+    return _validName(id, limits);
+}
+
+fn _readU32(data: &u8[], at: int): u32 {
+    let value = u32(0);
+    let index = 0;
+    while index < 4 { value = value * u32(256) + u32(data[at + index]); index += 1; }
+    return value;
+}
+
+fn _readU64(data: &u8[], at: int): u64 {
+    let value = u64(0);
+    let index = 0;
+    while index < 8 { value = value * u64(256) + u64(data[at + index]); index += 1; }
+    return value;
+}
+
+fn _readI32Raw(data: &u8[], at: int): int {
+    let value = i64(_readU32(data, at));
+    if value >= i64(2147483648) { value -= i64(4294967296); }
+    return int(value);
+}
+
+fn _readI32(data: &u8[], at: int): Result<int, TzifError> {
+    const value = _readI32Raw(data, at);
+    if value <= -86400 || value >= 86400 {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.offset", "TZif local time offset is outside 24 hours"));
+    }
+    return Ok(value);
+}
+
+fn _readI64(data: &u8[], at: int): Result<i64, TzifError> {
+    const bits = _readU64(data, at);
+    let value: i64 = 0;
+    if bits <= u64(9223372036854775807) {
+        value = i64(bits);
+    } else {
+        const magnitude = (~bits) + u64(1);
+        if magnitude > u64(9223372036854775807) {
+            return Err(_error(TzifErrorKind.Range, "tz.data.transition", "TZif transition time is outside the signed range"));
+        }
+        value = -i64(magnitude);
+    }
+    if value < -_INSTANT_SECONDS_LIMIT || value > _INSTANT_SECONDS_LIMIT {
+        return Err(_error(TzifErrorKind.Range, "tz.data.transition", "TZif transition time is outside the supported instant range"));
+    }
+    return Ok(value);
+}
+
+struct _Counts {
+    version: int;
+    gmt: int;
+    standard: int;
+    leap: int;
+    transitions: int;
+    types: int;
+    chars: int;
+}
+
+fn _header(data: &u8[], at: int, limits: &TzifLimits): Result<_Counts, TzifError> {
+    if at < 0 || at > data.length - 44 {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.header", "TZif header is truncated"));
+    }
+    if data[at] != u8(84) || data[at + 1] != u8(90) || data[at + 2] != u8(105) || data[at + 3] != u8(102) {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.magic", "TZif magic is invalid"));
+    }
+    const version = int(data[at + 4]);
+    if version != 0 && version != 50 && version != 51 {
+        return Err(_error(TzifErrorKind.Unsupported, "tz.data.version", "TZif version is unsupported"));
+    }
+    const gmt = i64(_readU32(data, at + 20));
+    const standard = i64(_readU32(data, at + 24));
+    const leap = i64(_readU32(data, at + 28));
+    const transitions = i64(_readU32(data, at + 32));
+    const types = i64(_readU32(data, at + 36));
+    const chars = i64(_readU32(data, at + 40));
+    if types < 1 || types > i64(limits.maxTypes) {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.data.types", "TZif local time type count is outside bounds"));
+    }
+    if transitions > i64(limits.maxTransitions) {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.data.transitions", "TZif transition count is outside bounds"));
+    }
+    if chars > i64(limits.maxAbbreviationChars) {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.data.abbreviations", "TZif abbreviation data is outside bounds"));
+    }
+    if leap > i64(limits.maxLeaps) {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.data.leaps", "TZif leap-second count is outside bounds"));
+    }
+    if gmt > types || standard > types {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.indicators", "TZif indicator counts are outside bounds"));
+    }
+    if gmt != 0 && gmt != types {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.indicators", "TZif UT/local indicator count must be zero or the type count"));
+    }
+    if standard != 0 && standard != types {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.indicators", "TZif standard/wall indicator count must be zero or the type count"));
+    }
+    return Ok(new _Counts {
+        version: version, gmt: int(gmt), standard: int(standard), leap: int(leap),
+        transitions: int(transitions), types: int(types), chars: int(chars)
+    });
+}
+
+fn _blockSize(counts: &_Counts, width: i64): i64 =>
+    i64(counts.transitions) * width + i64(counts.transitions) + i64(counts.types) * i64(6) +
+    i64(counts.chars) + i64(counts.leap) * (width + i64(4)) +
+    i64(counts.standard) + i64(counts.gmt);
+
+struct _Block {
+    transitions: i64[];
+    transitionTypes: int[];
+    offsets: int[];
+    abbreviations: string[];
+    dst: bool[];
+    initialType: int;
+    leaps: int;
+}
+
+fn _abbreviation(data: &u8[], charsAt: int, charCount: int, index: int): Result<string, TzifError> {
+    if charCount == 0 {
+        if index != 0 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.abbreviation", "TZif abbreviation index is outside bounds"));
+        }
+        return Ok("");
+    }
+    if index < 0 || index >= charCount {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.abbreviation", "TZif abbreviation index is outside bounds"));
+    }
+    let end = charsAt + index;
+    const limit = charsAt + charCount;
+    while end < limit && data[end] != u8(0) {
+        const unit = int(data[end]);
+        if unit < 32 || unit > 126 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.abbreviation", "TZif abbreviation is not printable ASCII"));
+        }
+        end += 1;
+    }
+    if end >= limit {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.abbreviation", "TZif abbreviation is not NUL-terminated"));
+    }
+    if end - (charsAt + index) > _MAX_ABBREVIATION_LENGTH {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.data.abbreviation-length", "TZif abbreviation exceeds its length bound"));
+    }
+    let output = TextBuilder.make();
+    let cursor = charsAt + index;
+    while cursor < end { output.appendUnit(u16(int(data[cursor]))); cursor += 1; }
+    return Ok(output.finish());
+}
+
+fn _parseBlock(data: &u8[], at: int, counts: &_Counts, width: i64, limits: &TzifLimits): Result<_Block, TzifError> {
+    const end64 = i64(at) + _blockSize(counts, width);
+    if end64 > i64(data.length) {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.block", "TZif data block is truncated"));
+    }
+    let cursor = at;
+    let transitionTimes: i64[] = [];
+    transitionTimes.reserve(counts.transitions);
+    let index = 0;
+    while index < counts.transitions {
+        let value: i64 = 0;
+        if width == i64(4) {
+            value = i64(_readI32Raw(data, cursor));
+            if value < -_INSTANT_SECONDS_LIMIT || value > _INSTANT_SECONDS_LIMIT {
+                return Err(_error(TzifErrorKind.Range, "tz.data.transition", "TZif transition time is outside the supported instant range"));
+            }
+        } else {
+            value = _readI64(data, cursor)?;
+        }
+        if index > 0 && value <= transitionTimes[index - 1] {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.transition-order", "TZif transition times must be strictly increasing"));
+        }
+        transitionTimes.push(value);
+        cursor += int(width);
+        index += 1;
+    }
+    let transitionTypes: int[] = [];
+    transitionTypes.reserve(counts.transitions);
+    index = 0;
+    while index < counts.transitions {
+        const typeIndex = int(data[cursor]);
+        if typeIndex >= counts.types {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.transition-type", "TZif transition references an unknown local time type"));
+        }
+        transitionTypes.push(typeIndex);
+        cursor += 1;
+        index += 1;
+    }
+    let offsets: int[] = [];
+    offsets.reserve(counts.types);
+    let dst: bool[] = [];
+    dst.reserve(counts.types);
+    let abbreviationIndices: int[] = [];
+    abbreviationIndices.reserve(counts.types);
+    index = 0;
+    while index < counts.types {
+        const offset = _readI32(data, cursor)?;
+        const isDst = int(data[cursor + 4]);
+        if isDst != 0 && isDst != 1 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.dst", "TZif daylight indicator is not zero or one"));
+        }
+        const abbreviationIndex = int(data[cursor + 5]);
+        if abbreviationIndex >= counts.chars && !(counts.chars == 0 && abbreviationIndex == 0) {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.abbreviation", "TZif abbreviation index is outside bounds"));
+        }
+        offsets.push(offset);
+        dst.push(isDst == 1);
+        abbreviationIndices.push(abbreviationIndex);
+        cursor += 6;
+        index += 1;
+    }
+    const charsAt = cursor;
+    let abbreviations: string[] = [];
+    abbreviations.reserve(counts.types);
+    index = 0;
+    while index < counts.types {
+        abbreviations.push(_abbreviation(data, charsAt, counts.chars, abbreviationIndices[index])?);
+        index += 1;
+    }
+    cursor += counts.chars;
+    index = 0;
+    while index < counts.leap {
+        let leapTime: i64 = 0;
+        if width == i64(4) { leapTime = i64(_readI32Raw(data, cursor)); }
+        else { leapTime = _readI64(data, cursor)?; }
+        if leapTime < -_INSTANT_SECONDS_LIMIT || leapTime > _INSTANT_SECONDS_LIMIT {
+            return Err(_error(TzifErrorKind.Range, "tz.data.leap", "TZif leap-second time is outside the supported instant range"));
+        }
+        if index > 0 {
+            let previous: i64 = 0;
+            if width == i64(4) { previous = i64(_readI32Raw(data, cursor - int(width) - 4)); }
+            else { previous = _readI64(data, cursor - int(width) - 4)?; }
+            if leapTime <= previous {
+                return Err(_error(TzifErrorKind.Malformed, "tz.data.leap-order", "TZif leap-second times must be strictly increasing"));
+            }
+        }
+        const correction = _readI32Raw(data, cursor + int(width));
+        if correction < -1000 || correction > 1000 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.leap-correction", "TZif leap-second correction is outside bounds"));
+        }
+        cursor += int(width) + 4;
+        index += 1;
+    }
+    index = 0;
+    while index < counts.standard {
+        const value = int(data[cursor]);
+        if value != 0 && value != 1 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.standard", "TZif standard/wall indicator is not zero or one"));
+        }
+        cursor += 1;
+        index += 1;
+    }
+    index = 0;
+    while index < counts.gmt {
+        const value = int(data[cursor]);
+        if value != 0 && value != 1 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.gmt", "TZif UT/local indicator is not zero or one"));
+        }
+        cursor += 1;
+        index += 1;
+    }
+    if i64(cursor) != end64 {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.block", "TZif data block length is inconsistent"));
+    }
+    // RFC 8536: before the first transition use the first standard-time type,
+    // or type zero when every type is a daylight type.
+    let initialType = 0;
+    index = 0;
+    while index < dst.length {
+        if !dst[index] { initialType = index; break; }
+        index += 1;
+    }
+    return Ok(new _Block {
+        transitions: transitionTimes, transitionTypes: transitionTypes, offsets: offsets,
+        abbreviations: abbreviations, dst: dst, initialType: initialType, leaps: counts.leap
+    });
+}
+
+struct _PosixRule {
+    kind: int;       // 0 = Jn, 1 = n, 2 = Mm.w.d
+    day: int;        // Jn/n value, or month for M
+    week: int;       // 1..5 for M
+    weekday: int;    // 0 = Sunday for M
+    seconds: int;    // local seconds after midnight, may be negative
+}
+
+struct _Footer {
+    present: bool;
+    hasDst: bool;
+    hasRules: bool;
+    stdOffset: int;
+    dstOffset: int;
+    start: _PosixRule;
+    end: _PosixRule;
+    stdName: string;
+    dstName: string;
+}
+
+fn _noRule(): _PosixRule => new _PosixRule { kind: 0, day: 1, week: 1, weekday: 0, seconds: 7200 };
+fn _emptyFooter(): _Footer => new _Footer {
+    present: false, hasDst: false, hasRules: false, stdOffset: 0, dstOffset: 0,
+    start: _noRule(), end: _noRule(), stdName: "", dstName: ""
+};
+
+struct _PosixParser { text: string; index: int; }
+
+fn _posixUnit(parser: &_PosixParser, offset: int): int {
+    const at = parser.index + offset;
+    if at < 0 || at >= parser.text.length { return -1; }
+    return match codeUnitAt(parser.text, at) { Ok(value) => { value }, Err(_) => { -1 } };
+}
+
+fn _posixDecimal(parser: &mut _PosixParser, minimum: int, maximum: int): Result<int, TzifError> {
+    let count = 0;
+    let value = 0;
+    while count < maximum {
+        const unit = _posixUnit(parser, 0);
+        if unit < 48 || unit > 57 { break; }
+        value = value * 10 + (unit - 48);
+        count += 1;
+        parser.index += 1;
+    }
+    if count < minimum {
+        return Err(_error(TzifErrorKind.Malformed, "tz.footer.number", "TZif footer needs a decimal number"));
+    }
+    return Ok(value);
+}
+
+fn _posixExpect(parser: &mut _PosixParser, unit: int, rule: &string, message: &string): Result<null, TzifError> {
+    if _posixUnit(parser, 0) != unit { return Err(_error(TzifErrorKind.Malformed, rule, message)); }
+    parser.index += 1;
+    return Ok(null);
+}
+
+fn _posixName(parser: &mut _PosixParser): Result<string, TzifError> {
+    const start = parser.index;
+    if _posixUnit(parser, 0) == 60 {
+        parser.index += 1;
+        const contentStart = parser.index;
+        let length = 0;
+        while parser.index < parser.text.length {
+            const unit = _posixUnit(parser, 0);
+            if unit == 62 { break; }
+            if !((unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122) ||
+                (unit >= 48 && unit <= 57) || unit == 43 || unit == 45) {
+                return Err(_error(TzifErrorKind.Malformed, "tz.footer.name", "TZif footer angle-bracket name has an invalid character"));
+            }
+            length += 1;
+            if length > _MAX_POSIX_NAME {
+                return Err(_error(TzifErrorKind.LimitExceeded, "tz.footer.name", "TZif footer name exceeds its length bound"));
+            }
+            parser.index += 1;
+        }
+        if parser.index >= parser.text.length || _posixUnit(parser, 0) != 62 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.name", "TZif footer angle-bracket name is unterminated"));
+        }
+        if length < 3 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.name", "TZif footer name must contain at least three characters"));
+        }
+        const result = slice(parser.text, contentStart, parser.index);
+        parser.index += 1;
+        return Ok(result);
+    }
+    let length = 0;
+    while parser.index < parser.text.length {
+        const unit = _posixUnit(parser, 0);
+        if !((unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122)) { break; }
+        length += 1;
+        if length > _MAX_POSIX_NAME {
+            return Err(_error(TzifErrorKind.LimitExceeded, "tz.footer.name", "TZif footer name exceeds its length bound"));
+        }
+        parser.index += 1;
+    }
+    if length < 3 {
+        parser.index = start;
+        return Err(_error(TzifErrorKind.Malformed, "tz.footer.name", "TZif footer name must contain at least three alphabetic characters"));
+    }
+    return Ok(slice(parser.text, start, parser.index));
+}
+
+fn _posixOffset(parser: &mut _PosixParser): Result<int, TzifError> {
+    let sign = 1;
+    const marker = _posixUnit(parser, 0);
+    if marker == 45 { sign = -1; parser.index += 1; }
+    else if marker == 43 { parser.index += 1; }
+    const hours = _posixDecimal(parser, 1, 3)?;
+    if hours > 24 {
+        return Err(_error(TzifErrorKind.Malformed, "tz.footer.offset", "TZif footer offset hour is outside 0..24"));
+    }
+    let minutes = 0;
+    let seconds = 0;
+    if _posixUnit(parser, 0) == 58 {
+        parser.index += 1;
+        minutes = _posixDecimal(parser, 1, 2)?;
+        if minutes > 59 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.offset", "TZif footer offset minute is outside 0..59"));
+        }
+        if _posixUnit(parser, 0) == 58 {
+            parser.index += 1;
+            seconds = _posixDecimal(parser, 1, 2)?;
+            if seconds > 59 {
+                return Err(_error(TzifErrorKind.Malformed, "tz.footer.offset", "TZif footer offset second is outside 0..59"));
+            }
+        }
+    }
+    const total = hours * 3600 + minutes * 60 + seconds;
+    if total >= 86400 {
+        return Err(_error(TzifErrorKind.Malformed, "tz.footer.offset", "TZif footer offset must be less than 24 hours"));
+    }
+    return Ok(sign * total);
+}
+
+fn _posixRuleTime(parser: &mut _PosixParser): Result<int, TzifError> {
+    let sign = 1;
+    const marker = _posixUnit(parser, 0);
+    if marker == 45 { sign = -1; parser.index += 1; }
+    else if marker == 43 { parser.index += 1; }
+    const hours = _posixDecimal(parser, 1, 3)?;
+    if hours > 167 {
+        return Err(_error(TzifErrorKind.Malformed, "tz.footer.rule-time", "TZif footer rule time hour is outside 0..167"));
+    }
+    let minutes = 0;
+    let seconds = 0;
+    if _posixUnit(parser, 0) == 58 {
+        parser.index += 1;
+        minutes = _posixDecimal(parser, 1, 2)?;
+        if minutes > 59 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.rule-time", "TZif footer rule time minute is outside 0..59"));
+        }
+        if _posixUnit(parser, 0) == 58 {
+            parser.index += 1;
+            seconds = _posixDecimal(parser, 1, 2)?;
+            if seconds > 59 {
+                return Err(_error(TzifErrorKind.Malformed, "tz.footer.rule-time", "TZif footer rule time second is outside 0..59"));
+            }
+        }
+    }
+    return Ok(sign * (hours * 3600 + minutes * 60 + seconds));
+}
+
+fn _posixRule(parser: &mut _PosixParser): Result<_PosixRule, TzifError> {
+    let rule = new _PosixRule { kind: 0, day: 1, week: 1, weekday: 0, seconds: 7200 };
+    const marker = _posixUnit(parser, 0);
+    if marker == 74 {
+        parser.index += 1;
+        const day = _posixDecimal(parser, 1, 3)?;
+        if day < 1 || day > 365 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.rule", "TZif footer Julian day is outside 1..365"));
+        }
+        rule.kind = 0;
+        rule.day = day;
+    } else if marker == 77 {
+        parser.index += 1;
+        const month = _posixDecimal(parser, 1, 2)?;
+        if month < 1 || month > 12 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.rule", "TZif footer month is outside 1..12"));
+        }
+        _posixExpect(parser, 46, "tz.footer.rule", "TZif footer month rule needs a week separator")?;
+        const week = _posixDecimal(parser, 1, 1)?;
+        if week < 1 || week > 5 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.rule", "TZif footer week is outside 1..5"));
+        }
+        _posixExpect(parser, 46, "tz.footer.rule", "TZif footer month rule needs a weekday separator")?;
+        const weekday = _posixDecimal(parser, 1, 1)?;
+        if weekday < 0 || weekday > 6 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.rule", "TZif footer weekday is outside 0..6"));
+        }
+        rule.kind = 2;
+        rule.day = month;
+        rule.week = week;
+        rule.weekday = weekday;
+    } else {
+        const day = _posixDecimal(parser, 1, 3)?;
+        if day > 365 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.rule", "TZif footer day is outside 0..365"));
+        }
+        rule.kind = 1;
+        rule.day = day;
+    }
+    if _posixUnit(parser, 0) == 47 {
+        parser.index += 1;
+        rule.seconds = _posixRuleTime(parser)?;
+    }
+    return Ok(rule);
+}
+
+fn _parsePosix(text: &string): Result<_Footer, TzifError> {
+    let parser = new _PosixParser { text: clone(text), index: 0 };
+    if parser.text.length == 0 {
+        return Err(_error(TzifErrorKind.Malformed, "tz.footer.empty", "TZif footer is empty"));
+    }
+    let footer = _emptyFooter();
+    footer.present = true;
+    footer.stdName = _posixName(parser)?;
+    const standard = _posixOffset(parser)?;
+    footer.stdOffset = -standard;
+    if parser.index >= parser.text.length {
+        return Ok(footer);
+    }
+    footer.hasDst = true;
+    footer.dstName = _posixName(parser)?;
+    footer.dstOffset = footer.stdOffset + 3600;
+    const marker = _posixUnit(&parser, 0);
+    if marker == 43 || marker == 45 || (marker >= 48 && marker <= 57) {
+        const daylight = _posixOffset(parser)?;
+        footer.dstOffset = -daylight;
+    }
+    if parser.index >= parser.text.length {
+        return Err(_error(TzifErrorKind.Unsupported, "tz.footer.dst-rules", "TZif footer names daylight time but has no transition rules"));
+    }
+    _posixExpect(parser, 44, "tz.footer.separator", "TZif footer daylight rules need a comma")?;
+    footer.start = _posixRule(parser)?;
+    _posixExpect(parser, 44, "tz.footer.separator", "TZif footer daylight rules need two rules")?;
+    footer.end = _posixRule(parser)?;
+    if parser.index != parser.text.length {
+        return Err(_error(TzifErrorKind.Malformed, "tz.footer.trailing", "TZif footer has trailing text"));
+    }
+    footer.hasRules = true;
+    return Ok(footer);
+}
+
+fn _parseFooter(data: &u8[], at: int, limits: &TzifLimits): Result<_Footer, TzifError> {
+    if at < 0 || at >= data.length || data[at] != u8(10) {
+        return Err(_error(TzifErrorKind.Malformed, "tz.footer.start", "TZif version 2 footer is missing"));
+    }
+    const start = at + 1;
+    let end = start;
+    while end < data.length && data[end] != u8(10) { end += 1; }
+    if end >= data.length {
+        return Err(_error(TzifErrorKind.Malformed, "tz.footer.end", "TZif version 2 footer is unterminated"));
+    }
+    if end + 1 != data.length {
+        return Err(_error(TzifErrorKind.Malformed, "tz.footer.trailing", "TZif data follows the version 2 footer"));
+    }
+    if end - start > limits.maxFooter {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.footer.limit", "TZif version 2 footer exceeds its byte bound"));
+    }
+    let index = start;
+    while index < end {
+        const unit = int(data[index]);
+        if unit < 32 || unit > 126 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.ascii", "TZif version 2 footer is not printable ASCII"));
+        }
+        index += 1;
+    }
+    if end == start { return Ok(_emptyFooter()); }
+    let output = TextBuilder.make();
+    index = start;
+    while index < end { output.appendUnit(u16(int(data[index]))); index += 1; }
+    const text = output.finish();
+    return _parsePosix(&text);
+}
+
+fn _isLeapYear(year: i64): bool => year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+fn _daysInMonth(year: i64, month: int): int {
+    if month == 2 { if _isLeapYear(year) { return 29; } return 28; }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30; }
+    return 31;
+}
+fn _floorDiv(value: i64, divisor: i64): i64 {
+    if divisor <= 0 { panic("division by a nonpositive internal divisor"); }
+    let quotient = value / divisor;
+    if value % divisor != 0 && value < 0 { quotient -= 1; }
+    return quotient;
+}
+fn _floorMod(value: i64, divisor: i64): i64 => value - _floorDiv(value, divisor) * divisor;
+fn _daysFromCivil(year: i64, month: int, day: int): i64 {
+    let adjusted = year;
+    if month <= 2 { adjusted -= 1; }
+    const era = _floorDiv(adjusted, i64(400));
+    const yearOfEra = adjusted - era * i64(400);
+    let monthPrime: i64 = 0;
+    if month > 2 { monthPrime = i64(month) - 3; } else { monthPrime = i64(month) + 9; }
+    const dayOfYear = (i64(153) * monthPrime + 2) / 5 + i64(day) - 1;
+    const dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+    return era * 146097 + dayOfEra - 719468;
+}
+
+struct _Civil { year: i64; month: int; day: int; }
+fn _civilFromDays(days: i64): _Civil {
+    const shifted = days + 719468;
+    const era = _floorDiv(shifted, 146097);
+    const dayOfEra = shifted - era * 146097;
+    const yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365;
+    let year = yearOfEra + era * 400;
+    const dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100);
+    const monthPrime = (5 * dayOfYear + 2) / 153;
+    const day = dayOfYear - (153 * monthPrime + 2) / 5 + 1;
+    let month = monthPrime + 3;
+    if monthPrime >= 10 { month = monthPrime - 9; year += 1; }
+    return new _Civil { year: year, month: int(month), day: int(day) };
+}
+
+fn _yearOfSeconds(seconds: i64): i64 => _civilFromDays(_floorDiv(seconds, _SECONDS_PER_DAY)).year;
+
+fn _ruleDayIndex(year: i64, rule: &_PosixRule): int {
+    if rule.kind == 0 {
+        let index = rule.day - 1;
+        if _isLeapYear(year) && rule.day >= 60 { index += 1; }
+        return index;
+    }
+    if rule.kind == 1 { return rule.day; }
+    const firstDays = _daysFromCivil(year, rule.day, 1);
+    const firstWeekday = int(_floorMod(firstDays + 4, 7));
+    let day = 1 + int(_floorMod(i64(rule.weekday) - i64(firstWeekday), 7)) + (rule.week - 1) * 7;
+    const limit = _daysInMonth(year, rule.day);
+    while day > limit { day -= 7; }
+    return int(firstDays - _daysFromCivil(year, 1, 1)) + day - 1;
+}
+
+fn _ruleUtcSeconds(year: i64, rule: &_PosixRule, offsetBefore: int): i128 =>
+    i128(_daysFromCivil(year, 1, 1)) * i128(_SECONDS_PER_DAY) +
+    i128(_ruleDayIndex(year, rule)) * i128(_SECONDS_PER_DAY) +
+    i128(rule.seconds) - i128(offsetBefore);
+
+fn _footerOffset(footer: &_Footer, seconds: i64): int {
+    if !footer.hasDst || !footer.hasRules { return footer.stdOffset; }
+    const year = _yearOfSeconds(seconds);
+    let bestValid = false;
+    let best: i128 = i128(0);
+    let bestOffset = footer.stdOffset;
+    let cursor = year - 1;
+    const last = year + 1;
+    const instant = i128(seconds);
+    while cursor <= last {
+        const start = _ruleUtcSeconds(cursor, &footer.start, footer.stdOffset);
+        if start <= instant && (!bestValid || start >= best) {
+            best = start;
+            bestOffset = footer.dstOffset;
+            bestValid = true;
+        }
+        const end = _ruleUtcSeconds(cursor, &footer.end, footer.dstOffset);
+        if end <= instant && (!bestValid || end >= best) {
+            best = end;
+            bestOffset = footer.stdOffset;
+            bestValid = true;
+        }
+        cursor += 1;
+    }
+    if !bestValid { return footer.stdOffset; }
+    return bestOffset;
+}
+
+fn _offsetText(seconds: int): string {
+    let value = seconds;
+    let sign = "+";
+    if value < 0 { sign = "-"; value = -value; }
+    const hours = value / 3600;
+    const minutes = (value % 3600) / 60;
+    let text = sign + padStart(toString(hours), 2, "0") + ":" + padStart(toString(minutes), 2, "0");
+    if value % 60 != 0 { text = text + ":" + padStart(toString(value % 60), 2, "0"); }
+    return text;
+}
+
+export struct TzZone {
+    private _id: string;
+    private _transitionTimes: i64[];
+    private _transitionTypes: int[];
+    private _typeOffsets: int[];
+    private _typeAbbreviations: string[];
+    private _typeDst: bool[];
+    private _initialType: int;
+    private _leapCount: int;
+    private _footer: _Footer;
+}
+
+export fn TzZone.utc(): TzZone => new TzZone {
+    _id: "UTC", _transitionTimes: [], _transitionTypes: [], _typeOffsets: [0],
+    _typeAbbreviations: ["UTC"], _typeDst: [false], _initialType: 0,
+    _leapCount: 0, _footer: _emptyFooter()
+};
+
+export fn TzZone.fixedOffset(offsetSeconds: int): Result<TzZone, TzifError> {
+    if offsetSeconds <= -86400 || offsetSeconds >= 86400 {
+        return Err(_error(TzifErrorKind.Range, "tz.fixed-offset", "fixed time zone offset must be less than 24 hours"));
+    }
+    if offsetSeconds == 0 { return Ok(TzZone.utc()); }
+    const name = "UTC" + _offsetText(offsetSeconds);
+    return Ok(new TzZone {
+        _id: name, _transitionTimes: [], _transitionTypes: [], _typeOffsets: [offsetSeconds],
+        _typeAbbreviations: [name], _typeDst: [false], _initialType: 0,
+        _leapCount: 0, _footer: _emptyFooter()
+    });
+}
+
+export fn TzZone.fromPosix(id: &string, footer: &string): Result<TzZone, TzifError> {
+    const limits = defaultLimits();
+    if !_validName(id, &limits) {
+        return Err(_error(TzifErrorKind.InvalidName, "tz.name.invalid", "time zone identifier is invalid"));
+    }
+    if footer.length == 0 || footer.length > limits.maxFooter {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.footer.limit", "POSIX time zone text is empty or exceeds its byte bound"));
+    }
+    const checked = footerBytes(footer)?;
+    const parsed = _parsePosix(&checked)?;
+    return Ok(new TzZone {
+        _id: clone(id), _transitionTimes: [], _transitionTypes: [],
+        _typeOffsets: [parsed.stdOffset], _typeAbbreviations: [clone(parsed.stdName)],
+        _typeDst: [false], _initialType: 0, _leapCount: 0, _footer: parsed
+    });
+}
+
+fn footerBytes(text: &string): Result<string, TzifError> {
+    let index = 0;
+    while index < text.length {
+        const unit = match codeUnitAt(text, index) { Ok(value) => { value }, Err(_) => { -1 } };
+        if unit < 32 || unit > 126 {
+            return Err(_error(TzifErrorKind.Malformed, "tz.footer.ascii", "POSIX time zone text is not printable ASCII"));
+        }
+        index += 1;
+    }
+    return Ok(clone(text));
+}
+
+export fn TzZone.fromTzif(id: &string, data: &u8[]): Result<TzZone, TzifError> {
+    const limits = defaultLimits();
+    return TzZone.fromTzifBounded(id, data, &limits);
+}
+
+export fn TzZone.fromTzifBounded(id: &string, data: &u8[], limits: &TzifLimits): Result<TzZone, TzifError> {
+    _validateLimits(limits)?;
+    if !_validName(id, limits) {
+        return Err(_error(TzifErrorKind.InvalidName, "tz.name.invalid", "time zone identifier is invalid"));
+    }
+    if data.length == 0 || data.length > limits.maxBytes {
+        return Err(_error(TzifErrorKind.LimitExceeded, "tz.data.bytes", "TZif data must contain 1 to the configured byte limit"));
+    }
+    if data.length < 44 {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.header", "TZif header is truncated"));
+    }
+    const first = _header(data, 0, limits)?;
+    let blockAt = 44;
+    let width = i64(4);
+    let counts = clone(first);
+    if first.version >= 50 {
+        // Validate the 32-bit compatibility block as well as the 64-bit block.
+        const firstBlock = _parseBlock(data, 44, &first, i64(4), limits)?;
+        if firstBlock.leaps != first.leap {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.block", "TZif compatibility block is inconsistent"));
+        }
+        const firstEnd = i64(44) + _blockSize(&first, i64(4));
+        if firstEnd + 44 > i64(data.length) {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.header", "TZif version 2 header is truncated"));
+        }
+        blockAt = int(firstEnd);
+        const second = _header(data, blockAt, limits)?;
+        if second.version != first.version {
+            return Err(_error(TzifErrorKind.Malformed, "tz.data.version", "TZif version 2 headers disagree"));
+        }
+        counts = second;
+        blockAt += 44;
+        width = i64(8);
+    }
+    const block = _parseBlock(data, blockAt, &counts, width, limits)?;
+    const blockEnd = i64(blockAt) + _blockSize(&counts, width);
+    let footer = _emptyFooter();
+    if first.version >= 50 {
+        footer = _parseFooter(data, int(blockEnd), limits)?;
+    } else if blockEnd != i64(data.length) {
+        return Err(_error(TzifErrorKind.Malformed, "tz.data.trailing", "TZif version 1 data has trailing bytes"));
+    }
+    return Ok(new TzZone {
+        _id: clone(id), _transitionTimes: clone(block.transitions),
+        _transitionTypes: clone(block.transitionTypes), _typeOffsets: clone(block.offsets),
+        _typeAbbreviations: clone(block.abbreviations), _typeDst: clone(block.dst),
+        _initialType: block.initialType, _leapCount: block.leaps, _footer: footer
+    });
+}
+
+@cfg(os == "android") { const _zoneinfoRoot = "/system/usr/share/zoneinfo"; }
+@cfg(os == "macos" || os == "ios" || os == "linux") { const _zoneinfoRoot = "/usr/share/zoneinfo"; }
+@cfg(os == "macos" || os == "ios" || os == "linux" || os == "android") {
+    import { canonicalize, readFileBounded } from "std/fs";
+
+    export fn TzZone.load(id: &string): Result<TzZone, TzifError> {
+        const limits = defaultLimits();
+        return TzZone.loadBounded(id, &limits);
+    }
+
+    export fn TzZone.loadBounded(id: &string, limits: &TzifLimits): Result<TzZone, TzifError> {
+        _validateLimits(limits)?;
+        if !_validName(id, limits) {
+            return Err(_error(TzifErrorKind.InvalidName, "tz.name.invalid", "time zone identifier is invalid"));
+        }
+        const root = match canonicalize(_zoneinfoRoot) {
+            Ok(value) => { value }, Err(error) => {
+                return Err(_error(TzifErrorKind.Io, "tz.load.root", error));
+            }
+        };
+        const joined = match join(root, id) {
+            Ok(value) => { value }, Err(error) => {
+                return Err(_error(TzifErrorKind.Io, "tz.load.path", error));
+            }
+        };
+        // A fixed root may itself be a symlink on some systems (notably macOS),
+        // so resolve the full path once and require the canonical target to stay
+        // under the canonical root. The descriptor read then uses no symlink
+        // following and cannot escape through a replaced final component.
+        const path = match canonicalize(joined) {
+            Ok(value) => { value }, Err(error) => {
+                return Err(_error(TzifErrorKind.Io, "tz.load.io", error));
+            }
+        };
+        const prefix = root + "/";
+        if !startsWith(path, prefix) {
+            return Err(_error(TzifErrorKind.InvalidName, "tz.load.escape", "time zone path escapes the zoneinfo root"));
+        }
+        const bytes = match readFileBounded(path, limits.maxBytes) {
+            Ok(value) => { value }, Err(error) => {
+                return Err(_error(TzifErrorKind.Io, "tz.load.io", error));
+            }
+        };
+        return TzZone.fromTzifBounded(id, &bytes, limits);
+    };
+}
+@cfg(os != "macos" && os != "ios" && os != "linux" && os != "android") {
+    export fn TzZone.load(id: &string): Result<TzZone, TzifError> =>
+        Err(_error(TzifErrorKind.Io, "tz.load.platform", "loading the system time zone database is unavailable on this target"));
+    export fn TzZone.loadBounded(id: &string, limits: &TzifLimits): Result<TzZone, TzifError> =>
+        Err(_error(TzifErrorKind.Io, "tz.load.platform", "loading the system time zone database is unavailable on this target"));
+}
+
+export fn TzZone.id(self: &Self): string => clone(self._id);
+export fn TzZone.transitionCount(self: &Self): int => self._transitionTimes.length;
+export fn TzZone.typeCount(self: &Self): int => self._typeOffsets.length;
+export fn TzZone.leapSecondCount(self: &Self): int => self._leapCount;
+export fn TzZone.isFixed(self: &Self): bool =>
+    self._transitionTimes.length == 0 && (!self._footer.present || !self._footer.hasRules);
+
+fn TzZone._footerType(self: &Self, seconds: i64): int {
+    const observed = _footerOffset(&self._footer, seconds);
+    if observed == self._footer.dstOffset && self._footer.hasDst { return -2; }
+    return -1;
+}
+
+fn TzZone._typeIndexAt(self: &Self, seconds: i64): int {
+    const length = self._transitionTimes.length;
+    if length == 0 {
+        // With no explicit transitions the footer describes the whole
+        // timeline; an absent footer falls back to the file's initial type.
+        if self._footer.present { return self._footerType(seconds); }
+        return self._initialType;
+    }
+    const last = self._transitionTimes[length - 1];
+    if seconds > last && self._footer.present && self._footer.hasRules {
+        return self._footerType(seconds);
+    }
+    if seconds < self._transitionTimes[0] { return self._initialType; }
+    let low = 0;
+    let high = length;
+    while low < high {
+        const middle = (low + high) / 2;
+        if self._transitionTimes[middle] <= seconds { low = middle + 1; }
+        else { high = middle; }
+    }
+    if low == 0 { return self._initialType; }
+    return self._transitionTypes[low - 1];
+}
+
+fn TzZone._offsetForType(self: &Self, typeIndex: int): int {
+    if typeIndex == -1 { return self._footer.stdOffset; }
+    if typeIndex == -2 { return self._footer.dstOffset; }
+    return self._typeOffsets[typeIndex];
+}
+
+fn TzZone._abbreviationForType(self: &Self, typeIndex: int): string {
+    if typeIndex == -1 { return clone(self._footer.stdName); }
+    if typeIndex == -2 { return clone(self._footer.dstName); }
+    return clone(self._typeAbbreviations[typeIndex]);
+}
+
+export fn TzZone.offsetAtUtc(self: &Self, seconds: i64): int =>
+    self._offsetForType(self._typeIndexAt(seconds));
+
+export fn TzZone.offsetAt(self: &Self, instant: &Instant): int =>
+    self.offsetAtUtc(instant.epochSeconds());
+
+export fn TzZone.abbreviationAtUtc(self: &Self, seconds: i64): string =>
+    self._abbreviationForType(self._typeIndexAt(seconds));
+
+export fn TzZone.utcToLocal(self: &Self, utcSeconds: i64): LocalTime =>
+    self.utcToLocalNanos(utcSeconds, 0);
+
+export fn TzZone.utcToLocalNanos(self: &Self, utcSeconds: i64, nanosecond: int): LocalTime {
+    const offset = self.offsetAtUtc(utcSeconds);
+    return new LocalTime {
+        _utcSeconds: utcSeconds, _localSeconds: utcSeconds + i64(offset),
+        _offsetSeconds: offset, _nanosecond: nanosecond,
+        _abbreviation: self.abbreviationAtUtc(utcSeconds)
+    };
+}
+
+fn _appendOffset(values: &mut int[], value: int) {
+    let index = 0;
+    while index < values.length {
+        if values[index] == value { return; }
+        index += 1;
+    }
+    values.push(value);
+}
+
+fn _appendInstant(values: &mut i64[], offsets: &mut int[], instant: i64, offset: int) {
+    let index = 0;
+    while index < values.length {
+        if values[index] == instant { return; }
+        index += 1;
+    }
+    values.push(instant);
+    offsets.push(offset);
+}
+
+fn _checkedInstant(value: i128): Result<i64, TzifError> {
+    if value < -i128(_INSTANT_SECONDS_LIMIT) || value > i128(_INSTANT_SECONDS_LIMIT) {
+        return Err(_error(TzifErrorKind.Range, "tz.local.range", "zoned time is outside the supported instant range"));
+    }
+    return Ok(i64(value));
+}
+
+export fn TzZone.localToUtc(self: &Self, localSeconds: i64, policy: LocalTimePolicy): Result<LocalResolution, TzifError> {
+    if localSeconds < -_INSTANT_SECONDS_LIMIT || localSeconds > _INSTANT_SECONDS_LIMIT {
+        return Err(_error(TzifErrorKind.Range, "tz.local.range", "local time is outside the supported instant range"));
+    }
+    let candidates: int[] = [];
+    _appendOffset(candidates, self.offsetAtUtc(localSeconds - _LOCAL_PROBE_SECONDS));
+    _appendOffset(candidates, self.offsetAtUtc(localSeconds));
+    _appendOffset(candidates, self.offsetAtUtc(localSeconds + _LOCAL_PROBE_SECONDS));
+    let instants: i64[] = [];
+    let offsets: int[] = [];
+    let index = 0;
+    while index < candidates.length {
+        match _checkedInstant(i128(localSeconds) - i128(candidates[index])) {
+            Ok(instant) => {
+                if self.offsetAtUtc(instant) == candidates[index] {
+                    _appendInstant(instants, offsets, instant, candidates[index]);
+                }
+            },
+            Err(_) => {}
+        }
+        index += 1;
+    }
+    if instants.length == 1 {
+        return Ok(new LocalResolution {
+            _utcSeconds: instants[0], _offsetSeconds: offsets[0],
+            _abbreviation: self.abbreviationAtUtc(instants[0]),
+            _kind: LocalTimeKind.Unique
+        });
+    }
+    if instants.length > 1 {
+        if policy == LocalTimePolicy.Reject {
+            return Err(_error(TzifErrorKind.Ambiguous, "tz.local.ambiguous", "local time is ambiguous in time zone " + self._id));
+        }
+        let chosen = 0;
+        let scan = 1;
+        while scan < instants.length {
+            if policy == LocalTimePolicy.Later {
+                if instants[scan] > instants[chosen] { chosen = scan; }
+            } else {
+                if instants[scan] < instants[chosen] { chosen = scan; }
+            }
+            scan += 1;
+        }
+        return Ok(new LocalResolution {
+            _utcSeconds: instants[chosen], _offsetSeconds: offsets[chosen],
+            _abbreviation: self.abbreviationAtUtc(instants[chosen]),
+            _kind: LocalTimeKind.Ambiguous
+        });
+    }
+    // A gap has no local instant carrying the requested wall clock. Earlier
+    // selects the offset after the transition, Later selects the offset before.
+    if policy == LocalTimePolicy.Reject {
+        return Err(_error(TzifErrorKind.Nonexistent, "tz.local.nonexistent", "local time does not exist in time zone " + self._id));
+    }
+    const before = self.offsetAtUtc(localSeconds - _LOCAL_PROBE_SECONDS);
+    const after = self.offsetAtUtc(localSeconds + _LOCAL_PROBE_SECONDS);
+    if before == after {
+        return Err(_error(TzifErrorKind.Nonexistent, "tz.local.gap", "local time cannot be resolved in time zone " + self._id));
+    }
+    let shifted: i128 = 0;
+    if policy == LocalTimePolicy.Earlier {
+        shifted = i128(localSeconds) - i128(after);
+    } else {
+        shifted = i128(localSeconds) - i128(before);
+    }
+    const instant = _checkedInstant(shifted)?;
+    return Ok(new LocalResolution {
+        _utcSeconds: instant, _offsetSeconds: self.offsetAtUtc(instant),
+        _abbreviation: self.abbreviationAtUtc(instant), _kind: LocalTimeKind.Nonexistent
+    });
+}
+
+export enum LocalTimePolicy { Reject, Earlier, Later, Compatible }
+export enum LocalTimeKind { Unique, Ambiguous, Nonexistent }
+
+export struct LocalTime {
+    private _utcSeconds: i64;
+    private _localSeconds: i64;
+    private _offsetSeconds: int;
+    private _nanosecond: int;
+    private _abbreviation: string;
+}
+
+export fn LocalTime.utcSeconds(self: &Self): i64 => self._utcSeconds;
+export fn LocalTime.localSeconds(self: &Self): i64 => self._localSeconds;
+export fn LocalTime.offsetSeconds(self: &Self): int => self._offsetSeconds;
+export fn LocalTime.nanosecond(self: &Self): int => self._nanosecond;
+export fn LocalTime.abbreviation(self: &Self): string => clone(self._abbreviation);
+export fn LocalTime.toInstant(self: &Self): Result<Instant, TzifError> {
+    match Instant.fromEpochNanoseconds(i128(self._utcSeconds) * i128(1000000000) + i128(self._nanosecond)) {
+        Ok(value) => { return Ok(value); },
+        Err(error) => { return Err(_error(TzifErrorKind.Range, "tz.instant.range", error)); }
+    }
+}
+
+export struct LocalResolution {
+    private _utcSeconds: i64;
+    private _offsetSeconds: int;
+    private _abbreviation: string;
+    private _kind: LocalTimeKind;
+}
+
+export fn LocalResolution.utcSeconds(self: &Self): i64 => self._utcSeconds;
+export fn LocalResolution.offsetSeconds(self: &Self): int => self._offsetSeconds;
+export fn LocalResolution.abbreviation(self: &Self): string => clone(self._abbreviation);
+export fn LocalResolution.kind(self: &Self): LocalTimeKind => self._kind;
+export fn LocalResolution.toInstant(self: &Self): Result<Instant, TzifError> {
+    match Instant.fromEpochNanoseconds(i128(self._utcSeconds) * i128(1000000000)) {
+        Ok(value) => { return Ok(value); },
+        Err(error) => { return Err(_error(TzifErrorKind.Range, "tz.instant.range", error)); }
+    }
+}

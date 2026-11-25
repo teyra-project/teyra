@@ -1,0 +1,449 @@
+// In-process HTTP request/response mocks for handlers, routers and `std/app`.
+//
+// `mockRequest`, `mockResponse`, `invokeMock`, `dispatchMockApp` and
+// `dispatchMockRouter` never create a socket, start a listener or import a
+// network transport. The recorder keeps a bounded ordered transcript and
+// replays it in order, matching method, target and exact request body.
+//
+// The libcurl seam is deliberately separate. `CurlClient.perform` owns a
+// native easy handle and a provider loaded from a fixed candidate list; this
+// module does not replace that handle. `CurlMock` is a bounded transport seam
+// for application code that accepts a `fn(&CurlRequest): Result<CurlResponse,
+// CurlError>`. It never loads libcurl and never opens a connection. Tests that
+// must exercise `CurlClient` itself need a real provider or a compiler-level
+// transport injection, which is outside this module's boundary.
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+    import {
+        HttpRequest, HttpHeader
+    }
+    from "std/http1_request";
+    import {
+        HttpResponse, HttpResponseHeader
+    }
+    from "std/tcp_server";
+    import {
+        App
+    }
+    from "std/app";
+    import {
+        Router
+    }
+    from "std/web/routing";
+    import {
+        clone, share, write, read
+    }
+    from "std/memory";
+    import {
+        toString, utf8
+    }
+    from "std/text";
+
+/// Default maximum recorded exchanges.
+    export const HTTP_MOCK_MAX_EXCHANGES: int = 64;
+/// Hard maximum recorded exchanges.
+    export const HTTP_MOCK_HARD_MAX_EXCHANGES: int = 1024;
+/// Maximum request or response body accepted by the mock.
+    export const HTTP_MOCK_MAX_BODY_BYTES: int = 1048576;
+/// Maximum headers accepted on one synthetic message.
+    export const HTTP_MOCK_MAX_HEADERS: int = 64;
+/// Maximum target length in UTF-16 units.
+    export const HTTP_MOCK_MAX_TARGET_UNITS: int = 2048;
+
+/// Mock failure classes with stable diagnostics.
+    export enum HttpMockErrorKind {
+        InvalidRequest, InvalidResponse, LimitExceeded, NoMatch, Exhausted, HandlerFailed
+    }
+
+/// Typed mock failure. Messages never copy a request body or a header value.
+    export struct HttpMockError {
+        kind: HttpMockErrorKind;
+        rule: string;
+        message: string;
+    }
+    fn _error(kind: HttpMockErrorKind, rule: &string, message: &string): HttpMockError => new HttpMockError {
+        kind: kind, rule: rule, message: message
+    };
+    fn _unit(text: &string, index: int): int => match text.codeUnitAt(index) {
+        Ok(value) => value, Err(_) => - 1
+    };
+    fn _validToken(text: &string): bool {
+        if text.length == 0 || text.length > 128 {
+            return false;
+        }
+        let index = 0;
+        while index < text.length {
+            const unit = _unit(text, index);
+            if unit < 0 {
+                return false;
+            }
+            const safe = (unit >= 48 && unit <= 57) || (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122) || unit == 33 || unit == 35 || unit == 36 || unit == 37 || unit == 38 || unit == 39 || unit == 42 || unit == 43 || unit == 45 || unit == 46 || unit == 94 || unit == 95 || unit == 96 || unit == 124 || unit == 126;
+            if !safe {
+                return false;
+            }
+            index += 1;
+        }
+        return true;
+    }
+    fn _validHeaderValue(value: &string): bool {
+        if value.length > 8192 {
+            return false;
+        }
+        let index = 0;
+        while index < value.length {
+            const unit = _unit(value, index);
+            if unit < 0 {
+                return false;
+            }
+            if (unit < 32 && unit != 9) || unit == 127 {
+                return false;
+            }
+            index += 1;
+        }
+        return true;
+    }
+    fn _validRequest(request: &HttpRequest): Result<null, HttpMockError> {
+        if !_validToken(&request.method) {
+            return Err(_error(HttpMockErrorKind.InvalidRequest, "http.mock.method", "mock request method is not a valid HTTP token"));
+        }
+        if request.target.length == 0 || request.target.length > HTTP_MOCK_MAX_TARGET_UNITS {
+            return Err(_error(HttpMockErrorKind.InvalidRequest, "http.mock.target", "mock request target is outside its length limit"));
+        }
+        let index = 0;
+        while index < request.target.length {
+            const unit = _unit(&request.target, index);
+            if unit < 0 {
+                return Err(_error(HttpMockErrorKind.InvalidRequest, "http.mock.target", "mock request target is not well-formed"));
+            }
+            if unit == 0 || unit == 10 || unit == 13 {
+                return Err(_error(HttpMockErrorKind.InvalidRequest, "http.mock.target", "mock request target contains a control character"));
+            }
+            index += 1;
+        }
+        if request.body.length > HTTP_MOCK_MAX_BODY_BYTES {
+            return Err(_error(HttpMockErrorKind.LimitExceeded, "http.mock.body", "mock request body exceeds the 1048576-byte limit"));
+        }
+        if request.headers.length > HTTP_MOCK_MAX_HEADERS {
+            return Err(_error(HttpMockErrorKind.LimitExceeded, "http.mock.headers", "mock request has too many headers"));
+        }
+        index = 0;
+        while index < request.headers.length {
+            if !_validToken(&request.headers[index].name) || !_validHeaderValue(&request.headers[index].value) {
+                return Err(_error(HttpMockErrorKind.InvalidRequest, "http.mock.header", "mock request header is not valid"));
+            }
+            index += 1;
+        }
+        return Ok(null);
+    }
+    fn _validResponse(response: &HttpResponse): Result<null, HttpMockError> {
+        if response.status < 100 || response.status > 599 {
+            return Err(_error(HttpMockErrorKind.InvalidResponse, "http.mock.status", "mock response status must be within 100..599"));
+        }
+        if response.body.length > HTTP_MOCK_MAX_BODY_BYTES {
+            return Err(_error(HttpMockErrorKind.LimitExceeded, "http.mock.body", "mock response body exceeds the 1048576-byte limit"));
+        }
+        if response.headers.length > HTTP_MOCK_MAX_HEADERS {
+            return Err(_error(HttpMockErrorKind.LimitExceeded, "http.mock.headers", "mock response has too many headers"));
+        }
+        let index = 0;
+        while index < response.headers.length {
+            if !_validToken(&response.headers[index].name) || !_validHeaderValue(&response.headers[index].value) {
+                return Err(_error(HttpMockErrorKind.InvalidResponse, "http.mock.header", "mock response header is not valid"));
+            }
+            index += 1;
+        }
+        return Ok(null);
+    }
+
+/// Build a synthetic HTTP/1.1 request. Returned bytes are owned by the value.
+    export fn mockRequest(method: &string, target: &string, headers: HttpHeader[], body: u8[]): Result<HttpRequest, HttpMockError> {
+        const request = new HttpRequest {
+            method: method, target: target, version: "HTTP/1.1", headers: clone(headers), body: clone(body), keepAlive: false
+        };
+        _validRequest(&request)?;
+        return Ok(request);
+    }
+
+/// Build a request with a UTF-8 text body and no headers.
+    export fn mockRequestText(method: &string, target: &string, body: &string): Result<HttpRequest, HttpMockError> {
+        const encoded = match utf8(body) {
+            Ok(value) => value, Err(_) => {
+                return Err(_error(HttpMockErrorKind.InvalidRequest, "http.mock.body.utf8", "mock request body is not valid UTF-8"));
+            }
+        };
+        return mockRequest(method, target, [], encoded);
+    }
+
+/// Build a synthetic response.
+    export fn mockResponse(status: int, headers: HttpResponseHeader[], body: u8[]): Result<HttpResponse, HttpMockError> {
+        const response = new HttpResponse {
+            status: status, body: clone(body), headers: clone(headers)
+        };
+        _validResponse(&response)?;
+        return Ok(response);
+    }
+
+/// Build a text/plain UTF-8 response.
+    export fn mockTextResponse(status: int, text: &string): Result<HttpResponse, HttpMockError> {
+        const encoded = match utf8(text) {
+            Ok(value) => value, Err(_) => {
+                return Err(_error(HttpMockErrorKind.InvalidResponse, "http.mock.body.utf8", "mock response body is not valid UTF-8"));
+            }
+        };
+        return mockResponse(status, [new HttpResponseHeader {
+            name: "Content-Type", value: "text/plain; charset=utf-8"
+        }], encoded);
+    }
+
+/// A handler seam shared by `std/web/routing` and application adapters.
+    export type MockHandler = fn(&HttpRequest): Result<HttpResponse, string>;
+
+/// Invoke a handler without a socket and validate its synthetic response.
+    export fn invokeMock(handler: MockHandler, request: &HttpRequest): Result<HttpResponse, HttpMockError> {
+        _validRequest(request)?;
+        const response = match handler(request) {
+            Ok(value) => value, Err(message) => {
+                return Err(_error(HttpMockErrorKind.HandlerFailed, "http.mock.handler", "mock handler failed: " + message));
+            }
+        };
+        _validResponse(&response)?;
+        return Ok(response);
+    }
+
+/// Dispatch an application through its library-only `App.dispatch` path.
+    export fn dispatchMockApp(app: &App, request: &HttpRequest): Result<HttpResponse, HttpMockError> {
+        _validRequest(request)?;
+        const response = app.dispatch(request);
+        _validResponse(&response)?;
+        return Ok(response);
+    }
+
+/// Dispatch a router through its library-only request handler.
+    export fn dispatchMockRouter(router: &Router, request: &HttpRequest): Result<HttpResponse, HttpMockError> {
+        const handler = router.handler();
+        return invokeMock(handler, request);
+    }
+
+/// One recorded request/response pair.
+    export struct MockExchange {
+        request: HttpRequest;
+        response: HttpResponse;
+    }
+    struct _RecorderState {
+        exchanges: MockExchange[];
+        cursor: int;
+        max: int;
+    }
+
+/// Bounded in-process record/replay store. Copies share the cursor and
+/// transcript; create a new recorder with `httpRecorder` for isolation.
+    export struct HttpRecorder {
+        private _state: Shared<_RecorderState>;
+    }
+
+/// Create a recorder with a bounded exchange capacity.
+    export fn httpRecorder(maxExchanges: int): Result<HttpRecorder, HttpMockError> {
+        if maxExchanges < 1 || maxExchanges > HTTP_MOCK_HARD_MAX_EXCHANGES {
+            return Err(_error(HttpMockErrorKind.LimitExceeded, "http.mock.recorder.limit", "mock recorder capacity must be within 1..1024 exchanges"));
+        }
+        return Ok(new HttpRecorder {
+            _state: share(new _RecorderState {
+                exchanges: [], cursor: 0, max: maxExchanges
+            })
+        });
+    }
+
+/// The configured exchange capacity.
+    export fn HttpRecorder.capacity(self: &Self): int => read(self._state, state => state.max);
+
+/// The number of recorded exchanges.
+    export fn HttpRecorder.count(self: &Self): int => read(self._state, state => state.exchanges.length);
+
+/// Exchanges that have not been replayed yet.
+    export fn HttpRecorder.remaining(self: &Self): int => read(self._state, state => state.exchanges.length - state.cursor);
+
+/// Record one bounded exchange. Recording appends after the replay cursor, so
+/// recording after replay is legal but starts a new suffix.
+    export fn HttpRecorder.record(self: &Self, request: &HttpRequest, response: &HttpResponse): Result<null, HttpMockError> {
+        _validRequest(request)?;
+        _validResponse(response)?;
+        const added = write(self._state, state => {
+            if state.exchanges.length >= state.max {
+                return false;
+            }
+            state.exchanges.push(new MockExchange {
+                request: clone(request), response: clone(response)
+            }); return true;
+        });
+        if !added {
+            return Err(_error(HttpMockErrorKind.LimitExceeded, "http.mock.recorder.full", "mock recorder reached its exchange limit"));
+        }
+        return Ok(null);
+    }
+    fn _sameBytes(left: &u8[], right: &u8[]): bool {
+        if left.length != right.length {
+            return false;
+        }
+        let index = 0;
+        while index < left.length {
+            if left[index] != right[index] {
+                return false;
+            }
+            index += 1;
+        }
+        return true;
+    }
+
+/// Replay the next recorded exchange in order. Method, target and exact request
+/// body must match. A mismatch does not advance the cursor.
+    export fn HttpRecorder.replay(self: &Self, request: &HttpRequest): Result<HttpResponse, HttpMockError> {
+        _validRequest(request)?;
+        const outcome = write(self._state, state => {
+            if state.cursor >= state.exchanges.length {
+                return 2;
+            }
+            const exchange = &state.exchanges[state.cursor]; if exchange.request.method != request.method || exchange.request.target != request.target || !_sameBytes(&exchange.request.body, &request.body) {
+                return 1;
+            }
+            state.cursor += 1; return 0;
+        });
+        if outcome == 2 {
+            return Err(_error(HttpMockErrorKind.Exhausted, "http.mock.replay.exhausted", "mock recorder has no exchange left to replay"));
+        }
+        if outcome == 1 {
+            return Err(_error(HttpMockErrorKind.NoMatch, "http.mock.replay.match", "mock recorder has no matching exchange at the current position"));
+        }
+        const response = read(self._state, state => clone(state.exchanges[state.cursor - 1].response));
+        return Ok(response);
+    }
+
+/// Reset the replay cursor to the first exchange.
+    export fn HttpRecorder.reset(self: &Self) {
+        write(self._state, state => {
+            state.cursor = 0;
+        });
+    }
+
+/// A rendered summary used by test diagnostics; no bodies or header values.
+    export fn HttpRecorder.summary(self: &Self): string => read(self._state, state => "exchanges=" + toString(state.exchanges.length) + " replayed=" + toString(state.cursor) + " capacity=" + toString(state.max));
+    @cfg(os == "macos" || os == "linux" || os == "windows") {
+        import {
+            CurlError, CurlErrorKind, CurlRequest, CurlResponse
+        }
+        from "std/net/libcurl";
+
+    /// One recorded libcurl request/response pair. No native handle is held.
+        export struct CurlMockExchange {
+            request: CurlRequest;
+            response: CurlResponse;
+        }
+        struct _CurlMockState {
+            exchanges: CurlMockExchange[];
+            cursor: int;
+            max: int;
+        }
+
+    /// Bounded transport seam for code written against an injected libcurl
+    /// transport. It never loads or calls the libcurl provider.
+        export struct CurlMock {
+            private _state: Shared<_CurlMockState>;
+        }
+
+    /// Create a bounded curl mock.
+        export fn curlMock(maxExchanges: int): Result<CurlMock, HttpMockError> {
+            if maxExchanges < 1 || maxExchanges > HTTP_MOCK_HARD_MAX_EXCHANGES {
+                return Err(_error(HttpMockErrorKind.LimitExceeded, "http.mock.curl.limit", "curl mock capacity must be within 1..1024 exchanges"));
+            }
+            return Ok(new CurlMock {
+                _state: share(new _CurlMockState {
+                    exchanges: [], cursor: 0, max: maxExchanges
+                })
+            });
+        }
+
+    /// A synthetic successful response with no headers.
+        export fn curlMockResponse(status: int, body: &string): Result<CurlResponse, HttpMockError> {
+            const encoded = match utf8(body) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_error(HttpMockErrorKind.InvalidResponse, "http.mock.curl.body.utf8", "curl mock body is not valid UTF-8"));
+                }
+            };
+            if status < 100 || status > 599 {
+                return Err(_error(HttpMockErrorKind.InvalidResponse, "http.mock.curl.status", "curl mock status must be within 100..599"));
+            }
+            if encoded.length > HTTP_MOCK_MAX_BODY_BYTES {
+                return Err(_error(HttpMockErrorKind.LimitExceeded, "http.mock.curl.body", "curl mock body exceeds the 1048576-byte limit"));
+            }
+            const downloaded = u64(encoded.length);
+            return Ok(new CurlResponse {
+                status: status, headers: [], body: encoded, effectiveUrl: "mock://local", redirectCount: 0, downloadedBytes: downloaded, uploadedBytes: u64(0)
+            });
+        }
+
+    /// The configured exchange capacity.
+        export fn CurlMock.capacity(self: &Self): int => read(self._state, state => state.max);
+
+    /// Exchanges that have not been replayed yet.
+        export fn CurlMock.remaining(self: &Self): int => read(self._state, state => state.exchanges.length - state.cursor);
+
+    /// Record one bounded request/response pair.
+        export fn CurlMock.record(self: &Self, request: &CurlRequest, response: &CurlResponse): Result<null, HttpMockError> {
+            if request.url.length == 0 || request.url.length > 16384 || request.body.length > HTTP_MOCK_MAX_BODY_BYTES {
+                return Err(_error(HttpMockErrorKind.InvalidRequest, "http.mock.curl.request", "curl mock request is outside its bounds"));
+            }
+            if response.body.length > HTTP_MOCK_MAX_BODY_BYTES {
+                return Err(_error(HttpMockErrorKind.LimitExceeded, "http.mock.curl.body", "curl mock response body exceeds the 1048576-byte limit"));
+            }
+            const added = write(self._state, state => {
+                if state.exchanges.length >= state.max {
+                    return false;
+                }
+                state.exchanges.push(new CurlMockExchange {
+                    request: clone(request), response: clone(response)
+                }); return true;
+            });
+            if !added {
+                return Err(_error(HttpMockErrorKind.LimitExceeded, "http.mock.curl.full", "curl mock reached its exchange limit"));
+            }
+            return Ok(null);
+        }
+
+    /// Replay the next exchange in order. Method, URL and exact request body
+    /// must match.
+        export fn CurlMock.replay(self: &Self, request: &CurlRequest): Result<CurlResponse, CurlError> {
+            const outcome = write(self._state, state => {
+                if state.cursor >= state.exchanges.length {
+                    return 2;
+                }
+                const exchange = &state.exchanges[state.cursor]; if exchange.request.method != request.method || exchange.request.url != request.url || !_sameBytes(&exchange.request.body, &request.body) {
+                    return 1;
+                }
+                state.cursor += 1; return 0;
+            });
+            if outcome == 2 {
+                return Err(new CurlError {
+                    kind: CurlErrorKind.ProtocolFailure, rule: "http.mock.curl.exhausted", message: "curl mock has no exchange left to replay"
+                });
+            }
+            if outcome == 1 {
+                return Err(new CurlError {
+                    kind: CurlErrorKind.NetworkFailure, rule: "http.mock.curl.match", message: "curl mock has no matching exchange at the current position"
+                });
+            }
+            return Ok(read(self._state, state => clone(state.exchanges[state.cursor - 1].response)));
+        }
+
+    /// A transport function bound to this recorder. Application code can accept
+    /// this function instead of constructing a native `CurlClient`.
+        export fn CurlMock.handler(self: &Self): fn(&CurlRequest): Result<CurlResponse, CurlError> {
+            const recorder = clone(self);
+            return(request: &CurlRequest): Result<CurlResponse, CurlError> => recorder.replay(request);
+        }
+
+    /// Reset the replay cursor to the first exchange.
+        export fn CurlMock.reset(self: &Self) {
+            write(self._state, state => {
+                state.cursor = 0;
+            });
+        }
+    }
+}

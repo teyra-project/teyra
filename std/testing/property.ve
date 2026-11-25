@@ -1,0 +1,595 @@
+// Deterministic property-based testing for ordinary `test "…" { … }` blocks.
+//
+// A generator owns its generate and shrink functions; a runner owns one
+// splitmix64 state per iteration derived from the caller seed. Nothing is
+// global: the seed is explicit, each iteration is reproducible on its own, and
+// a failure reports the seed, iteration and minimal counterexample. Shrinking
+// is greedy in generator order and bounded by both a step count and a candidate
+// evaluation count.
+//
+// `expectProperty` reports through std/testing, so a failed property ends the
+// current test with a normal failure record. `checkProperty` returns a value
+// for callers that need to inspect or replay the outcome themselves.
+import {
+    share, write, clone
+}
+from "std/memory";
+import {
+    TextBuilder, slice, toString
+}
+from "std/text";
+import {
+    countCheck, fail
+}
+from "std/testing";
+
+/// Default number of generated values.
+export const PROPERTY_DEFAULT_ITERATIONS: int = 100;
+/// Hard iteration ceiling for one property run.
+export const PROPERTY_MAX_ITERATIONS: int = 100000;
+/// Default greedy shrink steps after the first failure.
+export const PROPERTY_DEFAULT_MAX_SHRINK_STEPS: int = 64;
+/// Hard shrink-step ceiling.
+export const PROPERTY_MAX_SHRINK_STEPS: int = 4096;
+/// Default generated/shrink candidate evaluations.
+export const PROPERTY_DEFAULT_MAX_SHRINK_CANDIDATES: int = 4096;
+/// Hard candidate-evaluation ceiling.
+export const PROPERTY_MAX_SHRINK_CANDIDATES: int = 65536;
+/// Default maximum string length in UTF-16 units.
+export const PROPERTY_DEFAULT_STRING_LENGTH: int = 32;
+/// Default maximum array, byte and record length.
+export const PROPERTY_DEFAULT_COLLECTION_LENGTH: int = 32;
+/// Hard collection length ceiling for the built-in generators.
+export const PROPERTY_MAX_COLLECTION_LENGTH: int = 256;
+
+/// Explicit property-run configuration. The default seed is fixed, so a test
+/// that does not pass a seed is still reproducible.
+export struct PropertyConfig {
+    seed: u64 = u64(1);
+    iterations: int = PROPERTY_DEFAULT_ITERATIONS;
+    maxShrinkSteps: int = PROPERTY_DEFAULT_MAX_SHRINK_STEPS;
+    maxShrinkCandidates: int = PROPERTY_DEFAULT_MAX_SHRINK_CANDIDATES;
+}
+
+/// Validate a configuration without allocating or running anything.
+export fn validatePropertyConfig(config: &PropertyConfig): Result<null, string> {
+    if config.iterations < 1 || config.iterations > PROPERTY_MAX_ITERATIONS {
+        return Err("property iterations must be within 1..100000");
+    }
+    if config.maxShrinkSteps < 0 || config.maxShrinkSteps > PROPERTY_MAX_SHRINK_STEPS {
+        return Err("property shrink steps must be within 0..4096");
+    }
+    if config.maxShrinkCandidates < 0 || config.maxShrinkCandidates > PROPERTY_MAX_SHRINK_CANDIDATES {
+        return Err("property shrink candidates must be within 0..65536");
+    }
+    return Ok(null);
+}
+fn _addU64(left: u64, right: u64): u64 => u64((u128(left) + u128(right)) & u128(0xFFFFFFFFFFFFFFFF));
+fn _mulU64(left: u64, right: u64): u64 => u64((u128(left) * u128(right)) & u128(0xFFFFFFFFFFFFFFFF));
+
+/// One splitmix64 step. The finalizer is the public splitmix64 mix.
+fn _mix(value: u64): u64 {
+    let z = value;
+    z = _mulU64(z ^ (z >> u64(30)), u64(0xBF58476D1CE4E5B9));
+    z = _mulU64(z ^ (z >> u64(27)), u64(0x94D049BB133111EB));
+    return z ^ (z >> u64(31));
+}
+
+/// A stable per-iteration seed. It depends only on the caller seed and the
+/// nonnegative iteration index, never on earlier iterations or run order.
+export fn deriveSeed(seed: u64, index: int): u64 {
+    if index < 0 {
+        return _mix(seed);
+    }
+    return _mix(_addU64(seed, _mulU64(u64(index), u64(0x9E3779B97F4A7C15))));
+}
+
+/// A mutable pseudo-random stream with value-shared state. Copies of one
+/// value advance the same stream; create a new stream with `Rng.seeded` for an
+/// independent sequence. It is a test generator, not a cryptographic RNG.
+export struct Rng {
+    private _state: Shared<u64>;
+}
+
+/// Start a deterministic stream at `seed`.
+export fn Rng.seeded(seed: u64): Rng => new Rng {
+    _state: share(seed)
+};
+
+/// The next splitmix64 output.
+export fn Rng.nextU64(self: &Self): u64 => write(self._state, state => {
+    state = _addU64(state, u64(0x9E3779B97F4A7C15)); return _mix(state);
+});
+
+/// A uniformly selected bit.
+export fn Rng.nextBool(self: &Self): bool => (self.nextU64() & u64(1)) != u64(0);
+
+/// A value in the closed range. `max < min` returns `min`; the implementation
+/// uses 128-bit arithmetic because the full int range has 2^64 values.
+export fn Rng.nextInt(self: &Self, min: int, max: int): int {
+    if max <= min {
+        return min;
+    }
+    const span = u128(i128(max) - i128(min) + i128(1));
+    const offset = u128(self.nextU64()) % span;
+    return int(i128(min) + i128(offset));
+}
+
+/// A finite float in [0, 1) with 53 random bits.
+export fn Rng.nextFloat(self: &Self): float => float(self.nextU64() >> u64(11)) / 9007199254740992.0;
+
+/// A finite float in the closed range. `max <= min` returns `min`.
+export fn Rng.nextFloatIn(self: &Self, min: float, max: float): float {
+    if max <= min {
+        return min;
+    }
+    return min + self.nextFloat() * (max - min);
+}
+
+/// True with probability `percent` (0..100, clamped).
+export fn Rng.chance(self: &Self, percent: int): bool {
+    let bound = percent;
+    if bound <= 0 {
+        return false;
+    }
+    if bound >= 100 {
+        return true;
+    }
+    return int(self.nextU64() % u64(100)) < bound;
+}
+
+/// A generator pair. Shrinking returns candidates in deterministic order and
+/// must be finite; the runner additionally caps every result.
+export struct Gen<T> {
+    private _generate: fn(&Rng): T;
+    private _shrink: fn(&T): T[];
+}
+
+/// Build a generator from explicit generate and shrink functions.
+export fn generator<T>(generate: fn(&Rng): T, shrink: fn(&T): T[]): Gen<T> => new Gen<T> {
+    _generate: generate, _shrink: shrink
+};
+
+/// Draw one value from this generator.
+export fn Gen<T>.generate(self: &Self, rng: &Rng): T => self._generate(rng);
+
+/// Read the bounded shrink candidates for `value`.
+export fn Gen<T>.shrink(self: &Self, value: &T): T[] {
+    const candidates = self._shrink(value);
+    if candidates.length <= PROPERTY_MAX_SHRINK_CANDIDATES {
+        return candidates;
+    }
+    return candidates.slice(0, PROPERTY_MAX_SHRINK_CANDIDATES);
+}
+fn _clampInt(value: int, min: int, max: int): int {
+    if value < min {
+        return min;
+    }
+    if value > max {
+        return max;
+    }
+    return value;
+}
+fn _containsInt(values: &int[], wanted: int): bool {
+    let index = 0;
+    while index < values.length {
+        if values[index] == wanted {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _shrinkInt(value: int, min: int, max: int): int[] {
+    let result: int[] = [];
+    if value == 0 {
+        return result;
+    }
+    let zero = 0;
+    if zero < min {
+        zero = min;
+    }
+    if zero > max {
+        zero = max;
+    }
+    if zero != value {
+        result.push(zero);
+    }
+    const half = _clampInt(value / 2, min, max);
+    if half != value && !_containsInt(&result, half) {
+        result.push(half);
+    }
+    let stepValue = value - 1;
+    if value < 0 {
+        stepValue = value + 1;
+    }
+    const step = _clampInt(stepValue, min, max);
+    if step != value && !_containsInt(&result, step) {
+        result.push(step);
+    }
+    return result;
+}
+fn _clampFloat(value: float, min: float, max: float): float {
+    if value < min {
+        return min;
+    }
+    if value > max {
+        return max;
+    }
+    return value;
+}
+fn _floatShrink(value: float, min: float, max: float): float[] {
+    let result: float[] = [];
+    if value == 0.0 {
+        return result;
+    }
+    const zero = _clampFloat(0.0, min, max);
+    if zero != value {
+        result.push(zero);
+    }
+    const half = _clampFloat(value / 2.0, min, max);
+    if half != value && half != zero {
+        result.push(half);
+    }
+    const integral = _clampFloat(float(int(value)), min, max);
+    if integral != value && integral != zero && integral != half {
+        result.push(integral);
+    }
+    return result;
+}
+fn _stringShrink(value: &string): string[] {
+    let result: string[] = [];
+    if value.length == 0 {
+        return result;
+    }
+    result.push("");
+    const half = value.length / 2;
+    if half > 0 {
+        result.push(slice(value, 0, half));
+    }
+    if half < value.length {
+        result.push(slice(value, half, value.length));
+    }
+    if value.length > 1 {
+        result.push(slice(value, 1, value.length));
+        result.push(slice(value, 0, value.length - 1));
+    }
+    return result;
+}
+fn _bytesShrink(value: &u8[]): u8[][] {
+    let result: u8[][] = [];
+    if value.length == 0 {
+        return result;
+    }
+    result.push([]);
+    const half = value.length / 2;
+    if half > 0 {
+        result.push(value.slice(0, half));
+    }
+    if half < value.length {
+        result.push(value.slice(half, value.length));
+    }
+    if value.length > 1 {
+        result.push(value.slice(1, value.length));
+        result.push(value.slice(0, value.length - 1));
+    }
+    return result;
+}
+fn _arrayShrink<T>(values: &T[], element: &Gen<T>): T[][] {
+    let result: T[][] = [];
+    if values.length == 0 {
+        return result;
+    }
+    result.push([]);
+    const half = values.length / 2;
+    if half > 0 {
+        result.push(values.slice(0, half));
+    }
+    if half < values.length {
+        result.push(values.slice(half, values.length));
+    }
+    if values.length > 1 {
+        result.push(values.slice(1, values.length));
+        result.push(values.slice(0, values.length - 1));
+    }
+    const elementBudget = PROPERTY_MAX_SHRINK_CANDIDATES;
+    let index = 0;
+    while index < values.length && index < 8 && result.length < elementBudget {
+        const smaller = element.shrink(&values[index]);
+        let candidate = 0;
+        while candidate < smaller.length && candidate < 4 && result.length < elementBudget {
+            let copy = values.slice(0, values.length);
+            copy[index] = clone(&smaller[candidate]);
+            result.push(copy);
+            candidate += 1;
+        }
+        index += 1;
+    }
+    return result;
+}
+fn _validIntRange(min: int, max: int): Result<null, string> {
+    if min > max {
+        return Err("int generator minimum exceeds maximum");
+    }
+    return Ok(null);
+}
+
+/// A generator for the closed int range. The full 64-bit range is accepted;
+/// shrink candidates are always clamped into it.
+export fn intGen(min: int, max: int): Result<Gen<int>, string> {
+    _validIntRange(min, max)?;
+    return Ok(generator<int>(rng => rng.nextInt(min, max), value => _shrinkInt(value, min, max)));
+}
+
+/// A generator for the closed float range. NaN and infinite bounds are
+/// rejected so generated values always format and compare deterministically.
+export fn floatGen(min: float, max: float): Result<Gen<float>, string> {
+    if !(min == min) || !(max == max) {
+        return Err("float generator bounds must not be NaN");
+    }
+    if min > max {
+        return Err("float generator minimum exceeds maximum");
+    }
+    if min < - 1.0e308 || min > 1.0e308 || max < - 1.0e308 || max > 1.0e308 {
+        return Err("float generator bounds must be finite");
+    }
+    return Ok(generator<float>(rng => rng.nextFloatIn(min, max), value => _floatShrink(value, min, max)));
+}
+
+/// A boolean generator. `false` is the only shrink target of `true`.
+export fn boolGen(): Gen<bool> => generator<bool>(rng => rng.nextBool(), value => {
+    if value {
+        return[false];
+    }
+    return[];
+});
+fn _validAlphabet(alphabet: &string): Result<null, string> {
+    if alphabet.length == 0 || alphabet.length > PROPERTY_MAX_COLLECTION_LENGTH {
+        return Err("string alphabet must contain 1..256 UTF-16 units");
+    }
+    let index = 0;
+    while index < alphabet.length {
+        const unit = alphabet.codeUnitAt(index)?;
+        if unit >= 0xD800 && unit <= 0xDFFF {
+            return Err("string alphabet must not contain surrogate code units");
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+/// A string generator over the supplied alphabet. Lengths are UTF-16 units.
+export fn stringGenWithAlphabet(maxLength: int, alphabet: &string): Result<Gen<string>, string> {
+    if maxLength < 0 || maxLength > PROPERTY_MAX_COLLECTION_LENGTH {
+        return Err("string generator length must be within 0..256");
+    }
+    _validAlphabet(alphabet)?;
+    const units = alphabet.codeUnits();
+    return Ok(generator<string>(rng => {
+        const length = rng.nextInt(0, maxLength); let output = TextBuilder.make(); output.reserve(length); let index = 0; while index < length {
+            output.appendUnit(u16(units[rng.nextInt(0, units.length - 1)])); index += 1;
+        }
+        return output.finish();
+    }, value => _stringShrink(value)));
+}
+
+/// The default string alphabet: printable ASCII letters, digits, space, `_` and `-`.
+export fn defaultStringAlphabet(): string => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-";
+
+/// A string generator with the default alphabet.
+export fn stringGen(maxLength: int): Result<Gen<string>, string> => stringGenWithAlphabet(maxLength, defaultStringAlphabet());
+
+/// A byte-array generator.
+export fn bytesGen(maxLength: int): Result<Gen<u8[]>, string> {
+    if maxLength < 0 || maxLength > PROPERTY_MAX_COLLECTION_LENGTH {
+        return Err("byte generator length must be within 0..256");
+    }
+    return Ok(generator<u8[]>(rng => {
+        const length = rng.nextInt(0, maxLength); let output: u8[] = []; output.reserve(length); let index = 0; while index < length {
+            output.push(u8(rng.nextInt(0, 255))); index += 1;
+        }
+        return output;
+    }, value => _bytesShrink(value)));
+}
+
+/// An array generator with a bounded length and element-wise shrinking.
+export fn arrayGen<T>(element: &Gen<T>, maxLength: int): Result<Gen<T[]>, string> {
+    if maxLength < 0 || maxLength > PROPERTY_MAX_COLLECTION_LENGTH {
+        return Err("array generator length must be within 0..256");
+    }
+    return Ok(generator<T[]>(rng => {
+        const length = rng.nextInt(0, maxLength); let output: T[] = []; output.reserve(length); let index = 0; while index < length {
+            output.push(element.generate(rng)); index += 1;
+        }
+        return output;
+    }, value => _arrayShrink<T>(value, element)));
+}
+fn _optionalShrink<T>(value: & (T | null), inner: &Gen<T>): (T | null)[] {
+    match value {
+        found: T => {
+            let result: (T | null)[] = [null];
+            const smaller = inner.shrink(&found);
+            let index = 0;
+            while index < smaller.length {
+                result.push(clone(&smaller[index]));
+                index += 1;
+            }
+            return result;
+        }, null => {
+            return[];
+        }
+    }
+}
+
+/// An optional generator. `nonePercent` is the chance of `null`.
+export fn optionalGen<T>(inner: &Gen<T>, nonePercent: int): Result<Gen<T | null>, string> {
+    if nonePercent < 0 || nonePercent > 100 {
+        return Err("optional generator null percentage must be within 0..100");
+    }
+    return Ok(generator<T | null>(rng => {
+        if rng.chance(nonePercent) {
+            return null;
+        }
+        return inner.generate(rng);
+    }, value => _optionalShrink<T>(value, inner)));
+}
+
+/// Two named fields extracted from a record for shrinking.
+export struct Record2<A, B> {
+    first: A;
+    second: B;
+}
+
+/// Three named fields extracted from a record for shrinking.
+export struct Record3<A, B, C> {
+    first: A;
+    second: B;
+    third: C;
+}
+
+/// A generator for a simple two-field record. `fields` copies fields out of a
+/// value and `make` rebuilds it, so each field shrinks independently.
+export fn record2<A, B, R>(first: &Gen<A>, second: &Gen<B>, make: fn(A, B): R, fields: fn(&R): Record2<A, B>): Gen<R> {
+    return generator<R>(rng => {
+        const a = first.generate(rng); const b = second.generate(rng); return make(a, b);
+    }, value => {
+        const parts = fields(value); let result: R[] = []; const firstSmaller = first.shrink(&parts.first); let index = 0; while index < firstSmaller.length {
+            result.push(make(clone(&firstSmaller[index]), clone(&parts.second))); index += 1;
+        }
+        const secondSmaller = second.shrink(&parts.second); index = 0; while index < secondSmaller.length {
+            result.push(make(clone(&parts.first), clone(&secondSmaller[index]))); index += 1;
+        }
+        return result;
+    });
+}
+
+/// A generator for a simple three-field record.
+export fn record3<A, B, C, R>(first: &Gen<A>, second: &Gen<B>, third: &Gen<C>, make: fn(A, B, C): R, fields: fn(&R): Record3<A, B, C>): Gen<R> {
+    return generator<R>(rng => {
+        const a = first.generate(rng); const b = second.generate(rng); const c = third.generate(rng); return make(a, b, c);
+    }, value => {
+        const parts = fields(value); let result: R[] = []; const firstSmaller = first.shrink(&parts.first); let index = 0; while index < firstSmaller.length {
+            result.push(make(clone(&firstSmaller[index]), clone(&parts.second), clone(&parts.third))); index += 1;
+        }
+        const secondSmaller = second.shrink(&parts.second); index = 0; while index < secondSmaller.length {
+            result.push(make(clone(&parts.first), clone(&secondSmaller[index]), clone(&parts.third))); index += 1;
+        }
+        const thirdSmaller = third.shrink(&parts.third); index = 0; while index < thirdSmaller.length {
+            result.push(make(clone(&parts.first), clone(&parts.second), clone(&thirdSmaller[index]))); index += 1;
+        }
+        return result;
+    });
+}
+
+/// A property: a predicate plus a deterministic renderer for the failure text.
+export struct Property<T> {
+    private _holds: fn(&T): bool;
+    private _show: fn(&T): string;
+}
+
+/// Build a property. `show` must not print secrets or absolute paths.
+export fn property<T>(holds: fn(&T): bool, show: fn(&T): string): Property<T> => new Property<T> {
+    _holds: holds, _show: show
+};
+
+/// Call the predicate directly.
+export fn Property<T>.holds(self: &Self, value: &T): bool => self._holds(value);
+
+/// Render a value for the failure report.
+export fn Property<T>.show(self: &Self, value: &T): string => self._show(value);
+
+/// A successful property run.
+export struct PropertySuccess {
+    seed: u64;
+    iterations: int;
+}
+
+/// A failing property run after bounded shrinking.
+export struct PropertyFailure<T> {
+    seed: u64;
+    iteration: int;
+    shrinkSteps: int;
+    shrinkCandidates: int;
+    counterexample: T;
+}
+
+/// Render the stable failure record. It never contains a path or clock value.
+export fn PropertyFailure<T>.report(self: &Self, property: &Property<T>): string {
+    return "property failed: seed=" + toString(self.seed) + " iteration=" + toString(self.iteration) + " shrink_steps=" + toString(self.shrinkSteps) + " shrink_candidates=" + toString(self.shrinkCandidates) + " counterexample=" + property.show(&self.counterexample);
+}
+
+/// A property outcome, including an invalid configuration that is reported
+/// without inventing a counterexample.
+export enum PropertyOutcome<T> {
+    Passed(PropertySuccess), Failed(PropertyFailure<T>), InvalidConfig(string)
+}
+struct _ShrinkResult<T> {
+    value: T;
+    steps: int;
+    candidates: int;
+}
+fn _shrinkFailure<T>(config: &PropertyConfig, gen: &Gen<T>, property: &Property<T>, initial: T): _ShrinkResult<T> {
+    let current = initial;
+    let steps = 0;
+    let evaluated = 0;
+    let improved = true;
+    while improved && steps < config.maxShrinkSteps && evaluated < config.maxShrinkCandidates {
+        improved = false;
+        const candidates = gen.shrink(&current);
+        let index = 0;
+        while index < candidates.length && evaluated < config.maxShrinkCandidates {
+            evaluated += 1;
+            if !property.holds(&candidates[index]) {
+                current = clone(&candidates[index]);
+                steps += 1;
+                improved = true;
+                break;
+            }
+            index += 1;
+        }
+    }
+    return new _ShrinkResult<T> {
+        value: current, steps: steps, candidates: evaluated
+    };
+}
+
+/// Run a property. Each iteration uses `deriveSeed(config.seed, iteration)`, so
+/// changing the iteration count never changes values seen by earlier
+/// iterations. On failure the first counterexample is shrunk within the
+/// configured candidate and step budgets.
+export fn checkProperty<T>(config: &PropertyConfig, gen: &Gen<T>, property: &Property<T>): PropertyOutcome<T> {
+    match validatePropertyConfig(config) {
+        Ok(_) => {}, Err(message) => {
+            return PropertyOutcome.InvalidConfig(message);
+        }
+    }
+    let iteration = 0;
+    while iteration < config.iterations {
+        const rng = Rng.seeded(deriveSeed(config.seed, iteration));
+        const value = gen.generate(&rng);
+        if !property.holds(&value) {
+            const shrunk = _shrinkFailure<T>(config, gen, property, value);
+            const counterexample = clone(&shrunk.value);
+            return PropertyOutcome.Failed(new PropertyFailure<T> {
+                seed: config.seed, iteration: iteration, shrinkSteps: shrunk.steps, shrinkCandidates: shrunk.candidates, counterexample: counterexample
+            });
+        }
+        iteration += 1;
+    }
+    return PropertyOutcome.Passed(new PropertySuccess {
+        seed: config.seed, iterations: config.iterations
+    });
+}
+
+/// Run a property and report failures through the current `veyra test` block.
+/// A successful run counts as one check.
+export fn expectProperty<T>(config: &PropertyConfig, gen: &Gen<T>, property: &Property<T>) {
+    countCheck();
+    match checkProperty<T>(config, gen, property) {
+        PropertyOutcome.Passed(_) => {}, PropertyOutcome.Failed(failure) => {
+            fail(failure.report(property));
+        }, PropertyOutcome.InvalidConfig(message) => {
+            fail("property configuration is invalid: " + message);
+        }
+    }
+}

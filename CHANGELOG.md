@@ -70,6 +70,14 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 - `std/app_playground`: development-only, loopback-first same-origin request
   console with token/CSRF checks, route allowlist and body/timeout/rate limits.
 
+### GraphQL
+
+- `std/graphql/limits`: depth, complexity, alias, directive and work budgets;
+  persisted queries with SHA-256 keys; error masking; subscription guard;
+  bounded HTTP batch execution.
+- `std/graphql/playground`: dev-only, loopback-first, token/CSRF-checked,
+  self-contained GraphiQL-style page (12.9 KiB) with introspection.
+
 ### GPU
 
 - One portable `std/gpu` API now selects real native providers: Metal, Vulkan

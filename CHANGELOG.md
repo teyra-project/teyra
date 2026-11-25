@@ -12,9 +12,19 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
   identity (SHA-256 of the running executable), so rebuilding the compiler
   invalidates stale receipts even without a version bump. Warm
   `check compiler/main.ve` fell from ~289 s to 2.94 s.
+- Parsed-module header index beside the receipt cache: warm
+  `check compiler/main.ve --cache` is 0.18-0.20 s versus 2.94 s receipt-only,
+  with 499/499 module headers reused, no lexing or parsing, and no cold
+  regression (252.8 s versus 272.4 s). Opt-in, bounded, project-relative and
+  fail-closed.
 - `veyra check a.ve b.ve ... --jobs N`: independent entry files are checked in
   isolated compiler processes with ordered output; a 60-file corpus went from
   641.7 s at one worker to 87.0 s at 16 (7.37x), with byte-identical output.
+- `veyra build --dev [--split-ir N]`: opt-in development profile (`-O2`, no
+  debug metadata, 16-way IR split compiled concurrently). Cold compiler build
+  fell from 611.5 s to 450.1 s; the default release path keeps `-O3 -g` and a
+  single module. Whole-program checking remains serial, so incremental edits
+  are still minutes, not seconds.
 - `tools/conformance_all.sh --jobs N` runs the seven conformance suites in
   isolated workers: 52.36 s sequential to 10.70 s at 7 effective workers
   (4.89x), receipts byte-identical. `veyra test --file-jobs N` is opt-in for

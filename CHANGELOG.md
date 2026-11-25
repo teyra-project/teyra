@@ -68,6 +68,20 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 - Dynamic-array codegen and immutable aggregate caching: `vr_arr_at` call sites
   9966 → 139, xxHash64 94x (3.53 GB/s), SHA-512 14.6x, CRC32 1.16x.
 
+### Backend middleware and transport
+
+- `std/web/cors`, `std/web/rate_limit`, `std/web/compression`,
+  `std/web/cookies`, `std/web/negotiation`: bounded plugins for the backend app.
+- `std/net/webtransport`: WebTransport client with SHA-256 certificate pinning,
+  bidirectional streams and datagrams; live aioquic loopback. UDP port byte
+  order, QUIC DATAGRAM marshalling and HTTP/3 body headers were fixed.
+- Schema-first `App.*Json` routes, typed query/path parameters, resources and
+  an in-process typed client.
+- `std/console/progress`, `std/time/tz`, `std/time/format`,
+  `std/security/otp`, `std/security/secret`, `std/cache`,
+  `std/tasks/retry`, `std/resilience`, `std/hash/blake3`, `std/semver`,
+  `std/diff`, `std/i18n`, `std/html/sanitize`, `std/text/highlight`.
+
 ### Backend application framework
 
 - `std/app`: chainable application builder, groups, plugins, lifecycle hooks,

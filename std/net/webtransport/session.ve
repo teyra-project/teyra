@@ -12,10 +12,11 @@ import {monotonicNanos} from "std/time";
 import {toString} from "std/text";
 import {UdpAddress, UdpDatagram, UdpSocket} from "std/net/udp";
 import {
-    QuicConfig, QuicConnection, QuicError, QuicEvent, QuicPath, QuicState, connectQuic
+    QuicConfig, QuicConnection, QuicError, QuicEvent, QuicPath, QuicState,
+    QuicStreamDirection, connectQuic
 } from "std/net/quic";
 import {H3Client, H3Exchange, H3Event, H3Limits, newH3Client} from "std/net/http3";
-import {H3Error, H3Request, H3Url} from "std/net/http3/types";
+import {H3Error, H3Header, H3Request, H3Url} from "std/net/http3/types";
 import {
     WebTransportConfig, WebTransportError, WebTransportEvent, WebTransportStreamClosed,
     WebTransportStreamData, prepareWebTransportQuic, validateWebTransportAuthority,
@@ -25,6 +26,11 @@ import {
 const _WT_STREAM_PREFIX: u64 = u64(0x41);
 const _MAX_PUMP_DATAGRAMS: int = 4096;
 const _MAX_PUMP_ROUNDS: int = 65536;
+
+struct _Pending {
+    id: int;
+    prefix: u8[];
+}
 
 struct _State {
     socket: UdpSocket;
@@ -38,6 +44,7 @@ struct _State {
     events: WebTransportEvent[];
     eventBytes: int;
     streams: int[];
+    pending: _Pending[];
     closed: bool;
 }
 
@@ -272,7 +279,7 @@ fn _handshakeConnect(socket: &UdpSocket, remote: &UdpAddress, connection: &QuicC
             events += 1;
         }
         if ended {
-            if fin {
+            if fin && status >= 200 && status <= 299 {
                 return Err(WebTransportError.Protocol("server ended the WebTransport CONNECT stream"));
             }
             return Ok(status);
@@ -370,6 +377,42 @@ fn _removeStream(state: &mut _State, id: int) {
     }
 }
 
+fn _hasPending(pending: &_Pending[], id: int): bool {
+    let index = 0;
+    while index < pending.length {
+        if pending[index].id == id {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+
+fn _appendPending(state: &mut _State, id: int, bytes: &u8[]) {
+    let index = 0;
+    while index < state.pending.length {
+        if state.pending[index].id == id {
+            state.pending[index].prefix.pushAll(bytes);
+            return;
+        }
+        index += 1;
+    }
+}
+
+fn _removePending(state: &mut _State, id: int) -> u8[] {
+    let index = 0;
+    while index < state.pending.length {
+        if state.pending[index].id == id {
+            const value = clone(state.pending[index].prefix);
+            state.pending.splice(index, 1);
+            return value;
+        }
+        index += 1;
+    }
+    let empty: u8[] = [];
+    return empty;
+}
+
 fn _enqueue(owner: &Shared<_State>, event: &WebTransportEvent, bytes: int): Result<null, WebTransportError> {
     const accepted = write(owner, state => {
         if state.closed {
@@ -400,8 +443,152 @@ fn _enqueueClose(owner: &Shared<_State>, id: int, code: u64, reset: bool): Resul
     }), 0);
 }
 
+fn _applyEvent(owner: &Shared<_State>, io: &_Io, event: &QuicEvent) -> Result<null, WebTransportError> {
+    match &event {
+        QuicEvent.StreamOpened(info) => {
+            if info.id != io.sessionId && info.direction == QuicStreamDirection.Bidirectional {
+                const pending = read(owner, state => _hasPending(&state.pending, info.id));
+                if !pending {
+                    write(owner, state => {
+                        state.pending.push(new _Pending { id: info.id, prefix: [] });
+                    });
+                    const ignored = _enqueue(owner, WebTransportEvent.StreamOpened(info.id), 0);
+                }
+            }
+        },
+        QuicEvent.StreamData(data) => {
+            const known = read(owner, state => _hasStream(&state.streams, data.id));
+            if known {
+                _enqueueData(owner, data.id, &data.bytes, data.fin)?;
+                if data.fin {
+                    write(owner, state => _removeStream(state, data.id));
+                    _enqueueClose(owner, data.id, u64(0), false)?;
+                }
+            } else if data.id == io.sessionId {
+                if data.fin {
+                    const ignored = _enqueue(owner, WebTransportEvent.Closed, 0);
+                }
+            } else {
+                const pending = read(owner, state => _hasPending(&state.pending, data.id));
+                if pending {
+                    write(owner, state => { _appendPending(state, data.id, &data.bytes); });
+                    let prefix: u8[] = read(owner, state => {
+                        let index = 0;
+                        while index < state.pending.length {
+                            if state.pending[index].id == data.id {
+                                return clone(state.pending[index].prefix);
+                            }
+                            index += 1;
+                        }
+                        let empty: u8[] = [];
+                        return empty;
+                    });
+                    if prefix.length < 2 {
+                        // Wait for the second prefix varint.
+                    } else {
+                        const first = _varintAt(&prefix, 0);
+                        const second = match first {
+                            Ok(value) => _varintAt(&prefix, value.next),
+                            Err(reason) => Err(reason)
+                        };
+                        let parsed = false;
+                        let payloadAt = 0;
+                        match second {
+                            Ok(value) => {
+                                if value.value == u64(io.sessionId) {
+                                    parsed = true;
+                                    payloadAt = value.next;
+                                }
+                            },
+                            Err(_) => {}
+                        }
+                        if parsed {
+                            const buffer = write(owner, state => _removePending(state, data.id));
+                            write(owner, state => { state.streams.push(data.id); });
+                            let payload: u8[] = [];
+                            let index = payloadAt;
+                            while index < buffer.length {
+                                payload.push(buffer[index]);
+                                index += 1;
+                            }
+                            if payload.length > 0 {
+                                _enqueueData(owner, data.id, &payload, false)?;
+                            }
+                            if data.fin {
+                                write(owner, state => _removeStream(state, data.id));
+                                _enqueueClose(owner, data.id, u64(0), false)?;
+                            }
+                        } else {
+                            const firstValue = match _varintAt(&prefix, 0) {
+                                Ok(value) => value.value,
+                                Err(_) => u64(0)
+                            };
+                            if firstValue != _WT_STREAM_PREFIX || prefix.length > 16 {
+                                write(owner, state => { const value = _removePending(state, data.id); });
+                                const ignoredReset = io.connection.resetStreamId(data.id, u64(0));
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        QuicEvent.StreamClosed(closed) => {
+            const known = read(owner, state => _hasStream(&state.streams, closed.id));
+            if known {
+                write(owner, state => _removeStream(state, closed.id));
+                _enqueueClose(owner, closed.id, closed.appErrorCode, false)?;
+            } else if closed.id == io.sessionId {
+                if closed.appErrorCode == u64(0) {
+                    const ignored = _enqueue(owner, WebTransportEvent.Closed, 0);
+                } else {
+                    const ignored = _enqueue(owner, WebTransportEvent.ClosedWithCode(closed.appErrorCode), 0);
+                }
+            } else {
+                write(owner, state => { const value = _removePending(state, closed.id); });
+            }
+        },
+        QuicEvent.StreamReset(reset) => {
+            const known = read(owner, state => _hasStream(&state.streams, reset.id));
+            if known {
+                write(owner, state => _removeStream(state, reset.id));
+                _enqueueClose(owner, reset.id, reset.appErrorCode, true)?;
+            } else if reset.id == io.sessionId {
+                const ignored = _enqueue(owner, WebTransportEvent.ClosedWithCode(reset.appErrorCode), 0);
+            } else {
+                write(owner, state => { const value = _removePending(state, reset.id); });
+            }
+        },
+        QuicEvent.Datagram(bytes) => {
+            const prefix = match _varintAt(&bytes, 0) {
+                Ok(value) => value,
+                Err(reason) => { return Err(WebTransportError.Protocol(reason)); }
+            };
+            if prefix.value * u64(4) == u64(io.sessionId) {
+                let payload: u8[] = [];
+                let index = prefix.next;
+                while index < bytes.length {
+                    payload.push(bytes[index]);
+                    index += 1;
+                }
+                const length = payload.length;
+                _enqueue(owner, WebTransportEvent.Datagram(payload), length)?;
+            }
+        },
+        _ => {}
+    }
+    return Ok(null);
+}
+
 fn _drainEvents(owner: &Shared<_State>, io: &_Io): Result<int, WebTransportError> {
     let count = 0;
+    const h3 = read(owner, state => clone(state.h3));
+    const deferred = h3.takeDeferred();
+    let deferredIndex = 0;
+    while deferredIndex < deferred.length {
+        _applyEvent(owner, io, &deferred[deferredIndex])?;
+        deferredIndex += 1;
+        count += 1;
+    }
     let rounds = 0;
     while rounds < _MAX_PUMP_DATAGRAMS {
         const value = match io.connection.nextEvent() {
@@ -410,55 +597,7 @@ fn _drainEvents(owner: &Shared<_State>, io: &_Io): Result<int, WebTransportError
         };
         match value {
             event: QuicEvent => {
-                match &event {
-                    QuicEvent.StreamData(data) => {
-                        const known = read(owner, state => _hasStream(&state.streams, data.id));
-                        if known {
-                            _enqueueData(owner, data.id, &data.bytes, data.fin)?;
-                            if data.fin {
-                                write(owner, state => _removeStream(state, data.id));
-                                _enqueueClose(owner, data.id, u64(0), false)?;
-                            }
-                        } else if data.id == io.sessionId && data.fin {
-                            const ignored = _enqueue(owner, WebTransportEvent.Closed, 0);
-                        }
-                    },
-                    QuicEvent.StreamClosed(closed) => {
-                        const known = read(owner, state => _hasStream(&state.streams, closed.id));
-                        if known {
-                            write(owner, state => _removeStream(state, closed.id));
-                            _enqueueClose(owner, closed.id, closed.appErrorCode, false)?;
-                        } else if closed.id == io.sessionId {
-                            const ignored = _enqueue(owner, WebTransportEvent.Closed, 0);
-                        }
-                    },
-                    QuicEvent.StreamReset(reset) => {
-                        const known = read(owner, state => _hasStream(&state.streams, reset.id));
-                        if known {
-                            write(owner, state => _removeStream(state, reset.id));
-                            _enqueueClose(owner, reset.id, reset.appErrorCode, true)?;
-                        } else if reset.id == io.sessionId {
-                            const ignored = _enqueue(owner, WebTransportEvent.Closed, 0);
-                        }
-                    },
-                    QuicEvent.Datagram(bytes) => {
-                        const prefix = match _varintAt(&bytes, 0) {
-                            Ok(value) => value,
-                            Err(reason) => { return Err(WebTransportError.Protocol(reason)); }
-                        };
-                        if prefix.value * u64(4) == u64(io.sessionId) {
-                            let payload: u8[] = [];
-                            let index = prefix.next;
-                            while index < bytes.length {
-                                payload.push(bytes[index]);
-                                index += 1;
-                            }
-                            const length = payload.length;
-                            _enqueue(owner, WebTransportEvent.Datagram(payload), length)?;
-                        }
-                    },
-                    _ => {}
-                }
+                _applyEvent(owner, io, &event)?;
                 count += 1;
             },
             null => { break; }
@@ -618,10 +757,14 @@ export fn connectWebTransport(quicConfig: &QuicConfig, path: &QuicPath, config: 
             return Err(_mapH3(&error));
         }
     };
+    let headers: H3Header[] = [];
+    if config.origin != "" {
+        headers.push(new H3Header {name: "origin", value: clone(config.origin)});
+    }
     const request = new H3Request {
         method: "CONNECT",
         url: new H3Url {scheme: "https", authority: authority, path: config.path},
-        headers: [], body: [], protocol: "webtransport", holdOpen: true
+        headers: headers, body: [], protocol: "webtransport", holdOpen: true
     };
     const exchange = match h3.begin(&request, monotonicNanos()) {
         Ok(value) => value,
@@ -649,11 +792,12 @@ export fn connectWebTransport(quicConfig: &QuicConfig, path: &QuicPath, config: 
     }
     let events: WebTransportEvent[] = [];
     let streams: int[] = [];
+    let pending: _Pending[] = [];
     const owner = share(new _State {
         socket: socket, remote: remote, connection: connection, h3: h3,
         sessionId: exchange.streamId(), maxStreamChunkBytes: config.maxStreamChunkBytes,
         maxBufferedBytes: config.maxBufferedBytes, maxDatagramBytes: config.maxDatagramBytes,
-        events: events, eventBytes: 0, streams: streams, closed: false
+        events: events, eventBytes: 0, streams: streams, pending: pending, closed: false
     });
     return Ok(new WebTransportSession {owner: owner});
 }
@@ -686,6 +830,20 @@ export fn WebTransportSession.openBidirectional(self: &Self): Result<WebTranspor
     const maxChunk = read(self.owner, state => state.maxStreamChunkBytes);
     return Ok(new WebTransportStream {
         connection: connection, streamId: stream.id(), sessionId: sessionId, maxChunkBytes: maxChunk
+    });
+}
+
+/// Wrap a peer-initiated stream that completed the 0x41 + session-id prefix.
+export fn WebTransportSession.stream(self: &Self, streamId: int): Result<WebTransportStream, WebTransportError> {
+    const known = read(self.owner, state => _hasStream(&state.streams, streamId));
+    if !known {
+        return Err(WebTransportError.InvalidState("WebTransport stream is not open"));
+    }
+    const connection = read(self.owner, state => clone(state.connection));
+    const sessionId = read(self.owner, state => state.sessionId);
+    const maxChunk = read(self.owner, state => state.maxStreamChunkBytes);
+    return Ok(new WebTransportStream {
+        connection: connection, streamId: streamId, sessionId: sessionId, maxChunkBytes: maxChunk
     });
 }
 
@@ -790,6 +948,12 @@ export fn WebTransportSession.waitEvent(self: &Self, timeoutMs: int): Result<Web
 
 export fn WebTransportSession.close(self: &Self): bool => _destroy(self.owner, u64(0));
 export fn WebTransportSession.closeWithCode(self: &Self, appCode: u64): bool => _destroy(self.owner, appCode);
+
+/// Internal bridge used by the server module to hand an already-open QUIC
+/// stream to the same bounded write wrapper as the client.
+export fn webTransportStream(connection: &QuicConnection, streamId: int, sessionId: int, maxChunkBytes: int): WebTransportStream => new WebTransportStream {
+    connection: clone(connection), streamId: streamId, sessionId: sessionId, maxChunkBytes: maxChunkBytes
+};
 
 export fn WebTransportStream.id(self: &Self): int => self.streamId;
 export fn WebTransportStream.session(self: &Self): int => self.sessionId;

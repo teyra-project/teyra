@@ -1,0 +1,1185 @@
+// A bounded in-memory columnar table with simple typed columns.
+//
+// Rows are materialized only up to `DataFrameLimits.maxRows`; every projection,
+// filter, sort, grouped aggregate and inner join checks its output against the
+// same limits before or while allocating. There is no Arrow/Parquet bridge or
+// lazy query planner in this slice: the model is an explicit bounded fallback
+// for application-scale data.
+//
+// Column types are non-null `int64`, binary64, bool and string. Float values
+// must be finite when a column is built, so comparisons, sums and means never
+// silently propagate NaN. Strings are measured in UTF-16 units.
+//
+// `sortBy` is stable. `groupBy` preserves first-encounter group order and
+// supports sum, count and mean over int64/float columns; count also accepts an
+// empty source column name to count rows. `join` is an inner equality join on
+// one column pair; duplicate keys produce the full Cartesian match set, which
+// is bounded by `maxJoinPairs`. Output column order is deterministic.
+import {
+    clone
+}
+from "std/memory";
+import {
+    Map
+}
+from "std/maps";
+import {
+    TextBuilder, toString
+}
+from "std/text";
+
+export const DATAFRAME_MAX_ROWS: int = 10000000;
+export const DATAFRAME_MAX_COLUMNS: int = 4096;
+export const DATAFRAME_MAX_CELLS: int = 100000000;
+export const DATAFRAME_MAX_STRING_BYTES: int = 268435456;
+export const DATAFRAME_MAX_GROUPS: int = 1000000;
+export const DATAFRAME_MAX_JOIN_PAIRS: int = 100000000;
+export const DATAFRAME_MAX_KEY_UNITS: int = 65536;
+export const DATAFRAME_MAX_NAME_UNITS: int = 4096;
+
+const _I64_MAX: i64 = 9223372036854775807;
+const _I64_MIN: i64 = - 9223372036854775807 - 1;
+
+export struct DataFrameLimits {
+    maxRows: int = 1000000;
+    maxColumns: int = 256;
+    maxCells: int = 10000000;
+    maxStringBytes: int = 67108864;
+    maxGroups: int = 4096;
+    maxJoinPairs: int = 10000000;
+    maxKeyUnits: int = 4096;
+    maxNameUnits: int = 256;
+}
+export fn defaultLimits(): DataFrameLimits => new DataFrameLimits {};
+
+export enum DataFrameErrorKind {
+    InvalidSchema, InvalidName, InvalidColumn, InvalidRow, TypeMismatch, InvalidArgument, LimitExceeded, Overflow
+}
+export struct DataFrameError {
+    kind: DataFrameErrorKind;
+    rule: string;
+    message: string;
+}
+export enum ColumnType { Int, Float, Bool, String }
+export enum ColumnData {
+    Int(i64[]), Float(float[]), Bool(bool[]), String(string[])
+}
+export struct Column {
+    name: string;
+    data: ColumnData;
+}
+export enum DataFrameValue {
+    Int(i64), Float(float), Bool(bool), String(string)
+}
+export struct DataFrame {
+    private _columns: Column[];
+    private _rowCount: int;
+    private _limits: DataFrameLimits;
+}
+
+fn _error(kind: DataFrameErrorKind, rule: &string, message: &string): DataFrameError => new DataFrameError {
+    kind: kind, rule: rule, message: message
+};
+fn _invalid(rule: &string, message: &string): DataFrameError => _error(DataFrameErrorKind.InvalidArgument, rule, message);
+fn _limit(rule: &string, message: &string): DataFrameError => _error(DataFrameErrorKind.LimitExceeded, rule, message);
+fn _schema(rule: &string, message: &string): DataFrameError => _error(DataFrameErrorKind.InvalidSchema, rule, message);
+fn _name(rule: &string, message: &string): DataFrameError => _error(DataFrameErrorKind.InvalidName, rule, message);
+fn _columnError(rule: &string, message: &string): DataFrameError => _error(DataFrameErrorKind.InvalidColumn, rule, message);
+fn _rowError(rule: &string, message: &string): DataFrameError => _error(DataFrameErrorKind.InvalidRow, rule, message);
+fn _typeError(rule: &string, message: &string): DataFrameError => _error(DataFrameErrorKind.TypeMismatch, rule, message);
+fn _overflow(rule: &string): DataFrameError => _error(DataFrameErrorKind.Overflow, rule, "dataframe integer aggregate overflowed int64");
+fn _finite(value: float): bool => value == value && value <= 1.7976931348623157e308 && value >= - 1.7976931348623157e308;
+
+fn _validLimits(limits: &DataFrameLimits): bool {
+    return limits.maxRows >= 1 && limits.maxRows <= DATAFRAME_MAX_ROWS && limits.maxColumns >= 1 && limits.maxColumns <= DATAFRAME_MAX_COLUMNS && limits.maxCells >= 1 && limits.maxCells <= DATAFRAME_MAX_CELLS && limits.maxStringBytes >= 0 && limits.maxStringBytes <= DATAFRAME_MAX_STRING_BYTES && limits.maxGroups >= 1 && limits.maxGroups <= DATAFRAME_MAX_GROUPS && limits.maxJoinPairs >= 1 && limits.maxJoinPairs <= DATAFRAME_MAX_JOIN_PAIRS && limits.maxKeyUnits >= 1 && limits.maxKeyUnits <= DATAFRAME_MAX_KEY_UNITS && limits.maxNameUnits >= 1 && limits.maxNameUnits <= DATAFRAME_MAX_NAME_UNITS;
+}
+fn _checkLimits(limits: &DataFrameLimits): DataFrameError | null {
+    if !_validLimits(limits) {
+        return _limit("dataframe.limits", "dataframe limits are outside the supported bounds");
+    }
+    return null;
+}
+fn _validName(name: &string, limits: &DataFrameLimits): bool => name.length > 0 && name.length <= limits.maxNameUnits && name.indexOf("\0") < 0;
+fn _validateName(name: &string, limits: &DataFrameLimits): DataFrameError | null {
+    if name.length == 0 {
+        return _name("dataframe.name.empty", "column names must not be empty");
+    }
+    if name.length > limits.maxNameUnits {
+        return _limit("dataframe.name.length", "column name exceeds the configured unit limit");
+    }
+    if name.indexOf("\0") >= 0 {
+        return _name("dataframe.name.nul", "column names must not contain NUL");
+    }
+    return null;
+}
+
+fn _copyColumn(column: &Column): Column => new Column {
+    name: clone(column.name), data: match &column.data {
+        ColumnData.Int(values) => ColumnData.Int(clone(values)), ColumnData.Float(values) => ColumnData.Float(clone(values)), ColumnData.Bool(values) => ColumnData.Bool(clone(values)), ColumnData.String(values) => ColumnData.String(clone(values))
+    }
+};
+export fn Column.kind(self: &Self): ColumnType {
+    match &self.data {
+        ColumnData.Int(_) => {
+            return ColumnType.Int;
+        }, ColumnData.Float(_) => {
+            return ColumnType.Float;
+        }, ColumnData.Bool(_) => {
+            return ColumnType.Bool;
+        }, ColumnData.String(_) => {
+            return ColumnType.String;
+        }
+    }
+}
+export fn Column.length(self: &Self): int {
+    match &self.data {
+        ColumnData.Int(values) => {
+            return values.length;
+        }, ColumnData.Float(values) => {
+            return values.length;
+        }, ColumnData.Bool(values) => {
+            return values.length;
+        }, ColumnData.String(values) => {
+            return values.length;
+        }
+    }
+}
+fn _checkColumnName(name: &string): DataFrameError | null {
+    if name.length == 0 {
+        return _name("dataframe.name.empty", "column names must not be empty");
+    }
+    if name.indexOf("\0") >= 0 {
+        return _name("dataframe.name.nul", "column names must not contain NUL");
+    }
+    return null;
+}
+export fn intColumn(name: &string, values: &i64[]): Result<Column, DataFrameError> {
+    const invalid = _checkColumnName(name);
+    if invalid != null {
+        return Err( clone(invalid) );
+    }
+    return Ok(new Column {
+        name: clone(name), data: ColumnData.Int(clone(values))
+    });
+}
+export fn floatColumn(name: &string, values: &float[]): Result<Column, DataFrameError> {
+    const invalid = _checkColumnName(name);
+    if invalid != null {
+        return Err( clone(invalid) );
+    }
+    let index = 0;
+    while index < values.length {
+        if !_finite(values[index]) {
+            return Err( _error(DataFrameErrorKind.InvalidArgument, "dataframe.float.non-finite", "float columns require finite values") );
+        }
+        index += 1;
+    }
+    return Ok(new Column {
+        name: clone(name), data: ColumnData.Float(clone(values))
+    });
+}
+export fn boolColumn(name: &string, values: &bool[]): Result<Column, DataFrameError> {
+    const invalid = _checkColumnName(name);
+    if invalid != null {
+        return Err( clone(invalid) );
+    }
+    return Ok(new Column {
+        name: clone(name), data: ColumnData.Bool(clone(values))
+    });
+}
+export fn stringColumn(name: &string, values: &string[]): Result<Column, DataFrameError> {
+    const invalid = _checkColumnName(name);
+    if invalid != null {
+        return Err( clone(invalid) );
+    }
+    return Ok(new Column {
+        name: clone(name), data: ColumnData.String(clone(values))
+    });
+}
+
+fn _validateColumns(columns: &Column[], limits: &DataFrameLimits): DataFrameError | null {
+    if columns.length == 0 {
+        return _schema("dataframe.columns.empty", "a dataframe requires at least one column");
+    }
+    if columns.length > limits.maxColumns {
+        return _limit("dataframe.columns.limit", "dataframe column count exceeds the configured limit");
+    }
+    const rowCount = columns[0].length();
+    if rowCount > limits.maxRows {
+        return _limit("dataframe.rows.limit", "dataframe row count exceeds the configured limit");
+    }
+    if columns.length > 0 && rowCount > limits.maxCells / columns.length {
+        return _limit("dataframe.cells.limit", "dataframe cell count exceeds the configured limit");
+    }
+    let names = Map<string, bool>.make();
+    let stringBytes = 0;
+    let index = 0;
+    while index < columns.length {
+        const column = &columns[index];
+        const invalidName = _validateName(&column.name, limits);
+        if invalidName != null {
+            return clone(invalidName);
+        }
+        if names.has(&column.name) {
+            return _name("dataframe.name.duplicate", "dataframe column names must be unique");
+        }
+        names.set(clone(column.name), true);
+        if column.length() != rowCount {
+            return _schema("dataframe.columns.length", "all dataframe columns must have the same row count");
+        }
+        match &column.data {
+            ColumnData.Float(values) => {
+                let item = 0;
+                while item < values.length {
+                    if !_finite(values[item]) {
+                        return _error(DataFrameErrorKind.InvalidArgument, "dataframe.float.non-finite", "float columns require finite values");
+                    }
+                    item += 1;
+                }
+            }, ColumnData.String(values) => {
+                let item = 0;
+                while item < values.length {
+                    const length = values[item].length;
+                    if length > limits.maxStringBytes - stringBytes {
+                        return _limit("dataframe.strings.limit", "dataframe string content exceeds the configured byte limit");
+                    }
+                    stringBytes += length;
+                    item += 1;
+                }
+            }, ColumnData.Int(_) => {}, ColumnData.Bool(_) => {}
+        }
+        index += 1;
+    }
+    return null;
+}
+fn _makeFrame(columns: Column[], rowCount: int, limits: &DataFrameLimits): Result<DataFrame, DataFrameError> {
+    const invalid = _validateColumns(&columns, limits);
+    if invalid != null {
+        return Err( clone(invalid) );
+    }
+    return Ok(new DataFrame {
+        _columns: columns, _rowCount: rowCount, _limits: clone(limits)
+    });
+}
+export fn fromColumns(columns: &Column[]): Result<DataFrame, DataFrameError> {
+    const limits = defaultLimits();
+    return fromColumnsBounded(columns, &limits);
+}
+export fn fromColumnsBounded(columns: &Column[], limits: &DataFrameLimits): Result<DataFrame, DataFrameError> {
+    const invalidLimits = _checkLimits(limits);
+    if invalidLimits != null {
+        return Err( clone(invalidLimits) );
+    }
+    const invalid = _validateColumns(columns, limits);
+    if invalid != null {
+        return Err( clone(invalid) );
+    }
+    let copied: Column[] = [];
+    let index = 0;
+    while index < columns.length {
+        copied.push(_copyColumn(&columns[index]));
+        index += 1;
+    }
+    return _makeFrame(copied, columns[0].length(), limits);
+}
+export fn DataFrame.rowCount(self: &Self): int => self._rowCount;
+export fn DataFrame.columnCount(self: &Self): int => self._columns.length;
+export fn DataFrame.limits(self: &Self): DataFrameLimits => clone(self._limits);
+export fn DataFrame.columnNames(self: &Self): string[] {
+    let names: string[] = [];
+    let index = 0;
+    while index < self._columns.length {
+        names.push(clone(self._columns[index].name));
+        index += 1;
+    }
+    return names;
+}
+fn _columnIndex(self: &DataFrame, name: &string): int {
+    let index = 0;
+    while index < self._columns.length {
+        if self._columns[index].name == name {
+            return index;
+        }
+        index += 1;
+    }
+    return - 1;
+}
+export fn DataFrame.column(self: &Self, name: &string): Column | null {
+    const index = _columnIndex(self, name);
+    if index < 0 {
+        return null;
+    }
+    return _copyColumn(&self._columns[index]);
+}
+export fn DataFrame.columnAt(self: &Self, index: int): Result<Column, DataFrameError> {
+    if index < 0 || index >= self._columns.length {
+        return Err( _columnError("dataframe.column.index", "column index is outside the dataframe") );
+    }
+    return Ok(_copyColumn(&self._columns[index]));
+}
+export fn DataFrame.valueAt(self: &Self, row: int, name: &string): Result<DataFrameValue, DataFrameError> {
+    if row < 0 || row >= self._rowCount {
+        return Err( _rowError("dataframe.row.index", "row index is outside the dataframe") );
+    }
+    const index = _columnIndex(self, name);
+    if index < 0 {
+        return Err( _columnError("dataframe.column.missing", "dataframe has no column with that name") );
+    }
+    match &self._columns[index].data {
+        ColumnData.Int(values) => {
+            return Ok(DataFrameValue.Int(values[row]));
+        }, ColumnData.Float(values) => {
+            return Ok(DataFrameValue.Float(values[row]));
+        }, ColumnData.Bool(values) => {
+            return Ok(DataFrameValue.Bool(values[row]));
+        }, ColumnData.String(values) => {
+            return Ok(DataFrameValue.String(clone(values[row])));
+        }
+    }
+}
+fn _valueTypeError(rule: &string, name: &string): DataFrameError => _typeError(rule, "column '" + name + "' has a different type");
+export fn DataFrame.intAt(self: &Self, row: int, name: &string): Result<i64, DataFrameError> {
+    const value = self.valueAt(row, name)?;
+    match &value {
+        DataFrameValue.Int(found) => {
+            return Ok(found);
+        }, _ => {
+            return Err( _valueTypeError("dataframe.int.type", name) );
+        }
+    }
+}
+export fn DataFrame.floatAt(self: &Self, row: int, name: &string): Result<float, DataFrameError> {
+    const value = self.valueAt(row, name)?;
+    match &value {
+        DataFrameValue.Float(found) => {
+            return Ok(found);
+        }, _ => {
+            return Err( _valueTypeError("dataframe.float.type", name) );
+        }
+    }
+}
+export fn DataFrame.boolAt(self: &Self, row: int, name: &string): Result<bool, DataFrameError> {
+    const value = self.valueAt(row, name)?;
+    match &value {
+        DataFrameValue.Bool(found) => {
+            return Ok(found);
+        }, _ => {
+            return Err( _valueTypeError("dataframe.bool.type", name) );
+        }
+    }
+}
+export fn DataFrame.stringAt(self: &Self, row: int, name: &string): Result<string, DataFrameError> {
+    const value = self.valueAt(row, name)?;
+    match &value {
+        DataFrameValue.String(found) => {
+            return Ok(found);
+        }, _ => {
+            return Err( _valueTypeError("dataframe.string.type", name) );
+        }
+    }
+}
+
+fn _newEmptyColumn(name: &string, dataType: ColumnType): Column => new Column {
+    name: clone(name), data: match dataType {
+        ColumnType.Int => ColumnData.Int([]), ColumnType.Float => ColumnData.Float([]), ColumnType.Bool => ColumnData.Bool([]), ColumnType.String => ColumnData.String([])
+    }
+};
+fn Column.pushValue(self: &mut Self, source: &Column, row: int): Result<null, DataFrameError> {
+    match &mut self.data {
+        ColumnData.Int(values) => {
+            match &source.data {
+                ColumnData.Int(sourceValues) => {
+                    values.push(sourceValues[row]);
+                }, _ => {
+                    return Err( _typeError("dataframe.push.type", "column types must match") );
+                }
+            }
+        }, ColumnData.Float(values) => {
+            match &source.data {
+                ColumnData.Float(sourceValues) => {
+                    values.push(sourceValues[row]);
+                }, _ => {
+                    return Err( _typeError("dataframe.push.type", "column types must match") );
+                }
+            }
+        }, ColumnData.Bool(values) => {
+            match &source.data {
+                ColumnData.Bool(sourceValues) => {
+                    values.push(sourceValues[row]);
+                }, _ => {
+                    return Err( _typeError("dataframe.push.type", "column types must match") );
+                }
+            }
+        }, ColumnData.String(values) => {
+            match &source.data {
+                ColumnData.String(sourceValues) => {
+                    values.push(clone(sourceValues[row]));
+                }, _ => {
+                    return Err( _typeError("dataframe.push.type", "column types must match") );
+                }
+            }
+        }
+    }
+    return Ok(null);
+}
+fn Column.pushIntValue(self: &mut Self, value: i64) {
+    match &mut self.data {
+        ColumnData.Int(values) => {
+            values.push(value);
+        }, _ => {}
+    }
+}
+fn Column.pushFloatValue(self: &mut Self, value: float) {
+    match &mut self.data {
+        ColumnData.Float(values) => {
+            values.push(value);
+        }, _ => {}
+    }
+}
+fn _columnFromRows(source: &Column, rows: &int[]): Result<Column, DataFrameError> {
+    let column = _newEmptyColumn(&source.name, source.kind());
+    let index = 0;
+    while index < rows.length {
+        column.pushValue(source, rows[index])?;
+        index += 1;
+    }
+    return Ok(column);
+}
+fn _slice(self: &DataFrame, start: int, count: int): Result<DataFrame, DataFrameError> {
+    let rows: int[] = [];
+    let row = start;
+    while row < start + count {
+        rows.push(row);
+        row += 1;
+    }
+    let columns: Column[] = [];
+    let index = 0;
+    while index < self._columns.length {
+        columns.push(_columnFromRows(&self._columns[index], &rows)?);
+        index += 1;
+    }
+    return _makeFrame(columns, count, &self._limits);
+}
+export fn DataFrame.select(self: &Self, names: &string[]): Result<DataFrame, DataFrameError> {
+    if names.length == 0 {
+        return Err( _invalid("dataframe.select.empty", "select requires at least one column name") );
+    }
+    let columns: Column[] = [];
+    let seen = Map<string, bool>.make();
+    let index = 0;
+    while index < names.length {
+        const name = &names[index];
+        if seen.has(name) {
+            return Err( _name("dataframe.select.duplicate", "select column names must be unique") );
+        }
+        seen.set(clone(name), true);
+        const columnIndex = _columnIndex(self, name);
+        if columnIndex < 0 {
+            return Err( _columnError("dataframe.select.missing", "select names an absent column") );
+        }
+        columns.push(_copyColumn(&self._columns[columnIndex]));
+        index += 1;
+    }
+    return _makeFrame(columns, self._rowCount, &self._limits);
+}
+export fn DataFrame.filterRows(self: &Self, keep: &bool[]): Result<DataFrame, DataFrameError> {
+    if keep.length != self._rowCount {
+        return Err( _rowError("dataframe.filter.length", "filter mask length must equal the row count") );
+    }
+    let rows: int[] = [];
+    let row = 0;
+    while row < self._rowCount {
+        if keep[row] {
+            rows.push(row);
+        }
+        row += 1;
+    }
+    let columns: Column[] = [];
+    let index = 0;
+    while index < self._columns.length {
+        columns.push(_columnFromRows(&self._columns[index], &rows)?);
+        index += 1;
+    }
+    return _makeFrame(columns, rows.length, &self._limits);
+}
+export fn DataFrame.filter(self: &Self, keep: &bool[]): Result<DataFrame, DataFrameError> => self.filterRows(keep);
+export enum CompareOp {
+    Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual
+}
+fn _compareInt(value: i64, op: CompareOp, expected: i64): bool => match op {
+    CompareOp.Equal => value == expected, CompareOp.NotEqual => value != expected, CompareOp.Less => value < expected, CompareOp.LessEqual => value <= expected, CompareOp.Greater => value > expected, CompareOp.GreaterEqual => value >= expected
+};
+fn _compareFloat(value: float, op: CompareOp, expected: float): bool => match op {
+    CompareOp.Equal => value == expected, CompareOp.NotEqual => value != expected, CompareOp.Less => value < expected, CompareOp.LessEqual => value <= expected, CompareOp.Greater => value > expected, CompareOp.GreaterEqual => value >= expected
+};
+fn _compareString(value: &string, op: CompareOp, expected: &string): bool => match op {
+    CompareOp.Equal => value == expected, CompareOp.NotEqual => value != expected, CompareOp.Less => value < expected, CompareOp.LessEqual => value <= expected, CompareOp.Greater => value > expected, CompareOp.GreaterEqual => value >= expected
+};
+export fn DataFrame.filterInt(self: &Self, name: &string, op: CompareOp, value: i64): Result<DataFrame, DataFrameError> {
+    const index = _columnIndex(self, name);
+    if index < 0 {
+        return Err( _columnError("dataframe.filter.missing", "filter names an absent column") );
+    }
+    match &self._columns[index].data {
+        ColumnData.Int(values) => {
+            let keep: bool[] = [];
+            let row = 0;
+            while row < self._rowCount {
+                keep.push(_compareInt(values[row], op, value));
+                row += 1;
+            }
+            return self.filterRows(&keep);
+        }, _ => {
+            return Err( _valueTypeError("dataframe.filter.int", name) );
+        }
+    }
+}
+export fn DataFrame.filterFloat(self: &Self, name: &string, op: CompareOp, value: float): Result<DataFrame, DataFrameError> {
+    if !_finite(value) {
+        return Err( _invalid("dataframe.filter.float", "float filter values must be finite") );
+    }
+    const index = _columnIndex(self, name);
+    if index < 0 {
+        return Err( _columnError("dataframe.filter.missing", "filter names an absent column") );
+    }
+    match &self._columns[index].data {
+        ColumnData.Float(values) => {
+            let keep: bool[] = [];
+            let row = 0;
+            while row < self._rowCount {
+                keep.push(_compareFloat(values[row], op, value));
+                row += 1;
+            }
+            return self.filterRows(&keep);
+        }, _ => {
+            return Err( _valueTypeError("dataframe.filter.float", name) );
+        }
+    }
+}
+export fn DataFrame.filterString(self: &Self, name: &string, op: CompareOp, value: &string): Result<DataFrame, DataFrameError> {
+    const index = _columnIndex(self, name);
+    if index < 0 {
+        return Err( _columnError("dataframe.filter.missing", "filter names an absent column") );
+    }
+    match &self._columns[index].data {
+        ColumnData.String(values) => {
+            let keep: bool[] = [];
+            let row = 0;
+            while row < self._rowCount {
+                keep.push(_compareString(&values[row], op, value));
+                row += 1;
+            }
+            return self.filterRows(&keep);
+        }, _ => {
+            return Err( _valueTypeError("dataframe.filter.string", name) );
+        }
+    }
+}
+export fn DataFrame.filterBool(self: &Self, name: &string, value: bool): Result<DataFrame, DataFrameError> {
+    const index = _columnIndex(self, name);
+    if index < 0 {
+        return Err( _columnError("dataframe.filter.missing", "filter names an absent column") );
+    }
+    match &self._columns[index].data {
+        ColumnData.Bool(values) => {
+            let keep: bool[] = [];
+            let row = 0;
+            while row < self._rowCount {
+                keep.push(values[row] == value);
+                row += 1;
+            }
+            return self.filterRows(&keep);
+        }, _ => {
+            return Err( _valueTypeError("dataframe.filter.bool", name) );
+        }
+    }
+}
+
+fn _compareRows(column: &Column, left: int, right: int): int {
+    match &column.data {
+        ColumnData.Int(values) => {
+            if values[left] < values[right] {
+                return - 1;
+            }
+            if values[left] > values[right] {
+                return 1;
+            }
+            return 0;
+        }, ColumnData.Float(values) => {
+            if values[left] < values[right] {
+                return - 1;
+            }
+            if values[left] > values[right] {
+                return 1;
+            }
+            return 0;
+        }, ColumnData.Bool(values) => {
+            if values[left] == values[right] {
+                return 0;
+            }
+            if values[left] {
+                return 1;
+            }
+            return - 1;
+        }, ColumnData.String(values) => {
+            if values[left] < values[right] {
+                return - 1;
+            }
+            if values[left] > values[right] {
+                return 1;
+            }
+            return 0;
+        }
+    }
+}
+fn _sortedIndices(column: &Column, ascending: bool, count: int): int[] {
+    let order: int[] = [];
+    let index = 0;
+    while index < count {
+        order.push(index);
+        index += 1;
+    }
+    if count < 2 {
+        return order;
+    }
+    let target: int[] = [];
+    index = 0;
+    while index < count {
+        target.push(0);
+        index += 1;
+    }
+    let source = order;
+    let width = 1;
+    while width < count {
+        let start = 0;
+        while start < count {
+            let middle = start + width;
+            if middle > count {
+                middle = count;
+            }
+            let end = start + width * 2;
+            if end > count {
+                end = count;
+            }
+            let left = start;
+            let right = middle;
+            let output = start;
+            while left < middle && right < end {
+                let comparison = _compareRows(column, source[left], source[right]);
+                if !ascending {
+                    comparison = - comparison;
+                }
+                if comparison <= 0 {
+                    target[output] = source[left];
+                    left += 1;
+                } else {
+                    target[output] = source[right];
+                    right += 1;
+                }
+                output += 1;
+            }
+            while left < middle {
+                target[output] = source[left];
+                left += 1;
+                output += 1;
+            }
+            while right < end {
+                target[output] = source[right];
+                right += 1;
+                output += 1;
+            }
+            start = end;
+        }
+        const swap = source;
+        source = target;
+        target = swap;
+        width = width * 2;
+    }
+    return source;
+}
+export fn DataFrame.sortBy(self: &Self, name: &string, ascending: bool): Result<DataFrame, DataFrameError> {
+    const found = _columnIndex(self, name);
+    if found < 0 {
+        return Err( _columnError("dataframe.sort.missing", "sort names an absent column") );
+    }
+    const order = _sortedIndices(&self._columns[found], ascending, self._rowCount);
+    let columns: Column[] = [];
+    let index = 0;
+    while index < self._columns.length {
+        columns.push(_columnFromRows(&self._columns[index], &order)?);
+        index += 1;
+    }
+    return _makeFrame(columns, self._rowCount, &self._limits);
+}
+export fn DataFrame.sort(self: &Self, name: &string, ascending: bool): Result<DataFrame, DataFrameError> => self.sortBy(name, ascending);
+export fn DataFrame.limit(self: &Self, count: int): Result<DataFrame, DataFrameError> {
+    if count < 0 {
+        return Err( _invalid("dataframe.limit.negative", "limit count must not be negative") );
+    }
+    if count > self._rowCount {
+        count = self._rowCount;
+    }
+    return _slice(self, 0, count);
+}
+export fn DataFrame.head(self: &Self, count: int): Result<DataFrame, DataFrameError> => self.limit(count);
+export fn DataFrame.tail(self: &Self, count: int): Result<DataFrame, DataFrameError> {
+    if count < 0 {
+        return Err( _invalid("dataframe.tail.negative", "tail count must not be negative") );
+    }
+    if count > self._rowCount {
+        count = self._rowCount;
+    }
+    return _slice(self, self._rowCount - count, count);
+}
+
+struct _KeyBuilder {
+    builder: TextBuilder;
+    length: int;
+}
+fn _KeyBuilder.make(): _KeyBuilder => new _KeyBuilder {
+    builder: TextBuilder.make(), length: 0
+};
+fn _KeyBuilder.append(self: &mut Self, text: &string) {
+    self.builder.append(text);
+    self.length += text.length;
+}
+fn _KeyBuilder.appendValue(self: &mut Self, column: &Column, row: int): Result<null, DataFrameError> {
+    match &column.data {
+        ColumnData.Int(values) => {
+            const text = toString(values[row]);
+            self.append("i");
+            self.append(&text);
+            self.append(";");
+        }, ColumnData.Float(values) => {
+            self.append("f");
+            if values[row] == 0.0 {
+                self.append("0");
+            } else {
+                const text = toString(values[row]);
+                self.append(&text);
+            }
+            self.append(";");
+        }, ColumnData.Bool(values) => {
+            if values[row] {
+                self.append("b1;");
+            } else {
+                self.append("b0;");
+            }
+        }, ColumnData.String(values) => {
+            const length = toString(values[row].length);
+            self.append("s");
+            self.append(&length);
+            self.append(":");
+            self.append(&values[row]);
+            self.append(";");
+        }
+    }
+    return Ok(null);
+}
+fn _KeyBuilder.finish(self: &Self): string => self.builder.build();
+fn _rowKey(columns: &Column[], indices: &int[], row: int, limits: &DataFrameLimits, rule: &string): Result<string, DataFrameError> {
+    let builder = _KeyBuilder.make();
+    let index = 0;
+    while index < indices.length {
+        builder.appendValue(&columns[indices[index]], row)?;
+        if builder.length > limits.maxKeyUnits {
+            return Err( _limit(rule, "group or join key exceeds the configured unit limit") );
+        }
+        index += 1;
+    }
+    return Ok(builder.finish());
+}
+fn _indexOfNames(columns: &Column[], names: &string[]): Result<int[], DataFrameError> {
+    let indices: int[] = [];
+    let index = 0;
+    while index < names.length {
+        const wanted = &names[index];
+        let found = - 1;
+        let column = 0;
+        while column < columns.length {
+            if columns[column].name == wanted {
+                found = column;
+                break;
+            }
+            column += 1;
+        }
+        if found < 0 {
+            return Err( _columnError("dataframe.column.missing", "dataframe has no column named '" + wanted + "'") );
+        }
+        indices.push(found);
+        index += 1;
+    }
+    return Ok(indices);
+}
+
+export enum AggregateOp { Sum, Count, Mean }
+export struct Aggregation {
+    op: AggregateOp;
+    column: string;
+    output: string;
+}
+export fn aggregation(op: AggregateOp, column: &string, output: &string): Aggregation => new Aggregation {
+    op: op, column: clone(column), output: clone(output)
+};
+fn _addInt(total: i64, value: i64): i64 | null {
+    if value > 0 && total > _I64_MAX - value {
+        return null;
+    }
+    if value < 0 && total < _I64_MIN - value {
+        return null;
+    }
+    return total + value;
+}
+fn _sumInts(column: &Column, groupOf: &int[], groupCount: int, rule: &string): Result<i64[], DataFrameError> {
+    let sums: i64[] = [];
+    let index = 0;
+    while index < groupCount {
+        sums.push(i64(0));
+        index += 1;
+    }
+    match &column.data {
+        ColumnData.Int(values) => {
+            let row = 0;
+            while row < values.length {
+                const added = match _addInt(sums[groupOf[row]], values[row]) {
+                    value: i64 => value, null => {
+                        return Err( _overflow(rule) );
+                    }
+                };
+                sums[groupOf[row]] = added;
+                row += 1;
+            }
+        }, _ => {
+            return Err( _typeError(rule, "sum requires an int64 or float column") );
+        }
+    }
+    return Ok(sums);
+}
+fn _sumFloats(column: &Column, groupOf: &int[], groupCount: int, rule: &string): Result<float[], DataFrameError> {
+    let sums: float[] = [];
+    let compensation: float[] = [];
+    let index = 0;
+    while index < groupCount {
+        sums.push(0.0);
+        compensation.push(0.0);
+        index += 1;
+    }
+    match &column.data {
+        ColumnData.Float(values) => {
+            let row = 0;
+            while row < values.length {
+                const group = groupOf[row];
+                const adjusted = values[row] - compensation[group];
+                const next = sums[group] + adjusted;
+                compensation[group] = (next - sums[group]) - adjusted;
+                sums[group] = next;
+                row += 1;
+            }
+        }, ColumnData.Int(values) => {
+            let row = 0;
+            while row < values.length {
+                const group = groupOf[row];
+                const adjusted = float(values[row]) - compensation[group];
+                const next = sums[group] + adjusted;
+                compensation[group] = (next - sums[group]) - adjusted;
+                sums[group] = next;
+                row += 1;
+            }
+        }, _ => {
+            return Err( _typeError(rule, "mean requires an int64 or float column") );
+        }
+    }
+    index = 0;
+    while index < groupCount {
+        if !_finite(sums[index]) {
+            return Err( _error(DataFrameErrorKind.Overflow, rule, "dataframe float aggregate is not finite") );
+        }
+        index += 1;
+    }
+    return Ok(sums);
+}
+export fn DataFrame.groupBy(self: &Self, keys: &string[], aggregations: &Aggregation[]): Result<DataFrame, DataFrameError> {
+    if keys.length == 0 && aggregations.length == 0 {
+        return Err( _invalid("dataframe.group.empty", "groupBy requires at least one key or aggregation") );
+    }
+    const keyIndices = _indexOfNames(&self._columns, keys)?;
+    let seenKeys = Map<string, bool>.make();
+    let index = 0;
+    while index < keys.length {
+        if seenKeys.has(&keys[index]) {
+            return Err( _name("dataframe.group.key-duplicate", "group key names must be unique") );
+        }
+        seenKeys.set(clone(keys[index]), true);
+        index += 1;
+    }
+    let usedNames = Map<string, bool>.make();
+    index = 0;
+    while index < keys.length {
+        usedNames.set(clone(keys[index]), true);
+        index += 1;
+    }
+    let sourceIndices: int[] = [];
+    index = 0;
+    while index < aggregations.length {
+        const spec = &aggregations[index];
+        const invalidName = _validateName(&spec.output, &self._limits);
+        if invalidName != null {
+            return Err( clone(invalidName) );
+        }
+        if usedNames.has(&spec.output) {
+            return Err( _name("dataframe.group.output-duplicate", "aggregation output names must be unique") );
+        }
+        usedNames.set(clone(spec.output), true);
+        let source = - 1;
+        if spec.op == AggregateOp.Count && spec.column.length == 0 {
+            source = - 1;
+        } else {
+            source = _columnIndex(self, &spec.column);
+            if source < 0 {
+                return Err( _columnError("dataframe.group.source-missing", "aggregation names an absent column") );
+            }
+        }
+        if spec.op == AggregateOp.Sum {
+            const sourceType = self._columns[source].kind();
+            if sourceType != ColumnType.Int && sourceType != ColumnType.Float {
+                return Err( _typeError("dataframe.group.sum", "sum requires an int64 or float column") );
+            }
+        } else if spec.op == AggregateOp.Mean {
+            const sourceType = self._columns[source].kind();
+            if sourceType != ColumnType.Int && sourceType != ColumnType.Float {
+                return Err( _typeError("dataframe.group.mean", "mean requires an int64 or float column") );
+            }
+        }
+        sourceIndices.push(source);
+        index += 1;
+    }
+    let keyMap = Map<string, int>.make();
+    let groupOf: int[] = [];
+    let representative: int[] = [];
+    let counts: int[] = [];
+    let row = 0;
+    while row < self._rowCount {
+        const key = _rowKey(&self._columns, &keyIndices, row, &self._limits, "dataframe.group.key")?;
+        let group = - 1;
+        match keyMap.get(&key) {
+            value: int => {
+                group = value;
+            }, null => {
+                group = representative.length;
+                if group >= self._limits.maxGroups {
+                    return Err( _limit("dataframe.group.limit", "group count exceeds the configured limit") );
+                }
+                keyMap.set(clone(key), group);
+                representative.push(row);
+                counts.push(0);
+            }
+        }
+        groupOf.push(group);
+        counts[group] += 1;
+        row += 1;
+    }
+    const groupCount = representative.length;
+    let columns: Column[] = [];
+    index = 0;
+    while index < keyIndices.length {
+        let column = _newEmptyColumn(&self._columns[keyIndices[index]].name, self._columns[keyIndices[index]].kind());
+        let group = 0;
+        while group < groupCount {
+            column.pushValue(&self._columns[keyIndices[index]], representative[group])?;
+            group += 1;
+        }
+        columns.push(column);
+        index += 1;
+    }
+    index = 0;
+    while index < aggregations.length {
+        const spec = &aggregations[index];
+        const source = sourceIndices[index];
+        if spec.op == AggregateOp.Count {
+            let output = _newEmptyColumn(&spec.output, ColumnType.Int);
+            let group = 0;
+            while group < groupCount {
+                output.pushIntValue(i64(counts[group]));
+                group += 1;
+            }
+            columns.push(output);
+        } else if spec.op == AggregateOp.Sum {
+            if self._columns[source].kind() == ColumnType.Int {
+                const sums = _sumInts(&self._columns[source], &groupOf, groupCount, "dataframe.group.sum")?;
+                let output = _newEmptyColumn(&spec.output, ColumnType.Int);
+                let group = 0;
+                while group < groupCount {
+                    output.pushIntValue(sums[group]);
+                    group += 1;
+                }
+                columns.push(output);
+            } else {
+                const sums = _sumFloats(&self._columns[source], &groupOf, groupCount, "dataframe.group.sum")?;
+                let output = _newEmptyColumn(&spec.output, ColumnType.Float);
+                let group = 0;
+                while group < groupCount {
+                    output.pushFloatValue(sums[group]);
+                    group += 1;
+                }
+                columns.push(output);
+            }
+        } else {
+            const sums = _sumFloats(&self._columns[source], &groupOf, groupCount, "dataframe.group.mean")?;
+            let output = _newEmptyColumn(&spec.output, ColumnType.Float);
+            let group = 0;
+            while group < groupCount {
+                const result = sums[group] / float(counts[group]);
+                if !_finite(result) {
+                    return Err( _error(DataFrameErrorKind.Overflow, "dataframe.group.mean", "mean is not finite") );
+                }
+                output.pushFloatValue(result);
+                group += 1;
+            }
+            columns.push(output);
+        }
+        index += 1;
+    }
+    return _makeFrame(columns, groupCount, &self._limits);
+}
+
+fn _uniqueRightName(name: &string, used: &Map<string, bool>): string {
+    let candidate = name;
+    if !used.has(&candidate) {
+        return candidate;
+    }
+    candidate = name + "_right";
+    if !used.has(&candidate) {
+        return candidate;
+    }
+    let suffix = 2;
+    while true {
+        candidate = name + "_right" + toString(suffix);
+        if !used.has(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+fn _columnKey(column: &Column, row: int, limits: &DataFrameLimits, rule: &string): Result<string, DataFrameError> {
+    let builder = _KeyBuilder.make();
+    builder.appendValue(column, row)?;
+    if builder.length > limits.maxKeyUnits {
+        return Err( _limit(rule, "group or join key exceeds the configured unit limit") );
+    }
+    return Ok(builder.finish());
+}
+fn _keysForJoin(column: &Column, limits: &DataFrameLimits, rule: &string): Result<string[], DataFrameError> {
+    let keys: string[] = [];
+    let row = 0;
+    while row < column.length() {
+        const key = _columnKey(column, row, limits, rule)?;
+        keys.push(key);
+        row += 1;
+    }
+    return Ok(keys);
+}
+export fn DataFrame.join(self: &Self, other: &DataFrame, leftKey: &string, rightKey: &string): Result<DataFrame, DataFrameError> {
+    const leftIndex = _columnIndex(self, leftKey);
+    if leftIndex < 0 {
+        return Err( _columnError("dataframe.join.left-key", "left join key is absent") );
+    }
+    const rightIndex = _columnIndex(other, rightKey);
+    if rightIndex < 0 {
+        return Err( _columnError("dataframe.join.right-key", "right join key is absent") );
+    }
+    if self._columns[leftIndex].kind() != other._columns[rightIndex].kind() {
+        return Err( _typeError("dataframe.join.key-type", "join keys must have the same type") );
+    }
+    let used = Map<string, bool>.make();
+    let outputNames: string[] = [];
+    let index = 0;
+    while index < self._columns.length {
+        used.set(clone(self._columns[index].name), true);
+        outputNames.push(clone(self._columns[index].name));
+        index += 1;
+    }
+    index = 0;
+    while index < other._columns.length {
+        if index != rightIndex {
+            const name = _uniqueRightName(&other._columns[index].name, &used);
+            used.set(clone(name), true);
+            outputNames.push(name);
+        }
+        index += 1;
+    }
+    const rightKeys = _keysForJoin(&other._columns[rightIndex], &other._limits, "dataframe.join.key")?;
+    let rightMap = Map<string, int>.make();
+    let rightGroups: int[][] = [];
+    index = 0;
+    while index < rightKeys.length {
+        const key = &rightKeys[index];
+        let group = - 1;
+        match rightMap.get(key) {
+            value: int => {
+                group = value;
+            }, null => {
+                group = rightGroups.length;
+                rightMap.set(clone(key), group);
+                rightGroups.push([]);
+            }
+        }
+        rightGroups[group].push(index);
+        index += 1;
+    }
+    const leftKeys = _keysForJoin(&self._columns[leftIndex], &self._limits, "dataframe.join.key")?;
+    let pairs = 0;
+    let row = 0;
+    while row < leftKeys.length {
+        match rightMap.get(&leftKeys[row]) {
+            value: int => {
+                const matches = rightGroups[value].length;
+                if matches > self._limits.maxJoinPairs - pairs {
+                    return Err( _limit("dataframe.join.pairs", "join match count exceeds the configured pair limit") );
+                }
+                pairs += matches;
+                if pairs > self._limits.maxRows {
+                    return Err( _limit("dataframe.join.rows", "join row count exceeds the configured limit") );
+                }
+            }, null => {}
+        }
+        row += 1;
+    }
+    let leftRows: int[] = [];
+    let rightRows: int[] = [];
+    row = 0;
+    while row < leftKeys.length {
+        match rightMap.get(&leftKeys[row]) {
+            value: int => {
+                const matchCount = rightGroups[value].length;
+                let matchIndex = 0;
+                while matchIndex < matchCount {
+                    leftRows.push(row);
+                    rightRows.push(rightGroups[value][matchIndex]);
+                    matchIndex += 1;
+                }
+            }, null => {}
+        }
+        row += 1;
+    }
+    let columns: Column[] = [];
+    let outputIndex = 0;
+    index = 0;
+    while index < self._columns.length {
+        let column = _columnFromRows(&self._columns[index], &leftRows)?;
+        column.name = clone(outputNames[outputIndex]);
+        columns.push(column);
+        outputIndex += 1;
+        index += 1;
+    }
+    index = 0;
+    while index < other._columns.length {
+        if index != rightIndex {
+            let column = _columnFromRows(&other._columns[index], &rightRows)?;
+            column.name = clone(outputNames[outputIndex]);
+            columns.push(column);
+            outputIndex += 1;
+        }
+        index += 1;
+    }
+    return _makeFrame(columns, pairs, &self._limits);
+}

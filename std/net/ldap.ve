@@ -1,0 +1,2166 @@
+// Bounded BER/DER codec and LDAP v3 client subset over TCP or TLS.
+//
+// The codec is a small definite-length BER reader/writer for the tags LDAP
+// uses: universal INTEGER/ENUMERATED/BOOLEAN/OCTET STRING/NULL/SEQUENCE/SET,
+// application protocol operations and context-specific filter components.
+// Indefinite lengths, high-tag-number form and constructed payloads outside
+// the encoded child structure are rejected. Decoding is bounded by total
+// bytes, depth and node count; encoding is bounded by the same limits.
+//
+// The client supports LDAP v3 simple bind, one search with base/one/subtree
+// scope, a filter subset (and, or, not, equality, substrings, presence,
+// greater-or-equal, less-or-equal, approximate, extensible match), and unbind.
+// It does not implement SASL, StartTLS, modify/add/delete, compare, paged
+// results, controls, referrals beyond a reject/ignore policy, or attribute
+// schema interpretation.
+//
+// Transports are caller-owned `LdapTransport` values. `ldapTcpTransport` uses
+// `std/net/tcp`; `ldapTlsTransport` uses a dynamically loaded OpenSSL 3+
+// provider (4.1 on the development host) with peer verification, hostname
+// verification and a bounded TLS handshake. A missing provider, failed handshake, failed certificate or
+// hostname check fails closed. The LDAP module never invokes an insecure TLS
+// fallback.
+//
+// Every message and field is bounded: 1 MiB per BER message, 64 KiB per
+// attribute value, 1024 attributes per entry, 4096 entries per search, 64
+// filter attributes, 256 filter nodes and 32 filter levels. Result codes and
+// referral URIs are validated and copied into bounded Veyra values. No raw
+// protocol tree escapes the public API.
+//
+// Diagnostics carry stable `ldap.*` rule identifiers and fixed messages. They
+// never contain a bind DN, password, search filter value, attribute value or
+// referral URI. Server-provided strings are returned only through successful
+// `LdapEntry` and `LdapResult` values.
+import {
+    codeUnitAt, fromUtf8, utf8
+}
+from "std/text";
+import {
+    clone, share, read, write
+}
+from "std/memory";
+import {
+    Pointer, fromAddress, nullPointer, bytes as packBytes, utf8 as packUtf8, free as freePacked, readBytes
+}
+from "std/ffi";
+import {
+    allocate, release
+}
+from "std/raw";
+import {
+    TcpSocket, connectTcp, connectTcpIPv4Until, tcpReadUntil, tcpWriteAllUntil, takeTcpDescriptor, closeTcp
+}
+from "std/net/tcp";
+import {
+    monotonicNanos
+}
+from "std/time";
+
+/// Maximum BER or LDAP message size in bytes.
+export const LDAP_MAX_MESSAGE_BYTES: int = 1048576;
+/// Maximum BER decode depth.
+export const LDAP_MAX_BER_DEPTH: int = 32;
+/// Maximum BER elements in one message.
+export const LDAP_MAX_BER_NODES: int = 4096;
+/// Maximum LDAP DN or URI size in bytes.
+export const LDAP_MAX_DN_BYTES: int = 4096;
+/// Maximum LDAP attribute description size in bytes.
+export const LDAP_MAX_ATTRIBUTE_NAME_BYTES: int = 256;
+/// Maximum LDAP attribute value size in bytes.
+export const LDAP_MAX_ATTRIBUTE_VALUE_BYTES: int = 65536;
+/// Maximum attributes in one entry.
+export const LDAP_MAX_ATTRIBUTES: int = 1024;
+/// Maximum values in one attribute.
+export const LDAP_MAX_ATTRIBUTE_VALUES: int = 1024;
+/// Maximum entries in one search result.
+export const LDAP_MAX_ENTRIES: int = 4096;
+/// Maximum referral URIs in one result or reference.
+export const LDAP_MAX_REFERRALS: int = 64;
+/// Maximum attributes requested in one search.
+export const LDAP_MAX_REQUEST_ATTRIBUTES: int = 64;
+/// Maximum filter nodes.
+export const LDAP_MAX_FILTER_NODES: int = 256;
+/// Maximum filter depth.
+export const LDAP_MAX_FILTER_DEPTH: int = 32;
+/// Maximum filter assertion size in bytes.
+export const LDAP_MAX_ASSERTION_BYTES: int = 4096;
+/// Maximum search size limit accepted by this client.
+export const LDAP_MAX_SIZE_LIMIT: int = 100000;
+/// Maximum search time limit in seconds (one hour).
+export const LDAP_MAX_TIME_LIMIT_SECONDS: int = 3600;
+/// Maximum transport or TLS timeout in milliseconds.
+export const LDAP_MAX_TIMEOUT_MILLIS: int = 3600000;
+/// Default transport timeout in milliseconds.
+export const LDAP_DEFAULT_TIMEOUT_MILLIS: int = 30000;
+
+/// Typed BER failure classes.
+export enum BerErrorKind {
+    Invalid, Incomplete, Unsupported, LimitExceeded, Trailing, InvalidInteger, InvalidTag
+}
+/// A bounded BER failure. No value from the input is copied into the error.
+export struct BerError {
+    kind: BerErrorKind;
+    rule: string;
+    message: string;
+}
+fn _berError(kind: BerErrorKind, rule: &string, message: &string): BerError => new BerError {
+    kind: kind, rule: rule, message: message
+};
+fn _berInvalid(): BerError => _berError(BerErrorKind.Invalid, "ldap.ber.invalid", "BER element is malformed");
+fn _berIncomplete(): BerError => _berError(BerErrorKind.Incomplete, "ldap.ber.incomplete", "BER element needs more input");
+fn _berUnsupported(): BerError => _berError(BerErrorKind.Unsupported, "ldap.ber.unsupported", "BER feature is outside the supported subset");
+fn _berLimit(rule: &string, message: &string): BerError => _berError(BerErrorKind.LimitExceeded, rule, message);
+fn _berTrailing(): BerError => _berError(BerErrorKind.Trailing, "ldap.ber.trailing", "BER element has trailing bytes");
+fn _berInteger(): BerError => _berError(BerErrorKind.InvalidInteger, "ldap.ber.integer", "BER integer is malformed or out of range");
+fn _berTag(): BerError => _berError(BerErrorKind.InvalidTag, "ldap.ber.tag", "BER tag is outside the supported subset");
+
+/// BER tag class.
+export enum BerClass {
+    Universal, Application, Context, Private
+}
+/// A decoded BER element. `tag` includes class and constructed bits. Primitive
+/// elements carry `value`; constructed elements carry `children`.
+export struct BerElement {
+    tag: int;
+    value: u8[];
+    children: BerElement[];
+}
+/// Decode and encode limits.
+export struct BerLimits {
+    maxBytes: int = LDAP_MAX_MESSAGE_BYTES;
+    maxDepth: int = LDAP_MAX_BER_DEPTH;
+    maxNodes: int = LDAP_MAX_BER_NODES;
+}
+export fn defaultBerLimits(): BerLimits => new BerLimits {};
+export fn validateBerLimits(limits: &BerLimits): Result<null, BerError> {
+    if limits.maxBytes < 1 || limits.maxBytes > LDAP_MAX_MESSAGE_BYTES {
+        return Err(_berLimit("ldap.ber.limit.bytes", "BER byte limit is outside the accepted range"));
+    }
+    if limits.maxDepth < 1 || limits.maxDepth > LDAP_MAX_BER_DEPTH {
+        return Err(_berLimit("ldap.ber.limit.depth", "BER depth limit is outside the accepted range"));
+    }
+    if limits.maxNodes < 1 || limits.maxNodes > LDAP_MAX_BER_NODES {
+        return Err(_berLimit("ldap.ber.limit.nodes", "BER node limit is outside the accepted range"));
+    }
+    return Ok(null);
+}
+export fn berTagClass(tag: int): BerClass {
+    const kind = tag & 0xc0;
+    if kind == 0x00 {
+        return BerClass.Universal;
+    }
+    if kind == 0x40 {
+        return BerClass.Application;
+    }
+    if kind == 0x80 {
+        return BerClass.Context;
+    }
+    return BerClass.Private;
+}
+export fn berTagNumber(tag: int): int => tag & 0x1f;
+export fn berConstructed(tag: int): bool => (tag & 0x20) != 0;
+struct _BerCursor {
+    bytes: &u8[];
+    index: int;
+    nodes: int;
+    limits: BerLimits;
+}
+fn _readLength(cursor: &mut _BerCursor): Result<int, BerError> {
+    if cursor.index >= cursor.bytes.length {
+        return Err(_berIncomplete());
+    }
+    const first = int(cursor.bytes[cursor.index]);
+    cursor.index += 1;
+    if first < 128 {
+        return Ok(first);
+    }
+    if first == 128 {
+        return Err(_berUnsupported());
+    }
+    const count = first & 0x7f;
+    if count < 1 || count > 4 {
+        return Err(_berLimit("ldap.ber.length", "BER length uses more than four octets"));
+    }
+    if cursor.index + count > cursor.bytes.length {
+        return Err(_berIncomplete());
+    }
+    let length = 0;
+    let index = 0;
+    while index < count {
+        length = (length << 8) | int(cursor.bytes[cursor.index]);
+        cursor.index += 1;
+        index += 1;
+    }
+    if length < 0 || length > cursor.limits.maxBytes {
+        return Err(_berLimit("ldap.ber.length", "BER content length exceeds the configured limit"));
+    }
+    return Ok(length);
+}
+fn _decodeElement(cursor: &mut _BerCursor, depth: int): Result<BerElement, BerError> {
+    if depth > cursor.limits.maxDepth {
+        return Err(_berLimit("ldap.ber.depth", "BER nesting exceeds the configured depth"));
+    }
+    if cursor.index >= cursor.bytes.length {
+        return Err(_berIncomplete());
+    }
+    const tag = int(cursor.bytes[cursor.index]);
+    cursor.index += 1;
+    if (tag & 0x1f) == 0x1f {
+        return Err(_berTag());
+    }
+    const length = _readLength(cursor)?;
+    if length > cursor.limits.maxBytes - cursor.index {
+        return Err(_berLimit("ldap.ber.length", "BER element exceeds the configured byte limit"));
+    }
+    cursor.nodes += 1;
+    if cursor.nodes > cursor.limits.maxNodes {
+        return Err(_berLimit("ldap.ber.nodes", "BER element count exceeds the configured limit"));
+    }
+    if berConstructed(tag) {
+        const end = cursor.index + length;
+        let children: BerElement[] = [];
+        while cursor.index < end {
+            const child = _decodeElement(cursor, depth + 1)?;
+            children.push(child);
+        }
+        if cursor.index != end {
+            return Err(_berInvalid());
+        }
+        return Ok(new BerElement {
+            tag: tag, value: [], children: children
+        });
+    }
+    const start = cursor.index;
+    cursor.index += length;
+    const value = match readBytesFrom(cursor.bytes, start, length) {
+        Ok(bytes) => bytes, Err(_) => {
+            return Err(_berInvalid());
+        },
+    };
+    return Ok(new BerElement {
+        tag: tag, value: value, children: []
+    });
+}
+fn readBytesFrom(bytes: &u8[], start: int, length: int): Result<u8[], BerError> {
+    if start < 0 || length < 0 || start + length > bytes.length {
+        return Err(_berIncomplete());
+    }
+    let result: u8[] = [];
+    result.reserve(length);
+    let index = 0;
+    while index < length {
+        result.push(bytes[start + index]);
+        index += 1;
+    }
+    return Ok(result);
+}
+/// Returns the total encoded frame length when a complete BER header is
+/// present, or an `Incomplete` error when more input is required.
+export fn berFrameLength(bytes: &u8[], limits: &BerLimits): Result<int, BerError> {
+    validateBerLimits(limits)?;
+    if bytes.length == 0 {
+        return Err(_berIncomplete());
+    }
+    if bytes.length == 1 {
+        return Err(_berIncomplete());
+    }
+    const first = int(bytes[1]);
+    if first < 128 {
+        const total = 2 + first;
+        if total > limits.maxBytes {
+            return Err(_berLimit("ldap.ber.length", "BER frame exceeds the configured byte limit"));
+        }
+        return Ok(total);
+    }
+    if first == 128 {
+        return Err(_berUnsupported());
+    }
+    const count = first & 0x7f;
+    if count < 1 || count > 4 {
+        return Err(_berLimit("ldap.ber.length", "BER length uses more than four octets"));
+    }
+    if bytes.length < 2 + count {
+        return Err(_berIncomplete());
+    }
+    let length = 0;
+    let index = 0;
+    while index < count {
+        length = (length << 8) | int(bytes[2 + index]);
+        index += 1;
+    }
+    if length < 0 || length > limits.maxBytes - 2 - count {
+        return Err(_berLimit("ldap.ber.length", "BER frame exceeds the configured byte limit"));
+    }
+    return Ok(2 + count + length);
+}
+/// Decodes exactly one BER element. Trailing bytes are rejected.
+export fn berDecode(bytes: &u8[], limits: &BerLimits): Result<BerElement, BerError> {
+    validateBerLimits(limits)?;
+    if bytes.length > limits.maxBytes {
+        return Err(_berLimit("ldap.ber.bytes", "BER input exceeds the configured byte limit"));
+    }
+    let cursor = new _BerCursor {
+        bytes: bytes, index: 0, nodes: 0, limits: clone(limits)
+    };
+    const element = _decodeElement(cursor, 0)?;
+    if cursor.index != bytes.length {
+        return Err(_berTrailing());
+    }
+    return Ok(element);
+}
+fn _appendLength(output: &mut u8[], length: int): Result<null, BerError> {
+    if length < 0 || length > LDAP_MAX_MESSAGE_BYTES {
+        return Err(_berLimit("ldap.ber.length", "BER content length exceeds the configured limit"));
+    }
+    if length < 128 {
+        output.push(u8(length));
+        return Ok(null);
+    }
+    let bytes: u8[] = [];
+    let value = length;
+    while value > 0 {
+        bytes.push(u8(value & 0xff));
+        value >>= 8;
+    }
+    if bytes.length > 4 {
+        return Err(_berLimit("ldap.ber.length", "BER content length uses more than four octets"));
+    }
+    output.push(u8(128 | bytes.length));
+    let index = bytes.length - 1;
+    while index >= 0 {
+        output.push(bytes[index]);
+        index -= 1;
+    }
+    return Ok(null);
+}
+fn _encodeElement(element: &BerElement, depth: int, nodes: &mut int, limits: &BerLimits, output: &mut u8[]): Result<null, BerError> {
+    if depth > limits.maxDepth {
+        return Err(_berLimit("ldap.ber.depth", "BER nesting exceeds the configured depth"));
+    }
+    if element.tag < 0 || element.tag > 255 || (element.tag & 0x1f) == 0x1f {
+        return Err(_berTag());
+    }
+    nodes += 1;
+    if nodes > limits.maxNodes {
+        return Err(_berLimit("ldap.ber.nodes", "BER element count exceeds the configured limit"));
+    }
+    if berConstructed(element.tag) {
+        if element.value.length != 0 {
+            return Err(_berInvalid());
+        }
+        let content: u8[] = [];
+        let index = 0;
+        while index < element.children.length {
+            _encodeElement(&element.children[index], depth + 1, nodes, limits, content)?;
+            index += 1;
+        }
+        if content.length > limits.maxBytes {
+            return Err(_berLimit("ldap.ber.length", "BER content exceeds the configured byte limit"));
+        }
+        output.push(u8(element.tag));
+        _appendLength(output, content.length)?;
+        output.pushAll(content);
+        return Ok(null);
+    }
+    if element.children.length != 0 {
+        return Err(_berInvalid());
+    }
+    output.push(u8(element.tag));
+    _appendLength(output, element.value.length)?;
+    output.pushAll(element.value);
+    return Ok(null);
+}
+/// Encodes one BER element in definite-length form.
+export fn berEncode(element: &BerElement, limits: &BerLimits): Result<u8[], BerError> {
+    validateBerLimits(limits)?;
+    let output: u8[] = [];
+    let nodes = 0;
+    _encodeElement(element, 0, nodes, limits, output)?;
+    if output.length > limits.maxBytes {
+        return Err(_berLimit("ldap.ber.bytes", "BER output exceeds the configured byte limit"));
+    }
+    return Ok(output);
+}
+/// Universal primitive element with an arbitrary value.
+export fn berUniversalPrimitive(tag: int, value: &u8[]): BerElement => new BerElement {
+    tag: tag & 0x1f, value: clone(value), children: []
+};
+/// Universal constructed element.
+export fn berUniversalConstructed(tag: int, children: &BerElement[]): BerElement => new BerElement {
+    tag: (tag & 0x1f) | 0x20, value: [], children: clone(children)
+};
+export fn berSequence(children: &BerElement[]): BerElement => berUniversalConstructed(16, children);
+export fn berSet(children: &BerElement[]): BerElement => berUniversalConstructed(17, children);
+export fn berOctetString(value: &u8[]): BerElement => berUniversalPrimitive(4, value);
+export fn berNull(): BerElement => new BerElement {
+    tag: 5, value: [], children: []
+};
+export fn berBoolean(value: bool): BerElement {
+    let encoded: u8[] = [u8(0)];
+    if value {
+        encoded = [u8(0xff)];
+    }
+    return new BerElement {
+        tag: 1, value: encoded, children: []
+    };
+}
+fn _integerBytes(value: i64): u8[] {
+    let bytes: u8[] = [];
+    let current = value;
+    while true {
+        bytes.push(u8(current & i64(0xff)));
+        current >>= 8;
+        if current == i64(0) && (bytes[bytes.length - 1] & u8(0x80)) == u8(0) {
+            break;
+        }
+        if current == i64(- 1) && (bytes[bytes.length - 1] & u8(0x80)) != u8(0) {
+            break;
+        }
+        if bytes.length >= 8 {
+            break;
+        }
+    }
+    let reversed: u8[] = [];
+    let index = bytes.length - 1;
+    while index >= 0 {
+        reversed.push(bytes[index]);
+        index -= 1;
+    }
+    return reversed;
+}
+export fn berInteger(value: i64): BerElement => new BerElement {
+    tag: 2, value: _integerBytes(value), children: []
+};
+export fn berEnumerated(value: i64): BerElement => new BerElement {
+    tag: 10, value: _integerBytes(value), children: []
+};
+/// Context-specific primitive element, for example filter `present` [7].
+export fn berContextPrimitive(tag: int, value: &u8[]): BerElement {
+    if tag < 0 || tag > 30 {
+        return new BerElement {
+            tag: 0, value: [], children: []
+        };
+    }
+    return new BerElement {
+        tag: int(0x80 | tag), value: clone(value), children: []
+    };
+}
+/// Context-specific constructed element, for example filter `and` [0].
+export fn berContextConstructed(tag: int, children: &BerElement[]): BerElement {
+    if tag < 0 || tag > 30 {
+        return new BerElement {
+            tag: 0, value: [], children: []
+        };
+    }
+    return new BerElement {
+        tag: int(0xa0 | tag), value: [], children: clone(children)
+    };
+}
+/// Application constructed element, for example BindRequest [APPLICATION 0].
+export fn berApplicationConstructed(tag: int, children: &BerElement[]): BerElement {
+    if tag < 0 || tag > 30 {
+        return new BerElement {
+            tag: 0, value: [], children: []
+        };
+    }
+    return new BerElement {
+        tag: int(0x60 | tag), value: [], children: clone(children)
+    };
+}
+/// Application primitive element, for example UnbindRequest [APPLICATION 2].
+export fn berApplicationPrimitive(tag: int, value: &u8[]): BerElement {
+    if tag < 0 || tag > 30 {
+        return new BerElement {
+            tag: 0, value: [], children: []
+        };
+    }
+    return new BerElement {
+        tag: int(0x40 | tag), value: clone(value), children: []
+    };
+}
+/// Reads a signed two's-complement INTEGER or ENUMERATED value of at most
+/// eight octets.
+export fn berReadInteger(element: &BerElement): Result<i64, BerError> {
+    if element.tag != 2 && element.tag != 10 {
+        return Err(_berInteger());
+    }
+    if element.value.length == 0 || element.value.length > 8 {
+        return Err(_berInteger());
+    }
+    let value = i64(0);
+    let index = 0;
+    while index < element.value.length {
+        value = (value << 8) | i64(int(element.value[index]));
+        index += 1;
+    }
+    if (element.value[0] & u8(0x80)) != u8(0) && element.value.length < 8 {
+        value -= i64(1) << (8 * element.value.length);
+    }
+    return Ok(value);
+}
+export fn berReadBoolean(element: &BerElement): Result<bool, BerError> {
+    if element.tag != 1 || element.value.length != 1 {
+        return Err(_berInvalid());
+    }
+    return Ok(element.value[0] != u8(0));
+}
+export fn berReadOctetString(element: &BerElement): Result<u8[], BerError> {
+    if element.tag != 4 {
+        return Err(_berInvalid());
+    }
+    return Ok(clone(&element.value));
+}
+export fn berReadSequence(element: &BerElement): Result<BerElement[], BerError> {
+    if element.tag != 0x30 {
+        return Err(_berInvalid());
+    }
+    return Ok(clone(&element.children));
+}
+/// Decodes an LDAP message ID from an INTEGER element.
+export fn ldapMessageId(element: &BerElement): Result<int, BerError> {
+    const value = berReadInteger(element)?;
+    if value < i64(1) || value > i64(2147483647) {
+        return Err(_berInteger());
+    }
+    return Ok(int(value));
+}
+
+// ---------------------------------------------------------------------------
+// LDAP errors
+
+/// Typed LDAP failure classes.
+export enum LdapErrorKind {
+    InvalidOptions, InvalidDN, InvalidAttribute, InvalidFilter, InvalidRequest, ProviderUnavailable, TransportFailure, ConnectionClosed, ProtocolError, AuthenticationFailed, AuthorizationFailed, NotFound, ReferralRejected, ResultFailure, LimitExceeded, Unsupported, Timeout
+}
+/// A typed LDAP failure. No field contains a bind DN, password, filter value,
+/// attribute value or referral URI.
+export struct LdapError {
+    kind: LdapErrorKind;
+    rule: string;
+    message: string;
+    providerCode: int;
+}
+fn _error(kind: LdapErrorKind, rule: &string, message: &string): LdapError => new LdapError {
+    kind: kind, rule: rule, message: message, providerCode: 0
+};
+fn _invalidOptions(rule: &string, message: &string): LdapError => _error(LdapErrorKind.InvalidOptions, rule, message);
+fn _transportFailure(rule: &string, message: &string): LdapError => _error(LdapErrorKind.TransportFailure, rule, message);
+fn _connectionClosed(): LdapError => _error(LdapErrorKind.ConnectionClosed, "ldap.connection.closed", "LDAP connection is closed");
+fn _protocolError(rule: &string, message: &string): LdapError => _error(LdapErrorKind.ProtocolError, rule, message);
+fn _limit(rule: &string, message: &string): LdapError => _error(LdapErrorKind.LimitExceeded, rule, message);
+fn _unsupported(rule: &string, message: &string): LdapError => _error(LdapErrorKind.Unsupported, rule, message);
+fn _berAsLdap(error: &BerError): LdapError {
+    if error.kind == BerErrorKind.LimitExceeded {
+        return _limit(error.rule, error.message);
+    }
+    if error.kind == BerErrorKind.Unsupported {
+        return _unsupported(error.rule, error.message);
+    }
+    return _protocolError(error.rule, error.message);
+}
+
+// ---------------------------------------------------------------------------
+// LDAP values
+
+/// Scope of a search request.
+export enum LdapScope {
+    Base, OneLevel, Subtree
+}
+/// Alias dereferencing behavior.
+export enum LdapDerefAliases {
+    Never, Searching, Finding, Always
+}
+/// Referral handling for one session.
+export enum LdapReferralPolicy {
+    Reject, Ignore
+}
+/// Filter kinds supported by this client.
+export enum LdapFilterKind {
+    And, Or, Not, Equality, Substrings, GreaterOrEqual, LessOrEqual, Approx, Present, Extensible
+}
+/// A single substring component: initial, any or final.
+export enum LdapSubstringKind {
+    Initial, Any, Final
+}
+export struct LdapSubstring {
+    kind: LdapSubstringKind = LdapSubstringKind.Any;
+    text: string = "";
+}
+/// A bounded filter tree. `children` is used by And/Or; `not` uses exactly one
+/// child. Equality and ordering use `attribute` and `value`; present uses
+/// `attribute`; substrings use `attribute` and `substrings`; extensible uses
+/// `attribute`, `matchingRule` and `value` (`attribute` may be empty).
+export struct LdapFilter {
+    kind: LdapFilterKind = LdapFilterKind.Present;
+    attribute: string = "";
+    value: string = "";
+    substrings: LdapSubstring[] = [];
+    children: LdapFilter[] = [];
+    matchingRule: string = "";
+    dnAttributes: bool = false;
+}
+export fn ldapFilterPresent(attribute: &string): LdapFilter => new LdapFilter {
+    kind: LdapFilterKind.Present, attribute: clone(attribute)
+};
+export fn ldapFilterEquality(attribute: &string, value: &string): LdapFilter => new LdapFilter {
+    kind: LdapFilterKind.Equality, attribute: clone(attribute), value: clone(value)
+};
+export fn ldapFilterGreaterOrEqual(attribute: &string, value: &string): LdapFilter => new LdapFilter {
+    kind: LdapFilterKind.GreaterOrEqual, attribute: clone(attribute), value: clone(value)
+};
+export fn ldapFilterLessOrEqual(attribute: &string, value: &string): LdapFilter => new LdapFilter {
+    kind: LdapFilterKind.LessOrEqual, attribute: clone(attribute), value: clone(value)
+};
+export fn ldapFilterApprox(attribute: &string, value: &string): LdapFilter => new LdapFilter {
+    kind: LdapFilterKind.Approx, attribute: clone(attribute), value: clone(value)
+};
+export fn ldapFilterExtensible(attribute: &string, matchingRule: &string, value: &string, dnAttributes: bool): LdapFilter => new LdapFilter {
+    kind: LdapFilterKind.Extensible, attribute: clone(attribute), matchingRule: clone(matchingRule), value: clone(value), dnAttributes: dnAttributes
+};
+export fn ldapFilterSubstrings(attribute: &string, initial: &string, any: &string[], final: &string): LdapFilter {
+    let parts: LdapSubstring[] = [];
+    if initial.length > 0 {
+        parts.push(new LdapSubstring {
+            kind: LdapSubstringKind.Initial, text: clone(initial)
+        });
+    }
+    let index = 0;
+    while index < any.length {
+        parts.push(new LdapSubstring {
+            kind: LdapSubstringKind.Any, text: clone(&any[index])
+        });
+        index += 1;
+    }
+    if final.length > 0 {
+        parts.push(new LdapSubstring {
+            kind: LdapSubstringKind.Final, text: clone(final)
+        });
+    }
+    return new LdapFilter {
+        kind: LdapFilterKind.Substrings, attribute: clone(attribute), substrings: parts
+    };
+}
+export fn ldapFilterAnd(children: &LdapFilter[]): LdapFilter => new LdapFilter {
+    kind: LdapFilterKind.And, children: clone(children)
+};
+export fn ldapFilterOr(children: &LdapFilter[]): LdapFilter => new LdapFilter {
+    kind: LdapFilterKind.Or, children: clone(children)
+};
+export fn ldapFilterNot(child: &LdapFilter): LdapFilter {
+    let children: LdapFilter[] = [clone(child)];
+    return new LdapFilter {
+        kind: LdapFilterKind.Not, children: children
+    };
+}
+/// One requested attribute with one or more values.
+export struct LdapAttribute {
+    name: string;
+    values: u8[][];
+}
+/// One search result entry.
+export struct LdapEntry {
+    dn: string;
+    attributes: LdapAttribute[];
+}
+/// A parsed LDAP result. `code` is the protocol resultCode; use
+/// `ldapResultCodeName` for a stable label.
+export struct LdapResult {
+    code: int;
+    matchedDN: string;
+    diagnosticMessage: string;
+    referrals: string[];
+}
+export struct LdapSearchRequest {
+    baseObject: string = "";
+    scope: LdapScope = LdapScope.Base;
+    derefAliases: LdapDerefAliases = LdapDerefAliases.Never;
+    sizeLimit: int = 100;
+    timeLimitSeconds: int = 30;
+    typesOnly: bool = false;
+    filter: LdapFilter = new LdapFilter {};
+    attributes: string[] = [];
+}
+export struct LdapSearchResult {
+    entries: LdapEntry[];
+    referrals: string[];
+    result: LdapResult;
+}
+export struct LdapClientOptions {
+    referralPolicy: LdapReferralPolicy = LdapReferralPolicy.Reject;
+    limits: BerLimits = new BerLimits {};
+    maxEntries: int = LDAP_MAX_ENTRIES;
+    maxAttributes: int = LDAP_MAX_ATTRIBUTES;
+    maxAttributeValues: int = LDAP_MAX_ATTRIBUTE_VALUES;
+    maxDNBytes: int = LDAP_MAX_DN_BYTES;
+    maxReferrals: int = LDAP_MAX_REFERRALS;
+    timeoutMillis: int = LDAP_DEFAULT_TIMEOUT_MILLIS;
+}
+export fn defaultLdapClientOptions(): LdapClientOptions => new LdapClientOptions {};
+export fn validateLdapClientOptions(options: &LdapClientOptions): Result<null, LdapError> {
+    match validateBerLimits(&options.limits) {
+        Ok(_) => {}, Err(error) => {
+            return Err(_berAsLdap(&error));
+        },
+    };
+    if options.maxEntries < 1 || options.maxEntries > LDAP_MAX_ENTRIES {
+        return Err(_invalidOptions("ldap.options.entries", "LDAP entry limit is outside the accepted range"));
+    }
+    if options.maxAttributes < 1 || options.maxAttributes > LDAP_MAX_ATTRIBUTES {
+        return Err(_invalidOptions("ldap.options.attributes", "LDAP attribute limit is outside the accepted range"));
+    }
+    if options.maxAttributeValues < 1 || options.maxAttributeValues > LDAP_MAX_ATTRIBUTE_VALUES {
+        return Err(_invalidOptions("ldap.options.values", "LDAP attribute value limit is outside the accepted range"));
+    }
+    if options.maxDNBytes < 1 || options.maxDNBytes > LDAP_MAX_DN_BYTES {
+        return Err(_invalidOptions("ldap.options.dn", "LDAP DN limit is outside the accepted range"));
+    }
+    if options.maxReferrals < 1 || options.maxReferrals > LDAP_MAX_REFERRALS {
+        return Err(_invalidOptions("ldap.options.referrals", "LDAP referral limit is outside the accepted range"));
+    }
+    if options.timeoutMillis < 1 || options.timeoutMillis > LDAP_MAX_TIMEOUT_MILLIS {
+        return Err(_invalidOptions("ldap.options.timeout", "LDAP timeout is outside the accepted range"));
+    }
+    return Ok(null);
+}
+
+// ---------------------------------------------------------------------------
+// LDAP message and filter codec
+
+const _LDAP_BIND_REQUEST: int = 0x60;
+const _LDAP_BIND_RESPONSE: int = 0x61;
+const _LDAP_UNBIND_REQUEST: int = 0x42;
+const _LDAP_SEARCH_REQUEST: int = 0x63;
+const _LDAP_SEARCH_ENTRY: int = 0x64;
+const _LDAP_SEARCH_DONE: int = 0x65;
+const _LDAP_SEARCH_REFERENCE: int = 0x73;
+const _LDAP_CONTROLS: int = 0xa0;
+const _LDAP_REFERRAL: int = 0xa3;
+fn _unit(text: &string, index: int): int {
+    if index < 0 || index >= text.length {
+        return - 1;
+    }
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        },
+    }
+}
+fn _validUTF8Bounded(text: &string, maximum: int, allowEmpty: bool): bool {
+    if text.length == 0 {
+        return allowEmpty;
+    }
+    if text.length > maximum {
+        return false;
+    }
+    const encoded = match utf8(text) {
+        Ok(value) => value, Err(_) => {
+            return false;
+        },
+    };
+    if encoded.length > maximum {
+        return false;
+    }
+    let index = 0;
+    while index < encoded.length {
+        if encoded[index] == u8(0) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _printableText(text: &string, maximum: int, allowEmpty: bool): bool {
+    if !_validUTF8Bounded(text, maximum, allowEmpty) {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 32 || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validDN(dn: &string, maximum: int): bool => _validUTF8Bounded(dn, maximum, true);
+fn _validAttributeDescription(name: &string): bool {
+    if !_validUTF8Bounded(name, LDAP_MAX_ATTRIBUTE_NAME_BYTES, false) {
+        return false;
+    }
+    let index = 0;
+    while index < name.length {
+        const unit = _unit(name, index);
+        if unit <= 32 || unit >= 127 {
+            return false;
+        }
+        if unit == 40 || unit == 41 || unit == 42 || unit == 44 || unit == 92 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validAssertion(value: &string): bool => _validUTF8Bounded(value, LDAP_MAX_ASSERTION_BYTES, true);
+fn _validFilter(filter: &LdapFilter, depth: int, nodes: &mut int): Result<null, LdapError> {
+    if depth > LDAP_MAX_FILTER_DEPTH {
+        return Err(_limit("ldap.filter.depth", "LDAP filter exceeds the configured depth"));
+    }
+    nodes += 1;
+    if nodes > LDAP_MAX_FILTER_NODES {
+        return Err(_limit("ldap.filter.nodes", "LDAP filter exceeds the configured node count"));
+    }
+    if filter.kind == LdapFilterKind.And || filter.kind == LdapFilterKind.Or {
+        if filter.children.length < 1 {
+            return Err(_invalidOptions("ldap.filter.children", "LDAP and/or filter needs at least one child"));
+        }
+        let index = 0;
+        while index < filter.children.length {
+            _validFilter(&filter.children[index], depth + 1, nodes)?;
+            index += 1;
+        }
+        return Ok(null);
+    }
+    if filter.kind == LdapFilterKind.Not {
+        if filter.children.length != 1 {
+            return Err(_invalidOptions("ldap.filter.not", "LDAP not filter needs exactly one child"));
+        }
+        return _validFilter(&filter.children[0], depth + 1, nodes);
+    }
+    if filter.kind == LdapFilterKind.Present {
+        if !_validAttributeDescription(&filter.attribute) {
+            return Err(_invalidOptions("ldap.filter.attribute", "LDAP present filter attribute is invalid"));
+        }
+        return Ok(null);
+    }
+    if filter.kind == LdapFilterKind.Substrings {
+        if !_validAttributeDescription(&filter.attribute) {
+            return Err(_invalidOptions("ldap.filter.attribute", "LDAP substring filter attribute is invalid"));
+        }
+        if filter.substrings.length < 1 {
+            return Err(_invalidOptions("ldap.filter.substrings", "LDAP substring filter needs at least one component"));
+        }
+        let index = 0;
+        while index < filter.substrings.length {
+            const part = &filter.substrings[index];
+            if part.text.length == 0 || !_validAssertion(&part.text) {
+                return Err(_invalidOptions("ldap.filter.substring", "LDAP substring component is invalid"));
+            }
+            index += 1;
+        }
+        return Ok(null);
+    }
+    if filter.kind == LdapFilterKind.Extensible {
+        if filter.attribute.length == 0 && filter.matchingRule.length == 0 {
+            return Err(_invalidOptions("ldap.filter.extensible", "LDAP extensible filter needs an attribute or matching rule"));
+        }
+        if filter.attribute.length > 0 && !_validAttributeDescription(&filter.attribute) {
+            return Err(_invalidOptions("ldap.filter.attribute", "LDAP extensible filter attribute is invalid"));
+        }
+        if filter.matchingRule.length > 0 && !_validUTF8Bounded(&filter.matchingRule, LDAP_MAX_ATTRIBUTE_NAME_BYTES, false) {
+            return Err(_invalidOptions("ldap.filter.rule", "LDAP extensible matching rule is invalid"));
+        }
+        if !_validAssertion(&filter.value) {
+            return Err(_invalidOptions("ldap.filter.value", "LDAP extensible filter value is invalid"));
+        }
+        return Ok(null);
+    }
+    if !_validAttributeDescription(&filter.attribute) {
+        return Err(_invalidOptions("ldap.filter.attribute", "LDAP filter attribute is invalid"));
+    }
+    if !_validAssertion(&filter.value) {
+        return Err(_invalidOptions("ldap.filter.value", "LDAP filter value is invalid"));
+    }
+    return Ok(null);
+}
+fn _octets(value: &string): BerElement {
+    const encoded = match utf8(value) {
+        Ok(bytes) => bytes, Err(_) => {
+            let empty: u8[] = [];
+            return berOctetString(&empty);
+        },
+    };
+    return berOctetString(&encoded);
+}
+fn _filterElement(filter: &LdapFilter, depth: int, nodes: &mut int): Result<BerElement, LdapError> {
+    if depth > LDAP_MAX_FILTER_DEPTH {
+        return Err(_limit("ldap.filter.depth", "LDAP filter exceeds the configured depth"));
+    }
+    nodes += 1;
+    if nodes > LDAP_MAX_FILTER_NODES {
+        return Err(_limit("ldap.filter.nodes", "LDAP filter exceeds the configured node count"));
+    }
+    if filter.kind == LdapFilterKind.And || filter.kind == LdapFilterKind.Or {
+        let children: BerElement[] = [];
+        let index = 0;
+        while index < filter.children.length {
+            children.push(_filterElement(&filter.children[index], depth + 1, nodes)?);
+            index += 1;
+        }
+        let tag = 1;
+        if filter.kind == LdapFilterKind.And {
+            tag = 0;
+        }
+        return Ok(berContextConstructed(tag, &children));
+    }
+    if filter.kind == LdapFilterKind.Not {
+        let children: BerElement[] = [_filterElement(&filter.children[0], depth + 1, nodes)?];
+        return Ok(berContextConstructed(2, &children));
+    }
+    if filter.kind == LdapFilterKind.Present {
+        const encoded = match utf8(&filter.attribute) {
+            Ok(bytes) => bytes, Err(_) => {
+                return Err(_invalidOptions("ldap.filter.attribute", "LDAP present filter attribute is invalid"));
+            },
+        };
+        return Ok(berContextPrimitive(7, &encoded));
+    }
+    if filter.kind == LdapFilterKind.Substrings {
+        let parts: BerElement[] = [];
+        let index = 0;
+        while index < filter.substrings.length {
+            const part = &filter.substrings[index];
+            const encoded = match utf8(&part.text) {
+                Ok(bytes) => bytes, Err(_) => {
+                    return Err(_invalidOptions("ldap.filter.substring", "LDAP substring component is invalid"));
+                },
+            };
+            const tag = match part.kind {
+                LdapSubstringKind.Initial => {
+                    0
+                }, LdapSubstringKind.Any => {
+                    1
+                }, LdapSubstringKind.Final => {
+                    2
+                }
+            };
+            parts.push(berContextPrimitive(tag, &encoded));
+            index += 1;
+        }
+        let children: BerElement[] = [_octets(&filter.attribute), berSequence(&parts)];
+        return Ok(berContextConstructed(4, &children));
+    }
+    if filter.kind == LdapFilterKind.Extensible {
+        let children: BerElement[] = [];
+        if filter.matchingRule.length > 0 {
+            const rule = match utf8(&filter.matchingRule) {
+                Ok(bytes) => bytes, Err(_) => {
+                    return Err(_invalidOptions("ldap.filter.rule", "LDAP extensible matching rule is invalid"));
+                },
+            };
+            children.push(berContextPrimitive(1, &rule));
+        }
+        if filter.attribute.length > 0 {
+            const attribute = match utf8(&filter.attribute) {
+                Ok(bytes) => bytes, Err(_) => {
+                    return Err(_invalidOptions("ldap.filter.attribute", "LDAP extensible filter attribute is invalid"));
+                },
+            };
+            children.push(berContextPrimitive(2, &attribute));
+        }
+        const value = match utf8(&filter.value) {
+            Ok(bytes) => bytes, Err(_) => {
+                return Err(_invalidOptions("ldap.filter.value", "LDAP extensible filter value is invalid"));
+            },
+        };
+        children.push(berContextPrimitive(3, &value));
+        if filter.dnAttributes {
+            let present: u8[] = [u8(0xff)];
+            children.push(berContextPrimitive(4, &present));
+        }
+        return Ok(berContextConstructed(9, &children));
+    }
+    const tag = match filter.kind {
+        LdapFilterKind.Equality => {
+            3
+        }, LdapFilterKind.GreaterOrEqual => {
+            5
+        }, LdapFilterKind.LessOrEqual => {
+            6
+        }, LdapFilterKind.Approx => {
+            8
+        }, _ => {
+            3
+        }
+    };
+    const attribute = match utf8(&filter.attribute) {
+        Ok(bytes) => bytes, Err(_) => {
+            return Err(_invalidOptions("ldap.filter.attribute", "LDAP filter attribute is invalid"));
+        },
+    };
+    const value = match utf8(&filter.value) {
+        Ok(bytes) => bytes, Err(_) => {
+            return Err(_invalidOptions("ldap.filter.value", "LDAP filter value is invalid"));
+        },
+    };
+    let children: BerElement[] = [berOctetString(&attribute), berOctetString(&value)];
+    return Ok(berContextConstructed(tag, &children));
+}
+fn _scopeValue(scope: LdapScope): int => match scope {
+    LdapScope.Base => {
+        0
+    }, LdapScope.OneLevel => {
+        1
+    }, LdapScope.Subtree => {
+        2
+    }
+};
+fn _derefValue(deref: LdapDerefAliases): int => match deref {
+    LdapDerefAliases.Never => {
+        0
+    }, LdapDerefAliases.Searching => {
+        1
+    }, LdapDerefAliases.Finding => {
+        2
+    }, LdapDerefAliases.Always => {
+        3
+    }
+};
+fn _searchOperation(request: &LdapSearchRequest): Result<BerElement, LdapError> {
+    if !_validDN(&request.baseObject, LDAP_MAX_DN_BYTES) {
+        return Err(_invalidOptions("ldap.search.base", "LDAP search base DN is invalid"));
+    }
+    if request.sizeLimit < 0 || request.sizeLimit > LDAP_MAX_SIZE_LIMIT {
+        return Err(_invalidOptions("ldap.search.size", "LDAP search size limit is outside the accepted range"));
+    }
+    if request.timeLimitSeconds < 0 || request.timeLimitSeconds > LDAP_MAX_TIME_LIMIT_SECONDS {
+        return Err(_invalidOptions("ldap.search.time", "LDAP search time limit is outside the accepted range"));
+    }
+    if request.attributes.length > LDAP_MAX_REQUEST_ATTRIBUTES {
+        return Err(_limit("ldap.search.attributes", "LDAP search requests too many attributes"));
+    }
+    let attributes: BerElement[] = [];
+    let index = 0;
+    while index < request.attributes.length {
+        if !_validAttributeDescription(&request.attributes[index]) {
+            return Err(_invalidOptions("ldap.search.attribute", "LDAP requested attribute is invalid"));
+        }
+        attributes.push(_octets(&request.attributes[index]));
+        index += 1;
+    }
+    let nodes = 0;
+    _validFilter(&request.filter, 0, nodes)?;
+    const filter = _filterElement(&request.filter, 0, nodes)?;
+    let children: BerElement[] = [_octets(&request.baseObject), berEnumerated(i64(_scopeValue(request.scope))), berEnumerated(i64(_derefValue(request.derefAliases))), berInteger(i64(request.sizeLimit)), berInteger(i64(request.timeLimitSeconds)), berBoolean(request.typesOnly), filter, berSequence(&attributes)];
+    return Ok(berApplicationConstructed(3, &children));
+}
+fn _bindOperation(dn: &string, password: &string): Result<BerElement, LdapError> {
+    if !_validDN(dn, LDAP_MAX_DN_BYTES) {
+        return Err(_invalidOptions("ldap.bind.dn", "LDAP bind DN is invalid"));
+    }
+    if !_validUTF8Bounded(password, LDAP_MAX_ATTRIBUTE_VALUE_BYTES, true) {
+        return Err(_invalidOptions("ldap.bind.password", "LDAP bind password is invalid"));
+    }
+    const dnBytes = match utf8(dn) {
+        Ok(bytes) => bytes, Err(_) => {
+            return Err(_invalidOptions("ldap.bind.dn", "LDAP bind DN is invalid"));
+        },
+    };
+    const passwordBytes = match utf8(password) {
+        Ok(bytes) => bytes, Err(_) => {
+            return Err(_invalidOptions("ldap.bind.password", "LDAP bind password is invalid"));
+        },
+    };
+    let children: BerElement[] = [berInteger(i64(3)), berOctetString(&dnBytes), berContextPrimitive(0, &passwordBytes)];
+    return Ok(berApplicationConstructed(0, &children));
+}
+fn _messageBytes(id: int, operation: &BerElement, limits: &BerLimits): Result<u8[], LdapError> {
+    let children: BerElement[] = [berInteger(i64(id)), clone(operation)];
+    const message = berSequence(&children);
+    return match berEncode(&message, limits) {
+        Ok(bytes) => Ok(bytes), Err(error) => Err(_berAsLdap(&error))
+    };
+}
+struct _LdapMessage {
+    id: int;
+    operation: BerElement;
+}
+fn _decodeMessage(bytes: &u8[], limits: &BerLimits, options: &LdapClientOptions): Result<_LdapMessage, LdapError> {
+    const message = match berDecode(bytes, limits) {
+        Ok(value) => value, Err(error) => {
+            return Err(_berAsLdap(&error));
+        },
+    };
+    if message.tag != 0x30 || message.children.length < 2 || message.children.length > 3 {
+        return Err(_protocolError("ldap.message.shape", "LDAP message envelope is malformed"));
+    }
+    if message.children.length == 3 {
+        if message.children[2].tag == _LDAP_CONTROLS {
+            return Err(_unsupported("ldap.controls", "LDAP controls are not supported"));
+        }
+        return Err(_protocolError("ldap.message.controls", "LDAP message has an unexpected third field"));
+    }
+    const id = match ldapMessageId(&message.children[0]) {
+        Ok(value) => value, Err(error) => {
+            return Err(_berAsLdap(&error));
+        },
+    };
+    if berTagClass(message.children[1].tag) != BerClass.Application {
+        return Err(_protocolError("ldap.message.protocol", "LDAP protocol operation tag is not application class"));
+    }
+    return Ok(new _LdapMessage {
+        id: id, operation: clone(&message.children[1])
+    });
+}
+/// One transport read. `eof` means the peer closed the stream and `bytes` is
+/// empty; a non-empty `bytes` value is always consumed before `eof`.
+export struct LdapRead {
+    bytes: u8[];
+    eof: bool;
+}
+/// Caller-owned LDAP transport. `connect` attaches a TCP/TLS stream,
+/// `writeAll` sends one complete message, `readSome` returns available bytes,
+/// and `close` releases the stream. `secure` reports whether the stream is TLS
+/// protected.
+export interface LdapTransport {
+    connect(self: &mut Self): Result<null, LdapError>;
+    writeAll(self: &mut Self, bytes: &u8[]): Result<null, LdapError>;
+    readSome(self: &mut Self, capacity: int): Result<LdapRead, LdapError>;
+    close(self: &mut Self): void;
+    secure(self: &Self): bool;
+}
+/// Synchronous LDAP session state. The caller supplies the transport to each
+/// operation; the session owns only message IDs, pending bytes and bounds.
+export struct LdapSession {
+    private _nextMessageId: int;
+    private _pending: u8[];
+    private _bound: bool;
+    private _closed: bool;
+    private _options: LdapClientOptions;
+}
+fn _readFrame<T: LdapTransport>(session: &mut LdapSession, transport: &mut T): Result<u8[], LdapError> {
+    let attempts = 0;
+    while attempts < 1024 {
+        if session._pending.length >= 2 {
+            let length = - 1;
+            const measured = berFrameLength(&session._pending, &session._options.limits);
+            match measured {
+                Ok(value) => {
+                    length = value;
+                }, Err(error) => {
+                    if error.kind != BerErrorKind.Incomplete {
+                        return Err(_berAsLdap(&error));
+                    }
+                },
+            };
+            if length > 0 && session._pending.length >= length {
+                const frame = session._pending.slice(0, length);
+                session._pending = session._pending.slice(length, session._pending.length);
+                return Ok(frame);
+            }
+        }
+        const chunk = match transport.readSome(8192) {
+            Ok(value) => value, Err(error) => {
+                return Err(error);
+            },
+        };
+        if chunk.bytes.length > 0 {
+            if session._pending.length + chunk.bytes.length > session._options.limits.maxBytes + 16 {
+                return Err(_limit("ldap.message.limit", "LDAP input exceeds the configured message limit"));
+            }
+            session._pending.pushAll(chunk.bytes);
+        } else if chunk.eof {
+            return Err(_connectionClosed());
+        } else {
+            attempts += 1;
+            continue;
+        }
+        attempts += 1;
+    }
+    return Err(_limit("ldap.read.attempts", "LDAP frame requires too many transport reads"));
+}
+fn _readMessage<T: LdapTransport>(session: &mut LdapSession, transport: &mut T, expectedId: int): Result<_LdapMessage, LdapError> {
+    const frame = _readFrame(session, transport)?;
+    const message = _decodeMessage(&frame, &session._options.limits, &session._options)?;
+    if message.id != expectedId {
+        return Err(_protocolError("ldap.message.id", "LDAP response message ID does not match the request"));
+    }
+    return Ok(message);
+}
+fn _parseReferral(element: &BerElement, options: &LdapClientOptions): Result<string[], LdapError> {
+    if element.tag != _LDAP_REFERRAL {
+        return Err(_protocolError("ldap.result.referral", "LDAP referral field has an unexpected tag"));
+    }
+    if element.children.length > options.maxReferrals {
+        return Err(_limit("ldap.referral.limit", "LDAP referral count exceeds the configured limit"));
+    }
+    let referrals: string[] = [];
+    let index = 0;
+    while index < element.children.length {
+        const child = &element.children[index];
+        if child.tag != 4 {
+            return Err(_protocolError("ldap.result.referral", "LDAP referral URI is malformed"));
+        }
+        if child.value.length > options.maxDNBytes {
+            return Err(_limit("ldap.referral.size", "LDAP referral URI exceeds the configured limit"));
+        }
+        const uri = match fromUtf8(&child.value) {
+            Ok(value) => value, Err(_) => {
+                return Err(_protocolError("ldap.result.referral", "LDAP referral URI is not valid UTF-8"));
+            },
+        };
+        referrals.push(uri);
+        index += 1;
+    }
+    return Ok(referrals);
+}
+fn _parseResult(operation: &BerElement, options: &LdapClientOptions): Result<LdapResult, LdapError> {
+    if !berConstructed(operation.tag) || operation.children.length < 3 || operation.children.length > 4 {
+        return Err(_protocolError("ldap.result.shape", "LDAP result is malformed"));
+    }
+    const code = match berReadInteger(&operation.children[0]) {
+        Ok(value) => value, Err(error) => {
+            return Err(_berAsLdap(&error));
+        },
+    };
+    if code < i64(0) || code > i64(255) {
+        return Err(_protocolError("ldap.result.code", "LDAP result code is outside 0..255"));
+    }
+    if operation.children[1].tag != 4 || operation.children[2].tag != 4 {
+        return Err(_protocolError("ldap.result.shape", "LDAP result strings are malformed"));
+    }
+    if operation.children[1].value.length > options.maxDNBytes {
+        return Err(_limit("ldap.result.dn", "LDAP matched DN exceeds the configured limit"));
+    }
+    const matchedDN = match fromUtf8(&operation.children[1].value) {
+        Ok(value) => value, Err(_) => {
+            return Err(_protocolError("ldap.result.dn", "LDAP matched DN is not valid UTF-8"));
+        },
+    };
+    if operation.children[2].value.length > options.limits.maxBytes {
+        return Err(_limit("ldap.result.message", "LDAP diagnostic message exceeds the configured limit"));
+    }
+    const diagnostic = match fromUtf8(&operation.children[2].value) {
+        Ok(value) => value, Err(_) => {
+            return Err(_protocolError("ldap.result.message", "LDAP diagnostic message is not valid UTF-8"));
+        },
+    };
+    let referrals: string[] = [];
+    if operation.children.length == 4 {
+        referrals = _parseReferral(&operation.children[3], options)?;
+    }
+    return Ok(new LdapResult {
+        code: int(code), matchedDN: matchedDN, diagnosticMessage: diagnostic, referrals: referrals
+    });
+}
+fn _parseAttribute(element: &BerElement, options: &LdapClientOptions): Result<LdapAttribute, LdapError> {
+    if element.tag != 0x30 || element.children.length != 2 || element.children[0].tag != 4 || element.children[1].tag != 0x31 {
+        return Err(_protocolError("ldap.entry.attribute", "LDAP entry attribute is malformed"));
+    }
+    if element.children[0].value.length > LDAP_MAX_ATTRIBUTE_NAME_BYTES {
+        return Err(_limit("ldap.entry.attribute", "LDAP attribute name exceeds the configured limit"));
+    }
+    const name = match fromUtf8(&element.children[0].value) {
+        Ok(value) => value, Err(_) => {
+            return Err(_protocolError("ldap.entry.attribute", "LDAP attribute name is not valid UTF-8"));
+        },
+    };
+    if !_validAttributeDescription(&name) {
+        return Err(_protocolError("ldap.entry.attribute", "LDAP attribute name is not a valid description"));
+    }
+    if element.children[1].children.length > options.maxAttributeValues {
+        return Err(_limit("ldap.entry.values", "LDAP attribute value count exceeds the configured limit"));
+    }
+    let values: u8[][] = [];
+    let index = 0;
+    while index < element.children[1].children.length {
+        const value = &element.children[1].children[index];
+        if value.tag != 4 {
+            return Err(_protocolError("ldap.entry.value", "LDAP attribute value is malformed"));
+        }
+        if value.value.length > LDAP_MAX_ATTRIBUTE_VALUE_BYTES {
+            return Err(_limit("ldap.entry.value", "LDAP attribute value exceeds the configured limit"));
+        }
+        values.push(clone(&value.value));
+        index += 1;
+    }
+    return Ok(new LdapAttribute {
+        name: name, values: values
+    });
+}
+fn _parseEntry(operation: &BerElement, options: &LdapClientOptions): Result<LdapEntry, LdapError> {
+    if operation.tag != _LDAP_SEARCH_ENTRY || operation.children.length != 2 || operation.children[0].tag != 4 || operation.children[1].tag != 0x30 {
+        return Err(_protocolError("ldap.entry.shape", "LDAP search entry is malformed"));
+    }
+    if operation.children[0].value.length > options.maxDNBytes {
+        return Err(_limit("ldap.entry.dn", "LDAP entry DN exceeds the configured limit"));
+    }
+    const dn = match fromUtf8(&operation.children[0].value) {
+        Ok(value) => value, Err(_) => {
+            return Err(_protocolError("ldap.entry.dn", "LDAP entry DN is not valid UTF-8"));
+        },
+    };
+    if operation.children[1].children.length > options.maxAttributes {
+        return Err(_limit("ldap.entry.attributes", "LDAP entry attribute count exceeds the configured limit"));
+    }
+    let attributes: LdapAttribute[] = [];
+    let index = 0;
+    while index < operation.children[1].children.length {
+        attributes.push(_parseAttribute(&operation.children[1].children[index], options)?);
+        index += 1;
+    }
+    return Ok(new LdapEntry {
+        dn: dn, attributes: attributes
+    });
+}
+fn _parseReference(operation: &BerElement, options: &LdapClientOptions): Result<string[], LdapError> {
+    if operation.tag != _LDAP_SEARCH_REFERENCE {
+        return Err(_protocolError("ldap.reference.shape", "LDAP search reference is malformed"));
+    }
+    if operation.children.length > options.maxReferrals {
+        return Err(_limit("ldap.referral.limit", "LDAP referral count exceeds the configured limit"));
+    }
+    let referrals: string[] = [];
+    let index = 0;
+    while index < operation.children.length {
+        const child = &operation.children[index];
+        if child.tag != 4 || child.value.length > options.maxDNBytes {
+            return Err(_protocolError("ldap.reference.uri", "LDAP search reference URI is malformed"));
+        }
+        const uri = match fromUtf8(&child.value) {
+            Ok(value) => value, Err(_) => {
+                return Err(_protocolError("ldap.reference.uri", "LDAP search reference URI is not valid UTF-8"));
+            },
+        };
+        referrals.push(uri);
+        index += 1;
+    }
+    return Ok(referrals);
+}
+fn _resultCodeNameValue(code: int): string {
+    if code == 0 {
+        return "success";
+    }
+    if code == 1 {
+        return "operations-error";
+    }
+    if code == 2 {
+        return "protocol-error";
+    }
+    if code == 3 {
+        return "time-limit-exceeded";
+    }
+    if code == 4 {
+        return "size-limit-exceeded";
+    }
+    if code == 5 {
+        return "compare-false";
+    }
+    if code == 6 {
+        return "compare-true";
+    }
+    if code == 7 {
+        return "auth-method-not-supported";
+    }
+    if code == 8 {
+        return "strong-auth-required";
+    }
+    if code == 10 {
+        return "referral";
+    }
+    if code == 11 {
+        return "admin-limit-exceeded";
+    }
+    if code == 12 {
+        return "unavailable-critical-extension";
+    }
+    if code == 13 {
+        return "confidentiality-required";
+    }
+    if code == 14 {
+        return "sasl-bind-in-progress";
+    }
+    if code == 16 {
+        return "no-such-attribute";
+    }
+    if code == 17 {
+        return "undefined-attribute-type";
+    }
+    if code == 18 {
+        return "inappropriate-matching";
+    }
+    if code == 19 {
+        return "constraint-violation";
+    }
+    if code == 20 {
+        return "attribute-or-value-exists";
+    }
+    if code == 21 {
+        return "invalid-attribute-syntax";
+    }
+    if code == 32 {
+        return "no-such-object";
+    }
+    if code == 33 {
+        return "alias-problem";
+    }
+    if code == 34 {
+        return "invalid-dn-syntax";
+    }
+    if code == 36 {
+        return "alias-dereferencing-problem";
+    }
+    if code == 48 {
+        return "inappropriate-authentication";
+    }
+    if code == 49 {
+        return "invalid-credentials";
+    }
+    if code == 50 {
+        return "insufficient-access-rights";
+    }
+    if code == 51 {
+        return "busy";
+    }
+    if code == 52 {
+        return "unavailable";
+    }
+    if code == 53 {
+        return "unwilling-to-perform";
+    }
+    if code == 54 {
+        return "loop-detect";
+    }
+    if code == 64 {
+        return "naming-violation";
+    }
+    if code == 65 {
+        return "object-class-violation";
+    }
+    if code == 66 {
+        return "not-allowed-on-non-leaf";
+    }
+    if code == 67 {
+        return "not-allowed-on-rdn";
+    }
+    if code == 68 {
+        return "entry-already-exists";
+    }
+    if code == 69 {
+        return "object-class-mods-prohibited";
+    }
+    if code == 71 {
+        return "affects-multiple-dsas";
+    }
+    if code == 80 {
+        return "other";
+    }
+    return "unknown";
+}
+/// Stable lowercase name for an LDAP result code.
+export fn ldapResultCodeName(code: int): string => _resultCodeNameValue(code);
+export fn LdapResult.isSuccess(self: &Self): bool => self.code == 0;
+export fn LdapResult.isReferral(self: &Self): bool => self.code == 10;
+export fn LdapResult.codeName(self: &Self): string => _resultCodeNameValue(self.code);
+
+// ---------------------------------------------------------------------------
+// LDAP session operations
+
+fn _nextId(session: &mut LdapSession): Result<int, LdapError> {
+    if session._closed {
+        return Err(_connectionClosed());
+    }
+    const id = session._nextMessageId;
+    if id < 1 || id > 2147483647 {
+        return Err(_protocolError("ldap.message.id", "LDAP message ID is outside the accepted range"));
+    }
+    if id == 2147483647 {
+        session._nextMessageId = 1;
+    } else {
+        session._nextMessageId = id + 1;
+    }
+    return Ok(id);
+}
+fn _sendOperation<T: LdapTransport>(session: &mut LdapSession, transport: &mut T, operation: &BerElement): Result<int, LdapError> {
+    const id = _nextId(session)?;
+    const bytes = _messageBytes(id, operation, &session._options.limits)?;
+    transport.writeAll(&bytes)?;
+    return Ok(id);
+}
+/// Opens a session on a caller-owned transport. No protocol message is sent
+/// until bind or search.
+export fn ldapOpen<T: LdapTransport>(transport: &mut T, options: &LdapClientOptions): Result<LdapSession, LdapError> {
+    validateLdapClientOptions(options)?;
+    transport.connect()?;
+    return Ok(new LdapSession {
+        _nextMessageId: 1, _pending: [], _bound: false, _closed: false, _options: clone(options)
+    });
+}
+/// Whether a simple bind has succeeded.
+export fn LdapSession.bound(self: &Self): bool => self._bound;
+/// Whether this session has sent unbind or been closed.
+export fn LdapSession.closed(self: &Self): bool => self._closed;
+/// Whether the caller-supplied transport reports TLS.
+export fn LdapSession.secure<T: LdapTransport>(self: &Self, transport: &T): bool => transport.secure();
+/// Sends a simple bind. The LDAP result is returned even when it is not
+/// success; callers inspect `isSuccess` and `code`. Transport and protocol
+/// failures are errors.
+export fn ldapSimpleBind<T: LdapTransport>(session: &mut LdapSession, transport: &mut T, dn: &string, password: &string): Result<LdapResult, LdapError> {
+    if session._closed {
+        return Err(_connectionClosed());
+    }
+    const operation = _bindOperation(dn, password)?;
+    const id = _sendOperation(session, transport, &operation)?;
+    const message = _readMessage(session, transport, id)?;
+    if message.operation.tag != _LDAP_BIND_RESPONSE {
+        return Err(_protocolError("ldap.bind.response", "LDAP bind response has an unexpected operation tag"));
+    }
+    const result = _parseResult(&message.operation, &session._options)?;
+    session._bound = result.isSuccess();
+    return Ok(result);
+}
+fn _closeFailedSession<T: LdapTransport>(session: &mut LdapSession, transport: &mut T) {
+    session._closed = true;
+    session._bound = false;
+    transport.close();
+}
+/// Performs one LDAP search. Entries and referrals are bounded by the session
+/// options and the request size limit. The returned result may be a non-zero
+/// LDAP result code; a referral is rejected or collected according to the
+/// configured referral policy.
+export fn ldapSearch<T: LdapTransport>(session: &mut LdapSession, transport: &mut T, request: &LdapSearchRequest): Result<LdapSearchResult, LdapError> {
+    if session._closed {
+        return Err(_connectionClosed());
+    }
+    const operation = _searchOperation(request)?;
+    let maxEntries = session._options.maxEntries;
+    if request.sizeLimit > 0 && request.sizeLimit < maxEntries {
+        maxEntries = request.sizeLimit;
+    }
+    const id = _sendOperation(session, transport, &operation)?;
+    let entries: LdapEntry[] = [];
+    let referrals: string[] = [];
+    while true {
+        const message = match _readMessage(session, transport, id) {
+            Ok(value) => value, Err(error) => {
+                _closeFailedSession(session, transport);
+                return Err(error);
+            },
+        };
+        if message.operation.tag == _LDAP_SEARCH_ENTRY {
+            if entries.length >= maxEntries {
+                _closeFailedSession(session, transport);
+                return Err(_limit("ldap.search.entries", "LDAP search returned more entries than the configured limit"));
+            }
+            const entry = match _parseEntry(&message.operation, &session._options) {
+                Ok(value) => value, Err(error) => {
+                    _closeFailedSession(session, transport);
+                    return Err(error);
+                },
+            };
+            entries.push(entry);
+            continue;
+        }
+        if message.operation.tag == _LDAP_SEARCH_REFERENCE {
+            const found = match _parseReference(&message.operation, &session._options) {
+                Ok(value) => value, Err(error) => {
+                    _closeFailedSession(session, transport);
+                    return Err(error);
+                },
+            };
+            if session._options.referralPolicy == LdapReferralPolicy.Reject {
+                _closeFailedSession(session, transport);
+                return Err(_error(LdapErrorKind.ReferralRejected, "ldap.referral.rejected", "LDAP search reference was rejected by policy"));
+            }
+            if referrals.length + found.length > session._options.maxReferrals {
+                _closeFailedSession(session, transport);
+                return Err(_limit("ldap.referral.limit", "LDAP referral count exceeds the configured limit"));
+            }
+            referrals.pushAll(found);
+            continue;
+        }
+        if message.operation.tag == _LDAP_SEARCH_DONE {
+            const result = match _parseResult(&message.operation, &session._options) {
+                Ok(value) => value, Err(error) => {
+                    _closeFailedSession(session, transport);
+                    return Err(error);
+                },
+            };
+            if session._options.referralPolicy == LdapReferralPolicy.Reject && result.referrals.length > 0 {
+                return Err(_error(LdapErrorKind.ReferralRejected, "ldap.referral.rejected", "LDAP result referral was rejected by policy"));
+            }
+            if referrals.length + result.referrals.length > session._options.maxReferrals {
+                return Err(_limit("ldap.referral.limit", "LDAP referral count exceeds the configured limit"));
+            }
+            referrals.pushAll(result.referrals);
+            return Ok(new LdapSearchResult {
+                entries: entries, referrals: referrals, result: result
+            });
+        }
+        _closeFailedSession(session, transport);
+        return Err(_protocolError("ldap.search.operation", "LDAP search returned an unexpected operation"));
+    }
+    return Err(_protocolError("ldap.search.operation", "LDAP search ended without a result"));
+}
+fn _unbindOperation(): BerElement {
+    let empty: u8[] = [];
+    return berApplicationPrimitive(2, &empty);
+}
+/// Sends an unbind request and marks the session closed. The transport is left
+/// open for the caller to close or reuse after a final drain.
+export fn ldapUnbind<T: LdapTransport>(session: &mut LdapSession, transport: &mut T): Result<null, LdapError> {
+    if session._closed {
+        return Err(_connectionClosed());
+    }
+    const operation = _unbindOperation();
+    const id = _sendOperation(session, transport, &operation)?;
+    session._closed = true;
+    session._bound = false;
+    const ignored = id;
+    return Ok(null);
+}
+/// Sends unbind when needed and closes the transport. Idempotent.
+export fn ldapClose<T: LdapTransport>(session: &mut LdapSession, transport: &mut T) {
+    if !session._closed {
+        const ignored = ldapUnbind(session, transport);
+    }
+    transport.close();
+    session._closed = true;
+    session._bound = false;
+}
+
+// ---------------------------------------------------------------------------
+// TCP transport
+
+/// Plain LDAP TCP transport. Reads and writes use per-call deadlines derived
+/// from `timeoutMillis`; TLS is not implied.
+export struct LdapTcpTransport {
+    private _host: string;
+    private _port: int;
+    private _timeoutMillis: int;
+    private _socket: TcpSocket | null;
+    private _connected: bool;
+    private _closed: bool;
+}
+fn _validHost(host: &string): bool {
+    if host.length < 1 || host.length > 253 {
+        return false;
+    }
+    let index = 0;
+    while index < host.length {
+        const unit = _unit(host, index);
+        if unit <= 32 || unit >= 127 {
+            return false;
+        }
+        if unit == 47 || unit == 64 || unit == 92 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+/// Creates an unconnected plain TCP LDAP transport.
+export fn ldapTcpTransport(host: &string, port: int, timeoutMillis: int): Result<LdapTcpTransport, LdapError> {
+    if !_validHost(host) {
+        return Err(_invalidOptions("ldap.transport.host", "LDAP host is invalid"));
+    }
+    if port < 1 || port > 65535 {
+        return Err(_invalidOptions("ldap.transport.port", "LDAP port is outside 1..65535"));
+    }
+    if timeoutMillis < 1 || timeoutMillis > LDAP_MAX_TIMEOUT_MILLIS {
+        return Err(_invalidOptions("ldap.transport.timeout", "LDAP timeout is outside the accepted range"));
+    }
+    return Ok(new LdapTcpTransport {
+        _host: clone(host), _port: port, _timeoutMillis: timeoutMillis, _socket: null, _connected: false, _closed: false
+    });
+}
+fn _deadline(timeoutMillis: int): u64 => monotonicNanos() + u64(timeoutMillis) * u64(1000000);
+export fn LdapTcpTransport.connect(self: &mut Self): Result<null, LdapError> {
+    if self._closed {
+        return Err(_connectionClosed());
+    }
+    if self._connected {
+        return Ok(null);
+    }
+    const socket = match connectTcp(&self._host, self._port) {
+        Ok(value) => value, Err(_) => {
+            return Err(_transportFailure("ldap.transport.connect", "LDAP TCP connection failed"));
+        },
+    };
+    self._socket = socket;
+    self._connected = true;
+    return Ok(null);
+}
+export fn LdapTcpTransport.writeAll(self: &mut Self, bytes: &u8[]): Result<null, LdapError> {
+    if !self._connected {
+        return Err(_connectionClosed());
+    }
+    match &self._socket {
+        socket: TcpSocket => {
+            return match tcpWriteAllUntil(socket, bytes, _deadline(self._timeoutMillis)) {
+                Ok(_) => Ok(null), Err(_) => Err(_transportFailure("ldap.transport.write", "LDAP TCP write failed"))
+            };
+        }, null => {
+            return Err(_connectionClosed());
+        }
+    }
+}
+export fn LdapTcpTransport.readSome(self: &mut Self, capacity: int): Result<LdapRead, LdapError> {
+    if !self._connected {
+        return Err(_connectionClosed());
+    }
+    if capacity < 1 || capacity > 65536 {
+        return Err(_invalidOptions("ldap.transport.read", "LDAP read capacity is outside the accepted range"));
+    }
+    match &self._socket {
+        socket: TcpSocket => {
+            const read = match tcpReadUntil(socket, capacity, _deadline(self._timeoutMillis)) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_transportFailure("ldap.transport.read", "LDAP TCP read failed"));
+                },
+            };
+            return Ok(new LdapRead {
+                bytes: clone(&read.bytes), eof: read.eof
+            });
+        }, null => {
+            return Err(_connectionClosed());
+        }
+    }
+}
+export fn LdapTcpTransport.close(self: &mut Self) {
+    if self._connected {
+        match &mut self._socket {
+            socket: TcpSocket => {
+                closeTcp(socket);
+            }, null => {}
+        }
+    }
+    self._socket = null;
+    self._connected = false;
+    self._closed = true;
+}
+export fn LdapTcpTransport.secure(self: &Self): bool => false;
+
+// ---------------------------------------------------------------------------
+// TLS transport
+
+const _TLS_VERIFY_PEER: int = 1;
+const _TLS_CTRL_SET_TLSEXT_HOSTNAME: int = 55;
+const _TLS_CTRL_SET_MIN_PROTO_VERSION: int = 123;
+const _TLS1_2_VERSION: int = 771;
+const _SSL_ERROR_SSL: int = 1;
+const _SSL_ERROR_WANT_READ: int = 2;
+const _SSL_ERROR_WANT_WRITE: int = 3;
+const _SSL_ERROR_SYSCALL: int = 5;
+const _SSL_ERROR_ZERO_RETURN: int = 6;
+struct _TlsSymbols {
+    init: u64 = u64(0);
+    clientMethod: u64 = u64(0);
+    ctxNew: u64 = u64(0);
+    ctxFree: u64 = u64(0);
+    ctxSetVerify: u64 = u64(0);
+    ctxSetDefaultVerifyPaths: u64 = u64(0);
+    ctxLoadVerifyLocations: u64 = u64(0);
+    ctxCtrl: u64 = u64(0);
+    sslNew: u64 = u64(0);
+    sslFree: u64 = u64(0);
+    sslSetFd: u64 = u64(0);
+    sslCtrl: u64 = u64(0);
+    sslSet1Host: u64 = u64(0);
+    sslConnect: u64 = u64(0);
+    sslGetError: u64 = u64(0);
+    sslGetVerifyResult: u64 = u64(0);
+    sslReadEx: u64 = u64(0);
+    sslWriteEx: u64 = u64(0);
+    sslShutdown: u64 = u64(0);
+}
+const _tlsProviderState: Shared<u64> = share(u64(0));
+@cfg((os == "macos" || os == "linux") && (arch == "aarch64" || arch == "x86_64")) {
+    import native fn _tlsOpen(path: Pointer, flags: int): Pointer from "c" as "dlopen";
+    import native fn _tlsCloseLibrary(handle: Pointer): int from "c" as "dlclose";
+    import native fn _tlsLookup(handle: Pointer, name: Pointer): Pointer from "c" as "dlsym";
+    import native fn _tlsInit(function: Pointer, options: u64, settings: Pointer): int from "pointer";
+    import native fn _tlsClientMethod(function: Pointer): Pointer from "pointer";
+    import native fn _tlsCtxNew(function: Pointer, method: Pointer): Pointer from "pointer";
+    import native fn _tlsCtxFree(function: Pointer, context: Pointer): void from "pointer";
+    import native fn _tlsCtxSetVerify(function: Pointer, context: Pointer, mode: int, callback: Pointer): void from "pointer";
+    import native fn _tlsCtxDefaultPaths(function: Pointer, context: Pointer): int from "pointer";
+    import native fn _tlsCtxLoadVerify(function: Pointer, context: Pointer, caFile: Pointer, caPath: Pointer): int from "pointer";
+    import native fn _tlsCtxCtrl(function: Pointer, context: Pointer, command: int, argument: i64, data: Pointer): i64 from "pointer";
+    import native fn _tlsSslNew(function: Pointer, context: Pointer): Pointer from "pointer";
+    import native fn _tlsSslFree(function: Pointer, session: Pointer): void from "pointer";
+    import native fn _tlsSslSetFd(function: Pointer, session: Pointer, fd: int): int from "pointer";
+    import native fn _tlsSslCtrl(function: Pointer, session: Pointer, command: int, argument: i64, data: Pointer): i64 from "pointer";
+    import native fn _tlsSslSetHost(function: Pointer, session: Pointer, host: Pointer): int from "pointer";
+    import native fn _tlsSslConnect(function: Pointer, session: Pointer): int from "pointer";
+    import native fn _tlsSslGetError(function: Pointer, session: Pointer, result: int): int from "pointer";
+    import native fn _tlsSslVerifyResult(function: Pointer, session: Pointer): i64 from "pointer";
+    import native fn _tlsSslRead(function: Pointer, session: Pointer, buffer: Pointer, capacity: u64, received: &mut u64): int from "pointer";
+    import native fn _tlsSslWrite(function: Pointer, session: Pointer, buffer: Pointer, capacity: u64, written: &mut u64): int from "pointer";
+    import native fn _tlsSslShutdown(function: Pointer, session: Pointer): int from "pointer";
+    import native fn _tlsCloseFd(fd: int): int from "c" as "close";
+    @cfg(os == "macos") {
+        fn _tlsCandidates(): string[] => ["/opt/homebrew/lib/libssl.4.dylib", "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "/opt/homebrew/lib/libssl.3.dylib", "/usr/local/lib/libssl.3.dylib", "/usr/local/opt/openssl@3/lib/libssl.3.dylib", "libssl.3.dylib", "libssl.dylib"];
+    }
+    @cfg(os == "linux") {
+        fn _tlsCandidates(): string[] => ["libssl.so.3", "/usr/lib/x86_64-linux-gnu/libssl.so.3", "/usr/lib/aarch64-linux-gnu/libssl.so.3", "libssl.so"];
+    }
+    unsafe fn _tlsOpenLibrary(path: &string): Result<u64, LdapError> {
+        if !_validUTF8Bounded(path, 4096, false) {
+            return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.provider.path", "TLS provider path is invalid"));
+        }
+        const encoded = match packUtf8(path) {
+            Ok(value) => value, Err(_) => {
+                return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.provider.path", "TLS provider path is invalid"));
+            },
+        };
+        const address = encoded.address();
+        defer {
+            unsafe freePacked(unsafe fromAddress(address));
+        }
+        const loaded = _tlsOpen(unsafe fromAddress(address), 2);
+        if loaded.isNull() {
+            return Ok(u64(0));
+        }
+        return Ok(loaded.address());
+    }
+    unsafe fn _tlsFindSymbol(handle: u64, name: &string): Result<u64, LdapError> {
+        const encoded = match packUtf8(name) {
+            Ok(value) => value, Err(_) => {
+                return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.provider.symbols", "TLS provider does not export the required symbols"));
+            },
+        };
+        const address = encoded.address();
+        defer {
+            unsafe freePacked(unsafe fromAddress(address));
+        }
+        const found = _tlsLookup(unsafe fromAddress(handle), unsafe fromAddress(address));
+        if found.isNull() {
+            return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.provider.symbols", "TLS provider does not export the required symbols"));
+        }
+        return Ok(found.address());
+    }
+    unsafe fn _tlsResolve(handle: u64): Result<_TlsSymbols, LdapError> => Ok(new _TlsSymbols {
+        init: _tlsFindSymbol(handle, "OPENSSL_init_ssl")?, clientMethod: _tlsFindSymbol(handle, "TLS_client_method")?, ctxNew: _tlsFindSymbol(handle, "SSL_CTX_new")?, ctxFree: _tlsFindSymbol(handle, "SSL_CTX_free")?, ctxSetVerify: _tlsFindSymbol(handle, "SSL_CTX_set_verify")?, ctxSetDefaultVerifyPaths: _tlsFindSymbol(handle, "SSL_CTX_set_default_verify_paths")?, ctxLoadVerifyLocations: _tlsFindSymbol(handle, "SSL_CTX_load_verify_locations")?, ctxCtrl: _tlsFindSymbol(handle, "SSL_CTX_ctrl")?, sslNew: _tlsFindSymbol(handle, "SSL_new")?, sslFree: _tlsFindSymbol(handle, "SSL_free")?, sslSetFd: _tlsFindSymbol(handle, "SSL_set_fd")?, sslCtrl: _tlsFindSymbol(handle, "SSL_ctrl")?, sslSet1Host: _tlsFindSymbol(handle, "SSL_set1_host")?, sslConnect: _tlsFindSymbol(handle, "SSL_connect")?, sslGetError: _tlsFindSymbol(handle, "SSL_get_error")?, sslGetVerifyResult: _tlsFindSymbol(handle, "SSL_get_verify_result")?, sslReadEx: _tlsFindSymbol(handle, "SSL_read_ex")?, sslWriteEx: _tlsFindSymbol(handle, "SSL_write_ex")?, sslShutdown: _tlsFindSymbol(handle, "SSL_shutdown")?
+    });
+    unsafe fn _tlsProviderHandle(): Result<u64, LdapError> {
+        const cached = read(_tlsProviderState, value => value);
+        if cached != u64(0) {
+            return Ok(cached);
+        }
+        const candidates = _tlsCandidates();
+        let index = 0;
+        while index < candidates.length {
+            const opened = match _tlsOpenLibrary(&candidates[index]) {
+                Ok(value) => value, Err(_) => {
+                    index += 1;
+                    continue;
+                },
+            };
+            if opened != u64(0) {
+                const symbols = match _tlsResolve(opened) {
+                    Ok(value) => value, Err(_) => {
+                        const ignored = _tlsCloseLibrary(unsafe fromAddress(opened));
+                        index += 1;
+                        continue;
+                    },
+                };
+                const initialized = _tlsInit(unsafe fromAddress(symbols.init), u64(0), nullPointer());
+                if initialized != 1 {
+                    const ignored = _tlsCloseLibrary(unsafe fromAddress(opened));
+                    index += 1;
+                    continue;
+                }
+                write(_tlsProviderState, value => {
+                    value = opened;
+                });
+                return Ok(opened);
+            }
+            index += 1;
+        }
+        return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.provider.unavailable", "OpenSSL TLS provider is unavailable"));
+    }
+    unsafe fn _tlsProbe(path: &string): Result<string, LdapError> {
+        const handle = _tlsOpenLibrary(path)?;
+        if handle == u64(0) {
+            return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.provider.unavailable", "OpenSSL TLS provider is unavailable"));
+        }
+        defer {
+            const ignored = _tlsCloseLibrary(unsafe fromAddress(handle));
+        }
+        const symbols = _tlsResolve(handle)?;
+        const initialized = _tlsInit(unsafe fromAddress(symbols.init), u64(0), nullPointer());
+        if initialized != 1 {
+            return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.provider.init", "OpenSSL TLS provider initialization failed"));
+        }
+        return Ok("openssl");
+    }
+    unsafe fn _tlsCloseNative(symbols: &_TlsSymbols, fd: int, context: u64, session: u64, graceful: bool) {
+        if session != u64(0) {
+            if graceful {
+                const ignored = _tlsSslShutdown(unsafe fromAddress(symbols.sslShutdown), unsafe fromAddress(session));
+            }
+            _tlsSslFree(unsafe fromAddress(symbols.sslFree), unsafe fromAddress(session));
+        }
+        if context != u64(0) {
+            _tlsCtxFree(unsafe fromAddress(symbols.ctxFree), unsafe fromAddress(context));
+        }
+        if fd >= 0 {
+            const ignored = _tlsCloseFd(fd);
+        }
+    }
+    unsafe fn _tlsForceClose(fd: int) {
+        if fd >= 0 {
+            const ignored = _tlsCloseFd(fd);
+        }
+    }
+} else {
+    unsafe fn _tlsProviderHandle(): Result<u64, LdapError> => Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.provider.unavailable", "OpenSSL TLS provider is unavailable on this target"));
+    unsafe fn _tlsProbe(path: &string): Result<string, LdapError> => Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.provider.unavailable", "OpenSSL TLS provider is unavailable on this target"));
+    unsafe fn _tlsCloseNative(symbols: &_TlsSymbols, fd: int, context: u64, session: u64, graceful: bool) {}
+    unsafe fn _tlsForceClose(fd: int) {}
+}
+/// Reports whether an OpenSSL TLS provider with hostname verification is
+/// available on this target.
+export fn ldapTlsProviderAvailable(): bool => match unsafe _tlsProviderHandle() {
+    Ok(_) => {
+        return true;
+    }, Err(_) => {
+        return false;
+    },
+};
+/// Diagnostic seam: resolves only the supplied provider path.
+export fn probeLdapTlsProvider(path: &string): Result<string, LdapError> => unsafe _tlsProbe(path);
+
+/// LDAPS transport over OpenSSL 3+. Server certificates are verified against
+/// the caller CA file or the provider default trust store, the hostname is
+/// verified, and TLS 1.2 is the minimum protocol.
+export struct LdapTlsTransport {
+    private _host: string;
+    private _port: int;
+    private _timeoutMillis: int;
+    private _caFile: string;
+    private _fd: int;
+    private _context: u64;
+    private _session: u64;
+    private _connected: bool;
+    private _closed: bool;
+}
+/// Creates an unconnected LDAPS transport. `caFile` may be empty to use the
+/// provider default trust store; certificate and hostname verification are
+/// never disabled.
+export fn ldapTlsTransport(host: &string, port: int, caFile: &string, timeoutMillis: int): Result<LdapTlsTransport, LdapError> {
+    if !_validHost(host) {
+        return Err(_invalidOptions("ldap.transport.host", "LDAP host is invalid"));
+    }
+    if port < 1 || port > 65535 {
+        return Err(_invalidOptions("ldap.transport.port", "LDAP port is outside 1..65535"));
+    }
+    if caFile.length > 0 && !_printableText(caFile, 4096, false) {
+        return Err(_invalidOptions("ldap.transport.ca", "LDAP CA path is invalid"));
+    }
+    if timeoutMillis < 1 || timeoutMillis > LDAP_MAX_TIMEOUT_MILLIS {
+        return Err(_invalidOptions("ldap.transport.timeout", "LDAP timeout is outside the accepted range"));
+    }
+    return Ok(new LdapTlsTransport {
+        _host: clone(host), _port: port, _timeoutMillis: timeoutMillis, _caFile: clone(caFile), _fd: - 1, _context: u64(0), _session: u64(0), _connected: false, _closed: false
+    });
+}
+unsafe fn _tlsConnectTransport(state: &mut LdapTlsTransport): Result<null, LdapError> {
+    if state._closed {
+        return Err(_connectionClosed());
+    }
+    if state._connected {
+        return Ok(null);
+    }
+    const provider = _tlsProviderHandle()?;
+    const symbols = _tlsResolve(provider)?;
+    const socket = match connectTcp(&state._host, state._port) {
+        Ok(value) => value, Err(_) => {
+            return Err(_transportFailure("ldap.tls.connect", "LDAP TLS connection failed"));
+        },
+    };
+    const fd = match unsafe takeTcpDescriptor(socket) {
+        Ok(value) => value, Err(_) => {
+            return Err(_transportFailure("ldap.tls.connect", "LDAP TLS connection failed"));
+        },
+    };
+    let context = u64(0);
+    let session = u64(0);
+    let ready = false;
+    defer {
+        if !ready {
+            _tlsCloseNative(&symbols, fd, context, session, false);
+        }
+    }
+    const method = _tlsClientMethod(unsafe fromAddress(symbols.clientMethod));
+    if method.isNull() {
+        return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.provider.init", "TLS client method is unavailable"));
+    }
+    const createdContext = _tlsCtxNew(unsafe fromAddress(symbols.ctxNew), method);
+    if createdContext.isNull() {
+        return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.context", "TLS context allocation failed"));
+    }
+    context = createdContext.address();
+    _tlsCtxSetVerify(unsafe fromAddress(symbols.ctxSetVerify), unsafe fromAddress(context), _TLS_VERIFY_PEER, nullPointer());
+    const minimum = _tlsCtxCtrl(unsafe fromAddress(symbols.ctxCtrl), unsafe fromAddress(context), _TLS_CTRL_SET_MIN_PROTO_VERSION, i64(_TLS1_2_VERSION), nullPointer());
+    if minimum != i64(1) {
+        return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.configuration", "TLS 1.2 minimum could not be configured"));
+    }
+    if state._caFile.length > 0 {
+        const caFile = match packUtf8(&state._caFile) {
+            Ok(value) => value, Err(_) => {
+                return Err(_invalidOptions("ldap.transport.ca", "LDAP CA path is invalid"));
+            },
+        };
+        const caAddress = caFile.address();
+        defer {
+            unsafe freePacked(unsafe fromAddress(caAddress));
+        }
+        const loaded = _tlsCtxLoadVerify(unsafe fromAddress(symbols.ctxLoadVerifyLocations), unsafe fromAddress(context), unsafe fromAddress(caAddress), nullPointer());
+        if loaded != 1 {
+            return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.trust", "TLS CA file could not be loaded"));
+        }
+    } else {
+        const loaded = _tlsCtxDefaultPaths(unsafe fromAddress(symbols.ctxSetDefaultVerifyPaths), unsafe fromAddress(context));
+        if loaded != 1 {
+            return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.trust", "TLS default trust store is unavailable"));
+        }
+    }
+    const createdSession = _tlsSslNew(unsafe fromAddress(symbols.sslNew), unsafe fromAddress(context));
+    if createdSession.isNull() {
+        return Err(_error(LdapErrorKind.ProviderUnavailable, "ldap.tls.session", "TLS session allocation failed"));
+    }
+    session = createdSession.address();
+    if _tlsSslSetFd(unsafe fromAddress(symbols.sslSetFd), unsafe fromAddress(session), fd) != 1 {
+        return Err(_transportFailure("ldap.tls.fd", "TLS socket attachment failed"));
+    }
+    const host = match packUtf8(&state._host) {
+        Ok(value) => value, Err(_) => {
+            return Err(_invalidOptions("ldap.transport.host", "LDAP host is invalid"));
+        },
+    };
+    const hostAddress = host.address();
+    defer {
+        unsafe freePacked(unsafe fromAddress(hostAddress));
+    }
+    if _tlsSslSetHost(unsafe fromAddress(symbols.sslSet1Host), unsafe fromAddress(session), unsafe fromAddress(hostAddress)) != 1 {
+        return Err(_transportFailure("ldap.tls.hostname", "TLS hostname verification could not be configured"));
+    }
+    const sni = _tlsSslCtrl(unsafe fromAddress(symbols.sslCtrl), unsafe fromAddress(session), _TLS_CTRL_SET_TLSEXT_HOSTNAME, i64(0), unsafe fromAddress(hostAddress));
+    if sni != i64(1) {
+        return Err(_transportFailure("ldap.tls.sni", "TLS server name indication could not be configured"));
+    }
+    const handshake = _tlsSslConnect(unsafe fromAddress(symbols.sslConnect), unsafe fromAddress(session));
+    if handshake != 1 {
+        const code = _tlsSslGetError(unsafe fromAddress(symbols.sslGetError), unsafe fromAddress(session), handshake);
+        if code == _SSL_ERROR_WANT_READ || code == _SSL_ERROR_WANT_WRITE || code == _SSL_ERROR_SYSCALL {
+            return Err(_transportFailure("ldap.tls.handshake", "LDAP TLS handshake failed or timed out"));
+        }
+        return Err(_error(LdapErrorKind.TransportFailure, "ldap.tls.handshake", "LDAP TLS handshake failed"));
+    }
+    const verified = _tlsSslVerifyResult(unsafe fromAddress(symbols.sslGetVerifyResult), unsafe fromAddress(session));
+    if verified != i64(0) {
+        return Err(_error(LdapErrorKind.TransportFailure, "ldap.tls.certificate", "LDAP TLS server certificate was rejected"));
+    }
+    state._fd = fd;
+    state._context = context;
+    state._session = session;
+    state._connected = true;
+    ready = true;
+    return Ok(null);
+}
+unsafe fn _tlsWriteTransport(state: &mut LdapTlsTransport, symbols: &_TlsSymbols, bytes: &u8[]): Result<null, LdapError> {
+    if bytes.length == 0 {
+        return Ok(null);
+    }
+    const packed = packBytes(bytes);
+    const address = packed.address();
+    defer {
+        unsafe freePacked(unsafe fromAddress(address));
+    }
+    let written = 0;
+    while written < bytes.length {
+        let amount: u64 = u64(0);
+        const result = _tlsSslWrite(unsafe fromAddress(symbols.sslWriteEx), unsafe fromAddress(state._session), unsafe fromAddress(address + u64(written)), u64(bytes.length - written), amount);
+        if result != 1 {
+            return Err(_transportFailure("ldap.tls.write", "LDAP TLS write failed"));
+        }
+        if amount == u64(0) {
+            return Err(_transportFailure("ldap.tls.write", "LDAP TLS write made no progress"));
+        }
+        written += int(amount);
+    }
+    return Ok(null);
+}
+unsafe fn _tlsReadTransport(state: &mut LdapTlsTransport, symbols: &_TlsSymbols, capacity: int): Result<LdapRead, LdapError> {
+    const buffer = allocate(u64(capacity));
+    const address = buffer.address();
+    defer {
+        unsafe release(unsafe fromAddress(address));
+    }
+    let received: u64 = u64(0);
+    const result = _tlsSslRead(unsafe fromAddress(symbols.sslReadEx), unsafe fromAddress(state._session), unsafe fromAddress(address), u64(capacity), received);
+    if result == 1 {
+        if received == u64(0) {
+            return Ok(new LdapRead {
+                bytes: [], eof: true
+            });
+        }
+        if received > u64(capacity) {
+            return Err(_transportFailure("ldap.tls.read", "LDAP TLS read exceeded its buffer"));
+        }
+        const bytes = match readBytes(unsafe fromAddress(address), int(received)) {
+            Ok(value) => value, Err(_) => {
+                return Err(_transportFailure("ldap.tls.read", "LDAP TLS read failed"));
+            },
+        };
+        return Ok(new LdapRead {
+            bytes: bytes, eof: false
+        });
+    }
+    const code = _tlsSslGetError(unsafe fromAddress(symbols.sslGetError), unsafe fromAddress(state._session), result);
+    if code == _SSL_ERROR_ZERO_RETURN {
+        return Ok(new LdapRead {
+            bytes: [], eof: true
+        });
+    }
+    return Err(_transportFailure("ldap.tls.read", "LDAP TLS read failed"));
+}
+export fn LdapTlsTransport.connect(self: &mut Self): Result<null, LdapError> => unsafe _tlsConnectTransport(self);
+export fn LdapTlsTransport.writeAll(self: &mut Self, bytes: &u8[]): Result<null, LdapError> {
+    if !self._connected || self._session == u64(0) {
+        return Err(_connectionClosed());
+    }
+    const provider = unsafe _tlsProviderHandle()?;
+    const symbols = unsafe _tlsResolve(provider)?;
+    return unsafe _tlsWriteTransport(self, &symbols, bytes);
+}
+export fn LdapTlsTransport.readSome(self: &mut Self, capacity: int): Result<LdapRead, LdapError> {
+    if !self._connected || self._session == u64(0) {
+        return Err(_connectionClosed());
+    }
+    if capacity < 1 || capacity > 65536 {
+        return Err(_invalidOptions("ldap.transport.read", "LDAP read capacity is outside the accepted range"));
+    }
+    const provider = unsafe _tlsProviderHandle()?;
+    const symbols = unsafe _tlsResolve(provider)?;
+    return unsafe _tlsReadTransport(self, &symbols, capacity);
+}
+export fn LdapTlsTransport.close(self: &mut Self) {
+    if self._connected || self._session != u64(0) {
+        const provider = match unsafe _tlsProviderHandle() {
+            Ok(value) => value, Err(_) => u64(0),
+        };
+        if provider != u64(0) {
+            const resolved = unsafe _tlsResolve(provider);
+            match resolved {
+                Ok(symbols) => {
+                    unsafe _tlsCloseNative(&symbols, self._fd, self._context, self._session, true);
+                }, Err(_) => {
+                    unsafe _tlsForceClose(self._fd);
+                },
+            };
+        } else {
+            unsafe _tlsForceClose(self._fd);
+        }
+    }
+    self._fd = - 1;
+    self._context = u64(0);
+    self._session = u64(0);
+    self._connected = false;
+    self._closed = true;
+}
+export fn LdapTlsTransport.secure(self: &Self): bool => true;

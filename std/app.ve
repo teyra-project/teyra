@@ -18,7 +18,7 @@ import {
 }
 from "std/tcp_server";
 import {
-    IoLoop, IoLoopError
+    IoLoop, IoLoopError, IoWaitHandle
 }
 from "std/io_loop";
 import {
@@ -500,6 +500,17 @@ struct _PlaygroundRuntime {
     ready: bool;
     rate: Shared<_PlaygroundRate>;
 }
+struct _Lifecycle {
+    enabled: bool;
+    draining: bool;
+    startedNanos: u64;
+    deadlineNanos: u64;
+    inFlight: int;
+    peakInFlight: int;
+    requests: u64;
+    hook: ShutdownHook | null;
+    hookCalled: bool;
+}
 struct _AppState {
     name: string;
     environment: Environment;
@@ -514,6 +525,7 @@ struct _AppState {
     listener: TcpListener | null;
     listenHost: string;
     listening: bool;
+    lifecycle: _Lifecycle | null;
     frameworkPaths: string[];
     docs: _DocsRuntime | null;
     playground: _PlaygroundRuntime | null;
@@ -527,7 +539,7 @@ export struct App {
 export fn App.make(name: &string): Self => new Self {
     _state: share(new _AppState {
         name: name, environment: Environment.Production, routes: [], streams: [], hooks: _emptyHooks(), interceptors: [], errors: [], fallback: null, prefix: "", compiled: null, listener: null,
-        listenHost: "", listening: false, frameworkPaths: [], docs: null, playground: null
+        listenHost: "", listening: false, lifecycle: null, frameworkPaths: [], docs: null, playground: null
     })
 };
 export fn App.name(self: &Self): string => read(self._state, state => state.name);
@@ -1765,7 +1777,7 @@ export fn Plugin.use(self: &Self, plugin: Plugin): Self {
     }
     index = 0;
     while index < streams.length {
-        let ignored = _registerStream(self._state, streams[index].path, clone(streams[index].handler));
+        let ignored = _registerPluginStream(self._state, streams[index].path, clone(streams[index].handler));
         index += 1;
     }
     return clone(self);
@@ -3123,10 +3135,90 @@ fn _driveServe(loop: &IoLoop, future: &Future<Result<HttpServeStats, string>>): 
         poll = future.poll();
     }
 }
+/// Shutdown hook invoked once when a graceful listener starts draining.
+export type ShutdownHook = fn(&DrainStatus): void;
+/// Graceful listener options. `hook` runs synchronously on the shutdown trigger
+/// thread before the drain deadline; it must not block or call back into the
+/// listener.
+export struct ShutdownOptions {
+    hook: ShutdownHook | null = null;
+}
+/// Non-blocking drain snapshot used by the hook and by `App.drainStatus`.
+export struct DrainStatus {
+    draining: bool;
+    inFlight: int;
+    peakInFlight: int;
+    requests: u64;
+    elapsedMillis: i64;
+    remainingMillis: i64;
+    deadlineExceeded: bool;
+    hookCalled: bool;
+}
+/// Result of a graceful listen call. `forced` means the deadline expired and
+/// the listener future was cancelled; `drained` means the owned loop stopped
+/// accepting and finished normally.
+export struct ShutdownReport {
+    accepted: u64;
+    completed: u64;
+    failed: u64;
+    inFlight: int;
+    peakInFlight: int;
+    requests: u64;
+    drained: bool;
+    forced: bool;
+    deadlineExceeded: bool;
+    elapsedMillis: i64;
+    hookCalled: bool;
+    statsAvailable: bool;
+}
+struct _ShutdownStart {
+    started: bool;
+    listener: TcpListener | null;
+}
+struct _ServeOutcome {
+    stats: HttpServeStats;
+    report: ShutdownReport;
+}
 struct _ListenerHandler {
     app: App;
 }
+fn _lifecycleEnter(app: &App) -> bool {
+    const enabled = read(app._state, state => match &state.lifecycle {
+        lifecycle: _Lifecycle => lifecycle.enabled, null => false
+    });
+    if !enabled {
+        return false;
+    }
+    return write(app._state, state => {
+        let entered = false; match &mut state.lifecycle {
+            lifecycle: _Lifecycle => {
+                lifecycle.inFlight += 1; if lifecycle.inFlight > lifecycle.peakInFlight {
+                    lifecycle.peakInFlight = lifecycle.inFlight;
+                }
+                lifecycle.requests += u64(1); entered = true;
+            }, null => {}
+        }
+        return entered;
+    });
+}
+fn _lifecycleLeave(app: &App) {
+    write(app._state, state => {
+        match &mut state.lifecycle {
+            lifecycle: _Lifecycle => {
+                lifecycle.inFlight -= 1; if lifecycle.inFlight < 0 {
+                    lifecycle.inFlight = 0;
+                }
+            }, null => {}
+        }
+    });
+}
 fn _ListenerHandler.handle(self: &Self, request: &HttpRequest): HttpResponse {
+    const tracked = _lifecycleEnter(&self.app);
+    defer {
+        if tracked {
+            _lifecycleLeave(&self.app);
+        }
+    }
     const interceptors = read(self.app._state, state => clone(state.interceptors));
     if interceptors.length == 0 {
         return self.app.dispatch(request);
@@ -3135,19 +3227,199 @@ fn _ListenerHandler.handle(self: &Self, request: &HttpRequest): HttpResponse {
     const core: DispatchNext = (nextRequest: &HttpRequest, nextInfo: &Shared<DispatchInfo>): HttpResponse => _dispatchCore(&self.app, nextRequest, nextInfo);
     return _runInterceptors(&interceptors, 0, request, &info, &core);
 }
-fn _runOwnedListener(self: &App, listener: &TcpListener, options: &ListenOptions): Result<HttpServeStats, AppError> {
+fn _drainStatus(app: &App) -> DrainStatus {
+    const now = monotonicNanos();
+    const lifecycle = read(app._state, state => clone(&state.lifecycle));
+    return match &lifecycle {
+        value: _Lifecycle => {
+            let elapsed = i64(0);
+            let remaining = i64(0);
+            if value.draining {
+                if now > value.startedNanos {
+                    elapsed = i64((now - value.startedNanos) / u64(1000000));
+                }
+                if value.deadlineNanos > now {
+                    remaining = i64((value.deadlineNanos - now) / u64(1000000));
+                }
+            }
+            new DrainStatus {
+                draining: value.draining, inFlight: value.inFlight, peakInFlight: value.peakInFlight, requests: value.requests, elapsedMillis: elapsed, remainingMillis: remaining, deadlineExceeded: value.draining && now >= value.deadlineNanos, hookCalled: value.hookCalled
+            }
+        }, null => new DrainStatus {
+            draining: false, inFlight: 0, peakInFlight: 0, requests: u64(0), elapsedMillis: i64(0), remainingMillis: i64(0), deadlineExceeded: false, hookCalled: false
+        }
+    };
+}
+/// Starts a graceful drain with an explicit deadline. Returns true only for the
+/// first successful call while a shutdown-aware listener is active. The
+/// listener stops accepting immediately; the owned loop waits for the active
+/// request and then completes. A synchronous handler cannot be preempted, so
+/// the deadline is observed at the next loop boundary.
+export fn App.shutdown(self: &Self, deadlineMillis: int): bool {
+    if deadlineMillis < 0 || deadlineMillis > 86400000 {
+        return false;
+    }
+    const now = monotonicNanos();
+    const start = write(self._state, state => {
+        const bound = clone(&state.listener); match &mut state.lifecycle {
+            lifecycle: _Lifecycle => {
+                if lifecycle.draining {
+                    return new _ShutdownStart {
+                        started: false, listener: null
+                    };
+                }
+                lifecycle.draining = true; lifecycle.startedNanos = now; lifecycle.deadlineNanos = now + u64(deadlineMillis) * u64(1000000); return new _ShutdownStart {
+                    started: true, listener: bound
+                };
+            }, null => {}
+        }
+        return new _ShutdownStart {
+            started: false, listener: null
+        };
+    });
+    match &start.listener {
+        value: TcpListener => {
+            const ignored = value.shutdown();
+        }, null => {}
+    }
+    if start.started {
+        const ignored = _callShutdownHook(self);
+    }
+    return start.started;
+}
+/// Non-blocking drain snapshot. Always reports `draining=false` when the app
+/// was not started with `listenWithShutdown`/`listenOnWithShutdown`.
+export fn App.drainStatus(self: &Self): DrainStatus => _drainStatus(self);
+export fn App.draining(self: &Self): bool => read(self._state, state => match &state.lifecycle {
+    lifecycle: _Lifecycle => lifecycle.draining, null => false
+});
+export fn App.inFlight(self: &Self): int => read(self._state, state => match &state.lifecycle {
+    lifecycle: _Lifecycle => lifecycle.inFlight, null => 0
+});
+fn _callShutdownHook(app: &App) -> bool {
+    const status = _drainStatus(app);
+    const hook: ShutdownHook | null = write(app._state, state => {
+        match &mut state.lifecycle {
+            lifecycle: _Lifecycle => {
+                if lifecycle.hookCalled || lifecycle.hook == null {
+                    return null;
+                }
+                lifecycle.hookCalled = true; return clone(&lifecycle.hook);
+            }, null => {}
+        }
+        return null;
+    });
+    match &hook {
+        value: ShutdownHook => {
+            value(&status);
+            return true;
+        }, null => {}
+    }
+    return false;
+}
+fn _reportFor(stats: HttpServeStats, status: DrainStatus, drained: bool, forced: bool, statsAvailable: bool) -> ShutdownReport {
+    return new ShutdownReport {
+        accepted: stats.accepted, completed: stats.completed, failed: stats.failed, inFlight: status.inFlight, peakInFlight: status.peakInFlight, requests: status.requests, drained: drained, forced: forced, deadlineExceeded: status.deadlineExceeded, elapsedMillis: status.elapsedMillis, hookCalled: status.hookCalled, statsAvailable: statsAvailable
+    };
+}
+fn _emptyStats(): HttpServeStats => new HttpServeStats {
+    accepted: u64(0), completed: u64(0), failed: u64(0)
+};
+fn _driveServeShutdown(loop: &IoLoop, future: &Future<Result<HttpServeStats, string>>, app: &App) -> Result<ShutdownReport, AppError> {
+    let timer: IoWaitHandle | null = null;
+    let forced = false;
+    let hookAttempted = false;
+    while true {
+        const status = _drainStatus(app);
+        if status.draining && !status.hookCalled && !hookAttempted {
+            hookAttempted = true;
+            const ignored = _callShutdownHook(app);
+        }
+        match future.poll() {
+            Poll.Ready(result) => {
+                return match result {
+                    Ok(stats) => {
+                        return Ok(_reportFor(stats, _drainStatus(app), true, forced, true));
+                    }, Err(message) => {
+                        return Err(_appError(message));
+                    }
+                };
+            }, Poll.Cancelled => {
+                return Ok(_reportFor(_emptyStats(), _drainStatus(app), false, true, false));
+            }, Poll.Pending => {}
+        }
+        if status.draining {
+            if timer != null {
+                match timer.future().poll() {
+                    Poll.Ready(_) => {
+                        timer = null;
+                    }, _ => {}
+                }
+            }
+            if timer == null && !status.deadlineExceeded {
+                const wait = match status.remainingMillis {
+                    value: i64 => match value < i64(1) {
+                        true => 1, false => int(value)
+                    }
+                };
+                timer = match loop.sleep(wait) {
+                    Ok(value) => value, Err(_) => null
+                };
+            }
+            if status.deadlineExceeded {
+                if future.cancel() {
+                    forced = true;
+                }
+                let spins = 0;
+                while spins < 4096 {
+                    match future.poll() {
+                        Poll.Ready(result) => {
+                            return match result {
+                                Ok(stats) => {
+                                    return Ok(_reportFor(stats, _drainStatus(app), true, forced, true));
+                                }, Err(message) => {
+                                    return Err(_appError(message));
+                                }
+                            };
+                        }, Poll.Cancelled => {
+                            return Ok(_reportFor(_emptyStats(), _drainStatus(app), false, true, false));
+                        }, Poll.Pending => {}
+                    }
+                    match loop.drive(64) {
+                        Ok(_) => {}, Err(_) => {
+                            return Ok(_reportFor(_emptyStats(), _drainStatus(app), false, true, false));
+                        }
+                    }
+                    spins += 1;
+                }
+                return Ok(_reportFor(_emptyStats(), _drainStatus(app), false, true, false));
+            }
+        }
+        match loop.drive(64) {
+            Ok(_) => {}, Err(error) => {
+                return Err(_appError("HTTP listener I/O loop failed during shutdown"));
+            }
+        }
+    }
+}
+fn _runOwnedListener(self: &App, listener: &TcpListener, options: &ListenOptions, shutdown: ShutdownOptions | null): Result<_ServeOutcome, AppError> {
     const compiled = self.compile()?;
     _validatePlaygroundExposure(self)?;
     write(self._state, state => {
-        state.listener = clone(listener);
-        state.listening = true;
+        state.listener = clone(listener); state.listening = true; match &shutdown {
+            value: ShutdownOptions => {
+                state.lifecycle = new _Lifecycle {
+                    enabled: true, draining: false, startedNanos: u64(0), deadlineNanos: u64(0), inFlight: 0, peakInFlight: 0, requests: u64(0), hook: clone(&value.hook), hookCalled: false
+                };
+            }, null => {
+                state.lifecycle = null;
+            }
+        }
     });
     const loop = IoLoop.make();
     defer {
         write(self._state, state => {
-            state.listener = null;
-            state.listening = false;
-            state.listenHost = "";
+            state.listener = null; state.listening = false; state.listenHost = ""; state.lifecycle = null;
         });
         loop.close();
     }
@@ -3155,9 +3427,23 @@ fn _runOwnedListener(self: &App, listener: &TcpListener, options: &ListenOptions
         app: clone(&compiled)
     };
     const future = listener.serveConnectionsKeepAliveWith(&loop, options.maxConnections, options.maxRequestsPerConnection, request => Ok(handler.handle(request)));
+    match &shutdown {
+        value: ShutdownOptions => {
+            const report = _driveServeShutdown(&loop, &future, self)?;
+            return Ok(new _ServeOutcome {
+                stats: new HttpServeStats {
+                    accepted: report.accepted, completed: report.completed, failed: report.failed
+                }, report: report
+            });
+        }, null => {}
+    }
     return match _driveServe(&loop, &future) {
-        Ok(stats) => Ok(stats),
-        Err(message) => Err(_appError(message))
+        Ok(stats) => {
+            const report = _reportFor(clone(&stats), _drainStatus(self), true, false, true);
+            return Ok(new _ServeOutcome {
+                stats: stats, report: report
+            });
+        }, Err(message) => Err(_appError(message))
     };
 }
 // listen() owns the IoLoop and serves until app.shutdown() or a bounded
@@ -3167,31 +3453,61 @@ export fn App.listenWith(self: &Self, address: &string, options: ListenOptions):
     _validateListenOptions(&options)?;
     self.compile()?;
     const target = match _parseAddress(address) {
-        Ok(value) => value,
-        Err(message) => {
+        Ok(value) => value, Err(message) => {
             return Err(_appError(message));
         }
     };
     write(self._state, state => {
-        state.listenHost = clone(target.host);
-        state.listening = true;
+        state.listenHost = clone(target.host); state.listening = true;
     });
     defer {
         write(self._state, state => {
-            state.listenHost = "";
-            state.listening = false;
+            state.listenHost = ""; state.listening = false;
         });
     }
     const listener = match TcpListener.bindIpv4(&target.host, target.port) {
-        Ok(value) => value,
-        Err(message) => {
+        Ok(value) => value, Err(message) => {
             return Err(_appError(message));
         }
     };
     defer {
         let ignored = listener.close();
     }
-    return _runOwnedListener(self, &listener, &options);
+    return match _runOwnedListener(self, &listener, &options, null) {
+        Ok(outcome) => Ok(clone(&outcome.stats)), Err(error) => Err(error)
+    };
+}
+// listenWithShutdown() is the graceful variant of listenWith(). The app still
+// owns the IoLoop; shutdown is triggered explicitly through
+// app.shutdown(deadlineMillis), normally from a route, signal bridge or task.
+// Without a shutdown call it behaves exactly like listenWith().
+export fn App.listenWithShutdown(self: &Self, address: &string, options: ListenOptions, shutdown: ShutdownOptions): Result<ShutdownReport, AppError> {
+    _validateListenOptions(&options)?;
+    self.compile()?;
+    const target = match _parseAddress(address) {
+        Ok(value) => value, Err(message) => {
+            return Err(_appError(message));
+        }
+    };
+    write(self._state, state => {
+        state.listenHost = clone(target.host); state.listening = true;
+    });
+    defer {
+        write(self._state, state => {
+            state.listenHost = ""; state.listening = false;
+        });
+    }
+    const listener = match TcpListener.bindIpv4(&target.host, target.port) {
+        Ok(value) => value, Err(message) => {
+            return Err(_appError(message));
+        }
+    };
+    defer {
+        let ignored = listener.close();
+    }
+    return match _runOwnedListener(self, &listener, &options, shutdown) {
+        Ok(outcome) => Ok(clone(&outcome.report)), Err(error) => Err(error)
+    };
 }
 // listenOn() is the embedding/test form: the caller supplies a bound listener,
 // the application still owns the IoLoop, keep-alive loop and stats. An
@@ -3201,29 +3517,44 @@ export fn App.listenWith(self: &Self, address: &string, options: ListenOptions):
 export fn App.listenOn(self: &Self, listener: &TcpListener, options: ListenOptions): Result<HttpServeStats, AppError> {
     _validateListenOptions(&options)?;
     write(self._state, state => {
-        state.listenHost = "";
-        state.listening = true;
+        state.listenHost = ""; state.listening = true;
     });
     defer {
         write(self._state, state => {
-            state.listenHost = "";
-            state.listening = false;
+            state.listenHost = ""; state.listening = false;
         });
     }
-    return _runOwnedListener(self, listener, &options);
+    return match _runOwnedListener(self, listener, &options, null) {
+        Ok(outcome) => Ok(clone(&outcome.stats)), Err(error) => Err(error)
+    };
+}
+/// Graceful embedding form; see `listenWithShutdown`.
+export fn App.listenOnWithShutdown(self: &Self, listener: &TcpListener, options: ListenOptions, shutdown: ShutdownOptions): Result<ShutdownReport, AppError> {
+    _validateListenOptions(&options)?;
+    write(self._state, state => {
+        state.listenHost = ""; state.listening = true;
+    });
+    defer {
+        write(self._state, state => {
+            state.listenHost = ""; state.listening = false;
+        });
+    }
+    return match _runOwnedListener(self, listener, &options, shutdown) {
+        Ok(outcome) => Ok(clone(&outcome.report)), Err(error) => Err(error)
+    };
 }
 export fn App.localPort(self: &Self): int {
     return read(self._state, state => match &state.listener {
-        value: TcpListener => value.localPort(),
-        null => 0
+        value: TcpListener => value.localPort(), null => 0
     });
 }
 // shutdown() retires the listening descriptor of an active listen/listenOn
-// call. An accepted connection may finish its current response.
+// call. An accepted connection may finish its current response. The
+// deadline overload above starts a tracked graceful drain and returns a report
+// from a shutdown-aware listener.
 export fn App.shutdown(self: &Self): bool {
     return read(self._state, state => match &state.listener {
-        value: TcpListener => value.shutdown(),
-        null => false
+        value: TcpListener => value.shutdown(), null => false
     });
 }
 // serve() is the embedding form: the caller keeps the IoLoop and drives the

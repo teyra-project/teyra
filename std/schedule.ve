@@ -1,0 +1,1205 @@
+// Bounded cron expressions and a caller-driven scheduler.
+//
+// `CronSchedule` parses five- or six-field cron expressions. Six fields add a
+// leading seconds field:
+//
+//     second minute hour day-of-month month day-of-week
+//     minute hour day-of-month month day-of-week
+//
+// Each field accepts `*`, `?` in the day fields, a number, `A-B`, `A/step`,
+// `A-B/step` and comma lists. Month and weekday names are the three-letter
+// English forms (`JAN`, `MON`, ...). Weekday 7 is Sunday. `?` is a wildcard
+// only in day-of-month and day-of-week. `L`, `W`, `#`, macros (`@daily`) and
+// arbitrary extensions are rejected instead of guessed.
+//
+// Day matching follows the traditional cron OR rule: when both day-of-month
+// and day-of-week are restricted (neither starts with `*` and neither is `?`),
+// a day matches when either field matches. When one is unrestricted, the other
+// field alone decides. Month always has to match.
+//
+// Evaluation is calendar-aware in an explicit IANA time zone supplied as a
+// `TzZone` from `std/time/tz`. Search is bounded by `CronLimits`; a schedule
+// that never matches (for example 30 February) returns `null` after the day
+// horizon instead of looping. Spring-forward gaps are skipped by default or
+// shifted by the gap policy. Fall-back folds choose the first or second
+// occurrence explicitly; the default runs a fold schedule once at the earlier
+// instant. The scan is local-time ordered and does not re-run a repeated wall
+// clock unless the fold policy requests the later instant; a `nextAfter` call
+// that starts inside the second fold occurrence therefore returns the next
+// scheduled local time rather than the earlier repeated one.
+//
+// `Scheduler` owns bounded entries but no timer and no execution. `tick(now)`
+// is the clock seam: it returns runs whose jittered instant has arrived,
+// applies the overlap policy (skip, bounded queue, replace), and applies the
+// missed-run policy when the first due run is older than
+// `missedThresholdSeconds`. The caller executes a returned run and calls
+// `complete(runId)`; the scheduler never calls user code and never spawns a
+// task.
+//
+// Limits are exact: 256 expression units, 3660 search days, 500000 candidate
+// resolutions, 256 schedules, 16 queued runs per schedule and 64 catch-up runs
+// per schedule per tick. Errors carry stable `schedule.*` rule identifiers.
+//
+// Cuts: no persistent cursor storage, no background timer, no distributed
+// leader election, no `@` macros, no seconds-level timezone sub-minute rules,
+// no cron extensions (`L`, `W`, `#`) and no preemption of a run that a replace
+// policy has superseded.
+import {
+    TzZone, TzifError, TzifErrorKind, LocalTimePolicy
+}
+from "std/time/tz";
+import {
+    codeUnitAt, split, toLowerCase
+}
+from "std/text";
+import {
+    Map
+}
+from "std/maps";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    sort
+}
+from "std/collections";
+
+/// Maximum expression size in UTF-16 units.
+export const SCHEDULE_MAX_EXPRESSION_UNITS: int = 256;
+/// Default calendar search horizon in days.
+export const SCHEDULE_MAX_SEARCH_DAYS: int = 3660;
+/// Maximum candidate resolutions per next/previous search.
+export const SCHEDULE_MAX_CANDIDATES: int = 500000;
+/// Maximum runs returned by one list call.
+export const SCHEDULE_MAX_NEXT_RUNS: int = 256;
+/// Maximum scheduled entries in one scheduler.
+export const SCHEDULE_MAX_ENTRIES: int = 256;
+/// Maximum queued runs per entry.
+export const SCHEDULE_MAX_QUEUE: int = 16;
+/// Maximum catch-up runs per entry per tick.
+export const SCHEDULE_MAX_CATCH_UP: int = 64;
+/// Maximum runs emitted by one tick across all entries.
+export const SCHEDULE_MAX_RUNS_PER_TICK: int = 256;
+/// Maximum jitter in seconds.
+export const SCHEDULE_MAX_JITTER_SECONDS: int = 3600;
+/// Maximum missed-run threshold in seconds.
+export const SCHEDULE_MAX_MISSED_THRESHOLD_SECONDS: i64 = 86400;
+export enum ScheduleErrorKind {
+    InvalidExpression, InvalidField, Unsupported, LimitExceeded, Timezone, Range, MissingSchedule, DuplicateSchedule, InvalidOptions, QueueLimit, UnknownRun
+}
+/// Typed scheduling error. Messages never include the rejected field value.
+export struct ScheduleError {
+    kind: ScheduleErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: ScheduleErrorKind, rule: &string, message: &string): ScheduleError => new ScheduleError {
+    kind: kind, rule: clone(rule), message: clone(message)
+};
+fn _unit(text: &string, index: int): int => match codeUnitAt(text, index) {
+    Ok(value) => value, Err(_) => - 1
+};
+fn _isSpace(unit: int): bool => unit == 32 || unit == 9;
+fn _isDigit(unit: int): bool => unit >= 48 && unit <= 57;
+fn _floorDiv(value: i64, divisor: i64): i64 {
+    let quotient = value / divisor;
+    if value % divisor != i64(0) && value < i64(0) {
+        quotient -= i64(1);
+    }
+    return quotient;
+}
+fn _mod(value: i64, divisor: i64): i64 {
+    const remainder = value % divisor;
+    if remainder < i64(0) {
+        return remainder + divisor;
+    }
+    return remainder;
+}
+
+/// Parser and search bounds. Values are validated before parsing.
+export struct CronLimits {
+    maxExpressionUnits: int = SCHEDULE_MAX_EXPRESSION_UNITS;
+    maxSearchDays: int = SCHEDULE_MAX_SEARCH_DAYS;
+    maxCandidates: int = SCHEDULE_MAX_CANDIDATES;
+    maxNextRuns: int = SCHEDULE_MAX_NEXT_RUNS;
+    maxEntries: int = SCHEDULE_MAX_ENTRIES;
+    maxQueue: int = SCHEDULE_MAX_QUEUE;
+    maxCatchUp: int = SCHEDULE_MAX_CATCH_UP;
+    maxRunsPerTick: int = SCHEDULE_MAX_RUNS_PER_TICK;
+}
+fn _validateLimits(limits: &CronLimits): Result<null, ScheduleError> {
+    if limits.maxExpressionUnits < 1 || limits.maxExpressionUnits > SCHEDULE_MAX_EXPRESSION_UNITS {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.limits.expression", "cron expression limit is outside 1..256 units"));
+    }
+    if limits.maxSearchDays < 1 || limits.maxSearchDays > SCHEDULE_MAX_SEARCH_DAYS {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.limits.days", "cron search horizon is outside 1..3660 days"));
+    }
+    if limits.maxCandidates < 1 || limits.maxCandidates > SCHEDULE_MAX_CANDIDATES {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.limits.candidates", "cron candidate limit is outside 1..500000"));
+    }
+    if limits.maxNextRuns < 1 || limits.maxNextRuns > SCHEDULE_MAX_NEXT_RUNS {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.limits.runs", "cron run-list limit is outside 1..256"));
+    }
+    if limits.maxEntries < 1 || limits.maxEntries > SCHEDULE_MAX_ENTRIES {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.limits.entries", "scheduler entry limit is outside 1..256"));
+    }
+    if limits.maxQueue < 1 || limits.maxQueue > SCHEDULE_MAX_QUEUE {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.limits.queue", "scheduler queue limit is outside 1..16"));
+    }
+    if limits.maxCatchUp < 1 || limits.maxCatchUp > SCHEDULE_MAX_CATCH_UP {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.limits.catch-up", "scheduler catch-up limit is outside 1..64"));
+    }
+    if limits.maxRunsPerTick < 1 || limits.maxRunsPerTick > SCHEDULE_MAX_RUNS_PER_TICK {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.limits.tick", "scheduler tick limit is outside 1..256"));
+    }
+    return Ok(null);
+}
+
+/// Gap handling for a local wall clock that does not exist.
+export enum CronGapPolicy {
+    Skip, ShiftForward
+}
+/// Fold handling for a local wall clock that occurs twice.
+export enum CronFoldPolicy {
+    First, Second
+}
+export struct CronTimePolicy {
+    gap: CronGapPolicy = CronGapPolicy.Skip;
+    fold: CronFoldPolicy = CronFoldPolicy.First;
+}
+
+// ---------------------------------------------------------------------------
+// Calendar arithmetic
+// ---------------------------------------------------------------------------
+struct _Date {
+    year: int;
+    month: int;
+    day: int;
+}
+fn _civilFromDays(days: i64): _Date {
+    const shifted = days + i64(719468);
+    const era = _floorDiv(shifted, i64(146097));
+    const dayOfEra = shifted - era * i64(146097);
+    const yearOfEra = (dayOfEra - dayOfEra / i64(1460) + dayOfEra / i64(36524) - dayOfEra / i64(146096)) / i64(365);
+    let year = yearOfEra + era * i64(400);
+    const dayOfYear = dayOfEra - (i64(365) * yearOfEra + yearOfEra / i64(4) - yearOfEra / i64(100));
+    const monthPrime = (i64(5) * dayOfYear + i64(2)) / i64(153);
+    const day = dayOfYear - (i64(153) * monthPrime + i64(2)) / i64(5) + i64(1);
+    let month = monthPrime + i64(3);
+    if month > i64(12) {
+        month -= i64(12);
+    }
+    if month <= i64(2) {
+        year += i64(1);
+    }
+    return new _Date {
+        year: int(year), month: int(month), day: int(day)
+    };
+}
+fn _dayStart(localSeconds: i64): i64 => localSeconds - _mod(localSeconds, i64(86400));
+fn _weekday(days: i64): int => int(_mod(days + i64(4), i64(7)));
+
+
+// ---------------------------------------------------------------------------
+// Expression parsing
+// ---------------------------------------------------------------------------
+struct _Field {
+    values: int[];
+    restricted: bool;
+}
+fn _lower(text: &string): string => toLowerCase(text);
+fn _monthName(text: &string): int => match _lower(text) {
+    "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4, "may" => 5, "jun" => 6, "jul" => 7, "aug" => 8, "sep" => 9, "oct" => 10, "nov" => 11, "dec" => 12, _ => - 1
+};
+fn _weekdayName(text: &string): int => match _lower(text) {
+    "sun" => 0, "mon" => 1, "tue" => 2, "wed" => 3, "thu" => 4, "fri" => 5, "sat" => 6, _ => - 1
+};
+fn _fieldValue(text: &string, kind: int, low: int, high: int): Result<int, ScheduleError> {
+    if text.length < 1 || text.length > 4 {
+        return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.value", "cron field value is empty or too long"));
+    }
+    let numeric = true;
+    let index = 0;
+    while index < text.length {
+        if !_isDigit(_unit(text, index)) {
+            numeric = false;
+            break;
+        }
+        index += 1;
+    }
+    let value = 0;
+    if numeric {
+        index = 0;
+        while index < text.length {
+            value = value * 10 + (_unit(text, index) - 48);
+            if value > high {
+                return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.range", "cron field value is outside its allowed range"));
+            }
+            index += 1;
+        }
+    } else {
+        value = match kind {
+            4 => _monthName(text), 5 => _weekdayName(text), _ => - 1
+        };
+        if value < 0 {
+            return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.name", "cron field name is not recognized"));
+        }
+    }
+    if value < low || value > high {
+        return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.range", "cron field value is outside its allowed range"));
+    }
+    return Ok(value);
+}
+fn _appendRange(base: &int[], start: int, end: int, step: int, kind: int, high: int) -> Result<int[], ScheduleError> {
+    if start > end {
+        return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.range", "cron range start is greater than its end"));
+    }
+    let values = clone(base);
+    let count = 0;
+    let cursor = start;
+    while cursor <= end {
+        let normalized = cursor;
+        if kind == 5 && normalized == 7 {
+            normalized = 0;
+        }
+        if normalized < 0 || normalized > high {
+            return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.range", "cron field value is outside its allowed range"));
+        }
+        values.push(normalized);
+        count += 1;
+        if count > 1024 {
+            return Err(_error(ScheduleErrorKind.LimitExceeded, "schedule.field.count", "cron field expands to too many values"));
+        }
+        cursor += step;
+    }
+    return Ok(values);
+}
+fn _parseField(text: &string, kind: int, low: int, high: int, allowQuestion: bool) -> Result<_Field, ScheduleError> {
+    if text.length < 1 || text.length > 128 {
+        return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.length", "cron field is empty or too long"));
+    }
+    const star = text.startsWith("*") || (allowQuestion && text == "?");
+    let values: int[] = [];
+    const items = split(text, ",");
+    if items.length > 1024 {
+        return Err(_error(ScheduleErrorKind.LimitExceeded, "schedule.field.count", "cron field has too many list entries"));
+    }
+    let itemIndex = 0;
+    while itemIndex < items.length {
+        const item = items[itemIndex];
+        if item.length == 0 {
+            return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.list", "cron field has an empty list entry"));
+        }
+        if item == "?" && !allowQuestion {
+            return Err(_error(ScheduleErrorKind.Unsupported, "schedule.field.question", "the ? wildcard is only valid in day-of-month and day-of-week"));
+        }
+        if item.indexOf("#") >= 0 {
+            return Err(_error(ScheduleErrorKind.Unsupported, "schedule.field.extension", "cron field uses an unsupported extension"));
+        }
+        let base = item;
+        let step = 1;
+        const slash = item.indexOf("/");
+        if slash >= 0 {
+            if item.indexOf("/", slash + 1) >= 0 {
+                return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.step", "cron field has more than one step separator"));
+            }
+            base = item.slice(0, slash);
+            const stepText = item.slice(slash + 1, item.length);
+            if stepText.length < 1 || stepText.length > 4 {
+                return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.step", "cron field step is empty or too long"));
+            }
+            let parsed = 0;
+            let digit = 0;
+            while digit < stepText.length {
+                const unit = _unit(stepText, digit);
+                if !_isDigit(unit) {
+                    return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.step", "cron field step is not decimal"));
+                }
+                parsed = parsed * 10 + (unit - 48);
+                digit += 1;
+            }
+            if parsed < 1 || parsed > high {
+                return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.step", "cron field step is outside its allowed range"));
+            }
+            step = parsed;
+        }
+        if base == "*" || base == "?" {
+            if base == "?" && !allowQuestion {
+                return Err(_error(ScheduleErrorKind.Unsupported, "schedule.field.question", "the ? wildcard is only valid in day-of-month and day-of-week"));
+            }
+            if base == "?" && slash >= 0 {
+                return Err(_error(ScheduleErrorKind.Unsupported, "schedule.field.question", "the ? wildcard cannot have a step"));
+            }
+            values = _appendRange(&values, low, high, step, kind, high)?;
+        } else {
+            const dash = base.indexOf("-");
+            if dash >= 0 {
+                if base.indexOf("-", dash + 1) >= 0 {
+                    return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.range", "cron field has more than one range separator"));
+                }
+                const start = _fieldValue(base.slice(0, dash), kind, low, high)?;
+                const end = _fieldValue(base.slice(dash + 1, base.length), kind, low, high)?;
+                values = _appendRange(&values, start, end, step, kind, high)?;
+            } else {
+                const start = _fieldValue(base, kind, low, high)?;
+                if slash >= 0 {
+                    values = _appendRange(&values, start, high, step, kind, high)?;
+                } else {
+                    let normalized = start;
+                    if kind == 5 && normalized == 7 {
+                        normalized = 0;
+                    }
+                    values.push(normalized);
+                }
+            }
+        }
+        itemIndex += 1;
+    }
+    if values.length == 0 {
+        return Err(_error(ScheduleErrorKind.InvalidField, "schedule.field.empty", "cron field expands to no values"));
+    }
+    values.sort();
+    let unique: int[] = [];
+    let index = 0;
+    while index < values.length {
+        if index == 0 || values[index] != values[index - 1] {
+            unique.push(values[index]);
+        }
+        index += 1;
+    }
+    if unique.length > 1024 {
+        return Err(_error(ScheduleErrorKind.LimitExceeded, "schedule.field.count", "cron field expands to too many values"));
+    }
+    return Ok(new _Field {
+        values: unique, restricted: !star
+    });
+}
+fn _tokens(expression: &string, limits: &CronLimits): Result<string[], ScheduleError> {
+    if expression.length < 1 || expression.length > limits.maxExpressionUnits {
+        return Err(_error(ScheduleErrorKind.InvalidExpression, "schedule.expression.length", "cron expression is empty or exceeds its unit limit"));
+    }
+    let result: string[] = [];
+    let index = 0;
+    while index < expression.length {
+        while index < expression.length && _isSpace(_unit(expression, index)) {
+            index += 1;
+        }
+        if index >= expression.length {
+            break;
+        }
+        const start = index;
+        while index < expression.length && !_isSpace(_unit(expression, index)) {
+            const unit = _unit(expression, index);
+            if unit < 33 || unit > 126 {
+                return Err(_error(ScheduleErrorKind.InvalidExpression, "schedule.expression.characters", "cron expression contains a non-visible character"));
+            }
+            index += 1;
+        }
+        result.push(expression.slice(start, index));
+        if result.length > 6 {
+            return Err(_error(ScheduleErrorKind.InvalidExpression, "schedule.expression.fields", "cron expression has too many fields"));
+        }
+    }
+    if result.length != 5 && result.length != 6 {
+        return Err(_error(ScheduleErrorKind.InvalidExpression, "schedule.expression.fields", "cron expression must have five or six fields"));
+    }
+    return Ok(result);
+}
+
+/// One parsed cron expression bound to an explicit time zone.
+export struct CronSchedule {
+    private _expression: string;
+    private _seconds: int[];
+    private _minutes: int[];
+    private _hours: int[];
+    private _days: int[];
+    private _months: int[];
+    private _weekdays: int[];
+    private _dayRestricted: bool;
+    private _weekdayRestricted: bool;
+    private _fieldCount: int;
+    private _zone: TzZone;
+    private _limits: CronLimits;
+}
+export fn CronSchedule.parse(expression: &string, zone: TzZone): Result<CronSchedule, ScheduleError> => CronSchedule.parseWith(expression, zone, new CronLimits {});
+export fn CronSchedule.parseWith(expression: &string, zone: TzZone, limits: CronLimits): Result<CronSchedule, ScheduleError> {
+    _validateLimits(&limits)?;
+    const fields = _tokens(expression, &limits)?;
+    const six = fields.length == 6;
+    const secondField = match six {
+        true => _parseField(&fields[0], 0, 0, 59, false)?, false => new _Field {
+            values: [0], restricted: false
+        }
+    };
+    const offset = match six {
+        true => 1, false => 0
+    };
+    const minuteField = _parseField(&fields[offset], 1, 0, 59, false)?;
+    const hourField = _parseField(&fields[offset + 1], 2, 0, 23, false)?;
+    const dayField = _parseField(&fields[offset + 2], 3, 1, 31, true)?;
+    const monthField = _parseField(&fields[offset + 3], 4, 1, 12, false)?;
+    const weekdayField = _parseField(&fields[offset + 4], 5, 0, 7, true)?;
+    return Ok(new Self {
+        _expression: clone(expression), _seconds: clone(&secondField.values), _minutes: clone(&minuteField.values), _hours: clone(&hourField.values), _days: clone(&dayField.values), _months: clone(&monthField.values), _weekdays: clone(&weekdayField.values), _dayRestricted: dayField.restricted, _weekdayRestricted: weekdayField.restricted, _fieldCount: fields.length, _zone: zone, _limits: limits
+    });
+}
+export fn CronSchedule.expression(self: &Self): string => clone(self._expression);
+export fn CronSchedule.fieldCount(self: &Self): int => self._fieldCount;
+export fn CronSchedule.zoneId(self: &Self): string => self._zone.id();
+export fn CronSchedule.secondValues(self: &Self): int[] => clone(self._seconds);
+export fn CronSchedule.minuteValues(self: &Self): int[] => clone(self._minutes);
+export fn CronSchedule.hourValues(self: &Self): int[] => clone(self._hours);
+export fn CronSchedule.dayValues(self: &Self): int[] => clone(self._days);
+export fn CronSchedule.monthValues(self: &Self): int[] => clone(self._months);
+export fn CronSchedule.weekdayValues(self: &Self): int[] => clone(self._weekdays);
+fn _contains(values: &int[], wanted: int): bool {
+    let index = 0;
+    while index < values.length {
+        if values[index] == wanted {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _dateMatches(self: &CronSchedule, date: &_Date, weekday: int): bool {
+    if !_contains(&self._months, date.month) {
+        return false;
+    }
+    const dayMatch = _contains(&self._days, date.day);
+    const weekdayMatch = _contains(&self._weekdays, weekday);
+    if !self._dayRestricted && !self._weekdayRestricted {
+        return true;
+    }
+    if !self._dayRestricted {
+        return weekdayMatch;
+    }
+    if !self._weekdayRestricted {
+        return dayMatch;
+    }
+    return dayMatch || weekdayMatch;
+}
+/// Local-time field match. `localSeconds` is a POSIX wall clock reading in the
+/// schedule's zone, not a UTC instant.
+export fn CronSchedule.matchesLocalSeconds(self: &Self, localSeconds: i64): bool {
+    if localSeconds < i64(0) {
+        return false;
+    }
+    const days = _floorDiv(localSeconds, i64(86400));
+    const dayStart = days * i64(86400);
+    const date = _civilFromDays(days);
+    const weekday = _weekday(days);
+    if !_dateMatches(self, &date, weekday) {
+        return false;
+    }
+    let tod = localSeconds - dayStart;
+    const second = int(tod % i64(60));
+    tod = tod / i64(60);
+    const minute = int(tod % i64(60));
+    const hour = int(tod / i64(60));
+    return _contains(&self._seconds, second) && _contains(&self._minutes, minute) && _contains(&self._hours, hour);
+}
+/// UTC instant field match after conversion through the schedule zone.
+export fn CronSchedule.matchesInstant(self: &Self, utcSeconds: i64): bool {
+    const value = self._zone.utcToLocal(utcSeconds);
+    return self.matchesLocalSeconds(value.localSeconds());
+}
+fn _resolveLocal(self: &CronSchedule, localSeconds: i64, policy: &CronTimePolicy) -> Result<i64 | null, ScheduleError> {
+    match self._zone.localToUtc(localSeconds, LocalTimePolicy.Reject) {
+        Ok(value) => {
+            const utc: i64 = value.utcSeconds();
+            return Ok(utc);
+        }, Err(error) => {
+            match error.kind {
+                TzifErrorKind.Ambiguous => {
+                    let selected = LocalTimePolicy.Earlier;
+                    if policy.fold == CronFoldPolicy.Second {
+                        selected = LocalTimePolicy.Later;
+                    }
+                    match self._zone.localToUtc(localSeconds, selected) {
+                        Ok(value) => {
+                            const utc: i64 = value.utcSeconds();
+                            return Ok(utc);
+                        }, Err(second) => {
+                            return Err(_tzError(&second));
+                        }
+                    }
+                }, TzifErrorKind.Nonexistent => {
+                    if policy.gap == CronGapPolicy.Skip {
+                        const none: i64 | null = null;
+                        return Ok(none);
+                    }
+                    // Compatible selects the post-transition offset in a gap,
+                    // shifting the wall clock forward by the gap length.
+                    match self._zone.localToUtc(localSeconds, LocalTimePolicy.Compatible) {
+                        Ok(value) => {
+                            const utc: i64 = value.utcSeconds();
+                            return Ok(utc);
+                        }, Err(second) => {
+                            return Err(_tzError(&second));
+                        }
+                    }
+                }, _ => {
+                    return Err(_tzError(&error));
+                }
+            }
+        }
+    }
+}
+fn _tzError(error: &TzifError): ScheduleError => _error(ScheduleErrorKind.Timezone, &error.rule, &error.message);
+fn _nextFrom(self: &CronSchedule, fromSeconds: i64, policy: &CronTimePolicy) -> Result<i64 | null, ScheduleError> {
+    if fromSeconds < i64(0) {
+        return Err(_error(ScheduleErrorKind.Range, "schedule.range.from", "cron lower bound cannot be negative"));
+    }
+    const fromLocal = self._zone.utcToLocal(fromSeconds).localSeconds();
+    let dayStart = _dayStart(fromLocal);
+    let dayIndex = 0;
+    let candidates = 0;
+    while dayIndex < self._limits.maxSearchDays {
+        const days = _floorDiv(dayStart, i64(86400));
+        const date = _civilFromDays(days);
+        if _dateMatches(self, &date, _weekday(days)) {
+            const firstTod = match dayIndex == 0 {
+                true => fromLocal - dayStart, false => i64(0)
+            };
+            let hourIndex = 0;
+            while hourIndex < self._hours.length {
+                const hour = self._hours[hourIndex];
+                const hourStart = i64(hour) * i64(3600);
+                if dayIndex == 0 && hourStart + i64(3599) < firstTod {
+                    hourIndex += 1;
+                    continue;
+                }
+                let minuteIndex = 0;
+                while minuteIndex < self._minutes.length {
+                    const minute = self._minutes[minuteIndex];
+                    const minuteStart = hourStart + i64(minute) * i64(60);
+                    if dayIndex == 0 && minuteStart + i64(59) < firstTod {
+                        minuteIndex += 1;
+                        continue;
+                    }
+                    let secondIndex = 0;
+                    while secondIndex < self._seconds.length {
+                        const second = self._seconds[secondIndex];
+                        const tod = minuteStart + i64(second);
+                        if dayIndex == 0 && tod < firstTod {
+                            secondIndex += 1;
+                            continue;
+                        }
+                        candidates += 1;
+                        if candidates > self._limits.maxCandidates {
+                            return Err(_error(ScheduleErrorKind.LimitExceeded, "schedule.candidates", "cron search exceeded its candidate budget"));
+                        }
+                        const local = dayStart + tod;
+                        match _resolveLocal(self, local, policy)? {
+                            value: i64 => {
+                                if value > fromSeconds {
+                                    return Ok(value);
+                                }
+                            }, null => {}
+                        }
+                        secondIndex += 1;
+                    }
+                    minuteIndex += 1;
+                }
+                hourIndex += 1;
+            }
+        }
+        dayStart += i64(86400);
+        dayIndex += 1;
+    }
+    return Ok(null);
+}
+fn _previousFrom(self: &CronSchedule, fromSeconds: i64, policy: &CronTimePolicy) -> Result<i64 | null, ScheduleError> {
+    if fromSeconds < i64(0) {
+        return Err(_error(ScheduleErrorKind.Range, "schedule.range.from", "cron upper bound cannot be negative"));
+    }
+    const fromLocal = self._zone.utcToLocal(fromSeconds).localSeconds();
+    let dayStart = _dayStart(fromLocal);
+    let dayIndex = 0;
+    let candidates = 0;
+    while dayIndex < self._limits.maxSearchDays {
+        const days = _floorDiv(dayStart, i64(86400));
+        const date = _civilFromDays(days);
+        if _dateMatches(self, &date, _weekday(days)) {
+            const lastTod = match dayIndex == 0 {
+                true => fromLocal - dayStart, false => i64(86400)
+            };
+            let hourIndex = self._hours.length - 1;
+            while hourIndex >= 0 {
+                const hour = self._hours[hourIndex];
+                const hourStart = i64(hour) * i64(3600);
+                if hourStart >= lastTod {
+                    hourIndex -= 1;
+                    continue;
+                }
+                let minuteIndex = self._minutes.length - 1;
+                while minuteIndex >= 0 {
+                    const minute = self._minutes[minuteIndex];
+                    const minuteStart = hourStart + i64(minute) * i64(60);
+                    if minuteStart >= lastTod {
+                        minuteIndex -= 1;
+                        continue;
+                    }
+                    let secondIndex = self._seconds.length - 1;
+                    while secondIndex >= 0 {
+                        const second = self._seconds[secondIndex];
+                        const tod = minuteStart + i64(second);
+                        if tod >= lastTod {
+                            secondIndex -= 1;
+                            continue;
+                        }
+                        candidates += 1;
+                        if candidates > self._limits.maxCandidates {
+                            return Err(_error(ScheduleErrorKind.LimitExceeded, "schedule.candidates", "cron search exceeded its candidate budget"));
+                        }
+                        const local = dayStart + tod;
+                        match _resolveLocal(self, local, policy)? {
+                            value: i64 => {
+                                if value < fromSeconds {
+                                    return Ok(value);
+                                }
+                            }, null => {}
+                        }
+                        secondIndex -= 1;
+                    }
+                    minuteIndex -= 1;
+                }
+                hourIndex -= 1;
+            }
+        }
+        dayStart -= i64(86400);
+        dayIndex += 1;
+    }
+    return Ok(null);
+}
+/// First run strictly after `fromSeconds`.
+export fn CronSchedule.nextAfter(self: &Self, fromSeconds: i64): Result<i64 | null, ScheduleError> => _nextFrom(self, fromSeconds, new CronTimePolicy {});
+/// First run strictly after `fromSeconds` with explicit gap/fold policy.
+export fn CronSchedule.nextAfterWith(self: &Self, fromSeconds: i64, policy: &CronTimePolicy): Result<i64 | null, ScheduleError> => _nextFrom(self, fromSeconds, policy);
+/// Last run strictly before `fromSeconds`.
+export fn CronSchedule.previousBefore(self: &Self, fromSeconds: i64): Result<i64 | null, ScheduleError> => _previousFrom(self, fromSeconds, new CronTimePolicy {});
+/// Last run strictly before `fromSeconds` with explicit gap/fold policy.
+export fn CronSchedule.previousBeforeWith(self: &Self, fromSeconds: i64, policy: &CronTimePolicy): Result<i64 | null, ScheduleError> => _previousFrom(self, fromSeconds, policy);
+/// Bounded list of runs strictly after `fromSeconds`.
+export fn CronSchedule.nextRuns(self: &Self, fromSeconds: i64, count: int): Result<i64[], ScheduleError> => self.nextRunsWith(fromSeconds, count, new CronTimePolicy {});
+export fn CronSchedule.nextRunsWith(self: &Self, fromSeconds: i64, count: int, policy: &CronTimePolicy): Result<i64[], ScheduleError> {
+    if count < 0 || count > self._limits.maxNextRuns {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.runs.count", "cron run count is outside the configured limit"));
+    }
+    let result: i64[] = [];
+    let cursor = fromSeconds;
+    while result.length < count {
+        match _nextFrom(self, cursor, policy)? {
+            value: i64 => {
+                result.push(value);
+                cursor = value;
+            }, null => {
+                break;
+            }
+        }
+    }
+    return Ok(result);
+}
+/// Bounded list of runs strictly before `fromSeconds`, newest first.
+export fn CronSchedule.previousRuns(self: &Self, fromSeconds: i64, count: int): Result<i64[], ScheduleError> => self.previousRunsWith(fromSeconds, count, new CronTimePolicy {});
+export fn CronSchedule.previousRunsWith(self: &Self, fromSeconds: i64, count: int, policy: &CronTimePolicy): Result<i64[], ScheduleError> {
+    if count < 0 || count > self._limits.maxNextRuns {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.runs.count", "cron run count is outside the configured limit"));
+    }
+    let result: i64[] = [];
+    let cursor = fromSeconds;
+    while result.length < count {
+        match _previousFrom(self, cursor, policy)? {
+            value: i64 => {
+                result.push(value);
+                cursor = value;
+            }, null => {
+                break;
+            }
+        }
+    }
+    return Ok(result);
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic jitter
+// ---------------------------------------------------------------------------
+export struct CronJitter {
+    maxSeconds: int = 0;
+    seed: u64 = 0;
+}
+fn _add64(left: u64, right: u64): u64 => u64((u128(left) + u128(right)) & u128(0xffffffffffffffff));
+fn _mul64(left: u64, right: u64): u64 => u64((u128(left) * u128(right)) & u128(0xffffffffffffffff));
+fn _mix64(value: u64): u64 {
+    let mixed = _add64(value, u64(0x9e3779b97f4a7c15));
+    mixed = _mul64(mixed ^ (mixed >> 30), u64(0xbf58476d1ce4e5b9));
+    mixed = _mul64(mixed ^ (mixed >> 27), u64(0x94d049bb133111eb));
+    return mixed ^ (mixed >> 31);
+}
+fn _stringSeed(text: &string): u64 {
+    let value = u64(14695981039346656037);
+    let index = 0;
+    while index < text.length {
+        value = _mul64(value ^ u64(_unit(text, index) & 255), u64(1099511628211));
+        index += 1;
+    }
+    return value;
+}
+export fn validateCronJitter(jitter: &CronJitter): Result<null, ScheduleError> {
+    if jitter.maxSeconds < 0 || jitter.maxSeconds > SCHEDULE_MAX_JITTER_SECONDS {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.jitter.range", "cron jitter is outside 0..3600 seconds"));
+    }
+    return Ok(null);
+}
+/// Stable jittered instant for one scheduled second. With a zero maximum this
+/// is the scheduled instant itself.
+export fn CronJitter.apply(self: &Self, scheduleId: &string, scheduledSeconds: i64): i64 {
+    if self.maxSeconds <= 0 {
+        return scheduledSeconds;
+    }
+    const span = u64(self.maxSeconds) + u64(1);
+    const mixed = _mix64(self.seed ^ _stringSeed(scheduleId) ^ u64(scheduledSeconds));
+    return scheduledSeconds + i64(mixed % span);
+}
+/// Convenience wrapper around `nextAfter` and `CronJitter.apply`.
+export fn CronSchedule.nextAfterJittered(self: &Self, fromSeconds: i64, jitter: &CronJitter, scheduleId: &string): Result<i64 | null, ScheduleError> {
+    validateCronJitter(jitter)?;
+    return match self.nextAfter(fromSeconds) {
+        Ok(value) => match value {
+            scheduled: i64 => Ok(jitter.apply(scheduleId, scheduled)), null => Ok(null)
+        }, Err(error) => Err(error)
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler
+// ---------------------------------------------------------------------------
+export enum ScheduleOverlapPolicy {
+    Skip, Queue, Replace
+}
+export enum ScheduleMissedPolicy {
+    Skip, RunOnce, CatchUp
+}
+export struct ScheduleOptions {
+    overlap: ScheduleOverlapPolicy = ScheduleOverlapPolicy.Skip;
+    missed: ScheduleMissedPolicy = ScheduleMissedPolicy.RunOnce;
+    jitterSeconds: int = 0;
+    jitterSeed: u64 = 0;
+    missedThresholdSeconds: i64 = 60;
+    maxQueue: int = 16;
+    maxCatchUp: int = 16;
+}
+fn _validateOptions(options: &ScheduleOptions, limits: &CronLimits) -> Result<null, ScheduleError> {
+    if options.jitterSeconds < 0 || options.jitterSeconds > SCHEDULE_MAX_JITTER_SECONDS {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.options.jitter", "schedule jitter is outside 0..3600 seconds"));
+    }
+    if options.missedThresholdSeconds < i64(0) || options.missedThresholdSeconds > SCHEDULE_MAX_MISSED_THRESHOLD_SECONDS {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.options.missed-threshold", "missed-run threshold is outside 0..86400 seconds"));
+    }
+    if options.maxQueue < 1 || options.maxQueue > limits.maxQueue {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.options.queue", "schedule queue bound is outside the scheduler limit"));
+    }
+    if options.maxCatchUp < 1 || options.maxCatchUp > limits.maxCatchUp {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.options.catch-up", "schedule catch-up bound is outside the scheduler limit"));
+    }
+    return Ok(null);
+}
+/// One run selected by `Scheduler.tick`. `scheduledAt` is the cron instant;
+/// `runAt` includes deterministic jitter or a missed-run delay.
+export struct ScheduledRun {
+    sequence: u64;
+    scheduleId: string;
+    scheduledAt: i64;
+    runAt: i64;
+    delayedSeconds: i64;
+    jitterSeconds: int;
+    replaces: u64 | null;
+}
+export struct ScheduleTick {
+    runs: ScheduledRun[];
+    skipped: int;
+    queued: int;
+    replaced: int;
+    missedDropped: int;
+    truncated: bool;
+}
+export struct ScheduleInfo {
+    id: string;
+    nextRun: i64 | null;
+    active: ScheduledRun | null;
+    queued: int;
+    runs: u64;
+    skipped: u64;
+    replaced: u64;
+    missedDropped: u64;
+    lastRunAt: i64 | null;
+}
+struct _Entry {
+    id: string;
+    schedule: CronSchedule;
+    options: ScheduleOptions;
+    nextRun: i64 | null;
+    active: ScheduledRun | null;
+    queued: ScheduledRun[];
+    sequence: u64;
+    runs: u64;
+    skipped: u64;
+    replaced: u64;
+    missedDropped: u64;
+    lastRunAt: i64 | null;
+}
+struct _SchedulerState {
+    entries: Map<string, _Entry>;
+    limits: CronLimits;
+    nextSequence: u64;
+}
+struct _Plan {
+    id: string;
+    due: i64[];
+    runAts: i64[];
+    jittered: int[];
+    nextRun: i64 | null;
+    missedDropped: int;
+    truncated: bool;
+}
+fn _jitterFor(options: &ScheduleOptions, scheduleId: &string, scheduledSeconds: i64): int {
+    if options.jitterSeconds <= 0 {
+        return 0;
+    }
+    const jitter = new CronJitter {
+        maxSeconds: options.jitterSeconds, seed: options.jitterSeed
+    };
+    return int(jitter.apply(scheduleId, scheduledSeconds) - scheduledSeconds);
+}
+fn _dueStillPending(cursor: i64 | null, nowSeconds: i64): bool => match cursor {
+    value: i64 => value <= nowSeconds, null => false
+};
+fn _plan(entry: &_Entry, nowSeconds: i64) -> Result<_Plan, ScheduleError> {
+    let due: i64[] = [];
+    let runAts: i64[] = [];
+    let jitter: int[] = [];
+    let cursor = entry.nextRun;
+    let scan = 0;
+    while scan < entry.options.maxCatchUp {
+        let scheduled = i64(0);
+        let hasScheduled = false;
+        match cursor {
+            value: i64 => {
+                scheduled = value;
+                hasScheduled = true;
+            }, null => {}
+        }
+        if !hasScheduled {
+            break;
+        }
+        if scheduled > nowSeconds {
+            break;
+        }
+        const offset = _jitterFor(&entry.options, &entry.id, scheduled);
+        const runAt = scheduled + i64(offset);
+        if runAt > nowSeconds {
+            break;
+        }
+        due.push(scheduled);
+        runAts.push(runAt);
+        jitter.push(offset);
+        scan += 1;
+        cursor = match entry.schedule.nextAfter(scheduled) {
+            Ok(value) => value, Err(error) => {
+                return Err(error);
+            }
+        };
+    }
+    if due.length == 0 {
+        return Ok(new _Plan {
+            id: clone(&entry.id), due: due, runAts: runAts, jittered: jitter, nextRun: clone(&entry.nextRun), missedDropped: 0, truncated: false
+        });
+    }
+    const firstDue = due[0];
+    const missed = nowSeconds - firstDue > entry.options.missedThresholdSeconds;
+    let nextRun: i64 | null = cursor;
+    let dropped = 0;
+    let truncated = false;
+    if missed {
+        const future = match entry.schedule.nextAfter(nowSeconds) {
+            Ok(value) => value, Err(error) => {
+                return Err(error);
+            }
+        };
+        match entry.options.missed {
+            ScheduleMissedPolicy.Skip => {
+                dropped = due.length;
+                due.clear();
+                runAts.clear();
+                jitter.clear();
+                nextRun = future;
+                truncated = _dueStillPending(cursor, nowSeconds);
+            }, ScheduleMissedPolicy.RunOnce => {
+                dropped = due.length - 1;
+                const lastScheduled = due[due.length - 1];
+                const lastJitter = jitter[jitter.length - 1];
+                due = [lastScheduled];
+                runAts = [nowSeconds];
+                jitter = [lastJitter];
+                nextRun = future;
+                truncated = _dueStillPending(cursor, nowSeconds);
+            }, ScheduleMissedPolicy.CatchUp => {
+                let index = 0;
+                while index < due.length {
+                    runAts[index] = nowSeconds;
+                    index += 1;
+                }
+                nextRun = future;
+                truncated = _dueStillPending(cursor, nowSeconds);
+            }
+        }
+    } else if _dueStillPending(cursor, nowSeconds) {
+        // The catch-up bound was reached while more runs were already due.
+        // Keep the cursor so the next tick can continue without dropping them.
+        truncated = true;
+    }
+    return Ok(new _Plan {
+        id: clone(&entry.id), due: due, runAts: runAts, jittered: jitter, nextRun: nextRun, missedDropped: dropped, truncated: truncated
+    });
+}
+/// Caller-driven scheduler with bounded entries and run queues.
+export struct Scheduler {
+    private _state: Shared<_SchedulerState>;
+}
+export fn Scheduler.make(limits: &CronLimits): Result<Scheduler, ScheduleError> {
+    _validateLimits(limits)?;
+    return Ok(new Self {
+        _state: share(new _SchedulerState {
+            entries: Map<string, _Entry>.make(), limits: clone(limits), nextSequence: u64(1)
+        })
+    });
+}
+export fn Scheduler.makeDefault(): Result<Scheduler, ScheduleError> => Scheduler.make(new CronLimits {});
+fn _validId(id: &string): bool {
+    if id.length < 1 || id.length > 128 {
+        return false;
+    }
+    let index = 0;
+    while index < id.length {
+        const unit = _unit(id, index);
+        if unit < 33 || unit > 126 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+/// Registers a schedule. `nextRun` is computed after `nowSeconds`; a schedule
+/// with no matching instant in the search horizon stays idle with a null
+/// `nextRun`.
+export fn Scheduler.add(self: &Self, id: &string, schedule: CronSchedule, options: ScheduleOptions, nowSeconds: i64): Result<null, ScheduleError> {
+    if !_validId(id) {
+        return Err(_error(ScheduleErrorKind.InvalidOptions, "schedule.entry.id", "schedule id is empty, too long or contains non-visible characters"));
+    }
+    if nowSeconds < i64(0) {
+        return Err(_error(ScheduleErrorKind.Range, "schedule.entry.now", "scheduler clock cannot be negative"));
+    }
+    const limits = read(self._state, state => clone(&state.limits));
+    _validateOptions(&options, &limits)?;
+    const next = match schedule.nextAfter(nowSeconds) {
+        Ok(value) => value, Err(error) => {
+            return Err(error);
+        }
+    };
+    return write(self._state, state => {
+        if state.entries.has(id) {
+            return Err(_error(ScheduleErrorKind.DuplicateSchedule, "schedule.entry.duplicate", "schedule id is already registered"));
+        }
+        if state.entries.size() >= state.limits.maxEntries {
+            return Err(_error(ScheduleErrorKind.LimitExceeded, "schedule.entry.count", "scheduler has reached its entry limit"));
+        }
+        state.entries.set(clone(id), new _Entry {
+            id: clone(id), schedule: clone(&schedule), options: clone(&options), nextRun: next, active: null, queued: [], sequence: u64(0), runs: u64(0), skipped: u64(0), replaced: u64(0), missedDropped: u64(0), lastRunAt: null
+        }); return Ok(null);
+    });
+}
+export fn Scheduler.remove(self: &Self, id: &string): bool => write(self._state, state => state.entries.delete(id));
+export fn Scheduler.size(self: &Self): int => read(self._state, state => state.entries.size());
+export fn Scheduler.info(self: &Self, id: &string): ScheduleInfo | null {
+    return read(self._state, state => match state.entries.get(id) {
+        entry: _Entry => new ScheduleInfo {
+            id: clone(&entry.id), nextRun: clone(&entry.nextRun), active: clone(&entry.active), queued: entry.queued.length, runs: entry.runs, skipped: entry.skipped, replaced: entry.replaced, missedDropped: entry.missedDropped, lastRunAt: clone(&entry.lastRunAt)
+        }, null => null
+    });
+}
+struct _Applied {
+    runs: ScheduledRun[];
+    skipped: int;
+    queued: int;
+    replaced: int;
+    missedDropped: int;
+    truncated: bool;
+}
+fn _applyPlan(self: &Scheduler, plan: &_Plan, budget: int) -> Result<_Applied, ScheduleError> {
+    return write(self._state, state => {
+        let applied = new _Applied {
+            runs: [], skipped: 0, queued: 0, replaced: 0, missedDropped: plan.missedDropped, truncated: plan.truncated
+        }; let entry = match state.entries.get(&plan.id) {
+            value: _Entry => value, null => {
+                return Ok(applied);
+            }
+        }; entry.nextRun = clone(&plan.nextRun); if plan.missedDropped > 0 {
+            entry.missedDropped += u64(plan.missedDropped);
+        }
+        let index = 0; let startedIdle = false; while index < plan.due.length {
+            if applied.runs.length >= budget {
+                applied.truncated = true; applied.skipped += plan.due.length - index; entry.skipped += u64(plan.due.length - index); break;
+            }
+            const scheduled = plan.due[index]; const runAt = plan.runAts[index]; const jitter = plan.jittered[index]; if state.nextSequence == u64(0) {
+                return Err(_error(ScheduleErrorKind.LimitExceeded, "schedule.sequence", "scheduler run sequence is exhausted"));
+            }
+            const sequence = state.nextSequence; state.nextSequence += u64(1); let delayed = runAt - scheduled; if delayed < i64(0) {
+                delayed = i64(0);
+            }
+            if entry.active == null {
+                const run = new ScheduledRun {
+                    sequence: sequence, scheduleId: clone(&plan.id), scheduledAt: scheduled, runAt: runAt, delayedSeconds: delayed, jitterSeconds: jitter, replaces: null
+                }; entry.runs += u64(1); entry.lastRunAt = runAt; entry.active = clone(&run); applied.runs.push(run); startedIdle = true; index += 1; continue;
+            }
+            if startedIdle && entry.options.overlap == ScheduleOverlapPolicy.Replace {
+                if entry.queued.length < entry.options.maxQueue {
+                    const run = new ScheduledRun {
+                        sequence: sequence, scheduleId: clone(&plan.id), scheduledAt: scheduled, runAt: runAt, delayedSeconds: delayed, jitterSeconds: jitter, replaces: null
+                    }; entry.queued.push(run); entry.runs += u64(1); applied.queued += 1;
+                } else {
+                    applied.skipped += 1; entry.skipped += u64(1);
+                }
+                index += 1; continue;
+            }
+            match entry.options.overlap {
+                ScheduleOverlapPolicy.Skip => {
+                    state.nextSequence -= u64(1); applied.skipped += 1; entry.skipped += u64(1);
+                }, ScheduleOverlapPolicy.Queue => {
+                    if entry.queued.length < entry.options.maxQueue {
+                        const run = new ScheduledRun {
+                            sequence: sequence, scheduleId: clone(&plan.id), scheduledAt: scheduled, runAt: runAt, delayedSeconds: delayed, jitterSeconds: jitter, replaces: null
+                        }; entry.queued.push(run); entry.runs += u64(1); applied.queued += 1;
+                    } else {
+                        state.nextSequence -= u64(1); applied.skipped += 1; entry.skipped += u64(1);
+                    }
+                }, ScheduleOverlapPolicy.Replace => {
+                    const last = index + 1 >= plan.due.length; if !last {
+                        state.nextSequence -= u64(1); applied.replaced += 1; entry.replaced += u64(1); index += 1; continue;
+                    }
+                    const previous = clone(&entry.active); const previousSequence = match &previous {
+                        run: ScheduledRun => run.sequence, null => u64(0)
+                    }; const run = new ScheduledRun {
+                        sequence: sequence, scheduleId: clone(&plan.id), scheduledAt: scheduled, runAt: runAt, delayedSeconds: delayed, jitterSeconds: jitter, replaces: previousSequence
+                    }; entry.runs += u64(1); entry.lastRunAt = runAt; entry.replaced += u64(1); entry.active = clone(&run); applied.replaced += 1; applied.runs.push(run);
+                }
+            }
+            index += 1;
+        }
+        state.entries.set(clone(&plan.id), entry); return Ok(applied);
+    });
+}
+fn _planAll(state: &_SchedulerState, nowSeconds: i64) -> Result<_Plan[], ScheduleError> {
+    const ids = state.entries.keys();
+    let plans: _Plan[] = [];
+    let index = 0;
+    while index < ids.length {
+        match state.entries.get(&ids[index]) {
+            entry: _Entry => {
+                const plan = _plan(&entry, nowSeconds)?;
+                plans.push(plan);
+            }, null => {}
+        }
+        index += 1;
+    }
+    return Ok(plans);
+}
+/// Advances every entry to `nowSeconds` and returns the runs the caller should
+/// execute. The scheduler never calls user code. A returned run is marked
+/// active until `complete` is called with its sequence id.
+export fn Scheduler.tick(self: &Self, nowSeconds: i64): Result<ScheduleTick, ScheduleError> {
+    if nowSeconds < i64(0) {
+        return Err(_error(ScheduleErrorKind.Range, "schedule.tick.now", "scheduler clock cannot be negative"));
+    }
+    const snapshot = read(self._state, state => _planAll(state, nowSeconds))?;
+    const limits = read(self._state, state => clone(&state.limits));
+    let tick = new ScheduleTick {
+        runs: [], skipped: 0, queued: 0, replaced: 0, missedDropped: 0, truncated: false
+    };
+    let index = 0;
+    while index < snapshot.length {
+        const budget = limits.maxRunsPerTick - tick.runs.length;
+        const part = _applyPlan(self, &snapshot[index], budget)?;
+        tick.runs.pushAll(&part.runs);
+        tick.skipped += part.skipped;
+        tick.queued += part.queued;
+        tick.replaced += part.replaced;
+        tick.missedDropped += part.missedDropped;
+        if part.truncated {
+            tick.truncated = true;
+        }
+        index += 1;
+    }
+    return Ok(tick);
+}
+/// Completes the active run and promotes the oldest queued run, if any.
+/// Completing an unknown or superseded sequence is a no-op.
+export fn Scheduler.complete(self: &Self, sequence: u64): Result<ScheduledRun | null, ScheduleError> {
+    return write(self._state, state => {
+        const ids = state.entries.keys(); let index = 0; while index < ids.length {
+            let entry = match state.entries.get(&ids[index]) {
+                value: _Entry => value, null => {
+                    index += 1; continue;
+                }
+            }; const activeSequence = match &entry.active {
+                run: ScheduledRun => run.sequence, null => u64(0)
+            }; if activeSequence == sequence {
+                const active = match &entry.active {
+                    run: ScheduledRun => clone(run), null => {
+                        return Err(_error(ScheduleErrorKind.UnknownRun, "schedule.run.unknown", "scheduler run is not active"));
+                    }
+                }; entry.active = null; entry.lastRunAt = active.runAt; let promoted: ScheduledRun | null = null; if entry.queued.length > 0 {
+                    promoted = match entry.queued.shift() {
+                        value: ScheduledRun => value, null => null
+                    };
+                }
+                match &promoted {
+                    run: ScheduledRun => {
+                        entry.active = clone(run);
+                    }, null => {}
+                }
+                state.entries.set(clone(&ids[index]), entry); return Ok(promoted);
+            }
+            index += 1;
+        }
+        return Ok(null);
+    });
+}
+/// Cancels the active run without promoting a queued run. Returns true when
+/// the sequence was the active run.
+export fn Scheduler.cancelRun(self: &Self, sequence: u64): bool {
+    return write(self._state, state => {
+        const ids = state.entries.keys(); let index = 0; while index < ids.length {
+            let entry = match state.entries.get(&ids[index]) {
+                value: _Entry => value, null => {
+                    index += 1; continue;
+                }
+            }; const activeSequence = match &entry.active {
+                run: ScheduledRun => run.sequence, null => u64(0)
+            }; if activeSequence == sequence {
+                entry.active = null; state.entries.set(clone(&ids[index]), entry); return true;
+            }
+            index += 1;
+        }
+        return false;
+    });
+}
+/// Returns the active run for an entry, if any.
+export fn Scheduler.active(self: &Self, id: &string): ScheduledRun | null => read(self._state, state => match state.entries.get(id) {
+    entry: _Entry => clone(&entry.active), null => null
+});
+/// Returns the queued count for an entry.
+export fn Scheduler.queued(self: &Self, id: &string): int => read(self._state, state => match state.entries.get(id) {
+    entry: _Entry => entry.queued.length, null => 0
+});

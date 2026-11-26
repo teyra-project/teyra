@@ -1,0 +1,1007 @@
+// Redis job backend over a bounded command transport.
+//
+// The transport is the only I/O seam. `std/jobs/redis_client` adapts the real
+// `std/db/redis/client`, while tests use a deterministic RESP fake. Claim, ack,
+// nack and expired-lease recovery are WATCH/MULTI/EXEC transactions: a watched
+// job hash changing between the read and EXEC aborts the transition and the
+// backend retries a bounded number of times. Enqueue watches the idempotency
+// key, so two concurrent producers with one key create exactly one job.
+//
+// State lives in one hash per job plus sorted sets for the ready, retry,
+// running, done and dead-letter partitions. Scores are millisecond times.
+// A claim moves a job from `queued`/`failed` to `leases`; ack moves it to
+// `done`; nack moves it back to `failed` or to `dlq`. Terminal sets are trimmed
+// oldest-first to `maxDone` and `maxDeadLetters`.
+//
+// This slice deliberately keeps one key namespace and does not use Redis
+// Streams or consumer groups. Live Redis is a deployment concern; the fake
+// transport exercises the complete command/transaction surface without a
+// server.
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    endsWith, fromUtf8, toString, utf8
+}
+from "std/text";
+import {
+    RespValue
+}
+from "std/db/redis/resp";
+import {
+    Job, JobBackend, JobClaimRequest, JobInsert, JobLease, JobNackRequest, JobPayload, JobPruneRequest, JobStats, JobsError, JobsErrorKind, JobsPolicy, JobStatus, jobPayloadKindFromValue, jobPayloadKindValue, jobStatusFromValue, jobStatusValue, validateJobsPolicy
+}
+from "std/jobs";
+
+/// Redis command adapter. Arguments are binary safe; the adapter must preserve
+/// RESP errors and must not retry an uncertain write.
+export interface JobRedisTransport {
+    command(self: &mut Self, arguments: &u8[][]): Result<RespValue, string>;
+}
+struct _RedisJobState {
+    transport: dyn JobRedisTransport;
+    policy: JobsPolicy;
+    prefix: string;
+    closed: bool;
+}
+fn _error(kind: JobsErrorKind, rule: &string, message: &string): JobsError => new JobsError {
+    kind: kind, rule: rule, message: message
+};
+fn _backend(): JobsError => _error(JobsErrorKind.BackendFailure, "jobs.backend.redis", "Redis job backend rejected the operation");
+fn _closed(): JobsError => _error(JobsErrorKind.Closed, "jobs.closed", "job queue is closed");
+fn _notFound(): JobsError => _error(JobsErrorKind.NotFound, "jobs.job.missing", "job does not exist");
+fn _mismatch(): JobsError => _error(JobsErrorKind.LeaseMismatch, "jobs.lease.mismatch", "lease token does not match the current claim");
+fn _expired(): JobsError => _error(JobsErrorKind.LeaseExpired, "jobs.lease.expired", "lease visibility deadline has elapsed");
+fn _full(rule: &string): JobsError => _error(JobsErrorKind.Full, rule, "job queue capacity is exhausted");
+fn _invalidOptions(rule: &string): JobsError => _error(JobsErrorKind.InvalidOptions, rule, "job queue options are outside the accepted range");
+fn _validPrefix(prefix: &string): bool {
+    if prefix.length < 1 || prefix.length > 128 {
+        return false;
+    }
+    let index = 0;
+    while index < prefix.length {
+        const unit = match prefix.codeUnitAt(index) {
+            Ok(value) => value, Err(_) => {
+                return false;
+            },
+        };
+        if unit < 32 || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return match utf8(prefix) {
+        Ok(value) => value.length <= 128, Err(_) => false,
+    };
+}
+fn _arg(text: &string): Result<u8[], JobsError> {
+    return match utf8(text) {
+        Ok(value) => Ok(value), Err(_) => Err(_backend()),
+    };
+}
+fn _send(state: &mut _RedisJobState, arguments: u8[][]): Result<RespValue, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    return match state.transport.command(&arguments) {
+        Ok(value) => Ok(value), Err(_) => Err(_backend()),
+    };
+}
+fn _sendText(state: &mut _RedisJobState, values: string[]): Result<RespValue, JobsError> {
+    let arguments: u8[][] = [];
+    let index = 0;
+    while index < values.length {
+        arguments.push(_arg(&values[index])?);
+        index += 1;
+    }
+    return _send(state, arguments);
+}
+fn _textReply(value: &RespValue): Result<string, JobsError> {
+    return match &value {
+        RespValue.Bulk(bytes) => {
+            return match fromUtf8(clone(bytes)) {
+                Ok(text) => Ok(text), Err(_) => Err(_backend()),
+            };
+        }, RespValue.Simple(bytes) => {
+            return match fromUtf8(clone(bytes)) {
+                Ok(text) => Ok(text), Err(_) => Err(_backend()),
+            };
+        }, RespValue.Verbatim(bytes) => {
+            return match fromUtf8(clone(bytes)) {
+                Ok(text) => Ok(text), Err(_) => Err(_backend()),
+            };
+        }, _ => Err(_backend()),
+    };
+}
+fn _optionalText(value: &RespValue): Result<string | null, JobsError> {
+    if match &value {
+        RespValue.Null => true, _ => false,
+    } {
+        return Ok(null);
+    }
+    return Ok(_textReply(value)?);
+}
+fn _integerReply(value: &RespValue): Result<i64, JobsError> {
+    return match &value {
+        RespValue.Integer(number) => {
+            return Ok(number);
+        }, RespValue.Bulk(bytes) => {
+            return _parseI64(bytes);
+        }, RespValue.Simple(bytes) => {
+            return _parseI64(bytes);
+        }, _ => Err(_backend()),
+    };
+}
+fn _arrayReply(value: &RespValue): Result<RespValue[], JobsError> {
+    return match &value {
+        RespValue.Array(values) => {
+            return Ok(clone(values));
+        }, _ => Err(_backend()),
+    };
+}
+fn _parseI64(bytes: &u8[]): Result<i64, JobsError> {
+    if bytes.length == 0 {
+        return Err(_backend());
+    }
+    let index = 0;
+    let negative = false;
+    if bytes[0] == u8(45) {
+        negative = true;
+        index = 1;
+    }
+    if index >= bytes.length {
+        return Err(_backend());
+    }
+    let value: u64 = u64(0);
+    while index < bytes.length {
+        const digit = int(bytes[index]) - 48;
+        if digit < 0 || digit > 9 {
+            return Err(_backend());
+        }
+        if value > (u64(9223372036854775807) - u64(digit)) / u64(10) {
+            return Err(_backend());
+        }
+        value = value * u64(10) + u64(digit);
+        index += 1;
+    }
+    if negative {
+        return Ok(-i64(value));
+    }
+    return Ok(i64(value));
+}
+fn _parseU64(bytes: &u8[]): Result<u64, JobsError> {
+    if bytes.length == 0 {
+        return Err(_backend());
+    }
+    let value: u64 = u64(0);
+    let index = 0;
+    while index < bytes.length {
+        const digit = int(bytes[index]) - 48;
+        if digit < 0 || digit > 9 {
+            return Err(_backend());
+        }
+        if value > (u64(18446744073709551615) - u64(digit)) / u64(10) {
+            return Err(_backend());
+        }
+        value = value * u64(10) + u64(digit);
+        index += 1;
+    }
+    return Ok(value);
+}
+fn _score(value: i64): string => toString(value);
+fn _addMs(nowMs: i64, delta: i64): i64 {
+    if delta <= 0 {
+        return nowMs;
+    }
+    if nowMs > i64(9223372036854775807) - delta {
+        return i64(9223372036854775807);
+    }
+    return nowMs + delta;
+}
+fn _jobKey(state: &_RedisJobState, id: &string): string => state.prefix + "job:" + clone(id);
+fn _idemKey(state: &_RedisJobState, key: &string): string => state.prefix + "idem:" + clone(key);
+fn _queuedKey(state: &_RedisJobState): string => state.prefix + "queued";
+fn _failedKey(state: &_RedisJobState): string => state.prefix + "failed";
+fn _leasesKey(state: &_RedisJobState): string => state.prefix + "leases";
+fn _doneKey(state: &_RedisJobState): string => state.prefix + "done";
+fn _deadKey(state: &_RedisJobState): string => state.prefix + "dlq";
+fn _nextKey(state: &_RedisJobState): string => state.prefix + "next-id";
+
+fn _watch(state: &mut _RedisJobState, keys: string[]) -> Result<null, JobsError> {
+    let values: string[] = ["WATCH"];
+    let index = 0;
+    while index < keys.length {
+        values.push(clone(&keys[index]));
+        index += 1;
+    }
+    const ignored = _sendText(state, values)?;
+    return Ok(null);
+}
+fn _unwatch(state: &mut _RedisJobState) {
+    const ignored = _sendText(state, ["UNWATCH"]);
+}
+fn _multi(state: &mut _RedisJobState) -> Result<null, JobsError> {
+    const ignored = _sendText(state, ["MULTI"])?;
+    return Ok(null);
+}
+fn _exec(state: &mut _RedisJobState) -> Result<bool, JobsError> {
+    const reply = _sendText(state, ["EXEC"])?;
+    if match &reply {
+        RespValue.Null => true, _ => false,
+    } {
+        return Ok(false);
+    }
+    match &reply {
+        RespValue.Array(values) => {
+            let index = 0;
+            while index < values.length {
+                if match &values[index] {
+                    RespValue.Error(_) => true, _ => false,
+                } {
+                    return Err(_backend());
+                }
+                index += 1;
+            }
+            return Ok(true);
+        }, _ => {
+            return Err(_backend());
+        },
+    }
+}
+fn _getText(state: &mut _RedisJobState, key: &string) -> Result<string | null, JobsError> {
+    const reply = _sendText(state, ["GET", clone(key)])?;
+    return _optionalText(&reply);
+}
+fn _setText(state: &mut _RedisJobState, key: &string, value: &string) -> Result<null, JobsError> {
+    const ignored = _sendText(state, ["SET", clone(key), clone(value)])?;
+    return Ok(null);
+}
+fn _del(state: &mut _RedisJobState, key: &string) -> Result<null, JobsError> {
+    const ignored = _sendText(state, ["DEL", clone(key)])?;
+    return Ok(null);
+}
+fn _zadd(state: &mut _RedisJobState, key: &string, score: i64, member: &string) -> Result<null, JobsError> {
+    const ignored = _sendText(state, ["ZADD", clone(key), _score(score), clone(member)])?;
+    return Ok(null);
+}
+fn _zrem(state: &mut _RedisJobState, key: &string, member: &string) -> Result<null, JobsError> {
+    const ignored = _sendText(state, ["ZREM", clone(key), clone(member)])?;
+    return Ok(null);
+}
+fn _zcard(state: &mut _RedisJobState, key: &string) -> Result<int, JobsError> {
+    const reply = _sendText(state, ["ZCARD", clone(key)])?;
+    const value = _integerReply(&reply)?;
+    if value < 0 || value > 2147483647 {
+        return Err(_backend());
+    }
+    return Ok(int(value));
+}
+fn _zrangeByScore(state: &mut _RedisJobState, key: &string, minimum: &string, maximum: &string, limit: int) -> Result<string[], JobsError> {
+    const reply = _sendText(state, ["ZRANGEBYSCORE", clone(key), clone(minimum), clone(maximum), "LIMIT", "0", toString(limit)])?;
+    const values = _arrayReply(&reply)?;
+    let result: string[] = [];
+    let index = 0;
+    while index < values.length {
+        result.push(_textReply(&values[index])?);
+        index += 1;
+    }
+    return Ok(result);
+}
+fn _zrange(state: &mut _RedisJobState, key: &string, start: int, stop: int, reverse: bool) -> Result<string[], JobsError> {
+    let command = "ZRANGE";
+    if reverse {
+        command = "ZREVRANGE";
+    }
+    const reply = _sendText(state, [command, clone(key), toString(start), toString(stop)])?;
+    const values = _arrayReply(&reply)?;
+    let result: string[] = [];
+    let index = 0;
+    while index < values.length {
+        result.push(_textReply(&values[index])?);
+        index += 1;
+    }
+    return Ok(result);
+}
+fn _incr(state: &mut _RedisJobState, key: &string) -> Result<u64, JobsError> {
+    const reply = _sendText(state, ["INCR", clone(key)])?;
+    const value = _integerReply(&reply)?;
+    if value < 0 {
+        return Err(_backend());
+    }
+    return Ok(u64(value));
+}
+fn _hsetField(state: &mut _RedisJobState, key: &string, field: &string, value: &u8[]) -> Result<null, JobsError> {
+    const ignored = _send(state, [_arg("HSET")?, _arg(key)?, _arg(field)?, clone(value)])?;
+    return Ok(null);
+}
+fn _hsetText(state: &mut _RedisJobState, key: &string, field: &string, value: &string) -> Result<null, JobsError> {
+    const bytes = _arg(value)?;
+    return _hsetField(state, key, field, &bytes);
+}
+fn _storeJob(state: &mut _RedisJobState, job: &Job) -> Result<null, JobsError> {
+    const id = toString(job.id);
+    const key = _jobKey(state, &id);
+    _hsetText(state, &key, "id", &id)?;
+    _hsetText(state, &key, "kind", &job.kind)?;
+    _hsetField(state, &key, "payload", &job.payload.bytes)?;
+    const payloadKind = toString(jobPayloadKindValue(job.payload.kind));
+    _hsetText(state, &key, "payload_kind", &payloadKind)?;
+    _hsetText(state, &key, "idempotency_key", &job.idempotencyKey)?;
+    const priority = toString(job.priority);
+    _hsetText(state, &key, "priority", &priority)?;
+    const runAtMs = toString(job.runAtMs);
+    _hsetText(state, &key, "run_at_ms", &runAtMs)?;
+    const attempts = toString(job.attempts);
+    _hsetText(state, &key, "attempts", &attempts)?;
+    const maxAttempts = toString(job.maxAttempts);
+    _hsetText(state, &key, "max_attempts", &maxAttempts)?;
+    const status = toString(jobStatusValue(job.status));
+    _hsetText(state, &key, "status", &status)?;
+    const createdAt = toString(job.createdAtMs);
+    _hsetText(state, &key, "created_at_ms", &createdAt)?;
+    const updatedAt = toString(job.updatedAtMs);
+    _hsetText(state, &key, "updated_at_ms", &updatedAt)?;
+    const finishedAt = toString(job.finishedAtMs);
+    _hsetText(state, &key, "finished_at_ms", &finishedAt)?;
+    _hsetText(state, &key, "last_error", &job.lastError)?;
+    const leaseToken = toString(job.leaseToken);
+    _hsetText(state, &key, "lease_token", &leaseToken)?;
+    const leaseExpires = toString(job.leaseExpiresAtMs);
+    _hsetText(state, &key, "lease_expires_at_ms", &leaseExpires)?;
+    return Ok(null);
+}
+fn _loadJob(state: &mut _RedisJobState, id: u64) -> Result<Job | null, JobsError> {
+    const idText = toString(id);
+    return _loadJobText(state, &idText);
+}
+fn _loadJobText(state: &mut _RedisJobState, id: &string) -> Result<Job | null, JobsError> {
+    const key = _jobKey(state, id);
+    const reply = _sendText(state, ["HGETALL", key])?;
+    const values = _arrayReply(&reply)?;
+    if values.length == 0 {
+        return Ok(null);
+    }
+    if values.length % 2 != 0 {
+        return Err(_backend());
+    }
+    let jobId = u64(0);
+    let foundId = false;
+    let kind = "";
+    let payload = new JobPayload {};
+    let idempotencyKey = "";
+    let priority = 0;
+    let runAtMs = i64(0);
+    let attempts = 0;
+    let maxAttempts = 0;
+    let status = JobStatus.Queued;
+    let createdAtMs = i64(0);
+    let updatedAtMs = i64(0);
+    let finishedAtMs = i64(0);
+    let lastError = "";
+    let leaseToken = u64(0);
+    let leaseExpiresAtMs = i64(0);
+    let index = 0;
+    while index < values.length {
+        const field = _textReply(&values[index])?;
+        const value = clone(values[index + 1]);
+        if field == "id" {
+            jobId = _fieldU64(&value)?;
+            foundId = true;
+        } else if field == "kind" {
+            kind = _textReply(&value)?;
+        } else if field == "payload" {
+            payload.bytes = _bytesReply(&value)?;
+        } else if field == "payload_kind" {
+            payload.kind = jobPayloadKindFromValue(int(_fieldI64(&value)?))?;
+        } else if field == "idempotency_key" {
+            idempotencyKey = _textReply(&value)?;
+        } else if field == "priority" {
+            priority = int(_fieldI64(&value)?);
+        } else if field == "run_at_ms" {
+            runAtMs = _fieldI64(&value)?;
+        } else if field == "attempts" {
+            attempts = int(_fieldI64(&value)?);
+        } else if field == "max_attempts" {
+            maxAttempts = int(_fieldI64(&value)?);
+        } else if field == "status" {
+            status = jobStatusFromValue(int(_fieldI64(&value)?))?;
+        } else if field == "created_at_ms" {
+            createdAtMs = _fieldI64(&value)?;
+        } else if field == "updated_at_ms" {
+            updatedAtMs = _fieldI64(&value)?;
+        } else if field == "finished_at_ms" {
+            finishedAtMs = _fieldI64(&value)?;
+        } else if field == "last_error" {
+            lastError = _textReply(&value)?;
+        } else if field == "lease_token" {
+            leaseToken = _fieldU64(&value)?;
+        } else if field == "lease_expires_at_ms" {
+            leaseExpiresAtMs = _fieldI64(&value)?;
+        }
+        index += 2;
+    }
+    if !foundId {
+        return Err(_backend());
+    }
+    return Ok(new Job {
+        id: jobId, kind: kind, payload: payload, idempotencyKey: idempotencyKey, priority: priority, runAtMs: runAtMs, attempts: attempts, maxAttempts: maxAttempts, status: status, createdAtMs: createdAtMs, updatedAtMs: updatedAtMs, finishedAtMs: finishedAtMs, lastError: lastError, leaseToken: leaseToken, leaseExpiresAtMs: leaseExpiresAtMs
+    });
+}
+fn _bytesReply(value: &RespValue): Result<u8[], JobsError> {
+    return match &value {
+        RespValue.Bulk(bytes) => Ok(clone(bytes)), RespValue.Simple(bytes) => Ok(clone(bytes)), RespValue.Null => Ok([]), _ => Err(_backend()),
+    };
+}
+fn _pendingCount(state: &mut _RedisJobState) -> Result<int, JobsError> {
+    const queuedKey = _queuedKey(state);
+    const failedKey = _failedKey(state);
+    const leasesKey = _leasesKey(state);
+    return Ok(_zcard(state, &queuedKey)? + _zcard(state, &failedKey)? + _zcard(state, &leasesKey)?);
+}
+fn _idemLookup(state: &mut _RedisJobState, key: &string) -> Result<u64 | null, JobsError> {
+    const idem = _idemKey(state, key);
+    const found = _getText(state, &idem)?;
+    match &found {
+        value: string => {
+            const bytes = _textBytesReply(value);
+            return Ok(_parseU64(&bytes)?);
+        }, null => {
+            return Ok(null);
+        },
+    }
+}
+fn _textBytesReply(value: &string): u8[] {
+    return match utf8(value) {
+        Ok(bytes) => bytes, Err(_) => [],
+    };
+}
+fn _fieldI64(value: &RespValue) -> Result<i64, JobsError> {
+    const text = _textReply(value)?;
+    const bytes = _textBytesReply(&text);
+    return _parseI64(&bytes);
+}
+fn _fieldU64(value: &RespValue) -> Result<u64, JobsError> {
+    const text = _textReply(value)?;
+    const bytes = _textBytesReply(&text);
+    return _parseU64(&bytes);
+}
+fn _enqueue(state: &mut _RedisJobState, request: &JobInsert) -> Result<Job, JobsError> {
+    if request.idempotencyKey.length > 0 {
+        const existing = _idemLookup(state, &request.idempotencyKey)?;
+        match existing {
+            id: u64 => {
+                const job = _loadJob(state, id)?;
+                match &job {
+                    value: Job => {
+                        return Ok(clone(value));
+                    }, null => {
+                        return Err(_backend());
+                    },
+                }
+            }, null => {}
+        }
+    }
+    if _pendingCount(state)? >= state.policy.maxPending {
+        return Err(_full("jobs.pending.max"));
+    }
+    const nextKey = _nextKey(state);
+    const id = _incr(state, &nextKey)?;
+    if id == u64(0) {
+        return Err(_backend());
+    }
+    const idText = toString(id);
+    const queuedKey = _queuedKey(state);
+    const idemKey = _idemKey(state, &request.idempotencyKey);
+    const job = new Job {
+        id: id, kind: clone(&request.kind), payload: clone(&request.payload), idempotencyKey: clone(&request.idempotencyKey), priority: request.priority, runAtMs: request.runAtMs, attempts: 0, maxAttempts: request.maxAttempts, status: JobStatus.Queued, createdAtMs: request.nowMs, updatedAtMs: request.nowMs, finishedAtMs: 0, lastError: "", leaseToken: u64(0), leaseExpiresAtMs: 0
+    };
+    let attempt = 0;
+    while attempt < 8 {
+        if request.idempotencyKey.length > 0 {
+            _watch(state, [clone(&idemKey)])?;
+            const existing = _idemLookup(state, &request.idempotencyKey)?;
+            match existing {
+                value: u64 => {
+                    _unwatch(state);
+                    const found = _loadJob(state, value)?;
+                    match &found {
+                        existingJob: Job => {
+                            return Ok(clone(existingJob));
+                        }, null => {
+                            return Err(_backend());
+                        },
+                    }
+                }, null => {}
+            }
+        }
+        _multi(state)?;
+        _storeJob(state, &job)?;
+        _zadd(state, &queuedKey, job.runAtMs, &idText)?;
+        if request.idempotencyKey.length > 0 {
+            _setText(state, &idemKey, &idText)?;
+        }
+        if _exec(state)? {
+            return Ok(job);
+        }
+        attempt += 1;
+    }
+    return Err(_backend());
+}
+fn _jobCompare(left: &Job, right: &Job): int {
+    if left.priority > right.priority {
+        return - 1;
+    }
+    if left.priority < right.priority {
+        return 1;
+    }
+    if left.runAtMs < right.runAtMs {
+        return - 1;
+    }
+    if left.runAtMs > right.runAtMs {
+        return 1;
+    }
+    if left.id < right.id {
+        return - 1;
+    }
+    if left.id > right.id {
+        return 1;
+    }
+    return 0;
+}
+fn _readyJobs(state: &mut _RedisJobState, nowMs: i64) -> Result<Job[], JobsError> {
+    let ids: string[] = [];
+    const queuedKey = _queuedKey(state);
+    const failedKey = _failedKey(state);
+    const nowScore = _score(nowMs);
+    const queued = _zrangeByScore(state, &queuedKey, "-inf", &nowScore, 256)?;
+    let index = 0;
+    while index < queued.length {
+        ids.push(clone(&queued[index]));
+        index += 1;
+    }
+    const failed = _zrangeByScore(state, &failedKey, "-inf", &nowScore, 256)?;
+    index = 0;
+    while index < failed.length {
+        ids.push(clone(&failed[index]));
+        index += 1;
+    }
+    let jobs: Job[] = [];
+    index = 0;
+    while index < ids.length {
+        const job = _loadJobText(state, &ids[index])?;
+        match &job {
+            value: Job => {
+                let duplicate = false;
+                let scan = 0;
+                while scan < jobs.length {
+                    if jobs[scan].id == value.id {
+                        duplicate = true;
+                        break;
+                    }
+                    scan += 1;
+                }
+                if !duplicate {
+                    jobs.push(clone(value));
+                }
+            }, null => {}
+        }
+        index += 1;
+    }
+    let position = 1;
+    while position < jobs.length {
+        let cursor = position;
+        while cursor > 0 && _jobCompare(&jobs[cursor], &jobs[cursor - 1]) < 0 {
+            const temporary = clone(jobs[cursor]);
+            jobs[cursor] = clone(jobs[cursor - 1]);
+            jobs[cursor - 1] = temporary;
+            cursor -= 1;
+        }
+        position += 1;
+    }
+    return Ok(jobs);
+}
+fn _tryClaim(state: &mut _RedisJobState, candidate: &Job, nowMs: i64, visibilityMs: i64) -> Result<JobLease | null, JobsError> {
+    let attempt = 0;
+    while attempt < 4 {
+        const idText = toString(candidate.id);
+        const key = _jobKey(state, &idText);
+        const queuedKey = _queuedKey(state);
+        const failedKey = _failedKey(state);
+        const leasesKey = _leasesKey(state);
+        _watch(state, [clone(&key)])?;
+        const current = _loadJob(state, candidate.id)?;
+        if match &current {
+            value: Job => !(value.status == JobStatus.Queued || value.status == JobStatus.Failed) || value.runAtMs > nowMs, null => true,
+        } {
+            _multi(state)?;
+            _zrem(state, &queuedKey, &idText)?;
+            _zrem(state, &failedKey, &idText)?;
+            const ignored = _exec(state)?;
+            return Ok(null);
+        }
+        const found = match &current {
+            value: Job => clone(value), null => {
+                _unwatch(state);
+                return Ok(null);
+            },
+        };
+        let claimed = clone(found);
+        claimed.attempts += 1;
+        claimed.leaseToken = u64(claimed.attempts);
+        claimed.status = JobStatus.Running;
+        claimed.updatedAtMs = nowMs;
+        claimed.leaseExpiresAtMs = _addMs(nowMs, visibilityMs);
+        _multi(state)?;
+        _storeJob(state, &claimed)?;
+        _zrem(state, &queuedKey, &idText)?;
+        _zrem(state, &failedKey, &idText)?;
+        _zadd(state, &leasesKey, claimed.leaseExpiresAtMs, &idText)?;
+        if _exec(state)? {
+            const token = claimed.leaseToken;
+            return Ok(new JobLease {
+                job: claimed, token: token
+            });
+        }
+        attempt += 1;
+    }
+    return Ok(null);
+}
+fn _reapOne(state: &mut _RedisJobState, idText: &string, nowMs: i64) -> Result<bool, JobsError> {
+    const key = _jobKey(state, idText);
+    const leasesKey = _leasesKey(state);
+    const failedKey = _failedKey(state);
+    const deadKey = _deadKey(state);
+    const deadCapacity = state.policy.maxDeadLetters;
+    let attempt = 0;
+    while attempt < 4 {
+        _watch(state, [clone(&key)])?;
+        const current = _loadJobText(state, idText)?;
+        const job = match &current {
+            value: Job => clone(value), null => {
+                _multi(state)?;
+                _zrem(state, &leasesKey, idText)?;
+                const ignored = _exec(state)?;
+                return Ok(false);
+            },
+        };
+        if job.status != JobStatus.Running || job.leaseExpiresAtMs == 0 || job.leaseExpiresAtMs > nowMs {
+            _multi(state)?;
+            _zrem(state, &leasesKey, idText)?;
+            const ignored = _exec(state)?;
+            return Ok(false);
+        }
+        let reaped = clone(job);
+        const dead = reaped.attempts >= reaped.maxAttempts;
+        if dead {
+            reaped.status = JobStatus.DeadLetter;
+            reaped.finishedAtMs = nowMs;
+        } else {
+            reaped.status = JobStatus.Failed;
+            reaped.runAtMs = nowMs;
+            reaped.finishedAtMs = 0;
+        }
+        reaped.leaseToken = u64(0);
+        reaped.leaseExpiresAtMs = 0;
+        reaped.updatedAtMs = nowMs;
+        reaped.lastError = "visibility timeout";
+        _multi(state)?;
+        _storeJob(state, &reaped)?;
+        _zrem(state, &leasesKey, idText)?;
+        if dead {
+            _zadd(state, &deadKey, nowMs, idText)?;
+        } else {
+            _zadd(state, &failedKey, reaped.runAtMs, idText)?;
+        }
+        if _exec(state)? {
+            if dead {
+                _trimSet(state, &deadKey, deadCapacity)?;
+            }
+            return Ok(true);
+        }
+        attempt += 1;
+    }
+    return Ok(false);
+}
+fn _reapExpired(state: &mut _RedisJobState, nowMs: i64) -> Result<null, JobsError> {
+    const leasesKey = _leasesKey(state);
+    const nowScore = _score(nowMs);
+    const ids = _zrangeByScore(state, &leasesKey, "-inf", &nowScore, 64)?;
+    let index = 0;
+    while index < ids.length {
+        const ignored = _reapOne(state, &ids[index], nowMs)?;
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _claim(state: &mut _RedisJobState, request: &JobClaimRequest) -> Result<JobLease | null, JobsError> {
+    _reapExpired(state, request.nowMs)?;
+    const candidates = _readyJobs(state, request.nowMs)?;
+    let index = 0;
+    while index < candidates.length {
+        const lease = _tryClaim(state, &candidates[index], request.nowMs, request.visibilityMs)?;
+        match &lease {
+            value: JobLease => {
+                return Ok(clone(value));
+            }, null => {}
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _trimSet(state: &mut _RedisJobState, setKey: &string, capacity: int) -> Result<null, JobsError> {
+    const count = _zcard(state, setKey)?;
+    if count <= capacity {
+        return Ok(null);
+    }
+    const excess = count - capacity;
+    const ids = _zrange(state, setKey, 0, excess - 1, false)?;
+    let index = 0;
+    while index < ids.length {
+        const idText = clone(&ids[index]);
+        const job = _loadJobText(state, &idText)?;
+        match &job {
+            value: Job => {
+                if value.idempotencyKey.length > 0 {
+                    const idem = _idemKey(state, &value.idempotencyKey);
+                    _del(state, &idem)?;
+                }
+            }, null => {}
+        }
+        const key = _jobKey(state, &idText);
+        _del(state, &key)?;
+        _zrem(state, setKey, &idText)?;
+        index += 1;
+    }
+    return Ok(null);
+}
+fn _ackTx(state: &mut _RedisJobState, lease: &JobLease, nowMs: i64) -> Result<bool, JobsError> {
+    const idText = toString(lease.job.id);
+    const key = _jobKey(state, &idText);
+    const leasesKey = _leasesKey(state);
+    const doneKey = _doneKey(state);
+    const doneCapacity = state.policy.maxDone;
+    let attempt = 0;
+    while attempt < 8 {
+        _watch(state, [clone(&key)])?;
+        const current = _loadJob(state, lease.job.id)?;
+        const job = match &current {
+            value: Job => clone(value), null => {
+                _unwatch(state);
+                return Err(_notFound());
+            },
+        };
+        if job.status == JobStatus.Done && job.leaseToken == lease.token {
+            _unwatch(state);
+            return Ok(true);
+        }
+        if job.status != JobStatus.Running {
+            _unwatch(state);
+            return Err(_mismatch());
+        }
+        if job.leaseToken != lease.token {
+            _unwatch(state);
+            return Err(_mismatch());
+        }
+        if job.leaseExpiresAtMs <= nowMs {
+            _unwatch(state);
+            return Err(_expired());
+        }
+        let done = clone(job);
+        done.status = JobStatus.Done;
+        done.updatedAtMs = nowMs;
+        done.finishedAtMs = nowMs;
+        done.leaseExpiresAtMs = 0;
+        _multi(state)?;
+        _storeJob(state, &done)?;
+        _zrem(state, &leasesKey, &idText)?;
+        _zadd(state, &doneKey, nowMs, &idText)?;
+        if _exec(state)? {
+            _trimSet(state, &doneKey, doneCapacity)?;
+            return Ok(true);
+        }
+        attempt += 1;
+    }
+    return Ok(false);
+}
+fn _ack(state: &mut _RedisJobState, lease: &JobLease, nowMs: i64) -> Result<null, JobsError> {
+    const done = _ackTx(state, lease, nowMs)?;
+    if done {
+        return Ok(null);
+    }
+    return Err(_backend());
+}
+fn _nackTx(state: &mut _RedisJobState, request: &JobNackRequest) -> Result<bool, JobsError> {
+    const idText = toString(request.lease.job.id);
+    const key = _jobKey(state, &idText);
+    const leasesKey = _leasesKey(state);
+    const failedKey = _failedKey(state);
+    const deadKey = _deadKey(state);
+    const deadCapacity = state.policy.maxDeadLetters;
+    let attempt = 0;
+    while attempt < 8 {
+        _watch(state, [clone(&key)])?;
+        const current = _loadJob(state, request.lease.job.id)?;
+        const job = match &current {
+            value: Job => clone(value), null => {
+                _unwatch(state);
+                return Err(_notFound());
+            },
+        };
+        if job.status != JobStatus.Running {
+            _unwatch(state);
+            return Err(_mismatch());
+        }
+        if job.leaseToken != request.lease.token {
+            _unwatch(state);
+            return Err(_mismatch());
+        }
+        if job.leaseExpiresAtMs <= request.nowMs {
+            _unwatch(state);
+            return Err(_expired());
+        }
+        let failed = clone(job);
+        failed.lastError = clone(&request.failure);
+        failed.updatedAtMs = request.nowMs;
+        failed.leaseExpiresAtMs = 0;
+        if request.deadLetter {
+            failed.status = JobStatus.DeadLetter;
+            failed.finishedAtMs = request.nowMs;
+        } else {
+            failed.status = JobStatus.Failed;
+            failed.runAtMs = request.retryAtMs;
+            failed.finishedAtMs = 0;
+        }
+        _multi(state)?;
+        _storeJob(state, &failed)?;
+        _zrem(state, &leasesKey, &idText)?;
+        if request.deadLetter {
+            _zadd(state, &deadKey, request.nowMs, &idText)?;
+        } else {
+            _zadd(state, &failedKey, failed.runAtMs, &idText)?;
+        }
+        if _exec(state)? {
+            if request.deadLetter {
+                _trimSet(state, &deadKey, deadCapacity)?;
+            }
+            return Ok(true);
+        }
+        attempt += 1;
+    }
+    return Ok(false);
+}
+fn _nack(state: &mut _RedisJobState, request: &JobNackRequest) -> Result<null, JobsError> {
+    const done = _nackTx(state, request)?;
+    if done {
+        return Ok(null);
+    }
+    return Err(_backend());
+}
+fn _get(state: &mut _RedisJobState, id: u64) -> Result<Job | null, JobsError> {
+    return _loadJob(state, id);
+}
+fn _stats(state: &mut _RedisJobState) -> Result<JobStats, JobsError> {
+    const queuedKey = _queuedKey(state);
+    const leasesKey = _leasesKey(state);
+    const failedKey = _failedKey(state);
+    const doneKey = _doneKey(state);
+    const deadKey = _deadKey(state);
+    const queued = _zcard(state, &queuedKey)?;
+    const running = _zcard(state, &leasesKey)?;
+    const failed = _zcard(state, &failedKey)?;
+    const done = _zcard(state, &doneKey)?;
+    const dead = _zcard(state, &deadKey)?;
+    return Ok(new JobStats {
+        queued: queued, running: running, failed: failed, done: done, deadLetters: dead
+    });
+}
+fn _deadLetters(state: &mut _RedisJobState, limit: int) -> Result<Job[], JobsError> {
+    const deadKey = _deadKey(state);
+    const ids = _zrange(state, &deadKey, 0, limit - 1, true)?;
+    let result: Job[] = [];
+    let index = 0;
+    while index < ids.length {
+        const job = _loadJobText(state, &ids[index])?;
+        match &job {
+            value: Job => {
+                result.push(clone(value));
+            }, null => {}
+        }
+        index += 1;
+    }
+    return Ok(result);
+}
+fn _removeJob(state: &mut _RedisJobState, idText: &string) -> Result<null, JobsError> {
+    const job = _loadJobText(state, idText)?;
+    match &job {
+        value: Job => {
+            if value.idempotencyKey.length > 0 {
+                const idem = _idemKey(state, &value.idempotencyKey);
+                _del(state, &idem)?;
+            }
+        }, null => {}
+    }
+    const key = _jobKey(state, idText);
+    _del(state, &key)?;
+    return Ok(null);
+}
+fn _prune(state: &mut _RedisJobState, request: &JobPruneRequest) -> Result<int, JobsError> {
+    const doneKey = _doneKey(state);
+    const deadKey = _deadKey(state);
+    const cutoffScore = _score(request.cutoffMs);
+    let removed = 0;
+    let remaining = request.limit;
+    if remaining > 0 {
+        const done = _zrangeByScore(state, &doneKey, "-inf", &cutoffScore, remaining)?;
+        let index = 0;
+        while index < done.length {
+            _removeJob(state, &done[index])?;
+            _zrem(state, &doneKey, &done[index])?;
+            removed += 1;
+            remaining -= 1;
+            index += 1;
+        }
+    }
+    if remaining > 0 {
+        const dead = _zrangeByScore(state, &deadKey, "-inf", &cutoffScore, remaining)?;
+        let index = 0;
+        while index < dead.length {
+            _removeJob(state, &dead[index])?;
+            _zrem(state, &deadKey, &dead[index])?;
+            removed += 1;
+            index += 1;
+        }
+    }
+    return Ok(removed);
+}
+
+fn _enqueueState(state: &Shared<_RedisJobState>, request: &JobInsert): Result<Job, JobsError> {
+    return write(state, current => _enqueue(current, request));
+}
+fn _claimState(state: &Shared<_RedisJobState>, request: &JobClaimRequest): Result<JobLease | null, JobsError> {
+    return write(state, current => _claim(current, request));
+}
+fn _ackState(state: &Shared<_RedisJobState>, lease: &JobLease, nowMs: i64): Result<null, JobsError> {
+    return write(state, current => _ack(current, lease, nowMs));
+}
+fn _nackState(state: &Shared<_RedisJobState>, request: &JobNackRequest): Result<null, JobsError> {
+    return write(state, current => _nack(current, request));
+}
+fn _getState(state: &Shared<_RedisJobState>, id: u64): Result<Job | null, JobsError> {
+    return write(state, current => _get(current, id));
+}
+fn _statsState(state: &Shared<_RedisJobState>): Result<JobStats, JobsError> {
+    return write(state, current => _stats(current));
+}
+fn _deadLettersState(state: &Shared<_RedisJobState>, limit: int): Result<Job[], JobsError> {
+    return write(state, current => _deadLetters(current, limit));
+}
+fn _pruneState(state: &Shared<_RedisJobState>, request: &JobPruneRequest): Result<int, JobsError> {
+    return write(state, current => _prune(current, request));
+}
+fn _closeState(state: &Shared<_RedisJobState>) {
+    write(state, current => {
+        current.closed = true;
+    });
+}
+
+/// Open a Redis-backed queue over an injected command transport. `prefix` is
+/// namespaced with a trailing colon when absent.
+export fn redisJobBackend(transport: dyn JobRedisTransport, prefix: &string, policy: &JobsPolicy): Result<JobBackend, JobsError> {
+    validateJobsPolicy(policy)?;
+    if !_validPrefix(prefix) {
+        return Err(_invalidOptions("jobs.redis.prefix"));
+    }
+    let base = clone(prefix);
+    if !endsWith(&base, ":") {
+        base = base + ":";
+    }
+    const state = share(new _RedisJobState {
+        transport: transport, policy: clone(policy), prefix: base, closed: false
+    });
+    return Ok(new JobBackend {
+        enqueue: (request: &JobInsert): Result<Job, JobsError> => _enqueueState(&state, request), claim: (request: &JobClaimRequest): Result<JobLease | null, JobsError> => _claimState(&state, request), ack: (lease: &JobLease, nowMs: i64): Result<null, JobsError> => _ackState(&state, lease, nowMs), nack: (request: &JobNackRequest): Result<null, JobsError> => _nackState(&state, request), get: (id: u64): Result<Job | null, JobsError> => _getState(&state, id), stats: (): Result<JobStats, JobsError> => _statsState(&state), deadLetters: (limit: int): Result<Job[], JobsError> => _deadLettersState(&state, limit), prune: (request: &JobPruneRequest): Result<int, JobsError> => _pruneState(&state, request), close: () => {
+            _closeState(&state);
+        }
+    });
+}

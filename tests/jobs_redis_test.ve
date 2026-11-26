@@ -1,0 +1,555 @@
+// std/jobs/redis with a deterministic RESP fake: WATCH/MULTI/EXEC retry,
+// idempotency, priority, retry/DLQ, visibility recovery and terminal caps.
+import {
+    expect
+}
+from "std/testing";
+import {
+    Job, JobLease, JobNackOutcome, JobPayload, JobQueue, JobRequest, JobsError, JobsErrorKind, JobsPolicy, jobBytesPayload, openJobQueue
+}
+from "std/jobs";
+import {
+    JobRedisTransport, redisJobBackend
+}
+from "std/jobs/redis";
+import {
+    RespValue
+}
+from "std/db/redis/resp";
+import {
+    BackoffPolicy
+}
+from "std/resilience";
+import {
+    Map, MapEntry
+}
+from "std/maps";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    fromUtf8Lossy, toString, utf8
+}
+from "std/text";
+
+struct _FakeRedisState {
+    strings: Map<string, string>;
+    hashes: Map<string, Map<string, string>>;
+    sorted: Map<string, Map<string, i64>>;
+    multi: bool;
+    queued: u8[][][];
+    failExec: Shared<int>;
+}
+struct FakeRedisTransport {
+    private state: Shared<_FakeRedisState>;
+}
+fn _fake(): Shared<_FakeRedisState> => share(new _FakeRedisState {
+    strings: Map<string, string>.make(), hashes: Map<string, Map<string, string>>.make(), sorted: Map<string, Map<string, i64>>.make(), multi: false, queued: [], failExec: share(0)
+});
+fn _transport(state: Shared<_FakeRedisState>): FakeRedisTransport => new FakeRedisTransport {
+    state: state
+};
+fn _text(bytes: &u8[]): string => fromUtf8Lossy(clone(bytes));
+fn _bytes(text: &string): Result<u8[], string> => utf8(text);
+fn _bulk(text: &string): Result<RespValue, string> => match _bytes(text) {
+    Ok(value) => Ok(RespValue.Bulk(value)), Err(message) => Err(message),
+};
+fn _ok(): Result<RespValue, string> => match _bytes("OK") {
+    Ok(value) => Ok(RespValue.Simple(value)), Err(message) => Err(message),
+};
+fn _one(value: bool): i64 => match value {
+    true => i64(1), false => i64(0),
+};
+fn _parse(text: &string): Result<i64, string> {
+    if text.length == 0 || text.length > 20 {
+        return Err("fake redis integer is invalid");
+    }
+    let index = 0;
+    let negative = false;
+    if match text.codeUnitAt(0) {
+        Ok(unit) => unit == 45, Err(_) => false,
+    } {
+        negative = true;
+        index = 1;
+    }
+    if index >= text.length {
+        return Err("fake redis integer is invalid");
+    }
+    let value = i64(0);
+    while index < text.length {
+        const unit = match text.codeUnitAt(index) {
+            Ok(found) => found, Err(_) => {
+                return Err("fake redis integer is invalid");
+            },
+        };
+        if unit < 48 || unit > 57 {
+            return Err("fake redis integer is invalid");
+        }
+        value = value * i64(10) + i64(unit - 48);
+        index += 1;
+    }
+    if negative {
+        return Ok(- value);
+    }
+    return Ok(value);
+}
+fn _hash(state: &mut _FakeRedisState, key: &string): Map<string, string> {
+    return match state.hashes.get(key) {
+        value: Map<string, string> => value, null => Map<string, string>.make(),
+    };
+}
+fn _sorted(state: &mut _FakeRedisState, key: &string): Map<string, i64> {
+    return match state.sorted.get(key) {
+        value: Map<string, i64> => value, null => Map<string, i64>.make(),
+    };
+}
+fn _entries(values: &Map<string, i64>, reverse: bool): MapEntry<string, i64>[] {
+    let entries = values.entries();
+    let index = 1;
+    while index < entries.length {
+        let position = index;
+        while position > 0 {
+            const previous = position - 1;
+            let swap = entries[position].value < entries[previous].value;
+            if reverse {
+                swap = entries[position].value > entries[previous].value;
+            }
+            if entries[position].value == entries[previous].value && entries[position].key < entries[previous].key {
+                swap = true;
+            }
+            if !swap {
+                break;
+            }
+            const temporary = clone(entries[position]);
+            entries[position] = clone(entries[previous]);
+            entries[previous] = temporary;
+            position -= 1;
+        }
+        index += 1;
+    }
+    return entries;
+}
+fn _zslice(values: &Map<string, i64>, start: i64, stop: i64, reverse: bool): Result<RespValue[], string> {
+    const entries = _entries(values, reverse);
+    let first = start;
+    if first < i64(0) {
+        first = i64(0);
+    }
+    let last = stop;
+    if last >= i64(entries.length) {
+        last = i64(entries.length) - i64(1);
+    }
+    let result: RespValue[] = [];
+    let cursor = first;
+    while cursor <= last && cursor < i64(entries.length) {
+        result.push(_bulk(&entries[int(cursor)].key)?);
+        cursor += 1;
+    }
+    return Ok(result);
+}
+fn _scoreBound(text: &string, lower: bool): Result<i64, string> {
+    if text == "-inf" {
+        return Ok(- 9223372036854775807);
+    }
+    if text == "+inf" || text == "inf" {
+        return Ok(9223372036854775807);
+    }
+    return _parse(text);
+}
+fn _execute(state: &mut _FakeRedisState, arguments: u8[][]): Result<RespValue, string> {
+    if arguments.length == 0 {
+        return Err("fake redis command is empty");
+    }
+    const command = _text(&arguments[0]);
+    if command == "INCR" {
+        if arguments.length != 2 {
+            return Err("fake INCR shape");
+        }
+        const key = _text(&arguments[1]);
+        let current = i64(0);
+        match state.strings.get(&key) {
+            value: string => {
+                current = _parse(&value)?;
+            }, null => {}
+        }
+        const next = current + i64(1);
+        state.strings.set(key, toString(next));
+        return Ok(RespValue.Integer(next));
+    }
+    if command == "HGET" {
+        if arguments.length != 3 {
+            return Err("fake HGET shape");
+        }
+        const key = _text(&arguments[1]);
+        const field = _text(&arguments[2]);
+        const values = _hash(state, &key);
+        return match values.get(&field) {
+            value: string => _bulk(&value), null => Ok(RespValue.Null),
+        };
+    }
+    if command == "HSET" {
+        if arguments.length < 4 || (arguments.length - 2) % 2 != 0 {
+            return Err("fake HSET shape");
+        }
+        const key = _text(&arguments[1]);
+        let values = _hash(state, &key);
+        let index = 2;
+        while index < arguments.length {
+            values.set(_text(&arguments[index]), _text(&arguments[index + 1]));
+            index += 2;
+        }
+        state.hashes.set(key, values);
+        return Ok(RespValue.Integer(i64(1)));
+    }
+    if command == "HGETALL" {
+        if arguments.length != 2 {
+            return Err("fake HGETALL shape");
+        }
+        const key = _text(&arguments[1]);
+        let result: RespValue[] = [];
+        match state.hashes.get(&key) {
+            values: Map<string, string> => {
+                const entries = values.entries();
+                let index = 0;
+                while index < entries.length {
+                    result.push(_bulk(&entries[index].key)?);
+                    result.push(_bulk(&entries[index].value)?);
+                    index += 1;
+                }
+            }, null => {}
+        }
+        return Ok(RespValue.Array(result));
+    }
+    if command == "HDEL" {
+        if arguments.length != 3 {
+            return Err("fake HDEL shape");
+        }
+        const key = _text(&arguments[1]);
+        let values = _hash(state, &key);
+        const field = _text(&arguments[2]);
+        let existed = false;
+        if values.has(&field) {
+            existed = true;
+            values.delete(&field);
+        }
+        state.hashes.set(key, values);
+        return Ok(RespValue.Integer(_one(existed)));
+    }
+    if command == "GET" {
+        if arguments.length != 2 {
+            return Err("fake GET shape");
+        }
+        const key = _text(&arguments[1]);
+        return match state.strings.get(&key) {
+            value: string => _bulk(&value), null => Ok(RespValue.Null),
+        };
+    }
+    if command == "SET" {
+        if arguments.length != 3 {
+            return Err("fake SET shape");
+        }
+        state.strings.set(_text(&arguments[1]), _text(&arguments[2]));
+        return _ok();
+    }
+    if command == "DEL" {
+        if arguments.length != 2 {
+            return Err("fake DEL shape");
+        }
+        const key = _text(&arguments[1]);
+        let existed = false;
+        if state.strings.has(&key) {
+            existed = true;
+            state.strings.delete(&key);
+        }
+        if state.hashes.has(&key) {
+            existed = true;
+            state.hashes.delete(&key);
+        }
+        if state.sorted.has(&key) {
+            existed = true;
+            state.sorted.delete(&key);
+        }
+        return Ok(RespValue.Integer(_one(existed)));
+    }
+    if command == "ZADD" {
+        if arguments.length != 4 {
+            return Err("fake ZADD shape");
+        }
+        const key = _text(&arguments[1]);
+        const scoreText = _text(&arguments[2]);
+        const score = _parse(&scoreText)?;
+        const member = _text(&arguments[3]);
+        let values = _sorted(state, &key);
+        const existed = values.has(&member);
+        values.set(member, score);
+        state.sorted.set(key, values);
+        return Ok(RespValue.Integer(_one(!existed)));
+    }
+    if command == "ZREM" {
+        if arguments.length != 3 {
+            return Err("fake ZREM shape");
+        }
+        const key = _text(&arguments[1]);
+        let values = _sorted(state, &key);
+        const member = _text(&arguments[2]);
+        let existed = false;
+        if values.has(&member) {
+            existed = true;
+            values.delete(&member);
+        }
+        state.sorted.set(key, values);
+        return Ok(RespValue.Integer(_one(existed)));
+    }
+    if command == "ZCARD" {
+        if arguments.length != 2 {
+            return Err("fake ZCARD shape");
+        }
+        const key = _text(&arguments[1]);
+        return Ok(RespValue.Integer(i64(_sorted(state, &key).size())));
+    }
+    if command == "ZRANGEBYSCORE" {
+        if arguments.length != 4 && arguments.length != 7 {
+            return Err("fake ZRANGEBYSCORE shape");
+        }
+        const key = _text(&arguments[1]);
+        const minimumText = _text(&arguments[2]);
+        const maximumText = _text(&arguments[3]);
+        const minimum = _scoreBound(&minimumText, true)?;
+        const maximum = _scoreBound(&maximumText, false)?;
+        let offset = i64(0);
+        let count = i64(1024);
+        if arguments.length == 7 {
+            if _text(&arguments[4]) != "LIMIT" {
+                return Err("fake ZRANGEBYSCORE LIMIT shape");
+            }
+            const offsetText = _text(&arguments[5]);
+            const countText = _text(&arguments[6]);
+            offset = _parse(&offsetText)?;
+            count = _parse(&countText)?;
+        }
+        const values = _sorted(state, &key);
+        const entries = _entries(&values, false);
+        let result: RespValue[] = [];
+        let matched = i64(0);
+        let index = 0;
+        while index < entries.length {
+            if entries[index].value >= minimum && entries[index].value <= maximum {
+                if matched >= offset && i64(result.length) < count {
+                    result.push(_bulk(&entries[index].key)?);
+                }
+                matched += 1;
+            }
+            index += 1;
+        }
+        return Ok(RespValue.Array(result));
+    }
+    if command == "ZRANGE" || command == "ZREVRANGE" {
+        if arguments.length != 4 {
+            return Err("fake ZRANGE shape");
+        }
+        const key = _text(&arguments[1]);
+        const startText = _text(&arguments[2]);
+        const stopText = _text(&arguments[3]);
+        const start = _parse(&startText)?;
+        const stop = _parse(&stopText)?;
+        const values = _sorted(state, &key);
+        return Ok(RespValue.Array(_zslice(&values, start, stop, command == "ZREVRANGE")?));
+    }
+    return Err("fake redis command is unsupported");
+}
+
+fn FakeRedisTransport.command(self: &mut Self, arguments: &u8[][]): Result<RespValue, string> {
+    return write(self.state, state => {
+        if arguments.length == 0 {
+            return Err("fake redis command is empty");
+        }
+        const command = _text(&arguments[0]);
+        if command == "WATCH" || command == "UNWATCH" {
+            return _ok();
+        }
+        if command == "MULTI" {
+            state.multi = true;
+            state.queued.clear();
+            return _ok();
+        }
+        if command == "EXEC" {
+            state.multi = false;
+            const queued = clone(state.queued);
+            state.queued.clear();
+            const failures = read(state.failExec, value => value);
+            if failures > 0 {
+                write(state.failExec, value => {
+                    value = failures - 1;
+                });
+                return Ok(RespValue.Null);
+            }
+            let results: RespValue[] = [];
+            let index = 0;
+            while index < queued.length {
+                const result = _execute(state, clone(queued[index]))?;
+                results.push(result);
+                index += 1;
+            }
+            return Ok(RespValue.Array(results));
+        }
+        if state.multi {
+            state.queued.push(clone(arguments));
+            return _ok();
+        }
+        return _execute(state, clone(arguments));
+    });
+}
+
+fn ok<T>(value: Result<T, JobsError>): T => match value {
+    Ok(found) => found, Err(error) => panic(error.rule),
+};
+fn failure<T>(value: Result<T, JobsError>): JobsError => match value {
+    Ok(_) => panic("expected a job queue failure"), Err(error) => error,
+};
+fn policy(maxAttempts: int): JobsPolicy => new JobsPolicy {
+    maxAttempts: maxAttempts, visibilityMs: 100, maxPending: 32, maxDone: 8, maxDeadLetters: 4, backoff: new BackoffPolicy {
+        baseDelayMs: 10, maxDelayMs: 100, multiplier: 2, jitterPercent: 0, seed: u64(3)
+    }
+};
+fn queueWith(state: &Shared<_FakeRedisState>, settings: &JobsPolicy): JobQueue {
+    const backend = match redisJobBackend(_transport(clone(state)), "test:", settings) {
+        Ok(value) => value, Err(error) => panic(error.rule),
+    };
+    return match openJobQueue(&backend, settings, () => i64(0)) {
+        Ok(value) => value, Err(error) => panic(error.rule),
+    };
+}
+fn leaseOf(value: JobLease | null): JobLease => match value {
+    value: JobLease => value, null => panic("claim returned no job"),
+};
+fn enqueueRequest(jobs: &JobQueue, value: JobRequest, nowMs: i64): Job {
+    return ok(jobs.enqueueAt(&value, nowMs));
+}
+fn redisPayload(): JobPayload {
+    const bytes = [u8(114), u8(101), u8(100), u8(105), u8(115)];
+    return jobBytesPayload(&bytes);
+}
+
+test "Redis backend enqueues, claims, acknowledges and is idempotent" {
+    const state = _fake();
+    const settings = policy(3);
+    const jobs = queueWith(&state, &settings);
+    const first = enqueueRequest(&jobs, new JobRequest {
+        kind: "redis", idempotencyKey: "same", payload: redisPayload()
+    }, 0);
+    const duplicate = enqueueRequest(&jobs, new JobRequest {
+        kind: "redis", idempotencyKey: "same"
+    }, 1);
+    expect(duplicate.id).toBe(first.id);
+    expect(ok(jobs.stats()).queued).toBe(1);
+    const lease = leaseOf(ok(jobs.claimAt(0, 100)));
+    expect(lease.job.id).toBe(first.id);
+    expect(lease.job.attempts).toBe(1);
+    expect(ok(jobs.stats()).running).toBe(1);
+    ok(jobs.ackAt(&lease, 1));
+    expect(ok(jobs.stats()).done).toBe(1);
+    ok(jobs.ackAt(&lease, 2));
+    expect(ok(jobs.stats()).done).toBe(1);
+    const dead = ok(jobs.deadLetters(4));
+    expect(dead.length).toBe(0);
+}
+
+test "Redis backend retries with backoff and dead-letters after the attempt limit" {
+    const state = _fake();
+    const settings = policy(2);
+    const jobs = queueWith(&state, &settings);
+    const job = enqueueRequest(&jobs, new JobRequest {
+        kind: "retry", maxAttempts: 2
+    }, 0);
+    const first = leaseOf(ok(jobs.claimAt(0, 100)));
+    expect(match ok(jobs.nackAt(&first, "first failure", 0)) {
+        JobNackOutcome.Retried => true, _ => false,
+    }).toBeTrue();
+    expect(ok(jobs.stats()).failed).toBe(1);
+    const retried = match ok(jobs.get(job.id)) {
+        value: Job => value, null => panic("retry job disappeared"),
+    };
+    expect(retried.runAtMs).toBe(10);
+    expect(ok(jobs.claimAt(9, 100))).toBeNull();
+    const second = leaseOf(ok(jobs.claimAt(10, 100)));
+    expect(second.job.attempts).toBe(2);
+    expect(match ok(jobs.nackAt(&second, "second failure", 10)) {
+        JobNackOutcome.DeadLettered => true, _ => false,
+    }).toBeTrue();
+    expect(ok(jobs.stats()).deadLetters).toBe(1);
+    const dead = ok(jobs.deadLetters(4));
+    expect(dead.length).toBe(1);
+    expect(dead[0].lastError).toBe("second failure");
+}
+
+test "Redis backend reaps an expired visibility lease" {
+    const state = _fake();
+    const settings = policy(3);
+    const jobs = queueWith(&state, &settings);
+    const job = enqueueRequest(&jobs, new JobRequest {
+        kind: "visibility"
+    }, 0);
+    const first = leaseOf(ok(jobs.claimAt(0, 100)));
+    const again = leaseOf(ok(jobs.claimAt(101, 100)));
+    expect(again.job.id).toBe(job.id);
+    expect(again.job.attempts).toBe(2);
+    expect(failure(jobs.ackAt(&first, 101)).kind).toBe(JobsErrorKind.LeaseMismatch);
+    ok(jobs.ackAt(&again, 102));
+    expect(ok(jobs.stats()).done).toBe(1);
+}
+
+test "Redis backend retries an aborted transaction and preserves completed state" {
+    const state = _fake();
+    const settings = policy(3);
+    const jobs = queueWith(&state, &settings);
+    const fail = read(state, current => clone(current.failExec));
+    write(fail, value => {
+        value = 2;
+    });
+    const job = enqueueRequest(&jobs, new JobRequest {
+        kind: "transaction"
+    }, 0);
+    expect(ok(jobs.stats()).queued).toBe(1);
+    const lease = leaseOf(ok(jobs.claimAt(0, 100)));
+    const fail = read(state, current => clone(current.failExec));
+    write(fail, value => {
+        value = 1;
+    });
+    ok(jobs.ackAt(&lease, 1));
+    expect(ok(jobs.stats()).done).toBe(1);
+    expect(match ok(jobs.get(job.id)) {
+        value: Job => value.succeeded(), null => false,
+    }).toBeTrue();
+}
+
+test "Redis backend enforces terminal retention" {
+    const state = _fake();
+    const settings = new JobsPolicy {
+        maxAttempts: 1, visibilityMs: 100, maxPending: 8, maxDone: 1, maxDeadLetters: 1
+    };
+    const jobs = queueWith(&state, &settings);
+    let index = 0;
+    while index < 2 {
+        enqueueRequest(&jobs, new JobRequest {
+            kind: "done"
+        }, 0);
+        const lease = leaseOf(ok(jobs.claimAt(0, 100)));
+        ok(jobs.ackAt(&lease, i64(index + 1)));
+        index += 1;
+    }
+    expect(ok(jobs.stats()).done).toBe(1);
+    index = 0;
+    while index < 2 {
+        enqueueRequest(&jobs, new JobRequest {
+            kind: "dead", maxAttempts: 1
+        }, 10);
+        const lease = leaseOf(ok(jobs.claimAt(10, 100)));
+        ok(jobs.nackAt(&lease, "dead", 10));
+        index += 1;
+    }
+    expect(ok(jobs.stats()).deadLetters).toBe(1);
+    const pruned = ok(jobs.prune(20, 4));
+    expect(pruned).toBe(2);
+    expect(ok(jobs.stats()).total()).toBe(0);
+}

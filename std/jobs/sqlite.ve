@@ -1,0 +1,680 @@
+// SQLite backend for std/jobs.
+//
+// One backend owns one connection and serializes calls through its `Shared`
+// state. Cross-process or cross-connection safety comes from SQLite
+// transactions and the guarded `UPDATE ... WHERE status/token` transitions:
+// `BEGIN IMMEDIATE` makes a claim a single writer operation, so two workers
+// can never claim the same row, and an ack/nack affects exactly one terminal
+// transition. Busy timeout and WAL are intentionally left to the caller's
+// connection policy except for a bounded busy timeout set at open.
+//
+// The schema stores payloads as BLOBs and the payload kind separately. An
+// idempotency key uses a partial unique index; `INSERT OR IGNORE` plus a
+// follow-up lookup makes duplicate enqueue return the original row. Expired
+// leases are reaped inside the claim transaction. Terminal retention is
+// bounded by deleting the oldest successful or dead-letter row.
+@cfg(os == "macos" || os == "ios" || os == "linux") {
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    SqlValue, SqlParameter
+}
+from "std/db/core";
+import {
+    SqliteConnection, SqliteRow, SqliteStep, open, close, prepare, bind, step, finalize, begin, commit, rollback, setSqliteBusyTimeout
+}
+from "std/db/sqlite";
+import {
+    fromUtf8, utf8
+}
+from "std/text";
+import {
+    Job, JobBackend, JobClaimRequest, JobInsert, JobLease, JobNackRequest, JobPayload, JobPruneRequest, JobStats, JobsError, JobsErrorKind, JobsPolicy, JobStatus, jobPayloadKindFromValue, jobPayloadKindValue, jobStatusFromValue, jobStatusValue, validateJobsPolicy
+}
+from "std/jobs";
+
+const _JOB_COLUMNS: string = "id,kind,payload,payload_kind,idempotency_key,priority,run_at_ms,attempts,max_attempts,status,created_at_ms,updated_at_ms,finished_at_ms,last_error,lease_token,lease_expires_at_ms";
+const _MAX_BUSY_MS: int = 5000;
+
+struct _SqliteJobState {
+    db: Shared<SqliteConnection>;
+    policy: JobsPolicy;
+    closed: bool;
+}
+fn _error(kind: JobsErrorKind, rule: &string, message: &string): JobsError => new JobsError {
+    kind: kind, rule: rule, message: message
+};
+fn _backend(): JobsError => _error(JobsErrorKind.BackendFailure, "jobs.backend.sqlite", "SQLite job backend rejected the operation");
+fn _invalidOptions(rule: &string): JobsError => _error(JobsErrorKind.InvalidOptions, rule, "job queue options are outside the accepted range");
+fn _closed(): JobsError => _error(JobsErrorKind.Closed, "jobs.closed", "job queue is closed");
+fn _notFound(): JobsError => _error(JobsErrorKind.NotFound, "jobs.job.missing", "job does not exist");
+fn _mismatch(): JobsError => _error(JobsErrorKind.LeaseMismatch, "jobs.lease.mismatch", "lease token does not match the current claim");
+fn _expired(): JobsError => _error(JobsErrorKind.LeaseExpired, "jobs.lease.expired", "lease visibility deadline has elapsed");
+fn _full(rule: &string): JobsError => _error(JobsErrorKind.Full, rule, "job queue capacity is exhausted");
+fn _param(position: int, value: SqlValue): SqlParameter => new SqlParameter {
+    position: position, name: null, value: value
+};
+fn _textParam(position: int, text: &string): SqlParameter => _param(position, SqlValue.Text(clone(text)));
+fn _i64Param(position: int, value: i64): SqlParameter => _param(position, SqlValue.I64(value));
+fn _blobParam(position: int, bytes: &u8[]): SqlParameter => _param(position, SqlValue.Bytes(clone(bytes)));
+fn _exec(db: &SqliteConnection, sql: &string, parameters: &SqlParameter[]): Result<null, JobsError> {
+    const statement = match prepare(db, sql) {
+        Ok(value) => value, Err(_) => {
+            return Err(_backend());
+        },
+    };
+    match bind(&statement, parameters) {
+        Ok(_) => {}, Err(_) => {
+            const ignored = finalize(&statement);
+            return Err(_backend());
+        },
+    }
+    match step(&statement) {
+        Ok(result) => {
+            const ignored = finalize(&statement);
+            match result {
+                SqliteStep.Done => {
+                    return Ok(null);
+                }, SqliteStep.Row(_) => {
+                    return Err(_backend());
+                },
+            }
+        }, Err(_) => {
+            const ignored = finalize(&statement);
+            return Err(_backend());
+        },
+    }
+}
+fn _query(db: &SqliteConnection, sql: &string, parameters: &SqlParameter[]): Result<SqliteRow[], JobsError> {
+    const statement = match prepare(db, sql) {
+        Ok(value) => value, Err(_) => {
+            return Err(_backend());
+        },
+    };
+    match bind(&statement, parameters) {
+        Ok(_) => {}, Err(_) => {
+            const ignored = finalize(&statement);
+            return Err(_backend());
+        },
+    }
+    let rows: SqliteRow[] = [];
+    while true {
+        match step(&statement) {
+            Ok(result) => {
+                match result {
+                    SqliteStep.Row(row) => {
+                        rows.push(row);
+                    }, SqliteStep.Done => {
+                        return Ok(rows);
+                    },
+                }
+            }, Err(_) => {
+                const ignored = finalize(&statement);
+                return Err(_backend());
+            },
+        }
+    }
+    return Err(_backend());
+}
+fn _queryOne(db: &SqliteConnection, sql: &string, parameters: &SqlParameter[]): Result<SqliteRow | null, JobsError> {
+    const rows = _query(db, sql, parameters)?;
+    if rows.length == 0 {
+        return Ok(null);
+    }
+    return Ok(clone(rows[0]));
+}
+fn _changes(db: &SqliteConnection): Result<i64, JobsError> {
+    const row = match _queryOne(db, "SELECT changes()", []) {
+        Ok(value) => value, Err(error) => {
+            return Err(error);
+        },
+    };
+    match &row {
+        value: SqliteRow => {
+            return _intValue(&value.values[0]);
+        }, null => {
+            return Err(_backend());
+        },
+    }
+}
+fn _begin(db: &mut SqliteConnection): Result<null, JobsError> {
+    return _exec(db, "BEGIN IMMEDIATE", []);
+}
+fn _commit(db: &mut SqliteConnection): Result<null, JobsError> {
+    return match commit(db) {
+        Ok(_) => Ok(null), Err(_) => Err(_backend()),
+    };
+}
+fn _rollbackQuiet(db: &mut SqliteConnection) {
+    match rollback(db) {
+        Ok(_) => {}, Err(_) => {},
+    }
+}
+fn _boolInt(value: bool): i64 => match &value {
+    true => i64(1), false => i64(0),
+};
+fn _addMs(nowMs: i64, delta: i64): i64 {
+    if delta <= 0 {
+        return nowMs;
+    }
+    if nowMs > i64(9223372036854775807) - delta {
+        return i64(9223372036854775807);
+    }
+    return nowMs + delta;
+}
+fn _intValue(value: &SqlValue): Result<i64, JobsError> {
+    match &value {
+        SqlValue.I64(number) => {
+            return Ok(number);
+        }, SqlValue.U64(number) => {
+            if number > u64(9223372036854775807) {
+                return Err(_backend());
+            }
+            return Ok(i64(number));
+        }, SqlValue.Bool(flag) => {
+            return Ok(_boolInt(flag));
+        }, _ => {
+            return Err(_backend());
+        },
+    }
+}
+fn _uintValue(value: &SqlValue): Result<u64, JobsError> {
+    const number = _intValue(value)?;
+    if number < 0 {
+        return Err(_backend());
+    }
+    return Ok(u64(number));
+}
+fn _textValue(value: &SqlValue): Result<string, JobsError> {
+    match &value {
+        SqlValue.Text(text) => {
+            return Ok(clone(text));
+        }, SqlValue.Bytes(bytes) => {
+            return match fromUtf8(bytes) {
+                Ok(text) => Ok(text), Err(_) => Err(_backend()),
+            };
+        }, _ => {
+            return Err(_backend());
+        },
+    }
+}
+fn _blobValue(value: &SqlValue): Result<u8[], JobsError> {
+    match &value {
+        SqlValue.Bytes(bytes) => {
+            return Ok(clone(bytes));
+        }, SqlValue.Text(text) => {
+            return match utf8(text) {
+                Ok(bytes) => Ok(bytes), Err(_) => Err(_backend()),
+            };
+        }, _ => {
+            return Err(_backend());
+        },
+    }
+}
+fn _rowJob(row: &SqliteRow): Result<Job, JobsError> {
+    if row.values.length != 16 {
+        return Err(_backend());
+    }
+    const id = _uintValue(&row.values[0])?;
+    const kind = _textValue(&row.values[1])?;
+    const payloadBytes = _blobValue(&row.values[2])?;
+    const payloadKind = jobPayloadKindFromValue(int(_intValue(&row.values[3])?))?;
+    const idempotencyKey = _textValue(&row.values[4])?;
+    const priority = _intValue(&row.values[5])?;
+    const runAtMs = _intValue(&row.values[6])?;
+    const attempts = _intValue(&row.values[7])?;
+    const maxAttempts = _intValue(&row.values[8])?;
+    const status = jobStatusFromValue(int(_intValue(&row.values[9])?))?;
+    const createdAtMs = _intValue(&row.values[10])?;
+    const updatedAtMs = _intValue(&row.values[11])?;
+    const finishedAtMs = _intValue(&row.values[12])?;
+    const lastError = _textValue(&row.values[13])?;
+    const leaseToken = _uintValue(&row.values[14])?;
+    const leaseExpiresAtMs = _intValue(&row.values[15])?;
+    if priority < - 2147483648 || priority > 2147483647 || attempts < 0 || attempts > 2147483647 || maxAttempts < 1 || maxAttempts > 2147483647 {
+        return Err(_backend());
+    }
+    return Ok(new Job {
+        id: id, kind: kind, payload: new JobPayload {
+            kind: payloadKind, bytes: payloadBytes
+        }, idempotencyKey: idempotencyKey, priority: int(priority), runAtMs: runAtMs, attempts: int(attempts), maxAttempts: int(maxAttempts), status: status, createdAtMs: createdAtMs, updatedAtMs: updatedAtMs, finishedAtMs: finishedAtMs, lastError: lastError, leaseToken: leaseToken, leaseExpiresAtMs: leaseExpiresAtMs
+    });
+}
+fn _rowId(row: &SqliteRow): Result<u64, JobsError> {
+    if row.values.length < 1 {
+        return Err(_backend());
+    }
+    return _uintValue(&row.values[0]);
+}
+fn _countStatus(db: &SqliteConnection, status: JobStatus): Result<int, JobsError> {
+    const row = match _queryOne(db, "SELECT count(*) FROM jobs WHERE status=?", [_i64Param(0, i64(jobStatusValue(status)))]) {
+        Ok(value) => value, Err(error) => {
+            return Err(error);
+        },
+    };
+    match &row {
+        value: SqliteRow => {
+            const count = _intValue(&value.values[0])?;
+            if count < 0 || count > 2147483647 {
+                return Err(_backend());
+            }
+            return Ok(int(count));
+        }, null => {
+            return Err(_backend());
+        },
+    }
+}
+fn _enforceTerminal(db: &SqliteConnection, policy: &JobsPolicy) -> Result<null, JobsError> {
+    const done = _countStatus(db, JobStatus.Done)?;
+    if done > policy.maxDone {
+        const excess = i64(done - policy.maxDone);
+        const ignored = _exec(db, "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status=3 ORDER BY finished_at_ms ASC, id ASC LIMIT ?)", [_i64Param(0, excess)])?;
+    }
+    const dead = _countStatus(db, JobStatus.DeadLetter)?;
+    if dead > policy.maxDeadLetters {
+        const excess = i64(dead - policy.maxDeadLetters);
+        const ignored = _exec(db, "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status=4 ORDER BY finished_at_ms ASC, id ASC LIMIT ?)", [_i64Param(0, excess)])?;
+    }
+    return Ok(null);
+}
+fn _reapExpired(db: &SqliteConnection, nowMs: i64) -> Result<null, JobsError> {
+    return _exec(db, "UPDATE jobs SET status=CASE WHEN attempts>=max_attempts THEN 4 ELSE 2 END,run_at_ms=CASE WHEN attempts>=max_attempts THEN run_at_ms ELSE ? END,finished_at_ms=CASE WHEN attempts>=max_attempts THEN ? ELSE 0 END,lease_token=0,lease_expires_at_ms=0,updated_at_ms=?,last_error='visibility timeout' WHERE status=1 AND lease_expires_at_ms>0 AND lease_expires_at_ms<=?", [_i64Param(0, nowMs), _i64Param(1, nowMs), _i64Param(2, nowMs), _i64Param(3, nowMs)]);
+}
+fn _enqueueTx(db: &mut SqliteConnection, policy: &JobsPolicy, request: &JobInsert): Result<Job, JobsError> {
+    if request.idempotencyKey.length > 0 {
+        const existing = _queryOne(db, "SELECT " + _JOB_COLUMNS + " FROM jobs WHERE idempotency_key=?", [_textParam(0, &request.idempotencyKey)])?;
+        match &existing {
+            value: SqliteRow => {
+                return _rowJob(value);
+            }, null => {}
+        }
+    }
+    const pending = _countStatus(db, JobStatus.Queued)? + _countStatus(db, JobStatus.Running)? + _countStatus(db, JobStatus.Failed)?;
+    if pending >= policy.maxPending {
+        return Err(_full("jobs.pending.max"));
+    }
+    const payloadKind = jobPayloadKindValue(request.payload.kind);
+    let sql = "INSERT INTO jobs (kind,payload,payload_kind,idempotency_key,priority,run_at_ms,attempts,max_attempts,status,created_at_ms,updated_at_ms,finished_at_ms,last_error,lease_token,lease_expires_at_ms) VALUES (?,?,?,?,?,?,0,?,0,?,?,0,'',0,0)";
+    if request.idempotencyKey.length > 0 {
+        sql = "INSERT OR IGNORE INTO jobs (kind,payload,payload_kind,idempotency_key,priority,run_at_ms,attempts,max_attempts,status,created_at_ms,updated_at_ms,finished_at_ms,last_error,lease_token,lease_expires_at_ms) VALUES (?,?,?,?,?,?,0,?,0,?,?,0,'',0,0)";
+    }
+    _exec(db, sql, [
+        _textParam(0, &request.kind), _blobParam(1, &request.payload.bytes), _i64Param(2, i64(payloadKind)), _textParam(3, &request.idempotencyKey), _i64Param(4, i64(request.priority)), _i64Param(5, request.runAtMs), _i64Param(6, i64(request.maxAttempts)), _i64Param(7, request.nowMs), _i64Param(8, request.nowMs)
+    ])?;
+    const changed = _changes(db)?;
+    if changed == 0 {
+        if request.idempotencyKey.length > 0 {
+            const existing = _queryOne(db, "SELECT " + _JOB_COLUMNS + " FROM jobs WHERE idempotency_key=?", [_textParam(0, &request.idempotencyKey)])?;
+            match &existing {
+                value: SqliteRow => {
+                    return _rowJob(value);
+                }, null => {
+                    return Err(_backend());
+                },
+            }
+        }
+        return Err(_backend());
+    }
+    const inserted = _queryOne(db, "SELECT " + _JOB_COLUMNS + " FROM jobs WHERE id=last_insert_rowid()", [])?;
+    match &inserted {
+        value: SqliteRow => {
+            return _rowJob(value);
+        }, null => {
+            return Err(_backend());
+        },
+    }
+}
+fn _enqueue(state: &_SqliteJobState, request: &JobInsert) -> Result<Job, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    const policy = clone(state.policy);
+    const db = clone(state.db);
+    return write(db, current => {
+        _begin(current)?;
+        const outcome = _enqueueTx(current, &policy, request);
+        match outcome {
+            Ok(job) => {
+                _commit(current)?;
+                return Ok(job);
+            }, Err(error) => {
+                _rollbackQuiet(current);
+                return Err(error);
+            },
+        }
+    });
+}
+fn _claim(state: &_SqliteJobState, request: &JobClaimRequest) -> Result<JobLease | null, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    const policy = clone(state.policy);
+    const db = clone(state.db);
+    return write(db, current => {
+        _begin(current)?;
+        const outcome = _claimTx(current, &policy, request);
+        match outcome {
+            Ok(value) => {
+                _commit(current)?;
+                return Ok(value);
+            }, Err(error) => {
+                _rollbackQuiet(current);
+                return Err(error);
+            },
+        }
+    });
+}
+fn _claimTx(db: &mut SqliteConnection, policy: &JobsPolicy, request: &JobClaimRequest): Result<JobLease | null, JobsError> {
+    _reapExpired(db, request.nowMs)?;
+    _enforceTerminal(db, policy)?;
+    const candidate = _queryOne(db, "SELECT " + _JOB_COLUMNS + " FROM jobs WHERE status IN (0,2) AND run_at_ms<=? ORDER BY priority DESC,run_at_ms ASC,id ASC LIMIT 1", [_i64Param(0, request.nowMs)])?;
+    const row = match &candidate {
+        value: SqliteRow => clone(value), null => {
+            return Ok(null);
+        },
+    };
+    const id = _rowId(&row)?;
+    _exec(db, "UPDATE jobs SET status=1,attempts=attempts+1,lease_token=attempts+1,lease_expires_at_ms=?,updated_at_ms=?,finished_at_ms=0 WHERE id=? AND status IN (0,2) AND run_at_ms<=?", [_i64Param(0, _addMs(request.nowMs, request.visibilityMs)), _i64Param(1, request.nowMs), _i64Param(2, i64(id)), _i64Param(3, request.nowMs)])?;
+    const changed = _changes(db)?;
+    if changed != 1 {
+        return Err(_backend());
+    }
+    const claimed = _queryOne(db, "SELECT " + _JOB_COLUMNS + " FROM jobs WHERE id=?", [_i64Param(0, i64(id))])?;
+    match &claimed {
+        value: SqliteRow => {
+            const job = _rowJob(value)?;
+            return Ok(new JobLease {
+                job: clone(job), token: job.leaseToken
+            });
+        }, null => {
+            return Err(_backend());
+        },
+    }
+}
+fn _leaseFailure(db: &SqliteConnection, lease: &JobLease, nowMs: i64): Result<JobsError, JobsError> {
+    const row = _queryOne(db, "SELECT " + _JOB_COLUMNS + " FROM jobs WHERE id=?", [_i64Param(0, i64(lease.job.id))])?;
+    match &row {
+        value: SqliteRow => {
+            const job = _rowJob(value)?;
+            if job.status == JobStatus.Done && job.leaseToken == lease.token {
+                return Ok(_error(JobsErrorKind.Duplicate, "jobs.ack.duplicate", "job is already complete"));
+            }
+            if job.status == JobStatus.Running && job.leaseExpiresAtMs <= nowMs {
+                return Ok(_expired());
+            }
+            return Ok(_mismatch());
+        }, null => {
+            return Ok(_notFound());
+        },
+    }
+}
+fn _ack(state: &_SqliteJobState, lease: &JobLease, nowMs: i64) -> Result<null, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    const policy = clone(state.policy);
+    const db = clone(state.db);
+    return write(db, current => {
+        _begin(current)?;
+        const outcome = _exec(current, "UPDATE jobs SET status=3,updated_at_ms=?,finished_at_ms=?,lease_expires_at_ms=0 WHERE id=? AND status=1 AND lease_token=? AND lease_expires_at_ms>?", [_i64Param(0, nowMs), _i64Param(1, nowMs), _i64Param(2, i64(lease.job.id)), _i64Param(3, i64(lease.token)), _i64Param(4, nowMs)]);
+        match outcome {
+            Ok(_) => {
+                const changed = _changes(current)?;
+                if changed == 1 {
+                    _enforceTerminal(current, &policy)?;
+                    _commit(current)?;
+                    return Ok(null);
+                }
+                const failure = _leaseFailure(current, lease, nowMs)?;
+                _rollbackQuiet(current);
+                match failure.kind {
+                    JobsErrorKind.Duplicate => {
+                        return Ok(null);
+                    }, _ => {
+                        return Err(failure);
+                    },
+                }
+            }, Err(error) => {
+                _rollbackQuiet(current);
+                return Err(error);
+            },
+        }
+    });
+}
+fn _nack(state: &_SqliteJobState, request: &JobNackRequest) -> Result<null, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    const policy = clone(state.policy);
+    const db = clone(state.db);
+    return write(db, current => {
+        _begin(current)?;
+        let status = 2;
+        if request.deadLetter {
+            status = 4;
+        }
+        let finished: i64 = 0;
+        if request.deadLetter {
+            finished = request.nowMs;
+        }
+        const outcome = _exec(current, "UPDATE jobs SET status=?,run_at_ms=?,finished_at_ms=?,updated_at_ms=?,last_error=?,lease_expires_at_ms=0 WHERE id=? AND status=1 AND lease_token=? AND lease_expires_at_ms>?", [_i64Param(0, i64(status)), _i64Param(1, request.retryAtMs), _i64Param(2, finished), _i64Param(3, request.nowMs), _textParam(4, &request.failure), _i64Param(5, i64(request.lease.job.id)), _i64Param(6, i64(request.lease.token)), _i64Param(7, request.nowMs)]);
+        match outcome {
+            Ok(_) => {
+                const changed = _changes(current)?;
+                if changed == 1 {
+                    if request.deadLetter {
+                        _enforceTerminal(current, &policy)?;
+                    }
+                    _commit(current)?;
+                    return Ok(null);
+                }
+                const failure = _leaseFailure(current, &request.lease, request.nowMs)?;
+                _rollbackQuiet(current);
+                return Err(failure);
+            }, Err(error) => {
+                _rollbackQuiet(current);
+                return Err(error);
+            },
+        }
+    });
+}
+fn _get(state: &_SqliteJobState, id: u64) -> Result<Job | null, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    if id > u64(9223372036854775807) {
+        return Ok(null);
+    }
+    const db = clone(state.db);
+    return read(db, current => {
+        const row = _queryOne(current, "SELECT " + _JOB_COLUMNS + " FROM jobs WHERE id=?", [_i64Param(0, i64(id))])?;
+        match &row {
+            value: SqliteRow => {
+                return Ok(_rowJob(value)?);
+            }, null => {
+                return Ok(null);
+            },
+        }
+    });
+}
+fn _stats(state: &_SqliteJobState) -> Result<JobStats, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    const db = clone(state.db);
+    return read(db, current => {
+        const rows = _query(current, "SELECT status,count(*) FROM jobs GROUP BY status", [])?;
+        let result = new JobStats {
+            queued: 0, running: 0, failed: 0, done: 0, deadLetters: 0
+        };
+        let index = 0;
+        while index < rows.length {
+            if rows[index].values.length == 2 {
+                const status = _intValue(&rows[index].values[0])?;
+                const count = _intValue(&rows[index].values[1])?;
+                if count < 0 || count > 2147483647 {
+                    return Err(_backend());
+                }
+                const value = int(count);
+                if status == 0 {
+                    result.queued = value;
+                } else if status == 1 {
+                    result.running = value;
+                } else if status == 2 {
+                    result.failed = value;
+                } else if status == 3 {
+                    result.done = value;
+                } else if status == 4 {
+                    result.deadLetters = value;
+                }
+            }
+            index += 1;
+        }
+        return Ok(result);
+    });
+}
+fn _deadLetters(state: &_SqliteJobState, limit: int) -> Result<Job[], JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    const db = clone(state.db);
+    return read(db, current => {
+        const rows = _query(current, "SELECT " + _JOB_COLUMNS + " FROM jobs WHERE status=4 ORDER BY finished_at_ms DESC,id DESC LIMIT ?", [_i64Param(0, i64(limit))])?;
+        let result: Job[] = [];
+        let index = 0;
+        while index < rows.length {
+            result.push(_rowJob(&rows[index])?);
+            index += 1;
+        }
+        return Ok(result);
+    });
+}
+fn _prune(state: &_SqliteJobState, request: &JobPruneRequest) -> Result<int, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    const db = clone(state.db);
+    return write(db, current => {
+        _begin(current)?;
+        const outcome = _exec(current, "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status IN (3,4) AND finished_at_ms>0 AND finished_at_ms<=? ORDER BY finished_at_ms ASC,id ASC LIMIT ?)", [_i64Param(0, request.cutoffMs), _i64Param(1, i64(request.limit))]);
+        match outcome {
+            Ok(_) => {
+                const changed = _changes(current)?;
+                _commit(current)?;
+                if changed < 0 || changed > 2147483647 {
+                    return Err(_backend());
+                }
+                return Ok(int(changed));
+            }, Err(error) => {
+                _rollbackQuiet(current);
+                return Err(error);
+            },
+        }
+    });
+}
+fn _createTable(db: &SqliteConnection) -> Result<null, JobsError> {
+    const ignored = _exec(db, "CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,payload BLOB NOT NULL,payload_kind INTEGER NOT NULL,idempotency_key TEXT NOT NULL DEFAULT '',priority INTEGER NOT NULL,run_at_ms INTEGER NOT NULL,attempts INTEGER NOT NULL,max_attempts INTEGER NOT NULL,status INTEGER NOT NULL,created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL,finished_at_ms INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',lease_token INTEGER NOT NULL DEFAULT 0,lease_expires_at_ms INTEGER NOT NULL DEFAULT 0)", [])?;
+    return Ok(null);
+}
+fn _createIdempotencyIndex(db: &SqliteConnection) -> Result<null, JobsError> {
+    const ignored = _exec(db, "CREATE UNIQUE INDEX IF NOT EXISTS jobs_idempotency ON jobs(idempotency_key) WHERE idempotency_key<>''", [])?;
+    return Ok(null);
+}
+fn _createClaimIndex(db: &SqliteConnection) -> Result<null, JobsError> {
+    const ignored = _exec(db, "CREATE INDEX IF NOT EXISTS jobs_claim ON jobs(status,run_at_ms,priority DESC,id)", [])?;
+    return Ok(null);
+}
+fn _createLeaseIndex(db: &SqliteConnection) -> Result<null, JobsError> {
+    const ignored = _exec(db, "CREATE INDEX IF NOT EXISTS jobs_lease ON jobs(status,lease_expires_at_ms)", [])?;
+    return Ok(null);
+}
+fn _createTerminalIndex(db: &SqliteConnection) -> Result<null, JobsError> {
+    const ignored = _exec(db, "CREATE INDEX IF NOT EXISTS jobs_terminal ON jobs(status,finished_at_ms,id)", [])?;
+    return Ok(null);
+}
+fn _createSchema(db: &SqliteConnection) -> Result<null, JobsError> {
+    _createTable(db)?;
+    _createIdempotencyIndex(db)?;
+    _createClaimIndex(db)?;
+    _createLeaseIndex(db)?;
+    _createTerminalIndex(db)?;
+    return Ok(null);
+}
+
+
+fn _enqueueState(state: &Shared<_SqliteJobState>, request: &JobInsert): Result<Job, JobsError> {
+    return read(state, current => _enqueue(current, request));
+}
+fn _claimState(state: &Shared<_SqliteJobState>, request: &JobClaimRequest): Result<JobLease | null, JobsError> {
+    return read(state, current => _claim(current, request));
+}
+fn _ackState(state: &Shared<_SqliteJobState>, lease: &JobLease, nowMs: i64): Result<null, JobsError> {
+    return read(state, current => _ack(current, lease, nowMs));
+}
+fn _nackState(state: &Shared<_SqliteJobState>, request: &JobNackRequest): Result<null, JobsError> {
+    return read(state, current => _nack(current, request));
+}
+fn _getState(state: &Shared<_SqliteJobState>, id: u64): Result<Job | null, JobsError> {
+    return read(state, current => _get(current, id));
+}
+fn _statsState(state: &Shared<_SqliteJobState>): Result<JobStats, JobsError> {
+    return read(state, current => _stats(current));
+}
+fn _deadLettersState(state: &Shared<_SqliteJobState>, limit: int): Result<Job[], JobsError> {
+    return read(state, current => _deadLetters(current, limit));
+}
+fn _pruneState(state: &Shared<_SqliteJobState>, request: &JobPruneRequest): Result<int, JobsError> {
+    return read(state, current => _prune(current, request));
+}
+fn _closeState(state: &Shared<_SqliteJobState>) {
+    const db: Shared<SqliteConnection> | null = write(state, current => {
+        if current.closed {
+            return null;
+        }
+        current.closed = true;
+        return clone(current.db);
+    });
+    match &db {
+        value: Shared<SqliteConnection> => {
+            write(value, connection => {
+                const ignored = close(connection);
+            });
+        }, null => {}
+    }
+}
+
+/// Open a SQLite-backed queue. The path is created when absent.
+export fn sqliteJobBackend(path: &string, policy: &JobsPolicy): Result<JobBackend, JobsError> {
+    validateJobsPolicy(policy)?;
+    if path.length == 0 {
+        return Err(_invalidOptions("jobs.sqlite.path"));
+    }
+    let db = match open(path) {
+        Ok(value) => value, Err(_) => {
+            return Err(_backend());
+        },
+    };
+    match setSqliteBusyTimeout(&db, _MAX_BUSY_MS) {
+        Ok(_) => {}, Err(_) => {
+            const ignored = close(&db);
+            return Err(_backend());
+        },
+    }
+    match _createSchema(&db) {
+        Ok(_) => {}, Err(error) => {
+            const ignored = close(&db);
+            return Err(error);
+        },
+    }
+    const state = share(new _SqliteJobState {
+        db: share(db), policy: clone(policy), closed: false
+    });
+    return Ok(new JobBackend {
+        enqueue: (request: &JobInsert): Result<Job, JobsError> => _enqueueState(&state, request), claim: (request: &JobClaimRequest): Result<JobLease | null, JobsError> => _claimState(&state, request), ack: (lease: &JobLease, nowMs: i64): Result<null, JobsError> => _ackState(&state, lease, nowMs), nack: (request: &JobNackRequest): Result<null, JobsError> => _nackState(&state, request), get: (id: u64): Result<Job | null, JobsError> => _getState(&state, id), stats: (): Result<JobStats, JobsError> => _statsState(&state), deadLetters: (limit: int): Result<Job[], JobsError> => _deadLettersState(&state, limit), prune: (request: &JobPruneRequest): Result<int, JobsError> => _pruneState(&state, request), close: () => {
+            _closeState(&state);
+        }
+    });
+}
+}

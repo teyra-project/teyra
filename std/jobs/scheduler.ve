@@ -1,0 +1,267 @@
+// Cooperative job scheduler.
+//
+// The scheduler owns no thread and no global timer. `start` creates one async
+// polling task; `pollAt`/`runOnce` expose the same loop step to deterministic
+// tests and replay tools. A bounded `TaskGroup` enforces concurrency. In-flight
+// handlers are never cancelled by `stop`: it cancels only the polling task and
+// drains the worker group, so accepted jobs reach ack or nack.
+//
+// The queue clock is the only time source. A handler that returns `Ok` is
+// acknowledged; an error is negatively acknowledged, which applies the queue
+// retry/dead-letter policy. A lost lease (for example a handler that exceeded
+// its visibility timeout) is counted as a failure and is left for the next
+// claim; the scheduler never applies the same terminal transition twice.
+import {
+    TaskGroup, TaskGroupSpawnError, Future, ownFuture, sleep
+}
+from "std/tasks";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    slice
+}
+from "std/text";
+import {
+    JobLease, JobQueue, JobsError, JobsErrorKind
+}
+from "std/jobs";
+import {
+    JOBS_MAX_CONCURRENCY, JOBS_MAX_POLL_INTERVAL_MS, JOBS_MAX_VISIBILITY_MS
+}
+from "std/jobs";
+
+/// A handler receives a claimed lease. Returning an error schedules a retry or
+/// dead-letters the job under the queue policy.
+export struct JobHandler {
+    run: fn(&JobLease): Future<Result<null, string>>;
+}
+
+/// Scheduler bounds. `visibilityMs` is passed to every claim; the queue's
+/// policy supplies the default for direct `claim` calls.
+export struct SchedulerOptions {
+    concurrency: int = 4;
+    pollIntervalMs: int = 250;
+    visibilityMs: i64 = 30000;
+}
+export fn defaultSchedulerOptions(): SchedulerOptions => new SchedulerOptions {};
+fn _validOptions(options: &SchedulerOptions): bool => options.concurrency >= 1 && options.concurrency <= JOBS_MAX_CONCURRENCY && options.pollIntervalMs >= 1 && options.pollIntervalMs <= JOBS_MAX_POLL_INTERVAL_MS && options.visibilityMs >= 1 && options.visibilityMs <= JOBS_MAX_VISIBILITY_MS;
+
+struct _SchedulerState {
+    group: TaskGroup;
+    loop: Future<Result<null, JobsError>> | null;
+    started: bool;
+    stopping: bool;
+    claimed: int;
+    completed: int;
+    failed: int;
+    polls: int;
+    lastError: string;
+}
+/// Live scheduler counters. `active` is the bounded worker-group occupancy.
+export struct SchedulerStats {
+    active: int;
+    claimed: int;
+    completed: int;
+    failed: int;
+    polls: int;
+    running: bool;
+    stopping: bool;
+    lastError: string;
+}
+struct _SchedulerSnapshot {
+    loop: Future<Result<null, JobsError>> | null;
+    group: TaskGroup;
+}
+fn _error(rule: &string, message: &string): JobsError => new JobsError {
+    kind: JobsErrorKind.InvalidOptions, rule: rule, message: message
+};
+fn _bounded(value: &string): string {
+    if value.length <= 256 {
+        return clone(value);
+    }
+    return slice(value, 0, 256);
+}
+fn _record(state: &Shared<_SchedulerState>, completed: bool, message: &string) {
+    write(state, current => {
+        if completed {
+            current.completed += 1;
+        } else {
+            current.failed += 1;
+        }
+        if message.length > 0 {
+            current.lastError = _bounded(message);
+        }
+    });
+}
+async fn _execute(queue: JobQueue, handler: JobHandler, lease: JobLease, state: Shared<_SchedulerState>): Result<null, string> {
+    const outcome = await handler.run(&lease);
+    const nowMs = queue.nowMs();
+    match outcome {
+        Ok(_) => {
+            match queue.ackAt(&lease, nowMs) {
+                Ok(_) => {
+                    _record(&state, true, "");
+                    return Ok(null);
+                }, Err(error) => {
+                    const message = "job acknowledgement failed: " + error.rule;
+                    _record(&state, false, &message);
+                    return Err(message);
+                },
+            };
+        }, Err(failure) => {
+            const detail = _bounded(&failure);
+            match queue.nackAt(&lease, &failure, nowMs) {
+                Ok(_) => {
+                    _record(&state, false, &detail);
+                    return Ok(null);
+                }, Err(error) => {
+                    const message = "job negative acknowledgement failed: " + error.rule;
+                    _record(&state, false, &message);
+                    return Err(message);
+                },
+            };
+        },
+    }
+}
+
+/// A one-shot cooperative scheduler over one queue and one handler.
+export struct JobScheduler {
+    private _queue: JobQueue;
+    private _handler: JobHandler;
+    private _options: SchedulerOptions;
+    private _state: Shared<_SchedulerState>;
+}
+export fn openJobScheduler(queue: &JobQueue, handler: &JobHandler, options: &SchedulerOptions): Result<JobScheduler, JobsError> {
+    if !_validOptions(options) {
+        return Err(_error("jobs.scheduler.options", "scheduler options are outside the accepted range"));
+    }
+    const group = match TaskGroup.makeBounded(options.concurrency) {
+        Ok(value) => value, Err(_) => {
+            return Err(_error("jobs.scheduler.concurrency", "scheduler concurrency is outside the accepted range"));
+        },
+    };
+    return Ok(new JobScheduler {
+        _queue: clone(queue), _handler: clone(handler), _options: clone(options), _state: share(new _SchedulerState {
+            group: group, loop: null, started: false, stopping: false, claimed: 0, completed: 0, failed: 0, polls: 0, lastError: ""
+        })
+    });
+}
+export fn JobScheduler.options(self: &Self): SchedulerOptions => clone(self._options);
+export fn JobScheduler.stats(self: &Self): SchedulerStats {
+    return read(self._state, state => new SchedulerStats {
+        active: state.group.activeBounded(), claimed: state.claimed, completed: state.completed, failed: state.failed, polls: state.polls, running: state.started && !state.stopping, stopping: state.stopping, lastError: clone(state.lastError)
+    });
+}
+export fn JobScheduler.nowMs(self: &Self): i64 => self._queue.nowMs();
+
+/// Claim and start up to the concurrency limit at one explicit time. Returns
+/// the number of jobs accepted by the worker group.
+export fn JobScheduler.runOnce(self: &Self, nowMs: i64): Result<int, JobsError> {
+    if read(self._state, state => state.stopping) {
+        return Ok(0);
+    }
+    let claimed = 0;
+    while true {
+        const active = read(self._state, state => state.group.activeBounded());
+        if active >= self._options.concurrency {
+            break;
+        }
+        const lease = match self._queue.claimAt(nowMs, self._options.visibilityMs) {
+            Ok(value) => value, Err(error) => {
+                return Err(error);
+            },
+        };
+        const job = match &lease {
+            value: JobLease => clone(value), null => {
+                break;
+            },
+        };
+        const group = read(self._state, state => clone(state.group));
+        const state = clone(self._state);
+        const queue = clone(self._queue);
+        const handler = clone(self._handler);
+        const spawned = group.trySpawn((children: TaskGroup): Future<Result<null, string>> => {
+            return _execute(clone(queue), clone(handler), clone(job), clone(state));
+        });
+        match spawned {
+            Ok(_) => {
+                claimed += 1;
+                write(self._state, current => {
+                    current.claimed += 1;
+                });
+            }, Err(error) => {
+                // A claimed job must not wait for its visibility timeout when
+                // the worker slot cannot be created.
+                const ignored = self._queue.nackAt(&job, "scheduler worker was not accepted", nowMs);
+                match error {
+                    TaskGroupSpawnError.AtCapacity => {
+                        break;
+                    }, _ => {
+                        return Err(_error("jobs.scheduler.spawn", "scheduler could not start a worker"));
+                    },
+                };
+            },
+        };
+    }
+    write(self._state, current => {
+        current.polls += 1;
+    });
+    return Ok(claimed);
+}
+export fn JobScheduler.runOnceNow(self: &Self): Result<int, JobsError> {
+    return self.runOnce(self.nowMs());
+}
+
+async fn _loop(scheduler: JobScheduler): Result<null, JobsError> {
+    while true {
+        if read(scheduler._state, state => state.stopping) {
+            return Ok(null);
+        }
+        scheduler.runOnce(scheduler.nowMs())?;
+        if read(scheduler._state, state => state.stopping) {
+            return Ok(null);
+        }
+        await ownFuture(sleep(scheduler._options.pollIntervalMs));
+    }
+    return Ok(null);
+}
+
+/// Start the polling loop once. It runs until `stop` or cancellation.
+export fn JobScheduler.start(self: &Self): Result<null, JobsError> {
+    const accepted = write(self._state, state => {
+        if state.started || state.stopping {
+            return false;
+        }
+        state.started = true;
+        return true;
+    });
+    if !accepted {
+        return Err(_error("jobs.scheduler.started", "scheduler has already started"));
+    }
+    const loop = _loop(clone(self));
+    write(self._state, state => {
+        state.loop = clone(loop);
+    });
+    return Ok(null);
+}
+
+/// Stop polling and drain accepted jobs. The returned future becomes ready
+/// after every in-flight handler has acknowledged or negatively acknowledged
+/// its lease. Calling `stop` more than once is safe.
+export fn JobScheduler.stop(self: &Self): Future<null> {
+    const snapshot = read(self._state, state => new _SchedulerSnapshot {
+        loop: clone(state.loop), group: clone(state.group)
+    });
+    write(self._state, state => {
+        state.stopping = true;
+        state.loop = null;
+    });
+    match &snapshot.loop {
+        value: Future<Result<null, JobsError>> => {
+            const ignored = value.cancel();
+        }, null => {}
+    }
+    return snapshot.group.drain();
+}

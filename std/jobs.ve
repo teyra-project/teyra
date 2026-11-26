@@ -1,0 +1,964 @@
+// Durable background job queue.
+//
+// A `JobQueue` is a validated front end over an injected `JobBackend`. The
+// queue owns job validation, idempotency lookup, retry policy and the public
+// clock seam; the backend owns durable records and the atomic claim/ack/nack
+// transitions. `std/jobs/sqlite` provides the durable SQLite backend,
+// `std/jobs/redis` a Redis command seam and `std/jobs/scheduler` cooperative
+// workers.
+//
+// Time is a caller supplied millisecond count. `JobQueue` methods that need
+// time use the clock captured by `openJobQueue`, while every `*At` method
+// accepts an explicit value so tests and replay tools never depend on the
+// process clock. A job is eligible when its `runAtMs` has been reached.
+//
+// A claim increments `attempts`, assigns a lease token and hides the job until
+// `leaseExpiresAtMs`. `ack` records a terminal success. `nack` either schedules
+// a bounded exponential-backoff retry or moves the job to the dead-letter
+// state when its attempt count is exhausted. Backends reject a stale token,
+// an expired lease and a repeated terminal transition, so a lost response
+// cannot apply the same transition twice.
+//
+// Idempotency keys are unique within one backend. Re-enqueueing a key returns
+// the original job unchanged. An empty key disables deduplication.
+//
+// Capacity is explicit. `JobsPolicy.maxPending` bounds queued, running and
+// failed jobs; `maxDone` and `maxDeadLetters` bound terminal retention. When a
+// terminal set exceeds its bound the oldest record is removed. Payloads are
+// bounded by `maxPayloadBytes`, and error text stored with a job is truncated.
+// Error messages contain only stable `jobs.*` rule identifiers, never a job
+// payload, idempotency key or backend message.
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    BackoffPolicy
+}
+from "std/resilience";
+import {
+    codeUnitAt, fromUtf8, slice, utf8
+}
+from "std/text";
+import {
+    monotonicNanos
+}
+from "std/time";
+import {
+    parse as parseJson
+}
+from "std/json";
+
+/// Hard upper bound on configured attempts.
+export const JOBS_MAX_ATTEMPTS: int = 32;
+/// Hard upper bound on pending jobs in one queue.
+export const JOBS_MAX_PENDING: int = 65536;
+/// Hard upper bound on retained successful jobs.
+export const JOBS_MAX_DONE: int = 65536;
+/// Hard upper bound on retained dead letters.
+export const JOBS_MAX_DEAD_LETTERS: int = 65536;
+/// Hard upper bound on one payload in bytes.
+export const JOBS_MAX_PAYLOAD_BYTES: int = 1048576;
+/// Hard upper bound on one visibility timeout in milliseconds (one day).
+export const JOBS_MAX_VISIBILITY_MS: i64 = 86400000;
+/// Hard upper bound on a scheduler poll interval in milliseconds.
+export const JOBS_MAX_POLL_INTERVAL_MS: int = 60000;
+/// Hard upper bound on scheduler concurrency.
+export const JOBS_MAX_CONCURRENCY: int = 64;
+/// Maximum UTF-8 bytes stored from a handler failure description.
+export const JOBS_MAX_ERROR_BYTES: int = 1024;
+/// Maximum size of a job kind in UTF-8 bytes.
+export const JOBS_MAX_KIND_BYTES: int = 128;
+/// Maximum size of an idempotency key in UTF-8 bytes.
+export const JOBS_MAX_IDEMPOTENCY_BYTES: int = 256;
+/// Maximum absolute priority value.
+export const JOBS_MAX_PRIORITY: int = 1000000;
+/// Maximum entries returned by one dead-letter or prune page.
+export const JOBS_MAX_PAGE: int = 1024;
+/// Default visibility timeout in milliseconds (30 seconds).
+export const JOBS_DEFAULT_VISIBILITY_MS: i64 = 30000;
+const _I64_MAX: i64 = 9223372036854775807;
+const _U64_MAX: u64 = 18446744073709551615;
+
+/// Stable job failure classification. `Full` covers pending and terminal
+/// capacity; a closed queue uses `Closed`.
+export enum JobsErrorKind {
+    InvalidJob, InvalidOptions, Duplicate, NotFound, LeaseMismatch, LeaseExpired, Full, Closed, BackendFailure, Unsupported,
+}
+
+/// A typed job queue failure. No field can contain a payload, idempotency key
+/// or message supplied by a backend.
+export struct JobsError {
+    kind: JobsErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: JobsErrorKind, rule: &string, message: &string): JobsError => new JobsError {
+    kind: kind, rule: rule, message: message
+};
+fn _invalidJob(rule: &string): JobsError => _error(JobsErrorKind.InvalidJob, rule, "job is not valid for this queue");
+fn _invalidOptions(rule: &string): JobsError => _error(JobsErrorKind.InvalidOptions, rule, "job queue options are outside the accepted range");
+fn _duplicate(): JobsError => _error(JobsErrorKind.Duplicate, "jobs.idempotency.conflict", "a job with this idempotency key already exists");
+fn _notFound(): JobsError => _error(JobsErrorKind.NotFound, "jobs.job.missing", "job does not exist");
+fn _mismatch(): JobsError => _error(JobsErrorKind.LeaseMismatch, "jobs.lease.mismatch", "lease token does not match the current claim");
+fn _expired(): JobsError => _error(JobsErrorKind.LeaseExpired, "jobs.lease.expired", "lease visibility deadline has elapsed");
+fn _full(rule: &string): JobsError => _error(JobsErrorKind.Full, rule, "job queue capacity is exhausted");
+fn _closed(): JobsError => _error(JobsErrorKind.Closed, "jobs.closed", "job queue is closed");
+fn _backend(): JobsError => _error(JobsErrorKind.BackendFailure, "jobs.backend.failure", "job backend rejected the operation");
+
+/// Payload representation selected at enqueue time.
+export enum JobPayloadKind {
+    Bytes, Json,
+}
+export fn jobPayloadKindValue(kind: JobPayloadKind): int => match kind {
+    JobPayloadKind.Bytes => 0, JobPayloadKind.Json => 1,
+};
+export fn jobPayloadKindFromValue(value: int): Result<JobPayloadKind, JobsError> {
+    if value == 0 {
+        return Ok(JobPayloadKind.Bytes);
+    }
+    if value == 1 {
+        return Ok(JobPayloadKind.Json);
+    }
+    return Err(_invalidJob("jobs.payload.kind"));
+}
+
+/// A bounded byte payload. `Json` payloads were validated when enqueued and
+/// retain their original bytes.
+export struct JobPayload {
+    kind: JobPayloadKind = JobPayloadKind.Bytes;
+    bytes: u8[] = [];
+}
+export fn jobBytesPayload(bytes: &u8[]): JobPayload => new JobPayload {
+    kind: JobPayloadKind.Bytes, bytes: clone(bytes)
+};
+export fn jobJsonPayload(text: &string): Result<JobPayload, JobsError> {
+    const payload = match utf8(text) {
+        Ok(value) => value, Err(_) => {
+            return Err(_invalidJob("jobs.payload.json"));
+        },
+    };
+    match parseJson(text) {
+        Ok(_) => {}, Err(_) => {
+            return Err(_invalidJob("jobs.payload.json"));
+        },
+    }
+    return Ok(new JobPayload {
+        kind: JobPayloadKind.Json, bytes: payload
+    });
+}
+export fn JobPayload.text(self: &Self): Result<string, JobsError> {
+    match fromUtf8(&self.bytes) {
+        Ok(value) => {
+            return Ok(value);
+        }, Err(_) => {
+            return Err(_invalidJob("jobs.payload.text"));
+        },
+    }
+}
+
+/// Lifecycle state. `Failed` is a job waiting for a retry; `DeadLetter` is the
+/// terminal state for an exhausted job.
+export enum JobStatus {
+    Queued, Running, Failed, Done, DeadLetter,
+}
+export fn jobStatusValue(status: JobStatus): int => match status {
+    JobStatus.Queued => 0, JobStatus.Running => 1, JobStatus.Failed => 2, JobStatus.Done => 3, JobStatus.DeadLetter => 4,
+};
+export fn jobStatusFromValue(value: int): Result<JobStatus, JobsError> {
+    if value == 0 {
+        return Ok(JobStatus.Queued);
+    }
+    if value == 1 {
+        return Ok(JobStatus.Running);
+    }
+    if value == 2 {
+        return Ok(JobStatus.Failed);
+    }
+    if value == 3 {
+        return Ok(JobStatus.Done);
+    }
+    if value == 4 {
+        return Ok(JobStatus.DeadLetter);
+    }
+    return Err(_invalidJob("jobs.status.value"));
+}
+export fn JobStatus.isTerminal(self: &Self): bool => match self {
+    JobStatus.Done => true, JobStatus.DeadLetter => true, _ => false,
+};
+
+/// Immutable retry bounds. `backoff` uses one-based failed-attempt ordinals:
+/// the first failure waits `backoff.delayMs(1)`.
+export struct JobsPolicy {
+    maxAttempts: int = 5;
+    visibilityMs: i64 = JOBS_DEFAULT_VISIBILITY_MS;
+    maxPayloadBytes: int = JOBS_MAX_PAYLOAD_BYTES;
+    maxPending: int = JOBS_MAX_PENDING;
+    maxDone: int = JOBS_MAX_DONE;
+    maxDeadLetters: int = JOBS_MAX_DEAD_LETTERS;
+    backoff: BackoffPolicy = new BackoffPolicy {
+        baseDelayMs: 1000, maxDelayMs: 3600000, multiplier: 2, jitterPercent: 0, seed: u64(0)
+    };
+}
+export fn defaultJobsPolicy(): JobsPolicy => new JobsPolicy {};
+fn _validPolicyBackoff(backoff: &BackoffPolicy): bool => backoff.baseDelayMs >= 0 && backoff.baseDelayMs <= 2147483647 && backoff.maxDelayMs >= backoff.baseDelayMs && backoff.maxDelayMs <= 2147483647 && backoff.multiplier >= 1 && backoff.multiplier <= 64 && backoff.jitterPercent >= 0 && backoff.jitterPercent <= 100;
+export fn validateJobsPolicy(policy: &JobsPolicy): Result<null, JobsError> {
+    if policy.maxAttempts < 1 || policy.maxAttempts > JOBS_MAX_ATTEMPTS {
+        return Err(_invalidOptions("jobs.policy.attempts"));
+    }
+    if policy.visibilityMs < 1 || policy.visibilityMs > JOBS_MAX_VISIBILITY_MS {
+        return Err(_invalidOptions("jobs.policy.visibility"));
+    }
+    if policy.maxPayloadBytes < 1 || policy.maxPayloadBytes > JOBS_MAX_PAYLOAD_BYTES {
+        return Err(_invalidOptions("jobs.policy.payload"));
+    }
+    if policy.maxPending < 1 || policy.maxPending > JOBS_MAX_PENDING {
+        return Err(_invalidOptions("jobs.policy.pending"));
+    }
+    if policy.maxDone < 1 || policy.maxDone > JOBS_MAX_DONE {
+        return Err(_invalidOptions("jobs.policy.done"));
+    }
+    if policy.maxDeadLetters < 1 || policy.maxDeadLetters > JOBS_MAX_DEAD_LETTERS {
+        return Err(_invalidOptions("jobs.policy.dead-letters"));
+    }
+    if !_validPolicyBackoff(&policy.backoff) {
+        return Err(_invalidOptions("jobs.policy.backoff"));
+    }
+    return Ok(null);
+}
+
+/// Caller-supplied enqueue request. `runAtMs < 0` means "now"; `maxAttempts`
+/// zero selects the policy default.
+export struct JobRequest {
+    kind: string = "default";
+    payload: JobPayload = new JobPayload {};
+    idempotencyKey: string = "";
+    priority: int = 0;
+    runAtMs: i64 = - 1;
+    maxAttempts: int = 0;
+}
+
+/// A stored job. `leaseToken` is the current claim attempt count; a lease is
+/// valid only while its token matches.
+export struct Job {
+    id: u64;
+    kind: string;
+    payload: JobPayload;
+    idempotencyKey: string;
+    priority: int;
+    runAtMs: i64;
+    attempts: int;
+    maxAttempts: int;
+    status: JobStatus;
+    createdAtMs: i64;
+    updatedAtMs: i64;
+    finishedAtMs: i64;
+    lastError: string;
+    leaseToken: u64;
+    leaseExpiresAtMs: i64;
+}
+export fn Job.isTerminal(self: &Self): bool => self.status.isTerminal();
+export fn Job.succeeded(self: &Self): bool => self.status == JobStatus.Done;
+
+/// A claimed job. `token` must be presented verbatim to `ack` or `nack`.
+export struct JobLease {
+    job: Job;
+    token: u64;
+}
+
+/// Aggregate status counters. `deadLetters` is the DLQ size.
+export struct JobStats {
+    queued: int;
+    running: int;
+    failed: int;
+    done: int;
+    deadLetters: int;
+}
+export fn JobStats.pending(self: &Self): int => self.queued + self.running + self.failed;
+export fn JobStats.total(self: &Self): int => self.pending() + self.done + self.deadLetters;
+
+/// Atomic insertion request passed to a backend. Core has already resolved
+/// defaults and validated every field.
+export struct JobInsert {
+    kind: string;
+    payload: JobPayload;
+    idempotencyKey: string;
+    priority: int;
+    runAtMs: i64;
+    maxAttempts: int;
+    nowMs: i64;
+}
+export struct JobClaimRequest {
+    nowMs: i64;
+    visibilityMs: i64;
+}
+export struct JobNackRequest {
+    lease: JobLease;
+    failure: string;
+    retryAtMs: i64;
+    deadLetter: bool;
+    nowMs: i64;
+}
+export struct JobPruneRequest {
+    cutoffMs: i64;
+    limit: int;
+}
+
+/// Injected durable store. Every backend must make `enqueue`, `claim`, `ack`
+/// and `nack` atomic. `claim` returns null when no job is eligible.
+export struct JobBackend {
+    enqueue: fn(&JobInsert): Result<Job, JobsError>;
+    claim: fn(&JobClaimRequest): Result<JobLease | null, JobsError>;
+    ack: fn(&JobLease, i64): Result<null, JobsError>;
+    nack: fn(&JobNackRequest): Result<null, JobsError>;
+    get: fn(u64): Result<Job | null, JobsError>;
+    stats: fn(): Result<JobStats, JobsError>;
+    deadLetters: fn(int): Result<Job[], JobsError>;
+    prune: fn(&JobPruneRequest): Result<int, JobsError>;
+    close: fn(): void = _noop;
+}
+fn _noop() {}
+
+/// The default milliseconds clock. It is monotonic and never moves backward.
+export fn jobsMonotonicClock(): i64 {
+    const nanos = monotonicNanos();
+    const millis = nanos / u64(1000000);
+    if millis > u64(9223372036854775807) {
+        return _I64_MAX;
+    }
+    return i64(millis);
+}
+
+fn _unit(text: &string, index: int): int {
+    match codeUnitAt(text, index) {
+        Ok(value) => {
+            return value;
+        }, Err(_) => {
+            return - 1;
+        },
+    }
+    return - 1;
+}
+fn _control(unit: int): bool => unit >= 0 && (unit < 32 || unit == 127);
+fn _validText(text: &string, maxBytes: int, allowEmpty: bool): bool {
+    if text.length == 0 {
+        return allowEmpty;
+    }
+    let index = 0;
+    while index < text.length {
+        if _control(_unit(text, index)) {
+            return false;
+        }
+        index += 1;
+    }
+    const bytes = match utf8(text) {
+        Ok(value) => value, Err(_) => {
+            return false;
+        },
+    };
+    return bytes.length <= maxBytes;
+}
+fn _validPayload(policy: &JobsPolicy, payload: &JobPayload): bool {
+    if payload.bytes.length > policy.maxPayloadBytes {
+        return false;
+    }
+    if payload.kind == JobPayloadKind.Bytes {
+        return true;
+    }
+    const text = match fromUtf8(&payload.bytes) {
+        Ok(value) => value, Err(_) => {
+            return false;
+        },
+    };
+    return match parseJson(&text) {
+        Ok(_) => true, Err(_) => false,
+    };
+}
+export fn validateJobRequest(policy: &JobsPolicy, request: &JobRequest): Result<null, JobsError> {
+    validateJobsPolicy(policy)?;
+    if !_validText(&request.kind, JOBS_MAX_KIND_BYTES, false) {
+        return Err(_invalidJob("jobs.kind"));
+    }
+    if !_validPayload(policy, &request.payload) {
+        return Err(_invalidJob("jobs.payload"));
+    }
+    if !_validText(&request.idempotencyKey, JOBS_MAX_IDEMPOTENCY_BYTES, true) {
+        return Err(_invalidJob("jobs.idempotency"));
+    }
+    if request.priority < - JOBS_MAX_PRIORITY || request.priority > JOBS_MAX_PRIORITY {
+        return Err(_invalidJob("jobs.priority"));
+    }
+    if request.runAtMs < - 1 {
+        return Err(_invalidJob("jobs.run-at"));
+    }
+    if request.maxAttempts < 0 || request.maxAttempts > policy.maxAttempts {
+        return Err(_invalidJob("jobs.max-attempts"));
+    }
+    return Ok(null);
+}
+fn _truncateText(text: &string, maxBytes: int): string {
+    let index = 0;
+    let used = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 0 {
+            break;
+        }
+        let width = 1;
+        if unit >= 2048 {
+            width = 3;
+        } else if unit >= 128 {
+            width = 2;
+        }
+        if unit >= 55296 && unit <= 56319 && index + 1 < text.length {
+            const next = _unit(text, index + 1);
+            if next >= 56320 && next <= 57343 {
+                width = 4;
+            }
+        }
+        if used + width > maxBytes {
+            break;
+        }
+        used += width;
+        index += 1;
+        if width == 4 {
+            index += 1;
+        }
+    }
+    return slice(text, 0, index);
+}
+fn _failureText(failure: &string): string {
+    if failure.length == 0 {
+        return "job handler failed";
+    }
+    return _truncateText(failure, JOBS_MAX_ERROR_BYTES);
+}
+fn _addMs(nowMs: i64, delta: i64): i64 {
+    if delta <= 0 {
+        return nowMs;
+    }
+    if nowMs > _I64_MAX - delta {
+        return _I64_MAX;
+    }
+    return nowMs + delta;
+}
+fn _validateNow(nowMs: i64): Result<null, JobsError> {
+    if nowMs < 0 {
+        return Err(_invalidOptions("jobs.now.range"));
+    }
+    return Ok(null);
+}
+fn _validateVisibility(visibilityMs: i64): Result<null, JobsError> {
+    if visibilityMs < 1 || visibilityMs > JOBS_MAX_VISIBILITY_MS {
+        return Err(_invalidOptions("jobs.visibility.range"));
+    }
+    return Ok(null);
+}
+fn _validatePage(limit: int): Result<null, JobsError> {
+    if limit < 1 || limit > JOBS_MAX_PAGE {
+        return Err(_invalidOptions("jobs.page.range"));
+    }
+    return Ok(null);
+}
+
+/// A queue facade. `clock` is called by the time-implicit methods only.
+export struct JobQueue {
+    private _backend: JobBackend;
+    private _policy: JobsPolicy;
+    private _clock: fn(): i64;
+}
+export fn openJobQueue(backend: &JobBackend, policy: &JobsPolicy, clock: fn(): i64): Result<JobQueue, JobsError> {
+    validateJobsPolicy(policy)?;
+    return Ok(new JobQueue {
+        _backend: clone(backend), _policy: clone(policy), _clock: clock
+    });
+}
+export fn JobQueue.policy(self: &Self): JobsPolicy => clone(self._policy);
+export fn JobQueue.nowMs(self: &Self): i64 {
+    const value = (self._clock)();
+    if value < 0 {
+        return 0;
+    }
+    return value;
+}
+export fn JobQueue.enqueue(self: &Self, request: &JobRequest): Result<Job, JobsError> {
+    return self.enqueueAt(request, self.nowMs());
+}
+export fn JobQueue.enqueueAt(self: &Self, request: &JobRequest, nowMs: i64): Result<Job, JobsError> {
+    _validateNow(nowMs)?;
+    validateJobRequest(&self._policy, request)?;
+    let maxAttempts = request.maxAttempts;
+    if maxAttempts == 0 {
+        maxAttempts = self._policy.maxAttempts;
+    }
+    let runAtMs = request.runAtMs;
+    if runAtMs < 0 {
+        runAtMs = nowMs;
+    }
+    return self._backend.enqueue(new JobInsert {
+        kind: clone(&request.kind), payload: clone(&request.payload), idempotencyKey: clone(&request.idempotencyKey), priority: request.priority, runAtMs: runAtMs, maxAttempts: maxAttempts, nowMs: nowMs
+    });
+}
+export fn JobQueue.claim(self: &Self): Result<JobLease | null, JobsError> {
+    return self.claimAt(self.nowMs(), self._policy.visibilityMs);
+}
+export fn JobQueue.claimAt(self: &Self, nowMs: i64, visibilityMs: i64): Result<JobLease | null, JobsError> {
+    _validateNow(nowMs)?;
+    _validateVisibility(visibilityMs)?;
+    return self._backend.claim(new JobClaimRequest {
+        nowMs: nowMs, visibilityMs: visibilityMs
+    });
+}
+export fn JobQueue.ack(self: &Self, lease: &JobLease): Result<null, JobsError> {
+    return self.ackAt(lease, self.nowMs());
+}
+export fn JobQueue.ackAt(self: &Self, lease: &JobLease, nowMs: i64): Result<null, JobsError> {
+    _validateNow(nowMs)?;
+    return self._backend.ack(lease, nowMs);
+}
+export fn JobQueue.nack(self: &Self, lease: &JobLease, failure: &string): Result<JobNackOutcome, JobsError> {
+    return self.nackAt(lease, failure, self.nowMs());
+}
+export fn JobQueue.nackAt(self: &Self, lease: &JobLease, failure: &string, nowMs: i64): Result<JobNackOutcome, JobsError> {
+    _validateNow(nowMs)?;
+    const deadLetter = lease.job.attempts >= lease.job.maxAttempts;
+    let retryAtMs = nowMs;
+    if !deadLetter {
+        const delay = self._policy.backoff.delayMs(lease.job.attempts);
+        retryAtMs = _addMs(nowMs, i64(delay));
+    }
+    self._backend.nack(new JobNackRequest {
+        lease: clone(lease), failure: _failureText(failure), retryAtMs: retryAtMs, deadLetter: deadLetter, nowMs: nowMs
+    })?;
+    if deadLetter {
+        return Ok(JobNackOutcome.DeadLettered);
+    }
+    return Ok(JobNackOutcome.Retried);
+}
+export fn JobQueue.get(self: &Self, id: u64): Result<Job | null, JobsError> {
+    return self._backend.get(id);
+}
+export fn JobQueue.stats(self: &Self): Result<JobStats, JobsError> {
+    return self._backend.stats();
+}
+export fn JobQueue.deadLetters(self: &Self, limit: int): Result<Job[], JobsError> {
+    _validatePage(limit)?;
+    return self._backend.deadLetters(limit);
+}
+export fn JobQueue.prune(self: &Self, cutoffMs: i64, limit: int): Result<int, JobsError> {
+    _validateNow(cutoffMs)?;
+    _validatePage(limit)?;
+    return self._backend.prune(new JobPruneRequest {
+        cutoffMs: cutoffMs, limit: limit
+    });
+}
+export fn JobQueue.close(self: &Self) {
+    self._backend.close();
+}
+
+/// Result of a negative acknowledgement.
+export enum JobNackOutcome {
+    Retried, DeadLettered,
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic in-memory backend. It owns no thread and no clock and is the
+// reference implementation for backend conformance.
+// ---------------------------------------------------------------------------
+struct _MemoryJobsState {
+    jobs: Job[];
+    policy: JobsPolicy;
+    nextId: u64;
+    closed: bool;
+}
+fn _memoryFind(state: &_MemoryJobsState, id: u64): int {
+    let index = 0;
+    while index < state.jobs.length {
+        if state.jobs[index].id == id {
+            return index;
+        }
+        index += 1;
+    }
+    return - 1;
+}
+fn _memoryPendingCount(state: &_MemoryJobsState): int {
+    let count = 0;
+    let index = 0;
+    while index < state.jobs.length {
+        const status = state.jobs[index].status;
+        if status == JobStatus.Queued || status == JobStatus.Running || status == JobStatus.Failed {
+            count += 1;
+        }
+        index += 1;
+    }
+    return count;
+}
+fn _memoryStatusCount(state: &_MemoryJobsState, status: JobStatus): int {
+    let count = 0;
+    let index = 0;
+    while index < state.jobs.length {
+        if state.jobs[index].status == status {
+            count += 1;
+        }
+        index += 1;
+    }
+    return count;
+}
+fn _memoryOldestIndex(state: &_MemoryJobsState, status: JobStatus): int {
+    let selected = - 1;
+    let index = 0;
+    while index < state.jobs.length {
+        const job = &state.jobs[index];
+        if job.status == status {
+            if selected < 0 {
+                selected = index;
+            } else {
+                const current = &state.jobs[selected];
+                if job.finishedAtMs < current.finishedAtMs || (job.finishedAtMs == current.finishedAtMs && job.id < current.id) {
+                    selected = index;
+                }
+            }
+        }
+        index += 1;
+    }
+    return selected;
+}
+fn _memoryRemove(state: &mut _MemoryJobsState, id: u64) {
+    let kept: Job[] = [];
+    let index = 0;
+    while index < state.jobs.length {
+        if state.jobs[index].id != id {
+            kept.push(clone(state.jobs[index]));
+        }
+        index += 1;
+    }
+    state.jobs = kept;
+}
+fn _memoryEnforceTerminal(state: &mut _MemoryJobsState) {
+    let done = _memoryStatusCount(state, JobStatus.Done);
+    while done > state.policy.maxDone {
+        const index = _memoryOldestIndex(state, JobStatus.Done);
+        if index < 0 {
+            break;
+        }
+        const id = state.jobs[index].id;
+        _memoryRemove(state, id);
+        done -= 1;
+    }
+    let dead = _memoryStatusCount(state, JobStatus.DeadLetter);
+    while dead > state.policy.maxDeadLetters {
+        const index = _memoryOldestIndex(state, JobStatus.DeadLetter);
+        if index < 0 {
+            break;
+        }
+        const id = state.jobs[index].id;
+        _memoryRemove(state, id);
+        dead -= 1;
+    }
+}
+fn _memoryReap(state: &mut _MemoryJobsState, nowMs: i64) {
+    let index = 0;
+    while index < state.jobs.length {
+        let job = clone(state.jobs[index]);
+        if job.status == JobStatus.Running && job.leaseExpiresAtMs > 0 && job.leaseExpiresAtMs <= nowMs {
+            if job.attempts >= job.maxAttempts {
+                job.status = JobStatus.DeadLetter;
+                job.finishedAtMs = nowMs;
+            } else {
+                job.status = JobStatus.Failed;
+                job.runAtMs = nowMs;
+            }
+            job.leaseToken = u64(0);
+            job.leaseExpiresAtMs = 0;
+            job.updatedAtMs = nowMs;
+            job.lastError = "visibility timeout";
+            state.jobs[index] = job;
+        }
+        index += 1;
+    }
+    _memoryEnforceTerminal(state);
+}
+fn _jobBefore(left: &Job, right: &Job): bool {
+    if left.priority != right.priority {
+        return left.priority > right.priority;
+    }
+    if left.runAtMs != right.runAtMs {
+        return left.runAtMs < right.runAtMs;
+    }
+    return left.id < right.id;
+}
+fn _jobCompare(left: &Job, right: &Job): int {
+    if left.priority > right.priority {
+        return - 1;
+    }
+    if left.priority < right.priority {
+        return 1;
+    }
+    if left.runAtMs < right.runAtMs {
+        return - 1;
+    }
+    if left.runAtMs > right.runAtMs {
+        return 1;
+    }
+    if left.id < right.id {
+        return - 1;
+    }
+    if left.id > right.id {
+        return 1;
+    }
+    return 0;
+}
+fn _memoryEnqueue(state: &mut _MemoryJobsState, request: &JobInsert): Result<Job, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    if request.idempotencyKey.length > 0 {
+        let index = 0;
+        while index < state.jobs.length {
+            if state.jobs[index].idempotencyKey == request.idempotencyKey {
+                return Ok(clone(state.jobs[index]));
+            }
+            index += 1;
+        }
+    }
+    if _memoryPendingCount(state) >= state.policy.maxPending {
+        return Err(_full("jobs.pending.max"));
+    }
+    if state.nextId == _U64_MAX {
+        return Err(_full("jobs.id.space"));
+    }
+    state.nextId += u64(1);
+    const job = new Job {
+        id: state.nextId, kind: clone(&request.kind), payload: clone(&request.payload), idempotencyKey: clone(&request.idempotencyKey), priority: request.priority, runAtMs: request.runAtMs, attempts: 0, maxAttempts: request.maxAttempts, status: JobStatus.Queued, createdAtMs: request.nowMs, updatedAtMs: request.nowMs, finishedAtMs: 0, lastError: "", leaseToken: u64(0), leaseExpiresAtMs: 0
+    };
+    state.jobs.push(clone(job));
+    return Ok(job);
+}
+fn _memoryClaim(state: &mut _MemoryJobsState, request: &JobClaimRequest): Result<JobLease | null, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    _memoryReap(state, request.nowMs);
+    let selected = - 1;
+    let index = 0;
+    while index < state.jobs.length {
+        const job = &state.jobs[index];
+        if (job.status == JobStatus.Queued || job.status == JobStatus.Failed) && job.runAtMs <= request.nowMs {
+            if selected < 0 || _jobBefore(job, &state.jobs[selected]) {
+                selected = index;
+            }
+        }
+        index += 1;
+    }
+    if selected < 0 {
+        return Ok(null);
+    }
+    let job = clone(state.jobs[selected]);
+    job.attempts += 1;
+    job.leaseToken = u64(job.attempts);
+    job.status = JobStatus.Running;
+    job.updatedAtMs = request.nowMs;
+    job.leaseExpiresAtMs = _addMs(request.nowMs, request.visibilityMs);
+    const token = job.leaseToken;
+    const leased = clone(job);
+    state.jobs[selected] = job;
+    return Ok(new JobLease {
+        job: leased, token: token
+    });
+}
+fn _memoryAck(state: &mut _MemoryJobsState, lease: &JobLease, nowMs: i64): Result<null, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    const index = _memoryFind(state, lease.job.id);
+    if index < 0 {
+        return Err(_notFound());
+    }
+    let job = clone(state.jobs[index]);
+    if job.status == JobStatus.Done && job.leaseToken == lease.token {
+        return Ok(null);
+    }
+    if job.status != JobStatus.Running {
+        return Err(_mismatch());
+    }
+    if job.leaseToken != lease.token {
+        return Err(_mismatch());
+    }
+    if job.leaseExpiresAtMs <= nowMs {
+        return Err(_expired());
+    }
+    job.status = JobStatus.Done;
+    job.updatedAtMs = nowMs;
+    job.finishedAtMs = nowMs;
+    job.leaseExpiresAtMs = 0;
+    state.jobs[index] = job;
+    _memoryEnforceTerminal(state);
+    return Ok(null);
+}
+fn _memoryNack(state: &mut _MemoryJobsState, request: &JobNackRequest): Result<null, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    const index = _memoryFind(state, request.lease.job.id);
+    if index < 0 {
+        return Err(_notFound());
+    }
+    let job = clone(state.jobs[index]);
+    if job.status != JobStatus.Running {
+        return Err(_mismatch());
+    }
+    if job.leaseToken != request.lease.token {
+        return Err(_mismatch());
+    }
+    if job.leaseExpiresAtMs <= request.nowMs {
+        return Err(_expired());
+    }
+    job.lastError = clone(&request.failure);
+    job.updatedAtMs = request.nowMs;
+    job.leaseExpiresAtMs = 0;
+    if request.deadLetter {
+        job.status = JobStatus.DeadLetter;
+        job.finishedAtMs = request.nowMs;
+    } else {
+        job.status = JobStatus.Failed;
+        job.runAtMs = request.retryAtMs;
+        job.finishedAtMs = 0;
+    }
+    state.jobs[index] = job;
+    _memoryEnforceTerminal(state);
+    return Ok(null);
+}
+fn _memoryGet(state: &_MemoryJobsState, id: u64): Result<Job | null, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    const index = _memoryFind(state, id);
+    if index < 0 {
+        return Ok(null);
+    }
+    return Ok(clone(state.jobs[index]));
+}
+fn _memoryStats(state: &_MemoryJobsState): Result<JobStats, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    return Ok(new JobStats {
+        queued: _memoryStatusCount(state, JobStatus.Queued), running: _memoryStatusCount(state, JobStatus.Running), failed: _memoryStatusCount(state, JobStatus.Failed), done: _memoryStatusCount(state, JobStatus.Done), deadLetters: _memoryStatusCount(state, JobStatus.DeadLetter)
+    });
+}
+fn _jobRecentCompare(left: &Job, right: &Job): int {
+    if left.finishedAtMs > right.finishedAtMs {
+        return - 1;
+    }
+    if left.finishedAtMs < right.finishedAtMs {
+        return 1;
+    }
+    if left.id > right.id {
+        return - 1;
+    }
+    if left.id < right.id {
+        return 1;
+    }
+    return 0;
+}
+fn _memoryDeadLetters(state: &_MemoryJobsState, limit: int): Result<Job[], JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    let found: Job[] = [];
+    let index = 0;
+    while index < state.jobs.length {
+        if state.jobs[index].status == JobStatus.DeadLetter {
+            found.push(clone(state.jobs[index]));
+        }
+        index += 1;
+    }
+    let position = 1;
+    while position < found.length {
+        let cursor = position;
+        while cursor > 0 && _jobRecentCompare(&found[cursor], &found[cursor - 1]) < 0 {
+            const temporary = clone(found[cursor]);
+            found[cursor] = clone(found[cursor - 1]);
+            found[cursor - 1] = temporary;
+            cursor -= 1;
+        }
+        position += 1;
+    }
+    let result: Job[] = [];
+    let count = 0;
+    while count < found.length && count < limit {
+        result.push(clone(found[count]));
+        count += 1;
+    }
+    return Ok(result);
+}
+fn _memoryPrune(state: &mut _MemoryJobsState, request: &JobPruneRequest): Result<int, JobsError> {
+    if state.closed {
+        return Err(_closed());
+    }
+    let removed = 0;
+    while removed < request.limit {
+        let selected = - 1;
+        let index = 0;
+        while index < state.jobs.length {
+            const job = &state.jobs[index];
+            if (job.status == JobStatus.Done || job.status == JobStatus.DeadLetter) && job.finishedAtMs > 0 && job.finishedAtMs <= request.cutoffMs {
+                if selected < 0 || job.finishedAtMs < state.jobs[selected].finishedAtMs || (job.finishedAtMs == state.jobs[selected].finishedAtMs && job.id < state.jobs[selected].id) {
+                    selected = index;
+                }
+            }
+            index += 1;
+        }
+        if selected < 0 {
+            break;
+        }
+        const id = state.jobs[selected].id;
+        _memoryRemove(state, id);
+        removed += 1;
+    }
+    return Ok(removed);
+}
+
+fn _memoryEnqueueState(state: &Shared<_MemoryJobsState>, request: &JobInsert): Result<Job, JobsError> {
+    return write(state, current => _memoryEnqueue(current, request));
+}
+fn _memoryClaimState(state: &Shared<_MemoryJobsState>, request: &JobClaimRequest): Result<JobLease | null, JobsError> {
+    return write(state, current => _memoryClaim(current, request));
+}
+fn _memoryAckState(state: &Shared<_MemoryJobsState>, lease: &JobLease, nowMs: i64): Result<null, JobsError> {
+    return write(state, current => _memoryAck(current, lease, nowMs));
+}
+fn _memoryNackState(state: &Shared<_MemoryJobsState>, request: &JobNackRequest): Result<null, JobsError> {
+    return write(state, current => _memoryNack(current, request));
+}
+fn _memoryGetState(state: &Shared<_MemoryJobsState>, id: u64): Result<Job | null, JobsError> {
+    return read(state, current => _memoryGet(current, id));
+}
+fn _memoryStatsState(state: &Shared<_MemoryJobsState>): Result<JobStats, JobsError> {
+    return read(state, current => _memoryStats(current));
+}
+fn _memoryDeadLettersState(state: &Shared<_MemoryJobsState>, limit: int): Result<Job[], JobsError> {
+    return read(state, current => _memoryDeadLetters(current, limit));
+}
+fn _memoryPruneState(state: &Shared<_MemoryJobsState>, request: &JobPruneRequest): Result<int, JobsError> {
+    return write(state, current => _memoryPrune(current, request));
+}
+fn _memoryCloseState(state: &Shared<_MemoryJobsState>) {
+    write(state, current => {
+        current.closed = true;
+        current.jobs.clear();
+    });
+}
+
+/// Deterministic in-memory backend for tests and process-local work.
+export fn memoryJobBackend(policy: &JobsPolicy): Result<JobBackend, JobsError> {
+    validateJobsPolicy(policy)?;
+    const state = share(new _MemoryJobsState {
+        jobs: [], policy: clone(policy), nextId: u64(0), closed: false
+    });
+    return Ok(new JobBackend {
+        enqueue: (request: &JobInsert): Result<Job, JobsError> => _memoryEnqueueState(&state, request), claim: (request: &JobClaimRequest): Result<JobLease | null, JobsError> => _memoryClaimState(&state, request), ack: (lease: &JobLease, nowMs: i64): Result<null, JobsError> => _memoryAckState(&state, lease, nowMs), nack: (request: &JobNackRequest): Result<null, JobsError> => _memoryNackState(&state, request), get: (id: u64): Result<Job | null, JobsError> => _memoryGetState(&state, id), stats: (): Result<JobStats, JobsError> => _memoryStatsState(&state), deadLetters: (limit: int): Result<Job[], JobsError> => _memoryDeadLettersState(&state, limit), prune: (request: &JobPruneRequest): Result<int, JobsError> => _memoryPruneState(&state, request), close: () => {
+            _memoryCloseState(&state);
+        }
+    });
+}

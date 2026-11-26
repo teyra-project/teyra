@@ -7,6 +7,9 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
 
 ### Language and compiler
 
+- The language, compiler, CLI, environment variables, cache directories and
+  generated catalogs are renamed from Veyra to Teyra. Source files use `.te`.
+
 - Project cache (`--cache`, `TEYRA_CACHE=1`): successful whole-graph checks and
   test builds are cached by content. Receipt keys include the compiler build
   identity (SHA-256 of the running executable), so rebuilding the compiler

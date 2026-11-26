@@ -1,0 +1,1572 @@
+// Bounded MQTT 3.1.1 client and packet codec.
+//
+// This module implements the MQTT 3.1.1 control packets needed by a small
+// publish/subscribe client: CONNECT/CONNACK, PUBLISH at QoS 0 and QoS 1,
+// PUBACK, SUBSCRIBE/SUBACK, incoming PUBLISH, PINGREQ/PINGRESP and DISCONNECT.
+// The frame codec is pure and owns every length check before copying. The
+// session state machine runs over an injected `MqttTransport`, so the caller
+// chooses TCP (the `MqttTcpTransport` adapter), TLS through `std/net/tls` and
+// `MqttTlsTransport`, or a deterministic test transport. No module-global
+// socket, clock, credential or environment state is read.
+//
+// Every packet and every queue is bounded. A frame may not exceed
+// `MqttLimits.maxPacketBytes` (default 1 MiB, hard maximum 16 MiB), a payload
+// may not exceed `maxPayloadBytes`, and topic/client-id/credential text is
+// bounded before it reaches a buffer. Incoming QoS 1 messages wait in a
+// two-dimensional bounded inbox (`maxInboxMessages`, `maxInboxBytes`) until
+// the caller acknowledges them, so a broker cannot grow client memory without
+// application progress. Remaining Length is decoded with its four-byte wire
+// maximum and rejected above the configured packet limit.
+//
+// Supported protocol subset: MQTT 3.1.1 level 4, clean and persistent
+// sessions, user name/password authentication, QoS 0/1, retain and duplicate
+// flags, wildcard subscriptions and keepalive. Will messages, QoS 2, retained
+// message storage, session resumption, WebSocket transport, MQTT 5 properties,
+// automatic reconnect and broker-side topic validation are intentionally
+// absent. Callers must poll the inbox and service keepalive, or run a loop
+// around `MqttClient.poll`.
+//
+// Errors contain fixed messages and never include a topic, payload, client id,
+// credential or transport text. Server return codes are mapped to stable
+// error kinds and rule ids.
+import {
+    isWellFormed, fromUtf8, utf8
+}
+from "std/text";
+import {
+    clone
+}
+from "std/memory";
+import {
+    monotonicNanos
+}
+from "std/time";
+
+/// Maximum Remaining Length value defined by MQTT 3.1.1.
+export const MQTT_MAX_REMAINING_LENGTH: int = 268435455;
+/// Hard upper bound accepted for one encoded packet.
+export const MQTT_MAX_PACKET_BYTES: int = 16777216;
+/// Default upper bound for one encoded packet.
+export const MQTT_DEFAULT_MAX_PACKET_BYTES: int = 1048576;
+/// Hard upper bound accepted for one publish payload.
+export const MQTT_MAX_PAYLOAD_BYTES: int = 16777216;
+/// Hard upper bound accepted for one topic name or filter.
+export const MQTT_MAX_TOPIC_BYTES: int = 65535;
+/// Hard upper bound accepted for one client identifier.
+export const MQTT_MAX_CLIENT_ID_BYTES: int = 65535;
+/// Hard upper bound accepted for a user name or password.
+export const MQTT_MAX_CREDENTIAL_BYTES: int = 65535;
+/// Hard upper bound for subscriptions in one SUBSCRIBE packet.
+export const MQTT_MAX_SUBSCRIPTIONS: int = 64;
+/// Hard upper bound for queued incoming messages.
+export const MQTT_MAX_INBOX_MESSAGES: int = 256;
+/// Hard upper bound for queued incoming payload bytes.
+export const MQTT_MAX_INBOX_BYTES: int = 16777216;
+/// Protocol level for MQTT 3.1.1.
+export const MQTT_PROTOCOL_LEVEL: int = 4;
+
+/// Failure classes with fixed diagnostics.
+export enum MqttErrorKind {
+    InvalidConfig, InvalidPacket, InvalidType, InvalidFlags, InvalidLength, InvalidTopic, InvalidTopicFilter, InvalidPacketId, InvalidQos, InvalidUtf8, LimitExceeded, Truncated, UnexpectedPacket, ProtocolViolation, ConnackRejected, KeepaliveTimeout, NotConnected, Closed, Timeout, TransportFailure, Unsupported, PrimitiveFailure
+}
+/// Typed MQTT error. No field copies caller text or transport text.
+export struct MqttError {
+    kind: MqttErrorKind;
+    rule: string;
+    message: string;
+}
+/// Quality of service supported by this client slice.
+export enum MqttQos {
+    AtMostOnce, AtLeastOnce
+}
+/// CONNACK return codes defined by MQTT 3.1.1.
+export enum MqttConnectReturnCode {
+    Accepted, UnacceptableProtocolVersion, IdentifierRejected, ServerUnavailable, BadUsernameOrPassword, NotAuthorized
+}
+/// Session phases owned by the client state machine.
+export enum MqttPhase {
+    New, Connected, Disconnected, Closed
+}
+/// Decoded CONNECT packet.
+export struct MqttConnect {
+    clientId: string;
+    keepAliveSeconds: int;
+    cleanSession: bool;
+    username: string | null;
+    password: string | null;
+}
+/// Decoded CONNACK packet.
+export struct MqttConnack {
+    sessionPresent: bool;
+    returnCode: MqttConnectReturnCode;
+}
+/// Decoded PUBLISH packet. `packetId` is zero for QoS 0.
+export struct MqttPublish {
+    topic: string;
+    payload: u8[];
+    qos: MqttQos;
+    retain: bool;
+    dup: bool;
+    packetId: int;
+}
+/// One requested subscription filter.
+export struct MqttSubscription {
+    topicFilter: string;
+    qos: MqttQos;
+}
+/// Decoded SUBSCRIBE packet.
+export struct MqttSubscribe {
+    packetId: int;
+    subscriptions: MqttSubscription[];
+}
+/// Decoded SUBACK packet. Return codes are 0, 1 or 128.
+export struct MqttSuback {
+    packetId: int;
+    returnCodes: int[];
+}
+/// Decoded PUBACK packet.
+export struct MqttPuback {
+    packetId: int;
+}
+/// Complete supported MQTT packet.
+export enum MqttPacket {
+    Connect(MqttConnect),
+    Connack(MqttConnack),
+    Publish(MqttPublish),
+    Puback(MqttPuback),
+    Subscribe(MqttSubscribe),
+    Suback(MqttSuback),
+    Pingreq,
+    Pingresp,
+    Disconnect
+}
+/// A decoded packet and the bytes consumed from the input prefix.
+export struct MqttPacketFrame {
+    packet: MqttPacket;
+    consumed: int;
+}
+/// Incremental decode result.
+export enum MqttDecode {
+    Complete(MqttPacketFrame), NeedMore, Invalid(MqttError)
+}
+/// Exact packet and queue bounds. Defaults are deliberately below the wire
+/// maxima so a hostile peer cannot force a 16 MiB allocation by default.
+export struct MqttLimits {
+    maxPacketBytes: int = MQTT_DEFAULT_MAX_PACKET_BYTES;
+    maxPayloadBytes: int = 1048576;
+    maxTopicBytes: int = 4096;
+    maxClientIdBytes: int = 256;
+    maxCredentialBytes: int = 4096;
+    maxSubscriptions: int = 32;
+    maxInboxMessages: int = 64;
+    maxInboxBytes: int = 4194304;
+    handshakeTimeoutMillis: int = 10000;
+    operationTimeoutMillis: int = 10000;
+}
+/// Client handshake options. A zero client id requests an ephemeral id from a
+/// broker that accepts it; clean session is still explicit.
+export struct MqttClientOptions {
+    clientId: string;
+    keepAliveSeconds: int = 60;
+    cleanSession: bool = true;
+    username: string | null = null;
+    password: string | null = null;
+    limits: MqttLimits = new MqttLimits {};
+}
+/// One byte-stream chunk, a bounded wait timeout or end of stream.
+export enum MqttRead {
+    Data(u8[]), Timeout, Closed
+}
+/// Caller-owned transport. `receive` must return at most `maxBytes`, and must
+/// return Timeout rather than blocking past `timeoutMillis`. `connect` is
+/// idempotent and may be a no-op for an already connected adapter.
+export interface MqttTransport {
+    connect(self: &mut Self): Result<null, MqttError>;
+    send(self: &mut Self, bytes: &u8[]): Result<null, MqttError>;
+    receive(self: &mut Self, maxBytes: int, timeoutMillis: int): Result<MqttRead, MqttError>;
+    close(self: &mut Self): void;
+}
+/// Client-visible events. `Publish` must be acknowledged by the caller when
+/// `message.qos` is AtLeastOnce.
+export enum MqttEvent {
+    Publish(MqttPublish), Puback(int), Suback(MqttSuback), Pingresp, Timeout
+}
+
+fn _error(kind: MqttErrorKind, rule: &string, message: &string): MqttError => new MqttError {
+    kind: kind, rule: rule, message: message
+};
+fn _config(message: &string): MqttError => _error(MqttErrorKind.InvalidConfig, "net.mqtt.config", message);
+fn _limit(message: &string): MqttError => _error(MqttErrorKind.LimitExceeded, "net.mqtt.limit", message);
+fn _packet(message: &string): MqttError => _error(MqttErrorKind.InvalidPacket, "net.mqtt.packet", message);
+fn _protocol(message: &string): MqttError => _error(MqttErrorKind.ProtocolViolation, "net.mqtt.protocol", message);
+fn _transport(message: &string): MqttError => _error(MqttErrorKind.TransportFailure, "net.mqtt.transport", message);
+fn _timeout(): MqttError => _error(MqttErrorKind.Timeout, "net.mqtt.timeout", "MQTT operation timed out");
+fn _closed(): MqttError => _error(MqttErrorKind.Closed, "net.mqtt.closed", "MQTT transport is closed");
+fn _notConnected(): MqttError => _error(MqttErrorKind.NotConnected, "net.mqtt.phase", "MQTT client is not connected");
+
+/// Validate limits and return the effective values. Unknown or unsafe values
+/// fail closed rather than being silently clamped.
+export fn validateMqttLimits(limits: &MqttLimits): Result<MqttLimits, MqttError> {
+    if limits.maxPacketBytes < 2 || limits.maxPacketBytes > MQTT_MAX_PACKET_BYTES {
+        return Err(_limit("MQTT maxPacketBytes must be 2..16777216"));
+    }
+    if limits.maxPayloadBytes < 0 || limits.maxPayloadBytes > limits.maxPacketBytes {
+        return Err(_limit("MQTT maxPayloadBytes exceeds the packet bound"));
+    }
+    if limits.maxTopicBytes < 1 || limits.maxTopicBytes > MQTT_MAX_TOPIC_BYTES {
+        return Err(_limit("MQTT maxTopicBytes must be 1..65535"));
+    }
+    if limits.maxClientIdBytes < 0 || limits.maxClientIdBytes > MQTT_MAX_CLIENT_ID_BYTES {
+        return Err(_limit("MQTT maxClientIdBytes exceeds the wire bound"));
+    }
+    if limits.maxCredentialBytes < 0 || limits.maxCredentialBytes > MQTT_MAX_CREDENTIAL_BYTES {
+        return Err(_limit("MQTT maxCredentialBytes exceeds the wire bound"));
+    }
+    if limits.maxSubscriptions < 1 || limits.maxSubscriptions > MQTT_MAX_SUBSCRIPTIONS {
+        return Err(_limit("MQTT maxSubscriptions must be 1..64"));
+    }
+    if limits.maxInboxMessages < 1 || limits.maxInboxMessages > MQTT_MAX_INBOX_MESSAGES {
+        return Err(_limit("MQTT maxInboxMessages must be 1..256"));
+    }
+    if limits.maxInboxBytes < 1 || limits.maxInboxBytes > MQTT_MAX_INBOX_BYTES {
+        return Err(_limit("MQTT maxInboxBytes must be 1..16777216"));
+    }
+    if limits.handshakeTimeoutMillis < 1 || limits.handshakeTimeoutMillis > 3600000 {
+        return Err(_limit("MQTT handshake timeout must be 1..3600000 ms"));
+    }
+    if limits.operationTimeoutMillis < 1 || limits.operationTimeoutMillis > 3600000 {
+        return Err(_limit("MQTT operation timeout must be 1..3600000 ms"));
+    }
+    return Ok(clone(limits));
+}
+
+fn _validUtf8(value: &string, allowEmpty: bool): bool {
+    if !allowEmpty && value.length == 0 {
+        return false;
+    }
+    if !isWellFormed(value) {
+        return false;
+    }
+    if value.indexOf("\0", 0) >= 0 {
+        return false;
+    }
+    return match utf8(value) {
+        Ok(_) => true, Err(_) => false
+    };
+}
+fn _validTopic(value: &string, maxBytes: int): bool {
+    if !_validUtf8(value, false) {
+        return false;
+    }
+    if value.indexOf("+", 0) >= 0 || value.indexOf("#", 0) >= 0 {
+        return false;
+    }
+    return match utf8(value) {
+        Ok(bytes) => bytes.length <= maxBytes, Err(_) => false
+    };
+}
+fn _validFilter(value: &string, maxBytes: int): bool {
+    if !_validUtf8(value, false) {
+        return false;
+    }
+    const levels = value.split("/");
+    let index = 0;
+    while index < levels.length {
+        const level = &levels[index];
+        if level.indexOf("#", 0) >= 0 {
+            if level != "#" || index != levels.length - 1 {
+                return false;
+            }
+        }
+        if level.indexOf("+", 0) >= 0 && level != "+" {
+            return false;
+        }
+        index += 1;
+    }
+    return match utf8(value) {
+        Ok(bytes) => bytes.length <= maxBytes, Err(_) => false
+    };
+}
+fn _validPacketId(value: int): bool => value >= 1 && value <= 65535;
+fn _qosValue(value: MqttQos): int => match value {
+    MqttQos.AtMostOnce => 0, MqttQos.AtLeastOnce => 1
+};
+fn _connectReturnCode(value: int): MqttConnectReturnCode | null => match value {
+    0 => MqttConnectReturnCode.Accepted,
+    1 => MqttConnectReturnCode.UnacceptableProtocolVersion,
+    2 => MqttConnectReturnCode.IdentifierRejected,
+    3 => MqttConnectReturnCode.ServerUnavailable,
+    4 => MqttConnectReturnCode.BadUsernameOrPassword,
+    5 => MqttConnectReturnCode.NotAuthorized,
+    _ => null
+};
+fn _pushByte(output: &mut u8[], value: int) {
+    output.push(u8(value & 255));
+}
+fn _pushU16(output: &mut u8[], value: int) {
+    _pushByte(output, value >> 8);
+    _pushByte(output, value);
+}
+fn _pushU32(output: &mut u8[], value: int) {
+    _pushByte(output, value >> 24);
+    _pushByte(output, value >> 16);
+    _pushByte(output, value >> 8);
+    _pushByte(output, value);
+}
+fn _pushString(output: &mut u8[], value: &string, maxBytes: int) -> Result<null, MqttError> {
+    const bytes = match utf8(value) {
+        Ok(result) => result, Err(_) => {
+            return Err(_error(MqttErrorKind.InvalidUtf8, "net.mqtt.utf8", "MQTT string is not valid UTF-8"));
+        }
+    };
+    if bytes.length > maxBytes || bytes.length > 65535 {
+        return Err(_limit("MQTT string exceeds its configured byte bound"));
+    }
+    _pushU16(output, bytes.length);
+    output.pushAll(bytes);
+    return Ok(null);
+}
+fn _pushRemainingLength(output: &mut u8[], length: int) -> Result<null, MqttError> {
+    if length < 0 || length > MQTT_MAX_REMAINING_LENGTH {
+        return Err(_limit("MQTT Remaining Length exceeds the wire maximum"));
+    }
+    let value = length;
+    while true {
+        let encoded = value % 128;
+        value = value / 128;
+        if value > 0 {
+            encoded = encoded | 128;
+        }
+        _pushByte(output, encoded);
+        if value == 0 {
+            break;
+        }
+    }
+    return Ok(null);
+}
+fn _finish(packetType: int, flags: int, body: &u8[], limits: &MqttLimits): Result<u8[], MqttError> {
+    const header = 1 + _remainingLengthSize(body.length);
+    if header + body.length > limits.maxPacketBytes {
+        return Err(_limit("MQTT packet exceeds the configured packet bound"));
+    }
+    let output: u8[] = [];
+    _pushByte(output, (packetType << 4) | flags);
+    _pushRemainingLength(output, body.length)?;
+    output.pushAll(body);
+    return Ok(output);
+}
+fn _remainingLengthSize(length: int): int {
+    if length < 128 {
+        return 1;
+    }
+    if length < 16384 {
+        return 2;
+    }
+    if length < 2097152 {
+        return 3;
+    }
+    return 4;
+}
+fn _readU16(body: &u8[], offset: int) -> int => (int(body[offset]) << 8) | int(body[offset + 1]);
+fn _readU32(body: &u8[], offset: int): int =>
+    (int(body[offset]) << 24) | (int(body[offset + 1]) << 16) | (int(body[offset + 2]) << 8) | int(body[offset + 3]);
+
+export fn defaultMqttLimits(): MqttLimits => new MqttLimits {};
+export fn defaultMqttClientOptions(clientId: &string): MqttClientOptions => new MqttClientOptions {
+    clientId: clone(clientId)
+};
+
+fn _validateConnect(connect: &MqttConnect, limits: &MqttLimits): Result<null, MqttError> {
+    if connect.keepAliveSeconds < 0 || connect.keepAliveSeconds > 65535 {
+        return Err(_config("MQTT keepalive must be 0..65535 seconds"));
+    }
+    if !_validUtf8(&connect.clientId, true) {
+        return Err(_error(MqttErrorKind.InvalidUtf8, "net.mqtt.client-id", "MQTT client id is not bounded UTF-8 text"));
+    }
+    const clientBytes = match utf8(&connect.clientId) {
+        Ok(bytes) => bytes, Err(_) => {
+            return Err(_error(MqttErrorKind.InvalidUtf8, "net.mqtt.client-id", "MQTT client id is not bounded UTF-8 text"));
+        }
+    };
+    if clientBytes.length > limits.maxClientIdBytes || clientBytes.length > 65535 {
+        return Err(_limit("MQTT client id exceeds its configured byte bound"));
+    }
+    match &connect.username {
+        username: string => {
+            if !_validUtf8(username, false) {
+                return Err(_error(MqttErrorKind.InvalidUtf8, "net.mqtt.username", "MQTT user name is not bounded UTF-8 text"));
+            }
+            const bytes = match utf8(username) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_error(MqttErrorKind.InvalidUtf8, "net.mqtt.username", "MQTT user name is not bounded UTF-8 text"));
+                }
+            };
+            if bytes.length > limits.maxCredentialBytes || bytes.length > 65535 {
+                return Err(_limit("MQTT user name exceeds its configured byte bound"));
+            }
+        }, null => {}
+    }
+    match &connect.password {
+        password: string => {
+            if !_validUtf8(password, true) {
+                return Err(_error(MqttErrorKind.InvalidUtf8, "net.mqtt.password", "MQTT password is not bounded UTF-8 text"));
+            }
+            const bytes = match utf8(password) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_error(MqttErrorKind.InvalidUtf8, "net.mqtt.password", "MQTT password is not bounded UTF-8 text"));
+                }
+            };
+            if bytes.length > limits.maxCredentialBytes || bytes.length > 65535 {
+                return Err(_limit("MQTT password exceeds its configured byte bound"));
+            }
+            if connect.username == null {
+                return Err(_packet("MQTT password requires a user name"));
+            }
+        }, null => {}
+    }
+    return Ok(null);
+}
+fn _validatePublish(publish: &MqttPublish, limits: &MqttLimits): Result<null, MqttError> {
+    if !_validTopic(&publish.topic, limits.maxTopicBytes) {
+        return Err(_error(MqttErrorKind.InvalidTopic, "net.mqtt.topic", "MQTT publish topic is not a bounded UTF-8 topic name"));
+    }
+    if publish.payload.length > limits.maxPayloadBytes {
+        return Err(_limit("MQTT publish payload exceeds its configured byte bound"));
+    }
+    if publish.qos == MqttQos.AtLeastOnce && !_validPacketId(publish.packetId) {
+        return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT QoS 1 publish requires a non-zero packet identifier"));
+    }
+    if publish.qos == MqttQos.AtMostOnce && publish.packetId != 0 {
+        return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT QoS 0 publish cannot carry a packet identifier"));
+    }
+    return Ok(null);
+}
+fn _validateSubscribe(subscribe: &MqttSubscribe, limits: &MqttLimits): Result<null, MqttError> {
+    if !_validPacketId(subscribe.packetId) {
+        return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT SUBSCRIBE requires a non-zero packet identifier"));
+    }
+    if subscribe.subscriptions.length == 0 || subscribe.subscriptions.length > limits.maxSubscriptions {
+        return Err(_limit("MQTT subscription count is outside its configured bound"));
+    }
+    let index = 0;
+    while index < subscribe.subscriptions.length {
+        const subscription = &subscribe.subscriptions[index];
+        if !_validFilter(&subscription.topicFilter, limits.maxTopicBytes) {
+            return Err(_error(MqttErrorKind.InvalidTopicFilter, "net.mqtt.topic-filter", "MQTT subscription filter is not a bounded wildcard filter"));
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+/// Encode one complete MQTT packet. The returned bytes are one wire packet and
+/// never exceed `limits.maxPacketBytes`.
+export fn encodeMqttPacket(packet: &MqttPacket, limits: &MqttLimits): Result<u8[], MqttError> {
+    const checked = validateMqttLimits(limits)?;
+    let body: u8[] = [];
+    let packetType = 0;
+    let flags = 0;
+    match &packet {
+        MqttPacket.Connect(connect) => {
+            _validateConnect(connect, &checked)?;
+            packetType = 1;
+            _pushString(body, "MQTT", 4)?;
+            _pushByte(body, MQTT_PROTOCOL_LEVEL);
+            let connectFlags = 0;
+            if connect.cleanSession {
+                connectFlags = connectFlags | 2;
+            }
+            match &connect.username {
+                _: string => {
+                    connectFlags = connectFlags | 128;
+                }, null => {}
+            }
+            match &connect.password {
+                _: string => {
+                    connectFlags = connectFlags | 64;
+                }, null => {}
+            }
+            _pushByte(body, connectFlags);
+            _pushU16(body, connect.keepAliveSeconds);
+            _pushString(body, &connect.clientId, checked.maxClientIdBytes)?;
+            match &connect.username {
+                username: string => {
+                    _pushString(body, username, checked.maxCredentialBytes)?;
+                }, null => {}
+            }
+            match &connect.password {
+                password: string => {
+                    _pushString(body, password, checked.maxCredentialBytes)?;
+                }, null => {}
+            }
+        }, MqttPacket.Connack(connack) => {
+            packetType = 2;
+            let ackFlags = 0;
+            if connack.sessionPresent {
+                ackFlags = 1;
+            }
+            body.push(u8(ackFlags));
+            const code = match connack.returnCode {
+                MqttConnectReturnCode.Accepted => 0,
+                MqttConnectReturnCode.UnacceptableProtocolVersion => 1,
+                MqttConnectReturnCode.IdentifierRejected => 2,
+                MqttConnectReturnCode.ServerUnavailable => 3,
+                MqttConnectReturnCode.BadUsernameOrPassword => 4,
+                MqttConnectReturnCode.NotAuthorized => 5
+            };
+            body.push(u8(code));
+        }, MqttPacket.Publish(publish) => {
+            _validatePublish(publish, &checked)?;
+            packetType = 3;
+            if publish.dup {
+                flags = flags | 8;
+            }
+            flags = flags | (_qosValue(publish.qos) << 1);
+            if publish.retain {
+                flags = flags | 1;
+            }
+            _pushString(body, &publish.topic, checked.maxTopicBytes)?;
+            if publish.qos == MqttQos.AtLeastOnce {
+                _pushU16(body, publish.packetId);
+            }
+            body.pushAll(publish.payload);
+        }, MqttPacket.Puback(puback) => {
+            if !_validPacketId(puback.packetId) {
+                return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT PUBACK requires a non-zero packet identifier"));
+            }
+            packetType = 4;
+            _pushU16(body, puback.packetId);
+        }, MqttPacket.Subscribe(subscribe) => {
+            _validateSubscribe(subscribe, &checked)?;
+            packetType = 8;
+            flags = 2;
+            _pushU16(body, subscribe.packetId);
+            let index = 0;
+            while index < subscribe.subscriptions.length {
+                const subscription = &subscribe.subscriptions[index];
+                _pushString(body, &subscription.topicFilter, checked.maxTopicBytes)?;
+                body.push(u8(_qosValue(subscription.qos)));
+                index += 1;
+            }
+        }, MqttPacket.Suback(suback) => {
+            if !_validPacketId(suback.packetId) {
+                return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT SUBACK requires a non-zero packet identifier"));
+            }
+            if suback.returnCodes.length == 0 || suback.returnCodes.length > checked.maxSubscriptions {
+                return Err(_limit("MQTT SUBACK code count is outside its configured bound"));
+            }
+            packetType = 9;
+            _pushU16(body, suback.packetId);
+            let index = 0;
+            while index < suback.returnCodes.length {
+                const code = suback.returnCodes[index];
+                if code != 0 && code != 1 && code != 128 {
+                    return Err(_error(MqttErrorKind.InvalidQos, "net.mqtt.suback", "MQTT SUBACK contains an unsupported return code"));
+                }
+                body.push(u8(code));
+                index += 1;
+            }
+        }, MqttPacket.Pingreq => {
+            packetType = 12;
+        }, MqttPacket.Pingresp => {
+            packetType = 13;
+        }, MqttPacket.Disconnect => {
+            packetType = 14;
+        }
+    }
+    return _finish(packetType, flags, &body, &checked);
+}
+
+fn _decodeString(body: &u8[], cursor: &mut int, maxBytes: int): Result<string, MqttError> {
+    if cursor + 2 > body.length {
+        return Err(_error(MqttErrorKind.Truncated, "net.mqtt.truncated", "MQTT packet ends inside a string length"));
+    }
+    const length = _readU16(body, cursor);
+    cursor += 2;
+    if length > maxBytes {
+        return Err(_limit("MQTT string exceeds its configured byte bound"));
+    }
+    if cursor + length > body.length {
+        return Err(_error(MqttErrorKind.Truncated, "net.mqtt.truncated", "MQTT packet ends inside a string value"));
+    }
+    const value = match fromUtf8(body.slice(cursor, cursor + length)) {
+        Ok(text) => text, Err(_) => {
+            return Err(_error(MqttErrorKind.InvalidUtf8, "net.mqtt.utf8", "MQTT string is not valid UTF-8"));
+        }
+    };
+    cursor += length;
+    if value.indexOf("\0", 0) >= 0 {
+        return Err(_error(MqttErrorKind.InvalidUtf8, "net.mqtt.utf8", "MQTT string contains U+0000"));
+    }
+    return Ok(value);
+}
+fn _decodeRemainingLength(input: &u8[], start: int, maxPacketBytes: int): Result<int, MqttDecode> {
+    let value = 0;
+    let multiplier = 1;
+    let index = 0;
+    while index < 4 {
+        if start + index >= input.length {
+            return Err(MqttDecode.NeedMore);
+        }
+        const byte = int(input[start + index]);
+        value += (byte & 127) * multiplier;
+        if index == 3 && (byte & 128) != 0 {
+            return Err(MqttDecode.Invalid(_error(MqttErrorKind.InvalidLength, "net.mqtt.remaining-length", "MQTT Remaining Length uses more than four bytes")));
+        }
+        if value > MQTT_MAX_REMAINING_LENGTH || value + 1 + index + 1 > maxPacketBytes {
+            return Err(MqttDecode.Invalid(_limit("MQTT Remaining Length exceeds the configured packet bound")));
+        }
+        if (byte & 128) == 0 {
+            return Ok(value);
+        }
+        multiplier *= 128;
+        index += 1;
+    }
+    return Err(MqttDecode.Invalid(_error(MqttErrorKind.InvalidLength, "net.mqtt.remaining-length", "MQTT Remaining Length uses more than four bytes")));
+}
+
+fn _decodePacketBody(packetType: int, flags: int, body: &u8[], limits: &MqttLimits): Result<MqttPacket, MqttError> {
+    if packetType < 1 || packetType > 14 || packetType == 15 {
+        return Err(_error(MqttErrorKind.InvalidType, "net.mqtt.type", "MQTT control packet type is invalid"));
+    }
+    if packetType == 3 {
+        const requestedQos = (flags >> 1) & 3;
+        if requestedQos == 2 || requestedQos == 3 {
+            return Err(_error(MqttErrorKind.InvalidQos, "net.mqtt.qos", "MQTT PUBLISH uses an unsupported QoS value"));
+        }
+    } else if packetType == 8 || packetType == 10 {
+        if flags != 2 {
+            return Err(_error(MqttErrorKind.InvalidFlags, "net.mqtt.flags", "MQTT SUBSCRIBE flags must be 0x2"));
+        }
+    } else if packetType == 6 {
+        if flags != 2 {
+            return Err(_error(MqttErrorKind.InvalidFlags, "net.mqtt.flags", "MQTT PUBREL flags must be 0x2"));
+        }
+    } else if flags != 0 {
+        return Err(_error(MqttErrorKind.InvalidFlags, "net.mqtt.flags", "MQTT packet type requires zero flags"));
+    }
+    if packetType == 5 || packetType == 6 || packetType == 7 || packetType == 10 || packetType == 11 {
+        return Err(_error(MqttErrorKind.Unsupported, "net.mqtt.unsupported", "MQTT packet type is outside the supported subset"));
+    }
+    if packetType == 1 {
+        let cursor = 0;
+        const protocol = _decodeString(body, cursor, 4)?;
+        if protocol != "MQTT" {
+            return Err(_error(MqttErrorKind.Unsupported, "net.mqtt.protocol-name", "MQTT CONNECT protocol name is not MQTT"));
+        }
+        if cursor >= body.length {
+            return Err(_error(MqttErrorKind.Truncated, "net.mqtt.truncated", "MQTT CONNECT has no protocol level"));
+        }
+        const level = int(body[cursor]);
+        cursor += 1;
+        if level != MQTT_PROTOCOL_LEVEL {
+            return Err(_error(MqttErrorKind.Unsupported, "net.mqtt.protocol-level", "MQTT CONNECT protocol level is not 4"));
+        }
+        if cursor >= body.length {
+            return Err(_error(MqttErrorKind.Truncated, "net.mqtt.truncated", "MQTT CONNECT has no flags"));
+        }
+        const connectFlags = int(body[cursor]);
+        cursor += 1;
+        if (connectFlags & 1) != 0 {
+            return Err(_error(MqttErrorKind.InvalidFlags, "net.mqtt.connect-flags", "MQTT CONNECT reserved flag is set"));
+        }
+        if (connectFlags & 4) != 0 || (connectFlags & 8) != 0 || (connectFlags & 16) != 0 || (connectFlags & 32) != 0 {
+            return Err(_error(MqttErrorKind.Unsupported, "net.mqtt.will", "MQTT will messages are outside the supported subset"));
+        }
+        const usernameFlag = (connectFlags & 128) != 0;
+        const passwordFlag = (connectFlags & 64) != 0;
+        const cleanSession = (connectFlags & 2) != 0;
+        if passwordFlag && !usernameFlag {
+            return Err(_error(MqttErrorKind.InvalidFlags, "net.mqtt.connect-flags", "MQTT CONNECT password flag requires the user name flag"));
+        }
+        if cursor + 2 > body.length {
+            return Err(_error(MqttErrorKind.Truncated, "net.mqtt.truncated", "MQTT CONNECT has no keepalive"));
+        }
+        const keepAlive = _readU16(body, cursor);
+        cursor += 2;
+        const clientId = _decodeString(body, cursor, limits.maxClientIdBytes)?;
+        let username: string | null = null;
+        let password: string | null = null;
+        if usernameFlag {
+            username = _decodeString(body, cursor, limits.maxCredentialBytes)?;
+        }
+        if passwordFlag {
+            password = _decodeString(body, cursor, limits.maxCredentialBytes)?;
+        }
+        if cursor != body.length {
+            return Err(_packet("MQTT CONNECT has trailing bytes"));
+        }
+        const connect = new MqttConnect {
+            clientId: clientId, keepAliveSeconds: keepAlive, cleanSession: cleanSession, username: username, password: password
+        };
+        _validateConnect(&connect, limits)?;
+        return Ok(MqttPacket.Connect(connect));
+    }
+    if packetType == 2 {
+        if body.length != 2 {
+            return Err(_packet("MQTT CONNACK payload must contain two bytes"));
+        }
+        const ackFlags = int(body[0]);
+        if (ackFlags & 254) != 0 {
+            return Err(_error(MqttErrorKind.InvalidFlags, "net.mqtt.connack-flags", "MQTT CONNACK reserved flags are set"));
+        }
+        const code = match _connectReturnCode(int(body[1])) {
+            value: MqttConnectReturnCode => value, null => {
+                return Err(_error(MqttErrorKind.InvalidPacket, "net.mqtt.connack-code", "MQTT CONNACK return code is invalid"));
+            }
+        };
+        return Ok(MqttPacket.Connack(new MqttConnack {
+            sessionPresent: (ackFlags & 1) != 0, returnCode: code
+        }));
+    }
+    if packetType == 3 {
+        let cursor = 0;
+        const topic = _decodeString(body, cursor, limits.maxTopicBytes)?;
+        if !_validTopic(&topic, limits.maxTopicBytes) {
+            return Err(_error(MqttErrorKind.InvalidTopic, "net.mqtt.topic", "MQTT publish topic is not a bounded UTF-8 topic name"));
+        }
+        const qosValue = (flags >> 1) & 3;
+        let packetId = 0;
+        if qosValue == 1 {
+            if cursor + 2 > body.length {
+                return Err(_error(MqttErrorKind.Truncated, "net.mqtt.truncated", "MQTT PUBLISH ends inside its packet identifier"));
+            }
+            packetId = _readU16(body, cursor);
+            cursor += 2;
+            if packetId == 0 {
+                return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT PUBLISH packet identifier is zero"));
+            }
+        }
+        const payload = body.slice(cursor, body.length);
+        if payload.length > limits.maxPayloadBytes {
+            return Err(_limit("MQTT publish payload exceeds its configured byte bound"));
+        }
+        let qos = MqttQos.AtMostOnce;
+        if qosValue == 1 {
+            qos = MqttQos.AtLeastOnce;
+        }
+        const publish = new MqttPublish {
+            topic: topic, payload: payload, qos: qos,
+            retain: (flags & 1) != 0, dup: (flags & 8) != 0, packetId: packetId
+        };
+        return Ok(MqttPacket.Publish(publish));
+    }
+    if packetType == 4 {
+        if body.length != 2 {
+            return Err(_packet("MQTT PUBACK payload must contain one packet identifier"));
+        }
+        const packetId = _readU16(body, 0);
+        if packetId == 0 {
+            return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT PUBACK packet identifier is zero"));
+        }
+        return Ok(MqttPacket.Puback(new MqttPuback { packetId: packetId }));
+    }
+    if packetType == 8 {
+        if body.length < 4 {
+            return Err(_packet("MQTT SUBSCRIBE payload is too short"));
+        }
+        let cursor = 0;
+        const packetId = _readU16(body, cursor);
+        cursor += 2;
+        if packetId == 0 {
+            return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT SUBSCRIBE packet identifier is zero"));
+        }
+        let subscriptions: MqttSubscription[] = [];
+        while cursor < body.length {
+            if subscriptions.length >= limits.maxSubscriptions {
+                return Err(_limit("MQTT subscription count exceeds its configured bound"));
+            }
+            const topicFilter = _decodeString(body, cursor, limits.maxTopicBytes)?;
+            if cursor >= body.length {
+                return Err(_error(MqttErrorKind.Truncated, "net.mqtt.truncated", "MQTT SUBSCRIBE ends inside a requested QoS"));
+            }
+            const requested = int(body[cursor]);
+            cursor += 1;
+            if requested != 0 && requested != 1 {
+                return Err(_error(MqttErrorKind.Unsupported, "net.mqtt.qos", "MQTT SUBSCRIBE requests an unsupported QoS"));
+            }
+            if !_validFilter(&topicFilter, limits.maxTopicBytes) {
+                return Err(_error(MqttErrorKind.InvalidTopicFilter, "net.mqtt.topic-filter", "MQTT subscription filter is invalid"));
+            }
+            let requestedQos = MqttQos.AtMostOnce;
+            if requested == 1 {
+                requestedQos = MqttQos.AtLeastOnce;
+            }
+            subscriptions.push(new MqttSubscription {
+                topicFilter: topicFilter, qos: requestedQos
+            });
+        }
+        if subscriptions.length == 0 {
+            return Err(_packet("MQTT SUBSCRIBE has no topic filters"));
+        }
+        return Ok(MqttPacket.Subscribe(new MqttSubscribe {
+            packetId: packetId, subscriptions: subscriptions
+        }));
+    }
+    if packetType == 9 {
+        if body.length < 3 {
+            return Err(_packet("MQTT SUBACK payload is too short"));
+        }
+        const packetId = _readU16(body, 0);
+        if packetId == 0 {
+            return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT SUBACK packet identifier is zero"));
+        }
+        let codes: int[] = [];
+        let cursor = 2;
+        while cursor < body.length {
+            if codes.length >= limits.maxSubscriptions {
+                return Err(_limit("MQTT SUBACK code count exceeds its configured bound"));
+            }
+            const code = int(body[cursor]);
+            if code != 0 && code != 1 && code != 128 {
+                return Err(_error(MqttErrorKind.Unsupported, "net.mqtt.suback", "MQTT SUBACK contains an unsupported return code"));
+            }
+            codes.push(code);
+            cursor += 1;
+        }
+        return Ok(MqttPacket.Suback(new MqttSuback {
+            packetId: packetId, returnCodes: codes
+        }));
+    }
+    if packetType == 12 || packetType == 13 || packetType == 14 {
+        if body.length != 0 {
+            return Err(_packet("MQTT control packet must have an empty payload"));
+        }
+        if packetType == 12 {
+            return Ok(MqttPacket.Pingreq);
+        }
+        if packetType == 13 {
+            return Ok(MqttPacket.Pingresp);
+        }
+        return Ok(MqttPacket.Disconnect);
+    }
+    return Err(_error(MqttErrorKind.Unsupported, "net.mqtt.unsupported", "MQTT packet type is outside the supported subset"));
+}
+
+/// Decode one packet from the input prefix. Extra bytes after a complete packet
+/// are returned through `consumed` and may be fed to the next call.
+export fn decodeMqttPacket(input: &u8[], limits: &MqttLimits): MqttDecode {
+    const checked = match validateMqttLimits(limits) {
+        Ok(value) => value, Err(error) => {
+            return MqttDecode.Invalid(error);
+        }
+    };
+    if input.length == 0 {
+        return MqttDecode.NeedMore;
+    }
+    const first = int(input[0]);
+    const packetType = first >> 4;
+    const flags = first & 15;
+    if input.length < 2 {
+        return MqttDecode.NeedMore;
+    }
+    const remaining = match _decodeRemainingLength(input, 1, checked.maxPacketBytes) {
+        Ok(value) => value, Err(result) => {
+            return result;
+        }
+    };
+    const header = 1 + _remainingLengthSize(remaining);
+    const total = header + remaining;
+    if total > checked.maxPacketBytes {
+        return MqttDecode.Invalid(_limit("MQTT packet exceeds the configured packet bound"));
+    }
+    if input.length < total {
+        return MqttDecode.NeedMore;
+    }
+    const body = input.slice(header, total);
+    const packet = match _decodePacketBody(packetType, flags, &body, &checked) {
+        Ok(value) => value, Err(error) => {
+            return MqttDecode.Invalid(error);
+        }
+    };
+    return MqttDecode.Complete(new MqttPacketFrame { packet: packet, consumed: total });
+}
+
+// Inbox storage is private. The total byte count includes topic bytes and
+// payload bytes so neither dimension can grow without bound.
+struct _MqttInbox {
+    messages: MqttPublish[];
+    bytes: int;
+}
+export struct MqttClient {
+    private phase: MqttPhase;
+    private options: MqttClientOptions;
+    private limits: MqttLimits;
+    private nextPacketId: int;
+    private lastOutboundNanos: u64;
+    private hasOutbound: bool;
+    private pingOutstanding: bool;
+    private pingSentNanos: u64;
+    private input: u8[];
+    private inbox: _MqttInbox;
+}
+fn _inboxCost(message: &MqttPublish): int => message.topic.length + message.payload.length;
+fn _enqueueIncoming(client: &mut MqttClient, message: &MqttPublish) -> Result<null, MqttError> {
+    if client.inbox.messages.length >= client.limits.maxInboxMessages {
+        return Err(_limit("MQTT inbox message count exceeds its configured bound"));
+    }
+    const cost = _inboxCost(message);
+    if cost > client.limits.maxInboxBytes - client.inbox.bytes {
+        return Err(_limit("MQTT inbox byte count exceeds its configured bound"));
+    }
+    client.inbox.bytes += cost;
+    client.inbox.messages.push(clone(message));
+    return Ok(null);
+}
+fn _nextId(client: &mut MqttClient): Result<int, MqttError> {
+    let attempts = 0;
+    while attempts < 65535 {
+        const candidate = client.nextPacketId;
+        client.nextPacketId += 1;
+        if client.nextPacketId > 65535 {
+            client.nextPacketId = 1;
+        }
+        if candidate >= 1 && candidate <= 65535 {
+            return Ok(candidate);
+        }
+        attempts += 1;
+    }
+    return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT packet identifier space is exhausted"));
+}
+fn _send<T: MqttTransport>(transport: &mut T, packet: MqttPacket, limits: &MqttLimits): Result<null, MqttError> {
+    const bytes = encodeMqttPacket(&packet, limits)?;
+    transport.send(&bytes)?;
+    return Ok(null);
+}
+fn _readPacket<T: MqttTransport>(client: &mut MqttClient, transport: &mut T, timeoutMillis: int): Result<MqttPacket | null, MqttError> {
+    let attempts = 0;
+    while attempts < 256 {
+        attempts += 1;
+        match decodeMqttPacket(&client.input, &client.limits) {
+            MqttDecode.Complete(frame) => {
+                if frame.consumed <= 0 || frame.consumed > client.input.length {
+                    return Err(_protocol("MQTT decoder consumed an invalid byte count"));
+                }
+                const rest = client.input.slice(frame.consumed, client.input.length);
+                client.input.clear();
+                client.input.pushAll(rest);
+                return Ok(clone(&frame.packet));
+            }, MqttDecode.Invalid(error) => {
+                return Err(error);
+            }, MqttDecode.NeedMore => {}
+        }
+        if client.input.length >= client.limits.maxPacketBytes {
+            return Err(_limit("MQTT input buffer exceeds the configured packet bound"));
+        }
+        let capacity = client.limits.maxPacketBytes - client.input.length;
+        if capacity > 65536 {
+            capacity = 65536;
+        }
+        if capacity < 1 {
+            return Err(_limit("MQTT input buffer has no remaining capacity"));
+        }
+        const read = transport.receive(capacity, timeoutMillis)?;
+        match read {
+            MqttRead.Data(bytes) => {
+                if bytes.length == 0 {
+                    return Err(_closed());
+                }
+                if bytes.length > capacity {
+                    return Err(_transport("MQTT transport exceeded its read bound"));
+                }
+                if bytes.length > client.limits.maxPacketBytes - client.input.length {
+                    return Err(_limit("MQTT input buffer exceeds the configured packet bound"));
+                }
+                client.input.pushAll(bytes);
+            }, MqttRead.Timeout => {
+                return Ok(null);
+            }, MqttRead.Closed => {
+                if client.input.length == 0 {
+                    return Err(_closed());
+                }
+                return Err(_error(MqttErrorKind.Truncated, "net.mqtt.truncated", "MQTT transport closed inside a packet"));
+            }
+        }
+    }
+    return Err(_limit("MQTT packet assembly exceeded its retry bound"));
+}
+fn _markOutbound(client: &mut MqttClient, nowNanos: u64) {
+    client.lastOutboundNanos = nowNanos;
+    client.hasOutbound = true;
+}
+fn _intervalNanos(client: &MqttClient): u64 => u64(client.options.keepAliveSeconds) * u64(1000000000);
+fn _keepaliveDue(client: &MqttClient, nowNanos: u64): bool {
+    if client.options.keepAliveSeconds == 0 || !client.hasOutbound {
+        return false;
+    }
+    if nowNanos <= client.lastOutboundNanos {
+        return false;
+    }
+    return nowNanos - client.lastOutboundNanos >= _intervalNanos(client);
+}
+fn _keepaliveWaitMillis(client: &MqttClient, nowNanos: u64): int {
+    if client.options.keepAliveSeconds == 0 || !client.hasOutbound {
+        return 2147483647;
+    }
+    const interval = _intervalNanos(client);
+    if nowNanos >= client.lastOutboundNanos + interval {
+        return 0;
+    }
+    const remaining = client.lastOutboundNanos + interval - nowNanos;
+    let millis = remaining / u64(1000000);
+    if remaining % u64(1000000) != 0 {
+        millis += 1;
+    }
+    if millis > u64(2147483647) {
+        return 2147483647;
+    }
+    return int(millis);
+}
+fn _clearPing(client: &mut MqttClient) {
+    client.pingOutstanding = false;
+    client.pingSentNanos = 0;
+}
+fn _checkPingDeadline(client: &MqttClient, nowNanos: u64) -> Result<null, MqttError> {
+    if !client.pingOutstanding || client.options.keepAliveSeconds == 0 {
+        return Ok(null);
+    }
+    const interval = _intervalNanos(client);
+    const deadline = interval + interval / 2;
+    if nowNanos > client.pingSentNanos && nowNanos - client.pingSentNanos >= deadline {
+        return Err(_error(MqttErrorKind.KeepaliveTimeout, "net.mqtt.keepalive", "MQTT broker did not answer PINGREQ before the keepalive deadline"));
+    }
+    return Ok(null);
+}
+fn _requireConnected(client: &MqttClient): Result<null, MqttError> {
+    if client.phase != MqttPhase.Connected {
+        return Err(_notConnected());
+    }
+    return Ok(null);
+}
+fn _dispatchWaiting(client: &mut MqttClient, packet: &MqttPacket) -> Result<bool, MqttError> {
+    match &packet {
+        MqttPacket.Publish(message) => {
+            _enqueueIncoming(client, message)?;
+            return Ok(false);
+        }, MqttPacket.Pingresp => {
+            _clearPing(client);
+            return Ok(false);
+        }, _ => {
+            return Ok(true);
+        }
+    }
+}
+
+/// Open a transport, perform CONNECT/CONNACK and return a connected client.
+/// The caller retains the transport and passes it to every later operation.
+export fn mqttConnect<T: MqttTransport>(transport: &mut T, options: &MqttClientOptions, nowNanos: u64): Result<MqttClient, MqttError> {
+    const limits = validateMqttLimits(&options.limits)?;
+    if options.keepAliveSeconds < 0 || options.keepAliveSeconds > 65535 {
+        return Err(_config("MQTT keepalive must be 0..65535 seconds"));
+    }
+    if !_validUtf8(&options.clientId, true) {
+        return Err(_error(MqttErrorKind.InvalidUtf8, "net.mqtt.client-id", "MQTT client id is not bounded UTF-8 text"));
+    }
+    let client = new MqttClient {
+        phase: MqttPhase.New, options: clone(options), limits: clone(&limits), nextPacketId: 1,
+        lastOutboundNanos: nowNanos, hasOutbound: false, pingOutstanding: false, pingSentNanos: 0,
+        input: [], inbox: new _MqttInbox { messages: [], bytes: 0 }
+    };
+    transport.connect()?;
+    const connect = new MqttConnect {
+        clientId: clone(options.clientId), keepAliveSeconds: options.keepAliveSeconds, cleanSession: options.cleanSession,
+        username: clone(options.username), password: clone(options.password)
+    };
+    _send(transport, MqttPacket.Connect(connect), &client.limits)?;
+    _markOutbound(client, nowNanos);
+    const handshakeTimeout = client.limits.handshakeTimeoutMillis;
+    const packet = match _readPacket(client, transport, handshakeTimeout) {
+        Ok(value) => match value {
+            value: MqttPacket => value, null => {
+                return Err(_timeout());
+            }
+        }, Err(error) => {
+            transport.close();
+            return Err(error);
+        }
+    };
+    match &packet {
+        MqttPacket.Connack(connack) => {
+            if connack.returnCode != MqttConnectReturnCode.Accepted {
+                transport.close();
+                client.phase = MqttPhase.Closed;
+                return Err(match connack.returnCode {
+                    MqttConnectReturnCode.UnacceptableProtocolVersion => _error(MqttErrorKind.ConnackRejected, "net.mqtt.connack.protocol", "MQTT broker rejected the protocol version"),
+                    MqttConnectReturnCode.IdentifierRejected => _error(MqttErrorKind.ConnackRejected, "net.mqtt.connack.identifier", "MQTT broker rejected the client identifier"),
+                    MqttConnectReturnCode.ServerUnavailable => _error(MqttErrorKind.ConnackRejected, "net.mqtt.connack.unavailable", "MQTT broker is unavailable"),
+                    MqttConnectReturnCode.BadUsernameOrPassword => _error(MqttErrorKind.ConnackRejected, "net.mqtt.connack.credentials", "MQTT broker rejected the credentials"),
+                    MqttConnectReturnCode.NotAuthorized => _error(MqttErrorKind.ConnackRejected, "net.mqtt.connack.authorization", "MQTT broker rejected the connection as unauthorized"),
+                    MqttConnectReturnCode.Accepted => _error(MqttErrorKind.ConnackRejected, "net.mqtt.connack", "MQTT broker rejected the connection")
+                });
+            }
+        }, _ => {
+            transport.close();
+            client.phase = MqttPhase.Closed;
+            return Err(_error(MqttErrorKind.UnexpectedPacket, "net.mqtt.handshake", "MQTT broker did not answer CONNECT with CONNACK"));
+        }
+    }
+    client.phase = MqttPhase.Connected;
+    return Ok(client);
+}
+
+/// Publish one message. QoS 0 returns packet id 0 immediately. QoS 1 waits for
+/// the matching PUBACK, buffering inbound publications in the bounded inbox.
+export fn MqttClient.publish<T: MqttTransport>(self: &mut Self, transport: &mut T, topic: &string, payload: &u8[], qos: MqttQos, retain: bool, nowNanos: u64, timeoutMillis: int) -> Result<int, MqttError> {
+    _requireConnected(self)?;
+    if timeoutMillis < 1 || timeoutMillis > 3600000 {
+        return Err(_config("MQTT publish timeout must be 1..3600000 ms"));
+    }
+    let packetId = 0;
+    if qos == MqttQos.AtLeastOnce {
+        packetId = _nextId(self)?;
+    }
+    const publish = new MqttPublish {
+        topic: clone(topic), payload: clone(payload), qos: qos, retain: retain, dup: false, packetId: packetId
+    };
+    _send(transport, MqttPacket.Publish(publish), &self.limits)?;
+    _markOutbound(self, nowNanos);
+    if qos == MqttQos.AtMostOnce {
+        return Ok(0);
+    }
+    let attempts = 0;
+    while attempts < 256 {
+        attempts += 1;
+        const packet = match _readPacket(self, transport, timeoutMillis) {
+            Ok(value) => match value {
+                value: MqttPacket => value, null => {
+                    return Err(_timeout());
+                }
+            }, Err(error) => {
+                return Err(error);
+            }
+        };
+        match &packet {
+            MqttPacket.Puback(puback) => {
+                if puback.packetId == packetId {
+                    return Ok(packetId);
+                }
+            }, _ => {
+                _dispatchWaiting(self, &packet)?;
+            }
+        }
+    }
+    return Err(_limit("MQTT PUBACK wait exceeded its retry bound"));
+}
+
+/// Subscribe to one or more topic filters and wait for SUBACK. The returned
+/// grant codes use 0 and 1 for accepted QoS levels and 128 for rejection.
+export fn MqttClient.subscribe<T: MqttTransport>(self: &mut Self, transport: &mut T, subscriptions: &MqttSubscription[], nowNanos: u64, timeoutMillis: int) -> Result<MqttSuback, MqttError> {
+    _requireConnected(self)?;
+    if timeoutMillis < 1 || timeoutMillis > 3600000 {
+        return Err(_config("MQTT subscribe timeout must be 1..3600000 ms"));
+    }
+    const packetId = _nextId(self)?;
+    const subscribe = new MqttSubscribe {
+        packetId: packetId, subscriptions: clone(subscriptions)
+    };
+    _send(transport, MqttPacket.Subscribe(subscribe), &self.limits)?;
+    _markOutbound(self, nowNanos);
+    let attempts = 0;
+    while attempts < 256 {
+        attempts += 1;
+        const packet = match _readPacket(self, transport, timeoutMillis) {
+            Ok(value) => match value {
+                value: MqttPacket => value, null => {
+                    return Err(_timeout());
+                }
+            }, Err(error) => {
+                return Err(error);
+            }
+        };
+        match &packet {
+            MqttPacket.Suback(suback) => {
+                if suback.packetId == packetId {
+                    if suback.returnCodes.length != subscriptions.length {
+                        return Err(_protocol("MQTT SUBACK code count does not match the subscriptions"));
+                    }
+                    return Ok(clone(suback));
+                }
+            }, _ => {
+                _dispatchWaiting(self, &packet)?;
+            }
+        }
+    }
+    return Err(_limit("MQTT SUBACK wait exceeded its retry bound"));
+}
+
+/// Send PUBACK for one incoming QoS 1 message.
+export fn MqttClient.ack<T: MqttTransport>(self: &mut Self, transport: &mut T, packetId: int, nowNanos: u64) -> Result<null, MqttError> {
+    _requireConnected(self)?;
+    if !_validPacketId(packetId) {
+        return Err(_error(MqttErrorKind.InvalidPacketId, "net.mqtt.packet-id", "MQTT PUBACK requires a non-zero packet identifier"));
+    }
+    _send(transport, MqttPacket.Puback(new MqttPuback { packetId: packetId }), &self.limits)?;
+    _markOutbound(self, nowNanos);
+    return Ok(null);
+}
+
+/// Send PINGREQ when the keepalive interval has elapsed. Returns true when a
+/// ping was written. A missing PINGRESP past 1.5 intervals is a typed error.
+export fn MqttClient.serviceKeepalive<T: MqttTransport>(self: &mut Self, transport: &mut T, nowNanos: u64) -> Result<bool, MqttError> {
+    _requireConnected(self)?;
+    _checkPingDeadline(self, nowNanos)?;
+    if !_keepaliveDue(self, nowNanos) || self.pingOutstanding {
+        return Ok(false);
+    }
+    _send(transport, MqttPacket.Pingreq, &self.limits)?;
+    _markOutbound(self, nowNanos);
+    self.pingOutstanding = true;
+    self.pingSentNanos = nowNanos;
+    return Ok(true);
+}
+
+/// Poll one event. Keyboard-style waiting is bounded by `waitMillis` and by the
+/// next keepalive deadline. A queued inbound publication is returned first.
+export fn MqttClient.poll<T: MqttTransport>(self: &mut Self, transport: &mut T, nowNanos: u64, waitMillis: int) -> Result<MqttEvent, MqttError> {
+    _requireConnected(self)?;
+    if waitMillis < 0 || waitMillis > 3600000 {
+        return Err(_config("MQTT poll wait must be 0..3600000 ms"));
+    }
+    _checkPingDeadline(self, nowNanos)?;
+    const sent = self.serviceKeepalive(transport, nowNanos)?;
+    if self.inbox.messages.length > 0 {
+        const message = clone(&self.inbox.messages[0]);
+        self.inbox.messages.splice(0, 1);
+        self.inbox.bytes -= _inboxCost(&message);
+        return Ok(MqttEvent.Publish(message));
+    }
+    let timeout = waitMillis;
+    const keepaliveWait = _keepaliveWaitMillis(self, nowNanos);
+    if keepaliveWait < timeout {
+        timeout = keepaliveWait;
+    }
+    if sent {
+        timeout = 0;
+    }
+    if timeout < 1 {
+        timeout = 1;
+    }
+    const packet = match _readPacket(self, transport, timeout) {
+        Ok(value) => value, Err(error) => {
+            return Err(error);
+        }
+    };
+    match packet {
+        value: MqttPacket => {
+            match &value {
+                MqttPacket.Publish(message) => {
+                    return Ok(MqttEvent.Publish(clone(message)));
+                }, MqttPacket.Puback(puback) => {
+                    return Ok(MqttEvent.Puback(puback.packetId));
+                }, MqttPacket.Suback(suback) => {
+                    return Ok(MqttEvent.Suback(clone(suback)));
+                }, MqttPacket.Pingresp => {
+                    _clearPing(self);
+                    return Ok(MqttEvent.Pingresp);
+                }, _ => {
+                    return Err(_error(MqttErrorKind.UnexpectedPacket, "net.mqtt.event", "MQTT broker sent a packet the client cannot consume"));
+                }
+            }
+        }, null => {
+            _checkPingDeadline(self, nowNanos)?;
+            return Ok(MqttEvent.Timeout);
+        }
+    }
+}
+
+/// Send DISCONNECT. The transport remains caller-owned and open.
+export fn MqttClient.disconnect<T: MqttTransport>(self: &mut Self, transport: &mut T, nowNanos: u64) -> Result<null, MqttError> {
+    _requireConnected(self)?;
+    _send(transport, MqttPacket.Disconnect, &self.limits)?;
+    _markOutbound(self, nowNanos);
+    _clearPing(self);
+    self.phase = MqttPhase.Disconnected;
+    return Ok(null);
+}
+
+/// Close the transport and mark the client closed. Idempotent.
+export fn MqttClient.close<T: MqttTransport>(self: &mut Self, transport: &mut T) {
+    if self.phase != MqttPhase.Closed {
+        self.phase = MqttPhase.Closed;
+        self.pingOutstanding = false;
+        transport.close();
+    }
+}
+export fn MqttClient.state(self: &Self): MqttPhase => self.phase;
+export fn MqttClient.queuedCount(self: &Self): int => self.inbox.messages.length;
+export fn MqttClient.queuedBytes(self: &Self): int => self.inbox.bytes;
+export fn MqttClient.keepAliveDue(self: &Self, nowNanos: u64): bool => _keepaliveDue(self, nowNanos);
+export fn MqttClient.keepaliveWaitMillis(self: &Self, nowNanos: u64): int => _keepaliveWaitMillis(self, nowNanos);
+
+// ---------------------------------------------------------------------------
+// Blocking TCP transport.
+// ---------------------------------------------------------------------------
+@cfg((os == "macos" || os == "linux" || os == "windows") && (arch == "aarch64" || arch == "x86_64")) {
+import {
+    TcpSocket, connectTcp, closeTcp, tcpReadUntil, tcpWriteAll
+}
+from "std/net/tcp";
+
+/// Blocking TCP transport over std/net/tcp. All reads take an absolute deadline
+/// derived from the caller's bounded timeout; a timed-out read leaves buffered
+/// bytes in the client, never in the transport.
+export struct MqttTcpTransport {
+    private socket: TcpSocket;
+    private connected: bool;
+    private closedState: bool;
+}
+export fn connectMqttTcp(host: &string, port: int): Result<MqttTcpTransport, MqttError> {
+    if port < 1 || port > 65535 {
+        return Err(_config("MQTT TCP port must be 1..65535"));
+    }
+    const socket = match connectTcp(host, port) {
+        Ok(value) => value, Err(_) => {
+            return Err(_transport("MQTT TCP connection failed"));
+        }
+    };
+    return Ok(new MqttTcpTransport {
+        socket: socket, connected: true, closedState: false
+    });
+}
+export fn MqttTcpTransport.connect(self: &mut Self): Result<null, MqttError> {
+    if self.closedState {
+        return Err(_closed());
+    }
+    if !self.connected {
+        return Err(_transport("MQTT TCP transport is not connected"));
+    }
+    return Ok(null);
+}
+export fn MqttTcpTransport.send(self: &mut Self, bytes: &u8[]): Result<null, MqttError> {
+    if self.closedState {
+        return Err(_closed());
+    }
+    match tcpWriteAll(&self.socket, bytes) {
+        Ok(_) => {
+            return Ok(null);
+        }, Err(_) => {
+            return Err(_transport("MQTT TCP write failed"));
+        }
+    }
+}
+export fn MqttTcpTransport.receive(self: &mut Self, maxBytes: int, timeoutMillis: int): Result<MqttRead, MqttError> {
+    if self.closedState {
+        return Err(_closed());
+    }
+    if maxBytes < 1 || maxBytes > 65536 {
+        return Err(_limit("MQTT TCP read bound must be 1..65536 bytes"));
+    }
+    if timeoutMillis < 1 || timeoutMillis > 3600000 {
+        return Err(_config("MQTT TCP read timeout must be 1..3600000 ms"));
+    }
+    const deadline = monotonicNanos() + u64(timeoutMillis) * u64(1000000);
+    match tcpReadUntil(&self.socket, maxBytes, deadline) {
+        Ok(read) => {
+            if read.eof {
+                return Ok(MqttRead.Closed);
+            }
+            return Ok(MqttRead.Data(clone(&read.bytes)));
+        }, Err(message) => {
+            if message.indexOf("deadline", 0) >= 0 || message.indexOf("timed out", 0) >= 0 {
+                return Ok(MqttRead.Timeout);
+            }
+            return Err(_transport("MQTT TCP read failed"));
+        }
+    }
+}
+export fn MqttTcpTransport.close(self: &mut Self) {
+    if !self.closedState {
+        self.closedState = true;
+        self.connected = false;
+        let owned: TcpSocket = clone(&self.socket);
+        closeTcp(owned);
+    }
+}
+export fn MqttTcpTransport.closed(self: &Self): bool => self.closedState;
+
+}
+
+// ---------------------------------------------------------------------------
+// TLS transport over std/net/stream.
+// ---------------------------------------------------------------------------
+@cfg((os == "macos" || os == "linux" || os == "windows") && (arch == "aarch64" || arch == "x86_64")) {
+import {
+    Future, Poll
+}
+from "std/tasks";
+import {
+    IoLoop
+}
+from "std/io_loop";
+import {
+    ByteStream, OwnedByteStream
+}
+from "std/net/stream";
+import {
+    TlsClientOptions, connectByteStreamUntil
+}
+from "std/net";
+/// TLS transport over std/net/stream and OpenSSL 3. The caller supplies the
+/// TLS policy (CA file, client certificate, ALPN); the adapter verifies the
+/// peer during `connectByteStreamUntil` before any MQTT byte is written.
+export struct MqttTlsTransport {
+    private host: string;
+    private port: int;
+    private options: TlsClientOptions;
+    private connectTimeoutMillis: int;
+    private loop: IoLoop | null;
+    private owner: OwnedByteStream | null;
+    private connectedState: bool;
+    private closedState: bool;
+}
+export fn connectMqttTlsTransport(host: &string, port: int, options: &TlsClientOptions, connectTimeoutMillis: int) -> Result<MqttTlsTransport, MqttError> {
+    if port < 1 || port > 65535 {
+        return Err(_config("MQTT TLS port must be 1..65535"));
+    }
+    if host.length < 1 || host.length > 253 {
+        return Err(_config("MQTT TLS host is outside bounds"));
+    }
+    if connectTimeoutMillis < 1 || connectTimeoutMillis > 3600000 {
+        return Err(_config("MQTT TLS connect timeout must be 1..3600000 ms"));
+    }
+    return Ok(new MqttTlsTransport {
+        host: clone(host), port: port, options: clone(options), connectTimeoutMillis: connectTimeoutMillis,
+        loop: null, owner: null, connectedState: false, closedState: false
+    });
+}
+fn _mqttDrive<T>(loop: &IoLoop, future: &Future<Result<T, string>>, timeoutMillis: int): Result<T, MqttError> {
+    const polls = 8192;
+    match loop.driveFuture<Result<T, string>>(future, timeoutMillis, polls) {
+        Ok(result) => {
+            match result {
+                Poll.Ready(value) => {
+                    return match value {
+                        Ok(item) => Ok(item), Err(message) => {
+                            if message.indexOf("timed out", 0) >= 0 || message.indexOf("deadline", 0) >= 0 {
+                                return Err(_timeout());
+                            }
+                            return Err(_transport("MQTT TLS byte stream operation failed"));
+                        }
+                    };
+                }, Poll.Cancelled => {
+                    return Err(_transport("MQTT TLS byte stream operation was cancelled"));
+                }, Poll.Pending => {
+                    return Err(_timeout());
+                }
+            }
+        }, Err(_) => {
+            return Err(_transport("MQTT TLS event loop failed"));
+        }
+    };
+}
+export fn MqttTlsTransport.connect(self: &mut Self): Result<null, MqttError> {
+    if self.closedState {
+        return Err(_closed());
+    }
+    if self.connectedState {
+        return Ok(null);
+    }
+    const loop = IoLoop.make();
+    const deadline = monotonicNanos() + u64(self.connectTimeoutMillis) * u64(1000000);
+    const connecting = loop.withSocketWaits(() => connectByteStreamUntil(&self.host, self.port, clone(self.options), deadline));
+    const owner = match _mqttDrive<OwnedByteStream>(&loop, &connecting, self.connectTimeoutMillis + 1000) {
+        Ok(value) => value, Err(error) => {
+            connecting.cancel();
+            loop.close();
+            return Err(error);
+        }
+    };
+    self.loop = loop;
+    self.owner = owner;
+    self.connectedState = true;
+    return Ok(null);
+}
+fn _mqttTlsStream(self: &MqttTlsTransport): Result<ByteStream, MqttError> {
+    match &self.owner {
+        owner: OwnedByteStream => {
+            return Ok(owner.stream());
+        }, null => {
+            return Err(_closed());
+        }
+    }
+}
+export fn MqttTlsTransport.send(self: &mut Self, bytes: &u8[]): Result<null, MqttError> {
+    if self.closedState {
+        return Err(_closed());
+    }
+    if !self.connectedState {
+        return Err(_transport("MQTT TLS transport is not connected"));
+    }
+    const loop = match &self.loop {
+        value: IoLoop => clone(value), null => {
+            return Err(_closed());
+        }
+    };
+    const stream = _mqttTlsStream(self)?;
+    const deadline = monotonicNanos() + u64(3600000) * u64(1000000);
+    const writing = stream.writeAll(clone(bytes), deadline);
+    match _mqttDrive<null>(&loop, &writing, 3600000) {
+        Ok(_) => {
+            return Ok(null);
+        }, Err(error) => {
+            return Err(error);
+        }
+    }
+}
+export fn MqttTlsTransport.receive(self: &mut Self, maxBytes: int, timeoutMillis: int): Result<MqttRead, MqttError> {
+    if self.closedState {
+        return Err(_closed());
+    }
+    if !self.connectedState {
+        return Err(_transport("MQTT TLS transport is not connected"));
+    }
+    if maxBytes < 1 || maxBytes > 1048576 {
+        return Err(_limit("MQTT TLS read bound must be 1..1048576 bytes"));
+    }
+    if timeoutMillis < 1 || timeoutMillis > 3600000 {
+        return Err(_config("MQTT TLS read timeout must be 1..3600000 ms"));
+    }
+    const loop = match &self.loop {
+        value: IoLoop => clone(value), null => {
+            return Err(_closed());
+        }
+    };
+    const stream = _mqttTlsStream(self)?;
+    const deadline = monotonicNanos() + u64(timeoutMillis) * u64(1000000);
+    const reading = stream.read(maxBytes, deadline);
+    match _mqttDrive<u8[]>(&loop, &reading, timeoutMillis + 1000) {
+        Ok(bytes) => {
+            if bytes.length == 0 {
+                return Ok(MqttRead.Closed);
+            }
+            return Ok(MqttRead.Data(bytes));
+        }, Err(error) => {
+            if error.kind == MqttErrorKind.Timeout {
+                return Ok(MqttRead.Timeout);
+            }
+            return Err(error);
+        }
+    }
+}
+export fn MqttTlsTransport.close(self: &mut Self) {
+    if self.closedState {
+        return;
+    }
+    self.closedState = true;
+    self.connectedState = false;
+    match &self.owner {
+        owner: OwnedByteStream => {
+            owner.stream().close();
+        }, null => {}
+    }
+    match &self.loop {
+        loop: IoLoop => {
+            loop.drive(256);
+            loop.close();
+        }, null => {}
+    }
+    self.owner = null;
+    self.loop = null;
+}
+export fn MqttTlsTransport.closed(self: &Self): bool => self.closedState;
+}

@@ -3,7 +3,7 @@
 All notable changes to Veyra are recorded here. Veyra is experimental before
 1.0; minor versions may break source compatibility.
 
-## Unreleased
+## 0.106.0 — 2026-11-26
 
 ### Language and compiler
 

@@ -92,6 +92,15 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 - `std/app_playground`: development-only, loopback-first same-origin request
   console with token/CSRF checks, route allowlist and body/timeout/rate limits.
 
+### Coverage and compiler
+
+- Native line/branch coverage: `--coverage` on test/build/run/debug, atomic
+  per-process dumps and deterministic merged reports; uninstrumented IR is
+  unchanged and the default `veyra test` overhead is about 4%.
+- Inline dynamic `.length` and closure/coroutine element access; zero
+  `vr_arr_len`/`vr_arr_at` call sites in generated code; literal fixed arrays
+  become linker-static data (SHA-512 +35%).
+
 ### Backend operations and P0 utilities
 
 - `std/web/static`, `std/web/multipart`, `std/web/sse`, `std/mime`: static
@@ -103,6 +112,14 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
   fakes and explicit coverage counters.
 - `std/console/progress`, `std/data/dataframe`, `std/math/fft`,
   `std/media/image_transform`.
+
+### P2 ecosystem
+
+- `std/search`, `std/geo`, `std/data/avro`; `std/data/dataframe`,
+  `std/math/fft`, `std/media/image_transform`; `std/net/mqtt`, `std/net/amqp`,
+  `std/storage/azure_blob`; `std/net/ssh`, `std/net/sftp`, `std/net/ldap`;
+  `std/jobs` with SQLite/Redis backends and a scheduler; WebTransport server
+  with live Veyra/aioquic loopback.
 
 ### Data and numerics
 

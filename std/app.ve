@@ -38,8 +38,8 @@ import {
 }
 from "std/memory";
 import {
-    startsWith, endsWith, toLowerCase, fromUtf8, utf8, utf8 as encodeUtf8, split, toString,
-    TextBuilder
+    startsWith, endsWith, indexOf, toLowerCase, fromUtf8, fromUtf8Lossy,
+    utf8, utf8 as encodeUtf8, split, toString, TextBuilder
 }
 from "std/text";
 import {
@@ -65,6 +65,12 @@ import {
     NativeType
 }
 from "std/types";
+import {
+    CURL_MAX_REDIRECTS, CURL_MAX_REQUEST_HEADERS, CURL_MAX_RESPONSE_BYTES, CURL_MAX_TIMEOUT_MILLIS,
+    CURL_MAX_URL_UNITS, CurlClient, CurlError, CurlErrorKind, CurlHeader, CurlLimits, CurlMethod,
+    CurlRedirectPolicy, CurlRequest, CurlResponse
+}
+from "std/net/libcurl";
 import {
     DocsOptions, RouteFact, buildDocs
 }
@@ -3250,23 +3256,65 @@ export fn App.serve(self: &Self, listener: &TcpListener, loop: &IoLoop): Future<
     return listener.serveConnectionsKeepAliveWith(loop, null, _DEFAULT_MAX_REQUESTS, request => Ok(app.dispatch(request)));
 }
 // ---------------------------------------------------------------------------
-// In-process typed client
+// Typed client
 //
-// Boundary: this slice dispatches through App.dispatch and never opens a
-// socket. Paths are checked at runtime against the registered typed route and
-// the declared Input/Output NativeType values; compile-time path checking
-// would require a second grammar or generated module and is out of scope.
-// `baseUrl` is validated and retained for a later transport-backed client.
+// The default transport stays in process: it dispatches through App.dispatch
+// and never opens a socket. The HTTP transport sends the same schema-encoded
+// request through std/net/libcurl, then decodes the response with the same
+// generated codec. Both transports check the path and the declared Input and
+// Output NativeType values against the registered typed route first.
+//
+// Diagnostics never contain a URL, header value, authorization token or
+// provider error text. Transport failures use fixed messages from the libcurl
+// boundary; authentication-hook failures are deliberately opaque.
 // ---------------------------------------------------------------------------
 const _MAX_CLIENT_URL: int = 2048;
 const _MAX_CLIENT_BODY: int = 1048576;
+const _MAX_CLIENT_DEFAULT_HEADERS: int = 32;
+const _MAX_CLIENT_ERROR_BODY: int = 8192;
+const _MAX_CLIENT_ERROR_MESSAGE: int = 1024;
+/// Transport selected by App.clientWith/httpClient. `None` fails closed with
+/// an explicit "transport is not configured" error instead of silently
+/// dispatching in process.
+export enum ClientTransport {
+    None, InProcess, Http
+}
+/// Redirect handling for the HTTP transport. `None` returns the 3xx response
+/// as an HttpError; `Follow` permits at most ClientOptions.maxRedirects
+/// http/https hops.
+export enum ClientRedirectPolicy {
+    None, Follow
+}
+/// Supplies an Authorization header value for one HTTP request. The method and
+/// relative path are borrowed for inspection. Returning null omits the header.
+/// An Err is replaced by a fixed diagnostic; its text is never copied.
+export type ClientAuthHook = fn(&string, &string): Result<string | null, string>;
 export struct ClientOptions {
     maxBodyBytes: int = 1048576;
+    transport: ClientTransport = ClientTransport.InProcess;
+    /// Absolute http(s) base URL used by App.httpClient. App.clientWith also
+    /// accepts it in place of its baseUrl argument.
+    baseUrl: string = "";
+    connectTimeoutMillis: int = 10000;
+    timeoutMillis: int = 60000;
+    maxResponseBytes: int = 1048576;
+    defaultHeaders: HttpHeader[] = [];
+    auth: ClientAuthHook | null = null;
+    redirect: ClientRedirectPolicy = ClientRedirectPolicy.None;
+    maxRedirects: int = 5;
 }
 export struct Client {
     private _app: App;
     private _baseUrl: string;
     private _maxBodyBytes: int;
+    private _transport: ClientTransport;
+    private _connectTimeoutMillis: int;
+    private _timeoutMillis: int;
+    private _maxResponseBytes: int;
+    private _defaultHeaders: HttpHeader[];
+    private _auth: ClientAuthHook | null;
+    private _redirect: ClientRedirectPolicy;
+    private _maxRedirects: int;
 }
 fn _validUrl(text: &string): bool {
     if text.length == 0 || text.length > _MAX_CLIENT_URL {
@@ -3291,22 +3339,165 @@ fn _validUrl(text: &string): bool {
     }
     return true;
 }
-export fn App.client(self: &Self, baseUrl: &string): Result<Client, string> =>
-    self.clientWith(baseUrl, new ClientOptions {});
-export fn App.clientWith(self: &Self, baseUrl: &string, options: ClientOptions): Result<Client, string> {
-    if !_validUrl(baseUrl) {
-        return Err("client base URL must be an http(s) URL or absolute path of at most 2048 code units");
+fn _httpBaseLength(text: &string): int {
+    const lower = toLowerCase(text);
+    if startsWith(&lower, "http://") {
+        return 7;
+    }
+    if startsWith(&lower, "https://") {
+        return 8;
+    }
+    return 0;
+}
+// The HTTP transport needs an absolute origin/prefix. User information,
+// queries and fragments are rejected here so libcurl only sees a bounded
+// canonical request URL.
+fn _validHttpBaseUrl(text: &string): bool {
+    if text.length == 0 || text.length > _MAX_CLIENT_URL {
+        return false;
+    }
+    const prefix = _httpBaseLength(text);
+    if prefix == 0 {
+        return false;
+    }
+    if indexOf(text, "?", 0) >= 0 || indexOf(text, "#", 0) >= 0 {
+        return false;
+    }
+    const authority = text.slice(prefix, text.length);
+    if authority.length == 0 {
+        return false;
+    }
+    const first = match authority.codeUnitAt(0) {
+        Ok(value) => value,
+        Err(_) => {
+            return false;
+        }
+    };
+    if first == 47 {
+        return false;
+    }
+    let end = authority.length;
+    const slash = indexOf(&authority, "/", 0);
+    if slash >= 0 {
+        end = slash;
+    }
+    if end == 0 {
+        return false;
+    }
+    const hostPart = authority.slice(0, end);
+    if indexOf(&hostPart, "@", 0) >= 0 {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = match text.codeUnitAt(index) {
+            Ok(value) => value,
+            Err(_) => {
+                return false;
+            }
+        };
+        if (unit < 32 && unit != 9) || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validateClientOptions(options: &ClientOptions): Result<null, string> {
+    if options.transport == ClientTransport.None {
+        return Err("client transport is not configured");
     }
     if options.maxBodyBytes < 0 || options.maxBodyBytes > _MAX_CLIENT_BODY {
         return Err("client body limit must be between zero and 1 MiB");
     }
+    if options.connectTimeoutMillis < 1 || options.connectTimeoutMillis > CURL_MAX_TIMEOUT_MILLIS {
+        return Err("client connect timeout must be in 1..3600000 milliseconds");
+    }
+    if options.timeoutMillis < 1 || options.timeoutMillis > CURL_MAX_TIMEOUT_MILLIS {
+        return Err("client timeout must be in 1..3600000 milliseconds");
+    }
+    if options.connectTimeoutMillis > options.timeoutMillis {
+        return Err("client connect timeout must not exceed the total timeout");
+    }
+    if options.maxResponseBytes < 1 || options.maxResponseBytes > CURL_MAX_RESPONSE_BYTES {
+        return Err("client response limit must be in 1..67108864 bytes");
+    }
+    if options.maxRedirects < 0 || options.maxRedirects > CURL_MAX_REDIRECTS {
+        return Err("client redirect limit must be in 0..10");
+    }
+    if options.redirect == ClientRedirectPolicy.Follow && options.maxRedirects < 1 {
+        return Err("following redirects requires a positive redirect limit");
+    }
+    if options.defaultHeaders.length > _MAX_CLIENT_DEFAULT_HEADERS {
+        return Err("client default header count exceeds its limit");
+    }
+    let index = 0;
+    while index < options.defaultHeaders.length {
+        const header = &options.defaultHeaders[index];
+        if !_validHeaderName(&header.name) || !_validHeaderValue(&header.value) {
+            return Err("client default header is invalid");
+        }
+        if _forbiddenHeader(&header.name) {
+            return Err("client default header cannot override transport framing");
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+export fn App.client(self: &Self, baseUrl: &string): Result<Client, string> =>
+    self.clientWith(baseUrl, new ClientOptions {});
+export fn App.clientWith(self: &Self, baseUrl: &string, options: ClientOptions): Result<Client, string> {
+    if options.transport == ClientTransport.None {
+        return Err("client transport is not configured");
+    }
+    let effective = clone(baseUrl);
+    if options.transport == ClientTransport.Http && options.baseUrl.length > 0 {
+        if baseUrl.length > 0 && baseUrl != options.baseUrl {
+            return Err("client base URL is configured twice with different values");
+        }
+        effective = clone(&options.baseUrl);
+    }
+    if options.transport == ClientTransport.Http {
+        if effective.length == 0 {
+            return Err("client HTTP transport requires a base URL");
+        }
+        if !_validHttpBaseUrl(&effective) {
+            return Err("client HTTP transport supports only absolute http:// and https:// base URLs");
+        }
+    } else if !_validUrl(&effective) {
+        return Err("client base URL must be an http(s) URL or absolute path of at most 2048 code units");
+    }
+    _validateClientOptions(&options)?;
     return Ok(new Client {
         _app: clone(self),
-        _baseUrl: baseUrl,
-        _maxBodyBytes: options.maxBodyBytes
+        _baseUrl: clone(&effective),
+        _maxBodyBytes: options.maxBodyBytes,
+        _transport: options.transport,
+        _connectTimeoutMillis: options.connectTimeoutMillis,
+        _timeoutMillis: options.timeoutMillis,
+        _maxResponseBytes: options.maxResponseBytes,
+        _defaultHeaders: clone(options.defaultHeaders),
+        _auth: clone(options.auth),
+        _redirect: options.redirect,
+        _maxRedirects: options.maxRedirects
     });
 }
+// Convenience constructor for the HTTP transport. ClientOptions.baseUrl is
+// required; transport None still fails explicitly, while the default
+// InProcess marker is promoted to Http.
+export fn App.httpClient(self: &Self, options: ClientOptions): Result<Client, string> {
+    if options.transport == ClientTransport.None {
+        return Err("client transport is not configured");
+    }
+    if options.baseUrl.length == 0 {
+        return Err("client HTTP transport requires a base URL");
+    }
+    let chosen = options;
+    chosen.transport = ClientTransport.Http;
+    return self.clientWith("", chosen);
+}
 export fn Client.baseUrl(self: &Self): string => self._baseUrl;
+export fn Client.transport(self: &Self): ClientTransport => self._transport;
 fn _typeMatches(declared: &NativeType | null, actual: &NativeType): bool {
     return match &declared {
         value: NativeType => actual.sameType(&value),
@@ -3390,6 +3581,309 @@ fn _responseError(response: &HttpResponse): HttpError {
     }
     return _clientError(status, &code, &message);
 }
+fn _curlHeader(headers: &CurlHeader[], name: &string): bool {
+    const wanted = toLowerCase(name);
+    let index = 0;
+    while index < headers.length {
+        if toLowerCase(&headers[index].name) == wanted {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _curlMethod(method: &string): CurlMethod {
+    if method == "POST" {
+        return CurlMethod.Post;
+    }
+    if method == "PUT" {
+        return CurlMethod.Put;
+    }
+    if method == "PATCH" {
+        return CurlMethod.Patch;
+    }
+    if method == "DELETE" {
+        return CurlMethod.Delete;
+    }
+    return CurlMethod.Get;
+}
+fn _joinClientUrl(base: &string, path: &string): Result<string, HttpError> {
+    if path.length == 0 || path.length > _MAX_CLIENT_URL {
+        return Err(_clientError(400, "InvalidPath", "client path must contain 1..2048 code units"));
+    }
+    const first = match path.codeUnitAt(0) {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(_clientError(400, "InvalidPath", "client HTTP request path is not valid text"));
+        }
+    };
+    if first != 47 {
+        return Err(_clientError(400, "InvalidPath", "client HTTP request path must be an absolute path"));
+    }
+    let prefix = clone(base);
+    while prefix.length > 0 && endsWith(&prefix, "/") {
+        prefix = prefix.slice(0, prefix.length - 1);
+    }
+    const url = prefix + path;
+    if url.length > CURL_MAX_URL_UNITS {
+        return Err(_clientError(414, "UrlTooLong", "client request URL exceeds its configured limit"));
+    }
+    return Ok(url);
+}
+// Builds the wire headers without ever exposing an authorization value in a
+// diagnostic. A hook failure is reported as a fixed message.
+fn _clientCurlHeaders(self: &Client, method: &string, path: &string, hasBody: bool): Result<CurlHeader[], HttpError> {
+    let headers: CurlHeader[] = [];
+    let index = 0;
+    while index < self._defaultHeaders.length {
+        headers.push(new CurlHeader {
+            name: clone(&self._defaultHeaders[index].name),
+            value: clone(&self._defaultHeaders[index].value)
+        });
+        index += 1;
+    }
+    let authorized = _curlHeader(&headers, "Authorization");
+    match &self._auth {
+        hook: ClientAuthHook => {
+            const callback = clone(hook);
+            let supplied = match callback(method, path) {
+                Ok(value) => value,
+                Err(_) => {
+                    return Err(_clientError(500, "AuthHookFailed", "client authentication hook failed"));
+                }
+            };
+            match &supplied {
+                value: string => {
+                    if value.length == 0 || !_validHeaderValue(&value) {
+                        return Err(_clientError(500, "InvalidAuthHeader", "client authentication header is invalid"));
+                    }
+                    if authorized {
+                        return Err(_clientError(500, "AuthHeaderConflict", "client authentication hook conflicts with a default Authorization header"));
+                    }
+                    headers.push(new CurlHeader {
+                        name: "Authorization", value: clone(&value)
+                    });
+                }, null => {}
+            }
+        }, null => {}
+    }
+    if !_curlHeader(&headers, "Accept") {
+        headers.push(new CurlHeader {
+            name: "Accept", value: "application/json"
+        });
+    }
+    if hasBody && !_curlHeader(&headers, "Content-Type") {
+        headers.push(new CurlHeader {
+            name: "Content-Type", value: "application/json"
+        });
+    }
+    if headers.length > CURL_MAX_REQUEST_HEADERS {
+        return Err(_clientError(500, "HeaderLimit", "client request header count exceeds its limit"));
+    }
+    return Ok(headers);
+}
+fn _curlClientError(error: &CurlError): HttpError {
+    let status = 502;
+    let code = "TransportFailure";
+    match error.kind {
+        CurlErrorKind.ProviderUnavailable => {
+            status = 503;
+            code = "TransportUnavailable";
+        }, CurlErrorKind.VersionUnsupported => {
+            status = 503;
+            code = "TransportUnavailable";
+        }, CurlErrorKind.GlobalInitFailed => {
+            status = 503;
+            code = "TransportUnavailable";
+        }, CurlErrorKind.GlobalInUse => {
+            status = 503;
+            code = "TransportBusy";
+        }, CurlErrorKind.ResourceClosed => {
+            status = 500;
+            code = "ClientClosed";
+        }, CurlErrorKind.ResourceBusy => {
+            status = 500;
+            code = "ClientBusy";
+        }, CurlErrorKind.InvalidRequest => {
+            status = 500;
+            code = "InvalidClientRequest";
+        }, CurlErrorKind.InvalidUrl => {
+            status = 400;
+            code = "InvalidUrl";
+        }, CurlErrorKind.CredentialsRejected => {
+            status = 400;
+            code = "CredentialsRejected";
+        }, CurlErrorKind.InvalidMethod => {
+            status = 500;
+            code = "InvalidMethod";
+        }, CurlErrorKind.InvalidHeader => {
+            status = 500;
+            code = "InvalidHeader";
+        }, CurlErrorKind.InvalidProxy => {
+            status = 500;
+            code = "InvalidProxy";
+        }, CurlErrorKind.LimitExceeded => {
+            status = 502;
+            code = "LimitExceeded";
+        }, CurlErrorKind.Timeout => {
+            status = 504;
+            code = "Timeout";
+        }, CurlErrorKind.RedirectLimit => {
+            status = 502;
+            code = "RedirectLimit";
+        }, CurlErrorKind.TlsVerification => {
+            status = 502;
+            code = "TlsVerification";
+        }, CurlErrorKind.TlsFailure => {
+            status = 502;
+            code = "TlsFailure";
+        }, CurlErrorKind.ProxyFailure => {
+            status = 502;
+            code = "ProxyFailure";
+        }, CurlErrorKind.DnsFailure => {
+            status = 502;
+            code = "DnsFailure";
+        }, CurlErrorKind.ConnectFailure => {
+            status = 502;
+            code = "ConnectFailure";
+        }, CurlErrorKind.NetworkFailure => {
+            status = 502;
+            code = "NetworkFailure";
+        }, CurlErrorKind.ProtocolFailure => {
+            status = 502;
+            code = "ProtocolFailure";
+        }, CurlErrorKind.ResponseTooLarge => {
+            status = 502;
+            code = "ResponseTooLarge";
+        }, CurlErrorKind.HeaderTooLarge => {
+            status = 502;
+            code = "HeaderTooLarge";
+        }, CurlErrorKind.UploadTooLarge => {
+            status = 413;
+            code = "PayloadTooLarge";
+        }, CurlErrorKind.MalformedResponse => {
+            status = 502;
+            code = "MalformedResponse";
+        }, CurlErrorKind.NativeFailure => {
+            status = 502;
+            code = "TransportFailure";
+        }
+    }
+    return _clientError(status, &code, &error.message);
+}
+fn _boundedErrorText(body: &u8[]): string {
+    let count = body.length;
+    if count > _MAX_CLIENT_ERROR_BODY {
+        count = _MAX_CLIENT_ERROR_BODY;
+    }
+    if count == 0 {
+        return "";
+    }
+    const part = body.slice(0, count);
+    return fromUtf8Lossy(&part);
+}
+fn _boundedErrorDetails(body: &u8[]): Json {
+    const truncated = body.length > _MAX_CLIENT_ERROR_BODY;
+    return Json.Object([
+        new JsonEntry { key: "body", value: Json.String(_boundedErrorText(body)) },
+        new JsonEntry { key: "truncated", value: Json.Boolean(truncated) }
+    ]);
+}
+// Non-2xx responses keep the status, the structured error code/message when
+// present and a bounded body excerpt. No header value is copied into details.
+fn _httpStatusError(response: &CurlResponse): HttpError {
+    let status = response.status;
+    if status < 100 || status > 599 {
+        status = 502;
+    }
+    const text = _boundedErrorText(&response.body);
+    let code = "HttpError";
+    let message = "client request failed";
+    match parseJson(&text) {
+        Ok(value) => {
+            match value.get("error") {
+                item: Json => {
+                    match &item {
+                        Json.String(found) => {
+                            code = found;
+                        }, _ => {}
+                    };
+                }, null => {}
+            }
+            match value.get("message") {
+                item: Json => {
+                    match &item {
+                        Json.String(found) => {
+                            message = found;
+                        }, _ => {}
+                    };
+                }, null => {}
+            }
+        }, Err(_) => {}
+    }
+    if code.length > 128 {
+        code = code.slice(0, 128);
+    }
+    if message.length > _MAX_CLIENT_ERROR_MESSAGE {
+        message = message.slice(0, _MAX_CLIENT_ERROR_MESSAGE);
+    }
+    let failure = _clientError(status, &code, &message);
+    return failure.withDetails(_boundedErrorDetails(&response.body));
+}
+fn _httpOk(response: &CurlResponse): bool => response.status >= 200 && response.status < 300;
+fn _decodeHttpOutput<Output>(response: &CurlResponse): Result<Output, HttpError> {
+    let text = "null";
+    if response.body.length > 0 {
+        text = match fromUtf8(&response.body) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(_clientError(502, "InvalidResponse", "client response is not valid UTF-8"));
+            }
+        };
+    }
+    return match schemaOf<Output>().parse(&text) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(_schemaClientError(&error, 502, "client response decoding"))
+    };
+}
+fn _performClientHttp(self: &Client, method: &string, path: &string,
+    body: &u8[], hasBody: bool): Result<CurlResponse, HttpError> {
+    const url = _joinClientUrl(&self._baseUrl, path)?;
+    const headers = _clientCurlHeaders(self, method, path, hasBody)?;
+    const client = match CurlClient.make() {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(_curlClientError(&error));
+        }
+    };
+    defer {
+        let ignored = client.close();
+    }
+    let redirect = CurlRedirectPolicy.None;
+    match self._redirect {
+        ClientRedirectPolicy.Follow => {
+            redirect = CurlRedirectPolicy.Follow;
+        }, ClientRedirectPolicy.None => {}
+    }
+    const request = new CurlRequest {
+        method: _curlMethod(method),
+        url: url,
+        headers: headers,
+        body: clone(body),
+        connectTimeoutMillis: self._connectTimeoutMillis,
+        timeoutMillis: self._timeoutMillis,
+        redirect: redirect,
+        maxRedirects: self._maxRedirects,
+        limits: new CurlLimits {
+            maxResponseBytes: self._maxResponseBytes,
+            maxUploadBytes: self._maxBodyBytes
+        }
+    };
+    return match client.perform(&request) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(_curlClientError(&error))
+    };
+}
 fn _send<Input, Output>(self: &Client, method: &string, path: &string, input: &Input): Result<Output, HttpError> {
     const inputType = schemaOf<Input>().nativeType();
     const outputType = schemaOf<Output>().nativeType();
@@ -3408,6 +3902,13 @@ fn _send<Input, Output>(self: &Client, method: &string, path: &string, input: &I
     };
     if body.length > self._maxBodyBytes {
         return Err(_clientError(413, "PayloadTooLarge", "client request body exceeds its configured byte limit"));
+    }
+    if self._transport == ClientTransport.Http {
+        const response = _performClientHttp(self, method, path, &body, true)?;
+        if !_httpOk(&response) {
+            return Err(_httpStatusError(&response));
+        }
+        return _decodeHttpOutput<Output>(&response);
     }
     const request = new HttpRequest {
         method: clone(method),
@@ -3441,6 +3942,14 @@ fn _send<Input, Output>(self: &Client, method: &string, path: &string, input: &I
 fn _receive<Output>(self: &Client, method: &string, path: &string): Result<Output, HttpError> {
     const outputType = schemaOf<Output>().nativeType();
     const info = _route(self, method, path, false, null, outputType)?;
+    if self._transport == ClientTransport.Http {
+        let empty: u8[] = [];
+        const response = _performClientHttp(self, method, path, &empty, false)?;
+        if !_httpOk(&response) {
+            return Err(_httpStatusError(&response));
+        }
+        return _decodeHttpOutput<Output>(&response);
+    }
     const request = new HttpRequest {
         method: clone(method),
         target: clone(path),

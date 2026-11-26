@@ -62,4 +62,4 @@ static int32_t on_event(void *opaque,const Event *event) {
     if(model->frames>=40){fprintf(stderr,"APPKIT_BUTTON_ACTION_MISSING frames=%d active=%d request=%d activated=%d\n",model->frames,vr_ui_semantics_active(),model->action_requested,model->activated);return -1;}
     return 1;
 }
-int main(void){@autoreleasepool{Model model={0};const char *title="Veyra button probe";return vr_ui_run(on_event,&model,(const unsigned char *)title,strlen(title),320,200,next_wake)==0?0:1;}}
+int main(void){@autoreleasepool{Model model={0};const char *title="Teyra button probe";return vr_ui_run(on_event,&model,(const unsigned char *)title,strlen(title),320,200,next_wake)==0?0:1;}}

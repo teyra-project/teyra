@@ -30,9 +30,9 @@ common="-mmacosx-version-min=11.0 -isysroot $sdk -O2 -Wall -Wextra -Werror -Wno-
 # shellcheck disable=SC2086
 clang $common -fno-objc-arc -fblocks \
     -framework Metal -framework QuartzCore -framework Foundation \
-    -dynamiclib -install_name @rpath/libveyra_metal.dylib \
+    -dynamiclib -install_name @rpath/libteyra_metal.dylib \
     "$root/native/gpu/metal.m" \
-    -o "$out/libveyra_metal.dylib"
+    -o "$out/libteyra_metal.dylib"
 
 # The harness is C, not Objective-C: it proves the ABI is usable without
 # Objective-C or Metal headers.
@@ -40,10 +40,10 @@ clang $common -fno-objc-arc -fblocks \
 clang $common \
     -I"$root/native/gpu" \
     "$root/native/gpu/metal_test.c" \
-    -L"$out" -lveyra_metal -Wl,-rpath,"$out" \
+    -L"$out" -lteyra_metal -Wl,-rpath,"$out" \
     -o "$out/metal_test"
 
-printf 'shim:    %s\n' "$out/libveyra_metal.dylib"
+printf 'shim:    %s\n' "$out/libteyra_metal.dylib"
 printf 'harness: %s\n' "$out/metal_test"
 
 if [ "$run_tests" -eq 1 ]; then

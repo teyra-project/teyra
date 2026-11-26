@@ -1,5 +1,5 @@
 #!/bin/bash
-# Disk guard for the Veyra integration and hardening worktrees.
+# Disk guard for the Teyra integration and hardening worktrees.
 # Usage: tools/disk_guard.sh [minimum_free_gb] [path]
 set -euo pipefail
 

@@ -16,7 +16,7 @@ javac="$java_home/bin/javac"
 d8="$build_tools/d8"
 avd="Pixel_8_Pro_API_TiramisuPrivacySandbox"
 device="emulator-5554"
-package="dev.veyra.mob01host"
+package="dev.teyra.mob01host"
 lock="$work_root/native-slot-B.lock"
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/sec01-mailbox-api33.XXXXXX")"
@@ -77,17 +77,17 @@ set -x
 
 cd "$task_root"
 export JAVA_HOME="$java_home"
-"$compiler" run tools/generate_native_sdk.ve -o "$tmp/generate-native-sdk" -- --check .
-"$compiler" run compiler/tests/sec01_android_host_source_check.ve -o "$tmp/host-build-runner" -- \
+"$compiler" run tools/generate_native_sdk.te -o "$tmp/generate-native-sdk" -- --check .
+"$compiler" run compiler/tests/sec01_android_host_source_check.te -o "$tmp/host-build-runner" -- \
   21 build "$clang" "$tmp/native-build"
-so="$tmp/native-build/libveyra_sec01.so"
+so="$tmp/native-build/libteyra_sec01.so"
 test -s "$so"
-"$compiler" run tools/android_biometric_callback_dex.ve -o "$tmp/dex-generator" -- \
+"$compiler" run tools/android_biometric_callback_dex.te -o "$tmp/dex-generator" -- \
   "$tmp/callback-dex" "$android_jar" "$javac" "$d8"
 test -s "$tmp/callback-dex/dex/classes.dex"
 
 mkdir -p "$tmp/apk/lib/arm64-v8a" "$tmp/stage"
-cp "$so" "$tmp/apk/lib/arm64-v8a/libveyra_mob01_host.so"
+cp "$so" "$tmp/apk/lib/arm64-v8a/libteyra_mob01_host.so"
 cp "$tmp/callback-dex/dex/classes.dex" "$tmp/apk/classes.dex"
 "$build_tools/aapt" package -f -M "$task_root/native/android/AndroidManifest.xml" \
   -S "$task_root/native/android/res" -I "$sdk/platforms/android-36/android.jar" \
@@ -95,18 +95,18 @@ cp "$tmp/callback-dex/dex/classes.dex" "$tmp/apk/classes.dex"
 cp "$tmp/base.apk" "$tmp/stage/base.apk"
 (cd "$tmp/apk" && zip -q -r "$tmp/stage/base.apk" classes.dex lib)
 unzip -l "$tmp/stage/base.apk" > "$tmp/package-contents.txt"
-rg -q 'lib/arm64-v8a/libveyra_mob01_host\.so' "$tmp/package-contents.txt"
+rg -q 'lib/arm64-v8a/libteyra_mob01_host\.so' "$tmp/package-contents.txt"
 rg -q 'classes\.dex' "$tmp/package-contents.txt"
 "$build_tools/zipalign" -f 4 "$tmp/stage/base.apk" "$tmp/aligned.apk"
 keytool -genkeypair -keystore "$tmp/test-key.jks" -storepass sec01-test-only \
-  -keypass sec01-test-only -alias sec01 -dname 'CN=Veyra SEC-01 test, O=Local' \
+  -keypass sec01-test-only -alias sec01 -dname 'CN=Teyra SEC-01 test, O=Local' \
   -keyalg RSA -keysize 2048 -validity 3650 -noprompt
 "$build_tools/apksigner" sign --ks "$tmp/test-key.jks" --ks-key-alias sec01 \
   --ks-pass pass:sec01-test-only --key-pass pass:sec01-test-only \
   --out "$tmp/sec01-mailbox.apk" "$tmp/aligned.apk"
 "$build_tools/apksigner" verify --verbose "$tmp/sec01-mailbox.apk" > "$tmp/apksigner-verify.log" 2>&1
 unzip -l "$tmp/sec01-mailbox.apk" > "$tmp/signed-package-contents.txt"
-rg -q 'lib/arm64-v8a/libveyra_mob01_host\.so' "$tmp/signed-package-contents.txt"
+rg -q 'lib/arm64-v8a/libteyra_mob01_host\.so' "$tmp/signed-package-contents.txt"
 rg -q 'classes\.dex' "$tmp/signed-package-contents.txt"
 shasum -a 256 "$compiler" "$clang" "$android_jar" "$d8" "$javac" "$so" \
   "$tmp/callback-dex/dex/classes.dex" "$tmp/sec01-mailbox.apk" > "$tmp/artifact-sha256.txt"
@@ -157,19 +157,19 @@ bounded_command "$tmp/launch.log" "$adb" -s "$device" shell am start -W -n "$pac
 # Capture startup immediately: the callback lookup can fail during onCreate,
 # long before the polling loop reaches its missing-callback branch.
 "$adb" -s "$device" logcat -d -t 1000 > "$tmp/startup-logcat.txt" 2>&1 || true
-rg -n -i 'VeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|No implementation found|AndroidRuntime|biometric callback' \
+rg -n -i 'TeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|No implementation found|AndroidRuntime|biometric callback' \
   "$tmp/startup-logcat.txt" > "$tmp/startup-jni-diagnostic-log.txt" || true
 
 for expected in \
   'jniScope active sdk=33' \
   'SEC01_MAILBOX_ATTACHED API21+' \
   'SEC01 callback native methods registered on generated callback class' \
-  'SEC01_CALLBACK_JNI_OK nonterminal failure callback reached Veyra' \
+  'SEC01_CALLBACK_JNI_OK nonterminal failure callback reached Teyra' \
   'SEC01 owner delivered nonterminal callback' \
   'strong biometric capability='; do
   matched=0
   for probe in $(seq 1 30); do
-    "$adb" -s "$device" logcat -d -s VeyraMob01 > "$tmp/runtime.log" 2>&1
+    "$adb" -s "$device" logcat -d -s TeyraMob01 > "$tmp/runtime.log" 2>&1
     if rg -Fq "$expected" "$tmp/runtime.log"; then matched=1; break; fi
     sleep 1
   done
@@ -178,7 +178,7 @@ for expected in \
     # the complete device log whenever the callback gate fails so Java-side
     # lookup/verification errors are not lost to the focused app-tag polling.
     "$adb" -s "$device" logcat -d -t 1000 > "$tmp/full-logcat.txt" 2>&1 || true
-    rg -n -i 'VeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|No implementation found|AndroidRuntime|biometric callback' \
+    rg -n -i 'TeyraMob01|Exception|NoSuchMethod|VerifyError|ClassNotFound|No implementation found|AndroidRuntime|biometric callback' \
       "$tmp/full-logcat.txt" > "$tmp/final-jni-diagnostic-log.txt" || true
     cat "$tmp/startup-jni-diagnostic-log.txt" "$tmp/final-jni-diagnostic-log.txt" \
       > "$tmp/jni-diagnostic-log.txt"

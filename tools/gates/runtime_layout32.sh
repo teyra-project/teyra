@@ -15,7 +15,7 @@ for triple in $triples; do
     object="$out/$triple.o"
     if ! "$clang" --target="$triple" -std=c11 -ffreestanding -fno-builtin -c \
         "$root/runtime/native/runtime_layout_probe.c" -o "$object" 2> "$out/$triple.err"; then
-        # The checked layout remains declared in compiler/target_abi.ve; only
+        # The checked layout remains declared in compiler/target_abi.te; only
         # the local backend is missing. Never report a compiled object.
         if grep -q "No available targets" "$out/$triple.err"; then
             printf '%s\tSKIP: this clang has no backend for the target\n' "$triple" >> "$out/layout-gate.txt"
@@ -30,4 +30,4 @@ for triple in $triples; do
     printf 'sha256 %s  %s\n' "$(shasum -a 256 "$object" | cut -d' ' -f1)" "$object" >> "$out/layout-gate.txt"
     printf '%s: %s\n' "$triple" "$line"
 done
-printf 'VEYRA_RUNTIME_LAYOUT_GATE_PASS\n'
+printf 'TEYRA_RUNTIME_LAYOUT_GATE_PASS\n'

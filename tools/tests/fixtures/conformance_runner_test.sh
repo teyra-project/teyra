@@ -5,10 +5,10 @@
 set -eu
 
 root=$1
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/veyra-conformance-runner-test.XXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/teyra-conformance-runner-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
-fake=$tmp/fake-veyra
+fake=$tmp/fake-teyra
 mode_file=$tmp/mode
 counter=$tmp/counter
 maximum=$tmp/maximum
@@ -22,13 +22,13 @@ cat >"$fake" <<'FAKE'
 mode=$(cat "$FAKE_MODE_FILE")
 base=$(basename "$2")
 case $base in
-    conformance.ve) suite=json ;;
-    http1_conformance.ve) suite=http1 ;;
-    http2_conformance.ve) suite=http2 ;;
-    protobuf_conformance.ve) suite=protobuf ;;
-    sql_plan_conformance.ve) suite=sql-plan ;;
-    unicode_conformance.ve) suite=unicode ;;
-    memory_spec_fixtures.ve) suite=memory-spec ;;
+    conformance.te) suite=json ;;
+    http1_conformance.te) suite=http1 ;;
+    http2_conformance.te) suite=http2 ;;
+    protobuf_conformance.te) suite=protobuf ;;
+    sql_plan_conformance.te) suite=sql-plan ;;
+    unicode_conformance.te) suite=unicode ;;
+    memory_spec_fixtures.te) suite=memory-spec ;;
     *) echo "unknown suite script $base" >&2; exit 3 ;;
 esac
 receipt=""
@@ -103,7 +103,7 @@ run() {
     printf '0\n' >"$counter"
     printf '0\n' >"$maximum"
     FAKE_MODE_FILE=$mode_file FAKE_COUNTER=$counter FAKE_MAXIMUM=$maximum FAKE_COUNTER_LOCK=$counter_lock \
-        VEYRA=$fake /bin/sh "$root/tools/conformance_all.sh" --jobs "$jobs" --receipt-dir "$tmp/receipts-$name" \
+        TEYRA=$fake /bin/sh "$root/tools/conformance_all.sh" --jobs "$jobs" --receipt-dir "$tmp/receipts-$name" \
         >"$tmp/$name.out" 2>"$tmp/$name.err" && rc=0 || rc=$?
     printf '%s\n' "$rc"
 }
@@ -155,7 +155,7 @@ printf 'slow\n' >"$mode_file"
 printf '0\n' >"$counter"
 printf '0\n' >"$maximum"
 FAKE_MODE_FILE=$mode_file FAKE_COUNTER=$counter FAKE_MAXIMUM=$maximum FAKE_COUNTER_LOCK=$counter_lock \
-    VEYRA=$fake /bin/sh "$root/tools/conformance_all.sh" --jobs 2 --receipt-dir "$tmp/receipts-slow" \
+    TEYRA=$fake /bin/sh "$root/tools/conformance_all.sh" --jobs 2 --receipt-dir "$tmp/receipts-slow" \
     >"$tmp/slow.out" 2>"$tmp/slow.err" &
 runner=$!
 sleep 0.8
@@ -166,7 +166,7 @@ if pgrep -f "$fake" >/dev/null 2>&1; then
     fail "signal cleanup left child processes" slow
 fi
 
-if VEYRA=$fake /bin/sh "$root/tools/conformance_all.sh" --jobs nope >"$tmp/badjobs.out" 2>"$tmp/badjobs.err"; then
+if TEYRA=$fake /bin/sh "$root/tools/conformance_all.sh" --jobs nope >"$tmp/badjobs.out" 2>"$tmp/badjobs.err"; then
     fail "invalid --jobs did not fail"
 fi
 if ! grep -q -- '--jobs needs a positive integer' "$tmp/badjobs.err"; then

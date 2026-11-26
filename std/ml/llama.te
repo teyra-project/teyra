@@ -1,0 +1,1618 @@
+// Bounded llama.cpp provider loader, model/context lifecycle and token
+// generation for std/ml.
+//
+// The provider is resolved at runtime from a fixed platform candidate list and
+// every entry point fails closed when it is absent. No llama.cpp header, struct
+// or raw pointer appears in the public surface: models, contexts, generations
+// and cancellation tokens are opaque Teyra values with explicit close.
+//
+// ABI contract: the llama.cpp C API of the 1.0.x series (validated against
+// 1.0.0, build 12359). The wrapper mirrors `llama_model_params`,
+// `llama_context_params`, `llama_sampler_chain_params` and `llama_batch`
+// field-for-field; llama.cpp is part of the trusted computing base together
+// with the platform C runtime and dynamic loader. A different major/minor
+// version fails with `llama.provider.version` rather than guessing an ABI.
+//
+// Model files are opened by this module and handed to llama.cpp as an already
+// open stream, so provider diagnostics never receive the caller's model path.
+// Returned errors never contain a model path, prompt text or generated text.
+//
+// Inference is caller-driven: `nextToken` samples exactly one token and
+// decodes it, and `generate` is a bounded loop over `nextToken`. There is no
+// hidden Teyra thread or callback. llama.cpp may use its own compute thread
+// pool according to the requested thread count; that pool is native vendor
+// state, not a Teyra task. Explicit close is required: there is no native
+// finalizer. A model refuses to close while a context is live, and a context
+// refuses to close while a generation is live. Handles are owner-serialized;
+// concurrent inference on one context is not supported. The process-wide
+// llama.cpp backend is initialized once and is not shut down by this module.
+// Embeddings, GPU offload, adapters, grammar sampling, sessions and model
+// splitting are not part of this slice.
+import {
+    Pointer, fromAddress, nullPointer, utf8, utf16, readUtf8, readBytes, bytes as packedBytes, free as freePacked
+}
+from "std/ffi";
+import {
+    allocate, release, offset, loadI32, storeI32
+}
+from "std/raw";
+import {
+    clone, share, read, write
+}
+from "std/memory";
+import {
+    fromUtf8, utf8 as encodeUtf8
+}
+from "std/text";
+/// Maximum model/provider path length in UTF-16 units.
+export const LLAMA_MAX_PATH_UNITS: int = 4096;
+/// Maximum model/provider path length in UTF-8 bytes.
+export const LLAMA_MAX_PATH_BYTES: int = 16384;
+/// Maximum accepted tokenizer input text in UTF-8 bytes.
+export const LLAMA_MAX_TEXT_BYTES: int = 1048576;
+/// Maximum token count accepted by one tokenizer or prompt operation.
+export const LLAMA_MAX_PROMPT_TOKENS: int = 131072;
+/// Maximum context size accepted by `LlamaContextOptions`.
+export const LLAMA_MAX_CONTEXT: int = 1048576;
+/// Maximum logical batch size accepted by `LlamaContextOptions`.
+export const LLAMA_MAX_BATCH: int = 65536;
+/// Maximum compute thread count accepted by `LlamaContextOptions`.
+export const LLAMA_MAX_THREADS: int = 256;
+/// Maximum greedy/sampled output token count in one generation.
+export const LLAMA_MAX_GENERATED_TOKENS: int = 65536;
+/// Maximum generated or detokenized byte count.
+export const LLAMA_MAX_OUTPUT_BYTES: int = 4194304;
+/// Maximum caller-supplied stop token count.
+export const LLAMA_MAX_STOP_TOKENS: int = 64;
+/// Maximum caller-supplied stop string count.
+export const LLAMA_MAX_STOP_STRINGS: int = 16;
+/// Maximum stop string length in UTF-16 units.
+export const LLAMA_MAX_STOP_STRING_UNITS: int = 256;
+const _MAX_PATH_UNITS: int = LLAMA_MAX_PATH_UNITS;
+const _MAX_PATH_BYTES: int = LLAMA_MAX_PATH_BYTES;
+const _MAX_TEXT_BYTES: int = LLAMA_MAX_TEXT_BYTES;
+const _MAX_PROMPT_TOKENS: int = LLAMA_MAX_PROMPT_TOKENS;
+const _MAX_CONTEXT: int = LLAMA_MAX_CONTEXT;
+const _MAX_BATCH: int = LLAMA_MAX_BATCH;
+const _MAX_THREADS: int = LLAMA_MAX_THREADS;
+const _MAX_GENERATED_TOKENS: int = LLAMA_MAX_GENERATED_TOKENS;
+const _MAX_OUTPUT_BYTES: int = LLAMA_MAX_OUTPUT_BYTES;
+const _MAX_STOP_TOKENS: int = LLAMA_MAX_STOP_TOKENS;
+const _MAX_STOP_STRINGS: int = LLAMA_MAX_STOP_STRINGS;
+const _MAX_STOP_STRING_UNITS: int = LLAMA_MAX_STOP_STRING_UNITS;
+const _MAX_TOKEN_PIECE_BYTES: int = 4096;
+const _MIN_CONTEXT: int = 32;
+const _DEFAULT_BATCH: int = 2048;
+const _MAX_UBATCH: int = 512;
+const _MAX_TOP_K: int = 1024;
+const _MAX_MIN_KEEP: int = 1024;
+const _MAX_TEMPERATURE: float = 100.0;
+const _I32_MIN: int = - 2147483647 - 1;
+const _DEFAULT_SEED: u32 = u32(0);
+export enum LlamaErrorKind {
+    ProviderUnavailable, VersionUnsupported, InvalidArgument, LimitExceeded, ResourceClosed, ResourceBusy, InvalidState, ModelLoadFailed, ContextCreateFailed, TokenizeFailed, DetokenizeFailed, DecodeFailed, SampleFailed, UnsupportedModel, NativeFailure
+}
+export struct LlamaError {
+    kind: LlamaErrorKind;
+    rule: string;
+    message: string;
+}
+// The llama.cpp release string. Reading it does not initialize a backend.
+export struct LlamaProviderInfo {
+    version: string;
+}
+// Build capabilities reported after the process-wide llama.cpp backend is
+// initialized. Initialization loads the platform ggml backends and is not
+// performed by provider probing.
+export struct LlamaBackendInfo {
+    mmap: bool;
+    mlock: bool;
+    gpuOffload: bool;
+    rpc: bool;
+}
+export struct LlamaModelInfo {
+    parameters: u64;
+    contextSize: int;
+    vocabularySize: int;
+    embeddingSize: int;
+    layerCount: int;
+    hasEncoder: bool;
+    hasDecoder: bool;
+}
+// contextSize 0 selects the model's trained context size; that trained size is
+// also the ceiling in this slice. batchSize 0 selects min(context size, 2048).
+// threadsBatch 0 selects threads. The context, batch and thread counts are
+// still bounded before a native call.
+export struct LlamaContextOptions {
+    contextSize: int = 0;
+    batchSize: int = 0;
+    threads: int = 4;
+    threadsBatch: int = 0;
+}
+export struct LlamaContextInfo {
+    contextSize: int;
+    batchSize: int;
+    threads: int;
+}
+export struct LlamaTokenizeOptions {
+    addSpecial: bool = true;
+    parseSpecial: bool = false;
+    maxTokens: int = LLAMA_MAX_PROMPT_TOKENS;
+}
+export struct LlamaDetokenizeOptions {
+    removeSpecial: bool = false;
+    unparseSpecial: bool = false;
+    maxBytes: int = LLAMA_MAX_OUTPUT_BYTES;
+}
+// A full sampler chain. greedy selects argmax and ignores the other fields
+// after validating them. Otherwise topK (0 disables), topP (1.0 disables) and
+// temperature (1.0 leaves logits unchanged) are applied in that order before
+// a deterministic distribution sampler seeded with `seed`.
+export struct LlamaSamplerConfig {
+    greedy: bool = true;
+    topK: int = 40;
+    topP: float = 0.95;
+    minKeep: int = 1;
+    temperature: float = 0.8;
+    seed: u32 = _DEFAULT_SEED;
+}
+export struct LlamaGenerateOptions {
+    maxTokens: int = 128;
+    sampler: LlamaSamplerConfig = new LlamaSamplerConfig {};
+    stopTokens: int[] = [];
+    stopStrings: string[] = [];
+    maxOutputBytes: int = LLAMA_MAX_OUTPUT_BYTES;
+}
+export enum LlamaStopReason {
+    None, EndOfGeneration, StopToken, StopString, MaxTokens, Cancelled
+}
+// One caller-driven step. `token` is the sampled token even when it is an
+// end-of-generation or stop token; `generated` is the number of tokens already
+// accepted into the output (stop tokens are not counted). A cancelled step
+// reports token LLAMA_TOKEN_NULL (-1) and adds no token to the output.
+export struct LlamaTokenStep {
+    token: int;
+    generated: int;
+    finished: bool;
+    reason: LlamaStopReason;
+}
+// `text` is the detokenized accepted tokens. A stop string that completed the
+// last accepted token is included because detection happens after that token is
+// emitted; `reason` identifies the stop condition.
+export struct LlamaGenerateResult {
+    tokens: int[];
+    text: string;
+    reason: LlamaStopReason;
+}
+fn _error(kind: LlamaErrorKind, rule: &string, message: &string): LlamaError => new LlamaError {
+    kind: kind, rule: rule, message: message
+};
+fn _invalid(rule: &string, message: &string): LlamaError => _error(LlamaErrorKind.InvalidArgument, rule, message);
+fn _limit(rule: &string, message: &string): LlamaError => _error(LlamaErrorKind.LimitExceeded, rule, message);
+fn _closed(rule: &string): LlamaError => _error(LlamaErrorKind.ResourceClosed, rule, "llama resource is closed");
+fn _busy(rule: &string): LlamaError => _error(LlamaErrorKind.ResourceBusy, rule, "llama resource still owns dependent native handles");
+fn _state(rule: &string, message: &string): LlamaError => _error(LlamaErrorKind.InvalidState, rule, message);
+fn _providerUnavailable(): LlamaError => _error(LlamaErrorKind.ProviderUnavailable, "llama.provider.unavailable", "llama.cpp provider is unavailable on this target");
+fn _versionUnsupported(): LlamaError => _error(LlamaErrorKind.VersionUnsupported, "llama.provider.version", "llama.cpp provider version is outside the supported 1.0.x ABI");
+fn _native(rule: &string, message: &string): LlamaError => _error(LlamaErrorKind.NativeFailure, rule, message);
+fn _pathError(rule: &string): LlamaError => _invalid(rule, "llama path is empty, oversized or not valid UTF-8");
+fn _samplerError(): LlamaError => _invalid("llama.sampler", "llama sampler configuration is outside the supported range");
+fn _validSampler(config: &LlamaSamplerConfig): bool {
+    if config.topK < 0 || config.topK > _MAX_TOP_K {
+        return false;
+    }
+    if config.minKeep < 1 || config.minKeep > _MAX_MIN_KEEP {
+        return false;
+    }
+    if !(config.topP >= 0.0) || !(config.topP <= 1.0) {
+        return false;
+    }
+    if !(config.temperature >= 0.0) || !(config.temperature <= _MAX_TEMPERATURE) {
+        return false;
+    }
+    return true;
+}
+fn _validContext(options: &LlamaContextOptions): bool {
+    if options.contextSize != 0 && (options.contextSize < _MIN_CONTEXT || options.contextSize > _MAX_CONTEXT) {
+        return false;
+    }
+    if options.batchSize < 0 || options.batchSize > _MAX_BATCH {
+        return false;
+    }
+    if options.threads < 1 || options.threads > _MAX_THREADS {
+        return false;
+    }
+    if options.threadsBatch < 0 || options.threadsBatch > _MAX_THREADS {
+        return false;
+    }
+    return true;
+}
+fn _validTokenize(options: &LlamaTokenizeOptions): bool => options.maxTokens >= 1 && options.maxTokens <= _MAX_PROMPT_TOKENS;
+fn _validDetokenize(options: &LlamaDetokenizeOptions): bool => options.maxBytes >= 1 && options.maxBytes <= _MAX_OUTPUT_BYTES;
+fn _validGenerate(options: &LlamaGenerateOptions): bool {
+    if options.maxTokens < 1 || options.maxTokens > _MAX_GENERATED_TOKENS {
+        return false;
+    }
+    if options.maxOutputBytes < 1 || options.maxOutputBytes > _MAX_OUTPUT_BYTES {
+        return false;
+    }
+    if options.stopTokens.length > _MAX_STOP_TOKENS {
+        return false;
+    }
+    if options.stopStrings.length > _MAX_STOP_STRINGS {
+        return false;
+    }
+    return _validSampler(&options.sampler);
+}
+export fn defaultContextOptions(): LlamaContextOptions => new LlamaContextOptions {};
+export fn defaultTokenizeOptions(): LlamaTokenizeOptions => new LlamaTokenizeOptions {};
+export fn defaultDetokenizeOptions(): LlamaDetokenizeOptions => new LlamaDetokenizeOptions {};
+export fn defaultSamplerConfig(): LlamaSamplerConfig => new LlamaSamplerConfig {};
+export fn defaultGenerateOptions(): LlamaGenerateOptions => new LlamaGenerateOptions {};
+// Pure preflight for sampler bounds; shared by generate and tests.
+export fn validateSamplerConfig(config: &LlamaSamplerConfig): Result<bool, LlamaError> {
+    if !_validSampler(config) {
+        return Err(_samplerError());
+    }
+    return Ok(true);
+}
+export fn validateContextOptions(options: &LlamaContextOptions): Result<bool, LlamaError> {
+    if !_validContext(options) {
+        return Err(_limit("llama.context.options", "llama context options are outside the supported range"));
+    }
+    return Ok(true);
+}
+export fn validateGenerateOptions(options: &LlamaGenerateOptions): Result<bool, LlamaError> {
+    if !_validGenerate(options) {
+        return Err(_limit("llama.generate.options", "llama generation options are outside the supported range"));
+    }
+    return Ok(true);
+}
+struct _ModelParams {
+    devices: Pointer;
+    tensorBuftOverrides: Pointer;
+    nGpuLayers: int;
+    splitMode: int;
+    loadMode: int;
+    lazyMode: int;
+    mainGpu: int;
+    tensorSplit: Pointer;
+    progressCallback: Pointer;
+    progressCallbackUserData: Pointer;
+    kvOverrides: Pointer;
+    vocabOnly: bool;
+    checkTensors: bool;
+    useExtraBufts: bool;
+    noHost: bool;
+    noAlloc: bool;
+    loadMtp: bool;
+}
+struct _ContextParams {
+    nCtx: u32;
+    nBatch: u32;
+    nUbatch: u32;
+    nSeqMax: u32;
+    nRsSeq: u32;
+    nOutputsMax: u32;
+    nOutputsMaxPerSeq: u32;
+    nThreads: int;
+    nThreadsBatch: int;
+    ctxType: int;
+    ropeScalingType: int;
+    poolingType: int;
+    attentionType: int;
+    flashAttnType: int;
+    ropeFreqBase: f32;
+    ropeFreqScale: f32;
+    yarnExtFactor: f32;
+    yarnAttnFactor: f32;
+    yarnBetaFast: f32;
+    yarnBetaSlow: f32;
+    yarnOrigCtx: u32;
+    cbEval: Pointer;
+    cbEvalUserData: Pointer;
+    typeK: int;
+    typeV: int;
+    moeCacheSize: u64;
+    moeCacheCpuShare: f32;
+    abortCallback: Pointer;
+    abortCallbackData: Pointer;
+    embeddings: bool;
+    offloadKqv: bool;
+    noPerf: bool;
+    opOffload: bool;
+    swaFull: bool;
+    kvUnified: bool;
+    samplers: Pointer;
+    nSamplers: u64;
+    ctxOther: Pointer;
+}
+struct _SamplerChainParams {
+    noPerf: bool;
+}
+struct _Batch {
+    nTokens: int;
+    token: Pointer;
+    embd: Pointer;
+    pos: Pointer;
+    nSeqId: Pointer;
+    seqId: Pointer;
+    logits: Pointer;
+}
+struct _StopNeedle {
+    bytes: u8[];
+}
+struct _ModelState {
+    handle: u64;
+    vocab: u64;
+    closed: bool;
+    activeContexts: int;
+    info: LlamaModelInfo;
+}
+export struct LlamaModel {
+    private _state: Shared<_ModelState>;
+}
+struct _ContextState {
+    handle: u64;
+    model: LlamaModel;
+    closed: bool;
+    activeGenerations: int;
+    contextSize: int;
+    batchSize: int;
+    threads: int;
+    vocab: u64;
+    vocabularySize: int;
+    hasEncoder: bool;
+    hasDecoder: bool;
+}
+export struct LlamaContext {
+    private _state: Shared<_ContextState>;
+}
+struct _GenerationState {
+    contextHandle: u64;
+    context: LlamaContext;
+    vocab: u64;
+    sampler: u64;
+    closed: bool;
+    done: bool;
+    reason: LlamaStopReason;
+    promptTokens: int;
+    maxTokens: int;
+    maxOutputBytes: int;
+    generated: int[];
+    generatedBytes: u8[];
+    stopTokens: int[];
+    stopNeedles: _StopNeedle[];
+}
+export struct LlamaGeneration {
+    private _state: Shared<_GenerationState>;
+}
+struct _ContextClose {
+    handle: u64;
+    model: LlamaModel;
+}
+struct _GenerationClose {
+    sampler: u64;
+    context: LlamaContext;
+}
+struct _CancellationState {
+    cancelled: bool;
+}
+export struct LlamaCancellation {
+    private _state: Shared<_CancellationState>;
+}
+import native fn _callVersion(function: Pointer): Pointer from "pointer";
+import native fn _callBackendInit(function: Pointer): void from "pointer";
+import native fn _callModelDefaultParams(function: Pointer): _ModelParams from "pointer";
+import native fn _callModelLoadFromFilePtr(function: Pointer, file: Pointer, params: _ModelParams): Pointer from "pointer";
+import native fn _callModelFree(function: Pointer, model: Pointer): void from "pointer";
+import native fn _callModelNParams(function: Pointer, model: Pointer): u64 from "pointer";
+import native fn _callModelNCtxTrain(function: Pointer, model: Pointer): int from "pointer";
+import native fn _callModelNEmbd(function: Pointer, model: Pointer): int from "pointer";
+import native fn _callModelNLayer(function: Pointer, model: Pointer): int from "pointer";
+import native fn _callModelHasEncoder(function: Pointer, model: Pointer): bool from "pointer";
+import native fn _callModelHasDecoder(function: Pointer, model: Pointer): bool from "pointer";
+import native fn _callModelGetVocab(function: Pointer, model: Pointer): Pointer from "pointer";
+import native fn _callVocabNTokens(function: Pointer, vocab: Pointer): int from "pointer";
+import native fn _callVocabIsEog(function: Pointer, vocab: Pointer, token: int): bool from "pointer";
+import native fn _callContextDefaultParams(function: Pointer): _ContextParams from "pointer";
+import native fn _callInitFromModel(function: Pointer, model: Pointer, params: _ContextParams): Pointer from "pointer";
+import native fn _callFree(function: Pointer, context: Pointer): void from "pointer";
+import native fn _callNCtx(function: Pointer, context: Pointer): u32 from "pointer";
+import native fn _callNBatch(function: Pointer, context: Pointer): u32 from "pointer";
+import native fn _callGetMemory(function: Pointer, context: Pointer): Pointer from "pointer";
+import native fn _callMemoryClear(function: Pointer, memory: Pointer, data: bool): void from "pointer";
+import native fn _callTokenize(function: Pointer, vocab: Pointer, text: Pointer, textLength: int, tokens: Pointer, maxTokens: int, addSpecial: bool, parseSpecial: bool): int from "pointer";
+import native fn _callDetokenize(function: Pointer, vocab: Pointer, tokens: Pointer, tokenCount: int, text: Pointer, maxBytes: int, removeSpecial: bool, unparseSpecial: bool): int from "pointer";
+import native fn _callTokenToPiece(function: Pointer, vocab: Pointer, token: int, buffer: Pointer, length: int, lstrip: int, special: bool): int from "pointer";
+import native fn _callBatchGetOne(function: Pointer, tokens: Pointer, tokenCount: int): _Batch from "pointer";
+import native fn _callDecode(function: Pointer, context: Pointer, batch: _Batch): int from "pointer";
+import native fn _callSamplerChainDefaultParams(function: Pointer): _SamplerChainParams from "pointer";
+import native fn _callSamplerChainInit(function: Pointer, params: _SamplerChainParams): Pointer from "pointer";
+import native fn _callSamplerChainAdd(function: Pointer, chain: Pointer, sampler: Pointer): void from "pointer";
+import native fn _callSamplerInitGreedy(function: Pointer): Pointer from "pointer";
+import native fn _callSamplerInitTopK(function: Pointer, k: int): Pointer from "pointer";
+import native fn _callSamplerInitTopP(function: Pointer, p: f32, minKeep: u64): Pointer from "pointer";
+import native fn _callSamplerInitTemp(function: Pointer, temperature: f32): Pointer from "pointer";
+import native fn _callSamplerInitDist(function: Pointer, seed: u32): Pointer from "pointer";
+import native fn _callSamplerSample(function: Pointer, sampler: Pointer, context: Pointer, index: int): int from "pointer";
+import native fn _callSamplerAccept(function: Pointer, sampler: Pointer, token: int): void from "pointer";
+import native fn _callSamplerFree(function: Pointer, sampler: Pointer): void from "pointer";
+import native fn _callSupportsMmap(function: Pointer): bool from "pointer";
+import native fn _callSupportsMlock(function: Pointer): bool from "pointer";
+import native fn _callSupportsGpuOffload(function: Pointer): bool from "pointer";
+import native fn _callSupportsRpc(function: Pointer): bool from "pointer";
+import native fn _callFopen(path: Pointer, mode: Pointer): Pointer from "c" as "fopen";
+import native fn _callFclose(file: Pointer): int from "c" as "fclose";
+struct _Symbols {
+    version: u64;
+    backendInit: u64;
+    modelDefaultParams: u64;
+    modelLoadFromFilePtr: u64;
+    modelFree: u64;
+    modelNParams: u64;
+    modelNCtxTrain: u64;
+    modelNEmbd: u64;
+    modelNLayer: u64;
+    modelHasEncoder: u64;
+    modelHasDecoder: u64;
+    modelGetVocab: u64;
+    vocabNTokens: u64;
+    vocabIsEog: u64;
+    contextDefaultParams: u64;
+    initFromModel: u64;
+    free: u64;
+    nCtx: u64;
+    nBatch: u64;
+    getMemory: u64;
+    memoryClear: u64;
+    tokenize: u64;
+    detokenize: u64;
+    tokenToPiece: u64;
+    batchGetOne: u64;
+    decode: u64;
+    samplerChainDefaultParams: u64;
+    samplerChainInit: u64;
+    samplerChainAdd: u64;
+    samplerInitGreedy: u64;
+    samplerInitTopK: u64;
+    samplerInitTopP: u64;
+    samplerInitTemp: u64;
+    samplerInitDist: u64;
+    samplerSample: u64;
+    samplerAccept: u64;
+    samplerFree: u64;
+    supportsMmap: u64;
+    supportsMlock: u64;
+    supportsGpuOffload: u64;
+    supportsRpc: u64;
+}
+fn _emptySymbols(): _Symbols => new _Symbols {
+    version: u64(0), backendInit: u64(0), modelDefaultParams: u64(0), modelLoadFromFilePtr: u64(0), modelFree: u64(0), modelNParams: u64(0), modelNCtxTrain: u64(0), modelNEmbd: u64(0), modelNLayer: u64(0), modelHasEncoder: u64(0), modelHasDecoder: u64(0), modelGetVocab: u64(0), vocabNTokens: u64(0), vocabIsEog: u64(0), contextDefaultParams: u64(0), initFromModel: u64(0), free: u64(0), nCtx: u64(0), nBatch: u64(0), getMemory: u64(0), memoryClear: u64(0), tokenize: u64(0), detokenize: u64(0), tokenToPiece: u64(0), batchGetOne: u64(0), decode: u64(0), samplerChainDefaultParams: u64(0), samplerChainInit: u64(0), samplerChainAdd: u64(0), samplerInitGreedy: u64(0), samplerInitTopK: u64(0), samplerInitTopP: u64(0), samplerInitTemp: u64(0), samplerInitDist: u64(0), samplerSample: u64(0), samplerAccept: u64(0), samplerFree: u64(0), supportsMmap: u64(0), supportsMlock: u64(0), supportsGpuOffload: u64(0), supportsRpc: u64(0)
+};
+const _provider: Shared<u64> = share(u64(0));
+const _symbolCache: Shared<_Symbols> = share(_emptySymbols());
+const _backendReady: Shared<bool> = share(false);
+fn _pathBytes(path: &string): Result<u8[], LlamaError> {
+    if path.length < 1 {
+        return Err(_pathError("llama.path.empty"));
+    }
+    if path.length > _MAX_PATH_UNITS {
+        return Err(_limit("llama.path.units", "llama path exceeds the supported unit count"));
+    }
+    const bytes = match encodeUtf8(path) {
+        Ok(value) => value, Err(_) => {
+            return Err(_pathError("llama.path.encoding"));
+        }
+    };
+    if bytes.length < 1 || bytes.length > _MAX_PATH_BYTES {
+        return Err(_limit("llama.path.bytes", "llama path exceeds the supported byte count"));
+    }
+    let index = 0;
+    while index < bytes.length {
+        if bytes[index] == u8(0) {
+            return Err(_pathError("llama.path.encoding"));
+        }
+        index += 1;
+    }
+    return Ok(bytes);
+}
+@cfg(os != "ios" && os != "android" && os != "wasi") {
+    @cfg(os == "windows") {
+        import native fn _loadLibrary(path: Pointer): Pointer from "kernel32.dll" as "LoadLibraryW";
+        import native fn _freeLibrary(handle: Pointer): int from "kernel32.dll" as "FreeLibrary";
+        import native fn _getProcAddress(handle: Pointer, name: Pointer): Pointer from "kernel32.dll" as "GetProcAddress";
+        import native fn _wfopen(path: Pointer, mode: Pointer): Pointer from "c" as "_wfopen";
+    } else {
+        import native fn _dlopen(path: Pointer, flags: int): Pointer from "c" as "dlopen";
+        import native fn _dlclose(handle: Pointer): int from "c" as "dlclose";
+        import native fn _dlsym(handle: Pointer, name: Pointer): Pointer from "c" as "dlsym";
+    }
+    @cfg(os == "macos") {
+        fn _dlopenFlags(): int => 6;
+        fn _candidates(): string[] => ["/opt/homebrew/lib/libllama.dylib", "/opt/homebrew/opt/llama.cpp/lib/libllama.dylib", "/usr/local/lib/libllama.dylib", "/usr/local/opt/llama.cpp/lib/libllama.dylib"];
+    }
+    @cfg(os == "linux") {
+        fn _dlopenFlags(): int => 2;
+        fn _candidates(): string[] => ["libllama.so.1", "libllama.so", "/usr/lib/x86_64-linux-gnu/libllama.so.1", "/usr/lib/aarch64-linux-gnu/libllama.so.1", "/usr/local/lib/libllama.so", "/home/linuxbrew/.linuxbrew/lib/libllama.so", "/lib/x86_64-linux-gnu/libllama.so.1", "/lib/aarch64-linux-gnu/libllama.so.1"];
+    }
+    @cfg(os == "windows") {
+        fn _candidates(): string[] => ["llama.dll", "libllama.dll"];
+    }
+    @cfg(os == "windows") {
+        fn _openLibrary(path: &string): Result<u64, LlamaError> {
+            const ignored = _pathBytes(path)?;
+            const units = match utf16(path) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_pathError("llama.path.encoding"));
+                }
+            };
+            const address = units.address();
+            defer {
+                unsafe freePacked(unsafe fromAddress(address));
+            }
+            const handle = unsafe _loadLibrary(unsafe fromAddress(address));
+            if handle.isNull() {
+                return Ok(u64(0));
+            }
+            return Ok(handle.address());
+        }
+        fn _closeLibrary(handle: u64) {
+            const ignored = unsafe _freeLibrary(unsafe fromAddress(handle));
+        }
+        fn _symbol(handle: u64, name: &string): Result<u64, LlamaError> {
+            const text = match utf8(name) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_native("llama.provider.symbol", "llama provider symbol name is invalid"));
+                }
+            };
+            const address = text.address();
+            defer {
+                unsafe freePacked(unsafe fromAddress(address));
+            }
+            const found = unsafe _getProcAddress(unsafe fromAddress(handle), unsafe fromAddress(address));
+            if found.isNull() {
+                return Err(_native("llama.provider.symbol", "llama.cpp provider does not export the required symbols"));
+            }
+            return Ok(found.address());
+        }
+        fn _openModelFile(path: &string): Result<u64, LlamaError> {
+            const ignored = _pathBytes(path)?;
+            const units = match utf16(path) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_pathError("llama.path.encoding"));
+                }
+            };
+            const mode = match utf16("rb") {
+                Ok(value) => value, Err(_) => {
+                    return Err(_pathError("llama.path.encoding"));
+                }
+            };
+            const address = units.address();
+            const modeAddress = mode.address();
+            defer {
+                unsafe freePacked(unsafe fromAddress(address));
+                unsafe freePacked(unsafe fromAddress(modeAddress));
+            }
+            const file = unsafe _wfopen(unsafe fromAddress(address), unsafe fromAddress(modeAddress));
+            if file.isNull() {
+                return Err(_error(LlamaErrorKind.ModelLoadFailed, "llama.model.file", "llama model file could not be opened"));
+            }
+            return Ok(file.address());
+        }
+    } else {
+        fn _openLibrary(path: &string): Result<u64, LlamaError> {
+            const bytes = _pathBytes(path)?;
+            const text = packedBytes(&bytes);
+            const address = text.address();
+            defer {
+                unsafe freePacked(unsafe fromAddress(address));
+            }
+            const handle = unsafe _dlopen(unsafe fromAddress(address), _dlopenFlags());
+            if handle.isNull() {
+                return Ok(u64(0));
+            }
+            return Ok(handle.address());
+        }
+        fn _closeLibrary(handle: u64) {
+            const ignored = unsafe _dlclose(unsafe fromAddress(handle));
+        }
+        fn _symbol(handle: u64, name: &string): Result<u64, LlamaError> {
+            const text = match utf8(name) {
+                Ok(value) => value, Err(_) => {
+                    return Err(_native("llama.provider.symbol", "llama provider symbol name is invalid"));
+                }
+            };
+            const address = text.address();
+            defer {
+                unsafe freePacked(unsafe fromAddress(address));
+            }
+            const found = unsafe _dlsym(unsafe fromAddress(handle), unsafe fromAddress(address));
+            if found.isNull() {
+                return Err(_native("llama.provider.symbol", "llama.cpp provider does not export the required symbols"));
+            }
+            return Ok(found.address());
+        }
+        fn _openModelFile(path: &string): Result<u64, LlamaError> {
+            const bytes = _pathBytes(path)?;
+            const text = packedBytes(&bytes);
+            const mode = match utf8("rb") {
+                Ok(value) => value, Err(_) => {
+                    return Err(_pathError("llama.path.encoding"));
+                }
+            };
+            const address = text.address();
+            const modeAddress = mode.address();
+            defer {
+                unsafe freePacked(unsafe fromAddress(address));
+                unsafe freePacked(unsafe fromAddress(modeAddress));
+            }
+            const file = unsafe _callFopen(unsafe fromAddress(address), unsafe fromAddress(modeAddress));
+            if file.isNull() {
+                return Err(_error(LlamaErrorKind.ModelLoadFailed, "llama.model.file", "llama model file could not be opened"));
+            }
+            return Ok(file.address());
+        }
+    }
+    fn _closeModelFile(file: u64) {
+        const ignored = unsafe _callFclose(unsafe fromAddress(file));
+    }
+    fn _symbolsFor(handle: u64): Result<_Symbols, LlamaError> => Ok(new _Symbols {
+        version: _symbol(handle, "llama_version")?, backendInit: _symbol(handle, "llama_backend_init")?, modelDefaultParams: _symbol(handle, "llama_model_default_params")?, modelLoadFromFilePtr: _symbol(handle, "llama_model_load_from_file_ptr")?, modelFree: _symbol(handle, "llama_model_free")?, modelNParams: _symbol(handle, "llama_model_n_params")?, modelNCtxTrain: _symbol(handle, "llama_model_n_ctx_train")?, modelNEmbd: _symbol(handle, "llama_model_n_embd")?, modelNLayer: _symbol(handle, "llama_model_n_layer")?, modelHasEncoder: _symbol(handle, "llama_model_has_encoder")?, modelHasDecoder: _symbol(handle, "llama_model_has_decoder")?, modelGetVocab: _symbol(handle, "llama_model_get_vocab")?, vocabNTokens: _symbol(handle, "llama_vocab_n_tokens")?, vocabIsEog: _symbol(handle, "llama_vocab_is_eog")?, contextDefaultParams: _symbol(handle, "llama_context_default_params")?, initFromModel: _symbol(handle, "llama_init_from_model")?, free: _symbol(handle, "llama_free")?, nCtx: _symbol(handle, "llama_n_ctx")?, nBatch: _symbol(handle, "llama_n_batch")?, getMemory: _symbol(handle, "llama_get_memory")?, memoryClear: _symbol(handle, "llama_memory_clear")?, tokenize: _symbol(handle, "llama_tokenize")?, detokenize: _symbol(handle, "llama_detokenize")?, tokenToPiece: _symbol(handle, "llama_token_to_piece")?, batchGetOne: _symbol(handle, "llama_batch_get_one")?, decode: _symbol(handle, "llama_decode")?, samplerChainDefaultParams: _symbol(handle, "llama_sampler_chain_default_params")?, samplerChainInit: _symbol(handle, "llama_sampler_chain_init")?, samplerChainAdd: _symbol(handle, "llama_sampler_chain_add")?, samplerInitGreedy: _symbol(handle, "llama_sampler_init_greedy")?, samplerInitTopK: _symbol(handle, "llama_sampler_init_top_k")?, samplerInitTopP: _symbol(handle, "llama_sampler_init_top_p")?, samplerInitTemp: _symbol(handle, "llama_sampler_init_temp")?, samplerInitDist: _symbol(handle, "llama_sampler_init_dist")?, samplerSample: _symbol(handle, "llama_sampler_sample")?, samplerAccept: _symbol(handle, "llama_sampler_accept")?, samplerFree: _symbol(handle, "llama_sampler_free")?, supportsMmap: _symbol(handle, "llama_supports_mmap")?, supportsMlock: _symbol(handle, "llama_supports_mlock")?, supportsGpuOffload: _symbol(handle, "llama_supports_gpu_offload")?, supportsRpc: _symbol(handle, "llama_supports_rpc")?
+    });
+    fn _versionText(symbols: &_Symbols): Result<string, LlamaError> {
+        const pointer = unsafe _callVersion(unsafe fromAddress(symbols.version));
+        if pointer.isNull() {
+            return Err(_native("llama.provider.version", "llama.cpp provider version is unavailable"));
+        }
+        return match unsafe readUtf8(pointer, 64) {
+            Ok(value) => Ok(value), Err(_) => {
+                return Err(_native("llama.provider.version", "llama.cpp provider version is unavailable"));
+            }
+        };
+    }
+    fn _supportedVersion(text: &string): bool => text == "1.0" || text.startsWith("1.0.");
+    fn _providerHandle(): Result<u64, LlamaError> {
+        const cached = read(_provider, value => value);
+        if cached != u64(0) {
+            return Ok(cached);
+        }
+        const candidates = _candidates();
+        let index = 0;
+        let sawIncompatible = false;
+        while index < candidates.length {
+            const opened = _openLibrary(&candidates[index])?;
+            if opened != u64(0) {
+                const resolved = _symbolsFor(opened);
+                match resolved {
+                    Ok(symbols) => {
+                        const version = _versionText(&symbols);
+                        match version {
+                            Ok(text) => {
+                                if _supportedVersion(&text) {
+                                    write(_provider, value => {
+                                        value = opened;
+                                    });
+                                    write(_symbolCache, value => {
+                                        value = clone(symbols);
+                                    });
+                                    return Ok(opened);
+                                }
+                                sawIncompatible = true;
+                            }, Err(_) => {}
+                        }
+                    }, Err(_) => {}
+                }
+                _closeLibrary(opened);
+            }
+            index += 1;
+        }
+        if sawIncompatible {
+            return Err(_versionUnsupported());
+        }
+        return Err(_providerUnavailable());
+    }
+    fn _symbols(): Result<_Symbols, LlamaError> {
+        const cached = read(_symbolCache, value => clone(value));
+        if cached.version != u64(0) {
+            return Ok(cached);
+        }
+        const handle = _providerHandle()?;
+        const symbols = _symbolsFor(handle)?;
+        write(_symbolCache, value => {
+            value = clone(symbols);
+        });
+        return Ok(symbols);
+    }
+    fn _ensureBackend(symbols: &_Symbols): Result<null, LlamaError> {
+        if read(_backendReady, value => value) {
+            return Ok(null);
+        }
+        unsafe _callBackendInit(unsafe fromAddress(symbols.backendInit));
+        write(_backendReady, value => {
+            value = true;
+        });
+        return Ok(null);
+    }
+    fn _probeResult(path: &string): Result<string, LlamaError> {
+        const opened = _openLibrary(path)?;
+        if opened == u64(0) {
+            return Err(_providerUnavailable());
+        }
+        defer {
+            _closeLibrary(opened);
+        }
+        const symbols = _symbolsFor(opened)?;
+        const version = _versionText(&symbols)?;
+        if !_supportedVersion(&version) {
+            return Err(_versionUnsupported());
+        }
+        return Ok(version);
+    }
+} else {
+    fn _openLibrary(path: &string): Result<u64, LlamaError> => Err(_providerUnavailable());
+    fn _closeLibrary(handle: u64) {}
+    fn _openModelFile(path: &string): Result<u64, LlamaError> => Err(_providerUnavailable());
+    fn _closeModelFile(file: u64) {}
+    fn _providerHandle(): Result<u64, LlamaError> => Err(_providerUnavailable());
+    fn _symbols(): Result<_Symbols, LlamaError> => Err(_providerUnavailable());
+    fn _ensureBackend(symbols: &_Symbols): Result<null, LlamaError> => Err(_providerUnavailable());
+    fn _probeResult(path: &string): Result<string, LlamaError> => Err(_providerUnavailable());
+}
+export fn llamaAvailable(): bool => match _providerHandle() {
+    Ok(_) => {
+        return true;
+    }, Err(_) => {
+        return false;
+    }
+};
+export fn llamaProviderInfo(): Result<LlamaProviderInfo, LlamaError> {
+    const symbols = _symbols()?;
+    return Ok(new LlamaProviderInfo {
+        version: _versionText(&symbols)?
+    });
+}
+// Initializes the process-wide llama.cpp backend exactly once and reports its
+// build capabilities. A provider that loaded but cannot initialize a backend
+// still fails closed at model load; this call is the explicit availability
+// probe for that path.
+export fn llamaBackendInfo(): Result<LlamaBackendInfo, LlamaError> {
+    const symbols = _symbols()?;
+    _ensureBackend(&symbols)?;
+    return Ok(new LlamaBackendInfo {
+        mmap: unsafe _callSupportsMmap(unsafe fromAddress(symbols.supportsMmap)), mlock: unsafe _callSupportsMlock(unsafe fromAddress(symbols.supportsMlock)), gpuOffload: unsafe _callSupportsGpuOffload(unsafe fromAddress(symbols.supportsGpuOffload)), rpc: unsafe _callSupportsRpc(unsafe fromAddress(symbols.supportsRpc))
+    });
+}
+export fn llamaBackendAvailable(): bool => match llamaBackendInfo() {
+    Ok(_) => {
+        return true;
+    }, Err(_) => {
+        return false;
+    }
+};
+// Diagnostic seam: resolves only the supplied path and checks its ABI version.
+// Model operations never accept a caller-supplied library path.
+export fn probeLlamaProvider(path: &string): Result<string, LlamaError> => _probeResult(path);
+fn _tokenPointer(tokens: &int[]): Result<Pointer, LlamaError> {
+    if tokens.length == 0 {
+        return Ok(nullPointer());
+    }
+    if tokens.length > _MAX_PROMPT_TOKENS {
+        return Err(_limit("llama.tokens.input", "llama token count exceeds the supported bound"));
+    }
+    const pointer = unsafe allocate(u64(tokens.length) * 4);
+    let index = 0;
+    while index < tokens.length {
+        unsafe storeI32(unsafe offset(pointer, i64(index) * 4), tokens[index]);
+        index += 1;
+    }
+    return Ok(pointer);
+}
+fn _readTokens(pointer: &Pointer, count: int): int[] {
+    let result: int[] = [];
+    result.reserve(count);
+    let index = 0;
+    while index < count {
+        result.push(unsafe loadI32(unsafe offset(pointer, i64(index) * 4)));
+        index += 1;
+    }
+    return result;
+}
+fn _negativeSize(status: int, rule: &string): Result<int, LlamaError> {
+    if status == _I32_MIN {
+        return Err(_limit(rule, "llama native result exceeds the supported size"));
+    }
+    const needed = - status;
+    if needed < 0 {
+        return Err(_native(rule, "llama native result is invalid"));
+    }
+    return Ok(needed);
+}
+fn _nativeTokenize(symbols: &_Symbols, vocab: u64, text: &string, options: &LlamaTokenizeOptions): Result<int[], LlamaError> {
+    const encoded = match encodeUtf8(text) {
+        Ok(value) => value, Err(_) => {
+            return Err(_error(LlamaErrorKind.TokenizeFailed, "llama.tokenize.text", "llama tokenizer input is not valid UTF-8"));
+        }
+    };
+    if encoded.length > _MAX_TEXT_BYTES {
+        return Err(_limit("llama.tokenize.text-limit", "llama tokenizer input exceeds the supported byte count"));
+    }
+    const textPointer = packedBytes(&encoded);
+    const textAddress = textPointer.address();
+    defer {
+        unsafe freePacked(unsafe fromAddress(textAddress));
+    }
+    const probe = unsafe _callTokenize(unsafe fromAddress(symbols.tokenize), unsafe fromAddress(vocab), unsafe fromAddress(textAddress), encoded.length, nullPointer(), 0, options.addSpecial, options.parseSpecial);
+    let count = probe;
+    if probe < 0 {
+        count = match _negativeSize(probe, "llama.tokenize.size") {
+            Ok(value) => value, Err(error) => {
+                return Err(error);
+            }
+        };
+    }
+    if count < 0 {
+        return Err(_native("llama.tokenize.size", "llama tokenizer returned an invalid token count"));
+    }
+    if count > options.maxTokens {
+        return Err(_limit("llama.tokenize.limit", "llama tokenizer output exceeds the configured token limit"));
+    }
+    if count == 0 {
+        return Ok([]);
+    }
+    const buffer = unsafe allocate(u64(count) * 4);
+    const address = buffer.address();
+    defer {
+        unsafe release(unsafe fromAddress(address));
+    }
+    const written = unsafe _callTokenize(unsafe fromAddress(symbols.tokenize), unsafe fromAddress(vocab), unsafe fromAddress(textAddress), encoded.length, unsafe fromAddress(address), count, options.addSpecial, options.parseSpecial);
+    if written < 0 {
+        return Err(_error(LlamaErrorKind.TokenizeFailed, "llama.tokenize", "llama tokenizer rejected the input"));
+    }
+    if written > count {
+        return Err(_native("llama.tokenize.size", "llama tokenizer returned an invalid token count"));
+    }
+    return Ok(_readTokens(unsafe fromAddress(address), written));
+}
+fn _nativeDetokenize(symbols: &_Symbols, vocab: u64, tokens: &int[], options: &LlamaDetokenizeOptions): Result<string, LlamaError> {
+    if tokens.length == 0 {
+        return Ok("");
+    }
+    const tokenPointer = match _tokenPointer(tokens) {
+        Ok(value) => value, Err(error) => {
+            return Err(error);
+        }
+    };
+    const tokenAddress = tokenPointer.address();
+    defer {
+        unsafe release(unsafe fromAddress(tokenAddress));
+    }
+    const probe = unsafe _callDetokenize(unsafe fromAddress(symbols.detokenize), unsafe fromAddress(vocab), unsafe fromAddress(tokenAddress), tokens.length, nullPointer(), 0, options.removeSpecial, options.unparseSpecial);
+    let count = probe;
+    if probe < 0 {
+        count = match _negativeSize(probe, "llama.detokenize.size") {
+            Ok(value) => value, Err(error) => {
+                return Err(error);
+            }
+        };
+    }
+    if count < 0 {
+        return Err(_native("llama.detokenize.size", "llama detokenizer returned an invalid byte count"));
+    }
+    if count > options.maxBytes {
+        return Err(_limit("llama.detokenize.limit", "llama detokenized output exceeds the configured byte limit"));
+    }
+    if count == 0 {
+        return Ok("");
+    }
+    const buffer = unsafe allocate(u64(count));
+    const address = buffer.address();
+    defer {
+        unsafe release(unsafe fromAddress(address));
+    }
+    const written = unsafe _callDetokenize(unsafe fromAddress(symbols.detokenize), unsafe fromAddress(vocab), unsafe fromAddress(tokenAddress), tokens.length, unsafe fromAddress(address), count, options.removeSpecial, options.unparseSpecial);
+    if written < 0 {
+        return Err(_error(LlamaErrorKind.DetokenizeFailed, "llama.detokenize", "llama detokenizer rejected the tokens"));
+    }
+    if written > count {
+        return Err(_native("llama.detokenize.size", "llama detokenizer returned an invalid byte count"));
+    }
+    const bytes = match unsafe readBytes(unsafe fromAddress(address), written) {
+        Ok(value) => value, Err(_) => {
+            return Err(_native("llama.detokenize.copy", "llama detokenized output is unavailable"));
+        }
+    };
+    return match fromUtf8(&bytes) {
+        Ok(value) => Ok(value), Err(_) => {
+            return Err(_error(LlamaErrorKind.DetokenizeFailed, "llama.detokenize.utf8", "llama detokenized output is not valid UTF-8"));
+        }
+    };
+}
+fn _tokenPiece(symbols: &_Symbols, vocab: u64, token: int): Result<u8[], LlamaError> {
+    const probe = unsafe _callTokenToPiece(unsafe fromAddress(symbols.tokenToPiece), unsafe fromAddress(vocab), token, nullPointer(), 0, 0, false);
+    let count = probe;
+    if probe < 0 {
+        count = match _negativeSize(probe, "llama.token.piece") {
+            Ok(value) => value, Err(error) => {
+                return Err(error);
+            }
+        };
+    }
+    if count < 0 {
+        return Err(_native("llama.token.piece", "llama token piece size is invalid"));
+    }
+    if count == 0 {
+        return Ok([]);
+    }
+    if count > _MAX_TOKEN_PIECE_BYTES {
+        return Err(_limit("llama.token.piece-limit", "llama token piece exceeds the supported byte count"));
+    }
+    const buffer = unsafe allocate(u64(count));
+    const address = buffer.address();
+    defer {
+        unsafe release(unsafe fromAddress(address));
+    }
+    const written = unsafe _callTokenToPiece(unsafe fromAddress(symbols.tokenToPiece), unsafe fromAddress(vocab), token, unsafe fromAddress(address), count, 0, false);
+    if written < 0 || written > count {
+        return Err(_native("llama.token.piece", "llama token piece size is invalid"));
+    }
+    return match unsafe readBytes(unsafe fromAddress(address), written) {
+        Ok(value) => Ok(value), Err(_) => {
+            return Err(_native("llama.token.piece", "llama token piece is unavailable"));
+        }
+    };
+}
+fn _clearMemory(symbols: &_Symbols, context: u64): bool {
+    const memory = unsafe _callGetMemory(unsafe fromAddress(symbols.getMemory), unsafe fromAddress(context));
+    if memory.isNull() {
+        return false;
+    }
+    unsafe _callMemoryClear(unsafe fromAddress(symbols.memoryClear), memory, true);
+    return true;
+}
+fn _decodePrompt(symbols: &_Symbols, context: u64, tokens: &int[], batchSize: int): Result<null, LlamaError> {
+    if tokens.length == 0 {
+        return Err(_invalid("llama.prompt.empty", "llama prompt token list is empty"));
+    }
+    const tokenPointer = match _tokenPointer(tokens) {
+        Ok(value) => value, Err(error) => {
+            return Err(error);
+        }
+    };
+    const tokenAddress = tokenPointer.address();
+    defer {
+        unsafe release(unsafe fromAddress(tokenAddress));
+    }
+    let index = 0;
+    while index < tokens.length {
+        let chunk = tokens.length - index;
+        if chunk > batchSize {
+            chunk = batchSize;
+        }
+        const batch = unsafe _callBatchGetOne(unsafe fromAddress(symbols.batchGetOne), unsafe offset(unsafe fromAddress(tokenAddress), i64(index) * 4), chunk);
+        const status = unsafe _callDecode(unsafe fromAddress(symbols.decode), unsafe fromAddress(context), batch);
+        if status != 0 {
+            if status == 1 {
+                return Err(_limit("llama.prompt.capacity", "llama prompt does not fit the context batch capacity"));
+            }
+            if status == 2 {
+                return Err(_error(LlamaErrorKind.DecodeFailed, "llama.prompt.cancel", "llama prompt decode was aborted"));
+            }
+            return Err(_error(LlamaErrorKind.DecodeFailed, "llama.prompt.decode", "llama prompt decode failed"));
+        }
+        index += chunk;
+    }
+    return Ok(null);
+}
+fn _decodeToken(symbols: &_Symbols, context: u64, token: int): Result<null, LlamaError> {
+    const buffer = unsafe allocate(u64(4));
+    const address = buffer.address();
+    defer {
+        unsafe release(unsafe fromAddress(address));
+    }
+    unsafe storeI32(unsafe fromAddress(address), token);
+    const batch = unsafe _callBatchGetOne(unsafe fromAddress(symbols.batchGetOne), unsafe fromAddress(address), 1);
+    const status = unsafe _callDecode(unsafe fromAddress(symbols.decode), unsafe fromAddress(context), batch);
+    if status != 0 {
+        if status == 1 {
+            return Err(_limit("llama.decode.capacity", "llama token does not fit the context capacity"));
+        }
+        if status == 2 {
+            return Err(_error(LlamaErrorKind.DecodeFailed, "llama.decode.cancel", "llama token decode was aborted"));
+        }
+        return Err(_error(LlamaErrorKind.DecodeFailed, "llama.decode", "llama token decode failed"));
+    }
+    return Ok(null);
+}
+fn _createSampler(config: &LlamaSamplerConfig): Result<u64, LlamaError> {
+    if !_validSampler(config) {
+        return Err(_samplerError());
+    }
+    const symbols = _symbols()?;
+    const params = unsafe _callSamplerChainDefaultParams(unsafe fromAddress(symbols.samplerChainDefaultParams));
+    const chain = unsafe _callSamplerChainInit(unsafe fromAddress(symbols.samplerChainInit), params);
+    if chain.isNull() {
+        return Err(_error(LlamaErrorKind.SampleFailed, "llama.sampler.create", "llama sampler chain is unavailable"));
+    }
+    const chainAddress = chain.address();
+    if config.greedy {
+        const greedy = unsafe _callSamplerInitGreedy(unsafe fromAddress(symbols.samplerInitGreedy));
+        if greedy.isNull() {
+            unsafe _callSamplerFree(unsafe fromAddress(symbols.samplerFree), unsafe fromAddress(chainAddress));
+            return Err(_error(LlamaErrorKind.SampleFailed, "llama.sampler.create", "llama greedy sampler is unavailable"));
+        }
+        unsafe _callSamplerChainAdd(unsafe fromAddress(symbols.samplerChainAdd), unsafe fromAddress(chainAddress), greedy);
+        return Ok(chainAddress);
+    }
+    if config.topK > 0 {
+        const topK = unsafe _callSamplerInitTopK(unsafe fromAddress(symbols.samplerInitTopK), config.topK);
+        if topK.isNull() {
+            unsafe _callSamplerFree(unsafe fromAddress(symbols.samplerFree), unsafe fromAddress(chainAddress));
+            return Err(_error(LlamaErrorKind.SampleFailed, "llama.sampler.create", "llama top-k sampler is unavailable"));
+        }
+        unsafe _callSamplerChainAdd(unsafe fromAddress(symbols.samplerChainAdd), unsafe fromAddress(chainAddress), topK);
+    }
+    if config.topP < 1.0 {
+        const topP = unsafe _callSamplerInitTopP(unsafe fromAddress(symbols.samplerInitTopP), f32(config.topP), u64(config.minKeep));
+        if topP.isNull() {
+            unsafe _callSamplerFree(unsafe fromAddress(symbols.samplerFree), unsafe fromAddress(chainAddress));
+            return Err(_error(LlamaErrorKind.SampleFailed, "llama.sampler.create", "llama top-p sampler is unavailable"));
+        }
+        unsafe _callSamplerChainAdd(unsafe fromAddress(symbols.samplerChainAdd), unsafe fromAddress(chainAddress), topP);
+    }
+    if config.temperature != 1.0 {
+        const temperature = unsafe _callSamplerInitTemp(unsafe fromAddress(symbols.samplerInitTemp), f32(config.temperature));
+        if temperature.isNull() {
+            unsafe _callSamplerFree(unsafe fromAddress(symbols.samplerFree), unsafe fromAddress(chainAddress));
+            return Err(_error(LlamaErrorKind.SampleFailed, "llama.sampler.create", "llama temperature sampler is unavailable"));
+        }
+        unsafe _callSamplerChainAdd(unsafe fromAddress(symbols.samplerChainAdd), unsafe fromAddress(chainAddress), temperature);
+    }
+    const dist = unsafe _callSamplerInitDist(unsafe fromAddress(symbols.samplerInitDist), config.seed);
+    if dist.isNull() {
+        unsafe _callSamplerFree(unsafe fromAddress(symbols.samplerFree), unsafe fromAddress(chainAddress));
+        return Err(_error(LlamaErrorKind.SampleFailed, "llama.sampler.create", "llama distribution sampler is unavailable"));
+    }
+    unsafe _callSamplerChainAdd(unsafe fromAddress(symbols.samplerChainAdd), unsafe fromAddress(chainAddress), dist);
+    return Ok(chainAddress);
+}
+fn _stopNeedles(strings: &string[]): Result<_StopNeedle[], LlamaError> {
+    let result: _StopNeedle[] = [];
+    let index = 0;
+    while index < strings.length {
+        if strings[index].length < 1 || strings[index].length > _MAX_STOP_STRING_UNITS {
+            return Err(_invalid("llama.stop.string", "llama stop string is empty or exceeds the supported length"));
+        }
+        const bytes = match encodeUtf8(strings[index]) {
+            Ok(value) => value, Err(_) => {
+                return Err(_invalid("llama.stop.string", "llama stop string is not valid UTF-8"));
+            }
+        };
+        if bytes.length < 1 || bytes.length > 1024 {
+            return Err(_invalid("llama.stop.string", "llama stop string exceeds the supported byte count"));
+        }
+        result.push(new _StopNeedle {
+            bytes: bytes
+        });
+        index += 1;
+    }
+    return Ok(result);
+}
+fn _stopToken(state: &_GenerationState, token: int): bool {
+    let index = 0;
+    while index < state.stopTokens.length {
+        if state.stopTokens[index] == token {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _endsWith(haystack: &u8[], needle: &u8[]): bool {
+    if needle.length == 0 || needle.length > haystack.length {
+        return false;
+    }
+    const start = haystack.length - needle.length;
+    let index = 0;
+    while index < needle.length {
+        if haystack[start + index] != needle[index] {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _stopString(state: &_GenerationState): bool {
+    let index = 0;
+    while index < state.stopNeedles.length {
+        if _endsWith(&state.generatedBytes, &state.stopNeedles[index].bytes) {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+fn _appendGenerated(state: &mut _GenerationState, bytes: &u8[]): Result<bool, LlamaError> {
+    if bytes.length > state.maxOutputBytes - state.generatedBytes.length {
+        return Err(_limit("llama.generate.output-limit", "llama generated output exceeds the configured byte limit"));
+    }
+    let index = 0;
+    while index < bytes.length {
+        state.generatedBytes.push(bytes[index]);
+        index += 1;
+    }
+    return Ok(_stopString(state));
+}
+export fn LlamaModel.load(path: &string): Result<LlamaModel, LlamaError> {
+    const ignoredPath = _pathBytes(path)?;
+    const symbols = _symbols()?;
+    const file = _openModelFile(path)?;
+    const fileAddress = file;
+    defer {
+        _closeModelFile(fileAddress);
+    }
+    _ensureBackend(&symbols)?;
+    let params = unsafe _callModelDefaultParams(unsafe fromAddress(symbols.modelDefaultParams));
+    // CPU weights only: this slice does not select a GPU or split a model.
+    params.nGpuLayers = 0;
+    const model = unsafe _callModelLoadFromFilePtr(unsafe fromAddress(symbols.modelLoadFromFilePtr), unsafe fromAddress(fileAddress), params);
+    if model.isNull() {
+        return Err(_error(LlamaErrorKind.ModelLoadFailed, "llama.model.load", "llama model could not be loaded"));
+    }
+    const modelAddress = model.address();
+    const vocab = unsafe _callModelGetVocab(unsafe fromAddress(symbols.modelGetVocab), unsafe fromAddress(modelAddress));
+    if vocab.isNull() {
+        unsafe _callModelFree(unsafe fromAddress(symbols.modelFree), unsafe fromAddress(modelAddress));
+        return Err(_error(LlamaErrorKind.ModelLoadFailed, "llama.model.vocab", "llama model vocabulary is unavailable"));
+    }
+    const parameters = unsafe _callModelNParams(unsafe fromAddress(symbols.modelNParams), unsafe fromAddress(modelAddress));
+    const contextSize = unsafe _callModelNCtxTrain(unsafe fromAddress(symbols.modelNCtxTrain), unsafe fromAddress(modelAddress));
+    const embeddingSize = unsafe _callModelNEmbd(unsafe fromAddress(symbols.modelNEmbd), unsafe fromAddress(modelAddress));
+    const layerCount = unsafe _callModelNLayer(unsafe fromAddress(symbols.modelNLayer), unsafe fromAddress(modelAddress));
+    const vocabularySize = unsafe _callVocabNTokens(unsafe fromAddress(symbols.vocabNTokens), clone(vocab));
+    if contextSize < _MIN_CONTEXT || contextSize > _MAX_CONTEXT || embeddingSize < 1 || layerCount < 1 || vocabularySize < 1 {
+        unsafe _callModelFree(unsafe fromAddress(symbols.modelFree), unsafe fromAddress(modelAddress));
+        return Err(_error(LlamaErrorKind.UnsupportedModel, "llama.model.shape", "llama model metadata is outside the supported range"));
+    }
+    const info = new LlamaModelInfo {
+        parameters: parameters, contextSize: int(contextSize), vocabularySize: int(vocabularySize), embeddingSize: int(embeddingSize), layerCount: int(layerCount), hasEncoder: unsafe _callModelHasEncoder(unsafe fromAddress(symbols.modelHasEncoder), unsafe fromAddress(modelAddress)), hasDecoder: unsafe _callModelHasDecoder(unsafe fromAddress(symbols.modelHasDecoder), unsafe fromAddress(modelAddress))
+    };
+    return Ok(new LlamaModel {
+        _state: share(new _ModelState {
+            handle: modelAddress, vocab: vocab.address(), closed: false, activeContexts: 0, info: info
+        })
+    });
+}
+export fn LlamaModel.close(self: &Self): Result<bool, LlamaError> {
+    const symbols = _symbols()?;
+    const captured = write(self._state, (state: &mut _ModelState): Result<u64, LlamaError> => {
+        if state.closed {
+            return Err(_closed("llama.model.close"));
+        }
+        if state.activeContexts > 0 {
+            return Err(_busy("llama.model.close"));
+        }
+        state.closed = true; const handle = state.handle; state.handle = u64(0); state.vocab = u64(0); return Ok(handle);
+    });
+    const handle = match captured {
+        Ok(value) => value, Err(error) => {
+            return Err(error);
+        }
+    };
+    unsafe _callModelFree(unsafe fromAddress(symbols.modelFree), unsafe fromAddress(handle));
+    return Ok(true);
+}
+export fn LlamaModel.closed(self: &Self): bool => read(self._state, state => state.closed);
+export fn LlamaModel.info(self: &Self): Result<LlamaModelInfo, LlamaError> {
+    return read(self._state, (state: &_ModelState): Result<LlamaModelInfo, LlamaError> => {
+        if state.closed {
+            return Err(_closed("llama.model.info"));
+        }
+        return Ok(clone(state.info));
+    });
+}
+export fn LlamaModel.tokenize(self: &Self, text: &string, options: &LlamaTokenizeOptions): Result<int[], LlamaError> {
+    if !_validTokenize(options) {
+        return Err(_limit("llama.tokenize.options", "llama tokenizer options are outside the supported range"));
+    }
+    const state = read(self._state, current => new _ModelState {
+        handle: current.handle, vocab: current.vocab, closed: current.closed, activeContexts: current.activeContexts, info: clone(current.info)
+    });
+    if state.closed {
+        return Err(_closed("llama.model.tokenize"));
+    }
+    const symbols = _symbols()?;
+    return _nativeTokenize(&symbols, state.vocab, text, options);
+}
+export fn LlamaModel.tokenCount(self: &Self, text: &string, options: &LlamaTokenizeOptions): Result<int, LlamaError> {
+    const tokens = self.tokenize(text, options)?;
+    return Ok(tokens.length);
+}
+export fn LlamaModel.detokenize(self: &Self, tokens: &int[], options: &LlamaDetokenizeOptions): Result<string, LlamaError> {
+    if !_validDetokenize(options) {
+        return Err(_limit("llama.detokenize.options", "llama detokenizer options are outside the supported range"));
+    }
+    if tokens.length > _MAX_PROMPT_TOKENS {
+        return Err(_limit("llama.detokenize.tokens", "llama token count exceeds the supported bound"));
+    }
+    const state = read(self._state, current => new _ModelState {
+        handle: current.handle, vocab: current.vocab, closed: current.closed, activeContexts: current.activeContexts, info: clone(current.info)
+    });
+    if state.closed {
+        return Err(_closed("llama.model.detokenize"));
+    }
+    let index = 0;
+    while index < tokens.length {
+        if tokens[index] < 0 || tokens[index] >= state.info.vocabularySize {
+            return Err(_invalid("llama.detokenize.token", "llama token is outside the model vocabulary"));
+        }
+        index += 1;
+    }
+    const symbols = _symbols()?;
+    return _nativeDetokenize(&symbols, state.vocab, tokens, options);
+}
+export fn LlamaModel.createContext(self: &Self, options: &LlamaContextOptions): Result<LlamaContext, LlamaError> {
+    validateContextOptions(options)?;
+    const info = self.info()?;
+    let contextSize = options.contextSize;
+    if contextSize == 0 {
+        contextSize = info.contextSize;
+    }
+    if contextSize < _MIN_CONTEXT || contextSize > _MAX_CONTEXT {
+        return Err(_limit("llama.context.size", "llama context size is outside the supported range"));
+    }
+    if contextSize > info.contextSize {
+        return Err(_limit("llama.context.train-size", "llama context size exceeds the model's trained context size"));
+    }
+    let batchSize = options.batchSize;
+    if batchSize == 0 {
+        batchSize = contextSize;
+        if batchSize > _DEFAULT_BATCH {
+            batchSize = _DEFAULT_BATCH;
+        }
+    }
+    if batchSize < 1 || batchSize > _MAX_BATCH || batchSize > contextSize {
+        return Err(_limit("llama.context.batch", "llama context batch size is outside the supported range"));
+    }
+    let ubatchSize = batchSize;
+    if ubatchSize > _MAX_UBATCH {
+        ubatchSize = _MAX_UBATCH;
+    }
+    let threads = options.threads;
+    if threads < 1 || threads > _MAX_THREADS {
+        return Err(_limit("llama.context.threads", "llama context thread count is outside the supported range"));
+    }
+    let threadsBatch = options.threadsBatch;
+    if threadsBatch == 0 {
+        threadsBatch = threads;
+    }
+    if threadsBatch < 1 || threadsBatch > _MAX_THREADS {
+        return Err(_limit("llama.context.threads-batch", "llama context batch thread count is outside the supported range"));
+    }
+    const symbols = _symbols()?;
+    const reservation = write(self._state, state => {
+        if state.closed {
+            return 0;
+        }
+        state.activeContexts += 1; return 1;
+    });
+    if reservation == 0 {
+        return Err(_closed("llama.model.context"));
+    }
+    const modelState = read(self._state, state => new _ModelState {
+        handle: state.handle, vocab: state.vocab, closed: state.closed, activeContexts: state.activeContexts, info: clone(state.info)
+    });
+    let params = unsafe _callContextDefaultParams(unsafe fromAddress(symbols.contextDefaultParams));
+    params.nCtx = u32(contextSize);
+    params.nBatch = u32(batchSize);
+    params.nUbatch = u32(ubatchSize);
+    params.nSeqMax = u32(1);
+    params.nThreads = threads;
+    params.nThreadsBatch = threadsBatch;
+    params.embeddings = false;
+    const context = unsafe _callInitFromModel(unsafe fromAddress(symbols.initFromModel), unsafe fromAddress(modelState.handle), params);
+    if context.isNull() {
+        write(self._state, state => {
+            if state.activeContexts > 0 {
+                state.activeContexts -= 1;
+            }
+        });
+        return Err(_error(LlamaErrorKind.ContextCreateFailed, "llama.context.create", "llama context could not be created"));
+    }
+    const contextAddress = context.address();
+    const actualContextSize = int(unsafe _callNCtx(unsafe fromAddress(symbols.nCtx), unsafe fromAddress(contextAddress)));
+    const actualBatchSize = int(unsafe _callNBatch(unsafe fromAddress(symbols.nBatch), unsafe fromAddress(contextAddress)));
+    if actualContextSize < _MIN_CONTEXT || actualBatchSize < 1 {
+        unsafe _callFree(unsafe fromAddress(symbols.free), unsafe fromAddress(contextAddress));
+        write(self._state, state => {
+            if state.activeContexts > 0 {
+                state.activeContexts -= 1;
+            }
+        });
+        return Err(_error(LlamaErrorKind.ContextCreateFailed, "llama.context.shape", "llama context shape is invalid"));
+    }
+    return Ok(new LlamaContext {
+        _state: share(new _ContextState {
+            handle: contextAddress, model: clone(self), closed: false, activeGenerations: 0, contextSize: actualContextSize, batchSize: actualBatchSize, threads: threads, vocab: modelState.vocab, vocabularySize: info.vocabularySize, hasEncoder: info.hasEncoder, hasDecoder: info.hasDecoder
+        })
+    });
+}
+export fn LlamaContext.close(self: &Self): Result<bool, LlamaError> {
+    const symbols = _symbols()?;
+    const captured = write(self._state, (state: &mut _ContextState): Result<_ContextClose, LlamaError> => {
+        if state.closed {
+            return Err(_closed("llama.context.close"));
+        }
+        if state.activeGenerations > 0 {
+            return Err(_busy("llama.context.close"));
+        }
+        state.closed = true; const handle = state.handle; state.handle = u64(0); return Ok(new _ContextClose {
+            handle: handle, model: clone(state.model)
+        });
+    });
+    const close = match captured {
+        Ok(value) => value, Err(error) => {
+            return Err(error);
+        }
+    };
+    unsafe _callFree(unsafe fromAddress(symbols.free), unsafe fromAddress(close.handle));
+    write(close.model._state, state => {
+        if state.activeContexts > 0 {
+            state.activeContexts -= 1;
+        }
+    });
+    return Ok(true);
+}
+export fn LlamaContext.closed(self: &Self): bool => read(self._state, state => state.closed);
+export fn LlamaContext.info(self: &Self): Result<LlamaContextInfo, LlamaError> {
+    return read(self._state, (state: &_ContextState): Result<LlamaContextInfo, LlamaError> => {
+        if state.closed {
+            return Err(_closed("llama.context.info"));
+        }
+        return Ok(new LlamaContextInfo {
+            contextSize: state.contextSize, batchSize: state.batchSize, threads: state.threads
+        });
+    });
+}
+export fn LlamaContext.reset(self: &Self): Result<bool, LlamaError> {
+    const snapshot = read(self._state, state => new _ContextState {
+        handle: state.handle, model: clone(state.model), closed: state.closed, activeGenerations: state.activeGenerations, contextSize: state.contextSize, batchSize: state.batchSize, threads: state.threads, vocab: state.vocab, vocabularySize: state.vocabularySize, hasEncoder: state.hasEncoder, hasDecoder: state.hasDecoder
+    });
+    if snapshot.closed {
+        return Err(_closed("llama.context.reset"));
+    }
+    if snapshot.activeGenerations > 0 {
+        return Err(_busy("llama.context.reset"));
+    }
+    const symbols = _symbols()?;
+    if !_clearMemory(&symbols, snapshot.handle) {
+        return Err(_error(LlamaErrorKind.NativeFailure, "llama.context.memory", "llama context memory is unavailable"));
+    }
+    return Ok(true);
+}
+export fn LlamaContext.beginGeneration(self: &Self, promptTokens: &int[], options: &LlamaGenerateOptions): Result<LlamaGeneration, LlamaError> {
+    validateGenerateOptions(options)?;
+    if promptTokens.length < 1 || promptTokens.length > _MAX_PROMPT_TOKENS {
+        return Err(_limit("llama.prompt.tokens", "llama prompt token count is outside the supported range"));
+    }
+    const snapshot = read(self._state, state => new _ContextState {
+        handle: state.handle, model: clone(state.model), closed: state.closed, activeGenerations: state.activeGenerations, contextSize: state.contextSize, batchSize: state.batchSize, threads: state.threads, vocab: state.vocab, vocabularySize: state.vocabularySize, hasEncoder: state.hasEncoder, hasDecoder: state.hasDecoder
+    });
+    if snapshot.closed {
+        return Err(_closed("llama.context.generate"));
+    }
+    if snapshot.hasEncoder {
+        return Err(_error(LlamaErrorKind.UnsupportedModel, "llama.model.encoder", "llama encoder-decoder models are not supported"));
+    }
+    if !snapshot.hasDecoder {
+        return Err(_error(LlamaErrorKind.UnsupportedModel, "llama.model.decoder", "llama model has no decoder for token generation"));
+    }
+    if promptTokens.length + options.maxTokens > snapshot.contextSize {
+        return Err(_limit("llama.generate.context", "llama prompt and output token budget exceeds the context size"));
+    }
+    let tokenIndex = 0;
+    while tokenIndex < promptTokens.length {
+        if promptTokens[tokenIndex] < 0 || promptTokens[tokenIndex] >= snapshot.vocabularySize {
+            return Err(_invalid("llama.prompt.token", "llama prompt token is outside the model vocabulary"));
+        }
+        tokenIndex += 1;
+    }
+    let stopIndex = 0;
+    while stopIndex < options.stopTokens.length {
+        if options.stopTokens[stopIndex] < 0 || options.stopTokens[stopIndex] >= snapshot.vocabularySize {
+            return Err(_invalid("llama.stop.token", "llama stop token is outside the model vocabulary"));
+        }
+        stopIndex += 1;
+    }
+    const needles = _stopNeedles(&options.stopStrings)?;
+    const sampler = _createSampler(&options.sampler)?;
+    const symbols = _symbols()?;
+    const reservation = write(self._state, state => {
+        if state.closed {
+            return 1;
+        }
+        if state.activeGenerations > 0 {
+            return 2;
+        }
+        state.activeGenerations += 1; return 0;
+    });
+    if reservation == 1 {
+        unsafe _callSamplerFree(unsafe fromAddress(symbols.samplerFree), unsafe fromAddress(sampler));
+        return Err(_closed("llama.context.generate"));
+    }
+    if reservation == 2 {
+        unsafe _callSamplerFree(unsafe fromAddress(symbols.samplerFree), unsafe fromAddress(sampler));
+        return Err(_busy("llama.context.generate"));
+    }
+    if !_clearMemory(&symbols, snapshot.handle) {
+        unsafe _callSamplerFree(unsafe fromAddress(symbols.samplerFree), unsafe fromAddress(sampler));
+        write(self._state, state => {
+            if state.activeGenerations > 0 {
+                state.activeGenerations -= 1;
+            }
+        });
+        return Err(_error(LlamaErrorKind.NativeFailure, "llama.context.memory", "llama context memory is unavailable"));
+    }
+    const decoded = _decodePrompt(&symbols, snapshot.handle, promptTokens, snapshot.batchSize);
+    match decoded {
+        Ok(_) => {}, Err(error) => {
+            unsafe _callSamplerFree(unsafe fromAddress(symbols.samplerFree), unsafe fromAddress(sampler));
+            write(self._state, state => {
+                if state.activeGenerations > 0 {
+                    state.activeGenerations -= 1;
+                }
+            });
+            return Err(error);
+        }
+    }
+    let stopTokens: int[] = [];
+    stopIndex = 0;
+    while stopIndex < options.stopTokens.length {
+        stopTokens.push(options.stopTokens[stopIndex]);
+        stopIndex += 1;
+    }
+    return Ok(new LlamaGeneration {
+        _state: share(new _GenerationState {
+            contextHandle: snapshot.handle, context: clone(self), vocab: snapshot.vocab, sampler: sampler, closed: false, done: false, reason: LlamaStopReason.None, promptTokens: promptTokens.length, maxTokens: options.maxTokens, maxOutputBytes: options.maxOutputBytes, generated: [], generatedBytes: [], stopTokens: stopTokens, stopNeedles: needles
+        })
+    });
+}
+export fn LlamaGeneration.promptTokenCount(self: &Self): int => read(self._state, state => state.promptTokens);
+export fn LlamaGeneration.finished(self: &Self): bool => read(self._state, state => state.done);
+export fn LlamaGeneration.stopReason(self: &Self): LlamaStopReason => read(self._state, state => state.reason);
+export fn LlamaGeneration.generatedTokens(self: &Self): Result<int[], LlamaError> {
+    return read(self._state, (state: &_GenerationState): Result<int[], LlamaError> => {
+        if state.closed {
+            return Err(_closed("llama.generate.tokens"));
+        }
+        return Ok(clone(state.generated));
+    });
+}
+export fn LlamaGeneration.text(self: &Self): Result<string, LlamaError> {
+    const snapshot = read(self._state, state => new _GenerationState {
+        contextHandle: state.contextHandle, context: clone(state.context), vocab: state.vocab, sampler: state.sampler, closed: state.closed, done: state.done, reason: state.reason, promptTokens: state.promptTokens, maxTokens: state.maxTokens, maxOutputBytes: state.maxOutputBytes, generated: clone(state.generated), generatedBytes: clone(state.generatedBytes), stopTokens: clone(state.stopTokens), stopNeedles: clone(state.stopNeedles)
+    });
+    if snapshot.closed {
+        return Err(_closed("llama.generate.text"));
+    }
+    if snapshot.generated.length == 0 {
+        return Ok("");
+    }
+    const symbols = _symbols()?;
+    const options = new LlamaDetokenizeOptions {
+        removeSpecial: false, unparseSpecial: false, maxBytes: snapshot.maxOutputBytes
+    };
+    return _nativeDetokenize(&symbols, snapshot.vocab, snapshot.generated, &options);
+}
+export fn LlamaGeneration.nextToken(self: &Self, cancellation: &LlamaCancellation): Result<LlamaTokenStep, LlamaError> {
+    const cancelled = cancellation.cancelled();
+    const symbols = _symbols()?;
+    return write(self._state, (state: &mut _GenerationState): Result<LlamaTokenStep, LlamaError> => {
+        if state.closed {
+            return Err(_closed("llama.generate.next"));
+        }
+        if state.done {
+            return Err(_state("llama.generate.next", "llama generation is already finished"));
+        }
+        if cancelled {
+            state.done = true; state.reason = LlamaStopReason.Cancelled; return Ok(new LlamaTokenStep {
+                token: - 1, generated: state.generated.length, finished: true, reason: LlamaStopReason.Cancelled
+            });
+        }
+        const sampled = unsafe _callSamplerSample(unsafe fromAddress(symbols.samplerSample), unsafe fromAddress(state.sampler), unsafe fromAddress(state.contextHandle), - 1); if sampled < 0 {
+            state.done = true; return Err(_error(LlamaErrorKind.SampleFailed, "llama.generate.sample", "llama sampler returned no token"));
+        }
+        if unsafe _callVocabIsEog(unsafe fromAddress(symbols.vocabIsEog), unsafe fromAddress(state.vocab), sampled) {
+            state.done = true; state.reason = LlamaStopReason.EndOfGeneration; return Ok(new LlamaTokenStep {
+                token: sampled, generated: state.generated.length, finished: true, reason: LlamaStopReason.EndOfGeneration
+            });
+        }
+        if _stopToken(state, sampled) {
+            state.done = true; state.reason = LlamaStopReason.StopToken; return Ok(new LlamaTokenStep {
+                token: sampled, generated: state.generated.length, finished: true, reason: LlamaStopReason.StopToken
+            });
+        }
+        const piece = match _tokenPiece(&symbols, state.vocab, sampled) {
+            Ok(value) => value, Err(error) => {
+                state.done = true; return Err(error);
+            }
+        }; const stopped = match _appendGenerated(state, &piece) {
+            Ok(value) => value, Err(error) => {
+                state.done = true; return Err(error);
+            }
+        }; state.generated.push(sampled); unsafe _callSamplerAccept(unsafe fromAddress(symbols.samplerAccept), unsafe fromAddress(state.sampler), sampled); if stopped {
+            state.done = true; state.reason = LlamaStopReason.StopString; return Ok(new LlamaTokenStep {
+                token: sampled, generated: state.generated.length, finished: true, reason: LlamaStopReason.StopString
+            });
+        }
+        if state.generated.length >= state.maxTokens {
+            state.done = true; state.reason = LlamaStopReason.MaxTokens; return Ok(new LlamaTokenStep {
+                token: sampled, generated: state.generated.length, finished: true, reason: LlamaStopReason.MaxTokens
+            });
+        }
+        const decoded = _decodeToken(&symbols, state.contextHandle, sampled); match decoded {
+            Ok(_) => {}, Err(error) => {
+                state.done = true; return Err(error);
+            }
+        }
+        return Ok(new LlamaTokenStep {
+            token: sampled, generated: state.generated.length, finished: false, reason: LlamaStopReason.None
+        });
+    });
+}
+export fn LlamaGeneration.generate(self: &Self, cancellation: &LlamaCancellation): Result<LlamaGenerateResult, LlamaError> {
+    const limit = read(self._state, state => state.maxTokens);
+    let steps = 0;
+    while steps <= limit {
+        const step = self.nextToken(cancellation)?;
+        if step.finished {
+            steps = 0;
+            break;
+        }
+        steps += 1;
+    }
+    if steps != 0 {
+        return Err(_state("llama.generate.loop", "llama generation exceeded its token budget"));
+    }
+    const tokens = self.generatedTokens()?;
+    const text = self.text()?;
+    const reason = self.stopReason();
+    return Ok(new LlamaGenerateResult {
+        tokens: tokens, text: text, reason: reason
+    });
+}
+export fn LlamaGeneration.close(self: &Self): Result<bool, LlamaError> {
+    const symbols = _symbols()?;
+    const captured = write(self._state, (state: &mut _GenerationState): Result<_GenerationClose, LlamaError> => {
+        if state.closed {
+            return Err(_closed("llama.generate.close"));
+        }
+        state.closed = true; state.done = true; const sampler = state.sampler; state.sampler = u64(0); state.generated = []; state.generatedBytes = []; state.stopTokens = []; state.stopNeedles = []; return Ok(new _GenerationClose {
+            sampler: sampler, context: clone(state.context)
+        });
+    });
+    const close = match captured {
+        Ok(value) => value, Err(error) => {
+            return Err(error);
+        }
+    };
+    unsafe _callSamplerFree(unsafe fromAddress(symbols.samplerFree), unsafe fromAddress(close.sampler));
+    write(close.context._state, state => {
+        if state.activeGenerations > 0 {
+            state.activeGenerations -= 1;
+        }
+    });
+    return Ok(true);
+}
+export fn LlamaGeneration.closed(self: &Self): bool => read(self._state, state => state.closed);
+export fn llamaCancellation(): LlamaCancellation => new LlamaCancellation {
+    _state: share(new _CancellationState {
+        cancelled: false
+    })
+};
+export fn LlamaCancellation.cancel(self: &Self) {
+    write(self._state, state => {
+        state.cancelled = true;
+    });
+}
+export fn LlamaCancellation.cancelled(self: &Self): bool => read(self._state, state => state.cancelled);

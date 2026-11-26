@@ -40,7 +40,7 @@ static int32_t event(void *context, const UiEvent *event) {
     return 0;
 }
 int main(int argc, char **argv) {
-    static const uint8_t title[] = "Veyra Software Probe";
+    static const uint8_t title[] = "Teyra Software Probe";
     State state = {0};
     state.smoke = argc == 2 && strcmp(argv[1], "--smoke") == 0;
     int32_t result = vr_ui_run(event, &state, title, sizeof(title) - 1, 160, 100, next_wake);

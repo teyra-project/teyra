@@ -1,0 +1,702 @@
+// Win64 child processes over HANDLE_LIST-restricted CreateProcessW.
+@cfg(os=="windows") {
+    import {Pointer,fromAddress,nullPointer,readBytes} from "std/ffi";
+    import {allocate,release,offset,fill,loadU64,storeU64,storeU32,storeU16} from "std/raw";
+    import {TextBuilder,codeUnitAt,toString,fromUtf8Lossy} from "std/text";
+    import {Future,Deferred,Task,deferred,TaskGroup,ownFuture,sleep} from "std/tasks";
+    import {NativeWaitHandle,NativeWaitResult,waitNative} from "std/io/windows_wait";
+    import {NativeResource,NativeLease,nativeLeaseAddress,ownNativeResource} from "std/ffi/resource";
+    import {windowsProcessIdentity} from "std/io/windows_identity";
+    import {Context} from "std/context";
+    import {Map} from "std/maps";
+    import {monotonicNanos} from "std/time";
+    import {clone,share,write,read,same,replace} from "std/memory";
+
+    import native fn _create(app:Pointer,line:Pointer,processAttrs:Pointer,threadAttrs:Pointer,inherit:int,flags:u32,
+        environment:Pointer,directory:Pointer,startup:Pointer,info:Pointer):int from "kernel32.dll" as "CreateProcessW";
+    import native fn _close(handle:u64):int from "kernel32.dll" as "CloseHandle";
+    import native fn _wait(handle:u64,milliseconds:u32):u32 from "kernel32.dll" as "WaitForSingleObject";
+    import native fn _exitCode(handle:u64,code:&mut u32):int from "kernel32.dll" as "GetExitCodeProcess";
+    import native fn _terminate(handle:u64,code:u32):int from "kernel32.dll" as "TerminateProcess";
+    import native fn _error():u32 from "kernel32.dll" as "GetLastError";
+    import native fn _pipe(r:&mut u64,w:&mut u64,attrs:Pointer,size:u32):int from "kernel32.dll" as "CreatePipe";
+    import native fn _flags(handle:u64,mask:u32,flags:u32):int from "kernel32.dll" as "SetHandleInformation";
+    import native fn _stdHandle(id:u32):u64 from "kernel32.dll" as "GetStdHandle";
+    import native fn _current():u64 from "kernel32.dll" as "GetCurrentProcess";
+    import native fn _duplicate(sourceProcess:u64,handle:u64,targetProcess:u64,result:&mut u64,
+        access:u32,inherit:int,options:u32):int from "kernel32.dll" as "DuplicateHandle";
+    import native fn _open(path:Pointer,access:u32,shareMode:u32,attrs:Pointer,creation:u32,flags:u32,template:u64):u64 from "kernel32.dll" as "CreateFileW";
+    import native fn _initAttrs(list:Pointer,count:u32,flags:u32,size:&mut u64):int from "kernel32.dll" as "InitializeProcThreadAttributeList";
+    import native fn _setAttr(list:Pointer,flags:u32,attribute:u64,value:Pointer,size:u64,previous:Pointer,prevSize:Pointer):int from "kernel32.dll" as "UpdateProcThreadAttribute";
+    import native fn _deleteAttrs(list:Pointer):void from "kernel32.dll" as "DeleteProcThreadAttributeList";
+    import native fn _peek(handle:u64,data:Pointer,size:u32,readCount:Pointer,available:&mut u32,remaining:Pointer):int from "kernel32.dll" as "PeekNamedPipe";
+    import native fn _read(handle:u64,data:Pointer,size:u32,count:&mut u32,overlap:Pointer):int from "kernel32.dll" as "ReadFile";
+    import native fn _pause(ms:u32):void from "kernel32.dll" as "Sleep";
+    import native fn _namedPipe(name:Pointer,mode:u32,pipeMode:u32,instances:u32,outSize:u32,inSize:u32,timeout:u32,attrs:Pointer):u64 from "kernel32.dll" as "CreateNamedPipeW";
+    import native fn _connectPipe(handle:u64,overlap:Pointer):int from "kernel32.dll" as "ConnectNamedPipe";
+    import native fn _readOverlap(handle:u64,data:Pointer,size:u32,count:Pointer,overlap:Pointer):int from "kernel32.dll" as "ReadFile";
+    import native fn _overlapResult(handle:u64,overlap:Pointer,count:&mut u32,wait:int):int from "kernel32.dll" as "GetOverlappedResult";
+    import native fn _cancelOverlap(handle:u64,overlap:Pointer):int from "kernel32.dll" as "CancelIoEx";
+    import native fn _event(attrs:Pointer,manual:int,initial:int,name:Pointer):u64 from "kernel32.dll" as "CreateEventW";
+    import native fn _random(algorithm:Pointer,data:Pointer,count:u32,flags:u32):int from "bcrypt.dll" as "BCryptGenRandom";
+    import native fn _pid():u32 from "kernel32.dll" as "GetCurrentProcessId";
+
+    export struct WindowsOutput {status:int;stdout:string;stderr:string;timedOut:bool;}
+    struct _Pipe {reader:u64;writer:u64;}
+    struct _Child {process:u64;out:u64;err:u64;}
+    struct _Capture {stdout:u8[];stderr:u8[];outDone:bool;errDone:bool;finished:bool;timedOut:bool;status:int;}
+    struct _AsyncStop {child:_Child;started:bool;done:Deferred<Result<null,string>>;}
+    struct _PipeRead {data:u8[];eof:bool;}
+    struct _PipeNative {id:u64;session:Shared<bool>;handle:u64;lease:NativeLease;event:NativeResource;request:u64;buffer:u64;kind:int;pending:bool;live:bool;abandoned:bool;cancelIssued:bool;completion:Deferred<Result<_PipeRead,string>>;done:Deferred<null>;}
+    struct _PipeRegistry {closed:bool;nextId:u64;jobs:Map<u64,Shared<_PipeNative>>;}
+    struct _AsyncBuild {closed:bool;session:Shared<bool>;group:TaskGroup;out:NativeResource|null;err:NativeResource|null;outWriter:NativeLease|null;errWriter:NativeLease|null;monitor:NativeResource|null;stop:Shared<_AsyncStop>|null;}
+    struct _CaptureControl {stdout:u8[];stderr:u8[];outDone:bool;errDone:bool;finished:bool;timedOut:bool;status:int;published:bool;completion:Deferred<Result<WindowsOutput,string>>;}
+    const _INVALID=u64(18446744073709551615);
+    const _INFINITE=u32(4294967295);
+    fn _failure(where:&string):string{
+        const code=unsafe _error();return where+" (Windows error "+toString(code)+")";
+    }
+    fn _drop(handle:u64){if handle!=0&&handle!=_INVALID{unsafe _close(handle);}}
+    fn _free(address:u64){unsafe release(unsafe fromAddress(address));}
+    fn _wide(s:&string):Result<u64,string>{
+        if s.length>=32767{return Err("Windows process string exceeds 32767 UTF-16 units");}
+        const ptr=unsafe allocate(u64(s.length+1)*2);
+        let i=0;while i<s.length {
+            const unit=match codeUnitAt(s,i){Ok(n)=>n,Err(_)=>0};
+            if unit==0{unsafe release(ptr);return Err("process string contains NUL");}
+            unsafe storeU16(unsafe offset(ptr,i64(i)*2),u16(unit));i+=1;
+        }
+        unsafe storeU16(unsafe offset(ptr,i64(i)*2),u16(0));return Ok(ptr.address());
+    }
+    fn _unit(out:&mut TextBuilder,c:u16):Result<null,string>{
+        if out.length()>=32766{return Err("Windows process command line exceeds 32767 UTF-16 units");}
+        out.appendUnit(c);return Ok(null);
+    }
+    fn _quote(out:&mut TextBuilder,arg:&string,program:bool):Result<null,string>{
+        if arg.length>=32767{return Err("Windows process argument too long");}
+        let quote=arg.length==0;let i=0;
+        while i<arg.length{
+            const c=codeUnitAt(arg,i)?;
+            if c==0{return Err("process argument contains NUL");}
+            if c==34 && program{return Err("process executable contains a quote");}
+            if c==32||c==9||c==34{quote=true;}i+=1;
+        }
+        if !quote {
+            if arg.length>32766-out.length(){return Err("Windows process command line exceeds 32767 UTF-16 units");}
+            out.append(arg);return Ok(null);
+        }
+        _unit(out,u16(34))?;i=0;
+        while i<arg.length {
+            let n=0;while i<arg.length && codeUnitAt(arg,i)?==92{n+=1;i+=1;}
+            if i==arg.length || codeUnitAt(arg,i)?==34{n*=2;}
+            while n>0{_unit(out,u16(92))?;n-=1;}
+            if i<arg.length {
+                const c=codeUnitAt(arg,i)?;
+                if c==34{_unit(out,u16(92))?;}
+                _unit(out,u16(c))?;i+=1;
+            }
+        }
+        return _unit(out,u16(34));
+    }
+    fn _line(program:&string,args:&string[]):Result<u64,string>{
+        if program.length==0{return Err("process executable must not be empty");}
+        let b=TextBuilder.make();_quote(b,program,true)?;
+        let i=0;while i<args.length{_unit(b,u16(32))?;_quote(b,args[i],false)?;i+=1;}
+        return _wide(b.finish());
+    }
+    fn _newPipe(attrs:u64,parentReads:bool):Result<_Pipe,string>{
+        let r=u64(0);let w=u64(0);
+        if unsafe _pipe(r,w,unsafe fromAddress(attrs),0)==0{return Err(_failure("CreatePipe"));}
+        let parent=w;if parentReads{parent=r;}
+        if unsafe _flags(parent,1,0)==0 {
+            const e=_failure("SetHandleInformation");_drop(r);_drop(w);return Err(e);
+        }
+        return Ok(new _Pipe{reader:r,writer:w});
+    }
+    fn _stdCopy(index:int,attrs:u64):Result<u64,string>{
+        unsafe _error();
+        const handle=unsafe _stdHandle(u32(4294967286)-u32(index));
+        if handle!=0 && handle!=_INVALID {
+            let duplicate=u64(0);
+            if unsafe _duplicate(unsafe _current(),handle,unsafe _current(),duplicate,0,1,2)==0{return Err(_failure("DuplicateHandle"));}
+            return Ok(duplicate);
+        }
+        const path=_wide("NUL")?;defer {_free(path);}
+        let access=u32(1073741824);if index==0{access=u32(2147483648);}
+        const h=unsafe _open(unsafe fromAddress(path),access,3,unsafe fromAddress(attrs),3,128,0);
+        if h==_INVALID{return Err(_failure("CreateFileW(NUL)"));}return Ok(h);
+    }
+    fn _launch(line:u64,directory:&string,input:u64,out:u64,err:u64):Result<u64,string>{
+        // Resolve the cached getter before a failed native call supplies it.
+        unsafe _error();
+        let cwd=u64(0);if directory.length>0{cwd=_wide(directory)?;}
+        defer {if cwd!=0{_free(cwd);}}
+        let size=u64(0);
+        unsafe _initAttrs(nullPointer(),1,0,size);
+        if size==0||size>1048576{return Err(_failure("InitializeProcThreadAttributeList size"));}
+        const attrs=unsafe allocate(size).address();defer {_free(attrs);}
+        if unsafe _initAttrs(unsafe fromAddress(attrs),1,0,size)==0{return Err(_failure("InitializeProcThreadAttributeList"));}
+        defer {unsafe _deleteAttrs(unsafe fromAddress(attrs));}
+        const frame=unsafe allocate(160);const f=frame.address();defer {_free(f);}
+        unsafe fill(frame,u8(0),160);
+        // 112-byte STARTUPINFOEXW, 24-byte PROCESS_INFORMATION, 3 HANDLEs.
+        unsafe storeU32(frame,u32(112));unsafe storeU32(unsafe offset(frame,60),u32(256));
+        unsafe storeU64(unsafe offset(frame,80),input);unsafe storeU64(unsafe offset(frame,88),out);
+        unsafe storeU64(unsafe offset(frame,96),err);unsafe storeU64(unsafe offset(frame,104),attrs);
+        unsafe storeU64(unsafe offset(frame,136),input);unsafe storeU64(unsafe offset(frame,144),out);unsafe storeU64(unsafe offset(frame,152),err);
+        if unsafe _setAttr(unsafe fromAddress(attrs),0,131074,unsafe offset(frame,136),24,nullPointer(),nullPointer())==0{return Err(_failure("UpdateProcThreadAttribute handle list"));}
+        if unsafe _create(nullPointer(),unsafe fromAddress(line),nullPointer(),nullPointer(),1,524288,nullPointer(),
+            unsafe fromAddress(cwd),clone(frame),unsafe offset(frame,112))==0{return Err(_failure("CreateProcessW"));}
+        _drop(unsafe loadU64(unsafe offset(frame,120)));
+        return Ok(unsafe loadU64(unsafe offset(frame,112)));
+    }
+    fn _attrs():u64 {
+        const sec=unsafe allocate(24);unsafe fill(sec,u8(0),24);
+        unsafe storeU32(sec,u32(24));unsafe storeU32(unsafe offset(sec,16),u32(1));
+        return sec.address();
+    }
+    fn _status(process:u64):Result<int,string>{
+        let code=u32(0);
+        if unsafe _exitCode(process,code)==0{return Err(_failure("GetExitCodeProcess"));}
+        if code>2147483647{return Err("process exit status is outside int range");}
+        return Ok(int(code));
+    }
+    export fn runWindows(program:&string,args:&string[]):Result<int,string>{
+        const line=_line(program,args)?;defer {_free(line);}
+        const sec=_attrs();defer {_free(sec);}
+        const input=_stdCopy(0,sec)?;defer {_drop(input);}
+        const out=_stdCopy(1,sec)?;defer {_drop(out);}
+        const err=_stdCopy(2,sec)?;defer {_drop(err);}
+        // `_launch` passes an explicit HANDLE_LIST, so `run` never inherits
+        // unrelated inheritable handles from the parent process.
+        const process=_launch(line,"",input,out,err)?;defer {_drop(process);}
+        if unsafe _wait(process,_INFINITE)!=0{return Err(_failure("WaitForSingleObject"));}
+        return _status(process);
+    }
+    fn _spawnCapture(program:&string,args:&string[],directory:&string):Result<_Child,string>{
+        unsafe _error();
+        const line=_line(program,args)?;defer {_free(line);}
+        const sec=_attrs();defer {_free(sec);}
+        const input=_newPipe(sec,false)?;_drop(input.writer);defer {_drop(input.reader);}
+        const out=_newPipe(sec,true)?;defer {_drop(out.writer);}
+        const err=match _newPipe(sec,true){Ok(pipe)=>pipe,Err(e)=>{_drop(out.reader);return Err(e);}};
+        defer {_drop(err.writer);}
+        match _launch(line,directory,input.reader,out.writer,err.writer) {
+            Ok(p)=>{return Ok(new _Child{process:p,out:out.reader,err:err.reader});}
+            Err(e)=>{_drop(out.reader);_drop(err.reader);return Err(e);}
+        }
+    }
+    fn _cleanup(c:&_Child){
+        if unsafe _wait(c.process,0)==258 {
+            if unsafe _terminate(c.process,137)!=0{unsafe _wait(c.process,_INFINITE);}
+        }
+        _drop(c.out);_drop(c.err);_drop(c.process);
+    }
+    fn _dropProcess(process:Pointer){_drop(process.address());}
+    async fn _reap(wait:NativeWaitHandle,done:Deferred<Result<null,string>>){
+        defer{wait.cancel();done.cancel();}
+        const result=await ownFuture(wait.future());
+        match result{
+            NativeWaitResult.Signaled=>{done.resolve(Ok(null));},
+            NativeWaitResult.Failed(code)=>{done.resolve(Err("process kernel wait failed ("+toString(code)+")"));},
+            _=>{done.resolve(Err("process kernel wait did not signal completion"));}
+        }
+    }
+    fn _makeReaper(process:u64,done:Deferred<Result<null,string>>):Future<null>{
+        const resource=match unsafe ownNativeResource(unsafe fromAddress(process),_dropProcess){
+            Ok(value)=>value,Err(error)=>{_drop(process);done.resolve(Err(error));return Future.ready(null);}
+        };
+        const wait=match unsafe waitNative(resource,-1){
+            Ok(value)=>value,Err(error)=>{resource.close();done.resolve(Err(error));return Future.ready(null);}
+        };
+        // The separate wait lease owns the process handle until terminal wait
+        // retirement. No foreign operation retains a Teyra buffer or callback.
+        resource.close();
+        const future=_reap(clone(wait),clone(done));
+        // Also covers shutdown/cancellation before the coroutine's first poll.
+        match future.task(){task:Task=>{task.onFinish(()=>{wait.cancel();done.cancel();});},null=>{wait.cancel();done.cancel();}}
+        return future;
+    }
+    fn _stopAsync(owner:&Shared<_AsyncStop>):Future<Result<null,string>>{
+        const done=read(owner,state=>clone(state.done));
+        const claimed=write(owner,(state:&mut _AsyncStop):_Child|null=>{
+            if state.started{return null;}state.started=true;return clone(state.child);
+        });
+        match claimed{child:_Child=>{
+            _drop(child.out);_drop(child.err);
+            const state=unsafe _wait(child.process,0);
+            if state==0{_drop(child.process);done.resolve(Ok(null));return done.future();}
+            if state!=258{const error=_failure("WaitForSingleObject");_drop(child.process);done.resolve(Err(error));return done.future();}
+            const terminated=unsafe _terminate(child.process,137);const code=unsafe _error();
+            if terminated==0&&unsafe _wait(child.process,0)!=0{
+                _drop(child.process);done.resolve(Err("TerminateProcess failed ("+toString(code)+")"));return done.future();
+            }
+            // Both producer creation and the native wait must escape a caller
+            // group that is already cancelling. This callback runs immediately.
+            TaskGroup.detached(()=>_makeReaper(child.process,clone(done)));
+        },null=>{}}
+        return done.future();
+    }
+    fn _drain(handle:u64,buf:u64,data:&mut u8[],limit:int):Result<bool,string>{
+        let available=u32(0);
+        if unsafe _peek(handle,nullPointer(),0,nullPointer(),available,nullPointer())==0 {
+            const error=unsafe _error();if error==109||error==232{return Ok(true);}
+            return Err("PeekNamedPipe failed ("+toString(error)+")");
+        }
+        if available==0{return Ok(false);}
+        if available>u32(limit-data.length){return Err("process output exceeds byte limit");}
+        let size=available;if size>16384{size=16384;}
+        let got=u32(0);
+        if unsafe _read(handle,unsafe fromAddress(buf),size,got,nullPointer())==0{return Err(_failure("ReadFile"));}
+        if got>size{return Err("invalid pipe read length");}
+        data.pushAll(unsafe readBytes(unsafe fromAddress(buf),int(got))?);
+        return Ok(false);
+    }
+    fn _pump(c:&_Child,state:&mut _Capture,buf:u64,limit:int,deadline:u64):Result<bool,string>{
+        if !state.outDone {state.outDone=_drain(c.out,buf,state.stdout,limit)?;}
+        if !state.errDone {state.errDone=_drain(c.err,buf,state.stderr,limit)?;}
+        if !state.finished {
+            const ready=unsafe _wait(c.process,0);
+            if ready==0 {state.status=_status(c.process)?;state.finished=true;}
+            else if ready!=258{return Err(_failure("WaitForSingleObject"));}
+        }
+        if state.finished&&state.outDone&&state.errDone{return Ok(true);}
+        if deadline!=0&&monotonicNanos()>=deadline {
+            state.timedOut=true;
+            if !state.finished{state.status=137;}return Ok(true);
+        }
+        return Ok(false);
+    }
+    fn _newState():_Capture=>new _Capture{stdout:[],stderr:[],outDone:false,errDone:false,finished:false,timedOut:false,status:0};
+    fn _output(s:&_Capture):WindowsOutput=>new WindowsOutput{status:s.status,stdout:fromUtf8Lossy(s.stdout),stderr:fromUtf8Lossy(s.stderr),timedOut:s.timedOut};
+    fn _deadline(ms:int):u64 {if ms<=0{return 0;}return monotonicNanos()+u64(ms)*1000000;}
+    fn _pipeAbandon(job:&Shared<_PipeNative>){
+        const request=write(job,state=>{state.abandoned=true;if !state.live||!state.pending||state.cancelIssued{return u64(0);}state.cancelIssued=true;return state.request;});
+        if request!=0{unsafe _cancelOverlap(read(job,state=>state.handle),unsafe fromAddress(request));}
+    }
+    fn _pipeFinish(registry:&Shared<_PipeRegistry>,job:&Shared<_PipeNative>,result:Result<_PipeRead,string>){
+        const packet=write(job,(state:&mut _PipeNative):_PipeNative|null=>{if !state.live{return null;}if state.pending{panic("cannot release an incomplete process pipe operation");}state.live=false;return clone(state);});
+        match packet{value:_PipeNative=>{
+            write(registry,state=>{state.jobs.remove(value.id);});
+            if value.buffer!=0{_free(value.buffer);}_free(value.request);value.event.close();value.lease.release();
+            if !value.abandoned{value.completion.resolve(result);}value.done.resolve(null);
+        },null=>{}}
+    }
+    fn _pipeTerminal(job:&Shared<_PipeNative>,wait:bool):Result<_PipeRead,string>|null{
+        const packet=read(job,state=>clone(state));let count=u32(0);let blocking=0;if wait{blocking=1;}
+        const status=unsafe _overlapResult(packet.handle,unsafe fromAddress(packet.request),count,blocking);let code=u32(0);if status==0{code=unsafe _error();}
+        if status==0&&(code==996||code==997){return null;}
+        write(job,state=>{state.pending=false;});
+        if packet.kind==0&&(status!=0||code==535){return Ok(new _PipeRead{data:[],eof:false});}
+        if status==0{if packet.kind==1&&(code==109||code==232){return Ok(new _PipeRead{data:[],eof:true});}return Err("overlapped process pipe failed (Windows "+toString(code)+")");}
+        if count>16384{return Err("native pipe exceeded its owned read buffer");}
+        if packet.abandoned{return Ok(new _PipeRead{data:[],eof:count==0});}
+        const bytes=match unsafe readBytes(unsafe fromAddress(packet.buffer),int(count)){Ok(value)=>value,Err(error)=>{return Err(error);}};
+        return Ok(new _PipeRead{data:bytes,eof:count==0});
+    }
+    fn _pipeShutdown(registry:&Shared<_PipeRegistry>){
+        const jobs=write(registry,state=>{state.closed=true;return state.jobs.values();});let i=0;
+        while i<jobs.length{
+            const job=clone(jobs[i]);_pipeAbandon(job);
+            if read(job,state=>state.live){
+                const result=match _pipeTerminal(job,true){value:Result<_PipeRead,string>=>value,null=>{panic("cannot drain process pipe native storage at shutdown");}};
+                _pipeFinish(registry,job,result);
+            }i+=1;
+        }
+    }
+    fn _pipeRegistry():Result<Shared<_PipeRegistry>,string>{
+        const channel=Context<Shared<_PipeRegistry>>.typed();match channel.get(){value:Shared<_PipeRegistry>=>{return Ok(value);},null=>{}}
+        unsafe _error();const registry=share(new _PipeRegistry{closed:false,nextId:1,jobs:Map<u64,Shared<_PipeNative>>.make()});
+        if !channel.initDefault(clone(registry),()=>_pipeShutdown(registry)){return Err("process pipe registry is shutting down");}return Ok(registry);
+    }
+    export fn pendingWindowsPipeOperations():int{match Context<Shared<_PipeRegistry>>.typed().get(){value:Shared<_PipeRegistry>=>{return read(value,state=>state.jobs.size());},null=>{return 0;}}}
+    async fn _pipeComplete(registry:Shared<_PipeRegistry>,job:Shared<_PipeNative>,first:NativeWaitHandle){
+        let wait=clone(first);defer{wait.cancel();}
+        while read(job,state=>state.live){
+            const result=await ownFuture(wait.future());wait.cancel();
+            match result{NativeWaitResult.Signaled=>{},_=>{read(job,state=>clone(state.completion)).resolve(Err("process pipe kernel wait was removed or failed"));_pipeAbandon(job);}}
+            match _pipeTerminal(job,false){value:Result<_PipeRead,string>=>{_pipeFinish(registry,job,value);return;},null=>{}}
+            read(job,state=>clone(state.completion)).resolve(Err("process pipe event preceded native terminal status"));_pipeAbandon(job);
+            while true{
+                match unsafe waitNative(read(job,state=>clone(state.event)),-1){Ok(value)=>{wait=value;break;},Err(_)=>{
+                    await sleep(1);match _pipeTerminal(job,false){value:Result<_PipeRead,string>=>{_pipeFinish(registry,job,value);return;},null=>{}}
+                }}
+            }
+        }
+    }
+    fn _copyPipeRead(value:&Result<_PipeRead,string>):Result<_PipeRead,string>=>clone<Result<_PipeRead,string>>(value);
+    fn _beginPipe(resource:&NativeResource,kind:int,session:&Shared<bool>):Result<Future<Result<_PipeRead,string>>,string>{
+        const registry=_pipeRegistry()?;
+        const id=read(registry,state=>{if state.closed||state.jobs.size()>=32||state.nextId==u64(18446744073709551615){return u64(0);}return state.nextId;});
+        if id==0{return Err("process pipe registry is closed or at capacity");}
+        const lease=resource.acquire()?;const handle=match unsafe nativeLeaseAddress(lease){Ok(value)=>value.address(),Err(error)=>{lease.release();return Err(error);}};
+        const event=unsafe _event(nullPointer(),1,0,nullPointer());if event==0{const error=_failure("CreateEventW(process pipe)");lease.release();return Err(error);}
+        const owned=match unsafe ownNativeResource(unsafe fromAddress(event),_dropProcess){Ok(value)=>value,Err(error)=>{_drop(event);lease.release();return Err(error);}};
+        const request=unsafe allocate(40).address();unsafe fill(unsafe fromAddress(request),u8(0),40);unsafe storeU64(unsafe fromAddress(request+24),event);
+        let buffer=u64(0);if kind==1{buffer=unsafe allocate(16384).address();}
+        const completion=deferred<Result<_PipeRead,string>>();
+        const job=share(new _PipeNative{id:id,session:clone(session),handle:handle,lease:lease,event:clone(owned),request:request,buffer:buffer,kind:kind,pending:false,live:true,abandoned:false,cancelIssued:false,completion:clone(completion),done:deferred<null>()});
+        write(registry,state=>{state.nextId+=1;state.jobs.set(id,clone(job));});
+        let timeout= -1;if kind==0{timeout=1000;}
+        const wait=match TaskGroup.detached(()=>unsafe waitNative(owned,timeout)){Ok(value)=>value,Err(error)=>{_pipeFinish(registry,job,Err(error));return Err("cannot register process pipe kernel wait");}};
+        let status=0;if kind==0{status=unsafe _connectPipe(handle,unsafe fromAddress(request));}else{status=unsafe _readOverlap(handle,unsafe fromAddress(buffer),16384,unsafe fromAddress(request+32),unsafe fromAddress(request));}
+        let code=u32(0);if status==0{code=unsafe _error();}
+        if status==0&&code==997{
+            write(job,state=>{state.pending=true;});TaskGroup.detached(()=>_pipeComplete(clone(registry),clone(job),clone(wait)));
+        }else{
+            let result:Result<_PipeRead,string>=Err("process pipe submission failed (Windows "+toString(code)+")");
+            if status!=0{result=match _pipeTerminal(job,false){value:Result<_PipeRead,string>=>value,null=>{panic("synchronous pipe completion remained pending");}};}
+            else if kind==0&&code==535{result=Ok(new _PipeRead{data:[],eof:false});}
+            else if kind==1&&(code==109||code==232){result=Ok(new _PipeRead{data:[],eof:true});}
+            _pipeFinish(registry,job,result);wait.cancel();
+        }
+        const future=completion.future().mapOwned(_copyPipeRead);
+        match future.task(){task:Task=>{task.onFinish(()=>{if completion.future().isCancelled(){_pipeAbandon(job);}});},null=>{}}
+        return Ok(future);
+    }
+    fn _pipeName():Result<string,string>{
+        const data=unsafe allocate(16).address();defer{_free(data);}
+        const status=unsafe _random(nullPointer(),unsafe fromAddress(data),16,2);
+        if status!=0{return Err("cannot generate a private process pipe name (status "+toString(status)+")");}
+        return Ok("\\\\.\\pipe\\teyra-process-"+toString(unsafe _pid())+"-"+toString(unsafe loadU64(unsafe fromAddress(data)))+"-"+toString(unsafe loadU64(unsafe fromAddress(data+8))));
+    }
+    async fn _createAsyncPipe(build:Shared<_AsyncBuild>,errorStream:bool,attrs:u64):Result<null,string>{
+        unsafe _error();if read(build,state=>state.closed){return Err("process capture is closing");}
+        const name=_wide(_pipeName()?)?;defer{_free(name);}
+        const server=unsafe _namedPipe(unsafe fromAddress(name),u32(0x40080001),8,1,16384,16384,0,nullPointer());
+        if server==_INVALID{return Err(_failure("CreateNamedPipeW(process capture)"));}
+        const reader=match unsafe ownNativeResource(unsafe fromAddress(server),_dropProcess){Ok(value)=>value,Err(error)=>{_drop(server);return Err(error);}};
+        if !write(build,state=>{if state.closed{return false;}if errorStream{state.err=clone(reader);}else{state.out=clone(reader);}return true;}){reader.close();return Err("process capture closed during pipe construction");}
+        const accept=_beginPipe(reader,0,read(build,state=>clone(state.session)))?;defer{accept.cancel();}
+        const client=unsafe _open(unsafe fromAddress(name),u32(0x40000000),0,unsafe fromAddress(attrs),3,u32(0x00110080),0);
+        if client==_INVALID{return Err(_failure("CreateFileW(process pipe writer)"));}
+        const writer=match unsafe ownNativeResource(unsafe fromAddress(client),_dropProcess){Ok(value)=>value,Err(error)=>{_drop(client);return Err(error);}};defer{writer.close();}
+        const lease=writer.acquire()?;
+        if !write(build,state=>{if state.closed{return false;}if errorStream{state.errWriter=clone(lease);}else{state.outWriter=clone(lease);}return true;}){lease.release();return Err("process capture closed during writer construction");}
+        (await ownFuture(accept))?;return Ok(null);
+    }
+    async fn _spawnAsyncCapture(build:Shared<_AsyncBuild>,program:string,args:string[],directory:string):Result<null,string>{
+        const line=_line(program,args)?;defer{_free(line);}const sec=_attrs();defer{_free(sec);}
+        (await ownFuture(_createAsyncPipe(clone(build),false,sec)))?;
+        (await ownFuture(_createAsyncPipe(clone(build),true,sec)))?;
+        if read(build,state=>state.closed){return Err("process capture closed before launch");}
+        const out=match read(build,state=>clone(state.outWriter)){value:NativeLease=>value,null=>{return Err("missing process stdout writer");}};
+        const err=match read(build,state=>clone(state.errWriter)){value:NativeLease=>value,null=>{return Err("missing process stderr writer");}};
+        const outHandle=unsafe nativeLeaseAddress(out)?;const errHandle=unsafe nativeLeaseAddress(err)?;
+        const input=_newPipe(sec,false)?;_drop(input.writer);defer{_drop(input.reader);}
+        const launched=_launch(line,directory,input.reader,outHandle.address(),errHandle.address());out.release();err.release();
+        const process=launched?;
+        const stop=share(new _AsyncStop{child:new _Child{process:process,out:0,err:0},started:false,done:deferred<Result<null,string>>()});
+        if !write(build,state=>{if state.closed{return false;}state.stop=clone(stop);return true;}){_stopAsync(stop);return Err("process capture closed during launch");}
+        return Ok(null);
+    }
+    fn _closeAsyncBuild(build:&Shared<_AsyncBuild>):Future<Result<null,string>>{
+        const packet=write(build,(state:&mut _AsyncBuild):_AsyncBuild|null=>{if state.closed{return null;}state.closed=true;return clone(state);});
+        match packet{value:_AsyncBuild=>{
+            value.group.cancel();
+            match clone(value.outWriter){lease:NativeLease=>{lease.release();},null=>{}}match clone(value.errWriter){lease:NativeLease=>{lease.release();},null=>{}}
+            match clone(value.out){resource:NativeResource=>{resource.close();},null=>{}}match clone(value.err){resource:NativeResource=>{resource.close();},null=>{}}
+            match clone(value.monitor){resource:NativeResource=>{resource.close();},null=>{}}
+        },null=>{}}
+        match read(build,state=>clone(state.stop)){value:Shared<_AsyncStop>=>{return _stopAsync(value);},null=>{return Future.ready(Ok(null));}}
+    }
+    async fn _drainAsyncBuild(build:Shared<_AsyncBuild>){
+        const session=read(build,state=>clone(state.session));
+        match Context<Shared<_PipeRegistry>>.typed().get(){registry:Shared<_PipeRegistry>=>{
+            const jobs=read(registry,state=>state.jobs.values());let i=0;while i<jobs.length{
+                if read(jobs[i],state=>same(state.session,session)){await read(jobs[i],state=>clone(state.done)).future();}i+=1;
+            }
+        },null=>{}}
+    }
+    fn _captureError(control:&Shared<_CaptureControl>,error:string){
+        const done=write(control,(state:&mut _CaptureControl):Deferred<Result<WindowsOutput,string>>|null=>{if state.published{return null;}state.published=true;return clone(state.completion);});
+        match done{value:Deferred<Result<WindowsOutput,string>>=>{value.resolve(Err(error));},null=>{}}
+    }
+    fn _captureOutput(state:&_CaptureControl):WindowsOutput=>new WindowsOutput{status:state.status,stdout:fromUtf8Lossy(state.stdout),stderr:fromUtf8Lossy(state.stderr),timedOut:state.timedOut};
+    fn _captureReady(control:&Shared<_CaptureControl>){
+        const result=write(control,(state:&mut _CaptureControl):WindowsOutput|null=>{
+            if state.published||!state.finished||!state.outDone||!state.errDone{return null;}
+            state.published=true;return _captureOutput(state);
+        });
+        match result{value:WindowsOutput=>{read(control,state=>clone(state.completion)).resolve(Ok(value));},null=>{}}
+    }
+    async fn _capturePipe(reader:NativeResource,session:Shared<bool>,control:Shared<_CaptureControl>,errorStream:bool,limit:int){
+        let chunks=0;
+        while !read(control,state=>state.published){
+            const future=match _beginPipe(reader,1,session){Ok(value)=>value,Err(error)=>{_captureError(control,error);return;}};
+            const result=await ownFuture(future);
+            match result{Err(error)=>{_captureError(control,error);return;},Ok(chunk)=>{
+                const progress=write(control,(state:&mut _CaptureControl):Result<bool,string>=>{
+                    if state.published{return Ok(false);}
+                    if errorStream{
+                        if chunk.data.length>limit-state.stderr.length{return Err("process output exceeds byte limit");}
+                        state.stderr.pushAll(chunk.data);state.errDone=chunk.eof;
+                    }else{
+                        if chunk.data.length>limit-state.stdout.length{return Err("process output exceeds byte limit");}
+                        state.stdout.pushAll(chunk.data);state.outDone=chunk.eof;
+                    }return Ok(!chunk.eof);
+                });
+                _captureReady(control);match progress{Err(error)=>{_captureError(control,error);return;},Ok(again)=>{if !again{return;}chunks+=1;if chunks%16==0{await sleep(0);}}}
+            }}
+        }
+    }
+    async fn _captureProcess(resource:NativeResource,control:Shared<_CaptureControl>){
+        defer{resource.close();}
+        const wait=match unsafe waitNative(resource,-1){Ok(value)=>value,Err(error)=>{_captureError(control,error);return;}};defer{wait.cancel();}
+        const signal=await ownFuture(wait.future());
+        match signal{NativeWaitResult.Signaled=>{},_=>{_captureError(control,"process exit kernel wait failed");return;}}
+        const lease=match resource.acquire(){Ok(value)=>value,Err(error)=>{_captureError(control,error);return;}};defer{lease.release();}
+        const handle=match unsafe nativeLeaseAddress(lease){Ok(value)=>value.address(),Err(error)=>{_captureError(control,error);return;}};
+        match _status(handle){Ok(status)=>{write(control,state=>{state.status=status;state.finished=true;});_captureReady(control);},Err(error)=>{_captureError(control,error);}}
+    }
+    fn _monitorProcess(build:&Shared<_AsyncBuild>,control:&Shared<_CaptureControl>):Result<null,string>{
+        const stop=match read(build,state=>clone(state.stop)){value:Shared<_AsyncStop>=>value,null=>{return Err("missing launched process");}};
+        const process=read(stop,state=>state.child.process);let duplicate=u64(0);
+        if unsafe _duplicate(unsafe _current(),process,unsafe _current(),duplicate,0,0,2)==0{return Err(_failure("DuplicateHandle(process monitor)"));}
+        const resource=match unsafe ownNativeResource(unsafe fromAddress(duplicate),_dropProcess){Ok(value)=>value,Err(error)=>{_drop(duplicate);return Err(error);}};
+        if !write(build,state=>{if state.closed{return false;}state.monitor=clone(resource);return true;}){resource.close();return Err("process capture closed before monitor");}
+        read(build,state=>clone(state.group)).run(()=>_captureProcess(clone(resource),clone(control)));return Ok(null);
+    }
+    async fn _captureDeadline(control:Shared<_CaptureControl>,deadline:u64){
+        const now=monotonicNanos();if deadline>now{let delay=(deadline-now)/1000000+1;if delay>2147483647{delay=2147483647;}await sleep(int(delay));}
+        const result=write(control,(state:&mut _CaptureControl):WindowsOutput|null=>{
+            if state.published{return null;}state.published=true;state.timedOut=true;if !state.finished{state.status=137;}return _captureOutput(state);
+        });
+        match result{value:WindowsOutput=>{read(control,state=>clone(state.completion)).resolve(Ok(value));},null=>{}}
+    }
+    export fn captureWindows(program:&string,args:&string[],directory:&string,ms:int,limit:int):Result<WindowsOutput,string>{
+        if limit<0{return Err("process output byte limit must be nonnegative");}
+        const deadline=_deadline(ms);const child=_spawnCapture(program,args,directory)?;defer {_cleanup(child);}
+        const buf=unsafe allocate(16384).address();defer {_free(buf);}
+        let state=_newState();
+        while !_pump(child,state,buf,limit,deadline)?{unsafe _pause(1);}
+        return Ok(_output(state));
+    }
+    export async fn captureWindowsAsync(program:string,args:string[],directory:string,ms:int,limit:int):Result<WindowsOutput,string>{
+        if limit<0{return Err("process output byte limit must be nonnegative");}
+        const deadline=_deadline(ms);const group=TaskGroup.make();const session=share(false);
+        const build=share(new _AsyncBuild{closed:false,session:session,group:clone(group),out:null,err:null,outWriter:null,errWriter:null,monitor:null,stop:null});defer{_closeAsyncBuild(build);}
+        const control=share(new _CaptureControl{stdout:[],stderr:[],outDone:false,errDone:false,finished:false,timedOut:false,status:0,published:false,completion:deferred<Result<WindowsOutput,string>>()});
+        const launched=await ownFuture(group.run(()=>_spawnAsyncCapture(clone(build),program,clone(args),directory)));
+        let result:Result<WindowsOutput,string>=Err("process capture did not initialize");
+        match launched{Err(error)=>{result=Err(error);},Ok(_)=>{
+            match _monitorProcess(build,control){Err(error)=>{_captureError(control,error);},Ok(_)=>{
+                const out=match read(build,state=>clone(state.out)){value:NativeResource=>value,null=>{panic("missing process stdout reader");}};
+                const err=match read(build,state=>clone(state.err)){value:NativeResource=>value,null=>{panic("missing process stderr reader");}};
+                group.run(()=>_capturePipe(clone(out),read(build,state=>clone(state.session)),clone(control),false,limit));
+                group.run(()=>_capturePipe(clone(err),read(build,state=>clone(state.session)),clone(control),true,limit));
+                if deadline!=0{group.run(()=>_captureDeadline(clone(control),deadline));}
+            }}
+            result=await ownFuture(read(control,state=>clone(state.completion)).future());
+        }}
+        const stopped=await ownFuture(_closeAsyncBuild(build));await ownFuture(_drainAsyncBuild(clone(build)));stopped?;return result;
+    }
+    // Interactive owner-executor child. Synchronous poll/write never retain
+    // caller storage or block for pipe capacity; an empty write means retry.
+    import {storeU8,loadU32} from "std/raw";
+    import {architecture} from "std/platform";
+    import {slice as _childSlice} from "std/text";
+    import native fn _childWrite(handle:u64,data:Pointer,size:u32,count:&mut u32,overlap:Pointer):int from "kernel32.dll" as "WriteFile";
+    import native fn _childJob(attrs:Pointer,name:Pointer):u64 from "kernel32.dll" as "CreateJobObjectW";
+    import native fn _childSetJob(job:u64,kind:int,data:Pointer,size:u32):int from "kernel32.dll" as "SetInformationJobObject";
+    import native fn _childAssignJob(job:u64,process:u64):int from "kernel32.dll" as "AssignProcessToJobObject";
+    import native fn _childEndJob(job:u64,status:u32):int from "kernel32.dll" as "TerminateJobObject";
+    import native fn _childQueryJob(job:u64,kind:int,data:Pointer,size:u32,returned:Pointer):int from "kernel32.dll" as "QueryInformationJobObject";
+    import native fn _childProcessId(process:u64):u32 from "kernel32.dll" as "GetProcessId";
+    import native fn _childResume(thread:u64):u32 from "kernel32.dll" as "ResumeThread";
+    import native fn _childCompare(left:Pointer,leftLength:int,right:Pointer,rightLength:int,ignoreCase:int):int from "kernel32.dll" as "CompareStringOrdinal";
+    export struct WindowsChild{private _state:Shared<_InteractiveChild>;}
+    export struct ChildProcessIdentity{pid:u32;creationTime:u64;userSid:string;}
+    export struct WindowsChunk{output:u8[];error:u8[];stdoutClosed:bool;stderrClosed:bool;exitStatus:int|null;closed:bool;}
+    struct _InteractiveChild{process:u64;input:u64;out:u64;err:u64;job:u64;stopped:bool;inputClosed:bool;outClosed:bool;errClosed:bool;exitStatus:int|null;stopping:Deferred<Result<null,string>>|null;}
+    struct _EnvironmentEntry{key:string;value:string;pointer:u64;}
+    fn _interactiveSnapshot(child:&WindowsChild):_InteractiveChild=>read(child._state,state=>clone<_InteractiveChild>(state));
+    fn _interactiveEnvironment(values:&string[]):Result<u64,string>{
+        if values.length>1024{return Err("Windows child environment exceeds1024 entries");}
+        let entries:_EnvironmentEntry[]=[];const allocated=share<u64[]>([]);
+        // A defer captures a snapshot of ordinary arrays. Retain this shared
+        // allocation ledger before the first fallible key conversion instead.
+        defer{const pointers=write(allocated,list=>replace(list,[]));let i=0;while i<pointers.length{_free(pointers[i]);i+=1;}}
+        let total=1;let i=0;
+        while i<values.length{
+            const value=values[i];if value.length>=32767{return Err("Windows environment entry exceeds32766 UTF16 units");}let split=-1;let at=0;
+            while at<value.length{const unit=codeUnitAt(value,at)?;if unit==0{return Err("process environment contains NUL");}if unit==61&&split<0{split=at;}at+=1;}
+            if split<=0{return Err("process environment entry requires a nonempty key and equals sign");}
+            if value.length+1>32767-total{return Err("Windows child environment exceeds32767 UTF16 units");}total+=value.length+1;
+            const key=_childSlice(value,0,split);const pointer=_wide(key)?;write(allocated,list=>{list.push(pointer);});
+            entries.push(new _EnvironmentEntry{key:key,value:value,pointer:pointer});i+=1;
+        }
+        // Windows keys are ordinal case-insensitive, not locale-folded text.
+        i=1;while i<entries.length{let j=i;while j>0{
+            const order=unsafe _childCompare(unsafe fromAddress(entries[j-1].pointer),entries[j-1].key.length,unsafe fromAddress(entries[j].pointer),entries[j].key.length,1);
+            if order==0{return Err(_failure("CompareStringOrdinal(environment)"));}if order==2{return Err("duplicate Windows environment key");}if order==1{break;}
+            const left=clone<_EnvironmentEntry>(entries[j-1]);entries[j-1]=clone<_EnvironmentEntry>(entries[j]);entries[j]=left;j-=1;
+        }i+=1;}
+        if entries.length==0{total=2;}
+        const block=unsafe allocate(u64(total)*2).address();unsafe fill(unsafe fromAddress(block),u8(0),u64(total)*2);
+        let at=0;i=0;while i<entries.length{let unit=0;while unit<entries[i].value.length{
+            unsafe storeU16(unsafe fromAddress(block+u64(at)*2),u16(codeUnitAt(entries[i].value,unit)?));at+=1;unit+=1;
+        }at+=1;i+=1;}return Ok(block);
+    }
+    fn _interactiveInput(attrs:u64):Result<_Pipe,string>{
+        const name=_wide(_pipeName()?)?;defer{_free(name);}
+        const server=unsafe _namedPipe(unsafe fromAddress(name),u32(0x80002),u32(9),1,4096,4096,0,nullPointer());
+        if server==_INVALID{return Err(_failure("CreateNamedPipeW(child stdin)"));}
+        const keep=share(false);defer{if !read(keep,value=>value){_drop(server);}}
+        const listening=unsafe _connectPipe(server,nullPointer());if listening==0&&unsafe _error()!=536{return Err(_failure("ConnectNamedPipe(child stdin listen)"));}
+        const client=unsafe _open(unsafe fromAddress(name),u32(0x80000000),0,unsafe fromAddress(attrs),3,u32(0x00110080),0);
+        if client==_INVALID{return Err(_failure("CreateFileW(child stdin)"));}
+        defer{if !read(keep,value=>value){_drop(client);}}
+        if unsafe _connectPipe(server,nullPointer())==0&&unsafe _error()!=535{return Err(_failure("ConnectNamedPipe(child stdin connected)"));}
+        write(keep,value=>{value=true;});return Ok(new _Pipe{reader:client,writer:server});
+    }
+    fn _interactiveJob():Result<u64,string>{
+        const job=unsafe _childJob(nullPointer(),nullPointer());if job==0{return Err(_failure("CreateJobObjectW"));}
+        const limits=unsafe allocate(144).address();defer{_free(limits);}
+        unsafe fill(unsafe fromAddress(limits),u8(0),144);unsafe storeU32(unsafe fromAddress(limits+16),u32(0x2000));
+        if unsafe _childSetJob(job,9,unsafe fromAddress(limits),144)==0{const error=_failure("SetInformationJobObject(KILL_ON_JOB_CLOSE)");_drop(job);return Err(error);}return Ok(job);
+    }
+    fn _interactiveLaunch(line:u64,directory:&string,input:u64,out:u64,err:u64,environment:u64,job:u64):Result<u64,string>{
+        let cwd=u64(0);if directory.length>0{cwd=_wide(directory)?;}defer{if cwd!=0{_free(cwd);}}
+        let size=u64(0);unsafe _initAttrs(nullPointer(),1,0,size);if size==0||size>1048576{return Err(_failure("InitializeProcThreadAttributeList size"));}
+        const attrs=unsafe allocate(size).address();defer{_free(attrs);}
+        if unsafe _initAttrs(unsafe fromAddress(attrs),1,0,size)==0{return Err(_failure("InitializeProcThreadAttributeList"));}defer{unsafe _deleteAttrs(unsafe fromAddress(attrs));}
+        const frame=unsafe allocate(160).address();defer{_free(frame);}unsafe fill(unsafe fromAddress(frame),u8(0),160);
+        unsafe storeU32(unsafe fromAddress(frame),112);unsafe storeU32(unsafe fromAddress(frame+60),256);
+        unsafe storeU64(unsafe fromAddress(frame+80),input);unsafe storeU64(unsafe fromAddress(frame+88),out);unsafe storeU64(unsafe fromAddress(frame+96),err);unsafe storeU64(unsafe fromAddress(frame+104),attrs);
+        unsafe storeU64(unsafe fromAddress(frame+136),input);unsafe storeU64(unsafe fromAddress(frame+144),out);unsafe storeU64(unsafe fromAddress(frame+152),err);
+        if unsafe _setAttr(unsafe fromAddress(attrs),0,131074,unsafe fromAddress(frame+136),24,nullPointer(),nullPointer())==0{return Err(_failure("UpdateProcThreadAttribute(HANDLE_LIST)"));}
+        // STARTUPINFOEXW + UNICODE_ENVIRONMENT + CREATE_SUSPENDED. Assign the
+        // restricted job before any application code can create descendants.
+        if unsafe _create(nullPointer(),unsafe fromAddress(line),nullPointer(),nullPointer(),1,u32(0x80404),unsafe fromAddress(environment),unsafe fromAddress(cwd),unsafe fromAddress(frame),unsafe fromAddress(frame+112))==0{return Err(_failure("CreateProcessW(interactive)"));}
+        const process=unsafe loadU64(unsafe fromAddress(frame+112));const thread=unsafe loadU64(unsafe fromAddress(frame+120));defer{_drop(thread);}
+        let failure="";
+        if job!=0&&unsafe _childAssignJob(job,process)==0{failure=_failure("AssignProcessToJobObject");}
+        if failure==""&&unsafe _childResume(thread)==u32(4294967295){failure=_failure("ResumeThread");}
+        if failure!=""{
+            if unsafe _terminate(process,137)==0||unsafe _wait(process,5000)!=0{panic("cannot drain failed suspended Windows child launch");}
+            _drop(process);return Err(failure);
+        }return Ok(process);
+    }
+    export fn startWindowsChildWithOptions(program:&string,arguments:&string[],directory:&string,environment:&string[],customEnvironment:bool,ownGroup:bool):Result<WindowsChild,string>{
+        if architecture()!="x86_64"{return Err("interactive Windows child requires verified Win64 x86_64 ABI");}
+        unsafe _error();const line=_line(program,arguments)?;defer{_free(line);}
+        let env=u64(0);if customEnvironment{env=_interactiveEnvironment(environment)?;}defer{if env!=0{_free(env);}}
+        const attrs=_attrs();defer{_free(attrs);}
+        const input=_interactiveInput(attrs)?;defer{_drop(input.reader);}
+        const out=match _newPipe(attrs,true){Ok(value)=>value,Err(error)=>{_drop(input.writer);return Err(error);}};defer{_drop(out.writer);}
+        const err=match _newPipe(attrs,true){Ok(value)=>value,Err(error)=>{_drop(input.writer);_drop(out.reader);return Err(error);}};defer{_drop(err.writer);}
+        let job=u64(0);if ownGroup{match _interactiveJob(){Ok(value)=>{job=value;},Err(error)=>{_drop(input.writer);_drop(out.reader);_drop(err.reader);return Err(error);}}}
+        const process=match _interactiveLaunch(line,directory,input.reader,out.writer,err.writer,env,job){Ok(value)=>value,Err(error)=>{_drop(input.writer);_drop(out.reader);_drop(err.reader);_drop(job);return Err(error);}};
+        return Ok(new WindowsChild{_state:share(new _InteractiveChild{process:process,input:input.writer,out:out.reader,err:err.reader,job:job,stopped:false,inputClosed:false,outClosed:false,errClosed:false,exitStatus:null,stopping:null})});
+    }
+    export fn startWindowsChild(program:&string,arguments:&string[],directory:&string):Result<WindowsChild,string>=>startWindowsChildWithOptions(program,arguments,directory,[],false,false);
+    // Observational identity only; the retained HANDLE remains the capability.
+    export fn windowsChildProcessId(child:&WindowsChild):Result<int,string>{
+        const state=_interactiveSnapshot(child);if state.stopped{return Err("child process is closed");}
+        const pid=unsafe _childProcessId(state.process);if pid==0{return Err(_failure("GetProcessId(child)"));}
+        if pid>u32(2147483647){return Err("child process ID is outside int range");}return Ok(int(pid));
+    }
+    // Observes the already-owned HANDLE, never an arbitrary wire-provided PID.
+    // The Child must remain retained until all identity-bound connections end.
+    export fn windowsChildProcessIdentity(child:&WindowsChild):Result<ChildProcessIdentity,string>{
+        const state=_interactiveSnapshot(child);if state.stopped{return Err("child process is closed");}
+        const identity=unsafe windowsProcessIdentity(unsafe fromAddress(state.process))?;
+        return Ok(new ChildProcessIdentity{pid:identity.processId,creationTime:identity.creationTime,userSid:identity.userSid});
+    }
+    export fn tryWaitWindowsChild(child:&WindowsChild):Result<int|null,string>{
+        const state=_interactiveSnapshot(child);if state.stopped{return Err("child process is closed");}match state.exitStatus{code:int=>{return Ok(code);},null=>{}}
+        const wait=unsafe _wait(state.process,0);if wait==258{return Ok(null);}if wait!=0{return Err(_failure("WaitForSingleObject(child)"));}
+        let code=u32(0);if unsafe _exitCode(state.process,code)==0{return Err(_failure("GetExitCodeProcess(child)"));}
+        const status=match code<=u32(2147483647){true=>int(code),false=>int(i64(code)-i64(4294967296))};
+        write(child._state,value=>{value.exitStatus=status;});return Ok(status);
+    }
+    fn _interactiveTake(handle:u64,buffer:u64):Result<_PipeRead,string>{
+        let available=u32(0);
+        if unsafe _peek(handle,nullPointer(),0,nullPointer(),available,nullPointer())==0{
+            const code=unsafe _error();if code==109||code==232{return Ok(new _PipeRead{data:[],eof:true});}return Err("PeekNamedPipe(child) failed (Windows "+toString(code)+")");
+        }
+        if available==0{return Ok(new _PipeRead{data:[],eof:false});}let size=available;if size>65536{size=65536;}let count=u32(0);
+        if unsafe _read(handle,unsafe fromAddress(buffer),size,count,nullPointer())==0{return Err(_failure("ReadFile(child output)"));}
+        if count>size{return Err("native child output exceeded offered buffer");}return Ok(new _PipeRead{data:unsafe readBytes(unsafe fromAddress(buffer),int(count))?,eof:count==0});
+    }
+    export fn pollWindowsChild(child:&WindowsChild):Result<WindowsChunk,string>{
+        const before=_interactiveSnapshot(child);if before.stopped{return Err("child process is closed");}
+        const buffer=unsafe allocate(65536).address();defer{_free(buffer);}
+        const out=match before.outClosed{true=>new _PipeRead{data:[],eof:true},false=>_interactiveTake(before.out,buffer)?};
+        const err=match before.errClosed{true=>new _PipeRead{data:[],eof:true},false=>_interactiveTake(before.err,buffer)?};
+        write(child._state,value=>{value.outClosed=out.eof;value.errClosed=err.eof;});
+        const status=tryWaitWindowsChild(child)?;
+        return Ok(new WindowsChunk{output:clone(out.data),error:clone(err.data),stdoutClosed:out.eof,stderrClosed:err.eof,exitStatus:status,closed:out.eof&&err.eof&&status!=null});
+    }
+    export fn writeWindowsChild(child:&WindowsChild,data:&u8[],at:int):Result<int,string>{
+        if at<0||at>data.length{return Err("invalid process input offset");}const state=_interactiveSnapshot(child);
+        if state.stopped||state.inputClosed{return Err("child process input is closed");}let count=data.length-at;if count>4096{count=4096;}if count==0{return Ok(0);}
+        const buffer=unsafe allocate(u64(count)).address();defer{_free(buffer);}let i=0;while i<count{unsafe storeU8(unsafe fromAddress(buffer+u64(i)),data[at+i]);i+=1;}
+        let wrote=u32(0);if unsafe _childWrite(state.input,unsafe fromAddress(buffer),u32(count),wrote,nullPointer())==0{
+            const error=unsafe _error();return Err("child input write failed (Windows "+toString(error)+")");
+        }if wrote>u32(count){return Err("invalid native child input write length");}return Ok(int(wrote));
+    }
+    export fn closeWindowsChildInput(child:&WindowsChild):Result<null,string>{
+        const handle=write(child._state,value=>{if value.stopped||value.inputClosed{return u64(0);}value.inputClosed=true;const result=value.input;value.input=0;return result;});
+        if handle!=0&&unsafe _close(handle)==0{return Err(_failure("CloseHandle(child input)"));}return Ok(null);
+    }
+    fn _interactiveActive(job:u64):Result<u32,string>{
+        if job==0{return Ok(u32(0));}const data=unsafe allocate(48).address();defer{_free(data);}
+        if unsafe _childQueryJob(job,1,unsafe fromAddress(data),48,nullPointer())==0{return Err(_failure("QueryInformationJobObject(accounting)"));}
+        return Ok(unsafe loadU32(unsafe fromAddress(data+40)));
+    }
+    export fn terminateWindowsChildGroup(child:&WindowsChild):Result<null,string>{
+        const state=_interactiveSnapshot(child);if state.stopped{return Ok(null);}if state.job==0{return Err("child has no dedicated process group");}
+        if _interactiveActive(state.job)?!=0&&unsafe _childEndJob(state.job,137)==0{return Err(_failure("TerminateJobObject"));}return Ok(null);
+    }
+    export fn terminateWindowsChild(child:&WindowsChild):Result<null,string>{
+        const state=_interactiveSnapshot(child);if state.stopped||tryWaitWindowsChild(child)?!=null{return Ok(null);}
+        if unsafe _terminate(state.process,137)==0{return Err(_failure("TerminateProcess(child)"));}return Ok(null);
+    }
+    fn _interactiveRequestStop(child:&WindowsChild,group:bool):Result<null,string>{
+        const state=_interactiveSnapshot(child);if state.stopped{return Ok(null);}if group&&state.job==0{return Err("child has no dedicated process group");}
+        // A dedicated Windows job is a finite containment scope. Its close
+        // terminates all members; stop therefore drains it even for group=false.
+        if state.job!=0{terminateWindowsChildGroup(child)?;}return terminateWindowsChild(child);
+    }
+    fn _interactiveRetire(child:&WindowsChild){
+        const retired=write(child._state,(value:&mut _InteractiveChild):_InteractiveChild|null=>{if value.stopped{return null;}const old=clone<_InteractiveChild>(value);value.stopped=true;value.inputClosed=true;value.outClosed=true;value.errClosed=true;value.input=0;value.out=0;value.err=0;value.process=0;value.job=0;return old;});
+        match retired{state:_InteractiveChild=>{_drop(state.input);_drop(state.out);_drop(state.err);_drop(state.process);_drop(state.job);match &state.stopping{done:Deferred<Result<null,string>>=>{done.resolve(Ok(null));},null=>{}}},null=>{}}
+    }
+    fn _interactiveStopSync(child:&WindowsChild,group:bool):Result<null,string>{
+        _interactiveRequestStop(child,group)?;const state=_interactiveSnapshot(child);if state.stopped{return Ok(null);}
+        if unsafe _wait(state.process,5000)!=0{return Err(_failure("Windows child terminal wait"));}
+        let attempts=0;while _interactiveActive(state.job)?!=0{if attempts>=5000{return Err("Windows child job did not drain; handles retained");}unsafe _pause(1);attempts+=1;}
+        _interactiveRetire(child);return Ok(null);
+    }
+    export fn stopWindowsChildGroup(child:&WindowsChild):Result<null,string>=>_interactiveStopSync(child,true);
+    export fn stopWindowsChild(child:&WindowsChild){match _interactiveStopSync(child,false){Ok(_)=>{},Err(error)=>panic(error)}}
+    fn _interactiveCopyStop(result:&Result<null,string>):Result<null,string>=>clone<Result<null,string>>(result);
+    async fn _interactiveStopTask(child:WindowsChild,completion:Deferred<Result<null,string>>){
+        defer{if !_interactiveSnapshot(child).stopped{completion.resolve(Err("Windows child cleanup interrupted; handles retained"));}}
+        const state=_interactiveSnapshot(child);if state.stopped{completion.resolve(Ok(null));return;}let duplicate=u64(0);
+        if unsafe _duplicate(unsafe _current(),state.process,unsafe _current(),duplicate,0,0,2)==0{completion.resolve(Err(_failure("DuplicateHandle(child terminal wait)")));return;}
+        const resource=match unsafe ownNativeResource(unsafe fromAddress(duplicate),_dropProcess){Ok(value)=>value,Err(error)=>{_drop(duplicate);completion.resolve(Err(error));return;}};defer{resource.close();}
+        const wait=match unsafe waitNative(resource,5000){Ok(value)=>value,Err(error)=>{completion.resolve(Err(error));return;}};defer{wait.cancel();}
+        match await ownFuture(wait.future()){NativeWaitResult.Signaled=>{},_=>{completion.resolve(Err("Windows child terminal wait failed; handles retained"));return;}}
+        if _interactiveSnapshot(child).stopped{completion.resolve(Ok(null));return;}
+        const deadline=monotonicNanos()+u64(5000000000);
+        while true{match _interactiveActive(state.job){Ok(active)=>{if active==0{break;}},Err(error)=>{completion.resolve(Err(error));return;}}
+            if monotonicNanos()>=deadline{completion.resolve(Err("Windows child job did not drain; handles retained"));return;}await sleep(1);
+        }
+        _interactiveRetire(child);completion.resolve(Ok(null));
+    }
+    // A cached terminal proof owns its detached reaper. Each caller receives a
+    // non-consuming proxy, so cancelling an observer cannot cancel that proof.
+    export fn stopWindowsChildAsync(child:&WindowsChild,group:bool):Future<Result<null,string>>{
+        const state=_interactiveSnapshot(child);if group&&state.job==0&&!state.stopped{return Future.ready(Err("child has no dedicated process group"));}
+        match &state.stopping{done:Deferred<Result<null,string>>=>{return done.future().map(_interactiveCopyStop);},null=>{}}
+        if state.stopped{return Future.ready(Ok(null));}
+        match _interactiveRequestStop(child,group){Ok(_)=>{},Err(error)=>{return Future.ready(Err(error));}}
+        const completion=deferred<Result<null,string>>();write(child._state,value=>{value.stopping=clone(completion);});
+        const owned=clone<WindowsChild>(child);TaskGroup.detached(()=>_interactiveStopTask(clone(owned),clone(completion)));
+        return completion.future().map(_interactiveCopyStop);
+    }
+
+}

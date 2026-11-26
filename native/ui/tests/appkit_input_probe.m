@@ -75,4 +75,4 @@ static int32_t on_event(void *opaque,const Event *event){
     if(model->frames>250){fprintf(stderr,"INPUT_PROBE_MISSING frames=%d found=%d mouse=%d key=%d text=%d preedit=%d commit=%d activate=%d\n",model->frames,model->found,model->mouse,model->key,model->text,model->preedit,model->commit,model->activated);return -1;}
     return 1;
 }
-int main(void){@autoreleasepool{Model model={0};const char *title="Veyra input probe";return vr_ui_run(on_event,&model,(const unsigned char *)title,strlen(title),320,200,next_wake)==0?0:1;}}
+int main(void){@autoreleasepool{Model model={0};const char *title="Teyra input probe";return vr_ui_run(on_event,&model,(const unsigned char *)title,strlen(title),320,200,next_wake)==0?0:1;}}

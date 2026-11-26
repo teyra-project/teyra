@@ -7,7 +7,7 @@ bundle=$repo/build/strong14-clickhouse
 mkdir -p "$bundle"
 cp "$repo/tests/fixtures/clickhouse/typed-manifest.json" "$bundle/full.json"
 for source in db_clickhouse orm_clickhouse orm_provider_profiles orm_typed_fields orm_relational orm_checked_adapter orm_migrations; do
- cp "$repo/std/$source.ve" "$bundle/$source.ve"
+ cp "$repo/std/$source.te" "$bundle/$source.te"
 done
 lease=
 for lane in I J C D G H; do
@@ -33,7 +33,7 @@ cleanup(){
  exit "$rc"
 }
 trap cleanup EXIT
-ch=${CLICKHOUSE_BIN:-/tmp/veyra-clickhouse-db06/clickhouse}
+ch=${CLICKHOUSE_BIN:-/tmp/teyra-clickhouse-db06/clickhouse}
 expected=1b9d2e49aa14f280776da744df25a7d5852488fb4ba147bd902326e54bc7ecb6
 test "$(shasum -a 256 "$ch" | awk '{print $1}')" = "$expected"
 port=$((58000 + RANDOM % 1000))
@@ -53,12 +53,12 @@ for i in {1..100}; do
  sleep .1
 done
 test "$ready" = 1 || { cat "$db/stderr.log"; exit 4; }
-export VEYRA_STRONG14_CH_FIXTURE=owned-private-localhost
-export VEYRA_STRONG14_CH_ENDPOINT=http://127.0.0.1:$port
-export VEYRA_STD_MANIFEST="$repo/build/strong14-clickhouse/full.json"
-"$wave/strong-preflight-341-recovery/veyra" test "$repo/tests/orm_clickhouse_group_live_test.ve" --jobs 1 --memory-check
+export TEYRA_STRONG14_CH_FIXTURE=owned-private-localhost
+export TEYRA_STRONG14_CH_ENDPOINT=http://127.0.0.1:$port
+export TEYRA_STD_MANIFEST="$repo/build/strong14-clickhouse/full.json"
+"$wave/strong-preflight-341-recovery/teyra" test "$repo/tests/orm_clickhouse_group_live_test.te" --jobs 1 --memory-check
 for probe in private_field wrong_filter_value wrong_batch_values sql_mutation_unsupported; do
- if "$wave/strong-preflight-341-recovery/veyra" check "$repo/tests/fixtures/analytics/$probe.ve" >"$repo/logs/strong14-data/analytics-$probe.txt" 2>&1; then
+ if "$wave/strong-preflight-341-recovery/teyra" check "$repo/tests/fixtures/analytics/$probe.te" >"$repo/logs/strong14-data/analytics-$probe.txt" 2>&1; then
   echo "negative analytics fixture unexpectedly compiled: $probe"; exit 5
  fi
 done

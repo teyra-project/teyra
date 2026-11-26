@@ -3,16 +3,16 @@
 # compiler and asserts the serial boot marker plus the isa-debug-exit status.
 #
 # The gate fails closed when qemu-system-i386, an ELF linker or the compiler
-# under test is absent. Set VEYRA_KERNEL_QEMU=optional to record an explicit
+# under test is absent. Set TEYRA_KERNEL_QEMU=optional to record an explicit
 # SKIP instead. This script never installs or substitutes a tool.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-out=${VEYRA_KERNEL_OUT:-"$root/.build/kernel-qemu"}
+out=${TEYRA_KERNEL_OUT:-"$root/.build/kernel-qemu"}
 mkdir -p "$out"
 receipt="$out/kernel-qemu.txt"
 : > "$receipt"
-mode=${VEYRA_KERNEL_QEMU:-required}
+mode=${TEYRA_KERNEL_QEMU:-required}
 
 fail_or_skip() {
     message=$1
@@ -20,20 +20,20 @@ fail_or_skip() {
         printf 'SKIP: %s (optional gate)\n' "$message" | tee -a "$receipt"
         exit 0
     fi
-    printf 'FAIL: %s (set VEYRA_KERNEL_QEMU=optional to skip)\n' "$message" | tee -a "$receipt" >&2
+    printf 'FAIL: %s (set TEYRA_KERNEL_QEMU=optional to skip)\n' "$message" | tee -a "$receipt" >&2
     exit 2
 }
 
 qemu=$(command -v qemu-system-i386 2>/dev/null || true)
 [ -n "$qemu" ] || fail_or_skip "qemu-system-i386 is not installed"
 
-linker=${VEYRA_FREESTANDING_LINKER:-}
+linker=${TEYRA_FREESTANDING_LINKER:-}
 if [ -z "$linker" ]; then
     linker=$(command -v ld.lld 2>/dev/null || true)
 fi
 [ -n "$linker" ] || fail_or_skip "no ELF linker (ld.lld) is available"
 
-clang=${VEYRA_CLANG:-clang}
+clang=${TEYRA_CLANG:-clang}
 if [ ! -x "$clang" ]; then
     resolved_clang=$(command -v "$clang" 2>/dev/null || true)
     [ -n "$resolved_clang" ] || fail_or_skip "clang is not available for the freestanding toolchain"
@@ -44,21 +44,21 @@ printf 'qemu: %s\n' "$("$qemu" --version | head -1)" >> "$receipt"
 printf 'linker: %s\n' "$linker" >> "$receipt"
 printf 'clang: %s\n' "$("$clang" --version | head -1)" >> "$receipt"
 
-artifact=${VEYRA_KERNEL_ARTIFACT:-}
+artifact=${TEYRA_KERNEL_ARTIFACT:-}
 if [ -n "$artifact" ]; then
     [ -f "$artifact" ] || fail_or_skip "kernel artifact not found: $artifact"
     printf 'compiler: prebuilt artifact\n' >> "$receipt"
-    cases="artifact:${VEYRA_KERNEL_STATUS:-85}:${VEYRA_KERNEL_MARKER:-VEYRA-KERNEL-BOOT}:$artifact"
+    cases="artifact:${TEYRA_KERNEL_STATUS:-85}:${TEYRA_KERNEL_MARKER:-TEYRA-KERNEL-BOOT}:$artifact"
 else
-    veyra=${VEYRA_BIN:-}
-    if [ -z "$veyra" ]; then
-        fail_or_skip "VEYRA_BIN is unset; build a branch compiler (for example build/veyra-inline) instead of testing the seed"
+    teyra=${TEYRA_BIN:-}
+    if [ -z "$teyra" ]; then
+        fail_or_skip "TEYRA_BIN is unset; build a branch compiler (for example build/teyra-inline) instead of testing the seed"
     fi
-    if [ ! -x "$veyra" ]; then
-        fail_or_skip "VEYRA_BIN is not executable: $veyra"
+    if [ ! -x "$teyra" ]; then
+        fail_or_skip "TEYRA_BIN is not executable: $teyra"
     fi
-    printf 'compiler: %s\n' "$veyra" >> "$receipt"
-    printf 'compiler sha256: %s\n' "$(shasum -a 256 "$veyra" 2>/dev/null | cut -d' ' -f1)" >> "$receipt"
+    printf 'compiler: %s\n' "$teyra" >> "$receipt"
+    printf 'compiler sha256: %s\n' "$(shasum -a 256 "$teyra" 2>/dev/null | cut -d' ' -f1)" >> "$receipt"
     work="$out/work"
     rm -rf "$work"
     mkdir -p "$work"
@@ -66,8 +66,8 @@ else
         name=$1
         source="$root/tests/kernel/positive/$name"
         cp -R "$source" "$work/$name"
-        if ! VEYRA_FREESTANDING_LINKER="$linker" VEYRA_CLANG="$clang" \
-            "$veyra" build "$work/$name/main.ve" -o "$out/$name.elf" > "$out/$name-build.log" 2>&1; then
+        if ! TEYRA_FREESTANDING_LINKER="$linker" TEYRA_CLANG="$clang" \
+            "$teyra" build "$work/$name/main.te" -o "$out/$name.elf" > "$out/$name-build.log" 2>&1; then
             cat "$out/$name-build.log" >&2
             printf 'FAIL: %s kernel build failed\n' "$name" >> "$receipt"
             exit 1
@@ -80,11 +80,11 @@ else
     }
     build_one boot-hello
     build_one panic-halt
-    cases="boot-hello:85:VEYRA-KERNEL-BOOT:$out/boot-hello.elf
-panic-halt:141:VEYRA-PANIC:$out/panic-halt.elf"
+    cases="boot-hello:85:TEYRA-KERNEL-BOOT:$out/boot-hello.elf
+panic-halt:141:TEYRA-PANIC:$out/panic-halt.elf"
 fi
 
-timeout=${VEYRA_KERNEL_TIMEOUT:-60}
+timeout=${TEYRA_KERNEL_TIMEOUT:-60}
 old_ifs=$IFS
 IFS='
 '

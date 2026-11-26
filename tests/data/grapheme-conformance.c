@@ -23,7 +23,7 @@ static int test_grapheme_offsets(char *text,int32_t *offsets,size_t *length){
     *length=count;return 1;
 }
 int main(void){
-#ifdef VEYRA_ALLOCATION_TESTS
+#ifdef TEYRA_ALLOCATION_TESTS
     uint16_t example[]={0x0065,0x0301};VStr sample={2,example};size_t before=test_total_allocations;
     if(vr_unicode_grapheme_count(&sample)!=1||before!=test_total_allocations)return 9;
 #endif

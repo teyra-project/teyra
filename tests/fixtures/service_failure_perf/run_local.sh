@@ -9,7 +9,7 @@ pid=
 path=
 cleanup() {
     if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
-    if [[ "$path" =~ ^/tmp/veyra-rpc\.[A-Za-z0-9]{6}/service\.sock$ ]]; then
+    if [[ "$path" =~ ^/tmp/teyra-rpc\.[A-Za-z0-9]{6}/service\.sock$ ]]; then
         rm -f -- "$path"; rmdir -- "${path%/service.sock}" 2>/dev/null || true
     fi
 }

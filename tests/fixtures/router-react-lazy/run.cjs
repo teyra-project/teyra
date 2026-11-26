@@ -1,7 +1,7 @@
 // Pinned React 19.2.6 lazy/Suspense runtime observations for NAV-02.
 // Run from the pinned Virentia workspace with NODE_PATH pointing at its
 // packages/react/node_modules. The script writes tab-separated records to the
-// path in VEYRA_REACT_LAZY_TRACE.
+// path in TEYRA_REACT_LAZY_TRACE.
 const fs = require('fs');
 const React = require('react');
 const {renderToStaticMarkup} = require('react-dom/server');
@@ -40,7 +40,7 @@ const {renderToStaticMarkup} = require('react-dom/server');
   output.push('twin-calls\t' + firstCalls + ',' + secondCalls);
 
   const text = output.join('\n') + '\n';
-  const target = process.env.VEYRA_REACT_LAZY_TRACE;
+  const target = process.env.TEYRA_REACT_LAZY_TRACE;
   if (target) { fs.writeFileSync(target, text); }
   process.stdout.write(text);
 })().catch(error => { console.error(error); process.exitCode = 1; });

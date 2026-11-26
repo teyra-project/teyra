@@ -3,7 +3,7 @@ set -euo pipefail
 
 task_dir="$(cd "$(dirname "$0")/.." && pwd)"
 work_root="$(cd "$task_dir/../.." && pwd)"
-slot_name="${VEYRA_NATIVE_SLOT:-E}"
+slot_name="${TEYRA_NATIVE_SLOT:-E}"
 slot="$work_root/native-slot-$slot_name.lock"
 if ! mkdir "$slot" 2>/dev/null; then echo "native slot $slot_name is busy" >&2; exit 90; fi
 printf 'task=DB08-MULTI-SUBSCRIPTIONS slot=%s pid=%s\n' "$slot_name" "$$" > "$slot/owner"
@@ -15,7 +15,7 @@ port=27888
 server_pid=""
 client_pid=""
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
 client="$probe/out/centrifugo-multi-live"
 mkdir -p "$logs"
 cleanup() {
@@ -32,21 +32,21 @@ cleanup() {
 trap cleanup EXIT
 if [[ ! -x "$centrifugo" ]]; then echo "pinned Centrifugo executable is missing" >&2; exit 2; fi
 mkdir -p "$probe/std/net" "$probe/tests" "$probe/out"
-cp "$task_dir/std/net_websocket_frame.ve" "$probe/std/net/websocket_frame.ve"
-cp "$task_dir/std/net_websocket_handshake.ve" "$probe/std/net/websocket_handshake.ve"
-cp "$task_dir/std/net_websocket_client.ve" "$probe/std/net/websocket_client.ve"
-cp "$task_dir/std/net_centrifugo.ve" "$probe/std/net/centrifugo.ve"
-sed 's#"std/net/websocket/frame"#"./websocket_frame.ve"#g; s#"std/net/websocket/handshake"#"./websocket_handshake.ve"#g' "$probe/std/net/websocket_client.ve" > "$probe/std/net/websocket_client.ve.tmp"
-mv "$probe/std/net/websocket_client.ve.tmp" "$probe/std/net/websocket_client.ve"
-sed 's#"std/net/websocket/client"#"./websocket_client.ve"#g; s#"std/net/websocket/frame"#"./websocket_frame.ve"#g' "$probe/std/net/centrifugo.ve" > "$probe/std/net/centrifugo.ve.tmp"
-mv "$probe/std/net/centrifugo.ve.tmp" "$probe/std/net/centrifugo.ve"
-cp "$task_dir/tests/fixtures/centrifugo_multi_live.ve" "$probe/tests/centrifugo_multi_live.ve"
+cp "$task_dir/std/net_websocket_frame.te" "$probe/std/net/websocket_frame.te"
+cp "$task_dir/std/net_websocket_handshake.te" "$probe/std/net/websocket_handshake.te"
+cp "$task_dir/std/net_websocket_client.te" "$probe/std/net/websocket_client.te"
+cp "$task_dir/std/net_centrifugo.te" "$probe/std/net/centrifugo.te"
+sed 's#"std/net/websocket/frame"#"./websocket_frame.te"#g; s#"std/net/websocket/handshake"#"./websocket_handshake.te"#g' "$probe/std/net/websocket_client.te" > "$probe/std/net/websocket_client.te.tmp"
+mv "$probe/std/net/websocket_client.te.tmp" "$probe/std/net/websocket_client.te"
+sed 's#"std/net/websocket/client"#"./websocket_client.te"#g; s#"std/net/websocket/frame"#"./websocket_frame.te"#g' "$probe/std/net/centrifugo.te" > "$probe/std/net/centrifugo.te.tmp"
+mv "$probe/std/net/centrifugo.te.tmp" "$probe/std/net/centrifugo.te"
+cp "$task_dir/tests/fixtures/centrifugo_multi_live.te" "$probe/tests/centrifugo_multi_live.te"
 shasum -a 256 "$compiler" > "$logs/db08-multi-live.compiler.sha256"
 shasum -a 256 "$centrifugo" > "$logs/db08-multi-live.server.sha256"
-shasum -a 256 "$task_dir/std/net_centrifugo.ve" "$task_dir/tests/fixtures/centrifugo_multi_live.ve" "$task_dir/tests/run_centrifugo_multi_live.sh" "$task_dir/docs/db08-multi-subscription-contract.md" > "$logs/db08-multi-live.source.sha256"
+shasum -a 256 "$task_dir/std/net_centrifugo.te" "$task_dir/tests/fixtures/centrifugo_multi_live.te" "$task_dir/tests/run_centrifugo_multi_live.sh" "$task_dir/docs/db08-multi-subscription-contract.md" > "$logs/db08-multi-live.source.sha256"
 "$centrifugo" version > "$logs/db08-multi-live.server-version.txt" 2>&1
-"$compiler" check "$probe/tests/centrifugo_multi_live.ve" > "$logs/db08-multi-live-check.log" 2>&1
-"$compiler" build "$probe/tests/centrifugo_multi_live.ve" -o "$client" > "$logs/db08-multi-live-build.log" 2>&1
+"$compiler" check "$probe/tests/centrifugo_multi_live.te" > "$logs/db08-multi-live-check.log" 2>&1
+"$compiler" build "$probe/tests/centrifugo_multi_live.te" -o "$client" > "$logs/db08-multi-live-build.log" 2>&1
 shasum -a 256 "$client" > "$logs/db08-multi-live-client.sha256"
 cat > "$tmp/centrifugo.json" <<JSON
 {
@@ -72,7 +72,7 @@ lsof -nP -iTCP:"$port" -sTCP:LISTEN > "$logs/db08-multi-live-listener.txt" 2>&1
 if ! rg -q '127\.0\.0\.1:' "$logs/db08-multi-live-listener.txt"; then echo "Centrifugo is not confirmed loopback-only" >&2; exit 92; fi
 signal_one="$tmp/first"
 signal_two="$tmp/second"
-VEYRA_MULTI_SIGNAL_ONE="$signal_one" VEYRA_MULTI_SIGNAL_TWO="$signal_two" "$client" > "$logs/db08-multi-live.client.log" 2>&1 &
+TEYRA_MULTI_SIGNAL_ONE="$signal_one" TEYRA_MULTI_SIGNAL_TWO="$signal_two" "$client" > "$logs/db08-multi-live.client.log" 2>&1 &
 client_pid=$!
 publish() {
   local channel="$1" n="$2"

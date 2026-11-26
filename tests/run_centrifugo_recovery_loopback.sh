@@ -14,7 +14,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-recovery.XXXXXX")"
 server_pid=""
 port=27882
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
 client="$task_dir/.recover-probe/out/recovery-client"
 logs="$task_dir/logs"
 
@@ -33,17 +33,17 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$logs" "$(dirname "$client")"
-shasum -a 256 "$task_dir/std/net_centrifugo.ve" "$task_dir/tests/fixtures/centrifugo_recovery_position.ve" > "$logs/db-08-recovery-source.sha256"
+shasum -a 256 "$task_dir/std/net_centrifugo.te" "$task_dir/tests/fixtures/centrifugo_recovery_position.te" > "$logs/db-08-recovery-source.sha256"
 shasum -a 256 "$compiler" > "$logs/db-08-recovery-compiler.sha256"
 shasum -a 256 "$centrifugo" > "$logs/db-08-recovery-server.sha256"
 "$compiler" --version > "$logs/db-08-recovery-compiler.txt" 2>&1
 
 set +e
-"$compiler" check .recover-probe/tests/recovery.ve > "$logs/db-08-recovery-source-check.log" 2>&1
+"$compiler" check .recover-probe/tests/recovery.te > "$logs/db-08-recovery-source-check.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-recovery-source-check.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi
-"$compiler" build .recover-probe/tests/recovery.ve -o "$client" > "$logs/db-08-recovery-build.log" 2>&1
+"$compiler" build .recover-probe/tests/recovery.te -o "$client" > "$logs/db-08-recovery-build.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-recovery-build.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi
@@ -84,7 +84,7 @@ publish() {
 }
 publish 0
 set +e
-VEYRA_RECOVERY_MODE=position "$client" > "$logs/db-08-recovery-position.log" 2>&1
+TEYRA_RECOVERY_MODE=position "$client" > "$logs/db-08-recovery-position.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-recovery-position.exit"
 set -e
@@ -96,7 +96,7 @@ if [[ "$marker" != POSITION || -z "$epoch" || -z "$offset" ]]; then exit 92; fi
 publish 1
 publish 2
 set +e
-VEYRA_RECOVERY_MODE=recover VEYRA_RECOVERY_EPOCH="$epoch" VEYRA_RECOVERY_OFFSET="$offset" "$client" > "$logs/db-08-recovery-replay.log" 2>&1
+TEYRA_RECOVERY_MODE=recover TEYRA_RECOVERY_EPOCH="$epoch" TEYRA_RECOVERY_OFFSET="$offset" "$client" > "$logs/db-08-recovery-replay.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-recovery-replay.exit"
 set -e
@@ -106,7 +106,7 @@ publish 3
 publish 4
 publish 5
 set +e
-VEYRA_RECOVERY_MODE=gap VEYRA_RECOVERY_EPOCH="$epoch" VEYRA_RECOVERY_OFFSET="$offset" "$client" > "$logs/db-08-recovery-gap.log" 2>&1
+TEYRA_RECOVERY_MODE=gap TEYRA_RECOVERY_EPOCH="$epoch" TEYRA_RECOVERY_OFFSET="$offset" "$client" > "$logs/db-08-recovery-gap.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-recovery-gap.exit"
 set -e

@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 quota_server=${1:?pinned grpc-go error-details server}
-binary_server=${2:?Veyra metadata server}
+binary_server=${2:?Teyra metadata server}
 client=${3:?detailed unary client}
 schema=${4:?metadata fixture schema}
 pki=${5:?synthetic mTLS certificates}

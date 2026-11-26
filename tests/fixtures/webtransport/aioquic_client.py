@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""aioquic WebTransport client for the Veyra WebTransport server.
+"""aioquic WebTransport client for the Teyra WebTransport server.
 
 Exercises the handshake, a client-initiated bidirectional echo stream, an
 HTTP/3 datagram echo, a server-initiated bidirectional stream, a rejected

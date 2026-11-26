@@ -1,6 +1,6 @@
 # ROOT005 Git package test split
 
-This is a test-only capacity split of the frozen `compiler/tests/git_workspace_packages_test.ve` from source commit `d07282b604c4ae2991db3d6dc6fb938540958f97`. Every original test body/assertion and the common imports/helper prefix are retained byte-for-byte; reconstruction check passed. The first four graph/compiler/index/LSP cases are in `git_workspace_packages_core_test.ve`; the remaining twelve lock/cache/security/fetch cases are in `git_workspace_packages_security_test.ve`. The original aggregate file was removed so repository-wide discovery cannot run duplicate copies.
+This is a test-only capacity split of the frozen `compiler/tests/git_workspace_packages_test.te` from source commit `d07282b604c4ae2991db3d6dc6fb938540958f97`. Every original test body/assertion and the common imports/helper prefix are retained byte-for-byte; reconstruction check passed. The first four graph/compiler/index/LSP cases are in `git_workspace_packages_core_test.te`; the remaining twelve lock/cache/security/fetch cases are in `git_workspace_packages_security_test.te`. The original aggregate file was removed so repository-wide discovery cannot run duplicate copies.
 
 The original 16-name set equals the disjoint union below.
 

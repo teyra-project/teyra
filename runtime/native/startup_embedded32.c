@@ -12,7 +12,7 @@ extern void vr_serial_init(void);
 extern void vr_serial_write(const char *text);
 extern void vr_kernel_returned(void) __attribute__((noreturn));
 
-#if defined(VEYRA_EMBEDDED_STATIC_ARENA)
+#if defined(TEYRA_EMBEDDED_STATIC_ARENA)
 extern void vr_static_arena_init(void *start, u64 length);
 extern u64 vr_static_arena_token(void);
 extern unsigned char __static_arena_start[];
@@ -22,10 +22,10 @@ extern void _start(u64 heap) __attribute__((noreturn));
 extern void _start(void) __attribute__((noreturn));
 #endif
 
-__attribute__((noreturn)) void veyra_embedded_start(void) {
+__attribute__((noreturn)) void teyra_embedded_start(void) {
     vr_serial_init();
-    vr_serial_write("VEYRA-EMBEDDED-BOOT\n");
-#if defined(VEYRA_EMBEDDED_STATIC_ARENA)
+    vr_serial_write("TEYRA-EMBEDDED-BOOT\n");
+#if defined(TEYRA_EMBEDDED_STATIC_ARENA)
     vr_static_arena_init(__static_arena_start, (u64)(__static_arena_end - __static_arena_start));
     _start(vr_static_arena_token());
 #else

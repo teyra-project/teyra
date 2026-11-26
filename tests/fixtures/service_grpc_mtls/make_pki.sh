@@ -10,7 +10,7 @@ mkdir "$root"
 make_ca() {
     local name=$1
     "$ssl" req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -x509 -sha256 -days 2 \
-        -subj "/CN=Veyra local $name fixture CA" -addext 'basicConstraints=critical,CA:TRUE' \
+        -subj "/CN=Teyra local $name fixture CA" -addext 'basicConstraints=critical,CA:TRUE' \
         -addext 'keyUsage=critical,keyCertSign,cRLSign' -out "$root/$name.pem" -keyout "$root/$name.key"
 }
 make_leaf() {

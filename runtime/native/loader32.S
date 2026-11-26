@@ -7,15 +7,15 @@
  * This bootstrap map is RWX by construction; Kernel.init replaces it before
  * any other kernel subsystem runs (documented bootstrap W^X window).
  */
-.set VEYRA_MULTIBOOT_HEADER_MAGIC, 0x1BADB002
-.set VEYRA_MULTIBOOT_HEADER_FLAGS, 0x00000003
-.set VEYRA_MULTIBOOT_HEADER_CHECKSUM, 0xE4524FFB
+.set TEYRA_MULTIBOOT_HEADER_MAGIC, 0x1BADB002
+.set TEYRA_MULTIBOOT_HEADER_FLAGS, 0x00000003
+.set TEYRA_MULTIBOOT_HEADER_CHECKSUM, 0xE4524FFB
 
 .section .multiboot, "a", @progbits
 .align 4
-.long VEYRA_MULTIBOOT_HEADER_MAGIC
-.long VEYRA_MULTIBOOT_HEADER_FLAGS
-.long VEYRA_MULTIBOOT_HEADER_CHECKSUM
+.long TEYRA_MULTIBOOT_HEADER_MAGIC
+.long TEYRA_MULTIBOOT_HEADER_FLAGS
+.long TEYRA_MULTIBOOT_HEADER_CHECKSUM
 
 .section .text.entry, "ax", @progbits
 .code32
@@ -43,17 +43,17 @@ _reset:
     subl $8, %esp
     pushl %ebx
     pushl %eax
-    call veyra_loader_main
+    call teyra_loader_main
 2:
     cli
     hlt
     jmp 2b
 .size _reset, . - _reset
 
-/* void veyra_enter_long_mode(u64 *boot) */
-.global veyra_enter_long_mode
-.type veyra_enter_long_mode, @function
-veyra_enter_long_mode:
+/* void teyra_enter_long_mode(u64 *boot) */
+.global teyra_enter_long_mode
+.type teyra_enter_long_mode, @function
+teyra_enter_long_mode:
     movl 4(%esp), %edi
     /* PML4[0] -> PDPT */
     movl $__loader_pml4, %eax
@@ -82,16 +82,16 @@ veyra_enter_long_mode:
     /* Four page directories, 512 two-MiB pages each. */
     movl $__loader_pd0, %ebx
     movl $0, %esi
-    call veyra_fill_pd
+    call teyra_fill_pd
     movl $__loader_pd1, %ebx
     movl $0x40000000, %esi
-    call veyra_fill_pd
+    call teyra_fill_pd
     movl $__loader_pd2, %ebx
     movl $0x80000000, %esi
-    call veyra_fill_pd
+    call teyra_fill_pd
     movl $__loader_pd3, %ebx
     movl $0xC0000000, %esi
-    call veyra_fill_pd
+    call teyra_fill_pd
     /* CR3 = PML4, CR4.PAE, EFER.LME|NXE, CR0.PG|WP. */
     movl $__loader_pml4, %eax
     movl %eax, %cr3
@@ -110,8 +110,8 @@ veyra_enter_long_mode:
     ljmp $0x08, $__loader_long_entry
 
 /* Fill one PD with 512 two-MiB identity pages. EBX = PD, ESI = base. */
-.type veyra_fill_pd, @function
-veyra_fill_pd:
+.type teyra_fill_pd, @function
+teyra_fill_pd:
     xorl %ecx, %ecx
 3:
     movl %esi, %eax
@@ -123,7 +123,7 @@ veyra_fill_pd:
     cmpl $512, %ecx
     jne 3b
     ret
-.size veyra_fill_pd, . - veyra_fill_pd
+.size teyra_fill_pd, . - teyra_fill_pd
 
 .code64
 .type __loader_long_entry, @function

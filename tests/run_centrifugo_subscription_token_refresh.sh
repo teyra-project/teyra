@@ -15,7 +15,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-subscription-token.XXXXXX")"
 server_pid=""
 port=27882
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
 client="$task_dir/.subauth-probe/out/subscription-token-client"
 logs="$task_dir/logs"
 secret=""
@@ -40,19 +40,19 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$logs" "$(dirname "$client")"
-shasum -a 256 "$task_dir/std/net_centrifugo.ve" "$task_dir/tests/fixtures/centrifugo_subscription_token_refresh.ve" > "$logs/db-08-subauth-source.sha256"
+shasum -a 256 "$task_dir/std/net_centrifugo.te" "$task_dir/tests/fixtures/centrifugo_subscription_token_refresh.te" > "$logs/db-08-subauth-source.sha256"
 shasum -a 256 "$compiler" > "$logs/db-08-subauth-compiler.sha256"
 shasum -a 256 "$centrifugo" > "$logs/db-08-subauth-server.sha256"
 shasum -a 256 "$task_dir/tests/run_centrifugo_subscription_token_refresh.sh" > "$logs/db-08-subauth-runner.sha256"
 "$compiler" --version > "$logs/db-08-subauth-compiler.txt" 2>&1
 
 set +e
-"$compiler" check .subauth-probe/tests/subtoken.ve > "$logs/db-08-subauth-source-check.log" 2>&1
+"$compiler" check .subauth-probe/tests/subtoken.te > "$logs/db-08-subauth-source-check.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-subauth-source-check.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi
 rm -f "$client"
-"$compiler" build .subauth-probe/tests/subtoken.ve -o "$client" > "$logs/db-08-subauth-build.log" 2>&1
+"$compiler" build .subauth-probe/tests/subtoken.te -o "$client" > "$logs/db-08-subauth-build.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-subauth-build.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi
@@ -101,7 +101,7 @@ if [[ $ready -ne 1 ]]; then echo "Centrifugo did not become ready" >&2; exit 91;
 lsof -nP -iTCP:"$port" -sTCP:LISTEN > "$logs/db-08-subauth-listener.txt" 2>&1
 
 set +e
-VEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" VEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$initial_token" VEYRA_CENTRIFUGO_TAMPERED_TOKEN="$tampered_token" VEYRA_CENTRIFUGO_EXPIRED_TOKEN="$expired_token" VEYRA_CENTRIFUGO_REPLACEMENT_TOKEN="$replacement_token" "$client" > "$logs/db-08-subauth-client.log" 2>&1
+TEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" TEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$initial_token" TEYRA_CENTRIFUGO_TAMPERED_TOKEN="$tampered_token" TEYRA_CENTRIFUGO_EXPIRED_TOKEN="$expired_token" TEYRA_CENTRIFUGO_REPLACEMENT_TOKEN="$replacement_token" "$client" > "$logs/db-08-subauth-client.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-subauth-client.exit"
 set -e

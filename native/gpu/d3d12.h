@@ -1,9 +1,9 @@
 /*
- * Veyra Direct3D 12 provider: flat C ABI for the C++/COM shim.
+ * Teyra Direct3D 12 provider: flat C ABI for the C++/COM shim.
  *
  * The shim is the only place that includes d3d12.h, dxgi1_6.h or COM headers.
- * Veyra sees opaque uint64_t handles, fixed-width POD records and typed
- * results. Handles are process-local and are never dereferenced by Veyra.
+ * Teyra sees opaque uint64_t handles, fixed-width POD records and typed
+ * results. Handles are process-local and are never dereferenced by Teyra.
  *
  * Design rules:
  *  - no hidden thread, no background submission and no implicit wait in a
@@ -20,7 +20,7 @@
  *    may still be referenced by an in-flight command list.
  *
  * ABI: Windows x86_64 and arm64, C calling convention, natural alignment,
- * fixed-width types only. VD3D12_ABI_VERSION must match the Veyra adapter.
+ * fixed-width types only. VD3D12_ABI_VERSION must match the Teyra adapter.
  *
  * Resource states use the D3D12_RESOURCE_STATES numeric values directly
  * (COMMON = 0, VERTEX_AND_CONSTANT_BUFFER = 1, INDEX_BUFFER = 2,
@@ -31,8 +31,8 @@
  * The shim validates bit combinations only where D3D12 requires it and does
  * not substitute a different state.
  */
-#ifndef VEYRA_GPU_D3D12_H
-#define VEYRA_GPU_D3D12_H
+#ifndef TEYRA_GPU_D3D12_H
+#define TEYRA_GPU_D3D12_H
 
 #include <stdint.h>
 #include <stddef.h>
@@ -754,4 +754,4 @@ VD3D12_API uint64_t vd3d12_struct_size(uint32_t id);
 }
 #endif
 
-#endif /* VEYRA_GPU_D3D12_H */
+#endif /* TEYRA_GPU_D3D12_H */

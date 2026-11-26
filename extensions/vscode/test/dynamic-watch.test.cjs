@@ -41,13 +41,13 @@ test('pinned VS Code language client dynamically forwards external watcher creat
     assert.equal(capabilities.workspace.didChangeWatchedFiles.dynamicRegistration, true);
     assert.equal(capabilities.workspace.didChangeWatchedFiles.relativePatternSupport, true);
     const registration = {
-      id: 'veyra.external-imports',
-      registerOptions: {watchers: [{globPattern: {baseUri: 'file:///outside', pattern: 'dep.ve'}, kind: 7}]}
+      id: 'teyra.external-imports',
+      registerOptions: {watchers: [{globPattern: {baseUri: 'file:///outside', pattern: 'dep.te'}, kind: 7}]}
     };
     feature.register(registration);
     assert.equal(watchers.length, 1);
     assert.deepEqual(watchers[0].glob, registration.registerOptions.watchers[0].globPattern);
-    const file = 'file:///outside/dep.ve';
+    const file = 'file:///outside/dep.te';
     watchers[0].create(file); watchers[0].change(file); watchers[0].delete(file);
     assert.deepEqual(messages.map(event => event.type), [1, 2, 3]);
     assert.ok(messages.every(event => event.uri === file));

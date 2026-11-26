@@ -21,7 +21,7 @@ _reset:
     xorl %eax, %eax
     rep stosb
 1:
-    call veyra_embedded_start
+    call teyra_embedded_start
 2:
     cli
     hlt

@@ -5,11 +5,11 @@
 #include <stdlib.h>
 // The test never touches the user's clipboard: generalPasteboard is replaced by a private board.
 static NSPasteboard *private_board;
-@interface NSPasteboard (VeyraPrivateEditorTest)
-+ (NSPasteboard *)veyraPrivateEditorTest;
+@interface NSPasteboard (TeyraPrivateEditorTest)
++ (NSPasteboard *)teyraPrivateEditorTest;
 @end
-@implementation NSPasteboard (VeyraPrivateEditorTest)
-+ (NSPasteboard *)veyraPrivateEditorTest { return private_board; }
+@implementation NSPasteboard (TeyraPrivateEditorTest)
++ (NSPasteboard *)teyraPrivateEditorTest { return private_board; }
 @end
 static Method original,replacement;
 static void restore_board(void){if(private_board){method_exchangeImplementations(original,replacement);[private_board releaseGlobally];private_board=nil;}}
@@ -52,7 +52,7 @@ __attribute__((constructor)) static void inject(void){
  dispatch_async(dispatch_get_main_queue(),^{
   private_board=[NSPasteboard pasteboardWithUniqueName];
   original=class_getClassMethod([NSPasteboard class],@selector(generalPasteboard));
-  replacement=class_getClassMethod([NSPasteboard class],@selector(veyraPrivateEditorTest));
+  replacement=class_getClassMethod([NSPasteboard class],@selector(teyraPrivateEditorTest));
   method_exchangeImplementations(original,replacement);
   __block int attempts=0;
   [NSTimer scheduledTimerWithTimeInterval:0.03 repeats:YES block:^(NSTimer *timer){

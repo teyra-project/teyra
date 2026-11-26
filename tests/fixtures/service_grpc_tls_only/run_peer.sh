@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 umask 077
-server=${1:?Veyra server executable}
+server=${1:?Teyra server executable}
 grpcurl=${2:?pinned grpcurl executable}
 pki=${3:?synthetic fixture certificates}
 proto=${4:?echo.proto path}

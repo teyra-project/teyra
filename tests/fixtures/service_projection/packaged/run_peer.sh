@@ -54,7 +54,7 @@ printf '%s\n' "$endpoint" > "$out/listener.txt"
 for client in "$@"; do
     name=$(basename "$client")
     log="$out/$name.log"
-    if ! VEYRA_TEST_PEER="$client" timeout --kill-after=2 10 "$client" "$pki" "$port" > "$log" 2>&1; then
+    if ! TEYRA_TEST_PEER="$client" timeout --kill-after=2 10 "$client" "$pki" "$port" > "$log" 2>&1; then
         tail -n 24 "$log" "$out/server.log" >&2
         exit 67
     fi
@@ -71,7 +71,7 @@ unary_calls=$#
 if $generated_live; then
     unary_calls=$((2 * $#))
     test "$(grep -Fc 'header field ":path" = "/grpc.examples.echo.Echo/FutureEcho"' "$out/server.log")" -eq "$#"
-    test "$(grep -Fc 'header field "x-veyra-generated" = "checked-dto"' "$out/server.log")" -eq "$((3 * $#))"
+    test "$(grep -Fc 'header field "x-teyra-generated" = "checked-dto"' "$out/server.log")" -eq "$((3 * $#))"
     test "$(grep -Fc 'header field "grpc-timeout" = "1600m"' "$out/server.log")" -eq "$((3 * $#))"
 fi
 test "$(grep -Fc 'header field ":path" = "/grpc.examples.echo.Echo/UnaryEcho"' "$out/server.log")" -eq "$unary_calls"

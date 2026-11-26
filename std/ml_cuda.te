@@ -1,0 +1,493 @@
+// CUDA 12 driver + cuBLAS 12 Linux profile. One owner executor per session.
+// Device allocations stay in the session until explicit release or shutdown;
+// cancellation of an event wait never frees an in-flight allocation.
+@cfg(os=="linux" && (arch=="x86_64" || arch=="aarch64")) {
+import {Pointer,nullPointer,fromAddress,utf8,free} from "std/ffi";
+import {allocate,release,offset,storeF32,loadF32,storeU32,storeU64} from "std/raw";
+import {clone,share,read,write,same,replace} from "std/memory";
+import {NativeResource,NativeLease,ownNativeResource,nativeLeaseAddress} from "std/ffi/resource";
+import {sleep} from "std/time";
+import {toString,codeUnitAt} from "std/text";
+import {CudaOrdering,cudaOrdering} from "std/ml/cuda/order";
+
+export enum CudaErrorPhase { InvalidInput, Unavailable, Closed, Submission, Completion }
+const _MAX_ADDRESS:u64=18446744073709551615;
+export struct CudaError { phase:CudaErrorPhase; operation:string; status:i32; }
+struct _Api {
+    setContext:Pointer; getContext:Pointer; releaseContext:Pointer; alloc:Pointer; free:Pointer;
+    upload:Pointer; download:Pointer; copyDevice:Pointer; stream:Pointer; sync:Pointer; dropStream:Pointer;
+    event:Pointer; record:Pointer; query:Pointer; dropEvent:Pointer;waitEvent:Pointer;
+    blasCreate:Pointer; blasDrop:Pointer; blasStream:Pointer; blasMode:Pointer; gemm:Pointer;
+    moduleLoad:Pointer; moduleFunction:Pointer; moduleDrop:Pointer; launch:Pointer;
+}
+struct _Allocation { address:u64; elements:u64; pending:int; released:bool; }
+struct _Event { address:u64; stream:int; buffers:int[]; complete:bool; onTerminal:(fn():void)|null=null; }
+struct _TerminalAction {run:fn():void;}
+struct _State {
+    api:_Api; driver:u64; blas:u64; context:u64; contextOwner:NativeResource; device:i32; ordinal:i32;
+    allocations:_Allocation[]; streams:u64[]; streamBlas:u64[]; events:_Event[]; modules:u64[];ordering:CudaOrdering;
+    streamStorage:Shared<u64[]>;cleanupStatus:Shared<i32>;
+    bytes:u64; budget:u64; closed:bool; poisoned:bool; retainedFailure:string|null=null;
+}
+export struct CudaSession { private _state:Shared<_State>; }
+export struct CudaF32Buffer { private _state:Shared<_State>; private _index:int; }
+export struct CudaStream { private _state:Shared<_State>; private _index:int; }
+export struct CudaSubmission { private _state:Shared<_State>; private _index:int; }
+export struct CudaContextLease { private _state:Shared<_State>; private _lease:NativeLease; }
+export enum CudaKernelParameterKind { F32Buffer, U32, F32 }
+export struct CudaKernelParameter {kind:CudaKernelParameterKind;writable:bool=false;}
+export enum CudaKernelArgument { Buffer(CudaF32Buffer), U32(u32), F32(f32) }
+export struct CudaKernel {private _state:Shared<_State>;private _function:u64;private _parameters:CudaKernelParameter[];}
+
+import native fn _open(name:Pointer,mode:i32):Pointer from "c" as "dlopen";
+import native fn _symbol(library:Pointer,name:Pointer):Pointer from "c" as "dlsym";
+import native fn _close(library:Pointer):i32 from "c" as "dlclose";
+import native fn _init(function:Pointer,flags:u32):i32 from "pointer";
+import native fn _version(function:Pointer,out:&mut i32):i32 from "pointer";
+import native fn _device(function:Pointer,out:&mut i32,ordinal:i32):i32 from "pointer";
+import native fn _retain(function:Pointer,out:&mut Pointer,device:i32):i32 from "pointer";
+import native fn _deviceRelease(function:Pointer,device:i32):i32 from "pointer";
+import native fn _pointer(function:Pointer,value:Pointer):i32 from "pointer";
+import native fn _out(function:Pointer,value:&mut Pointer):i32 from "pointer";
+import native fn _allocate(function:Pointer,out:&mut u64,bytes:usize):i32 from "pointer";
+import native fn _freeDevice(function:Pointer,address:u64):i32 from "pointer";
+import native fn _upload(function:Pointer,to:u64,from:Pointer,bytes:usize):i32 from "pointer";
+import native fn _download(function:Pointer,to:Pointer,from:u64,bytes:usize):i32 from "pointer";
+import native fn _copyDevice(function:Pointer,to:u64,from:u64,bytes:usize,stream:Pointer):i32 from "pointer";
+import native fn _create(function:Pointer,out:&mut Pointer,flags:u32):i32 from "pointer";
+import native fn _record(function:Pointer,event:Pointer,stream:Pointer):i32 from "pointer";
+import native fn _waitEvent(function:Pointer,stream:Pointer,event:Pointer,flags:u32):i32 from "pointer";
+import native fn _blasStream(function:Pointer,handle:Pointer,stream:Pointer):i32 from "pointer";
+import native fn _blasMode(function:Pointer,handle:Pointer,mode:i32):i32 from "pointer";
+import native fn _sgemm(function:Pointer,handle:Pointer,transA:i32,transB:i32,m:i32,n:i32,k:i32,alpha:&f32,a:Pointer,lda:i32,b:Pointer,ldb:i32,beta:&f32,c:Pointer,ldc:i32):i32 from "pointer";
+import native fn _moduleLoad(function:Pointer,out:&mut Pointer,image:Pointer):i32 from "pointer";
+import native fn _moduleFunction(function:Pointer,out:&mut Pointer,module:Pointer,name:Pointer):i32 from "pointer";
+import native fn _launch(function:Pointer,kernel:Pointer,gx:u32,gy:u32,gz:u32,bx:u32,by:u32,bz:u32,sharedBytes:u32,stream:Pointer,parameters:Pointer,extra:Pointer):i32 from "pointer";
+
+fn _error(phase:CudaErrorPhase,operation:&string,status:i32):CudaError=>new CudaError{phase:phase,operation:clone(operation),status:status};
+fn _check(status:i32,operation:&string,phase:CudaErrorPhase):Result<null,CudaError>{if status!=0{return Err(_error(phase,operation,status));}return Ok(null);}
+fn _load(name:&string):Result<Pointer,CudaError>{
+    const text=match utf8(name){Ok(value)=>value,Err(_)=>{return Err(_error(CudaErrorPhase.Unavailable,name,-1));}};
+    defer{unsafe free(clone(text));}
+    const library=unsafe _open(clone(text),2);
+    if library.isNull(){return Err(_error(CudaErrorPhase.Unavailable,name,-1));}return Ok(library);
+}
+fn _find(library:&Pointer,name:&string):Result<Pointer,CudaError>{
+    const text=match utf8(name){Ok(value)=>value,Err(_)=>{return Err(_error(CudaErrorPhase.Unavailable,name,-1));}};
+    defer{unsafe free(clone(text));}
+    const address=unsafe _symbol(clone(library),clone(text));
+    if address.isNull(){return Err(_error(CudaErrorPhase.Unavailable,name,-1));}return Ok(address);
+}
+fn _api(driver:&Pointer,blas:&Pointer):Result<_Api,CudaError>{
+    return Ok(new _Api{
+        setContext:_find(driver,"cuCtxSetCurrent")?,getContext:_find(driver,"cuCtxGetCurrent")?,releaseContext:_find(driver,"cuDevicePrimaryCtxRelease_v2")?,
+        alloc:_find(driver,"cuMemAlloc_v2")?,free:_find(driver,"cuMemFree_v2")?,upload:_find(driver,"cuMemcpyHtoD_v2")?,download:_find(driver,"cuMemcpyDtoH_v2")?,copyDevice:_find(driver,"cuMemcpyDtoDAsync_v2")?,
+        stream:_find(driver,"cuStreamCreate")?,sync:_find(driver,"cuStreamSynchronize")?,dropStream:_find(driver,"cuStreamDestroy_v2")?,
+        event:_find(driver,"cuEventCreate")?,record:_find(driver,"cuEventRecord")?,query:_find(driver,"cuEventQuery")?,dropEvent:_find(driver,"cuEventDestroy_v2")?,waitEvent:_find(driver,"cuStreamWaitEvent")?,
+        blasCreate:_find(blas,"cublasCreate_v2")?,blasDrop:_find(blas,"cublasDestroy_v2")?,blasStream:_find(blas,"cublasSetStream_v2")?,
+        blasMode:_find(blas,"cublasSetPointerMode_v2")?,gemm:_find(blas,"cublasSgemm_v2")?,
+        moduleLoad:_find(driver,"cuModuleLoadData")?,moduleFunction:_find(driver,"cuModuleGetFunction")?,moduleDrop:_find(driver,"cuModuleUnload")?,launch:_find(driver,"cuLaunchKernel")?});
+}
+fn _activate(state:&_State):Result<Pointer,CudaError>{
+    let previous=nullPointer();_check(unsafe _out(clone(state.api.getContext),previous),"cuCtxGetCurrent",CudaErrorPhase.Submission)?;
+    _check(unsafe _pointer(clone(state.api.setContext),unsafe fromAddress(state.context)),"cuCtxSetCurrent",CudaErrorPhase.Submission)?;
+    return Ok(previous);
+}
+fn _restore(api:&_Api,previous:&Pointer,status:&Shared<i32>):i32{
+    const result=unsafe _pointer(clone(api.setContext),clone(previous));
+    if result!=0{write(status,value=>{if value==0{value=result;}});}return result;
+}
+
+fn _createSession(driver:&Pointer,blas:&Pointer,ordinal:i32,budget:u64,retained:&mut bool):Result<CudaSession,CudaError>{
+    const api=_api(driver,blas)?;
+    _check(unsafe _init(_find(driver,"cuInit")?,0),"cuInit",CudaErrorPhase.Unavailable)?;
+    let version:i32=0;_check(unsafe _version(_find(driver,"cuDriverGetVersion")?,version),"cuDriverGetVersion",CudaErrorPhase.Unavailable)?;
+    if version<12000{return Err(_error(CudaErrorPhase.Unavailable,"CUDA driver >=12 required",version));}
+    let device:i32=0;_check(unsafe _device(_find(driver,"cuDeviceGet")?,device,ordinal),"cuDeviceGet",CudaErrorPhase.Unavailable)?;
+    let context=nullPointer();_check(unsafe _retain(_find(driver,"cuDevicePrimaryCtxRetain")?,context,device),"cuDevicePrimaryCtxRetain",CudaErrorPhase.Submission)?;
+    // Retaining a primary context does not require changing the caller's
+    // current context. cuBLAS handles are created only by their owning stream.
+    const cleanupApi=clone(api);const driverAddress=driver.address();const blasAddress=blas.address();
+    const streamStorage=share<u64[]>([]);const cleanupStatus=share<i32>(0);
+    const heldStreamStorage=clone(streamStorage);const heldCleanupStatus=clone(cleanupStatus);
+    const owned=unsafe ownNativeResource(clone(context),(_context)=>{
+        if read(heldCleanupStatus,value=>value)!=0{return;}
+        // Context leases also pin native stream storage, including streams
+        // created after a provider acquired its lease. Child handles may retain
+        // stream associations until their post-drain destruction completes.
+        let previous=nullPointer();let failure=unsafe _out(clone(cleanupApi.getContext),previous);const saved=failure==0;
+        if failure==0{failure=unsafe _pointer(clone(cleanupApi.setContext),clone(_context));}
+        if failure==0{
+            const streams=read(heldStreamStorage,value=>clone<u64[]>(value));
+            for(let i=0;i<streams.length;i+=1){const status=unsafe _pointer(clone(cleanupApi.dropStream),unsafe fromAddress(streams[i]));if failure==0{failure=status;}}
+        }
+        if saved{const restored=unsafe _pointer(clone(cleanupApi.setContext),previous);if failure==0{failure=restored;}}
+        if failure==0{failure=unsafe _deviceRelease(clone(cleanupApi.releaseContext),device);}
+        if failure==0{const closedBlas=unsafe _close(unsafe fromAddress(blasAddress));if closedBlas!=0{failure=closedBlas;}else{failure=unsafe _close(unsafe fromAddress(driverAddress));}}
+        if failure!=0{write(heldCleanupStatus,value=>{if value==0{value=failure;}});}
+    });
+    let contextOwner:NativeResource=match owned{Ok(value)=>value,Err(_)=>{
+        const released=unsafe _deviceRelease(clone(api.releaseContext),device);if released!=0{retained=true;return Err(_error(CudaErrorPhase.Submission,"invalid CUDA primary context; native release failed and code retained",released));}
+        return Err(_error(CudaErrorPhase.Submission,"invalid CUDA primary context",0));
+    }};
+    return Ok(new CudaSession{_state:share(new _State{api:api,driver:driver.address(),blas:blas.address(),context:context.address(),contextOwner:contextOwner,device:device,ordinal:ordinal,
+        allocations:[],streams:[],streamBlas:[],events:[],modules:[],ordering:cudaOrdering(),streamStorage:streamStorage,cleanupStatus:cleanupStatus,bytes:0,budget:budget,closed:false,poisoned:false})});
+}
+export fn openCudaSession(ordinal:i32,budgetBytes:u64):Result<CudaSession,CudaError>{
+    if ordinal<0 || budgetBytes<4 || budgetBytes>1099511627776{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA ordinal or budget",0));}
+    const driver=_load("libcuda.so.1")?;
+    const loaded=_load("libcublas.so.12");let blas=nullPointer();
+    match loaded{Ok(value)=>{blas=value;},Err(error)=>{const ignored=unsafe _close(driver);return Err(error);}}
+    let retained=false;const result=_createSession(driver,blas,ordinal,budgetBytes,retained);
+    match result{Ok(session)=>{return Ok(session);},Err(error)=>{if !retained{const one=unsafe _close(blas);const two=unsafe _close(driver);}return Err(error);}}
+}
+fn _ready(state:&_State):Result<null,CudaError>{
+    if state.closed{return Err(_error(CudaErrorPhase.Closed,"CUDA session",0));}
+    const cleanup=read(state.cleanupStatus,value=>value);if cleanup!=0{return Err(_error(CudaErrorPhase.Completion,"CUDA context restore/deferred cleanup failed; native hierarchy retained",cleanup));}
+    if state.poisoned{return Err(_error(CudaErrorPhase.Completion,"CUDA session requires shutdown after deferred/submission failure",0));}
+    return Ok(null);
+}
+export fn CudaSession.allocateF32(self:&Self,elements:u64):Result<CudaF32Buffer,CudaError>{
+    const index=write(self._state,(state):Result<int,CudaError>=>{
+        _ready(state)?;
+        if elements==0 || elements>state.budget/4 || elements*4>state.budget-state.bytes || state.allocations.length>=1024{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA allocation budget",0));}
+        const previous=_activate(state)?;defer{_restore(state.api,previous,state.cleanupStatus);}
+        let address:u64=0;_check(unsafe _allocate(clone(state.api.alloc),address,usize(elements*4)),"cuMemAlloc",CudaErrorPhase.Submission)?;
+        if address==0{return Err(_error(CudaErrorPhase.Submission,"cuMemAlloc null",0));}
+        const index=state.allocations.length;
+        state.allocations.push(new _Allocation{address:address,elements:elements,pending:0,released:false});state.bytes+=elements*4;return Ok(index);
+    })?;
+    return Ok(new CudaF32Buffer{_state:clone(self._state),_index:index});
+}
+export fn CudaSession.createStream(self:&Self):Result<CudaStream,CudaError>{
+    const index=write(self._state,(state):Result<int,CudaError>=>{
+        _ready(state)?;if state.streams.length>=64{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA stream limit",0));}
+        const previous=_activate(state)?;defer{_restore(state.api,previous,state.cleanupStatus);}
+        let stream=nullPointer();_check(unsafe _create(clone(state.api.stream),stream,1),"cuStreamCreate(nonblocking)",CudaErrorPhase.Submission)?;
+        if stream.isNull(){return Err(_error(CudaErrorPhase.Submission,"cuStreamCreate null",0));}
+        const address=stream.address();const index=state.streams.length;state.streams.push(address);state.streamBlas.push(0);write(state.streamStorage,value=>{value.push(address);});
+        match state.ordering.createStream(){Ok(ordered)=>{if ordered!=index{state.poisoned=true;return Err(_error(CudaErrorPhase.Submission,"CUDA stream ordering identity; shutdown required",-1));}},Err(_)=>{state.poisoned=true;return Err(_error(CudaErrorPhase.Submission,"CUDA stream ordering budget; shutdown required",-1));}}
+        return Ok(index);
+    })?;
+    return Ok(new CudaStream{_state:clone(self._state),_index:index});
+}
+export fn CudaSession.acquireContext(self:&Self):Result<CudaContextLease,CudaError>{
+    const lease=read(self._state,(state):Result<NativeLease,CudaError>=>{
+        _ready(state)?;
+        match state.contextOwner.acquire(){Ok(value)=>{return Ok(value);},Err(_)=>{return Err(_error(CudaErrorPhase.Closed,"CUDA context",0));}}
+    })?;
+    return Ok(new CudaContextLease{_state:clone(self._state),_lease:lease});
+}
+export fn CudaContextLease.release(self:&Self):bool=>self._lease.release();
+export fn CudaContextLease.matchesStream(self:&Self,stream:&CudaStream):bool{
+    match unsafe nativeLeaseAddress(self._lease){Err(_)=>{return false;},Ok(_)=>{return same(self._state,stream._state);}}
+}
+// This reports confirmed device drain and closed admission. Borrowing native
+// providers can still pin stream/context/code storage until child destruction.
+export fn CudaSession.isClosed(self:&Self):bool=>read(self._state,state=>state.closed);
+export fn CudaSession.deviceOrdinal(self:&Self):i32=>read(self._state,state=>state.ordinal);
+// A native producer that failed to prove host-side quiescence may still enqueue
+// after an ordinary stream drain. Permanently retain this session's complete
+// context/storage/code hierarchy; callers must not turn that drain into cleanup.
+export unsafe fn retainCudaSessionForNativeFailure(owner:&CudaSession,reason:&string){
+    write(owner._state,state=>{state.poisoned=true;if state.retainedFailure==null{state.retainedFailure=clone(reason);}});
+}
+// Loading executable device code is an unsafe boundary. The caller must use
+// the compiler-produced PTX and exact teyra.gpu.nvptx/v1 parameter contract;
+// an arbitrary PTX body can otherwise violate every device-memory guarantee.
+// Modules remain session-owned through actual stream drain, including dropped
+// waits. No per-kernel alias can unload code still executing on a device.
+export unsafe fn loadCudaKernelPtx(owner:&CudaSession,ptx:&string,entry:&string,parameters:&CudaKernelParameter[]):Result<CudaKernel,CudaError>{
+    if ptx.length==0||ptx.length>4194304||ptx.includes("\0")||entry.length==0||entry.length>128||parameters.length==0||parameters.length>16{
+        return Err(_error(CudaErrorPhase.InvalidInput,"CUDA PTX input bounds",0));
+    }
+    for(let i=0;i<entry.length;i+=1){const c=match codeUnitAt(entry,i){Ok(value)=>value,Err(_)=>{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA kernel entry encoding",0));}};if !(c>=97&&c<=122||c>=65&&c<=90||c==95||i>0&&c>=48&&c<=57){return Err(_error(CudaErrorPhase.InvalidInput,"CUDA kernel entry identifier",0));}}
+    let buffer=false;let output=false;
+    for(let i=0;i<parameters.length;i+=1){const parameter=&parameters[i];match parameter.kind{
+        CudaKernelParameterKind.F32Buffer=>{buffer=true;if parameter.writable{output=true;}},
+        _=>{if parameter.writable{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA scalar parameter cannot be mutable",0));}}
+    }}
+    if !buffer||!output{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA kernel requires global buffer output",0));}
+    const image=match utf8(ptx){Ok(value)=>value,Err(_)=>{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA PTX UTF-8",0));}};
+    defer{unsafe free(clone(image));}
+    const name=match utf8(entry){Ok(value)=>value,Err(_)=>{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA entry UTF-8",0));}};
+    defer{unsafe free(clone(name));}
+    const function=write(owner._state,(state):Result<u64,CudaError>=>{
+        _ready(state)?;if state.modules.length>=64{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA module budget",0));}
+        const previous=_activate(state)?;defer{_restore(state.api,previous,state.cleanupStatus);}
+        let module=nullPointer();_check(unsafe _moduleLoad(clone(state.api.moduleLoad),module,clone(image)),"cuModuleLoadData",CudaErrorPhase.Submission)?;
+        if module.isNull(){return Err(_error(CudaErrorPhase.Submission,"cuModuleLoadData null module",0));}
+        state.modules.push(module.address());
+        let function=nullPointer();_check(unsafe _moduleFunction(clone(state.api.moduleFunction),function,clone(module),clone(name)),"cuModuleGetFunction",CudaErrorPhase.Submission)?;
+        if function.isNull(){return Err(_error(CudaErrorPhase.Submission,"cuModuleGetFunction null function",0));}
+        return Ok(function.address());
+    })?;
+    return Ok(new CudaKernel{_state:clone(owner._state),_function:function,_parameters:clone(parameters)});
+}
+struct _KernelSlot {kind:int;buffer:int=0;integer:u32=0;scalar:f32=0;}
+// Each borrowed global buffer expands to two native slots: CUdeviceptr then
+// actual u32 element count. Scalars occupy one exact u32/f32 slot. Device
+// addresses, values and void** parameter cells stay alive until launch returns.
+export fn CudaStream.launchKernel(self:&Self,kernel:&CudaKernel,arguments:&CudaKernelArgument[],gridX:u32,blockX:u32):Result<CudaSubmission,CudaError>{
+    if !same(self._state,kernel._state)||arguments.length!=kernel._parameters.length||gridX==0||gridX>2147483647||blockX==0||blockX>1024||u64(gridX)*u64(blockX)>4294967295{
+        return Err(_error(CudaErrorPhase.InvalidInput,"CUDA kernel context, parameter count or 1D launch dimensions",0));
+    }
+    let buffers:CudaF32Buffer[]=[];let slots:_KernelSlot[]=[];
+    for(let i=0;i<arguments.length;i+=1){const parameter=&kernel._parameters[i];match &arguments[i]{
+        CudaKernelArgument.Buffer(buffer)=>{
+            if parameter.kind!=CudaKernelParameterKind.F32Buffer||!same(self._state,buffer._state)||buffer.length()>4294967295{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA kernel buffer parameter",0));}
+            const index=buffers.length;buffers.push(clone(buffer));slots.push(new _KernelSlot{kind:0,buffer:index});slots.push(new _KernelSlot{kind:1,integer:u32(buffer.length())});
+        },
+        CudaKernelArgument.U32(value)=>{if parameter.kind!=CudaKernelParameterKind.U32{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA kernel u32 parameter",0));}slots.push(new _KernelSlot{kind:1,integer:value});},
+        CudaKernelArgument.F32(value)=>{if parameter.kind!=CudaKernelParameterKind.F32{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA kernel f32 parameter",0));}slots.push(new _KernelSlot{kind:2,scalar:value});}
+    }}
+    const launch=read(self._state,state=>clone(state.api.launch));const function=kernel._function;
+    return unsafe submitCudaNative(self,buffers,(stream,addresses):Result<null,CudaError>=>{
+        const values=unsafe allocate(u64(slots.length)*8);defer{unsafe release(clone(values));}
+        const cells=unsafe allocate(u64(slots.length)*8);defer{unsafe release(clone(cells));}
+        for(let i=0;i<slots.length;i+=1){const slot=&slots[i];const cell=unsafe offset(values,i64(i)*8);
+            if slot.kind==0{unsafe storeU64(clone(cell),addresses[slot.buffer].address());}
+            else if slot.kind==1{unsafe storeU32(clone(cell),slot.integer);}
+            else{unsafe storeF32(clone(cell),slot.scalar);}
+            unsafe storeU64(unsafe offset(cells,i64(i)*8),cell.address());
+        }
+        return _check(unsafe _launch(clone(launch),unsafe fromAddress(function),gridX,1,1,blockX,1,1,0,stream,cells,nullPointer()),"cuLaunchKernel; shutdown required after failure",CudaErrorPhase.Submission);
+    });
+}
+// Native providers may initialize/destroy context-affine objects here. The
+// lease pins the primary context and driver libraries through session close.
+// body must not retain the context pointer or reenter the owning session.
+export unsafe fn withCudaContext<T>(lease:&CudaContextLease,body:&fn(Pointer):Result<T,CudaError>):Result<T,CudaError>{
+    match unsafe nativeLeaseAddress(lease._lease){Err(_)=>{return Err(_error(CudaErrorPhase.Closed,"CUDA context lease",0));},Ok(_)=>{}}
+    return read(lease._state,(state):Result<T,CudaError>=>{
+        const previous=_activate(state)?;
+        const result=body(unsafe fromAddress(state.context));
+        const restored=_restore(state.api,previous,state.cleanupStatus);
+        if restored!=0{return Err(_error(CudaErrorPhase.Completion,"cuCtxSetCurrent(restore); native resources retained",restored));}
+        return result;
+    });
+}
+fn _buffer(state:&_State,index:int):Result<null,CudaError>{
+    _ready(state)?;
+    if index<0 || index>=state.allocations.length || state.allocations[index].released{return Err(_error(CudaErrorPhase.Closed,"CUDA buffer",0));}
+    return Ok(null);
+}
+fn _ordered(state:&_State,stream:int,buffers:&int[]):Result<null,CudaError>{
+    match state.ordering.canUse(stream,buffers){Ok(_)=>{return Ok(null);},Err(message)=>{return Err(_error(CudaErrorPhase.InvalidInput,message,0));}}
+}
+fn _recordOrder(state:&mut _State,stream:int,buffers:&int[],expected:int):Result<null,CudaError>{
+    match state.ordering.record(stream,buffers){Ok(index)=>{if index==expected{return Ok(null);}},Err(_)=>{}}
+    state.poisoned=true;return Err(_error(CudaErrorPhase.Submission,"CUDA event ordering identity; shutdown required",-1));
+}
+// Device-side handoff: enqueues a wait without blocking the owner executor.
+// The same context and captured predecessor events authorize subsequent reuse.
+// This never retires buffer/native-operation pins before actual completion.
+export fn CudaStream.waitFor(self:&Self,producer:&CudaSubmission):Result<null,CudaError>{
+    if !same(self._state,producer._state){return Err(_error(CudaErrorPhase.InvalidInput,"CUDA event handoff context mismatch",0));}
+    return write(self._state,(state):Result<null,CudaError>=>{
+        _ready(state)?;match state.ordering.canHandoff(self._index,producer._index){Ok(_)=>{},Err(message)=>{return Err(_error(CudaErrorPhase.InvalidInput,message,0));}}
+        const previous=_activate(state)?;defer{_restore(state.api,previous,state.cleanupStatus);}
+        const status=unsafe _waitEvent(clone(state.api.waitEvent),unsafe fromAddress(state.streams[self._index]),unsafe fromAddress(state.events[producer._index].address),0);
+        if status!=0{state.poisoned=true;return Err(_error(CudaErrorPhase.Submission,"cuStreamWaitEvent; shutdown required",status));}
+        match state.ordering.handoff(self._index,producer._index){Ok(_)=>{return Ok(null);},Err(_)=>{state.poisoned=true;return Err(_error(CudaErrorPhase.Submission,"CUDA event handoff ordering; shutdown required",-1));}}
+    });
+}
+export fn CudaF32Buffer.upload(self:&Self,values:&f32[]):Result<null,CudaError>{
+    return write(self._state,(state):Result<null,CudaError>=>{
+        _buffer(state,self._index)?;const buffer=&state.allocations[self._index];
+        if buffer.pending!=0 || buffer.elements!=u64(values.length){return Err(_error(CudaErrorPhase.InvalidInput,"CUDA upload requires idle equal-length buffer",0));}
+        const previous=_activate(state)?;defer{_restore(state.api,previous,state.cleanupStatus);}
+        const data=unsafe allocate(buffer.elements*4);defer{unsafe release(clone(data));}
+        for(let i=0;i<values.length;i+=1){unsafe storeF32(unsafe offset(data,i64(i)*4),values[i]);}
+        const copied=unsafe _upload(clone(state.api.upload),buffer.address,clone(data),usize(buffer.elements*4));
+        if copied!=0{state.poisoned=true;}
+        return _check(copied,"cuMemcpyHtoD (explicit synchronous transfer)",CudaErrorPhase.Submission);
+    });
+}
+export fn CudaF32Buffer.download(self:&Self):Result<f32[],CudaError>{
+    return write(self._state,(state):Result<f32[],CudaError>=>{
+        _buffer(state,self._index)?;const buffer=&state.allocations[self._index];
+        if buffer.pending!=0 || buffer.elements>1048576{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA download requires idle buffer <=1048576 elements",0));}
+        const previous=_activate(state)?;defer{_restore(state.api,previous,state.cleanupStatus);}
+        const data=unsafe allocate(buffer.elements*4);defer{unsafe release(clone(data));}
+        const copied=unsafe _download(clone(state.api.download),clone(data),buffer.address,usize(buffer.elements*4));
+        if copied!=0{state.poisoned=true;}
+        _check(copied,"cuMemcpyDtoH (explicit synchronous transfer)",CudaErrorPhase.Submission)?;
+        let result:f32[]=[];for(let i:u64=0;i<buffer.elements;i+=1){result.push(unsafe loadF32(unsafe offset(data,i64(i)*4)));}return Ok(result);
+    });
+}
+export fn CudaF32Buffer.length(self:&Self):u64=>read(self._state,state=>state.allocations[self._index].elements);
+export fn CudaF32Buffer.close(self:&Self):Result<null,CudaError>{
+    return write(self._state,(state):Result<null,CudaError>=>{
+        if state.closed{return Ok(null);}if state.allocations[self._index].released{return Ok(null);}
+        if state.allocations[self._index].pending!=0{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA buffer still in flight",0));}
+        const previous=_activate(state)?;defer{_restore(state.api,previous,state.cleanupStatus);}
+        const freed=unsafe _freeDevice(clone(state.api.free),state.allocations[self._index].address);
+        if freed!=0{state.poisoned=true;}
+        _check(freed,"cuMemFree",CudaErrorPhase.Completion)?;
+        state.allocations[self._index].released=true;state.bytes-=state.allocations[self._index].elements*4;return Ok(null);
+    });
+}
+// Dense column-major C = alpha A B + beta C. Inputs/output must be distinct;
+// all data stays on the GPU from submission through the completion event.
+// A cuBLAS handle is bound once to each used stream. This avoids resetting
+// shared handle/workspace configuration between concurrent stream operations.
+fn _streamBlas(state:&mut _State,index:int,stream:&Pointer):Result<Pointer,CudaError>{
+    if state.streamBlas[index]!=0{return Ok(unsafe fromAddress(state.streamBlas[index]));}
+    let handle=nullPointer();
+    const created=unsafe _out(clone(state.api.blasCreate),handle);
+    if created!=0||handle.isNull(){state.poisoned=true;if !handle.isNull(){state.retainedFailure="cublasCreate returned a failed partial native handle";}return Err(_error(CudaErrorPhase.Submission,"cublasCreate per-stream handle; shutdown required",created));}
+    state.streamBlas[index]=handle.address();
+    const mode=unsafe _blasMode(clone(state.api.blasMode),clone(handle),0);
+    if mode!=0{state.poisoned=true;return Err(_error(CudaErrorPhase.Submission,"cublasSetPointerMode per-stream handle; shutdown required",mode));}
+    const assigned=unsafe _blasStream(clone(state.api.blasStream),clone(handle),clone(stream));
+    if assigned!=0{state.poisoned=true;return Err(_error(CudaErrorPhase.Submission,"cublasSetStream per-stream handle; shutdown required",assigned));}
+    return Ok(handle);
+}
+export fn CudaStream.sgemm(self:&Self,a:&CudaF32Buffer,b:&CudaF32Buffer,c:&CudaF32Buffer,m:i32,n:i32,k:i32,alpha:f32,beta:f32):Result<CudaSubmission,CudaError>{
+    if !same(self._state,a._state)||!same(self._state,b._state)||!same(self._state,c._state)||a._index==b._index||a._index==c._index||b._index==c._index||
+        m<=0||n<=0||k<=0||alpha-alpha!=0.0||beta-beta!=0.0{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA sgemm dimensions, aliases or context",0));}
+    const index=write(self._state,(state):Result<int,CudaError>=>{
+        _buffer(state,a._index)?;_buffer(state,b._index)?;_buffer(state,c._index)?;
+        if state.events.length>=65536 || state.allocations[a._index].elements!=u64(m)*u64(k)||state.allocations[b._index].elements!=u64(k)*u64(n)||state.allocations[c._index].elements!=u64(m)*u64(n){return Err(_error(CudaErrorPhase.InvalidInput,"CUDA sgemm buffer extents or event budget",0));}
+        _ordered(state,self._index,[a._index,b._index,c._index])?;
+        const previous=_activate(state)?;defer{_restore(state.api,previous,state.cleanupStatus);}
+        const stream=unsafe fromAddress(state.streams[self._index]);
+        const blas=_streamBlas(state,self._index,stream)?;
+        let event=nullPointer();_check(unsafe _create(clone(state.api.event),event,2),"cuEventCreate(disable timing)",CudaErrorPhase.Submission)?;
+        if event.isNull(){return Err(_error(CudaErrorPhase.Submission,"cuEventCreate null",0));}
+        const index=state.events.length;state.events.push(new _Event{address:event.address(),stream:self._index,buffers:[a._index,b._index,c._index],complete:false});
+        _recordOrder(state,self._index,[a._index,b._index,c._index],index)?;
+        const ai=a._index;const bi=b._index;const ci=c._index;
+        state.allocations[ai].pending+=1;state.allocations[bi].pending+=1;state.allocations[ci].pending+=1;
+        const submitted=unsafe _sgemm(clone(state.api.gemm),blas,0,0,m,n,k,alpha,
+            unsafe fromAddress(state.allocations[a._index].address),m,unsafe fromAddress(state.allocations[b._index].address),k,beta,unsafe fromAddress(state.allocations[c._index].address),m);
+        if submitted!=0{state.poisoned=true;return Err(_error(CudaErrorPhase.Submission,"cublasSgemm; shutdown required",submitted));}
+        const recorded=unsafe _record(clone(state.api.record),clone(event),clone(stream));
+        if recorded!=0{state.poisoned=true;return Err(_error(CudaErrorPhase.Submission,"cuEventRecord; shutdown required",recorded));}
+        return Ok(index);
+    })?;
+    return Ok(new CudaSubmission{_state:clone(self._state),_index:index});
+}
+// Detach before invoking: callbacks may own the last producer/context/code pin.
+// They always run on the owner executor, outside the session write guard.
+fn _runTerminalActions(owner:&Shared<_State>){
+    const actions=write(owner,state=>{
+        let actions:_TerminalAction[]=[];
+        for(let i=0;i<state.events.length;i+=1){if state.events[i].complete{match replace(state.events[i].onTerminal,null){run:fn():void=>{actions.push(new _TerminalAction{run:run});},null=>{}}}}
+        return actions;
+    });
+    for(let i=0;i<actions.length;i+=1){actions[i].run();}
+}
+export fn CudaSubmission.poll(self:&Self):Result<bool,CudaError>{
+    const result=write(self._state,(state):Result<bool,CudaError>=>{
+        _ready(state)?;if state.events[self._index].complete{return Ok(true);}
+        const previous=_activate(state)?;defer{_restore(state.api,previous,state.cleanupStatus);}
+        const code=unsafe _pointer(clone(state.api.query),unsafe fromAddress(state.events[self._index].address));
+        if code==600{return Ok(false);} // CUDA_ERROR_NOT_READY
+        if code!=0{state.poisoned=true;return Err(_error(CudaErrorPhase.Completion,"cuEventQuery; shutdown required",code));}
+        const completed=match state.ordering.complete(self._index){Ok(value)=>value,Err(_)=>{state.poisoned=true;return Err(_error(CudaErrorPhase.Completion,"CUDA terminal event ordering; shutdown required",-1));}};
+        for(let at=0;at<completed.length;at+=1){const event=completed[at];const buffers=clone(state.events[event].buffers);
+            for(let i=0;i<buffers.length;i+=1){const index=buffers[i];if state.allocations[index].pending<=0{state.poisoned=true;return Err(_error(CudaErrorPhase.Completion,"CUDA buffer terminal pin imbalance; shutdown required",-1));}state.allocations[index].pending-=1;}
+            state.events[event].complete=true;
+        }
+        return Ok(true);
+    });
+    _runTerminalActions(self._state);return result;
+}
+// Compiler/provider adapters submit on this exact stream. The callback may
+// borrow the native addresses only for submission, may not reenter this
+// session, and must not schedule any use beyond the recorded stream event.
+// It must report even partially submitted failures; those poison the session
+// and keep all memory retained until explicit draining shutdown.
+export unsafe fn submitCudaNative(owner:&CudaStream,buffers:&CudaF32Buffer[],submit:&fn(Pointer,Pointer[]):Result<null,CudaError>):Result<CudaSubmission,CudaError>{
+    return unsafe submitCudaNativeWithCompletion(owner,buffers,submit,()=>{});
+}
+// Transfer a producer cleanup obligation to the parent session BEFORE submit.
+// On a pre-submit rejection it runs immediately; after any possible native work
+// it runs only at terminal completion or successful full drain, even if every
+// returned wrapper/observer is dropped. The callback must retain its code image
+// and native storage through callback return and must not throw or unwind.
+export unsafe fn submitCudaNativeWithCompletion(owner:&CudaStream,buffers:&CudaF32Buffer[],submit:&fn(Pointer,Pointer[]):Result<null,CudaError>,onTerminal:fn():void):Result<CudaSubmission,CudaError>{
+    const registered=share(false);const heldRegistration=clone(registered);const rejected=clone(onTerminal);
+    defer{if !read(heldRegistration,value=>value){rejected();}}
+    if buffers.length==0 || buffers.length>32{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA native submission buffer count",0));}
+    for(let i=0;i<buffers.length;i+=1){
+        if !same(owner._state,buffers[i]._state){return Err(_error(CudaErrorPhase.InvalidInput,"CUDA native submission context",0));}
+        for(let j=0;j<i;j+=1){if buffers[i]._index==buffers[j]._index{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA native submission duplicate buffer",0));}}
+    }
+    const index=write(owner._state,(state):Result<int,CudaError>=>{
+        _ready(state)?;if state.events.length>=65536{return Err(_error(CudaErrorPhase.InvalidInput,"CUDA event budget",0));}
+        let indices:int[]=[];let addresses:Pointer[]=[];
+        for(let i=0;i<buffers.length;i+=1){
+            const index=buffers[i]._index;_buffer(state,index)?;
+            indices.push(index);addresses.push(unsafe fromAddress(state.allocations[index].address));
+        }
+        _ordered(state,owner._index,indices)?;
+        const previous=_activate(state)?;defer{_restore(state.api,previous,state.cleanupStatus);}
+        const stream=unsafe fromAddress(state.streams[owner._index]);let event=nullPointer();
+        _check(unsafe _create(clone(state.api.event),event,2),"cuEventCreate(disable timing)",CudaErrorPhase.Submission)?;
+        if event.isNull(){return Err(_error(CudaErrorPhase.Submission,"cuEventCreate null",0));}
+        const index=state.events.length;state.events.push(new _Event{address:event.address(),stream:owner._index,buffers:clone(indices),complete:false,onTerminal:clone(onTerminal)});write(registered,value=>{value=true;});
+        _recordOrder(state,owner._index,indices,index)?;
+        for(let i=0;i<indices.length;i+=1){const bufferIndex=indices[i];state.allocations[bufferIndex].pending+=1;}
+        match submit(clone(stream),addresses){Err(error)=>{state.poisoned=true;return Err(error);},Ok(_)=>{}}
+        const recorded=unsafe _record(clone(state.api.record),clone(event),clone(stream));
+        if recorded!=0{state.poisoned=true;return Err(_error(CudaErrorPhase.Submission,"cuEventRecord; shutdown required",recorded));}
+        return Ok(index);
+    })?;
+    return Ok(new CudaSubmission{_state:clone(owner._state),_index:index});
+}
+// source is foreign device storage in this context, retained by onTerminal.
+// This copies into an independent owned buffer without exposing a mutable alias
+// or a host round trip. The caller establishes producer readiness first.
+export unsafe fn copyCudaExternalF32(owner:&CudaStream,destination:&CudaF32Buffer,source:Pointer,onTerminal:fn():void):Result<CudaSubmission,CudaError>{
+    const copy=read(owner._state,state=>clone(state.api.copyDevice));const from=source.address();const count=destination.length();
+    if from==0||from%4!=0||count==0||count>4611686018427387903||from>_MAX_ADDRESS-count*4{onTerminal();return Err(_error(CudaErrorPhase.InvalidInput,"CUDA external float32 span",0));}
+    return unsafe submitCudaNativeWithCompletion(owner,[clone<CudaF32Buffer>(destination)],(stream,addresses):Result<null,CudaError>=>{
+        return _check(unsafe _copyDevice(clone(copy),addresses[0].address(),from,usize(count*4),stream),"cuMemcpyDtoDAsync_v2",CudaErrorPhase.Submission);
+    },onTerminal);
+}
+// A foreign operation lease may be retired after observed event completion or
+// after this session drained/destroyed every stream during explicit shutdown.
+export fn CudaSubmission.retired(self:&Self):bool=>read(self._state,state=>state.closed||state.events[self._index].complete);
+export async fn CudaSubmission.wait(self:Self):Result<null,CudaError>{
+    while !self.poll()?{await sleep(1);}return Ok(null);
+}
+// Explicit shutdown drains every stream before freeing allocations. It is
+// synchronous; UI callers must finish their asynchronous waits before close.
+export fn CudaSession.close(self:&Self):Result<null,CudaError>{
+    const result=write(self._state,(state):Result<null,CudaError>=>{
+        if state.closed{return _check(read(state.cleanupStatus,value=>value),"CUDA deferred native cleanup; resources retained",CudaErrorPhase.Completion);}
+        match state.retainedFailure{reason:string=>{return Err(_error(CudaErrorPhase.Completion,"CUDA native producer not quiescent; session resources retained: "+reason,-1));},null=>{}}
+        const previous=_activate(state)?;
+        let failure:i32=0;
+        for(let i=0;i<state.streams.length;i+=1){const code=unsafe _pointer(clone(state.api.sync),unsafe fromAddress(state.streams[i]));if failure==0{failure=code;}}
+        if failure!=0{
+            // A failed wait is not proof that foreign work stopped using its
+            // storage. Keep the context, libraries and all allocations pinned.
+            state.poisoned=true;_restore(state.api,previous,state.cleanupStatus);
+            return Err(_error(CudaErrorPhase.Completion,"CUDA stream drain failed; native resources retained",failure));
+        }
+        for(let i=0;i<state.events.length;i+=1){state.events[i].complete=true;const code=unsafe _pointer(clone(state.api.dropEvent),unsafe fromAddress(state.events[i].address));if failure==0{failure=code;}}
+        for(let i=0;i<state.allocations.length;i+=1){if !state.allocations[i].released{const code=unsafe _freeDevice(clone(state.api.free),state.allocations[i].address);if failure==0{failure=code;}}}
+        for(let i=0;i<state.streamBlas.length;i+=1){if state.streamBlas[i]!=0{const code=unsafe _pointer(clone(state.api.blasDrop),unsafe fromAddress(state.streamBlas[i]));if failure==0{failure=code;}}}
+        // Stream deletion belongs to the parent context resource disposer.
+        // It runs only after every external native child released its lease.
+        for(let i=0;i<state.modules.length;i+=1){const code=unsafe _pointer(clone(state.api.moduleDrop),unsafe fromAddress(state.modules[i]));if failure==0{failure=code;}}
+        const restored=_restore(state.api,previous,state.cleanupStatus);if failure==0{failure=restored;}
+        const recorded=read(state.cleanupStatus,value=>value);if failure==0{failure=recorded;}
+        state.closed=true;state.bytes=0;
+        if failure!=0{
+            // Work drained, but a failed native disposer is not permission to
+            // unload its context/code or retry a possibly destroyed handle.
+            write(state.cleanupStatus,value=>{if value==0{value=failure;}});
+            return Err(_error(CudaErrorPhase.Completion,"CUDA post-drain cleanup failed; context and libraries retained",failure));
+        }
+        state.contextOwner.close();
+        const deferred=read(state.cleanupStatus,value=>value);if failure==0{failure=deferred;}
+        return _check(failure,"CUDA drain and shutdown",CudaErrorPhase.Completion);
+    });
+    _runTerminalActions(self._state);return result;
+}
+}

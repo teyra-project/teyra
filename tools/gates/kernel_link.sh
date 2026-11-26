@@ -1,21 +1,21 @@
 #!/bin/sh
 # KERNEL-01 link gate. Compiles the freestanding runtime and profile startup
-# objects, then links kernel and embedded images. With VEYRA_BIN set the images
+# objects, then links kernel and embedded images. With TEYRA_BIN set the images
 # come from the branch compiler's freestanding build path; otherwise a minimal
 # kernel_start stub exercises the same linker script and startup shape.
 #
 # The gate never installs or substitutes a linker. Without an ELF linker the
 # object checks still run and the link step reports an explicit SKIP, unless
-# VEYRA_KERNEL_LINK=required is set.
+# TEYRA_KERNEL_LINK=required is set.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-clang=${VEYRA_CLANG:-${CLANG:-clang}}
+clang=${TEYRA_CLANG:-${CLANG:-clang}}
 out=${1:-"$root/.build/kernel-link"}
 mkdir -p "$out"
 receipt="$out/kernel-link.txt"
 : > "$receipt"
-mode=${VEYRA_KERNEL_LINK:-optional}
+mode=${TEYRA_KERNEL_LINK:-optional}
 
 printf 'kernel link gate\n' >> "$receipt"
 printf 'clang: %s\n' "$("$clang" --version | head -1)" >> "$receipt"
@@ -28,7 +28,7 @@ status=0
 
 common_c_flags="--target=i686-unknown-none -std=c11 -c -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -mno-sse -mno-sse2 -mno-mmx"
 
-if ! "$clang" $common_c_flags -DVEYRA_FREESTANDING_PROFILE=1 -DVEYRA_FREESTANDING32_ARENA_BYTES=0 \
+if ! "$clang" $common_c_flags -DTEYRA_FREESTANDING_PROFILE=1 -DTEYRA_FREESTANDING32_ARENA_BYTES=0 \
     "$root/runtime/native/runtime_freestanding32.c" -o "$runtime" 2> "$out/runtime.err"; then
     cat "$out/runtime.err" >&2
     printf 'runtime: COMPILE FAILED\n' >> "$receipt"
@@ -67,7 +67,7 @@ check_symbol() {
     fi
 }
 check_symbol "$startup_s" "_reset"
-check_symbol "$startup_c" "veyra_boot_main"
+check_symbol "$startup_c" "teyra_boot_main"
 check_symbol "$stub" "kernel_start"
 check_symbol "$runtime" "vr_fail"
 check_symbol "$runtime" "vr_panic"
@@ -100,18 +100,18 @@ if command -v objdump >/dev/null 2>&1; then
 fi
 [ "$status" -eq 0 ] || exit "$status"
 
-linker=${VEYRA_FREESTANDING_LINKER:-}
+linker=${TEYRA_FREESTANDING_LINKER:-}
 if [ -z "$linker" ]; then
     found=$(command -v ld.lld 2>/dev/null || true)
     if [ -n "$found" ]; then linker=$found; fi
 fi
 if [ -z "$linker" ]; then
     if [ "$mode" = "required" ]; then
-        printf 'FAIL: no ELF linker; set VEYRA_FREESTANDING_LINKER or install ld.lld\n' >> "$receipt"
+        printf 'FAIL: no ELF linker; set TEYRA_FREESTANDING_LINKER or install ld.lld\n' >> "$receipt"
         printf 'FAIL: no ELF linker\n' >&2
         exit 1
     fi
-    printf 'LINK: SKIP (no ELF linker; set VEYRA_FREESTANDING_LINKER or install ld.lld)\n' >> "$receipt"
+    printf 'LINK: SKIP (no ELF linker; set TEYRA_FREESTANDING_LINKER or install ld.lld)\n' >> "$receipt"
     printf 'LINK: SKIP (no ELF linker)\n'
     exit 0
 fi
@@ -167,10 +167,10 @@ check_image() {
     fi
 }
 
-veyra=${VEYRA_BIN:-}
-if [ -n "$veyra" ]; then
-    if [ ! -x "$veyra" ]; then
-        printf 'FAIL: VEYRA_BIN is not executable: %s\n' "$veyra" >&2
+teyra=${TEYRA_BIN:-}
+if [ -n "$teyra" ]; then
+    if [ ! -x "$teyra" ]; then
+        printf 'FAIL: TEYRA_BIN is not executable: %s\n' "$teyra" >&2
         exit 1
     fi
     work="$out/work"
@@ -178,19 +178,19 @@ if [ -n "$veyra" ]; then
     mkdir -p "$work"
     cp -R "$root/tests/kernel/positive/boot-hello" "$work/boot-hello"
     cp -R "$root/tests/embedded/positive/no-alloc" "$work/no-alloc"
-    if ! VEYRA_FREESTANDING_LINKER="$linker" VEYRA_CLANG="$clang" \
-        "$veyra" build "$work/boot-hello/main.ve" -o "$out/kernel-i686.elf" > "$out/kernel-build.log" 2>&1; then
+    if ! TEYRA_FREESTANDING_LINKER="$linker" TEYRA_CLANG="$clang" \
+        "$teyra" build "$work/boot-hello/main.te" -o "$out/kernel-i686.elf" > "$out/kernel-build.log" 2>&1; then
         cat "$out/kernel-build.log" >&2
         printf 'KERNEL BUILD: FAILED\n' >> "$receipt"
         exit 1
     fi
-    if ! VEYRA_FREESTANDING_LINKER="$linker" VEYRA_CLANG="$clang" \
-        "$veyra" build "$work/no-alloc/main.ve" -o "$out/embedded-armv7.elf" > "$out/embedded-build.log" 2>&1; then
+    if ! TEYRA_FREESTANDING_LINKER="$linker" TEYRA_CLANG="$clang" \
+        "$teyra" build "$work/no-alloc/main.te" -o "$out/embedded-armv7.elf" > "$out/embedded-build.log" 2>&1; then
         cat "$out/embedded-build.log" >&2
         printf 'EMBEDDED BUILD: FAILED\n' >> "$receipt"
         exit 1
     fi
-    printf 'compiler: %s\n' "$veyra" >> "$receipt"
+    printf 'compiler: %s\n' "$teyra" >> "$receipt"
     printf 'artifact: %s\n' "$out/kernel-i686.elf" >> "$receipt"
     printf 'artifact: %s\n' "$out/embedded-armv7.elf" >> "$receipt"
     check_image "$out/kernel-i686.elf" "kernel_start" "1"

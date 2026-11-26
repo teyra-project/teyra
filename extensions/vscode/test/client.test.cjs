@@ -7,15 +7,15 @@ const os = require('node:os');
 const {resolveServer} = require('../src/server.cjs');
 const {createWatchers, disposeWatchers, sourcePattern, metadataPatterns} = require('../src/watchers.cjs');
 test('server paths are explicit, executable, and do not use relative PATH entries', async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'veyra-vscode-'));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'teyra-vscode-'));
   try {
-    const server = path.join(root, 'veyra-lsp');
+    const server = path.join(root, 'teyra-lsp');
     await fs.writeFile(server, ''); await fs.chmod(server, 0o755);
     assert.equal(await resolveServer({extensionPath: root, configured: server}), server);
-    await assert.rejects(resolveServer({extensionPath: root, configured: './veyra-lsp'}), /absolute/);
+    await assert.rejects(resolveServer({extensionPath: root, configured: './teyra-lsp'}), /absolute/);
     assert.equal(await resolveServer({extensionPath: root, searchPath: root}), server);
     await assert.rejects(resolveServer({extensionPath: root, searchPath: '.'}), /No native/);
-    const bundled = path.join(root, 'server', `${process.platform}-${process.arch}`, 'veyra-lsp');
+    const bundled = path.join(root, 'server', `${process.platform}-${process.arch}`, 'teyra-lsp');
     await fs.mkdir(path.dirname(bundled), {recursive: true}); await fs.copyFile(server, bundled); await fs.chmod(bundled, 0o755);
     assert.equal(await resolveServer({extensionPath: root, searchPath: root}), bundled);
   } finally { await fs.rm(root, {recursive: true, force: true}); }
@@ -48,7 +48,7 @@ test('workspace metadata create/change/delete events are watched for every works
   // all flow through workspace/didChangeWatchedFiles.
   for (const watcher of watchers.slice(1)) {
     assert.equal(typeof watcher.dispose, 'function');
-    assert.equal(watcher.glob.pattern === '**/veyra.json' || watcher.glob.pattern === '**/veyra.lock', true);
+    assert.equal(watcher.glob.pattern === '**/teyra.json' || watcher.glob.pattern === '**/teyra.lock', true);
   }
   disposeWatchers(watchers);
   assert.ok(created.every(watcher => watcher.disposed));
@@ -59,7 +59,7 @@ test('partial workspace watcher registration disposes watchers already created',
   const workspace = {
     workspaceFolders: [{uri: {fsPath: '/workspace'}}],
     createFileSystemWatcher(glob) {
-      if (glob instanceof Object && glob.pattern === '**/veyra.lock') throw new Error('watch registration failed');
+      if (glob instanceof Object && glob.pattern === '**/teyra.lock') throw new Error('watch registration failed');
       const watcher = {glob, disposed: false, dispose() { this.disposed = true; }};
       (created ||= []).push(watcher);
       return watcher;

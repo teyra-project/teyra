@@ -13,7 +13,7 @@ cleanup() {
     fi
     # The server normally removes both paths. Clean up its exact test endpoint
     # after an abnormal exit, leaving any unrelated directory entries intact.
-    if [[ "$path" =~ ^/tmp/veyra-rpc\.[A-Za-z0-9]{6}/service\.sock$ ]]; then
+    if [[ "$path" =~ ^/tmp/teyra-rpc\.[A-Za-z0-9]{6}/service\.sock$ ]]; then
         rm -f -- "$path"
         rmdir -- "${path%/service.sock}" 2>/dev/null || true
     fi
@@ -26,7 +26,7 @@ pid=$!
 ready=0
 for attempt in {1..100}; do
     if IFS= read -r path < "$output/server.log" &&
-        [[ "$path" =~ ^/tmp/veyra-rpc\.[A-Za-z0-9]{6}/service\.sock$ ]] && test -S "$path"; then
+        [[ "$path" =~ ^/tmp/teyra-rpc\.[A-Za-z0-9]{6}/service\.sock$ ]] && test -S "$path"; then
         ready=1
         break
     fi

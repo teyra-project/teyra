@@ -1,12 +1,12 @@
 'use strict';
-// Run directly against a native adapter and a locally built Veyra executable.
+// Run directly against a native adapter and a locally built Teyra executable.
 const {spawn} = require('node:child_process');
 const assert = require('node:assert/strict');
 const {nativeAdapter} = require('../src/debug.cjs');
 
 async function run([backend, program, source, line, expectedName, expectedValue]) {
   if (!expectedValue) throw new Error('expected backend, program, source, line, variable, value');
-  const {command, args} = await nativeAdapter({backend, configured:process.env.VEYRA_DAP, trusted:true});
+  const {command, args} = await nativeAdapter({backend, configured:process.env.TEYRA_DAP, trusted:true});
   const child = spawn(command, args, {stdio:['pipe','pipe','inherit']});
   let buffered = Buffer.alloc(0), sequence = 1;
   const requests = new Map(), events = new Map(), queued = [];
@@ -58,7 +58,7 @@ async function run([backend, program, source, line, expectedName, expectedValue]
     return new Promise((resolve, reject) => events.set(name, {resolve, reject}));
   }
   try {
-    const capabilities = await request('initialize', {adapterID:'veyra',pathFormat:'path',linesStartAt1:true,columnsStartAt1:true});
+    const capabilities = await request('initialize', {adapterID:'teyra',pathFormat:'path',linesStartAt1:true,columnsStartAt1:true});
     assert.equal(capabilities.supportsConfigurationDoneRequest, true);
     const launch = request('launch', {program});
     // Some adapters delay the launch response until configurationDone. Surface

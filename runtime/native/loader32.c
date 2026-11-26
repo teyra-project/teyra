@@ -22,18 +22,18 @@ typedef __INT32_TYPE__ i32;
 typedef __UINT64_TYPE__ u64;
 typedef __UINTPTR_TYPE__ uptr;
 
-#define VEYRA_MULTIBOOT_MAGIC 0x2BADB002u
-#define VEYRA_BOOT_MAGIC 0x5645424Fu
-#define VEYRA_BOOT_VERSION 2u
-#define VEYRA_BOOT_CELLS 56u
-#define VEYRA_BOOT_REGION_LIMIT 16u
-#define VEYRA_REGION_USABLE 1u
-#define VEYRA_REGION_RESERVED 2u
-#define VEYRA_REGION_KERNEL 3u
-#define VEYRA_REGION_STACK 4u
-#define VEYRA_BOOT_FLAG_ACPI 1u
-#define VEYRA_COM1 0x3F8u
-#define VEYRA_LOADER_INVALID 45
+#define TEYRA_MULTIBOOT_MAGIC 0x2BADB002u
+#define TEYRA_BOOT_MAGIC 0x5645424Fu
+#define TEYRA_BOOT_VERSION 2u
+#define TEYRA_BOOT_CELLS 56u
+#define TEYRA_BOOT_REGION_LIMIT 16u
+#define TEYRA_REGION_USABLE 1u
+#define TEYRA_REGION_RESERVED 2u
+#define TEYRA_REGION_KERNEL 3u
+#define TEYRA_REGION_STACK 4u
+#define TEYRA_BOOT_FLAG_ACPI 1u
+#define TEYRA_COM1 0x3F8u
+#define TEYRA_LOADER_INVALID 45
 
 #define MULTIBOOT_FLAG_MEMORY (1u << 0)
 #define MULTIBOOT_FLAG_MMAP (1u << 6)
@@ -80,37 +80,37 @@ extern u8 __kernel64_start[];
 extern u8 __kernel64_end[];
 extern u8 __bss_start[];
 extern u8 __bss_end[];
-extern void veyra_enter_long_mode(u64 *boot) __attribute__((noreturn));
+extern void teyra_enter_long_mode(u64 *boot) __attribute__((noreturn));
 
-static _Alignas(8) u64 boot_cells[VEYRA_BOOT_CELLS];
+static _Alignas(8) u64 boot_cells[TEYRA_BOOT_CELLS];
 static u32 boot_region_count;
 
 static void serial_putc(char value) {
     u8 status;
-    do { __asm__ volatile ("inb %1, %0" : "=a"(status) : "Nd"((u16)(VEYRA_COM1 + 5u)) : "memory"); }
+    do { __asm__ volatile ("inb %1, %0" : "=a"(status) : "Nd"((u16)(TEYRA_COM1 + 5u)) : "memory"); }
     while ((status & 0x20u) == 0);
-    __asm__ volatile ("outb %0, %1" : : "a"((u8)value), "Nd"((u16)VEYRA_COM1) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)value), "Nd"((u16)TEYRA_COM1) : "memory");
 }
 static void serial_write(const char *text) {
     while (*text) { serial_putc(*text); text += 1; }
 }
 static void serial_init(void) {
-    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x00), "Nd"((u16)(VEYRA_COM1 + 1u)) : "memory");
-    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x80), "Nd"((u16)(VEYRA_COM1 + 3u)) : "memory");
-    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x03), "Nd"((u16)(VEYRA_COM1 + 0u)) : "memory");
-    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x00), "Nd"((u16)(VEYRA_COM1 + 1u)) : "memory");
-    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x03), "Nd"((u16)(VEYRA_COM1 + 3u)) : "memory");
-    __asm__ volatile ("outb %0, %1" : : "a"((u8)0xC7), "Nd"((u16)(VEYRA_COM1 + 2u)) : "memory");
-    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x0B), "Nd"((u16)(VEYRA_COM1 + 4u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x00), "Nd"((u16)(TEYRA_COM1 + 1u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x80), "Nd"((u16)(TEYRA_COM1 + 3u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x03), "Nd"((u16)(TEYRA_COM1 + 0u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x00), "Nd"((u16)(TEYRA_COM1 + 1u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x03), "Nd"((u16)(TEYRA_COM1 + 3u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0xC7), "Nd"((u16)(TEYRA_COM1 + 2u)) : "memory");
+    __asm__ volatile ("outb %0, %1" : : "a"((u8)0x0B), "Nd"((u16)(TEYRA_COM1 + 4u)) : "memory");
 }
 static __attribute__((noreturn)) void loader_fail(void) {
-    serial_write("VEYRA-LOADER-FAIL\n");
-    __asm__ volatile ("outl %0, %1" : : "a"((u32)VEYRA_LOADER_INVALID), "Nd"((u16)0xF4u) : "memory");
+    serial_write("TEYRA-LOADER-FAIL\n");
+    __asm__ volatile ("outl %0, %1" : : "a"((u32)TEYRA_LOADER_INVALID), "Nd"((u16)0xF4u) : "memory");
     for (;;) { __asm__ volatile ("cli; hlt" ::: "memory"); }
 }
 
 static void add_region(u64 start, u64 length, u32 kind) {
-    if (length == 0u || boot_region_count >= VEYRA_BOOT_REGION_LIMIT) { return; }
+    if (length == 0u || boot_region_count >= TEYRA_BOOT_REGION_LIMIT) { return; }
     const u32 at = 4u + boot_region_count * 3u;
     boot_cells[at] = start;
     boot_cells[at + 1u] = length;
@@ -132,12 +132,12 @@ static void parse_memory_map(const MultibootInfo *info) {
             if (step < 8u || step > end - address) { break; }
             u64 start = low_high(entry->base_low, entry->base_high);
             u64 length = low_high(entry->length_low, entry->length_high);
-            const u64 kind = entry->type == MULTIBOOT_MEMORY_AVAILABLE ? VEYRA_REGION_USABLE : VEYRA_REGION_RESERVED;
+            const u64 kind = entry->type == MULTIBOOT_MEMORY_AVAILABLE ? TEYRA_REGION_USABLE : TEYRA_REGION_RESERVED;
             /* The loader owns 1 MiB..2 MiB and the payload window is
              * 2 MiB..8 MiB. Usable low memory is clamped to 2 MiB so the page
              * allocator can never hand out loader bytes; Kernel's own region
              * subtraction removes the payload window. */
-            if (kind == VEYRA_REGION_USABLE && start < 0x00200000u) {
+            if (kind == TEYRA_REGION_USABLE && start < 0x00200000u) {
                 if (length <= 0x00200000u - start) { address += step; entries += 1u; continue; }
                 length -= 0x00200000u - start;
                 start = 0x00200000u;
@@ -147,8 +147,8 @@ static void parse_memory_map(const MultibootInfo *info) {
             entries += 1u;
         }
     } else if ((info->flags & MULTIBOOT_FLAG_MEMORY) != 0u) {
-        add_region(0u, (u64)info->mem_lower * 1024u, VEYRA_REGION_USABLE);
-        add_region(0x00200000u, (u64)info->mem_upper * 1024u, VEYRA_REGION_USABLE);
+        add_region(0u, (u64)info->mem_lower * 1024u, TEYRA_REGION_USABLE);
+        add_region(0x00200000u, (u64)info->mem_upper * 1024u, TEYRA_REGION_USABLE);
     }
 }
 /* The multiboot config table is a bounded list of (flags, pointer) pairs.
@@ -162,32 +162,32 @@ static u64 acpi_rsdp(const MultibootInfo *info) {
         const u32 flags = table[index * 2u];
         const u32 pointer = table[index * 2u + 1u];
         if (flags == 0u && pointer == 0u) { return 0u; }
-        if ((flags & VEYRA_BOOT_FLAG_ACPI) != 0u) { return (u64)pointer; }
+        if ((flags & TEYRA_BOOT_FLAG_ACPI) != 0u) { return (u64)pointer; }
         index += 1u;
     }
     return 0u;
 }
 
-__attribute__((noreturn)) void veyra_loader_main(u32 magic, u32 info_address) {
+__attribute__((noreturn)) void teyra_loader_main(u32 magic, u32 info_address) {
     serial_init();
-    serial_write("VEYRA-LOADER-BOOT\n");
-    if (magic != VEYRA_MULTIBOOT_MAGIC || info_address == 0u) { loader_fail(); }
+    serial_write("TEYRA-LOADER-BOOT\n");
+    if (magic != TEYRA_MULTIBOOT_MAGIC || info_address == 0u) { loader_fail(); }
     const MultibootInfo *info = (const MultibootInfo *)(uptr)info_address;
     if ((info->flags & (MULTIBOOT_FLAG_MEMORY | MULTIBOOT_FLAG_MMAP)) == 0u) { loader_fail(); }
 
     u32 index = 0;
-    while (index < VEYRA_BOOT_CELLS) { boot_cells[index] = 0u; index += 1u; }
-    boot_cells[0] = (u64)VEYRA_BOOT_MAGIC;
-    boot_cells[1] = (u64)VEYRA_BOOT_VERSION;
+    while (index < TEYRA_BOOT_CELLS) { boot_cells[index] = 0u; index += 1u; }
+    boot_cells[0] = (u64)TEYRA_BOOT_MAGIC;
+    boot_cells[1] = (u64)TEYRA_BOOT_VERSION;
     boot_cells[2] = 0u;
     boot_cells[3] = 0u;
 
-    add_region((u64)(uptr)__loader_start, (u64)(uptr)__loader_end - (u64)(uptr)__loader_start, VEYRA_REGION_RESERVED);
-    add_region(0x00200000u, 0x00600000u, VEYRA_REGION_KERNEL);
-    add_region(0x007F0000u, 0x00010000u, VEYRA_REGION_STACK);
+    add_region((u64)(uptr)__loader_start, (u64)(uptr)__loader_end - (u64)(uptr)__loader_start, TEYRA_REGION_RESERVED);
+    add_region(0x00200000u, 0x00600000u, TEYRA_REGION_KERNEL);
+    add_region(0x007F0000u, 0x00010000u, TEYRA_REGION_STACK);
     parse_memory_map(info);
     const u64 rsdp = acpi_rsdp(info);
-    if (rsdp != 0u) { boot_cells[3] |= VEYRA_BOOT_FLAG_ACPI; }
+    if (rsdp != 0u) { boot_cells[3] |= TEYRA_BOOT_FLAG_ACPI; }
     if (boot_region_count == 0u) { loader_fail(); }
     boot_cells[2] = (u64)boot_region_count;
     boot_cells[52] = 0x00200000u;
@@ -197,5 +197,5 @@ __attribute__((noreturn)) void veyra_loader_main(u32 magic, u32 info_address) {
     const u64 payload_start = (u64)(uptr)__kernel64_start;
     const u64 payload_end = (u64)(uptr)__kernel64_end;
     if (payload_start != 0x00200000u || payload_end <= payload_start || payload_end > 0x00800000u) { loader_fail(); }
-    veyra_enter_long_mode(boot_cells);
+    teyra_enter_long_mode(boot_cells);
 }

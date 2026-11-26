@@ -9,7 +9,7 @@ import threading
 import time
 
 binary = str(Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix='veyra-wayland-stalled-') as folder:
+with tempfile.TemporaryDirectory(prefix='teyra-wayland-stalled-') as folder:
     path = str(Path(folder) / 'wayland')
     stop = threading.Event()
     held = []
@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-stalled-') as folder:
         elapsed = time.monotonic() - started
         assert result.returncode == 0 and result.stdout == b'TIMEOUT_CHURN_OK\n', result.stderr
         assert len(held) == 2 and 5.5 <= elapsed < 9, (len(held), elapsed)
-        print('VEYRA_WAYLAND_STALLED_COMPOSITOR_AND_THREAD_CLEANUP_OK', flush=True)
+        print('TEYRA_WAYLAND_STALLED_COMPOSITOR_AND_THREAD_CLEANUP_OK', flush=True)
     finally:
         stop.set()
         thread.join(timeout=2)

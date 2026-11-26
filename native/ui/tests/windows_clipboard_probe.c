@@ -180,7 +180,7 @@ static BOOL CALLBACK find_window(HWND window, LPARAM argument) {
     DWORD pid = 0; wchar_t title[128];
     GetWindowThreadProcessId(window, &pid);
     if (pid == GetCurrentProcessId() && GetWindowTextW(window, title, 128) > 0
-        && wcscmp(title, L"Veyra isolated clipboard probe") == 0) {
+        && wcscmp(title, L"Teyra isolated clipboard probe") == 0) {
         *result = window; return FALSE;
     }
     return TRUE;
@@ -202,7 +202,7 @@ static DWORD WINAPI drive(void *argument) {
     return 1;
 }
 int main(void) {
-    HMODULE library = LoadLibraryW(L"veyra_ui_native.dll");
+    HMODULE library = LoadLibraryW(L"teyra_ui_native.dll");
     if (!library) { fprintf(stderr, "DLL load failed: %lu\n", (unsigned long)GetLastError()); return 1; }
     if (!isolate_clipboard(library)) { fprintf(stderr, "clipboard isolation failed; UI not started\n"); FreeLibrary(library); return 2; }
     State state = {0}; RunFn run = NULL;
@@ -215,7 +215,7 @@ int main(void) {
     if (state.write(NULL, 0) || state.read(&capture, receive) || fake_calls) return 4;
     HANDLE thread = CreateThread(NULL, 0, drive, &state, 0, NULL);
     if (!thread) return 5;
-    static const uint8_t title[] = "Veyra isolated clipboard probe";
+    static const uint8_t title[] = "Teyra isolated clipboard probe";
     int32_t result = run(event, &state, title, sizeof(title) - 1, 160, 100, next_wake);
     InterlockedExchange(&state.done, 1);
     DWORD wait = WaitForSingleObject(thread, 5000);
@@ -224,6 +224,6 @@ int main(void) {
     if (fake_data) GlobalFree(fake_data);
     FreeLibrary(library);
     if (result || state.failed || state.frames == 0 || fake_opened || fake_invalid_owner) return 7;
-    puts("VEYRA_WINDOWS_ISOLATED_CLIPBOARD_OK");
+    puts("TEYRA_WINDOWS_ISOLATED_CLIPBOARD_OK");
     return 0;
 }

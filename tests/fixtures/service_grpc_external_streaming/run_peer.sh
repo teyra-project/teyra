@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 export LC_ALL=C
 unset HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy
-server=${1:?Veyra streaming server executable}
+server=${1:?Teyra streaming server executable}
 grpcurl=${2:?pinned grpcurl executable}
 pki=${3:?private fixture certificate directory}
 schema=${4:?schema path}

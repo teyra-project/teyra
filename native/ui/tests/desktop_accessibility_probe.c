@@ -61,7 +61,7 @@ static int32_t event(void *context, const UiEvent *event) {
     return 0;
 }
 int main(void) {
-    static const uint8_t title[] = "Veyra accessibility probe";
+    static const uint8_t title[] = "Teyra accessibility probe";
     State state = {0};
     int32_t result = vr_ui_run(event, &state, title, sizeof(title) - 1, 160, 100, next_wake);
     if (result != 0 || state.frames != 1 || state.snapshots != 1 || state.wrong != 0) {

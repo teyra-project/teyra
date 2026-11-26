@@ -48,25 +48,25 @@ function applyEdits(text, document, edits) {
 exports.run = async function () {
   const passed = [];
   try {
-    const root = process.env.VEYRA_VSCODE_TEST_ROOT;
+    const root = process.env.TEYRA_VSCODE_TEST_ROOT;
     assert.ok(root, 'isolated fixture root is provided');
-    const extension = vscode.extensions.getExtension('veyra-local.veyra-language');
+    const extension = vscode.extensions.getExtension('teyra-local.teyra-language');
     assert.ok(extension, 'development extension is registered');
     const api = await extension.activate();
     const client = api.getClient();
     assert.ok(client, 'native language client started');
 
-    const uri = vscode.Uri.file(path.join(root, 'main.ve'));
+    const uri = vscode.Uri.file(path.join(root, 'main.te'));
     const document = await vscode.workspace.openTextDocument(uri);
     await vscode.window.showTextDocument(document);
-    assert.equal(document.languageId, 'veyra');
+    assert.equal(document.languageId, 'teyra');
     const onTypeFeature = client.getFeature('textDocument/onTypeFormatting');
     assert.ok(onTypeFeature, 'language client exposes its on-type feature');
     const featureState = onTypeFeature.getState();
     const registrations = Array.from(onTypeFeature._registrations?.values?.() || [], value => value.data.registerOptions);
     passed.push(`on-type negotiation state=${JSON.stringify(featureState)} options=${JSON.stringify(registrations)}`);
     assert.equal(featureState.registrations, true, 'server capability registered an on-type provider');
-    assert.equal(featureState.matches, true, 'registered provider matches the open .ve document');
+    assert.equal(featureState.matches, true, 'registered provider matches the open .te document');
     assert.ok(onTypeFeature.getProvider(document), 'language client has a provider for the open document');
     const options = {tabSize: 2, insertSpaces: true};
     const source = '// UTF-16 prefix 😀\nfn main(){return 1;}';
@@ -146,9 +146,9 @@ exports.run = async function () {
     await vscode.commands.executeCommand('workbench.action.files.revert');
     await vscode.commands.executeCommand('workbench.action.closeAllEditors');
     await client.stop();
-    await fs.writeFile(process.env.VEYRA_VSCODE_TEST_REPORT, JSON.stringify({passed: true, tests: passed}, null, 2) + '\n');
+    await fs.writeFile(process.env.TEYRA_VSCODE_TEST_REPORT, JSON.stringify({passed: true, tests: passed}, null, 2) + '\n');
   } catch (error) {
-    const reportPath = process.env.VEYRA_VSCODE_TEST_REPORT;
+    const reportPath = process.env.TEYRA_VSCODE_TEST_REPORT;
     if (reportPath) {
       await fs.writeFile(reportPath, JSON.stringify({passed: false, tests: passed, error: String(error?.stack || error)}, null, 2) + '\n').catch(() => {});
     }

@@ -9,12 +9,12 @@
 # running compiler actually reads the external catalog.
 #
 # The benchmark is self-restoring: it backs up and restores
-# tools/standard_exports.json and std/.veyra-standard-bundle.json, and removes
+# tools/standard_exports.json and std/.teyra-standard-bundle.json, and removes
 # the untracked probe source on every exit path.
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-compiler=${VEYRA_DEV:-"$root/build/veyra-dev"}
-bootstrap=${VEYRA:-}
+compiler=${TEYRA_DEV:-"$root/build/teyra-dev"}
+bootstrap=${TEYRA:-}
 work=""
 budget_check=0
 keep=0
@@ -37,7 +37,7 @@ if [ ! -x "$compiler" ]; then
     echo "std-bundle-benchmark: compiler is not executable: $compiler" >&2
     exit 2
 fi
-if [ -z "$bootstrap" ]; then bootstrap="$root/bin/veyra"; fi
+if [ -z "$bootstrap" ]; then bootstrap="$root/bin/teyra"; fi
 if [ ! -x "$bootstrap" ]; then
     echo "std-bundle-benchmark: bootstrap compiler is not executable: $bootstrap" >&2
     exit 2
@@ -45,18 +45,18 @@ fi
 
 cleanup_work=0
 if [ -z "$work" ]; then
-    work=$(mktemp -d "${TMPDIR:-/tmp}/veyra-std-bundle-bench.XXXXXX") || exit 2
+    work=$(mktemp -d "${TMPDIR:-/tmp}/teyra-std-bundle-bench.XXXXXX") || exit 2
     cleanup_work=1
 fi
 mkdir -p "$work/probe" || exit 2
 
-manifest="$root/std/.veyra-standard-bundle.json"
-probe_source="$root/std/benchmark_probe.ve"
-probe_entry="$work/probe/main.ve"
+manifest="$root/std/.teyra-standard-bundle.json"
+probe_source="$root/std/benchmark_probe.te"
+probe_entry="$work/probe/main.te"
 exports_manifest="$root/tools/standard_exports.json"
 manifest_backup="$work/manifest.backup"
 exports_backup="$work/standard_exports.backup"
-lock="$root/.veyra-std-bundle-bench.lock"
+lock="$root/.teyra-std-bundle-bench.lock"
 had_manifest=0
 if [ -f "$manifest" ]; then
     cp "$manifest" "$manifest_backup" || exit 2
@@ -80,17 +80,17 @@ restore() {
 }
 trap restore EXIT INT TERM
 
-cat > "$probe_source" <<'VEYRA'
+cat > "$probe_source" <<'TEYRA'
 export fn benchmarkProbe(): int => 1017;
-VEYRA
-cat > "$probe_entry" <<'VEYRA'
+TEYRA
+cat > "$probe_entry" <<'TEYRA'
 import { benchmarkProbe } from "std/benchmark_probe";
 
 fn main(): int {
     if benchmarkProbe() != 1017 { return 1; }
     return 0;
 }
-VEYRA
+TEYRA
 python3 - "$exports_manifest" <<'PY'
 import json
 import sys
@@ -126,14 +126,14 @@ hash_file() {
 generator="$root/tools/dist/generate_std_bundle"
 if [ ! -x "$generator" ]; then
     mkdir -p "$root/tools/dist"
-    if ! "$bootstrap" build "$root/tools/generate_std_bundle.ve" -o "$generator" >"$work/generator_build.out" 2>&1; then
+    if ! "$bootstrap" build "$root/tools/generate_std_bundle.te" -o "$generator" >"$work/generator_build.out" 2>&1; then
         echo "std-bundle-benchmark: cannot build the bundle generator" >&2
         sed -n '1,40p' "$work/generator_build.out" >&2
         exit 1
     fi
 fi
 binary_before=$(hash_file "$compiler")
-generation=$(measure bundle_generate env -u VEYRA_STD_BUNDLE "$generator" --project "$root")
+generation=$(measure bundle_generate env -u TEYRA_STD_BUNDLE "$generator" --project "$root")
 generation_status=$?
 if [ "$generation_status" -ne 0 ]; then
     echo "std-bundle-benchmark: bundle generation failed" >&2
@@ -143,13 +143,13 @@ fi
 
 # A std-only change must not rebuild the compiler. The wrapper compares the
 # compiler logic sources only; embedded generated data and std are data.
-rebuild=$(VEYRA="$bootstrap" measure rebuild "$root/tools/build_compiler_dev.sh" "$compiler")
+rebuild=$(TEYRA="$bootstrap" measure rebuild "$root/tools/build_compiler_dev.sh" "$compiler")
 rebuild_status=$?
 binary_after=$(hash_file "$compiler")
 
-probe=$(measure probe_check env -u VEYRA_STD_BUNDLE -u VEYRA_STD_MANIFEST -u VEYRA_STD_SOURCE_DIR "$compiler" check "$probe_entry")
+probe=$(measure probe_check env -u TEYRA_STD_BUNDLE -u TEYRA_STD_MANIFEST -u TEYRA_STD_SOURCE_DIR "$compiler" check "$probe_entry")
 probe_status=$?
-explicit=$(measure probe_check_explicit env -u VEYRA_STD_MANIFEST -u VEYRA_STD_SOURCE_DIR VEYRA_STD_BUNDLE="$root/std" "$compiler" check "$probe_entry")
+explicit=$(measure probe_check_explicit env -u TEYRA_STD_MANIFEST -u TEYRA_STD_SOURCE_DIR TEYRA_STD_BUNDLE="$root/std" "$compiler" check "$probe_entry")
 explicit_status=$?
 
 negative_status=0
@@ -167,7 +167,7 @@ document["profile"] = "release"
 with open(path, "w", encoding="utf-8") as handle:
     json.dump(document, handle, ensure_ascii=False)
 PY
-    negative_result=$(measure negative env -u VEYRA_STD_MANIFEST -u VEYRA_STD_SOURCE_DIR VEYRA_STD_BUNDLE="$root/std" "$compiler" check "$probe_entry")
+    negative_result=$(measure negative env -u TEYRA_STD_MANIFEST -u TEYRA_STD_SOURCE_DIR TEYRA_STD_BUNDLE="$root/std" "$compiler" check "$probe_entry")
     negative_status=$?
     if [ "$negative_status" -eq 0 ]; then
         negative_detail="FAIL: wrong profile was accepted"

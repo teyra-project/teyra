@@ -1,5 +1,5 @@
 /*
- * Veyra OpenGL/GLES compatibility shim.
+ * Teyra OpenGL/GLES compatibility shim.
  *
  * Supported native profiles:
  *   - Desktop GL 4.1 core (macOS CGL implementation in this file).

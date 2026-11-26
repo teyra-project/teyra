@@ -14,7 +14,7 @@ server_pid=""
 api_key=""
 trace="$logs/db08-server-publish-runner.trace"
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
 probe="$task_dir/.http-publish-probe"
 client="$probe/out/centrifugo-http-publish"
 cleanup() {
@@ -38,18 +38,18 @@ printf 'stage=slot-claimed tmp=%s\n' "$tmp" > "$trace"
 mkdir -p "$probe/out"
 shasum -a 256 "$compiler" > "$logs/db08-server-publish-live.compiler.sha256"
 shasum -a 256 "$centrifugo" > "$logs/db08-server-publish-live.server.sha256"
-shasum -a 256 "$task_dir/std/net_centrifugo_http_api.ve" "$task_dir/tests/fixtures/centrifugo_http_publish.ve" "$task_dir/tests/net_centrifugo_http_api_test.ve" "$task_dir/docs/db-08-server-publish-contract.md" "$task_dir/tests/run_centrifugo_http_publish.sh" > "$logs/db08-server-publish-live.source.sha256"
+shasum -a 256 "$task_dir/std/net_centrifugo_http_api.te" "$task_dir/tests/fixtures/centrifugo_http_publish.te" "$task_dir/tests/net_centrifugo_http_api_test.te" "$task_dir/docs/db-08-server-publish-contract.md" "$task_dir/tests/run_centrifugo_http_publish.sh" > "$logs/db08-server-publish-live.source.sha256"
 "$compiler" --version > "$logs/db08-server-publish-live.compiler.txt" 2>&1
 "$centrifugo" version > "$logs/db08-server-publish-live.server-version.txt" 2>&1
 set +e
-"$compiler" check "$task_dir/tests/fixtures/centrifugo_http_publish.ve" > "$logs/db08-server-publish-live.source-check.log" 2>&1
+"$compiler" check "$task_dir/tests/fixtures/centrifugo_http_publish.te" > "$logs/db08-server-publish-live.source-check.log" 2>&1
 test_exit=$?
 printf '%s\n' "$test_exit" > "$logs/db08-server-publish-live.source-check.exit"
 set -e
 if [[ $test_exit -ne 0 ]]; then cat "$logs/db08-server-publish-live.source-check.log"; exit "$test_exit"; fi
 rm -f "$client"
 set +e
-"$compiler" build "$task_dir/tests/fixtures/centrifugo_http_publish.ve" -o "$client" > "$logs/db08-server-publish-live.build.log" 2>&1
+"$compiler" build "$task_dir/tests/fixtures/centrifugo_http_publish.te" -o "$client" > "$logs/db08-server-publish-live.build.log" 2>&1
 test_exit=$?
 printf '%s\n' "$test_exit" > "$logs/db08-server-publish-live.build.exit"
 set -e
@@ -86,7 +86,7 @@ set -e
 printf 'curl_exit=%s status=%s\n' "$test_exit" "$unauthorized_status" > "$logs/db08-server-publish-unauthorized.txt"
 if [[ $test_exit -ne 0 || "$unauthorized_status" != 401 ]]; then echo "HTTP API without key did not receive expected 401" >&2; exit 93; fi
 set +e
-VEYRA_CENTRIFUGO_HTTP_ENDPOINT="http://127.0.0.1:$port/api/publish" VEYRA_CENTRIFUGO_HTTP_API_KEY="$api_key" "$client" > "$logs/db08-server-publish-live.client.log" 2>&1
+TEYRA_CENTRIFUGO_HTTP_ENDPOINT="http://127.0.0.1:$port/api/publish" TEYRA_CENTRIFUGO_HTTP_API_KEY="$api_key" "$client" > "$logs/db08-server-publish-live.client.log" 2>&1
 test_exit=$?
 printf '%s\n' "$test_exit" > "$logs/db08-server-publish-live.client.exit"
 set -e

@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 export LC_ALL=C
 unset HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy
-server=${1:?Veyra server with generated codecs}
+server=${1:?Teyra server with generated codecs}
 grpcurl=${2:?pinned grpcurl executable}
 protoc=${3:?pinned protoc executable}
 artifacts=${4:?generated artifact directory}
@@ -50,7 +50,7 @@ run_case(){
     grep -Eq '^[[:space:]]*"message": "projected checked π",?$' "$client_log"
     grep -Eq '^[[:space:]]*"sequence": 38,?$' "$client_log"
     grep -Fq 'decoded hpack field header field "grpc-status" = "0"' "$wire_log"
-    grep -Fx 'checked Veyra handler executed once and released its route' "$server_log"
+    grep -Fx 'checked Teyra handler executed once and released its route' "$server_log"
     printf '%s\n' "$mode decoded typed projected response"
 }
 

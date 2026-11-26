@@ -4,11 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 static NSPasteboard *private_board;
-@interface NSPasteboard (VeyraPrivateClipboardTest)
-+ (NSPasteboard *)veyraPrivateClipboardTest;
+@interface NSPasteboard (TeyraPrivateClipboardTest)
++ (NSPasteboard *)teyraPrivateClipboardTest;
 @end
-@implementation NSPasteboard (VeyraPrivateClipboardTest)
-+ (NSPasteboard *)veyraPrivateClipboardTest { return private_board; }
+@implementation NSPasteboard (TeyraPrivateClipboardTest)
++ (NSPasteboard *)teyraPrivateClipboardTest { return private_board; }
 @end
 static id find_input(id object,int depth){
  if(!object||depth>8)return nil;
@@ -43,7 +43,7 @@ __attribute__((constructor)) static void inject(void){
  dispatch_async(dispatch_get_main_queue(),^{
   private_board=[NSPasteboard pasteboardWithUniqueName];
   Method original=class_getClassMethod([NSPasteboard class],@selector(generalPasteboard));
-  Method replacement=class_getClassMethod([NSPasteboard class],@selector(veyraPrivateClipboardTest));
+  Method replacement=class_getClassMethod([NSPasteboard class],@selector(teyraPrivateClipboardTest));
   if(!private_board||!original||!replacement)exit(2);
   method_exchangeImplementations(original,replacement);
   __block int attempts=0,stage=0;

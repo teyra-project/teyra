@@ -1,0 +1,680 @@
+// Persistent parsed-module header index.
+//
+// Checking a project still has to know its exact module graph before a
+// whole-project receipt can be selected. This cache records the parsed
+// per-module header that the resolver produced: module identity, the source
+// content hash, the import specifiers found in the module and the tested
+// declarations. It deliberately does not store expression or type arenas, so
+// no TypeStore slot, NodeId or compiler-private identity reaches disk.
+//
+// A project entry is selected by the non-graph half of the check receipt key
+// (compiler version, target, profile, flags, scope and environment identity).
+// Every module header is additionally bound to the compiler/target/profile,
+// its source fingerprint and its import specifiers. A warm receipt hit can
+// therefore be decided from this index without lexing or parsing: each source
+// file is reread and fingerprinted, absent resolver candidates are confirmed
+// absent, and the stored receipt key is used unchanged.
+//
+// Project-relative paths include a bounded number of `..` components for
+// sources such as compiler/../extensions; virtual @embedded/@native/@profile
+// identities are compiler-owned. Runtime standard-bundle sources are recorded
+// in a separate section as bundle-relative names (`std/fs.te`) bound to the
+// active manifest digest (for example `std/fs`), so an external bundle works
+// for any project without writing host-absolute paths. Absolute paths are never written. Entries are
+// versioned, checksummed, bounded and published atomically under the existing
+// host cache lock. A truncated, oversized, malformed or stale entry is removed
+// and treated as a miss. While a developer standard or native SDK override is
+// active, no index is written or read.
+import { AtomicWriteMode, writeTextAtomic } from "std/fs/atomic";
+import { canonicalize, kind, FileKind, removeFile } from "std/fs";
+import { join } from "std/path";
+import { startsWith, toString, utf8, fromUtf8 } from "std/text";
+import { hex, sha256 } from "std/crypto/sha256_stream";
+import { clone, replace } from "std/memory";
+import { HashSeed, hashBytes } from "std/hash";
+import { Map } from "std/maps";
+import { Json, JsonEntry, parse, stringify } from "std/json";
+import { readFileBounded } from "./checked_files";
+import { standardCatalogRow } from "./standard_catalog";
+import { StandardBundleSource, standardBundleSource, standardBundleIdentity, standardBundleModulePath } from "./standard_bundle";
+import { CheckCacheKeyInputs, cacheDirectory, checkCacheInputDigest, checkCacheLookup, ensureDirectory, lockFor, trim, unlock } from "./project_cache";
+import { ModuleGraph, LoadedModule } from "./modules";
+import { ModuleItemKind, ModuleTree } from "./ast";
+import { ProjectSourceSnapshot } from "./project_source_snapshot";
+import { Span } from "./source";
+import { TestFunction } from "./test_entry";
+import { embeddedStandardSource } from "./standard_sources";
+import { nativeSdkSource } from "./native_sdk_sources";
+import { profileBuiltinModulePath, profileBuiltinModuleSource } from "./profile_builtins";
+import { environment } from "./platform_io";
+
+const parsedCacheVersion = 3;
+const parsedCacheMarker = "TEYRA-PARSED-CACHE-1\n";
+const parsedCacheFolder = "parsed-v1";
+// 64 entries x 2 MiB is the hard byte bound (the index only stores hashes and
+// headers, so real entries are far smaller). Keeping 64 hot also avoids the
+// previous receipt-only batch thrash when checking many independent entries.
+const parsedCacheMaximumEntries = 64;
+const parsedCacheMaximumBytes = 2097152;
+const parsedSourceLimit = 33554432;
+const parsedTextLimit = 1048576;
+const parsedModuleLimit = 1024;
+const parsedEdgeLimit = 65536;
+
+const parsedSeedA = new HashSeed { k0: u64(0x243F6A8885A308D3), k1: u64(0x13198A2E03707344) };
+const parsedSeedB = new HashSeed { k0: u64(0xA4093822299F31D0), k1: u64(0x082EFA98EC4E6C89) };
+
+export struct ParsedProjectSnapshot {
+    receiptKey: string;
+    sources: ProjectSourceSnapshot[];
+    tests: TestFunction[];
+    moduleCount: int;
+    note: string;
+}
+export fn ParsedProjectSnapshot.takeSources(self: &mut Self): ProjectSourceSnapshot[] => replace(self.sources, []);
+export fn ParsedProjectSnapshot.takeTests(self: &mut Self): TestFunction[] => replace(self.tests, []);
+
+fn validDigestText(value: &string): bool {
+    if value.length != 64 { return false; }
+    let index = 0;
+    while index < value.length {
+        let unit = -1;
+        match value.codeUnitAt(index) { Ok(found) => { unit = found; }, Err(_) => { return false; } }
+        if !((unit >= 48 && unit <= 57) || (unit >= 97 && unit <= 102)) { return false; }
+        index += 1;
+    }
+    return true;
+}
+
+fn fingerprintBytes(bytes: &u8[]): string {
+    const seedA = parsedSeedA;
+    const seedB = parsedSeedB;
+    return toString(hashBytes(bytes, &seedA)) + ":" + toString(hashBytes(bytes, &seedB));
+}
+
+fn textDigest(text: &string): Result<string, string> {
+    match utf8(text) { Ok(bytes) => { return Ok(hex(sha256(&bytes))); }, Err(message) => { return Err(message); } }
+}
+
+fn targetToken(inputs: &CheckCacheKeyInputs): string =>
+    inputs.targetTriple + "|" + inputs.targetOs + "|" + inputs.targetOsVersion + "|" + inputs.targetArch;
+
+// `fingerprint` is the source hash component. Import specifiers are retained in
+// source order, including namespace-only imports as the empty marker.
+fn moduleKey(compiler: &string, target: &string, profile: &string, fingerprint: &string, imports: &string[]): Result<string, string> {
+    let text = "teyra-parsed-module-1\n" + clone(compiler) + "\n" + clone(target) + "\n" + clone(profile) + "\n" + clone(fingerprint) + "\n" + toString(imports.length) + "\n";
+    let index = 0;
+    while index < imports.length {
+        text = text + toString(imports[index].length) + ":" + imports[index] + "\n";
+        index += 1;
+    }
+    return textDigest(&text);
+}
+
+fn bodyWithDigest(body: &string): Result<string, string> {
+    match utf8(body) {
+        Ok(bytes) => { return Ok(parsedCacheMarker + hex(sha256(&bytes)) + "\n" + body); },
+        Err(message) => { return Err(message); },
+    }
+}
+
+fn parseBody(text: &string): Result<Json, string> {
+    if !startsWith(text, parsedCacheMarker) { return Err("unknown parsed cache marker"); }
+    const rest = text.slice(parsedCacheMarker.length, text.length);
+    const newline = rest.indexOf("\n", 0);
+    if newline != 64 { return Err("invalid parsed cache digest"); }
+    const expected = rest.slice(0, newline);
+    if !validDigestText(&expected) { return Err("invalid parsed cache digest"); }
+    const body = rest.slice(newline + 1, rest.length);
+    const bytes = match utf8(body) { Ok(value) => value, Err(message) => { return Err(message); } };
+    if hex(sha256(&bytes)) != expected { return Err("parsed cache digest mismatch"); }
+    return parse(body);
+}
+
+export fn parsedCacheEntry(root: &string, key: &string): Result<string, string> {
+    if !validDigestText(key) { return Err("invalid parsed cache key"); }
+    const directory = cacheDirectory(root, parsedCacheFolder)?;
+    return join(directory, key + ".graph");
+}
+
+// Developer standard and native SDK overrides can change compiler-owned
+// virtual module sources without a compiler version change. Their manifests
+// are environment-selected files, so the fast path stays disabled while any
+// of them is active rather than guessing at a stable identity.
+export fn parsedCacheAvailable(): bool {
+    const names = ["TEYRA_STD_MANIFEST", "TEYRA_STD_SOURCE_DIR", "TEYRA_NATIVE_SDK_MANIFEST", "TEYRA_NATIVE_SDK_SOURCE_DIR"];
+    let index = 0;
+    while index < names.length {
+        match environment(names[index]) {
+            Ok(found) => { match found { value: string => { return false; }, null => {} } },
+            Err(_) => { return false; },
+        }
+        index += 1;
+    }
+    return true;
+}
+
+fn pathParts(value: &string): string[] {
+    let parts: string[] = [];
+    let start = 0; let index = 0;
+    while index <= value.length {
+        let separator = index == value.length;
+        if !separator {
+            match value.codeUnitAt(index) { Ok(unit) => { separator = unit == 47 || unit == 92; }, Err(_) => { separator = true; } }
+        }
+        if separator {
+            if index > start { parts.push(value.slice(start, index)); }
+            start = index + 1;
+        }
+        index += 1;
+    }
+    return parts;
+}
+
+// Relative paths may climb out of the entry directory with a small, bounded
+// number of `..` components. They never become absolute: this lets a project
+// such as compiler/main.te use ../extensions and ../std without writing host
+// paths into the cache.
+fn safeStoredPath(value: &string): bool {
+    if value.length == 0 || value.length > 4096 || value.includes("\u0000") { return false; }
+    if startsWith(value, "/") || startsWith(value, "\\") { return false; }
+    if value.length >= 2 {
+        match value.codeUnitAt(1) { Ok(unit) => { if unit == 58 { return false; } }, Err(_) => { return false; } }
+    }
+    const parts = pathParts(value);
+    if parts.length == 0 { return false; }
+    let parents = 0; let index = 0;
+    while index < parts.length {
+        const part = parts[index];
+        if part == "" { return false; }
+        if part == ".." { parents += 1; if parents > 8 { return false; } }
+        index += 1;
+    }
+    return true;
+}
+
+fn relativeCachePath(root: &string, path: &string): string | null {
+    if path == root { return null; }
+    const left = pathParts(root);
+    const right = pathParts(path);
+    let common = 0;
+    while common < left.length && common < right.length && left[common] == right[common] { common += 1; }
+    if common == 0 { return null; }
+    if startsWith(path, root + "/") || startsWith(path, root + "\\") {
+        const relative = path.slice(root.length + 1, path.length);
+        if safeStoredPath(&relative) { return relative; }
+        return null;
+    }
+    let result = "";
+    let index = common;
+    while index < left.length { result = result + "../"; index += 1; }
+    index = common;
+    while index < right.length {
+        if result.length > 0 && !endsWithSlash(&result) { result = result + "/"; }
+        result = result + right[index];
+        index += 1;
+    }
+    if result.length == 0 || !safeStoredPath(&result) { return null; }
+    return result;
+}
+
+fn endsWithSlash(value: &string): bool {
+    if value.length == 0 { return false; }
+    match value.codeUnitAt(value.length - 1) { Ok(unit) => { return unit == 47 || unit == 92; }, Err(_) => { return false; } }
+}
+
+// Bundle-relative names never climb anywhere: they must name a source listed
+// by the active manifest, so `.`/`..` and absolute or drive-qualified forms
+// are rejected before any host path is joined.
+fn safeBundleStoredPath(value: &string): bool {
+    if !safeStoredPath(value) { return false; }
+    const parts = pathParts(value);
+    let index = 0;
+    while index < parts.length {
+        if parts[index] == ".." || parts[index] == "." { return false; }
+        index += 1;
+    }
+    return true;
+}
+
+fn activeBundleIdentity(): string {
+    match standardBundleIdentity() { value: string => { return value; }, null => { return ""; } }
+}
+
+fn importsOf(syntax: &ModuleTree): string[] {
+    let result: string[] = [];
+    let index = 0;
+    while index < syntax.items.length {
+        match &syntax.items[index].kind {
+            ModuleItemKind.Import(imported) => {
+                match &imported.path { value: string => { result.push(clone(value)); }, null => { result.push(""); } }
+            },
+            _ => {},
+        }
+        index += 1;
+    }
+    return result;
+}
+
+fn member(key: &string, value: Json): JsonEntry => new JsonEntry { key: key, value: value };
+fn integer(value: int): Json => Json.Number(toString(value));
+fn boolean(value: bool): Json => Json.Boolean(value);
+fn stringValue(value: &string): Json => Json.String(clone(value));
+
+fn moduleKind(path: &string): string {
+    if startsWith(path, "@embedded:") { return "embedded"; }
+    if startsWith(path, "@native:") { return "native"; }
+    if startsWith(path, "@profile:") { return "profile"; }
+    return "file";
+}
+
+fn virtualSource(path: &string, inputs: &CheckCacheKeyInputs, kindName: &string): Result<string, string> {
+    if kindName == "embedded" {
+        const relative = path.slice(10, path.length);
+        match standardBundleSource(&relative) {
+            Ok(found) => {
+                match found {
+                    source: StandardBundleSource => { return Ok(source.text); },
+                    null => {},
+                }
+            },
+            Err(message) => { return Err(message); },
+        }
+        match embeddedStandardSource(&relative) { value: string => { return Ok(value); }, null => { return Err("unknown embedded module"); } }
+    }
+    if kindName == "native" {
+        const relative = path.slice(8, path.length);
+        if inputs.targetOs.length == 0 { return Err("native module requires a target OS"); }
+        return nativeSdkSource(&relative, &inputs.targetOs);
+    }
+    if kindName == "profile" {
+        if path != profileBuiltinModulePath() { return Err("unknown profile module"); }
+        return Ok(profileBuiltinModuleSource());
+    }
+    return Err("unknown virtual module kind");
+}
+
+fn moduleRows(document: &Json): Json[] => document.items("modules");
+fn inputRows(document: &Json): Json[] => document.items("inputs");
+fn absentRows(document: &Json): Json[] => document.items("absent");
+fn rootRows(document: &Json): Json[] => document.items("package_roots");
+fn testRows(document: &Json): Json[] => document.items("test_rows");
+
+fn stringItems(row: &Json, key: &string, maximum: int): Result<string[], string> {
+    const rows = row.items(key);
+    if rows.length > maximum { return Err("parsed cache list exceeds its budget"); }
+    let result: string[] = [];
+    let index = 0;
+    while index < rows.length {
+        match &rows[index] {
+            Json.String(value) => { if value.length > parsedTextLimit { return Err("parsed cache text exceeds its budget"); } result.push(clone(value)); },
+            _ => { return Err("parsed cache list item is not text"); },
+        }
+        index += 1;
+    }
+    return Ok(result);
+}
+
+// -- lookup ----------------------------------------------------------------
+
+fn invalid(path: &string, note: &string): Result<ParsedProjectSnapshot, string> {
+    match kind(path) {
+        Ok(found) => { match found { FileKind.File => { match removeFile(path) { Ok(_) => {}, Err(_) => {} } }, _ => {} } },
+        Err(_) => {},
+    }
+    return Err(clone(note));
+}
+
+export fn findParsedProject(root: &string, inputs: &CheckCacheKeyInputs): Result<ParsedProjectSnapshot, string> {
+    if !parsedCacheAvailable() { return Err("override active"); }
+    const key = checkCacheInputDigest(inputs)?;
+    const path = parsedCacheEntry(root, &key)?;
+    let rawText = "";
+    match readFileBounded(&path, parsedCacheMaximumBytes + 256) {
+        Ok(bytes) => {
+            match fromUtf8(bytes) { Ok(value) => { rawText = value; }, Err(_) => { return invalid(&path, "parsed cache is not UTF-8"); } }
+        },
+        Err(_) => {
+            match kind(&path)? { FileKind.File => { match removeFile(&path) { Ok(_) => {}, Err(_) => {} } }, _ => {} }
+            return Err("parsed cache is unreadable");
+        },
+    }
+    let document = Json.Null;
+    match parseBody(&rawText) { Ok(value) => { document = value; }, Err(_) => { return invalid(&path, "parsed cache is malformed"); } }
+    if document.intOr("format", -1) != parsedCacheVersion { return invalid(&path, "parsed cache version changed"); }
+    const bundle = activeBundleIdentity();
+    if document.textOr("bundle", "") != bundle { return invalid(&path, "standard bundle changed"); }
+    if document.textOr("compiler", "") != inputs.compilerVersion { return invalid(&path, "compiler changed"); }
+    if document.textOr("entry", "") != inputs.entry { return invalid(&path, "entry changed"); }
+    if document.textOr("scope", "") != inputs.scope { return invalid(&path, "scope changed"); }
+    if document.textOr("profile", "") != inputs.profile { return invalid(&path, "profile changed"); }
+    if document.textOr("target", "") != targetToken(inputs) { return invalid(&path, "target changed"); }
+    if document.textOr("test_mode", "") != inputs.tests { return invalid(&path, "test mode changed"); }
+    const receipt = document.textOr("receipt", "");
+    if !validDigestText(&receipt) { return invalid(&path, "receipt key is invalid"); }
+    // Do not fingerprint the whole graph when the corresponding receipt was
+    // evicted or removed: the full check will parse it anyway.
+    match checkCacheLookup(root, &receipt, &inputs.compilerIdentity) {
+        Ok(found) => { if !found { return Err("receipt missing"); } },
+        Err(message) => { return Err(message); },
+    }
+    const modules = moduleRows(&document);
+    if modules.length == 0 || modules.length > parsedModuleLimit { return invalid(&path, "module table exceeds its budget"); }
+    const inputsRows = inputRows(&document);
+    if inputsRows.length > parsedEdgeLimit { return invalid(&path, "input table exceeds its budget"); }
+    const absent = absentRows(&document);
+    if absent.length > parsedEdgeLimit { return invalid(&path, "absent table exceeds its budget"); }
+    const roots = rootRows(&document);
+    if roots.length > 4096 { return invalid(&path, "package root table exceeds its budget"); }
+    const tests = testRows(&document);
+    if tests.length > 4096 { return invalid(&path, "test table exceeds its budget"); }
+
+    const first = modules[0].textOr("path", "");
+    if first != inputs.entry { return invalid(&path, "entry module is missing"); }
+    const compiler = document.textOr("compiler", "");
+    const target = document.textOr("target", "");
+    const profile = document.textOr("profile", "");
+    let sources: ProjectSourceSnapshot[] = [];
+    let seen = Map<string, int>.make();
+    // When a runtime bundle is active, the graph's embedded standard modules
+    // and its bundle inputs are the same manifest-backed source set. Keeping
+    // both directions exact rejects an added or removed input row. The source
+    // verified for a module row is reused by its input row so a warm check
+    // reads and hashes each bundle file once.
+    let standardModules = Map<string, int>.make();
+    let standardSources = Map<string, StandardBundleSource>.make();
+    let index = 0;
+    while index < modules.length {
+        const row = &modules[index];
+        const modulePath = row.textOr("path", "");
+        if modulePath.length == 0 || modulePath.length > 4096 { return invalid(&path, "module path is invalid"); }
+        const expectedKind = row.textOr("kind", "");
+        const expectedSize = row.intOr("size", -1);
+        const expectedFingerprint = row.textOr("fp", "");
+        const expectedCatalog = row.textOr("cat", "");
+        if expectedSize < 0 || expectedFingerprint.length == 0 || expectedFingerprint.length > 256 { return invalid(&path, "module identity is invalid"); }
+        if expectedKind == "embedded" {
+            if !startsWith(modulePath, "@embedded:") { return invalid(&path, "embedded module path is invalid"); }
+            const relative = modulePath.slice(10, modulePath.length);
+            match standardCatalogRow(&relative) {
+                row: string => { if row != expectedCatalog { return invalid(&path, "standard catalog changed"); } },
+                null => { return invalid(&path, "standard catalog module disappeared"); },
+            }
+            if standardModules.has(&relative) { return invalid(&path, "standard module table has duplicates"); }
+            standardModules.set(clone(relative), 1);
+        } else if expectedCatalog.length != 0 {
+            return invalid(&path, "non-standard module has a catalog identity");
+        }
+        const imports = match stringItems(row, "imports", parsedEdgeLimit) { Ok(value) => value, Err(_) => { return invalid(&path, "module imports are invalid"); } };
+        const expectedKey = row.textOr("key", "");
+        if expectedKey.length != 64 { return invalid(&path, "module key is invalid"); }
+        let bytes: u8[] = [];
+        if expectedKind == "file" {
+            if startsWith(modulePath, "@") { return invalid(&path, "module kind is invalid"); }
+            if !safeStoredPath(modulePath) { return invalid(&path, "module path is not safe"); }
+            if seen.has(modulePath) { return invalid(&path, "module table has duplicates"); }
+            const joined = join(root, modulePath)?;
+            const full = match canonicalize(&joined) { Ok(value) => value, Err(_) => { return invalid(&path, "module source is unreadable"); } };
+            seen.set(clone(modulePath), 1);
+            match readFileBounded(&full, parsedSourceLimit) { Ok(value) => { bytes = value; }, Err(_) => { return invalid(&path, "module source is unreadable"); } }
+            if bytes.length != expectedSize || fingerprintBytes(&bytes) != expectedFingerprint { return invalid(&path, "module source changed"); }
+            sources.push(new ProjectSourceSnapshot { path: full, bytes: bytes });
+        } else {
+            const actualKind = moduleKind(modulePath);
+            if actualKind != expectedKind || actualKind == "file" { return invalid(&path, "module kind is invalid"); }
+            let virtual = "";
+            let verifiedSource: StandardBundleSource | null = null;
+            if expectedKind == "embedded" && bundle.length > 0 {
+                const relative = modulePath.slice(10, modulePath.length);
+                const found = match standardBundleSource(&relative) { Ok(value) => value, Err(_) => { return invalid(&path, "virtual module source changed"); } };
+                match found {
+                    source: StandardBundleSource => { virtual = clone(source.text); verifiedSource = clone(source); },
+                    null => { return invalid(&path, "virtual module source changed"); }
+                }
+            } else {
+                virtual = match virtualSource(modulePath, inputs, expectedKind) { Ok(value) => value, Err(_) => { return invalid(&path, "virtual module source changed"); } };
+            }
+            const encoded = match utf8(&virtual) { Ok(value) => value, Err(_) => { return invalid(&path, "virtual module source is not UTF-8"); } };
+            if encoded.length != expectedSize || fingerprintBytes(&encoded) != expectedFingerprint { return invalid(&path, "virtual module source changed"); }
+            match clone(verifiedSource) {
+                source: StandardBundleSource => { standardSources.set(clone(modulePath.slice(10, modulePath.length)), source); },
+                null => {}
+            }
+        }
+        const keyValue = match moduleKey(&compiler, &target, &profile, &expectedFingerprint, imports) { Ok(value) => value, Err(_) => { return invalid(&path, "module key is invalid"); } };
+        if keyValue != expectedKey { return invalid(&path, "module header is inconsistent"); }
+        index += 1;
+    }
+    index = 0;
+    while index < absent.length {
+        match &absent[index] {
+            Json.String(value) => {
+                if !safeStoredPath(value) { return invalid(&path, "absent path is not safe"); }
+                const full = join(root, value)?;
+                if kind(&full)? != null { return invalid(&path, "absent resolver candidate now exists"); }
+                sources.push(new ProjectSourceSnapshot { path: full, bytes: [], absent: true });
+            },
+            _ => { return invalid(&path, "absent path is not text"); },
+        }
+        index += 1;
+    }
+    let bundleInputs = Map<string, int>.make();
+    index = 0;
+    while index < inputsRows.length {
+        const row = &inputsRows[index];
+        const inputPath = row.textOr("path", "");
+        const origin = row.textOr("origin", "");
+        const absentInput = row.boolOr("absent", false);
+        if origin == "bundle" {
+            // Bundle inputs are manifest-listed source names, not host paths.
+            // The active digest and the per-module SHA-256 proof are checked
+            // again here so a replaced source, a changed manifest, a missing
+            // module or a traversal name all fail closed.
+            if bundle.length == 0 { return invalid(&path, "standard bundle is not active"); }
+            if absentInput { return invalid(&path, "bundle input is absent"); }
+            if !safeBundleStoredPath(inputPath) { return invalid(&path, "bundle input path is not safe"); }
+            if !startsWith(inputPath, "std/") { return invalid(&path, "bundle input path is not a bundle module"); }
+            if !standardModules.has(&inputPath) { return invalid(&path, "bundle input has no standard module"); }
+            if bundleInputs.has(&inputPath) { return invalid(&path, "bundle input table has duplicates"); }
+            bundleInputs.set(clone(inputPath), 1);
+            match standardSources.get(&inputPath) {
+                source: StandardBundleSource => {
+                    if source.bytes.length != row.intOr("size", -1) || fingerprintBytes(&source.bytes) != row.textOr("fp", "") {
+                        return invalid(&path, "bundle input changed");
+                    }
+                    sources.push(new ProjectSourceSnapshot { path: clone(source.path), bytes: clone(source.bytes), standardBundle: true });
+                }, null => { return invalid(&path, "bundle input module disappeared"); }
+            }
+        } else if origin == "project" {
+            if row.boolOr("standard_bundle", false) { return invalid(&path, "project input has a bundle identity"); }
+            if !safeStoredPath(inputPath) { return invalid(&path, "input path is not safe"); }
+            const full = join(root, inputPath)?;
+            if absentInput {
+                if kind(&full)? != null { return invalid(&path, "absent input now exists"); }
+                sources.push(new ProjectSourceSnapshot { path: full, bytes: [], absent: true });
+            } else {
+                const bytes = match readFileBounded(&full, parsedSourceLimit) { Ok(value) => value, Err(_) => { return invalid(&path, "input is unreadable"); } };
+                if bytes.length != row.intOr("size", -1) || fingerprintBytes(&bytes) != row.textOr("fp", "") { return invalid(&path, "input changed"); }
+                sources.push(new ProjectSourceSnapshot { path: full, bytes: bytes });
+            }
+        } else {
+            return invalid(&path, "input origin is invalid");
+        }
+        index += 1;
+    }
+    if bundle.length > 0 && bundleInputs.keys().length != standardModules.keys().length {
+        return invalid(&path, "bundle input table is incomplete");
+    }
+    index = 0;
+    while index < roots.length {
+        match &roots[index] {
+            Json.String(value) => {
+                if !safeStoredPath(value) { return invalid(&path, "package root is not safe"); }
+                const full = join(root, value)?;
+                match kind(&full)? { FileKind.Directory => {}, _ => { return invalid(&path, "package root changed"); } }
+            },
+            _ => { return invalid(&path, "package root is not text"); },
+        }
+        index += 1;
+    }
+    let parsedTests: TestFunction[] = [];
+    index = 0;
+    while index < tests.length {
+        const row = &tests[index];
+        const name = row.textOr("name", "");
+        if name.length == 0 || name.length > 1024 { return invalid(&path, "test name is invalid"); }
+        const title = row.textOr("title", "");
+        if title.length > 4096 { return invalid(&path, "test title is invalid"); }
+        const start = row.intOr("start", -1);
+        const end = row.intOr("end", -1);
+        const line = row.intOr("line", -1);
+        const column = row.intOr("column", -1);
+        if start < 0 || end < start || line < 1 || column < 1 { return invalid(&path, "test span is invalid"); }
+        parsedTests.push(new TestFunction { name: name, title: title, asynchronous: row.boolOr("asynchronous", false),
+            span: new Span { start: start, end: end, line: line, column: column } });
+        index += 1;
+    }
+    return Ok(new ParsedProjectSnapshot { receiptKey: receipt, sources: sources, tests: parsedTests,
+        moduleCount: modules.length, note: "" });
+}
+
+// -- storage ---------------------------------------------------------------
+
+fn addStringRow(rows: &mut Json[], value: &string) {
+    rows.push(Json.String(clone(value)));
+}
+
+fn moduleJson(path: &string, kindName: &string, size: int, fingerprint: &string, imports: &string[],
+    key: &string, catalog: &string): Json {
+    let importRows: Json[] = [];
+    let index = 0;
+    while index < imports.length { importRows.push(Json.String(clone(imports[index]))); index += 1; }
+    return Json.Object([member("path", stringValue(path)), member("kind", stringValue(kindName)), member("size", integer(size)),
+        member("fp", stringValue(fingerprint)), member("imports", Json.Array(importRows)), member("key", stringValue(key)),
+        member("cat", stringValue(catalog))]);
+}
+
+fn sourceJsonForModule(root: &string, module: &LoadedModule, inputs: &CheckCacheKeyInputs): Result<Json | null, string> {
+    if module.developerOverlay { return Ok(null); }
+    const path = module.path;
+    const kindName = moduleKind(path);
+    let storedPath = path;
+    let bytes: u8[] = [];
+    if kindName == "file" {
+        storedPath = match relativeCachePath(root, path) { value: string => value, null => { return Ok(null); } };
+        if startsWith(storedPath, "@") { return Ok(null); }
+        bytes = module.source.fileBytes();
+    } else {
+        const virtual = virtualSource(path, inputs, kindName)?;
+        bytes = match utf8(&virtual) { Ok(value) => value, Err(message) => { return Err(message); } };
+    }
+    if bytes.length > parsedSourceLimit { return Err("parsed cache source exceeds its byte budget"); }
+    const imports = importsOf(module.syntax);
+    const fingerprint = fingerprintBytes(&bytes);
+    const target = targetToken(inputs);
+    const key = moduleKey(&inputs.compilerVersion, &target, &inputs.profile, &fingerprint, imports)?;
+    let catalog = "";
+    if kindName == "embedded" {
+        const relative = path.slice(10, path.length);
+        match standardCatalogRow(&relative) {
+            row: string => { catalog = row; },
+            null => { return Ok(null); },
+        }
+    }
+    return Ok(moduleJson(storedPath, kindName, bytes.length, &fingerprint, imports, &key, &catalog));
+}
+
+fn testJson(test: &TestFunction): Json => Json.Object([member("name", stringValue(test.name)), member("title", stringValue(test.title)),
+    member("asynchronous", boolean(test.asynchronous)), member("start", integer(test.span.start)), member("end", integer(test.span.end)),
+    member("line", integer(test.span.line)), member("column", integer(test.span.column))]);
+
+// Stores the index only when the whole graph can be represented with safe
+// project-relative paths. Returning false is a cache miss, never a compile
+// failure; callers report it through --cache-report.
+export fn storeParsedProject(root: &string, inputs: &CheckCacheKeyInputs, receiptKey: &string,
+    graph: &ModuleGraph, tests: &TestFunction[]): Result<bool, string> {
+    if !parsedCacheAvailable() { return Ok(false); }
+    if !validDigestText(receiptKey) { return Ok(false); }
+    if graph.modules.length == 0 || graph.modules.length > parsedModuleLimit { return Ok(false); }
+    let moduleJsonRows: Json[] = [];
+    let index = 0;
+    while index < graph.modules.length {
+        const row = sourceJsonForModule(root, &graph.modules[index], inputs)?;
+        match row { value: Json => { moduleJsonRows.push(value); }, null => { return Ok(false); } }
+        index += 1;
+    }
+    let inputJsonRows: Json[] = [];
+    index = 0;
+    while index < graph.inputs.length {
+        if inputJsonRows.length >= parsedEdgeLimit { return Ok(false); }
+        const input = &graph.inputs[index];
+        let relative = ""; let origin = "project"; let standardBundle = false;
+        if input.standardBundle {
+            // Runtime standard sources live in a bundle section keyed by the
+            // active manifest digest and their manifest source name. A source
+            // that the active manifest does not list is never written.
+            if input.absent { return Ok(false); }
+            relative = match standardBundleModulePath(input.path) { value: string => value, null => { return Ok(false); } };
+            if !safeBundleStoredPath(&relative) { return Ok(false); }
+            origin = "bundle"; standardBundle = true;
+        } else {
+            relative = match relativeCachePath(root, input.path) { value: string => value, null => { return Ok(false); } };
+        }
+        let fingerprint = ""; let size = 0;
+        if !input.absent {
+            if input.bytes.length > parsedSourceLimit { return Ok(false); }
+            fingerprint = fingerprintBytes(input.bytes); size = input.bytes.length;
+        }
+        inputJsonRows.push(Json.Object([member("path", stringValue(&relative)), member("origin", stringValue(&origin)),
+            member("size", integer(size)), member("fp", stringValue(&fingerprint)),
+            member("absent", boolean(input.absent)), member("standard_bundle", boolean(standardBundle))]));
+        index += 1;
+    }
+    let absentJsonRows: Json[] = [];
+    index = 0;
+    while index < graph.absentSources.length {
+        if absentJsonRows.length >= parsedEdgeLimit { return Ok(false); }
+        const relative = match relativeCachePath(root, graph.absentSources[index]) { value: string => value, null => { return Ok(false); } };
+        addStringRow(absentJsonRows, &relative);
+        index += 1;
+    }
+    let rootJsonRows: Json[] = [];
+    index = 0;
+    while index < graph.packageRoots.length {
+        if rootJsonRows.length >= 4096 { return Ok(false); }
+        const relative = match relativeCachePath(root, graph.packageRoots[index]) { value: string => value, null => { return Ok(false); } };
+        addStringRow(rootJsonRows, &relative);
+        index += 1;
+    }
+    let testJsonRows: Json[] = [];
+    index = 0;
+    while index < tests.length {
+        if testJsonRows.length >= 4096 { return Ok(false); }
+        testJsonRows.push(testJson(&tests[index]));
+        index += 1;
+    }
+    const target = targetToken(inputs);
+    const bundle = activeBundleIdentity();
+    const document = Json.Object([member("format", integer(parsedCacheVersion)), member("compiler", stringValue(&inputs.compilerVersion)),
+        member("bundle", stringValue(&bundle)),
+        member("entry", stringValue(&inputs.entry)), member("scope", stringValue(&inputs.scope)), member("profile", stringValue(&inputs.profile)),
+        member("target", stringValue(&target)), member("test_mode", stringValue(&inputs.tests)), member("receipt", stringValue(receiptKey)),
+        member("modules", Json.Array(moduleJsonRows)), member("inputs", Json.Array(inputJsonRows)),
+        member("absent", Json.Array(absentJsonRows)), member("package_roots", Json.Array(rootJsonRows)), member("test_rows", Json.Array(testJsonRows))]);
+    const body = stringify(document)?;
+    if body.length > parsedCacheMaximumBytes - 256 { return Ok(false); }
+    const key = checkCacheInputDigest(inputs)?;
+    const path = parsedCacheEntry(root, &key)?;
+    const directory = cacheDirectory(root, parsedCacheFolder)?;
+    ensureDirectory(&directory, 0)?;
+    const lockPath = join(directory, "lock")?;
+    const lock = lockFor(&lockPath);
+    let failure: string | null = null;
+    match bodyWithDigest(&body) {
+        Ok(payload) => { match writeTextAtomic(&path, payload, AtomicWriteMode.Replace) { Ok(_) => {}, Err(message) => { failure = message; } } },
+        Err(message) => { failure = message; }
+    }
+    if failure == null { match trim(&directory, &path, ".graph", parsedCacheMaximumEntries) { Ok(_) => {}, Err(message) => { failure = message; } } }
+    unlock(&lock);
+    match failure { message: string => { return Err(message); }, null => { return Ok(true); } }
+}

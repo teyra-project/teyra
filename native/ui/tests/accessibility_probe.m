@@ -35,7 +35,7 @@ static int32_t on_event(void *opaque,const Event *event) {
 }
 int main(void) {
     @autoreleasepool {
-        int frames=0;const char *title="Veyra accessibility probe";
+        int frames=0;const char *title="Teyra accessibility probe";
         int32_t status=vr_ui_run(on_event,&frames,(const unsigned char *)title,strlen(title),320,200,next_wake);
         return status==0?0:1;
     }

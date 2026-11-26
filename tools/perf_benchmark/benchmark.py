@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small, reproducible paired benchmark for Rust-bootstrap and Veyra binaries.
+"""Small, reproducible paired benchmark for Rust-bootstrap and Teyra binaries.
 
 Uses only Python's standard library. It runs commands serially, writes each
 compiler invocation into a fresh project directory, and records raw output,
@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "cases.json"
-SAFE_UNSET = ("VEYRA_CLANG", "VEYRA_JSX_MACRO")
+SAFE_UNSET = ("TEYRA_CLANG", "TEYRA_JSX_MACRO")
 
 
 def sha_bytes(data: bytes) -> str:
@@ -39,7 +39,7 @@ def sha_file(path: Path) -> str:
 
 def load_cases() -> dict:
     data = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    if data.get("schema") != "veyra-perf-v1" or not isinstance(data.get("cases"), list):
+    if data.get("schema") != "teyra-perf-v1" or not isinstance(data.get("cases"), list):
         raise ValueError("unsupported fixture manifest")
     names: set[str] = set()
     for case in data["cases"]:
@@ -86,7 +86,7 @@ def execute(binary: Path, key: str, case: dict, mode: str, repeat: int,
     trial = output / "runs" / key / case["name"] / mode / f"repeat-{repeat:02d}"
     project = trial / "project"
     project.mkdir(parents=True, exist_ok=False)
-    source = project / "main.ve"
+    source = project / "main.te"
     shutil.copyfile(fixture, source)
     source_before = sha_file(source)
     stdout_path, stderr_path = trial / "stdout.log", trial / "stderr.log"
@@ -124,20 +124,20 @@ def execute(binary: Path, key: str, case: dict, mode: str, repeat: int,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rust", required=True, type=Path, help="Rust-bootstrap Veyra executable")
-    parser.add_argument("--veyra", required=True, type=Path, help="self-hosted Veyra executable")
+    parser.add_argument("--rust", required=True, type=Path, help="Rust-bootstrap Teyra executable")
+    parser.add_argument("--teyra", required=True, type=Path, help="self-hosted Teyra executable")
     parser.add_argument("--output", required=True, type=Path, help="new or empty output directory")
     parser.add_argument("--repeats", type=int, default=1, help="serial measured repetitions, default 1")
     parser.add_argument("--timeout", type=int, default=900, help="timeout per invocation in seconds")
     args = parser.parse_args()
     if args.repeats < 1 or args.timeout < 1:
         parser.error("--repeats and --timeout must be positive")
-    rust, veyra, output = (path.resolve() for path in (args.rust, args.veyra, args.output))
-    for label, binary in (("Rust bootstrap", rust), ("Veyra", veyra)):
+    rust, teyra, output = (path.resolve() for path in (args.rust, args.teyra, args.output))
+    for label, binary in (("Rust bootstrap", rust), ("Teyra", teyra)):
         if not binary.is_file():
             parser.error(f"{label} binary does not exist: {binary}")
-    if rust == veyra:
-        parser.error("--rust and --veyra must identify different binaries")
+    if rust == teyra:
+        parser.error("--rust and --teyra must identify different binaries")
     if output.exists() and any(output.iterdir()):
         parser.error(f"output directory must be new or empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
@@ -146,23 +146,23 @@ def main() -> int:
     for key in SAFE_UNSET:
         env.pop(key, None)
     fixture_hashes = {case["name"]: sha_file((HERE / case["source"]).resolve()) for case in config["cases"]}
-    binaries_before = {"rust": sha_file(rust), "veyra": sha_file(veyra)}
+    binaries_before = {"rust": sha_file(rust), "teyra": sha_file(teyra)}
     receipt_path = output / "receipt.json"
     receipt = {
-        "schema": "veyra-repro-benchmark-v1", "status": "running",
+        "schema": "teyra-repro-benchmark-v1", "status": "running",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "script_sha256": sha_file(Path(__file__).resolve()), "manifest_sha256": sha_file(MANIFEST),
         "source_corpus": config.get("source_corpus"),
         "source_corpus_sha256": config.get("source_corpus_sha256"),
         "host": {"system": platform.system(), "release": platform.release(), "machine": platform.machine(),
                  "python": platform.python_version()},
-        "rust_binary": str(rust), "veyra_binary": str(veyra), "binaries_before": binaries_before,
+        "rust_binary": str(rust), "teyra_binary": str(teyra), "binaries_before": binaries_before,
         "fixture_hashes_before": fixture_hashes, "repeats": args.repeats, "timeout_seconds": args.timeout,
         "execution": "serial paired; fresh working directory per invocation; alternating compiler order; no warmup",
         "environment_unset": list(SAFE_UNSET), "results": [],
     }
     receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    compiler_order = [("veyra", veyra), ("rust", rust)]
+    compiler_order = [("teyra", teyra), ("rust", rust)]
     for case_index, case in enumerate(config["cases"]):
         for mode in case["commands"]:
             for repeat in range(1, args.repeats + 1):
@@ -174,7 +174,7 @@ def main() -> int:
                     state = "TIMEOUT" if row["timed_out"] else ("PASS" if row["passed"] else "FAIL")
                     print(f"{key} {case['name']} {mode} #{repeat}: {row['elapsed_seconds']:.3f}s exit={row['exit_code']} {state}", flush=True)
     fixture_hashes_after = {case["name"]: sha_file((HERE / case["source"]).resolve()) for case in config["cases"]}
-    binaries_after = {"rust": sha_file(rust), "veyra": sha_file(veyra)}
+    binaries_after = {"rust": sha_file(rust), "teyra": sha_file(teyra)}
     all_passed = len(receipt["results"]) == sum(len(case["commands"]) for case in config["cases"]) * args.repeats * 2
     all_passed = all_passed and all(row["passed"] for row in receipt["results"])
     receipt.update({"finished_utc": datetime.now(timezone.utc).isoformat(),

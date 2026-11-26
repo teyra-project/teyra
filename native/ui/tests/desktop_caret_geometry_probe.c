@@ -66,7 +66,7 @@ static int32_t event(void *context, const UiEvent *event) {
     return 0;
 }
 int main(void) {
-    static const uint8_t title[] = "Veyra caret geometry probe";
+    static const uint8_t title[] = "Teyra caret geometry probe";
     State state = {0};
     const int32_t result = vr_ui_run(event, &state, title, sizeof(title) - 1, 220, 120, next_wake);
     if (result != 0 || state.frames != 1 || state.checked != 1 || state.wrong != 0) {

@@ -1,4 +1,4 @@
-/* Drive only the Veyra process started by this probe; never inspect other windows. */
+/* Drive only the Teyra process started by this probe; never inspect other windows. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -12,7 +12,7 @@ static BOOL CALLBACK find_window(HWND window, LPARAM argument) {
     GetWindowThreadProcessId(window, &pid);
     if (pid == search->pid
         && GetWindowTextW(window, title, (int)(sizeof(title) / sizeof(title[0]))) > 0
-        && wcscmp(title, L"Veyra real button") == 0) {
+        && wcscmp(title, L"Teyra real button") == 0) {
         search->window = window;
         return FALSE;
     }
@@ -100,6 +100,6 @@ int main(void) {
         }
     }
     CloseHandle(child.hProcess);
-    if (!result) puts("VEYRA_WINDOWS_JSX_PROBE_OK");
+    if (!result) puts("TEYRA_WINDOWS_JSX_PROBE_OK");
     return result;
 }

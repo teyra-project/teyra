@@ -1,0 +1,152 @@
+// Run the public dev service through separate private executable generations.
+import {args,Child,startWithOptions,poll} from "std/process";
+import {canonicalize,readDirectory,writeText,writeBytes} from "std/fs";
+import {join} from "std/path";
+import {fromUtf8Lossy,split,startsWith,slice,codeUnitAt,toString} from "std/text";
+import {print,eprint} from "std/io";
+import {monotonicNanos} from "std/time";
+import {waitMillis} from "../../compiler/platform_io";
+import {collectDevChild} from "../../compiler/dev_service_process";
+import {copyTeyraSources,freshDirectory} from "../support";
+
+import native fn processGroup(pid:int):int from "c" as "getpgid";
+
+const milestoneTimeout = u64(120000000000);
+
+fn drain(child:&Child, log:&mut u8[]): Result<int|null,string> {
+    const chunk = poll(child)?;
+    if chunk.output.length != 0 { return Err("dev service wrote unexpected stdout"); }
+    if chunk.error.length > 2097152 - log.length { return Err("dev service transcript exceeds 2 MiB"); }
+    log.pushAll(chunk.error);
+    if chunk.closed { return Ok(chunk.exitStatus); }
+    return Ok(null);
+}
+
+fn waitFor(child:&Child, log:&mut u8[], marker:&string, start:int): Result<int,string> {
+    const until = monotonicNanos() + milestoneTimeout;
+    while monotonicNanos() < until {
+        const status = drain(child, log)?;
+        const text = fromUtf8Lossy(log);
+        const found = text.indexOf(marker, start);
+        if found >= 0 { return Ok(found); }
+        if status != null { return Err("dev service exited before " + marker); }
+        waitMillis(10)?;
+    }
+    return Err("dev service did not report " + marker);
+}
+
+fn revisionPid(transcript:&string, revision:int): Result<int,string> {
+    const marker = "dev: applied service revision " + toString(revision) + " pid ";
+    const lines = split(transcript, "\n");
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = &lines[i];
+        if startsWith(line, marker) {
+            const digits = slice(line, marker.length, line.length);
+            if digits.length < 1 || digits.length > 9 { return Err("unexpected pid in dev transcript"); }
+            let pid = 0;
+            for (let j = 0; j < digits.length; j += 1) {
+                const unit = codeUnitAt(digits, j)?;
+                if unit < 48 || unit > 57 { return Err("unexpected pid digits"); }
+                pid = pid * 10 + unit - 48;
+            }
+            if pid < 2 { return Err("invalid dev service pid"); }
+            return Ok(pid);
+        }
+    }
+    return Err("applied revision pid missing");
+}
+
+fn finish(child:&Child, log:&mut u8[]): Result<null,string> {
+    const until = monotonicNanos() + milestoneTimeout;
+    while monotonicNanos() < until {
+        match drain(child, log)? {
+            code: int => {
+                if code != 0 { return Err("dev service exited with status " + toString(code)); }
+                return Ok(null);
+            },
+            null => {}
+        }
+        waitMillis(10)?;
+    }
+    return Err("dev service did not exit after its final revision");
+}
+
+fn verify(child:&Child, dependency:&string, log:&mut u8[]): Result<null,string> {
+    waitFor(child, log, "dev: applied service revision 1 pid ", 0)?;
+    waitFor(child, log, "worker heartbeat 1\n", 0)?;
+    const original = revisionPid(fromUtf8Lossy(log), 1)?;
+    if unsafe processGroup(original) < 1 { return Err("the initial worker is not alive"); }
+
+    writeText(dependency, "export fn behavior(): int => missing;\n")?;
+    const compileFailure = waitFor(child, log, "dev: service build rejected", 0)?;
+    waitFor(child, log, "worker heartbeat 1\n", compileFailure)?;
+    if unsafe processGroup(original) < 1 { return Err("compilation failure lost the original worker"); }
+
+    const rejectedSource = "export fn behavior(): int => 2;\n";
+    writeText(dependency, rejectedSource)?;
+    const rejected = waitFor(child, log, "dev: service candidate rejected, resumed pid " + toString(original) + "\n", compileFailure)?;
+    waitFor(child, log, "candidate rejected activation\n", rejected)?;
+    const rollback = fromUtf8Lossy(log);
+    const rejectedCleanup = rollback.indexOf("worker cleanup complete 2\n", compileFailure);
+    const resumed = rollback.indexOf("worker resumed original counter 41\n", compileFailure);
+    if rejectedCleanup < 0 || resumed < rejectedCleanup || resumed > rejected {
+        return Err("rollback was acknowledged without candidate cleanup and old state");
+    }
+    if unsafe processGroup(original) < 1 { return Err("activation rejection lost the original worker"); }
+
+    const replacementSource = "export fn behavior(): int => 3;\n";
+    if replacementSource.length != rejectedSource.length { return Err("expected a same-size external edit"); }
+    writeText(dependency, replacementSource)?;
+    finish(child, log)?;
+    const complete = fromUtf8Lossy(log);
+    const replacement = revisionPid(complete, 2)?;
+    if replacement == original || unsafe processGroup(original) >= 0 || unsafe processGroup(replacement) >= 0 {
+        return Err("revision did not collect the two distinct worker processes");
+    }
+    const migrated = complete.indexOf("worker migrated counter=42 and retained UTF-16", rejected);
+    const oldClean = complete.indexOf("worker cleanup complete 1\n", rejected);
+    const oldExit = complete.indexOf("dev: service retired pid " + toString(original) + "\n", rejected);
+    const applied = complete.indexOf("dev: applied service revision 2 pid ", rejected);
+    const newClean = complete.indexOf("worker cleanup complete 3\n", rejected);
+    const newExit = complete.indexOf("dev: service retired pid " + toString(replacement) + "\n", rejected);
+    if migrated < 0 || oldClean < migrated || oldExit < oldClean || applied < oldExit ||
+        newClean < applied || newExit < newClean {
+        return Err("service migration or terminal cleanup order differs");
+    }
+    return Ok(null);
+}
+
+fn run(): Result<null,string> {
+    const options = args()?;
+    if options.length < 3 || options.length > 4 { return Err("expected compiler, fixture, scratch and optional release"); }
+    const compiler = canonicalize(options[0])?;
+    const fixture = canonicalize(options[1])?;
+    freshDirectory(options[2])?;
+    const scratch = canonicalize(options[2])?;
+    copyTeyraSources(fixture, scratch)?;
+    const entry = join(scratch, "app/main.te")?;
+    const dependency = join(scratch, "external/behavior.te")?;
+    let arguments = ["dev", entry, "--service", "--max-updates", "2", "--memory-check"];
+    if options.length == 4 {
+        if options[3] != "release" { return Err("unknown dev service native profile"); }
+        arguments.push("--release");
+    }
+    const child = startWithOptions(compiler, arguments, scratch, [], false, true)?;
+    let transcript: u8[] = [];
+    const verified = verify(child, dependency, transcript);
+    const collected = collectDevChild(child);
+    writeBytes(join(scratch, "service.log")?, transcript)?;
+    verified?;
+    collected?;
+    const dirs = readDirectory(join(scratch, "app/.teyra/dev")?)?;
+    if dirs.length != 0 { return Err("dev service left generation staging files"); }
+    print("public-dev-service-reload-and-rollback-ok");
+    return Ok(null);
+}
+
+fn main(): int {
+    match run() {
+        Ok(_) => { return 0; },
+        Err(error) => { eprint(error); return 1; }
+    }
+}

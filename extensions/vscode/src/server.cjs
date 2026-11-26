@@ -12,11 +12,11 @@ async function executable(candidate) {
 }
 async function resolveServer({extensionPath, configured = '', platform = process.platform, arch = process.arch, searchPath = process.env.PATH || ''}) {
   if (configured) {
-    if (!path.isAbsolute(configured)) throw new Error('veyra.serverPath must be an absolute executable path.');
-    if (!await executable(configured)) throw new Error(`Veyra language server is not executable: ${configured}`);
+    if (!path.isAbsolute(configured)) throw new Error('teyra.serverPath must be an absolute executable path.');
+    if (!await executable(configured)) throw new Error(`Teyra language server is not executable: ${configured}`);
     return configured;
   }
-  const name = platform === 'win32' ? 'veyra-lsp.exe' : 'veyra-lsp';
+  const name = platform === 'win32' ? 'teyra-lsp.exe' : 'teyra-lsp';
   const bundled = path.join(extensionPath, 'server', `${platform}-${arch}`, name);
   if (await executable(bundled)) return bundled;
   for (const directory of searchPath.split(path.delimiter).filter(Boolean)) {
@@ -25,6 +25,6 @@ async function resolveServer({extensionPath, configured = '', platform = process
     const candidate = path.join(directory, name);
     if (await executable(candidate)) return candidate;
   }
-  throw new Error(`No native Veyra language server for ${platform}-${arch}. Build extensions/jsx/lsp.ve and set veyra.serverPath, or add veyra-lsp to PATH.`);
+  throw new Error(`No native Teyra language server for ${platform}-${arch}. Build extensions/jsx/lsp.te and set teyra.serverPath, or add teyra-lsp to PATH.`);
 }
 module.exports = {resolveServer, executable};

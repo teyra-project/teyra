@@ -15,7 +15,7 @@ def demote():
         os.setgid(gid)
         os.setuid(uid)
 
-with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
+with tempfile.TemporaryDirectory(prefix='teyra-wayland-probe-') as directory:
     root = Path(directory)
     os.chown(root, uid, gid)
     root.chmod(0o700)
@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
             raise RuntimeError('no Wayland socket: ' + log.read_text(errors='replace'))
         env['WAYLAND_DISPLAY'] = wayland
         binary = str(Path(sys.argv[1]).resolve())
-        expected = env.get('VEYRA_EXPECTED_PROTOCOL')
+        expected = env.get('TEYRA_EXPECTED_PROTOCOL')
         debug_env = env.copy()
         debug_env['WAYLAND_DEBUG'] = 'client'
         myself = subprocess.run([binary, 'safe_self'], env=debug_env, preexec_fn=demote,
@@ -60,8 +60,8 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
             binds = [line for line in myself.stderr.decode(errors='replace').splitlines() if '.bind(' in line]
             assert any(expected in line for line in binds), binds
             assert not any(other in line for line in binds), binds
-        print('VEYRA_WAYLAND_SELF_TRANSFER_AND_PROTOCOL_OK', expected, flush=True)
-        if env.get('VEYRA_TRACE_IDLE'):
+        print('TEYRA_WAYLAND_SELF_TRANSFER_AND_PROTOCOL_OK', expected, flush=True)
+        if env.get('TEYRA_TRACE_IDLE'):
             trace = root / 'poll.trace'
             idle = subprocess.Popen(['strace', '-f', '-e', 'trace=ppoll,poll', '-o', str(trace),
                                      binary, 'safe_owner', 'idle'], env=env, preexec_fn=demote,
@@ -78,11 +78,11 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
                 assert after - before <= 6, (before, after, trace.read_text(errors='replace')[-4000:])
                 idle.stdin.write(b'quit\n'); idle.stdin.flush()
                 assert idle.wait(timeout=5) == 0, idle.stderr.read()
-                print('VEYRA_WAYLAND_IDLE_WAKEUPS_OK', after - before, flush=True)
+                print('TEYRA_WAYLAND_IDLE_WAKEUPS_OK', after - before, flush=True)
             finally:
                 if idle.poll() is None:
                     idle.terminate(); idle.wait(timeout=5)
-        owner = subprocess.Popen([binary, 'safe_owner', 'Veyra 😀'], env=env, preexec_fn=demote,
+        owner = subprocess.Popen([binary, 'safe_owner', 'Teyra 😀'], env=env, preexec_fn=demote,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             assert select.select([owner.stdout], [], [], 15)[0]
@@ -90,17 +90,17 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
             assert line == b'READY\n', line
             result = subprocess.run(['wl-paste', '--no-newline', '--type', 'text/plain;charset=utf-8'],
                                     env=env, preexec_fn=demote, capture_output=True, timeout=15)
-            assert result.returncode == 0 and result.stdout == 'Veyra 😀'.encode(), result.stderr
+            assert result.returncode == 0 and result.stdout == 'Teyra 😀'.encode(), result.stderr
             upper = subprocess.run(['wl-paste', '--no-newline', '--type', 'text/plain;charset=UTF-8'],
                                    env=env, preexec_fn=demote, capture_output=True, timeout=15)
-            assert upper.returncode == 0 and upper.stdout == 'Veyra 😀'.encode(), upper.stderr
-            print('VEYRA_WAYLAND_PROTOTYPE_WRITE_OK', flush=True)
+            assert upper.returncode == 0 and upper.stdout == 'Teyra 😀'.encode(), upper.stderr
+            print('TEYRA_WAYLAND_PROTOTYPE_WRITE_OK', flush=True)
             owner.stdin.write(b'write next value\n'); owner.stdin.flush()
             assert select.select([owner.stdout], [], [], 15)[0] and owner.stdout.readline() == b'WRITTEN\n'
             result = subprocess.run(['wl-paste', '--no-newline', '--type', 'text/plain;charset=utf-8'],
                                     env=env, preexec_fn=demote, capture_output=True, timeout=15)
             assert result.returncode == 0 and result.stdout == b'next value', result.stderr
-            print('VEYRA_WAYLAND_REPLACE_OK', flush=True)
+            print('TEYRA_WAYLAND_REPLACE_OK', flush=True)
             primary = None
             try:
                 for index in range(75):
@@ -123,7 +123,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
                 current = subprocess.run(['wl-paste', '--no-newline'], env=env, preexec_fn=demote,
                                          capture_output=True, timeout=5)
                 assert current.returncode == 0 and current.stdout == b'still alive', current.stderr
-                print('VEYRA_WAYLAND_PRIMARY_CHURN_OK', flush=True)
+                print('TEYRA_WAYLAND_PRIMARY_CHURN_OK', flush=True)
             finally:
                 if primary is not None:
                     primary.terminate(); primary.wait(timeout=5)
@@ -144,7 +144,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
             result = subprocess.run(['wl-paste', '--no-newline', '--type', 'text/plain;charset=utf-8'],
                                     env=env, preexec_fn=demote, capture_output=True, timeout=15)
             assert result.returncode == 0 and result.stdout == large, (result.returncode, result.stderr)
-            print('VEYRA_WAYLAND_BOUNDED_SEND_AND_CLOSED_PIPE_OK', len(large), flush=True)
+            print('TEYRA_WAYLAND_BOUNDED_SEND_AND_CLOSED_PIPE_OK', len(large), flush=True)
         finally:
             owner.terminate(); owner.wait(timeout=5)
         external = subprocess.Popen(['wl-copy', '--foreground', '--type', 'text/plain;charset=utf-8'],
@@ -160,14 +160,14 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
                 if external.poll() is not None: raise RuntimeError(external.stderr.read())
                 time.sleep(0.05)
             else: raise RuntimeError(('Wayland external read failed', result.stderr))
-            print('VEYRA_WAYLAND_PROTOTYPE_READ_OK', flush=True)
+            print('TEYRA_WAYLAND_PROTOTYPE_READ_OK', flush=True)
             invalid = subprocess.run([binary, 'safe_invalid'], env=env, preexec_fn=demote,
                                      capture_output=True, timeout=15)
             assert invalid.returncode == 0 and invalid.stdout == b'INVALID_OK\n', invalid.stderr
             unchanged = subprocess.run(['wl-paste', '--no-newline', '--type', 'text/plain;charset=utf-8'],
                                        env=env, preexec_fn=demote, capture_output=True, timeout=15)
             assert unchanged.returncode == 0 and unchanged.stdout == 'Привет Wayland'.encode()
-            print('VEYRA_WAYLAND_INVALID_WRITE_PRESERVES_OWNER_OK', flush=True)
+            print('TEYRA_WAYLAND_INVALID_WRITE_PRESERVES_OWNER_OK', flush=True)
         finally:
             external.terminate(); external.wait(timeout=5)
         external = subprocess.Popen(['wl-copy', '--foreground', '--type', 'text/plain;charset=UTF-8'],
@@ -183,7 +183,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
                 if external.poll() is not None: raise RuntimeError(external.stderr.read())
                 time.sleep(0.05)
             else: raise RuntimeError(('upper MIME read failed', result.stderr))
-            print('VEYRA_WAYLAND_UPPER_MIME_OK', flush=True)
+            print('TEYRA_WAYLAND_UPPER_MIME_OK', flush=True)
         finally:
             external.terminate(); external.wait(timeout=5)
         source.write_bytes(b'\xff\xfe')
@@ -206,7 +206,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
             result = subprocess.run([binary, 'safe_read'], env=env, preexec_fn=demote,
                                     capture_output=True, timeout=8)
             assert result.returncode != 0, result.stdout
-            print('VEYRA_WAYLAND_INVALID_UTF8_REJECTED_OK', flush=True)
+            print('TEYRA_WAYLAND_INVALID_UTF8_REJECTED_OK', flush=True)
         finally:
             external.terminate(); external.wait(timeout=5)
         source.write_bytes(large)
@@ -223,7 +223,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
                 if external.poll() is not None: raise RuntimeError(external.stderr.read())
                 time.sleep(0.05)
             else: raise RuntimeError(('Wayland large read failed', result.stderr))
-            print('VEYRA_WAYLAND_LARGE_EXTERNAL_READ_OK', len(large), flush=True)
+            print('TEYRA_WAYLAND_LARGE_EXTERNAL_READ_OK', len(large), flush=True)
         finally:
             external.terminate(); external.wait(timeout=5)
         source.write_bytes(b'A' * (8 * 1024 * 1024 * 3 + 1))
@@ -246,7 +246,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
             result = subprocess.run([binary, 'safe_read'], env=env, preexec_fn=demote,
                                     capture_output=True, timeout=8)
             assert result.returncode != 0, len(result.stdout)
-            print('VEYRA_WAYLAND_OVERSIZE_REJECTED_OK', flush=True)
+            print('TEYRA_WAYLAND_OVERSIZE_REJECTED_OK', flush=True)
         finally:
             external.terminate(); external.wait(timeout=5)
         stalled = subprocess.Popen([binary, 'stall_owner', 'unresponsive'], env=env, preexec_fn=demote,
@@ -258,14 +258,14 @@ with tempfile.TemporaryDirectory(prefix='veyra-wayland-probe-') as directory:
                                     capture_output=True, timeout=8)
             elapsed = time.monotonic() - started
             assert result.returncode != 0 and 2.5 <= elapsed < 5, (result.returncode, elapsed)
-            print('VEYRA_WAYLAND_STALLED_OWNER_TIMEOUT_OK', flush=True)
+            print('TEYRA_WAYLAND_STALLED_OWNER_TIMEOUT_OK', flush=True)
         finally:
             stalled.terminate(); stalled.wait(timeout=5)
         churn = subprocess.run([binary, 'safe_churn'], env=env, preexec_fn=demote,
                                capture_output=True, timeout=30)
         assert churn.returncode == 0 and churn.stdout == b'CHURN_OK\n', churn.stderr
-        print('VEYRA_WAYLAND_WORKER_CHURN_OK', flush=True)
-        print('VEYRA_WAYLAND_PRIVATE_COMPOSITOR_OK', flush=True)
+        print('TEYRA_WAYLAND_WORKER_CHURN_OK', flush=True)
+        print('TEYRA_WAYLAND_PRIVATE_COMPOSITOR_OK', flush=True)
     finally:
         compositor.terminate()
         try:

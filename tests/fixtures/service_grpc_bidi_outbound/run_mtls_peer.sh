@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 server=${1:?pinned grpc-go interop server with client CA}
-client=${2:?Veyra mTLS bidi fixture}
+client=${2:?Teyra mTLS bidi fixture}
 pki=${3:?synthetic certificate directory}
 out=${4:?new evidence directory}
 mkdir "$out"

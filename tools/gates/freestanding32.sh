@@ -13,8 +13,8 @@ summary="$out/freestanding32-gate.txt"
 
 printf 'freestanding 32-bit gate\n' >> "$summary"
 printf 'clang: %s\n' "$("$clang" --version | head -1)" >> "$summary"
-printf 'linker: %s\n' "${VEYRA_FREESTANDING_LINKER:-<absent>}" >> "$summary"
-printf 'runner: %s\n' "${VEYRA_FREESTANDING_RUNNER:-<absent>}" >> "$summary"
+printf 'linker: %s\n' "${TEYRA_FREESTANDING_LINKER:-<absent>}" >> "$summary"
+printf 'runner: %s\n' "${TEYRA_FREESTANDING_RUNNER:-<absent>}" >> "$summary"
 
 status=0
 for triple in i686-unknown-none armv7-unknown-none riscv32-unknown-none; do
@@ -43,14 +43,14 @@ for triple in i686-unknown-none armv7-unknown-none riscv32-unknown-none; do
     printf '%s: objects compiled\n' "$triple"
 done
 
-linker=${VEYRA_FREESTANDING_LINKER:-}
+linker=${TEYRA_FREESTANDING_LINKER:-}
 if [ -z "$linker" ]; then
-    printf 'LINK: SKIP (no ELF linker; set VEYRA_FREESTANDING_LINKER)\n' >> "$summary"
-    printf 'LINK: SKIP (no ELF linker; set VEYRA_FREESTANDING_LINKER)\n'
+    printf 'LINK: SKIP (no ELF linker; set TEYRA_FREESTANDING_LINKER)\n' >> "$summary"
+    printf 'LINK: SKIP (no ELF linker; set TEYRA_FREESTANDING_LINKER)\n'
     exit "$status"
 fi
 
-runner=${VEYRA_FREESTANDING_RUNNER:-}
+runner=${TEYRA_FREESTANDING_RUNNER:-}
 for triple in i686-unknown-none armv7-unknown-none riscv32-unknown-none; do
     runtime="$out/runtime-$triple.o"
     startup="$out/startup-$triple.o"
@@ -79,5 +79,5 @@ for triple in i686-unknown-none armv7-unknown-none riscv32-unknown-none; do
         printf '%s\tRUN: SKIP (no runner)\n' "$triple" >> "$summary"
     fi
 done
-printf 'VEYRA_FREESTANDING32_GATE_DONE\n'
+printf 'TEYRA_FREESTANDING32_GATE_DONE\n'
 exit "$status"

@@ -6,7 +6,7 @@ tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
 bundle=$repo/build/strong14-redis-deadline
 mkdir -p "$bundle"
 cp "$repo/tests/fixtures/redis-deadline-manifest.json" "$bundle/manifest.json"
-for source in net_tcp db_redis_client db_redis_pipeline db_redis_streams; do cp "$repo/std/$source.ve" "$bundle/$source.ve"; done
+for source in net_tcp db_redis_client db_redis_pipeline db_redis_streams; do cp "$repo/std/$source.te" "$bundle/$source.te"; done
 lease=
 for lane in I J C D G H; do
  candidate=$wave/native-slot-$lane.lock
@@ -42,5 +42,5 @@ for i in {1..100}; do
  sleep .1
 done
 test "$ready" = 1 || { cat "$db/redis.log"; exit 4; }
-export VEYRA_STD_MANIFEST="$bundle/manifest.json"
-"$wave/strong-preflight-341-recovery/veyra" test "$repo/tests/db_redis_deadline_server_test.ve" --jobs 1 --memory-check
+export TEYRA_STD_MANIFEST="$bundle/manifest.json"
+"$wave/strong-preflight-341-recovery/teyra" test "$repo/tests/db_redis_deadline_server_test.te" --jobs 1 --memory-check

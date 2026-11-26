@@ -3,7 +3,7 @@ set -euo pipefail
 ulimit -c 0
 services_server=${1:?server binary required}
 services_client=${2:?client binary required}
-services_run=$(mktemp -d "${TMPDIR:-/tmp}/veyra-grpc-recovery.XXXXXXXX")
+services_run=$(mktemp -d "${TMPDIR:-/tmp}/teyra-grpc-recovery.XXXXXXXX")
 services_child=
 cleanup() {
     if [[ -n "$services_child" ]]; then

@@ -1,9 +1,9 @@
 #include "aggregate_callback_value.h"
 
-int64_t veyra_pair_entry(VeyraPairCallback callback) {
-    return veyra_call_pair(callback);
+int64_t teyra_pair_entry(TeyraPairCallback callback) {
+    return teyra_call_pair(callback);
 }
 
-VeyraPairResult veyra_pair_result_entry(VeyraPairResultCallback callback) {
-    return veyra_call_pair_result(callback);
+TeyraPairResult teyra_pair_result_entry(TeyraPairResultCallback callback) {
+    return teyra_call_pair_result(callback);
 }

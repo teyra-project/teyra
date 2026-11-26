@@ -8,8 +8,8 @@ tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
 bundle=$repo/build/strong14-pg-$profile
 mkdir -p "$bundle"
 cp "$repo/tests/fixtures/postgresql-$profile-manifest.json" "$bundle/manifest.json"
-cp "$repo/std/db_postgresql.ve" "$bundle/db_postgresql.ve"
-if test "$profile" = pool; then cp "$repo/std/db_postgresql_pool.ve" "$bundle/db_postgresql_pool.ve"; fi
+cp "$repo/std/db_postgresql.te" "$bundle/db_postgresql.te"
+if test "$profile" = pool; then cp "$repo/std/db_postgresql_pool.te" "$bundle/db_postgresql_pool.te"; fi
 lease=
 for lane in I J C D G H; do
  candidate=$wave/native-slot-$lane.lock
@@ -34,9 +34,9 @@ db=$(mktemp -d "$tmp_root/strong14-owned-pgd.XXXXXX")
 pg=/opt/homebrew/opt/postgresql@14/bin
 export VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1
 export DYLD_LIBRARY_PATH=/opt/homebrew/opt/postgresql@14/lib/postgresql@14
-export VEYRA_STD_MANIFEST="$bundle/manifest.json"
-export VEYRA_STRONG14_PG_FIXTURE=owned-$profile-55473
-"$pg/initdb" -D "$db/data" -U veyra -A trust --no-locale >"$db/init.log" 2>&1
+export TEYRA_STD_MANIFEST="$bundle/manifest.json"
+export TEYRA_STRONG14_PG_FIXTURE=owned-$profile-55473
+"$pg/initdb" -D "$db/data" -U teyra -A trust --no-locale >"$db/init.log" 2>&1
 "$pg/postgres" -D "$db/data" -h 127.0.0.1 -p 55473 -c unix_socket_directories= -c max_connections=12 -c shared_buffers=16MB -c statement_timeout=5000 >"$db/postgres.log" 2>&1 &
 pid=$!
 echo "server_pid=$pid bind=127.0.0.1:55473 fixture=$db"
@@ -47,4 +47,4 @@ for i in {1..100}; do
  sleep .1
 done
 test "$ready" = 1 || { cat "$db/postgres.log"; exit 4; }
-"$wave/strong-preflight-341-recovery/veyra" test "$repo/tests/db_postgresql_${profile}_live_test.ve" --jobs 1 --memory-check
+"$wave/strong-preflight-341-recovery/teyra" test "$repo/tests/db_postgresql_${profile}_live_test.te" --jobs 1 --memory-check

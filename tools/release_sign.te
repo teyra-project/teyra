@@ -1,0 +1,2390 @@
+// Release signing adapters with typed results and fail-closed probes.
+//
+// Usage:
+//   release_sign keygen <directory>
+//   release_sign local <artifact-directory> --seed <key-file>
+//       --output <fresh-directory> --name <name> --version <version>
+//       --target <target>
+//   release_sign verify <signature-manifest.json> --public-key <file>
+//       --artifacts <directory>
+//   release_sign sign-file <payload> --seed <key-file> --output <new-file>
+//   release_sign verify-file <payload> --signature <file> --public-key <file>
+//   release_sign probe <provider> [--tool <path>]
+//   release_sign external <artifact> --provider <provider> [--tool <path>]
+//       [--output <signature-file>] [--identity <value>]
+//       [--certificate <file>] [--private-key <file>] [--key-id <value>]
+//
+// `keygen` creates an ephemeral, test-only Ed25519 key pair. The 32-byte seed
+// is written with owner-only permissions where the platform supports it; both
+// files belong in a temporary directory and must never be committed. There is
+// no key custody, rotation or zeroization here.
+//
+// `local` signs a canonical payload over the sorted artifact inventory with
+// ed25519 and writes a detached signature plus a
+// `teyra-signature-manifest/v1` JSON document. The manifest records only
+// relative artifact paths, byte counts, SHA-256 digests, the public key, a key
+// id (SHA-256 of the public key) and the detached signature file name. It has
+// no timestamp, absolute path, environment value, secret or file content, and
+// two runs with the same key and bytes are byte-identical. The signature
+// covers the canonical payload, not the artifact bytes directly; verification
+// checks every listed artifact digest before reporting success.
+//
+// `verify` requires a caller-supplied public key. The public key in the
+// manifest is informational and is never trusted on its own, so a stolen or
+// rewritten manifest cannot establish a new trust root. A mismatched key,
+// malformed encoding, changed path, changed digest or changed signature is a
+// typed failure.
+//
+// Bounds: 4096 artifacts, 512 MiB per file, 1 GiB total and an 8 MiB manifest.
+// Ed25519 accepts at most 16 MiB per message, so this tool signs the canonical
+// manifest payload or a small caller-supplied file, never a large artifact
+// directly.
+//
+// Developer ID, Authenticode and OpenPGP signing are external vendor
+// operations. Their adapters probe for `codesign`, `signtool`/`osslsigncode`
+// and `gpg`, require the relevant identity or key, invoke the real tool and
+// require the tool's own verification to pass. A missing tool, identity,
+// certificate or key fails closed with a typed error. No adapter invents a
+// signature, staples a timestamp or grants notarization.
+import {
+    args, outputLimited, ProcessResult
+}
+from "std/process";
+import {
+    canonicalize, createDirectory, kind, readFileBounded, readFileTextBounded, removeFile,
+    FileKind
+}
+from "std/fs";
+import {
+    AtomicWriteMode, writeBytesAtomic, writeTextAtomic
+}
+from "std/fs/atomic";
+import {
+    join, parent, fileName
+}
+from "std/path";
+import {
+    Json, JsonEntry, parse, stringify
+}
+from "std/json";
+import {
+    TextBuilder, codeUnitAt, fromUtf8, split, startsWith, toLowerCase, toString, trim, utf8
+}
+from "std/text";
+import {
+    sha256, hex, unhex
+}
+from "../runtime/update/hash";
+import {
+    ED25519_MAX_MESSAGE_BYTES, ED25519_PUBLIC_KEY_BYTES, ED25519_SEED_BYTES,
+    ED25519_SIGNATURE_BYTES, publicKey as ed25519PublicKey,
+    sign as ed25519Sign, verify as ed25519Verify
+}
+from "std/crypto/ed25519";
+import {
+    bytes as randomBytes
+}
+from "std/crypto/random";
+import {
+    inventory, ManifestInventory
+}
+from "./release_manifest";
+import {
+    print, eprint
+}
+from "std/io";
+import {
+    clone
+}
+from "std/memory";
+
+const schema = "teyra-signature-manifest/v1";
+const payloadSchema = "teyra-signature-payload/v1";
+const generator = "tools/release_sign.te";
+const manifestFileName = "release-signature.json";
+const signatureFileName = "release-signature.ed25519";
+const seedFileName = "ed25519.seed";
+const publicKeyFileName = "ed25519.pub";
+const maximumArtifacts = 4096;
+const maximumArtifactBytes = 536870912;
+const maximumTotalBytes = 1073741824;
+const maximumManifestBytes = 8388608;
+const maximumKeyFileBytes = 4096;
+const maximumSignatureFileBytes = 1048576;
+const maximumToolOutputBytes = 8388608;
+
+/// Signing providers exposed by this tool.
+export const providerLocal = "local-ed25519";
+export const providerDeveloperId = "developer-id";
+export const providerAuthenticode = "authenticode";
+export const providerOpenPgp = "openpgp";
+
+/// Typed failure classes. External provider failures never degrade to a
+/// warning or to an unsigned success.
+export enum SigningErrorKind {
+    Unsupported,
+    ProviderUnavailable,
+    ProviderFailed,
+    KeyUnavailable,
+    KeyInvalid,
+    ArtifactInvalid,
+    ManifestInvalid,
+    SignatureInvalid,
+    VerificationFailed,
+    PathUnsafe,
+    LimitExceeded,
+    IoFailed
+}
+
+export struct SigningError {
+    kind: SigningErrorKind;
+    provider: string;
+    message: string;
+}
+
+/// A generated Ed25519 key pair. The seed is secret; the public key and key id
+/// are safe to publish.
+export struct KeyPair {
+    seed: u8[];
+    publicKey: u8[];
+    keyId: string;
+}
+
+/// One artifact covered by a signature manifest.
+export struct SignatureArtifact {
+    path: string;
+    bytes: int;
+    sha256: string;
+}
+
+/// The publishable signature manifest. It contains no absolute path and no
+/// secret. `signaturePath` is relative to the manifest's own directory.
+export struct SignatureManifest {
+    name: string;
+    version: string;
+    target: string;
+    provider: string;
+    algorithm: string;
+    keyId: string;
+    publicKey: string;
+    signaturePath: string;
+    signatureSha256: string;
+    signatureBytes: int;
+    timestamp: string | null;
+    files: SignatureArtifact[];
+    fileCount: int;
+    totalBytes: int;
+    treeSha256: string;
+}
+
+/// Result of one signing operation.
+export struct SignOutcome {
+    provider: string;
+    algorithm: string;
+    keyId: string;
+    signature: u8[];
+    signatureBytes: int;
+    signaturePath: string | null;
+    signatureSha256: string;
+    timestamp: string | null;
+    verified: bool;
+}
+
+/// Result of one verification operation.
+export struct VerifyOutcome {
+    verified: bool;
+    provider: string;
+    algorithm: string;
+    keyId: string;
+    manifestSha256: string;
+    artifactCount: int;
+    totalBytes: int;
+    timestamp: string | null;
+}
+
+/// Tool presence for an external provider. `tool` is a base name, never an
+/// absolute path.
+export struct ProviderProbe {
+    provider: string;
+    available: bool;
+    tool: string | null;
+    detail: string;
+}
+
+export struct LocalSignRequest {
+    artifacts: string = "";
+    seedFile: string = "";
+    output: string = "";
+    name: string = "";
+    version: string = "";
+    target: string = "";
+}
+
+export struct DetachedSignRequest {
+    payload: string = "";
+    seedFile: string = "";
+    output: string = "";
+}
+
+export struct ExternalSignRequest {
+    provider: string = "";
+    artifact: string = "";
+    tool: string | null = null;
+    output: string | null = null;
+    identity: string | null = null;
+    certificate: string | null = null;
+    privateKey: string | null = null;
+    keyId: string | null = null;
+}
+
+/// Unified signing port. `artifact` is an artifact directory for the local
+/// provider and a file for external providers. `output` is a fresh directory
+/// for local signing and a detached signature file for OpenPGP. External
+/// fields are ignored by the local provider.
+export struct SignRequest {
+    provider: string = "";
+    artifact: string = "";
+    output: string = "";
+    seedFile: string | null = null;
+    name: string = "";
+    version: string = "";
+    target: string = "";
+    tool: string | null = null;
+    identity: string | null = null;
+    certificate: string | null = null;
+    privateKey: string | null = null;
+    keyId: string | null = null;
+}
+
+struct ToolLocation {
+    path: string;
+    name: string;
+}
+
+fn error(kindValue: SigningErrorKind, provider: &string, message: &string): SigningError =>
+    new SigningError {
+        kind: kindValue, provider: provider, message: message
+    };
+
+fn kindLabel(value: SigningErrorKind): string {
+    match value {
+        SigningErrorKind.Unsupported => {
+            return "unsupported";
+        }, SigningErrorKind.ProviderUnavailable => {
+            return "provider-unavailable";
+        }, SigningErrorKind.ProviderFailed => {
+            return "provider-failed";
+        }, SigningErrorKind.KeyUnavailable => {
+            return "key-unavailable";
+        }, SigningErrorKind.KeyInvalid => {
+            return "key-invalid";
+        }, SigningErrorKind.ArtifactInvalid => {
+            return "artifact-invalid";
+        }, SigningErrorKind.ManifestInvalid => {
+            return "manifest-invalid";
+        }, SigningErrorKind.SignatureInvalid => {
+            return "signature-invalid";
+        }, SigningErrorKind.VerificationFailed => {
+            return "verification-failed";
+        }, SigningErrorKind.PathUnsafe => {
+            return "path-unsafe";
+        }, SigningErrorKind.LimitExceeded => {
+            return "limit-exceeded";
+        }, SigningErrorKind.IoFailed => {
+            return "io-failed";
+        },
+    }
+}
+
+fn entry(key: &string, value: Json): JsonEntry => new JsonEntry {
+    key: key, value: value
+};
+
+fn textField(value: &(string | null)): Json {
+    match value {
+        present: string => {
+            return Json.String(present);
+        }, null => {
+            return Json.Null();
+        }
+    }
+}
+
+fn optionalString(value: &Json, key: &string): Result<string | null, string> {
+    match value.get(key) {
+        item: Json => {
+            match item {
+                Json.String(text) => {
+                    return Ok(text);
+                }, Json.Null => {
+                    return Ok(null);
+                }, _ => {
+                    return Err("field '" + key + "' must be a string or null");
+                },
+            }
+        }, null => {
+            return Ok(null);
+        },
+    }
+}
+
+fn unitAt(value: &string, index: int): int {
+    match codeUnitAt(value, index) {
+        Ok(found) => {
+            return found;
+        }, Err(_) => {
+            return - 1;
+        },
+    }
+}
+
+fn validHash(value: &string): bool {
+    if value.length != 64 {
+        return false;
+    }
+    let index = 0;
+    while index < value.length {
+        const unit = unitAt(value, index);
+        const digit = (unit >= 48 && unit <= 57) || (unit >= 97 && unit <= 102) || (unit >= 65 && unit <= 70);
+        if !digit {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+fn identifier(value: &string, what: &string, kindValue: SigningErrorKind, provider: &string): Result<string, SigningError> {
+    if value.length == 0 || value.length > 128 {
+        return Err(error(kindValue, provider, what + " must contain 1..128 characters"));
+    }
+    let index = 0;
+    while index < value.length {
+        const unit = unitAt(value, index);
+        const allowed = (unit >= 48 && unit <= 57) || (unit >= 65 && unit <= 90) ||
+            (unit >= 97 && unit <= 122) || unit == 46 || unit == 95 || unit == 43 || unit == 45;
+        if !allowed {
+            return Err(error(kindValue, provider, what + " permits only ASCII letters, digits, '.', '_', '+' and '-'"));
+        }
+        index += 1;
+    }
+    return Ok(value);
+}
+
+fn safeComponent(value: &string): bool {
+    if value.length == 0 || value.length > 255 || value == "." || value == ".." {
+        return false;
+    }
+    let index = 0;
+    while index < value.length {
+        const unit = unitAt(value, index);
+        if unit < 32 || unit == 127 || unit == 47 || unit == 92 || unit == 58 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+fn safeRelative(value: &string): bool {
+    if value.length == 0 || value.length > 4096 || startsWith(value, "/") || startsWith(value, "\\") {
+        return false;
+    }
+    const parts = split(value, "/");
+    if parts.length == 0 {
+        return false;
+    }
+    let index = 0;
+    while index < parts.length {
+        if !safeComponent(parts[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+// A signature manifest must not describe private key material or local
+// credential files, even if a caller signed such a directory elsewhere.
+fn sensitiveName(value: &string): bool {
+    const name = toLowerCase(value);
+    if name == ".env" || name == ".netrc" || name == ".npmrc" || name == ".pypirc" ||
+        name == "id_rsa" || name == "id_dsa" || name == "id_ecdsa" || name == "id_ed25519" {
+        return true;
+    }
+    if name.endsWith(".seed") {
+        return true;
+    }
+    const suffixes = [".key", ".p12", ".pfx", ".keystore", ".jks", ".mobileprovision"];
+    let index = 0;
+    while index < suffixes.length {
+        if name.length >= suffixes[index].length && name.slice(name.length - suffixes[index].length, name.length) == suffixes[index] {
+            return true;
+        }
+        index += 1;
+    }
+    return name.startsWith(".env.");
+}
+
+fn inside(directory: &string, candidate: &string): bool {
+    if candidate == directory {
+        return true;
+    }
+    if directory.endsWith("/") || directory.endsWith("\\") {
+        return candidate.startsWith(directory);
+    }
+    return candidate.startsWith(directory + "/") || candidate.startsWith(directory + "\\");
+}
+
+fn readBytesFile(path: &string, limit: int, provider: &string, what: &string, missing: SigningErrorKind): Result<u8[], SigningError> {
+    match readFileBounded(path, limit) {
+        Ok(value) => {
+            return Ok(value);
+        }, Err(message) => {
+            return Err(error(missing, provider, what + ": " + message));
+        },
+    }
+}
+
+fn readTextFile(path: &string, limit: int, provider: &string, what: &string, missing: SigningErrorKind): Result<string, SigningError> {
+    match readFileTextBounded(path, limit) {
+        Ok(value) => {
+            return Ok(value);
+        }, Err(message) => {
+            return Err(error(missing, provider, what + ": " + message));
+        },
+    }
+}
+
+fn requireFile(path: &string, provider: &string, what: &string, missing: SigningErrorKind): Result<string, SigningError> {
+    // Check the path itself first, not a resolved target: a symlink is
+    // FileKind.Other and must never be followed for a signed artifact or key.
+    // Only the parent is canonicalized afterwards. That resolves parent
+    // symlinks (for example, a platform temp-root alias) that the bounded
+    // reader refuses, while keeping the checked leaf name intact.
+    match kind(path) {
+        Ok(found) => {
+            match found {
+                FileKind.File => {}, null => {
+                    return Err(error(missing, provider, what + " is missing: " + path));
+                }, _ => {
+                    return Err(error(missing, provider, what + " is not a regular file: " + path));
+                },
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " cannot be inspected: " + message));
+        },
+    }
+    let folder = ".";
+    match parent(path) {
+        Ok(value) => {
+            match value {
+                present: string => {
+                    folder = present;
+                }, null => {},
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " has no usable parent: " + message));
+        },
+    }
+    let name = "";
+    match fileName(path) {
+        Ok(value) => {
+            match value {
+                present: string => {
+                    name = present;
+                }, null => {
+                    return Err(error(missing, provider, what + " has no file name: " + path));
+                },
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " has no usable name: " + message));
+        },
+    }
+    let base = "";
+    match canonicalize(&folder) {
+        Ok(value) => {
+            base = value;
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " parent cannot be resolved: " + message));
+        },
+    }
+    return joinPath(&base, &name, provider, what);
+}
+
+// Resolves a safe relative path under an already-canonical directory while
+// refusing symlinked parents and symlinked leaves. This keeps verification
+// inside the artifact root even if an attacker can create links there.
+fn requireRelativeFile(root: &string, relative: &string, provider: &string, what: &string, missing: SigningErrorKind): Result<string, SigningError> {
+    if !safeRelative(relative) {
+        return Err(error(SigningErrorKind.PathUnsafe, provider, what + " path is unsafe: " + relative));
+    }
+    const parts = split(relative, "/");
+    let current = clone(root);
+    let index = 0;
+    while index + 1 < parts.length {
+        current = joinPath(&current, &parts[index], provider, what)?;
+        match kind(&current) {
+            Ok(found) => {
+                match found {
+                    FileKind.Directory => {}, null => {
+                        return Err(error(missing, provider, what + " parent is missing: " + relative));
+                    }, _ => {
+                        return Err(error(SigningErrorKind.PathUnsafe, provider, what + " parent is not a directory: " + relative));
+                    },
+                }
+            }, Err(message) => {
+                return Err(error(SigningErrorKind.IoFailed, provider, what + " parent cannot be inspected: " + message));
+            },
+        }
+        index += 1;
+    }
+    const path = joinPath(&current, &parts[parts.length - 1], provider, what)?;
+    match kind(&path) {
+        Ok(found) => {
+            match found {
+                FileKind.File => {}, null => {
+                    return Err(error(missing, provider, what + " is missing: " + relative));
+                }, _ => {
+                    return Err(error(missing, provider, what + " is not a regular file: " + relative));
+                },
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " cannot be inspected: " + message));
+        },
+    }
+    return Ok(path);
+}
+
+fn requireDirectory(path: &string, provider: &string, what: &string): Result<string, SigningError> {
+    let resolved = "";
+    match canonicalize(path) {
+        Ok(value) => {
+            resolved = value;
+        }, Err(_) => {
+            return Err(error(SigningErrorKind.ArtifactInvalid, provider, what + " is missing: " + path));
+        },
+    }
+    match kind(&resolved) {
+        Ok(found) => {
+            match found {
+                FileKind.Directory => {}, _ => {
+                    return Err(error(SigningErrorKind.ArtifactInvalid, provider, what + " is not a directory: " + path));
+                },
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " cannot be inspected: " + message));
+        },
+    }
+    return Ok(resolved);
+}
+
+fn makeDirectories(path: &string, provider: &string): Result<null, SigningError> {
+    match kind(path) {
+        Ok(found) => {
+            match found {
+                FileKind.Directory => {
+                    return Ok(null);
+                }, FileKind.File => {
+                    return Err(error(SigningErrorKind.IoFailed, provider, "path is a file: " + path));
+                }, FileKind.Other => {
+                    return Err(error(SigningErrorKind.IoFailed, provider, "path is not a directory: " + path));
+                }, null => {},
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, "path cannot be inspected: " + message));
+        },
+    }
+    match parent(path) {
+        Ok(value) => {
+            match value {
+                present: string => {
+                    if present != path {
+                        makeDirectories(&present, provider)?;
+                    }
+                }, null => {},
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, "path has no usable parent: " + message));
+        },
+    }
+    match createDirectory(path) {
+        Ok(_) => {
+            return Ok(null);
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, "directory cannot be created: " + message));
+        },
+    }
+}
+
+fn freshDirectoryPath(path: &string, provider: &string, what: &string): Result<string, SigningError> {
+    if path.length == 0 {
+        return Err(error(SigningErrorKind.IoFailed, provider, what + " path is empty"));
+    }
+    let folder = ".";
+    match parent(path) {
+        Ok(value) => {
+            match value {
+                present: string => {
+                    folder = present;
+                }, null => {},
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " has no usable parent: " + message));
+        },
+    }
+    let name = "";
+    match fileName(path) {
+        Ok(value) => {
+            match value {
+                present: string => {
+                    name = present;
+                }, null => {
+                    return Err(error(SigningErrorKind.IoFailed, provider, what + " requires a directory name"));
+                },
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " has no usable name: " + message));
+        },
+    }
+    let base = "";
+    match canonicalize(&folder) {
+        Ok(value) => {
+            base = value;
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " parent is missing: " + message));
+        },
+    }
+    let destination = "";
+    match join(&base, &name) {
+        Ok(value) => {
+            destination = value;
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.PathUnsafe, provider, what + " path is invalid: " + message));
+        },
+    }
+    match kind(&destination) {
+        Ok(found) => {
+            match found {
+                null => {}, _ => {
+                    return Err(error(SigningErrorKind.IoFailed, provider, what + " must be new: " + path));
+                },
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " cannot be inspected: " + message));
+        },
+    }
+    return Ok(destination);
+}
+
+fn freshFile(path: &string, provider: &string, what: &string): Result<string, SigningError> {
+    if path.length == 0 {
+        return Err(error(SigningErrorKind.IoFailed, provider, what + " path is empty"));
+    }
+    let folder = ".";
+    match parent(path) {
+        Ok(value) => {
+            match value {
+                present: string => {
+                    folder = present;
+                }, null => {},
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " has no usable parent: " + message));
+        },
+    }
+    let name = "";
+    match fileName(path) {
+        Ok(value) => {
+            match value {
+                present: string => {
+                    name = present;
+                }, null => {
+                    return Err(error(SigningErrorKind.IoFailed, provider, what + " requires a file name"));
+                },
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " has no usable name: " + message));
+        },
+    }
+    let base = "";
+    match canonicalize(&folder) {
+        Ok(value) => {
+            base = value;
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " parent is missing: " + message));
+        },
+    }
+    let destination = "";
+    match join(&base, &name) {
+        Ok(value) => {
+            destination = value;
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.PathUnsafe, provider, what + " path is invalid: " + message));
+        },
+    }
+    match kind(&destination) {
+        Ok(found) => {
+            match found {
+                null => {}, _ => {
+                    return Err(error(SigningErrorKind.IoFailed, provider, what + " already exists: " + path));
+                },
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " cannot be inspected: " + message));
+        },
+    }
+    return Ok(destination);
+}
+
+fn joinPath(base: &string, name: &string, provider: &string, what: &string): Result<string, SigningError> {
+    match join(base, name) {
+        Ok(value) => {
+            return Ok(value);
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.PathUnsafe, provider, what + " path is invalid: " + message));
+        },
+    }
+}
+
+@cfg(os == "windows") {
+    fn setMode(_path: &string, _mode: int): Result<null, SigningError> => Ok(null);
+} else {
+    import {
+        Pointer, utf8 as packedUtf8, fromAddress, free
+    }
+    from "std/ffi";
+    import native fn chmodFile(path: Pointer, mode: u32): int from "c" as "chmod";
+    fn setMode(path: &string, mode: int): Result<null, SigningError> {
+        const encoded = match packedUtf8(path) {
+            Ok(value) => value, Err(message) => {
+                return Err(error(SigningErrorKind.IoFailed, providerLocal, "cannot encode file mode path: " + message));
+            },
+        };
+        const address = encoded.address();
+        // SAFETY: `address` aliases the packed UTF-8 buffer owned by `encoded`.
+        const pointer = unsafe fromAddress(address);
+        defer {
+            // SAFETY: `address` is the same allocation and is freed exactly once.
+            unsafe free(unsafe fromAddress(address));
+        }
+        // SAFETY: `pointer` references a NUL-terminated path buffer; chmod only
+        // reads it and does not retain it.
+        if unsafe chmodFile(pointer, u32(mode)) != 0 {
+            return Err(error(SigningErrorKind.IoFailed, providerLocal, "cannot set file mode: " + path));
+        }
+        return Ok(null);
+    }
+}
+
+fn makeReadable(path: &string): Result<null, SigningError> => setMode(path, 420);
+
+fn writeTextFile(path: &string, value: &string, provider: &string, what: &string): Result<null, SigningError> {
+    match writeTextAtomic(path, value, AtomicWriteMode.CreateNew) {
+        Ok(_) => {
+            return Ok(null);
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " cannot be written: " + message));
+        },
+    }
+}
+
+fn writeBytesFile(path: &string, value: &u8[], provider: &string, what: &string): Result<null, SigningError> {
+    match writeBytesAtomic(path, value, AtomicWriteMode.CreateNew) {
+        Ok(_) => {
+            return Ok(null);
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, provider, what + " cannot be written: " + message));
+        },
+    }
+}
+
+fn removeIfPresent(path: &string) {
+    match kind(path) {
+        Ok(found) => {
+            match found {
+                null => {}, _ => {
+                    const ignored = removeFile(path);
+                },
+            }
+        }, Err(_) => {},
+    }
+}
+
+fn lowercaseHex(value: &string): string => toLowerCase(trim(value));
+
+fn parseEd25519Hex(value: &string, what: &string, provider: &string, kindValue: SigningErrorKind): Result<u8[], SigningError> {
+    const normalized = lowercaseHex(value);
+    if normalized.length != ED25519_SEED_BYTES * 2 {
+        return Err(error(kindValue, provider, what + " must contain 64 hexadecimal characters"));
+    }
+    match unhex(&normalized) {
+        Ok(decoded) => {
+            if decoded.length != ED25519_SEED_BYTES {
+                return Err(error(kindValue, provider, what + " must decode to 32 bytes"));
+            }
+            return Ok(decoded);
+        }, Err(message) => {
+            return Err(error(kindValue, provider, what + " is not valid hexadecimal: " + message));
+        },
+    }
+}
+
+fn loadSeed(path: &string): Result<u8[], SigningError> {
+    const resolved = requireFile(path, providerLocal, "Ed25519 seed file", SigningErrorKind.KeyUnavailable)?;
+    const raw = readBytesFile(&resolved, maximumKeyFileBytes, providerLocal, "Ed25519 seed file", SigningErrorKind.KeyUnavailable)?;
+    if raw.length == ED25519_SEED_BYTES {
+        return Ok(raw);
+    }
+    // Accept the printable form as well; a 64-character hex file is easier to
+    // hand off between test processes, but the raw 32-byte form is canonical.
+    const text = readTextFile(&resolved, maximumKeyFileBytes, providerLocal, "Ed25519 seed file", SigningErrorKind.KeyUnavailable)?;
+    return parseEd25519Hex(&text, "Ed25519 seed", providerLocal, SigningErrorKind.KeyInvalid);
+}
+
+fn loadPublicKey(path: &string): Result<u8[], SigningError> {
+    const resolved = requireFile(path, providerLocal, "Ed25519 public key file", SigningErrorKind.KeyUnavailable)?;
+    const text = readTextFile(&resolved, maximumKeyFileBytes, providerLocal, "Ed25519 public key file", SigningErrorKind.KeyUnavailable)?;
+    return parseEd25519Hex(&text, "Ed25519 public key", providerLocal, SigningErrorKind.KeyInvalid);
+}
+
+fn keyIdOf(publicKey: &u8[]): string => hex(sha256(publicKey));
+
+fn deriveKey(seed: &u8[]): Result<KeyPair, SigningError> {
+    if seed.length != ED25519_SEED_BYTES {
+        return Err(error(SigningErrorKind.KeyInvalid, providerLocal, "Ed25519 seed must contain exactly 32 bytes"));
+    }
+    let publicValue: u8[] = [];
+    match ed25519PublicKey(seed) {
+        Ok(value) => {
+            publicValue = value;
+        }, Err(problem) => {
+            return Err(error(SigningErrorKind.KeyInvalid, providerLocal, "Ed25519 public key derivation failed: " + problem.rule));
+        },
+    }
+    if publicValue.length != ED25519_PUBLIC_KEY_BYTES {
+        return Err(error(SigningErrorKind.KeyInvalid, providerLocal, "Ed25519 public key has an unexpected length"));
+    }
+    const keyId = keyIdOf(&publicValue);
+    return Ok(new KeyPair {
+        seed: clone(seed), publicKey: publicValue, keyId: keyId,
+    });
+}
+
+/// Creates an ephemeral test-only Ed25519 key pair in an existing directory.
+/// The seed file is secret and must stay outside the repository.
+export fn generateTestKey(directoryPath: &string): Result<KeyPair, SigningError> {
+    const directory = requireDirectory(directoryPath, providerLocal, "key directory")?;
+    let seed: u8[] = [];
+    match randomBytes(ED25519_SEED_BYTES) {
+        Ok(value) => {
+            seed = value;
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.KeyUnavailable, providerLocal, "operating-system randomness failed: " + message));
+        },
+    }
+    const key = deriveKey(&seed)?;
+    const seedPath = joinPath(&directory, seedFileName, providerLocal, "Ed25519 seed file")?;
+    const publicPath = joinPath(&directory, publicKeyFileName, providerLocal, "Ed25519 public key file")?;
+    writeBytesFile(&seedPath, &key.seed, providerLocal, "Ed25519 seed file")?;
+    match writeTextFile(&publicPath, keyIdPublicText(&key), providerLocal, "Ed25519 public key file") {
+        Ok(_) => {}, Err(problem) => {
+            removeIfPresent(&seedPath);
+            return Err(problem);
+        },
+    }
+    match makeReadable(&publicPath) {
+        Ok(_) => {}, Err(problem) => {
+            removeIfPresent(&seedPath);
+            removeIfPresent(&publicPath);
+            return Err(problem);
+        },
+    }
+    return Ok(key);
+}
+
+fn keyIdPublicText(key: &KeyPair): string => hex(&key.publicKey) + "\n";
+
+/// Signs a detached payload smaller than the Ed25519 message bound. This is
+/// the primitive used for the manifest payload and for small hand-off files.
+export fn signPayload(request: DetachedSignRequest): Result<SignOutcome, SigningError> {
+    const payloadPath = requireFile(request.payload, providerLocal, "payload", SigningErrorKind.ArtifactInvalid)?;
+    const output = freshFile(request.output, providerLocal, "signature output")?;
+    const payload = readBytesFile(&payloadPath, ED25519_MAX_MESSAGE_BYTES, providerLocal, "payload", SigningErrorKind.ArtifactInvalid)?;
+    if payload.length > ED25519_MAX_MESSAGE_BYTES {
+        return Err(error(SigningErrorKind.LimitExceeded, providerLocal, "payload exceeds the Ed25519 message bound"));
+    }
+    const seed = loadSeed(&request.seedFile)?;
+    const key = deriveKey(&seed)?;
+    let signature: u8[] = [];
+    match ed25519Sign(&payload, &seed) {
+        Ok(value) => {
+            signature = value;
+        }, Err(problem) => {
+            return Err(error(SigningErrorKind.ProviderFailed, providerLocal, "Ed25519 signing failed: " + problem.rule));
+        },
+    }
+    if signature.length != ED25519_SIGNATURE_BYTES {
+        return Err(error(SigningErrorKind.ProviderFailed, providerLocal, "Ed25519 produced an unexpected signature length"));
+    }
+    // A signing success is only reported after the signature verifies with the
+    // freshly derived public key.
+    verifyEd25519(&payload, &signature, &key.publicKey)?;
+    writeBytesFile(&output, &signature, providerLocal, "signature output")?;
+    makeReadable(&output)?;
+    return Ok(new SignOutcome {
+        provider: providerLocal,
+        algorithm: "ed25519",
+        keyId: key.keyId,
+        signature: clone(&signature),
+        signatureBytes: signature.length,
+        signaturePath: output,
+        signatureSha256: hex(sha256(&signature)),
+        timestamp: null,
+        verified: true,
+    });
+}
+
+/// Verifies a detached Ed25519 signature with a caller-supplied public key.
+export fn verifyPayload(payloadPath: &string, signaturePath: &string, publicKeyPath: &string): Result<VerifyOutcome, SigningError> {
+    const payloadFile = requireFile(payloadPath, providerLocal, "payload", SigningErrorKind.ArtifactInvalid)?;
+    const signatureFile = requireFile(signaturePath, providerLocal, "signature file", SigningErrorKind.SignatureInvalid)?;
+    const payload = readBytesFile(&payloadFile, ED25519_MAX_MESSAGE_BYTES, providerLocal, "payload", SigningErrorKind.ArtifactInvalid)?;
+    const signature = readBytesFile(&signatureFile, maximumSignatureFileBytes, providerLocal, "signature file", SigningErrorKind.SignatureInvalid)?;
+    const publicKey = loadPublicKey(publicKeyPath)?;
+    if signature.length != ED25519_SIGNATURE_BYTES {
+        return Err(error(SigningErrorKind.SignatureInvalid, providerLocal, "Ed25519 signature must contain exactly 64 bytes"));
+    }
+    verifyEd25519(&payload, &signature, &publicKey)?;
+    return Ok(new VerifyOutcome {
+        verified: true,
+        provider: providerLocal,
+        algorithm: "ed25519",
+        keyId: keyIdOf(&publicKey),
+        manifestSha256: hex(sha256(&payload)),
+        artifactCount: 0,
+        totalBytes: payload.length,
+        timestamp: null,
+    });
+}
+
+fn verifyEd25519(payload: &u8[], signature: &u8[], publicKey: &u8[]): Result<bool, SigningError> {
+    match ed25519Verify(payload, signature, publicKey) {
+        Ok(accepted) => {
+            if !accepted {
+                return Err(error(SigningErrorKind.VerificationFailed, providerLocal, "Ed25519 signature does not match the payload and public key"));
+            }
+            return Ok(true);
+        }, Err(problem) => {
+            return Err(error(SigningErrorKind.VerificationFailed, providerLocal, "Ed25519 verification failed: " + problem.rule));
+        },
+    }
+}
+
+fn canonicalPayload(manifest: &SignatureManifest): Result<u8[], SigningError> {
+    let text = TextBuilder.make();
+    text.append(payloadSchema);
+    text.append("\n");
+    text.append(manifest.name);
+    text.append("\n");
+    text.append(manifest.version);
+    text.append("\n");
+    text.append(manifest.target);
+    text.append("\n");
+    text.append(manifest.provider);
+    text.append("\n");
+    text.append(manifest.algorithm);
+    text.append("\n");
+    text.append(manifest.keyId);
+    text.append("\n");
+    text.append(manifest.publicKey);
+    text.append("\n");
+    text.append(manifest.treeSha256);
+    text.append("\n");
+    text.append(toString(manifest.fileCount));
+    text.append("\n");
+    text.append(toString(manifest.totalBytes));
+    text.append("\n");
+    match manifest.timestamp {
+        present: string => {
+            text.append(present);
+        }, null => {
+            text.append("null");
+        }
+    }
+    text.append("\n");
+    let index = 0;
+    while index < manifest.files.length {
+        text.append(manifest.files[index].path);
+        text.append("\n");
+        text.append(toString(manifest.files[index].bytes));
+        text.append("\n");
+        text.append(manifest.files[index].sha256);
+        text.append("\n");
+        index += 1;
+    }
+    match utf8(text.finish()) {
+        Ok(value) => {
+            return Ok(value);
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.ManifestInvalid, providerLocal, "canonical payload is not valid text: " + message));
+        },
+    }
+}
+
+fn treeDigest(files: &SignatureArtifact[]): Result<string, SigningError> {
+    let text = TextBuilder.make();
+    let index = 0;
+    while index < files.length {
+        text.append(files[index].path);
+        text.append("\n");
+        text.append(toString(files[index].bytes));
+        text.append("\n");
+        text.append(files[index].sha256);
+        text.append("\n");
+        index += 1;
+    }
+    match utf8(text.finish()) {
+        Ok(value) => {
+            return Ok(hex(sha256(&value)));
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.ManifestInvalid, providerLocal, "artifact tree digest is not valid text: " + message));
+        },
+    }
+}
+
+fn artifactsOf(checked: &ManifestInventory): Result<SignatureArtifact[], SigningError> {
+    if checked.files.length > maximumArtifacts {
+        return Err(error(SigningErrorKind.LimitExceeded, providerLocal,
+            "artifact count exceeds " + toString(maximumArtifacts)));
+    }
+    let artifacts: SignatureArtifact[] = [];
+    let index = 0;
+    while index < checked.files.length {
+        const file = &checked.files[index];
+        if !safeRelative(file.path) {
+            return Err(error(SigningErrorKind.PathUnsafe, providerLocal, "artifact path is not a safe relative path: " + file.path));
+        }
+        let name = "";
+        match fileName(file.path) {
+            Ok(value) => {
+                match value {
+                    present: string => {
+                        name = present;
+                    }, null => {},
+                }
+            }, Err(_) => {},
+        };
+        if sensitiveName(&name) {
+            return Err(error(SigningErrorKind.PathUnsafe, providerLocal, "artifact contains a sensitive file name: " + name));
+        }
+        artifacts.push(new SignatureArtifact {
+            path: file.path, bytes: file.bytes, sha256: file.digest,
+        });
+        index += 1;
+    }
+    return Ok(artifacts);
+}
+
+fn manifestJson(manifest: &SignatureManifest): Result<Json, SigningError> {
+    let files: Json[] = [];
+    let index = 0;
+    while index < manifest.files.length {
+        files.push(Json.Object([
+            entry("path", Json.String(manifest.files[index].path)),
+            entry("bytes", Json.Number(toString(manifest.files[index].bytes))),
+            entry("sha256", Json.String(manifest.files[index].sha256)),
+        ]));
+        index += 1;
+    }
+    return Ok(Json.Object([
+        entry("schema", Json.String(schema)),
+        entry("generator", Json.String(generator)),
+        entry("name", Json.String(manifest.name)),
+        entry("version", Json.String(manifest.version)),
+        entry("target", Json.String(manifest.target)),
+        entry("provider", Json.String(manifest.provider)),
+        entry("algorithm", Json.String(manifest.algorithm)),
+        entry("keyId", Json.String(manifest.keyId)),
+        entry("publicKey", Json.String(manifest.publicKey)),
+        entry("fileCount", Json.Number(toString(manifest.fileCount))),
+        entry("totalBytes", Json.Number(toString(manifest.totalBytes))),
+        entry("treeSha256", Json.String(manifest.treeSha256)),
+        entry("artifacts", Json.Array(files)),
+        entry("signature", Json.Object([
+            entry("path", Json.String(manifest.signaturePath)),
+            entry("algorithm", Json.String(manifest.algorithm)),
+            entry("keyId", Json.String(manifest.keyId)),
+            entry("sha256", Json.String(manifest.signatureSha256)),
+            entry("bytes", Json.Number(toString(manifest.signatureBytes))),
+        ])),
+        entry("timestamp", textField(&manifest.timestamp)),
+    ]));
+}
+
+/// Signs an artifact directory and writes a detached signature plus a
+/// deterministic signature manifest. The output directory must be new and
+/// outside the artifact directory.
+export fn signManifest(request: LocalSignRequest): Result<SignOutcome, SigningError> {
+    const name = identifier(request.name, "signature manifest name", SigningErrorKind.ManifestInvalid, providerLocal)?;
+    const version = identifier(request.version, "signature manifest version", SigningErrorKind.ManifestInvalid, providerLocal)?;
+    const target = identifier(request.target, "signature manifest target", SigningErrorKind.ManifestInvalid, providerLocal)?;
+    const artifactsRoot = requireDirectory(request.artifacts, providerLocal, "artifact directory")?;
+    // Resolve the fresh output before creating it so an unsafe path or a
+    // missing key does not leave an empty directory behind.
+    const output = freshDirectoryPath(request.output, providerLocal, "signature output")?;
+    if inside(&artifactsRoot, &output) {
+        return Err(error(SigningErrorKind.PathUnsafe, providerLocal, "signature output must be outside the artifact directory"));
+    }
+    const seed = loadSeed(&request.seedFile)?;
+    const key = deriveKey(&seed)?;
+    let checked: ManifestInventory = new ManifestInventory {
+        files: [], totalBytes: 0, treeDigest: "",
+    };
+    match inventory(&artifactsRoot) {
+        Ok(value) => {
+            checked = value;
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.ArtifactInvalid, providerLocal, "artifact inventory failed: " + message));
+        },
+    }
+    if checked.files.length == 0 {
+        return Err(error(SigningErrorKind.ArtifactInvalid, providerLocal, "artifact directory is empty"));
+    }
+    if checked.totalBytes > maximumTotalBytes {
+        return Err(error(SigningErrorKind.LimitExceeded, providerLocal, "artifact total exceeds the signing bound"));
+    }
+    const artifacts = artifactsOf(&checked)?;
+    const artifactCount = artifacts.length;
+    let manifest = new SignatureManifest {
+        name: name, version: version, target: target,
+        provider: providerLocal, algorithm: "ed25519", keyId: key.keyId,
+        publicKey: hex(&key.publicKey), signaturePath: signatureFileName,
+        signatureSha256: "", signatureBytes: 0, timestamp: null,
+        files: artifacts, fileCount: artifactCount, totalBytes: checked.totalBytes,
+        treeSha256: checked.treeDigest,
+    };
+    const payload = canonicalPayload(&manifest)?;
+    if payload.length > ED25519_MAX_MESSAGE_BYTES {
+        return Err(error(SigningErrorKind.LimitExceeded, providerLocal, "signature manifest exceeds the Ed25519 message bound"));
+    }
+    let signature: u8[] = [];
+    match ed25519Sign(&payload, &seed) {
+        Ok(value) => {
+            signature = value;
+        }, Err(problem) => {
+            return Err(error(SigningErrorKind.ProviderFailed, providerLocal, "Ed25519 signing failed: " + problem.rule));
+        },
+    }
+    if signature.length != ED25519_SIGNATURE_BYTES {
+        return Err(error(SigningErrorKind.ProviderFailed, providerLocal, "Ed25519 produced an unexpected signature length"));
+    }
+    verifyEd25519(&payload, &signature, &key.publicKey)?;
+    manifest.signatureSha256 = hex(sha256(&signature));
+    manifest.signatureBytes = signature.length;
+    const signaturePath = joinPath(&output, signatureFileName, providerLocal, "detached signature")?;
+    makeDirectories(&output, providerLocal)?;
+    writeBytesFile(&signaturePath, &signature, providerLocal, "detached signature")?;
+    makeReadable(&signaturePath)?;
+    const document = manifestJson(&manifest)?;
+    let text = "";
+    match stringify(&document) {
+        Ok(value) => {
+            text = value + "\n";
+        }, Err(message) => {
+            removeIfPresent(&signaturePath);
+            return Err(error(SigningErrorKind.ManifestInvalid, providerLocal, "signature manifest cannot be serialized: " + message));
+        },
+    }
+    if text.length > maximumManifestBytes {
+        removeIfPresent(&signaturePath);
+        return Err(error(SigningErrorKind.LimitExceeded, providerLocal, "signature manifest exceeds its byte bound"));
+    }
+    const manifestPath = joinPath(&output, manifestFileName, providerLocal, "signature manifest")?;
+    match writeTextFile(&manifestPath, &text, providerLocal, "signature manifest") {
+        Ok(_) => {}, Err(problem) => {
+            removeIfPresent(&signaturePath);
+            return Err(problem);
+        },
+    }
+    makeReadable(&manifestPath)?;
+    return Ok(new SignOutcome {
+        provider: providerLocal,
+        algorithm: "ed25519",
+        keyId: key.keyId,
+        signature: clone(&signature),
+        signatureBytes: signature.length,
+        signaturePath: signaturePath,
+        signatureSha256: manifest.signatureSha256,
+        timestamp: null,
+        verified: true,
+    });
+}
+
+fn artifactJson(artifact: &Json, provider: &string): Result<SignatureArtifact, SigningError> {
+    const path = artifact.textOr("path", "");
+    const bytes = artifact.intOr("bytes", - 1);
+    const digest = artifact.textOr("sha256", "");
+    if !safeRelative(path) {
+        return Err(error(SigningErrorKind.PathUnsafe, provider, "signature manifest has an unsafe artifact path: " + path));
+    }
+    if sensitiveName(baseName(path)) {
+        return Err(error(SigningErrorKind.PathUnsafe, provider, "signature manifest lists a sensitive file name: " + path));
+    }
+    if bytes < 0 || bytes > maximumArtifactBytes {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest has an invalid byte count for " + path));
+    }
+    if !validHash(digest) {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest has an invalid digest for " + path));
+    }
+    return Ok(new SignatureArtifact {
+        path: path, bytes: bytes, sha256: toLowerCase(digest),
+    });
+}
+
+/// Parses and validates a signature manifest without verifying the signature.
+/// This is still fail-closed for malformed fields, unsafe paths, duplicate
+/// entries, inconsistent counts and inconsistent tree digests.
+export fn parseSignatureManifest(text: &string): Result<SignatureManifest, SigningError> {
+    const provider = providerLocal;
+    let document = Json.Null;
+    match parse(text) {
+        Ok(value) => {
+            document = value;
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest is not valid JSON: " + message));
+        },
+    }
+    if document.textOr("schema", "") != schema {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "unsupported signature manifest schema; expected " + schema));
+    }
+    const name = identifier(document.textOr("name", ""), "signature manifest name", SigningErrorKind.ManifestInvalid, provider)?;
+    const version = identifier(document.textOr("version", ""), "signature manifest version", SigningErrorKind.ManifestInvalid, provider)?;
+    const target = identifier(document.textOr("target", ""), "signature manifest target", SigningErrorKind.ManifestInvalid, provider)?;
+    const manifestProvider = identifier(document.textOr("provider", ""), "signature manifest provider", SigningErrorKind.ManifestInvalid, provider)?;
+    const algorithm = identifier(document.textOr("algorithm", ""), "signature manifest algorithm", SigningErrorKind.ManifestInvalid, provider)?;
+    const keyId = document.textOr("keyId", "");
+    if !validHash(keyId) {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest keyId is invalid"));
+    }
+    const publicKey = document.textOr("publicKey", "");
+    let publicKeyBytes: u8[] = [];
+    match parseEd25519Hex(&publicKey, "signature manifest public key", provider, SigningErrorKind.ManifestInvalid) {
+        Ok(value) => {
+            publicKeyBytes = value;
+        }, Err(problem) => {
+            return Err(problem);
+        },
+    }
+    if toLowerCase(keyId) != keyIdOf(&publicKeyBytes) {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest keyId does not match its public key"));
+    }
+    let timestamp: string | null = null;
+    match optionalString(&document, "timestamp") {
+        Ok(value) => {
+            timestamp = value;
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.ManifestInvalid, provider, message));
+        },
+    }
+    match timestamp {
+        present: string => {
+            if present.length == 0 || present.length > 64 {
+                return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest timestamp is invalid"));
+            }
+            let index = 0;
+            while index < present.length {
+                const unit = unitAt(&present, index);
+                if unit < 32 || unit == 127 {
+                    return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest timestamp is invalid"));
+                }
+                index += 1;
+            }
+        }, null => {},
+    }
+    const treeSha256 = document.textOr("treeSha256", "");
+    if !validHash(treeSha256) {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest treeSha256 is invalid"));
+    }
+    const items = document.items("artifacts");
+    if items.length == 0 {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest lists no artifacts"));
+    }
+    if items.length > maximumArtifacts {
+        return Err(error(SigningErrorKind.LimitExceeded, provider, "signature manifest exceeds its artifact bound"));
+    }
+    let files: SignatureArtifact[] = [];
+    let total = 0;
+    let previous = "";
+    let index = 0;
+    while index < items.length {
+        const artifact = artifactJson(&items[index], provider)?;
+        if index > 0 && artifact.path <= previous {
+            return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest artifact paths must be unique and sorted: " + artifact.path));
+        }
+        previous = artifact.path;
+        total += artifact.bytes;
+        if total > maximumTotalBytes {
+            return Err(error(SigningErrorKind.LimitExceeded, provider, "signature manifest total exceeds its byte bound"));
+        }
+        files.push(artifact);
+        index += 1;
+    }
+    const count = document.intOr("fileCount", - 1);
+    if count != files.length {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest fileCount does not match its artifact list"));
+    }
+    if document.intOr("totalBytes", - 1) != total {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest totalBytes does not match its artifact list"));
+    }
+    match treeDigest(&files) {
+        Ok(value) => {
+            if value != toLowerCase(treeSha256) {
+                return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest treeSha256 does not match its artifact list"));
+            }
+        }, Err(problem) => {
+            return Err(problem);
+        },
+    }
+    let signaturePath = "";
+    let signatureAlgorithm = "";
+    let signatureKeyId = "";
+    let signatureSha256 = "";
+    let signatureBytes = - 1;
+    match document.get("signature") {
+        found: Json => {
+            signaturePath = found.textOr("path", "");
+            signatureAlgorithm = found.textOr("algorithm", "");
+            signatureKeyId = found.textOr("keyId", "");
+            signatureSha256 = found.textOr("sha256", "");
+            signatureBytes = found.intOr("bytes", - 1);
+        }, null => {
+            return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest omits its signature object"));
+        },
+    }
+    if !safeRelative(signaturePath) {
+        return Err(error(SigningErrorKind.PathUnsafe, provider, "signature manifest signature path is unsafe: " + signaturePath));
+    }
+    if signatureAlgorithm != algorithm {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature algorithm differs from the manifest algorithm"));
+    }
+    if toLowerCase(signatureKeyId) != toLowerCase(keyId) {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature keyId differs from the manifest keyId"));
+    }
+    if !validHash(signatureSha256) {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest signature hash is invalid"));
+    }
+    if signatureBytes <= 0 || signatureBytes > maximumSignatureFileBytes {
+        return Err(error(SigningErrorKind.ManifestInvalid, provider, "signature manifest signature size is invalid"));
+    }
+    return Ok(new SignatureManifest {
+        name: name, version: version, target: target,
+        provider: manifestProvider, algorithm: algorithm, keyId: toLowerCase(keyId),
+        publicKey: hex(&publicKeyBytes), signaturePath: signaturePath,
+        signatureSha256: toLowerCase(signatureSha256), signatureBytes: signatureBytes,
+        timestamp: timestamp, files: files, fileCount: count, totalBytes: total,
+        treeSha256: toLowerCase(treeSha256),
+    });
+}
+
+/// Verifies a signature manifest against a caller-supplied public key and
+/// re-hashes every listed artifact under `artifactRoot`. The manifest's own
+/// public key is not a trust root.
+export fn verifyManifest(manifestPath: &string, publicKeyPath: &string, artifactRoot: &string): Result<VerifyOutcome, SigningError> {
+    const manifestFile = requireFile(manifestPath, providerLocal, "signature manifest", SigningErrorKind.ManifestInvalid)?;
+    const manifestBytes = readBytesFile(&manifestFile, maximumManifestBytes, providerLocal, "signature manifest", SigningErrorKind.ManifestInvalid)?;
+    let manifestText = "";
+    match fromUtf8(&manifestBytes) {
+        Ok(value) => {
+            manifestText = value;
+        }, Err(_) => {
+            return Err(error(SigningErrorKind.ManifestInvalid, providerLocal, "signature manifest is not valid text"));
+        },
+    }
+    const manifest = parseSignatureManifest(&manifestText)?;
+    if manifest.provider != providerLocal {
+        return Err(error(SigningErrorKind.Unsupported, manifest.provider,
+            "this verifier supports only " + providerLocal + "; verify external signatures with the vendor tool"));
+    }
+    if manifest.algorithm != "ed25519" {
+        return Err(error(SigningErrorKind.Unsupported, manifest.provider, "this verifier supports only Ed25519 signatures"));
+    }
+    if manifest.timestamp != null {
+        return Err(error(SigningErrorKind.ManifestInvalid, manifest.provider, "local signatures do not claim a trusted timestamp"));
+    }
+    if manifest.signatureBytes != ED25519_SIGNATURE_BYTES {
+        return Err(error(SigningErrorKind.SignatureInvalid, manifest.provider, "Ed25519 detached signature must contain exactly 64 bytes"));
+    }
+    const publicKey = loadPublicKey(publicKeyPath)?;
+    if keyIdOf(&publicKey) != manifest.keyId {
+        return Err(error(SigningErrorKind.KeyInvalid, manifest.provider, "provided public key does not match the signature manifest key id"));
+    }
+    let manifestFolder = ".";
+    match parent(&manifestFile) {
+        Ok(value) => {
+            match value {
+                present: string => {
+                    manifestFolder = present;
+                }, null => {},
+            }
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.IoFailed, manifest.provider, "signature manifest has no usable parent: " + message));
+        },
+    }
+    const signatureFile = requireRelativeFile(&manifestFolder, &manifest.signaturePath, manifest.provider, "detached signature", SigningErrorKind.SignatureInvalid)?;
+    const signature = readBytesFile(&signatureFile, maximumSignatureFileBytes, manifest.provider, "detached signature", SigningErrorKind.SignatureInvalid)?;
+    if signature.length != manifest.signatureBytes {
+        return Err(error(SigningErrorKind.SignatureInvalid, manifest.provider, "detached signature size differs from the manifest"));
+    }
+    if hex(sha256(&signature)) != manifest.signatureSha256 {
+        return Err(error(SigningErrorKind.SignatureInvalid, manifest.provider, "detached signature hash differs from the manifest"));
+    }
+    const payload = canonicalPayload(&manifest)?;
+    verifyEd25519(&payload, &signature, &publicKey)?;
+    const root = requireDirectory(artifactRoot, manifest.provider, "artifact directory")?;
+    // The manifest is a complete inventory, not a subset. Reinventory the
+    // published directory so an added, removed or replaced file fails even if
+    // the signed entries themselves still match.
+    let checked: ManifestInventory = new ManifestInventory {
+        files: [], totalBytes: 0, treeDigest: "",
+    };
+    match inventory(&root) {
+        Ok(value) => {
+            checked = value;
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.ArtifactInvalid, manifest.provider, "artifact inventory failed: " + message));
+        },
+    }
+    if checked.files.length != manifest.files.length {
+        return Err(error(SigningErrorKind.ArtifactInvalid, manifest.provider, "artifact file set differs from the manifest"));
+    }
+    if checked.totalBytes != manifest.totalBytes {
+        return Err(error(SigningErrorKind.ArtifactInvalid, manifest.provider, "verified artifact bytes differ from the manifest total"));
+    }
+    if checked.treeDigest != manifest.treeSha256 {
+        return Err(error(SigningErrorKind.ArtifactInvalid, manifest.provider, "verified artifact tree digest differs from the manifest"));
+    }
+    let index = 0;
+    while index < manifest.files.length {
+        const artifact = &manifest.files[index];
+        const found = &checked.files[index];
+        if found.path != artifact.path {
+            return Err(error(SigningErrorKind.ArtifactInvalid, manifest.provider, "artifact path set differs from the manifest: " + found.path));
+        }
+        if found.bytes != artifact.bytes {
+            return Err(error(SigningErrorKind.ArtifactInvalid, manifest.provider, "artifact size differs from the manifest: " + artifact.path));
+        }
+        if toLowerCase(found.digest) != artifact.sha256 {
+            return Err(error(SigningErrorKind.ArtifactInvalid, manifest.provider, "artifact digest differs from the manifest: " + artifact.path));
+        }
+        index += 1;
+    }
+    return Ok(new VerifyOutcome {
+        verified: true,
+        provider: manifest.provider,
+        algorithm: manifest.algorithm,
+        keyId: manifest.keyId,
+        manifestSha256: hex(sha256(&manifestBytes)),
+        artifactCount: checked.files.length,
+        totalBytes: checked.totalBytes,
+        timestamp: manifest.timestamp,
+    });
+}
+
+fn runCommand(program: &string, arguments: &string[], provider: &string, what: &string): Result<ProcessResult, SigningError> {
+    match outputLimited(program, arguments, "", 600000, maximumToolOutputBytes) {
+        Ok(result) => {
+            if result.timedOut {
+                return Err(error(SigningErrorKind.ProviderFailed, provider, what + " timed out"));
+            }
+            return Ok(result);
+        }, Err(message) => {
+            return Err(error(SigningErrorKind.ProviderFailed, provider, what + " could not run: " + message));
+        },
+    }
+}
+
+fn providerFailure(result: &ProcessResult, provider: &string, what: &string): SigningError {
+    const detail = trim(result.stderr);
+    if detail.length > 0 {
+        return error(SigningErrorKind.ProviderFailed, provider, what + " failed: " + detail);
+    }
+    return error(SigningErrorKind.ProviderFailed, provider, what + " failed with status " + toString(result.status));
+}
+
+fn requireSuccess(result: &ProcessResult, provider: &string, what: &string): Result<null, SigningError> {
+    if result.status == 0 {
+        return Ok(null);
+    }
+    return Err(providerFailure(result, provider, what));
+}
+
+fn requireCommand(program: &string, arguments: &string[], provider: &string, what: &string): Result<null, SigningError> {
+    const result = runCommand(program, arguments, provider, what)?;
+    return requireSuccess(&result, provider, what);
+}
+
+fn baseName(path: &string): string {
+    match fileName(path) {
+        Ok(value) => {
+            match value {
+                present: string => {
+                    return present;
+                }, null => {
+                    return "";
+                },
+            }
+        }, Err(_) => {
+            return "";
+        },
+    }
+}
+
+@cfg(os == "windows") {
+    fn whichProgram(): string => "where";
+}
+@cfg(os != "windows") {
+    fn whichProgram(): string => "which";
+}
+
+fn locateTool(name: &string, provider: &string): Result<ToolLocation | null, SigningError> {
+    if name.length == 0 {
+        return Ok(null);
+    }
+    if name.includes("/") || name.includes("\\") {
+        match kind(name) {
+            Ok(found) => {
+                match found {
+                    FileKind.File => {
+                        return Ok(new ToolLocation {
+                            path: name, name: baseName(name),
+                        });
+                    }, _ => {
+                        return Ok(null);
+                    },
+                }
+            }, Err(message) => {
+                return Err(error(SigningErrorKind.IoFailed, provider, "configured tool cannot be inspected: " + message));
+            },
+        }
+    }
+    match outputLimited(whichProgram(), [name], "", 10000, 65536) {
+        Ok(result) => {
+            if result.status != 0 {
+                return Ok(null);
+            }
+            const lines = split(trim(result.stdout), "\n");
+            if lines.length == 0 || lines[0].length == 0 {
+                return Ok(null);
+            }
+            const resolved = trim(lines[0]);
+            match kind(&resolved) {
+                Ok(found) => {
+                    match found {
+                        FileKind.File => {
+                            return Ok(new ToolLocation {
+                                path: resolved, name: baseName(&resolved),
+                            });
+                        }, _ => {
+                            return Ok(null);
+                        },
+                    }
+                }, Err(_) => {
+                    return Ok(null);
+                },
+            }
+        }, Err(_) => {
+            return Ok(null);
+        },
+    }
+}
+
+fn providerCandidates(providerName: &string): Result<string[], SigningError> {
+    if providerName == providerDeveloperId {
+        return Ok(["codesign"]);
+    }
+    if providerName == providerAuthenticode {
+        return Ok(["osslsigncode", "signtool"]);
+    }
+    if providerName == providerOpenPgp {
+        return Ok(["gpg"]);
+    }
+    return Err(error(SigningErrorKind.Unsupported, providerName, "unknown signing provider"));
+}
+
+fn locateProviderTool(providerName: &string, override: &(string | null)): Result<ToolLocation | null, SigningError> {
+    match override {
+        configured: string => {
+            return locateTool(&configured, providerName);
+        }, null => {},
+    }
+    const candidates = providerCandidates(providerName)?;
+    let index = 0;
+    while index < candidates.length {
+        match locateTool(&candidates[index], providerName)? {
+            found: ToolLocation => {
+                return Ok(found);
+            }, null => {},
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+/// Probes one external provider without signing. Absence is reported, not
+/// converted into a fake success; signing itself fails closed later.
+export fn probeProvider(providerName: &string, tool: &(string | null)): Result<ProviderProbe, SigningError> {
+    const candidates = providerCandidates(providerName)?;
+    const located = locateProviderTool(providerName, tool)?;
+    match located {
+        found: ToolLocation => {
+            return Ok(new ProviderProbe {
+                provider: providerName, available: true, tool: found.name,
+                detail: found.name + " is available",
+            });
+        }, null => {
+            let expected = "";
+            let index = 0;
+            while index < candidates.length {
+                if index > 0 {
+                    expected += " or ";
+                }
+                expected += candidates[index];
+                index += 1;
+            }
+            return Ok(new ProviderProbe {
+                provider: providerName, available: false, tool: null,
+                detail: expected + " was not found; external signing fails closed",
+            });
+        },
+    }
+}
+
+fn digestFile(path: &string, provider: &string, what: &string): Result<string, SigningError> {
+    const resolved = requireFile(path, provider, what, SigningErrorKind.KeyUnavailable)?;
+    const bytes = readBytesFile(&resolved, 4194304, provider, what, SigningErrorKind.KeyUnavailable)?;
+    return Ok(hex(sha256(&bytes)));
+}
+
+fn signDeveloperId(location: &ToolLocation, artifact: &string, identity: &string, provider: &string): Result<SignOutcome, SigningError> {
+    if identity.length == 0 || identity == "-" {
+        return Err(error(SigningErrorKind.KeyUnavailable, provider, "Developer ID signing requires a non-ad-hoc signing identity"));
+    }
+    // Do not let codesign discover a different identity than the one recorded.
+    // `security find-identity` is the local identity store on macOS.
+    const security = "/usr/bin/security";
+    match kind(security) {
+        Ok(found) => {
+            match found {
+                FileKind.File => {}, _ => {
+                    return Err(error(SigningErrorKind.KeyUnavailable, provider, "cannot confirm a Developer ID identity without the system identity store"));
+                },
+            }
+        }, Err(_) => {
+            return Err(error(SigningErrorKind.KeyUnavailable, provider, "cannot confirm a Developer ID identity without the system identity store"));
+        },
+    }
+    const identities = runCommand(security, ["find-identity", "-v", "-p", "codesigning"], provider, "identity probe")?;
+    if identities.status != 0 || !identities.stdout.includes(identity) {
+        return Err(error(SigningErrorKind.KeyUnavailable, provider, "the requested Developer ID identity is not available in the local keychain"));
+    }
+    requireCommand(location.path, ["--force", "--sign", identity, "--timestamp=none", artifact], provider, "codesign signing")?;
+    requireCommand(location.path, ["--verify", "--strict", artifact], provider, "codesign verification")?;
+    const identityBytes = textBytes(identity);
+    return Ok(new SignOutcome {
+        provider: provider, algorithm: "codesign-developer-id",
+        keyId: hex(sha256(&identityBytes)),
+        signature: [], signatureBytes: 0, signaturePath: null, signatureSha256: "",
+        timestamp: null, verified: true,
+    });
+}
+
+fn textBytes(value: &string): u8[] {
+    match utf8(value) {
+        Ok(bytes) => {
+            return bytes;
+        }, Err(_) => {
+            return [];
+        },
+    }
+}
+
+@cfg(os == "windows") {
+    fn replaceFile(source: &string, destination: &string, provider: &string): Result<null, SigningError> {
+        const result = runCommand("cmd", ["/c", "move", "/Y", source, destination], provider, "signed output move")?;
+        return requireSuccess(&result, provider, "signed output move");
+    }
+} else {
+    fn replaceFile(source: &string, destination: &string, provider: &string): Result<null, SigningError> {
+        const result = runCommand("/bin/mv", ["-f", source, destination], provider, "signed output move")?;
+        return requireSuccess(&result, provider, "signed output move");
+    }
+}
+
+fn signAuthenticode(location: &ToolLocation, artifact: &string, certificate: &string, privateKey: &string, provider: &string): Result<SignOutcome, SigningError> {
+    const certificateFile = requireFile(certificate, provider, "Authenticode certificate", SigningErrorKind.KeyUnavailable)?;
+    const keyFile = requireFile(privateKey, provider, "Authenticode private key", SigningErrorKind.KeyUnavailable)?;
+    if baseName(&location.path) == "signtool" {
+        // signtool selects a certificate from a PKCS#12 store and may prompt
+        // for a password; this adapter has no password or store input and does
+        // not guess a command line. Fail closed instead of publishing an
+        // unsigned executable.
+        return Err(error(SigningErrorKind.Unsupported, provider,
+            "signtool signing requires a PKCS#12 store and password, which this adapter does not accept; use an osslsigncode-compatible tool"));
+    }
+    const temporary = artifact + ".authenticode";
+    if kind(&temporary) != null {
+        return Err(error(SigningErrorKind.ArtifactInvalid, provider, "temporary Authenticode output already exists"));
+    }
+    match runCommand(location.path, ["sign", "-certs", certificateFile, "-key", keyFile, "-h", "sha256", "-in", artifact, "-out", temporary], provider, "Authenticode signing") {
+        Ok(result) => {
+            if result.status != 0 {
+                removeIfPresent(&temporary);
+                return Err(providerFailure(&result, provider, "Authenticode signing"));
+            }
+        }, Err(problem) => {
+            removeIfPresent(&temporary);
+            return Err(problem);
+        },
+    }
+    match runCommand(location.path, ["verify", "-in", temporary], provider, "Authenticode verification") {
+        Ok(result) => {
+            if result.status != 0 {
+                removeIfPresent(&temporary);
+                return Err(providerFailure(&result, provider, "Authenticode verification"));
+            }
+        }, Err(problem) => {
+            removeIfPresent(&temporary);
+            return Err(problem);
+        },
+    }
+    match replaceFile(&temporary, artifact, provider) {
+        Ok(_) => {}, Err(problem) => {
+            removeIfPresent(&temporary);
+            return Err(problem);
+        },
+    }
+    return Ok(new SignOutcome {
+        provider: provider, algorithm: "authenticode-sha256",
+        keyId: digestFile(&certificateFile, provider, "Authenticode certificate")?,
+        signature: [], signatureBytes: 0, signaturePath: null, signatureSha256: "",
+        timestamp: null, verified: true,
+    });
+}
+
+fn openPgpFingerprint(tool: &string, keySelector: &string, provider: &string): Result<string, SigningError> {
+    const listed = runCommand(tool, ["--batch", "--with-colons", "--list-secret-keys", keySelector], provider, "OpenPGP secret key probe")?;
+    if listed.status != 0 {
+        return Err(error(SigningErrorKind.KeyUnavailable, provider, "the requested OpenPGP secret key is not available"));
+    }
+    const lines = split(listed.stdout, "\n");
+    let index = 0;
+    while index < lines.length {
+        if startsWith(lines[index], "fpr:") {
+            const fields = split(lines[index], ":");
+            if fields.length > 9 {
+                const fingerprint = toLowerCase(fields[9]);
+                if fingerprint.length >= 32 && validHexText(&fingerprint) {
+                    return Ok(fingerprint);
+                }
+            }
+        }
+        index += 1;
+    }
+    return Err(error(SigningErrorKind.KeyUnavailable, provider, "the requested OpenPGP key has no readable fingerprint"));
+}
+
+fn validHexText(value: &string): bool {
+    let index = 0;
+    while index < value.length {
+        const unit = unitAt(value, index);
+        const digit = (unit >= 48 && unit <= 57) || (unit >= 97 && unit <= 102);
+        if !digit {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+fn signOpenPgp(location: &ToolLocation, artifact: &string, keySelector: &string, output: &string, provider: &string): Result<SignOutcome, SigningError> {
+    if keySelector.length == 0 {
+        return Err(error(SigningErrorKind.KeyUnavailable, provider, "OpenPGP signing requires a key selector"));
+    }
+    const openPgp = requireFile(&location.path, provider, "OpenPGP tool", SigningErrorKind.ProviderUnavailable)?;
+    const signaturePath = freshFile(output, provider, "OpenPGP signature output")?;
+    // Probe the secret key with the same executable that will sign.
+    let fingerprint = "";
+    match openPgpFingerprint(&openPgp, keySelector, provider) {
+        Ok(value) => {
+            fingerprint = value;
+        }, Err(problem) => {
+            return Err(problem);
+        },
+    }
+    match runCommand(&openPgp, ["--batch", "--yes", "--armor", "--detach-sign", "--local-user", keySelector, "-o", signaturePath, artifact], provider, "OpenPGP signing") {
+        Ok(result) => {
+            if result.status != 0 {
+                removeIfPresent(&signaturePath);
+                return Err(providerFailure(&result, provider, "OpenPGP signing"));
+            }
+        }, Err(problem) => {
+            removeIfPresent(&signaturePath);
+            return Err(problem);
+        },
+    }
+    match runCommand(&openPgp, ["--batch", "--verify", signaturePath, artifact], provider, "OpenPGP verification") {
+        Ok(result) => {
+            if result.status != 0 {
+                removeIfPresent(&signaturePath);
+                return Err(providerFailure(&result, provider, "OpenPGP verification"));
+            }
+        }, Err(problem) => {
+            removeIfPresent(&signaturePath);
+            return Err(problem);
+        },
+    }
+    const signature = readBytesFile(&signaturePath, maximumSignatureFileBytes, provider, "OpenPGP signature", SigningErrorKind.SignatureInvalid)?;
+    if signature.length == 0 {
+        removeIfPresent(&signaturePath);
+        return Err(error(SigningErrorKind.SignatureInvalid, provider, "OpenPGP signature is empty"));
+    }
+    match makeReadable(&signaturePath) {
+        Ok(_) => {}, Err(problem) => {
+            removeIfPresent(&signaturePath);
+            return Err(problem);
+        },
+    }
+    const signatureSize = signature.length;
+    const signatureHash = hex(sha256(&signature));
+    return Ok(new SignOutcome {
+        provider: provider, algorithm: "openpgp-detached", keyId: fingerprint,
+        signature: signature, signatureBytes: signatureSize,
+        signaturePath: signaturePath, signatureSha256: signatureHash,
+        timestamp: null, verified: true,
+    });
+}
+
+/// Runs a real external signing adapter. Missing tools, identities,
+/// certificates or keys fail with typed errors before any signature is
+/// created. External commands are never simulated.
+export fn signExternal(request: ExternalSignRequest): Result<SignOutcome, SigningError> {
+    const providerName = identifier(request.provider, "signing provider", SigningErrorKind.Unsupported, request.provider)?;
+    // Reject an unknown provider before probing a caller-supplied tool path.
+    providerCandidates(&providerName)?;
+    const artifact = requireFile(request.artifact, providerName, "artifact", SigningErrorKind.ArtifactInvalid)?;
+    const located = locateProviderTool(&providerName, &request.tool)?;
+    const location = match located {
+        found: ToolLocation => {
+            found
+        }, null => {
+            return Err(error(SigningErrorKind.ProviderUnavailable, providerName, providerName + " signing tool was not found; no signature was created"));
+        },
+    };
+    if providerName == providerDeveloperId {
+        const identity = match request.identity {
+            present: string => {
+                present
+            }, null => {
+                return Err(error(SigningErrorKind.KeyUnavailable, providerName, "Developer ID signing requires an identity"));
+            },
+        };
+        return signDeveloperId(&location, &artifact, &identity, providerName);
+    }
+    if providerName == providerAuthenticode {
+        const certificate = match request.certificate {
+            present: string => {
+                present
+            }, null => {
+                return Err(error(SigningErrorKind.KeyUnavailable, providerName, "Authenticode signing requires a certificate"));
+            },
+        };
+        const privateKey = match request.privateKey {
+            present: string => {
+                present
+            }, null => {
+                return Err(error(SigningErrorKind.KeyUnavailable, providerName, "Authenticode signing requires a private key"));
+            },
+        };
+        return signAuthenticode(&location, &artifact, &certificate, &privateKey, providerName);
+    }
+    if providerName == providerOpenPgp {
+        const keySelector = match request.keyId {
+            present: string => {
+                present
+            }, null => {
+                return Err(error(SigningErrorKind.KeyUnavailable, providerName, "OpenPGP signing requires a key selector"));
+            },
+        };
+        const output = match request.output {
+            present: string => {
+                present
+            }, null => {
+                return Err(error(SigningErrorKind.KeyUnavailable, providerName, "OpenPGP signing requires a detached signature output path"));
+            },
+        };
+        return signOpenPgp(&location, &artifact, &keySelector, &output, providerName);
+    }
+    return Err(error(SigningErrorKind.Unsupported, providerName, "unknown signing provider"));
+}
+
+/// Dispatches one signing operation to the local or external adapter. The
+/// returned outcome always identifies the provider, algorithm, key id, detached
+/// signature (when one exists), timestamp claim and verification status.
+export fn sign(request: SignRequest): Result<SignOutcome, SigningError> {
+    const providerName = identifier(request.provider, "signing provider", SigningErrorKind.Unsupported, request.provider)?;
+    if providerName == providerLocal {
+        const seed = match request.seedFile {
+            present: string => {
+                present
+            }, null => {
+                return Err(error(SigningErrorKind.KeyUnavailable, providerName, "local signing requires a seed file"));
+            },
+        };
+        return signManifest(new LocalSignRequest {
+            artifacts: request.artifact, seedFile: seed, output: request.output,
+            name: request.name, version: request.version, target: request.target,
+        });
+    }
+    let externalOutput: string | null = null;
+    if request.output.length > 0 {
+        externalOutput = request.output;
+    }
+    return signExternal(new ExternalSignRequest {
+        provider: providerName, artifact: request.artifact,
+        tool: request.tool, output: externalOutput, identity: request.identity,
+        certificate: request.certificate, privateKey: request.privateKey,
+        keyId: request.keyId,
+    });
+}
+
+fn usage(): string => "usage: release_sign keygen <directory>\n" +
+    "       release_sign local <artifact-directory> --seed <key-file> --output <fresh-directory> --name <name> --version <version> --target <target>\n" +
+    "       release_sign verify <signature-manifest.json> --public-key <file> --artifacts <directory>\n" +
+    "       release_sign sign-file <payload> --seed <key-file> --output <new-file>\n" +
+    "       release_sign verify-file <payload> --signature <file> --public-key <file>\n" +
+    "       release_sign probe <provider> [--tool <path>]\n" +
+    "       release_sign external <artifact> --provider <provider> [--tool <path>] [--output <file>] [--identity <value>] [--certificate <file>] [--private-key <file>] [--key-id <value>]";
+
+struct ParsedArgs {
+    positionals: string[];
+    names: string[];
+    values: string[];
+}
+
+fn parseOptions(values: &string[], allowed: &string[]): Result<ParsedArgs, string> {
+    let parsed = new ParsedArgs {
+        positionals: [], names: [], values: [],
+    };
+    let index = 0;
+    while index < values.length {
+        const value = values[index];
+        if startsWith(&value, "--") {
+            let accepted = false;
+            let candidate = 0;
+            while candidate < allowed.length {
+                if allowed[candidate] == value {
+                    accepted = true;
+                }
+                candidate += 1;
+            }
+            if !accepted {
+                return Err("unknown option: " + value);
+            }
+            if index + 1 >= values.length {
+                return Err(value + " requires a value");
+            }
+            parsed.names.push(value);
+            parsed.values.push(values[index + 1]);
+            index += 2;
+        } else {
+            parsed.positionals.push(value);
+            index += 1;
+        }
+    }
+    return Ok(parsed);
+}
+
+fn option(parsed: &ParsedArgs, name: &string): string | null {
+    let found: string | null = null;
+    let index = 0;
+    while index < parsed.names.length {
+        if parsed.names[index] == name {
+            found = parsed.values[index];
+        }
+        index += 1;
+    }
+    return found;
+}
+
+fn requiredOption(parsed: &ParsedArgs, name: &string, command: &string): Result<string, string> {
+    match option(parsed, name) {
+        present: string => {
+            return Ok(present);
+        }, null => {
+            return Err(command + " requires " + name);
+        },
+    }
+}
+
+fn signOutcomeJson(outcome: &SignOutcome): Json {
+    let fields: JsonEntry[] = [
+        entry("provider", Json.String(outcome.provider)),
+        entry("algorithm", Json.String(outcome.algorithm)),
+        entry("keyId", Json.String(outcome.keyId)),
+        entry("signatureBytes", Json.Number(toString(outcome.signatureBytes))),
+        entry("signatureSha256", Json.String(outcome.signatureSha256)),
+        entry("verified", Json.Boolean(outcome.verified)),
+    ];
+    match outcome.signaturePath {
+        present: string => {
+            fields.push(entry("signaturePath", Json.String(present)));
+        }, null => {
+            fields.push(entry("signaturePath", Json.Null()));
+        },
+    }
+    fields.push(entry("timestamp", textField(&outcome.timestamp)));
+    return Json.Object(fields);
+}
+
+fn verifyOutcomeJson(outcome: &VerifyOutcome): Json => Json.Object([
+    entry("verified", Json.Boolean(outcome.verified)),
+    entry("provider", Json.String(outcome.provider)),
+    entry("algorithm", Json.String(outcome.algorithm)),
+    entry("keyId", Json.String(outcome.keyId)),
+    entry("manifestSha256", Json.String(outcome.manifestSha256)),
+    entry("artifactCount", Json.Number(toString(outcome.artifactCount))),
+    entry("totalBytes", Json.Number(toString(outcome.totalBytes))),
+    entry("timestamp", textField(&outcome.timestamp)),
+]);
+
+fn probeJson(probe: &ProviderProbe): Json {
+    let toolValue = Json.Null();
+    match probe.tool {
+        present: string => {
+            toolValue = Json.String(present);
+        }, null => {},
+    }
+    return Json.Object([
+        entry("provider", Json.String(probe.provider)),
+        entry("available", Json.Boolean(probe.available)),
+        entry("tool", toolValue),
+        entry("detail", Json.String(probe.detail)),
+    ]);
+}
+
+fn printDocument(document: Json): int {
+    match stringify(document) {
+        Ok(text) => {
+            print(text);
+            return 0;
+        }, Err(message) => {
+            eprint("release_sign: result cannot be serialized: " + message);
+            return 1;
+        },
+    }
+}
+
+fn report(problem: &SigningError) {
+    eprint("release_sign: " + kindLabel(problem.kind) + " (" + problem.provider + "): " + problem.message);
+}
+
+fn commandKeygen(rest: &string[]): int {
+    if rest.length != 1 {
+        eprint("usage: release_sign keygen <directory>");
+        return 2;
+    }
+    let directory = "";
+    match requireDirectory(rest[0], providerLocal, "key directory") {
+        Ok(value) => {
+            directory = value;
+        }, Err(problem) => {
+            report(&problem);
+            return 1;
+        },
+    }
+    match generateTestKey(&directory) {
+        Ok(key) => {
+            return printDocument(Json.Object([
+                entry("provider", Json.String(providerLocal)),
+                entry("algorithm", Json.String("ed25519")),
+                entry("keyId", Json.String(key.keyId)),
+                entry("publicKey", Json.String(hex(&key.publicKey))),
+                entry("seedFile", Json.String(seedFileName)),
+                entry("publicKeyFile", Json.String(publicKeyFileName)),
+            ]));
+        }, Err(problem) => {
+            report(&problem);
+            return 1;
+        },
+    }
+}
+
+fn commandLocal(rest: &string[]): int {
+    let parsed = match parseOptions(rest, ["--seed", "--output", "--name", "--version", "--target"]) {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    if parsed.positionals.length != 1 {
+        eprint("usage: release_sign local <artifact-directory> --seed <key-file> --output <fresh-directory> --name <name> --version <version> --target <target>");
+        return 2;
+    }
+    const seed = match requiredOption(&parsed, "--seed", "release_sign local") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    const output = match requiredOption(&parsed, "--output", "release_sign local") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    const name = match requiredOption(&parsed, "--name", "release_sign local") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    const version = match requiredOption(&parsed, "--version", "release_sign local") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    const target = match requiredOption(&parsed, "--target", "release_sign local") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    const request = new LocalSignRequest {
+        artifacts: parsed.positionals[0], seedFile: seed, output: output,
+        name: name, version: version, target: target,
+    };
+    match signManifest(request) {
+        Ok(outcome) => {
+            return printDocument(signOutcomeJson(&outcome));
+        }, Err(problem) => {
+            report(&problem);
+            return 1;
+        },
+    }
+}
+
+fn commandVerify(rest: &string[]): int {
+    let parsed = match parseOptions(rest, ["--public-key", "--artifacts"]) {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    if parsed.positionals.length != 1 {
+        eprint("usage: release_sign verify <signature-manifest.json> --public-key <file> --artifacts <directory>");
+        return 2;
+    }
+    const publicKey = match requiredOption(&parsed, "--public-key", "release_sign verify") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    const artifacts = match requiredOption(&parsed, "--artifacts", "release_sign verify") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    match verifyManifest(&parsed.positionals[0], &publicKey, &artifacts) {
+        Ok(outcome) => {
+            return printDocument(verifyOutcomeJson(&outcome));
+        }, Err(problem) => {
+            report(&problem);
+            return 1;
+        },
+    }
+}
+
+fn commandSignFile(rest: &string[]): int {
+    let parsed = match parseOptions(rest, ["--seed", "--output"]) {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    if parsed.positionals.length != 1 {
+        eprint("usage: release_sign sign-file <payload> --seed <key-file> --output <new-file>");
+        return 2;
+    }
+    const seed = match requiredOption(&parsed, "--seed", "release_sign sign-file") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    const output = match requiredOption(&parsed, "--output", "release_sign sign-file") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    const request = new DetachedSignRequest {
+        payload: parsed.positionals[0], seedFile: seed, output: output,
+    };
+    match signPayload(request) {
+        Ok(outcome) => {
+            return printDocument(signOutcomeJson(&outcome));
+        }, Err(problem) => {
+            report(&problem);
+            return 1;
+        },
+    }
+}
+
+fn commandVerifyFile(rest: &string[]): int {
+    let parsed = match parseOptions(rest, ["--signature", "--public-key"]) {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    if parsed.positionals.length != 1 {
+        eprint("usage: release_sign verify-file <payload> --signature <file> --public-key <file>");
+        return 2;
+    }
+    const signature = match requiredOption(&parsed, "--signature", "release_sign verify-file") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    const publicKey = match requiredOption(&parsed, "--public-key", "release_sign verify-file") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    match verifyPayload(&parsed.positionals[0], &signature, &publicKey) {
+        Ok(outcome) => {
+            return printDocument(verifyOutcomeJson(&outcome));
+        }, Err(problem) => {
+            report(&problem);
+            return 1;
+        },
+    }
+}
+
+fn commandProbe(rest: &string[]): int {
+    let parsed = match parseOptions(rest, ["--tool"]) {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    if parsed.positionals.length != 1 {
+        eprint("usage: release_sign probe <provider> [--tool <path>]");
+        return 2;
+    }
+    const tool = option(&parsed, "--tool");
+    match probeProvider(&parsed.positionals[0], &tool) {
+        Ok(probe) => {
+            const status = printDocument(probeJson(&probe));
+            if status != 0 {
+                return status;
+            }
+            if probe.available {
+                return 0;
+            }
+            return 1;
+        }, Err(problem) => {
+            report(&problem);
+            return 1;
+        },
+    }
+}
+
+fn commandExternal(rest: &string[]): int {
+    let parsed = match parseOptions(rest, ["--provider", "--tool", "--output", "--identity", "--certificate", "--private-key", "--key-id"]) {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    if parsed.positionals.length != 1 {
+        eprint("usage: release_sign external <artifact> --provider <provider> [--tool <path>] [--output <file>] [--identity <value>] [--certificate <file>] [--private-key <file>] [--key-id <value>]");
+        return 2;
+    }
+    const providerName = match requiredOption(&parsed, "--provider", "release_sign external") {
+        Ok(value) => value, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    };
+    const request = new ExternalSignRequest {
+        provider: providerName,
+        artifact: parsed.positionals[0],
+        tool: option(&parsed, "--tool"),
+        output: option(&parsed, "--output"),
+        identity: option(&parsed, "--identity"),
+        certificate: option(&parsed, "--certificate"),
+        privateKey: option(&parsed, "--private-key"),
+        keyId: option(&parsed, "--key-id"),
+    };
+    match signExternal(request) {
+        Ok(outcome) => {
+            return printDocument(signOutcomeJson(&outcome));
+        }, Err(problem) => {
+            report(&problem);
+            return 1;
+        },
+    }
+}
+
+fn main(): int {
+    let values: string[] = [];
+    match args() {
+        Ok(value) => {
+            values = value;
+        }, Err(message) => {
+            eprint(message);
+            return 2;
+        },
+    }
+    if values.length == 0 {
+        eprint(usage());
+        return 2;
+    }
+    const command = values[0];
+    let rest: string[] = [];
+    let index = 1;
+    while index < values.length {
+        rest.push(values[index]);
+        index += 1;
+    }
+    if command == "keygen" {
+        return commandKeygen(&rest);
+    }
+    if command == "local" {
+        return commandLocal(&rest);
+    }
+    if command == "verify" {
+        return commandVerify(&rest);
+    }
+    if command == "sign-file" {
+        return commandSignFile(&rest);
+    }
+    if command == "verify-file" {
+        return commandVerifyFile(&rest);
+    }
+    if command == "probe" {
+        return commandProbe(&rest);
+    }
+    if command == "external" {
+        return commandExternal(&rest);
+    }
+    eprint(usage());
+    return 2;
+}

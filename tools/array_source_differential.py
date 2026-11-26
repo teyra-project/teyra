@@ -12,7 +12,7 @@ compiler = str(Path(args.compiler).resolve())
 arrays = [[], [1], [1, 2, 3], [3, 3, -1, 3], [0, -4, 5, 6, -7],
           list(range(12)), [7, -2, 0, -2, 7, 4, 3]]
 array_literal = '[' + ','.join('[' + ','.join(map(str, row)) + ']' for row in arrays) + ']'
-veyra = '''import {print} from "std/io";
+teyra = '''import {print} from "std/io";
 fn emit(values:&int[]){print(values.length);let i=0;while i<values.length{print(values[i]);i+=1;}}
 fn main(){
 const arrays:int[][]=''' + array_literal + ''';
@@ -49,11 +49,11 @@ console.log(a.findLastIndex((value,index,source)=>source[index]<0&&index>0));
 emit(a.flatMap((value,index,source)=>[value,index,source.length]));
 }
 '''
-with tempfile.TemporaryDirectory(prefix='veyra-array-source-') as directory:
+with tempfile.TemporaryDirectory(prefix='teyra-array-source-') as directory:
     root = Path(directory)
-    (root/'main.ve').write_text(veyra)
+    (root/'main.te').write_text(teyra)
     expected = subprocess.run(['node', '-e', node], cwd=root, check=True, capture_output=True, timeout=120).stdout.replace(b'\r\n',b'\n')
-    result = subprocess.run([compiler, 'run', 'main.ve', '--release'], cwd=root, capture_output=True, timeout=240)
+    result = subprocess.run([compiler, 'run', 'main.te', '--release'], cwd=root, capture_output=True, timeout=240)
     if result.returncode:
         raise RuntimeError(result.stderr.decode(errors='replace'))
     actual = result.stdout.replace(b'\r\n',b'\n')
@@ -61,4 +61,4 @@ with tempfile.TemporaryDirectory(prefix='veyra-array-source-') as directory:
         a,b=actual.splitlines(),expected.splitlines()
         index=next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),min(len(a),len(b)))
         raise RuntimeError(f'difference at line {index+1}: {a[index:index+3]} vs {b[index:index+3]}')
-    print(f'VEYRA_ARRAY_SOURCE_NODE_DIFFERENTIAL_OK {len(actual.splitlines())} output lines')
+    print(f'TEYRA_ARRAY_SOURCE_NODE_DIFFERENTIAL_OK {len(actual.splitlines())} output lines')

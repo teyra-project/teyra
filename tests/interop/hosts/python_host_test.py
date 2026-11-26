@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "interop" / "hosts"))
-from veyra_host import InteropError, open_host  # noqa: E402
+from teyra_host import InteropError, open_host  # noqa: E402
 
 library = sys.argv[1]
 reload_library = sys.argv[2]
@@ -10,12 +10,12 @@ reload_library = sys.argv[2]
 host = open_host(library)
 assert host.abi == {"major": 1, "minor": 0, "features": 7}
 
-original = host.put("Veyra")
+original = host.put("Teyra")
 alias = host.retain(original)
-assert host.read(original) == "Veyra"
+assert host.read(original) == "Teyra"
 assert host.release(original) is True
 assert host.release(original) is False
-assert host.read(alias) == "Veyra"
+assert host.read(alias) == "Teyra"
 assert host.release(alias) is True
 
 bytes_ticket = host.put(b"\x00\xff\x07")

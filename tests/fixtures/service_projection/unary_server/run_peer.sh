@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 unset HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy
-server=${1:?compiled Veyra server}
+server=${1:?compiled Teyra server}
 mtls=${2:?stock grpc-go mTLS client}
 tls=${3:?stock grpc-go TLS client}
 pki=${4:?synthetic PKI directory}
@@ -16,7 +16,7 @@ cleanup(){
 }
 trap cleanup EXIT
 trap 'exit 143' TERM HUP INT
-export VEYRA_TEST_PEER="$server"
+export TEYRA_TEST_PEER="$server"
 
 run_case(){
     local mode=$1 code=$2 label=$3 provider_count=$4

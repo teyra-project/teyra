@@ -1,4 +1,4 @@
-/* Run a real Veyra JSX TextInput while isolating clipboard and modifier state. */
+/* Run a real Teyra JSX TextInput while isolating clipboard and modifier state. */
 #define main clipboard_adapter_only_main
 #include "windows_clipboard_probe.c"
 #undef main
@@ -99,16 +99,16 @@ fail:
     return 1;
 }
 int main(void) {
-    HMODULE ui = LoadLibraryW(L"veyra_ui_native.dll");
+    HMODULE ui = LoadLibraryW(L"teyra_ui_native.dll");
     if (!ui) { fprintf(stderr, "UI load failed %lu\n", (unsigned long)GetLastError()); return 1; }
     if (!isolate_clipboard(ui) || !isolate_modifiers(ui)) {
-        fprintf(stderr, "isolation failed; Veyra UI was not started\n"); FreeLibrary(ui); return 2;
+        fprintf(stderr, "isolation failed; Teyra UI was not started\n"); FreeLibrary(ui); return 2;
     }
     HMODULE app = LoadLibraryW(L"app.dll");
-    if (!app) { fprintf(stderr, "Veyra app load failed %lu\n", (unsigned long)GetLastError()); FreeLibrary(ui); return 3; }
+    if (!app) { fprintf(stderr, "Teyra app load failed %lu\n", (unsigned long)GetLastError()); FreeLibrary(ui); return 3; }
     int32_t (*run)(void) = NULL; void (*shutdown)(void) = NULL;
     LOAD_PROC(run, app, "clipboard_probe");
-    LOAD_PROC(shutdown, app, "veyra_shutdown");
+    LOAD_PROC(shutdown, app, "teyra_shutdown");
     if (!run || !shutdown) return 4;
     volatile LONG failed = 0;
     HANDLE thread = CreateThread(NULL, 0, drive_jsx, (void *)&failed, 0, NULL);
@@ -125,6 +125,6 @@ int main(void) {
                 result, (long)failed, (long)fake_publishes, (long)fake_reads);
         return 7;
     }
-    puts("VEYRA_WINDOWS_JSX_CLIPBOARD_ISOLATED_OK");
+    puts("TEYRA_WINDOWS_JSX_CLIPBOARD_ISOLATED_OK");
     return 0;
 }

@@ -10,30 +10,30 @@ let status;
 let lifecycle = Promise.resolve();
 const labels = {host: 'Host', macos: 'macOS', windows: 'Windows', linux: 'Linux', ios: 'iOS', android: 'Android'};
 function options() {
-  const configuration = vscode.workspace.getConfiguration('veyra');
+  const configuration = vscode.workspace.getConfiguration('teyra');
   return {projectRoot: configuration.get('projectRoot', ''), target: configuration.get('target', 'host'), diagnostics: configuration.get('diagnostics', true), debounceMs: configuration.get('debounceMs', 350)};
 }
 function configuredExecutable() {
-  const configuration = vscode.workspace.getConfiguration('veyra');
+  const configuration = vscode.workspace.getConfiguration('teyra');
   if (vscode.workspace.isTrusted) return configuration.get('serverPath', '');
   return configuration.inspect('serverPath')?.globalValue || '';
 }
 function updateStatus() {
   const target = options().target;
-  status.text = `Veyra · ${labels[target] || target}`;
-  status.tooltip = 'Select the target OS used for Veyra diagnostics and platform-specific imports';
-  if (vscode.window.activeTextEditor?.document.languageId === 'veyra') status.show();
+  status.text = `Teyra · ${labels[target] || target}`;
+  status.tooltip = 'Select the target OS used for Teyra diagnostics and platform-specific imports';
+  if (vscode.window.activeTextEditor?.document.languageId === 'teyra') status.show();
   else status.hide();
 }
 async function start(context) {
   if (client) { const previous = client; client = undefined; await previous.stop(); }
   const command = await resolveServer({extensionPath: context.extensionPath, configured: configuredExecutable()});
-  output.appendLine(`Starting native Veyra language server: ${command}`);
+  output.appendLine(`Starting native Teyra language server: ${command}`);
   const watchers = createWatchers(vscode.workspace, vscode.RelativePattern);
-  const next = new LanguageClient('veyra', 'Veyra', {command, transport: TransportKind.stdio}, {
-    documentSelector: [{scheme: 'file', language: 'veyra'}],
+  const next = new LanguageClient('teyra', 'Teyra', {command, transport: TransportKind.stdio}, {
+    documentSelector: [{scheme: 'file', language: 'teyra'}],
     initializationOptions: options(),
-    synchronize: {configurationSection: 'veyra', fileEvents: watchers},
+    synchronize: {configurationSection: 'teyra', fileEvents: watchers},
     outputChannel: output,
     markdown: {isTrusted: false, supportHtml: false}
   });
@@ -47,37 +47,37 @@ function enqueueStart(context) {
   lifecycle = lifecycle.catch(() => {}).then(() => start(context));
   return lifecycle.catch(error => {
     output.appendLine(String(error?.stack || error));
-    void vscode.window.showErrorMessage(`Veyra: ${error.message || error}`, 'Open Settings', 'Show Output').then(action => {
-      if (action === 'Open Settings') void vscode.commands.executeCommand('workbench.action.openSettings', 'veyra.serverPath');
+    void vscode.window.showErrorMessage(`Teyra: ${error.message || error}`, 'Open Settings', 'Show Output').then(action => {
+      if (action === 'Open Settings') void vscode.commands.executeCommand('workbench.action.openSettings', 'teyra.serverPath');
       if (action === 'Show Output') output.show();
     });
     throw error;
   });
 }
 async function activate(context) {
-  output = vscode.window.createOutputChannel('Veyra', {log: true});
+  output = vscode.window.createOutputChannel('Teyra', {log: true});
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 50);
-  status.command = 'veyra.selectTarget';
+  status.command = 'teyra.selectTarget';
   context.subscriptions.push(output, status, registerDebug(vscode),
-    vscode.commands.registerCommand('veyra.restartServer', () => enqueueStart(context)),
-    vscode.commands.registerCommand('veyra.showOutput', () => output.show()),
-    vscode.commands.registerCommand('veyra.selectTarget', async () => {
+    vscode.commands.registerCommand('teyra.restartServer', () => enqueueStart(context)),
+    vscode.commands.registerCommand('teyra.showOutput', () => output.show()),
+    vscode.commands.registerCommand('teyra.selectTarget', async () => {
       const current = options().target;
       const choices = Object.entries(labels).map(([value, label]) => ({label, description: value === current ? 'Current target' : undefined, value}));
-      const selected = await vscode.window.showQuickPick(choices, {title: 'Veyra target platform', placeHolder: 'Choose the OS for module resolution and diagnostics'});
-      if (selected) await vscode.workspace.getConfiguration('veyra').update('target', selected.value, vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
+      const selected = await vscode.window.showQuickPick(choices, {title: 'Teyra target platform', placeHolder: 'Choose the OS for module resolution and diagnostics'});
+      if (selected) await vscode.workspace.getConfiguration('teyra').update('target', selected.value, vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
     }),
-    ...['veyra-stdlib', 'veyra-sdk'].map(scheme => vscode.workspace.registerTextDocumentContentProvider(scheme, {
+    ...['teyra-stdlib', 'teyra-sdk'].map(scheme => vscode.workspace.registerTextDocumentContentProvider(scheme, {
       async provideTextDocumentContent(uri, token) {
-        if (!client) throw new Error('Veyra language server is not running.');
-        const contents = await client.sendRequest('veyra/virtualDocument', {uri: uri.toString()}, token);
+        if (!client) throw new Error('Teyra language server is not running.');
+        const contents = await client.sendRequest('teyra/virtualDocument', {uri: uri.toString()}, token);
         return contents;
       }
     })),
     vscode.window.onDidChangeActiveTextEditor(updateStatus),
     vscode.workspace.onDidChangeConfiguration(event => {
-      if (event.affectsConfiguration('veyra.target')) updateStatus();
-      if (event.affectsConfiguration('veyra.serverPath')) void enqueueStart(context).catch(() => {});
+      if (event.affectsConfiguration('teyra.target')) updateStatus();
+      if (event.affectsConfiguration('teyra.serverPath')) void enqueueStart(context).catch(() => {});
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(() => { void enqueueStart(context).catch(() => {}); })
   );

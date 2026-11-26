@@ -1,0 +1,160 @@
+@cfg(os == "macos" || os == "linux") {
+// PostgreSQL physical replication profile for three fenced nodes. Application
+// ACK waits for WAL flush AND replay on >=1 configured, distinct standby.
+// No automatic election, promotion, or external side effects occur here.
+import {PgConnection,PgResult,connect,query,begin,commit,rollback,close} from "std/db/postgresql";
+import {SqlParameter,SqlValue,DbError} from "std/db/core";
+import {DurableId,DurableRequest,DurableReceipt,DurablePhase,DurableMailbox,DurableEdit,DurableRecord} from "std/service/durable";
+import {fromUtf8,codeUnitAt} from "std/text";
+import {decodeHex} from "std/encoding";
+import {clone} from "std/memory";
+export enum ReplicationError { Invalid, Conflict, Missing, Full, Provider(DbError), Uncertain, InvalidProviderState }
+export enum ReplicationReceipt { Quorum(DurableReceipt), AwaitingWitness }
+export enum ReplicationWork { Ready(DurableRequest), Empty, AwaitingWitness }
+export enum ReplicationPrune { Quorum(int), AwaitingWitness }
+export struct ReplicatedJournal { private _db:PgConnection; private _first:string; private _second:string; private _capacity:int; }
+const _CREATE="CREATE TABLE IF NOT EXISTS public.teyra_service_quorum_v1(box integer NOT NULL,tenant text NOT NULL,caller text NOT NULL,token text NOT NULL,method text NOT NULL,version integer NOT NULL,payload bytea NOT NULL,deadline bigint NOT NULL,retain_until bigint NOT NULL,state integer NOT NULL CHECK(state BETWEEN 0 AND 3),reply bytea NOT NULL,PRIMARY KEY(box,tenant,caller,token))";
+const _KEY=" WHERE box=$1 AND tenant=$2 AND caller=$3 AND token=$4";
+fn _name(s:&string):bool=>s.length>0&&s.length<=256&&s.indexOf("\0",0)<0;
+fn _validId(id:&DurableId):bool=>_name(&id.tenant)&&_name(&id.caller)&&_name(&id.token);
+fn _params(box:DurableMailbox,id:&DurableId):SqlValue[]{let b:i64=0;if box==DurableMailbox.Inbox{b=1;}return [SqlValue.I64(b),SqlValue.Text(clone(id.tenant)),SqlValue.Text(clone(id.caller)),SqlValue.Text(clone(id.token))];}
+fn _query(db:&mut PgConnection,s:&string,values:&SqlValue[]):Result<PgResult,ReplicationError>{
+    let p:SqlParameter[]=[];for(let i=0;i<values.length;i+=1){p.push(new SqlParameter{position:i,name:null,value:clone(values[i])});}
+    match query(db,s,&p){Ok(v)=>{return Ok(v);},Err(e)=>{return Err(ReplicationError.Provider(e));}}
+}
+fn _cell(r:&PgResult,index:int):Result<string,ReplicationError>{
+    if r.rows.length!=1||index<0||index>=r.rows[0].cells.length||r.rows[0].cells[index].isNull{return Err(ReplicationError.InvalidProviderState);}
+    match fromUtf8(&r.rows[0].cells[index].bytes){Ok(v)=>{return Ok(v);},Err(_)=>{return Err(ReplicationError.InvalidProviderState);}}
+}
+fn _revision(text:&string):Result<i64,ReplicationError>{
+    if text.length<1||text.length>19{return Err(ReplicationError.InvalidProviderState);}
+    let n:i64=0;for(let i=0;i<text.length;i+=1){const c=match codeUnitAt(text,i){Ok(v)=>{v},Err(_)=>{return Err(ReplicationError.InvalidProviderState);}};
+        if c<48||c>57{return Err(ReplicationError.InvalidProviderState);}const d=i64(c-48);
+        if n>(9223372036854775807-d)/10{return Err(ReplicationError.InvalidProviderState);}n=n*10+d;
+    }if n<1{return Err(ReplicationError.InvalidProviderState);}return Ok(n);
+}
+export fn openReplicatedJournal(conninfo:&string,firstStandby:&string,secondStandby:&string,capacity:int):Result<ReplicatedJournal,ReplicationError>{
+    if !_name(firstStandby)||!_name(secondStandby)||firstStandby.length>63||secondStandby.length>63||firstStandby==secondStandby||capacity<1||capacity>65536{return Err(ReplicationError.Invalid);}
+    let db=match connect(conninfo){Ok(v)=>{v},Err(e)=>{return Err(ReplicationError.Provider(e));}};
+    match _setup(db){Err(e)=>{close(db);return Err(e);},Ok(_)=>{}}
+    return Ok(new ReplicatedJournal{_db:db,_first:clone(firstStandby),_second:clone(secondStandby),_capacity:capacity});
+}
+fn _setup(db:&mut PgConnection):Result<null,ReplicationError>{
+    const none:SqlValue[]=[];
+    const primary=_query(db,"SELECT 1 WHERE NOT pg_is_in_recovery() AND current_setting('fsync')='on' AND current_setting('full_page_writes')='on' AND current_setting('wal_level') IN ('replica','logical')",&none)?;
+    if primary.rows.length!=1{return Err(ReplicationError.InvalidProviderState);}
+    _query(db,"SET synchronous_commit='local'",&none)?;
+    _query(db,"SET lock_timeout='2s'",&none)?;_query(db,"SET statement_timeout='5s'",&none)?;_query(db,_CREATE,&none)?;
+    const logged=_query(db,"SELECT 1 FROM pg_class WHERE oid='public.teyra_service_quorum_v1'::regclass AND relpersistence='p' AND relkind='r'",&none)?;
+    if logged.rows.length!=1{return Err(ReplicationError.InvalidProviderState);}
+    _query(db,"CREATE TABLE IF NOT EXISTS public.teyra_service_quorum_records_v1(tenant text NOT NULL,key text NOT NULL,revision bigint NOT NULL CHECK(revision>0),value bytea NOT NULL,PRIMARY KEY(tenant,key))",&none)?;
+    const records=_query(db,"SELECT 1 FROM pg_class WHERE oid='public.teyra_service_quorum_records_v1'::regclass AND relpersistence='p' AND relkind='r'",&none)?;
+    if records.rows.length!=1{return Err(ReplicationError.InvalidProviderState);}return Ok(null);
+}
+export fn ReplicatedJournal.close(self:&Self){let db=clone(self._db);close(db);}
+fn _state(db:&mut PgConnection,values:&SqlValue[],now:i64):Result<DurableReceipt,ReplicationError>{
+    let v=clone<SqlValue[]>(values);v.push(SqlValue.I64(now));_query(db,"UPDATE public.teyra_service_quorum_v1 SET state=3"+_KEY+" AND state=0 AND deadline<=$5",&v)?;
+    const row=_query(db,"SELECT state,encode(reply,'hex') FROM public.teyra_service_quorum_v1"+_KEY,values)?;
+    if row.rows.length==0{return Err(ReplicationError.Missing);}const state=_cell(&row,0)?;const hex=_cell(&row,1)?;
+    const bytes=match decodeHex(&hex){Ok(b)=>{b},Err(_)=>{return Err(ReplicationError.InvalidProviderState);}};
+    let phase=DurablePhase.Pending;if state=="1"{phase=DurablePhase.Succeeded;}else if state=="2"{phase=DurablePhase.Rejected;}else if state=="3"{phase=DurablePhase.Expired;}else if state!="0"{return Err(ReplicationError.InvalidProviderState);}
+    return Ok(new DurableReceipt{phase:phase,reply:bytes});
+}
+fn _start(db:&mut PgConnection):Result<null,ReplicationError>{match begin(db){Ok(_)=>{return Ok(null);},Err(e)=>{return Err(ReplicationError.Provider(e));}}}
+fn _seal(j:&mut ReplicatedJournal,result:Result<DurableReceipt,ReplicationError>):Result<ReplicationReceipt,ReplicationError>{
+    const local=match result{Err(e)=>{const ignored=rollback(j._db);return Err(e);},Ok(v)=>{v}};
+    match commit(j._db){Err(_)=>{return Err(ReplicationError.Uncertain);},Ok(_)=>{}}
+    if !_witness(j)?{return Ok(ReplicationReceipt.AwaitingWitness);}return Ok(ReplicationReceipt.Quorum(local));
+}
+fn _witness(j:&mut ReplicatedJournal):Result<bool,ReplicationError>{
+    // Capture a fence AFTER local commit. It may include concurrent work,
+    // which can only delay ACK. Check two distinct configured standby identities.
+    const members=[SqlValue.Text(clone(j._first)),SqlValue.Text(clone(j._second))];
+    const proof=match _query(j._db,"WITH fence AS MATERIALIZED (SELECT pg_current_wal_flush_lsn() AS lsn) SELECT 1 FROM pg_stat_replication,fence WHERE application_name IN ($1,$2) AND state='streaming' AND flush_lsn>=fence.lsn AND replay_lsn>=fence.lsn LIMIT 1",&members){Ok(v)=>{v},Err(_)=>{return Err(ReplicationError.Uncertain);}};
+    return Ok(proof.rows.length==1);
+}
+fn _submit(j:&mut ReplicatedJournal,box:DurableMailbox,r:&DurableRequest,now:i64):Result<DurableReceipt,ReplicationError>{
+    const none:SqlValue[]=[];
+    _query(j._db,"LOCK TABLE public.teyra_service_quorum_v1 IN SHARE ROW EXCLUSIVE MODE",&none)?;
+    let a=_params(box,&r.id);const keys=clone(a);const have=_query(j._db,"SELECT 1 FROM public.teyra_service_quorum_v1"+_KEY,&keys)?;
+    a.push(SqlValue.Text(clone(r.method)));a.push(SqlValue.I64(i64(r.version)));a.push(SqlValue.Bytes(clone(r.payload)));a.push(SqlValue.I64(r.deadline));a.push(SqlValue.I64(r.retainUntil));
+    if have.rows.length==0{
+        if now>=r.retainUntil{return Err(ReplicationError.Invalid);}
+        const limits=[SqlValue.I64(i64(j._capacity))];const room=_query(j._db,"SELECT 1 WHERE (SELECT count(*) FROM public.teyra_service_quorum_v1)<$1::bigint",&limits)?;if room.rows.length==0{return Err(ReplicationError.Full);}
+        _query(j._db,"INSERT INTO public.teyra_service_quorum_v1 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,0,''::bytea)",&a)?;
+    }else{
+        const same=_query(j._db,"SELECT 1 FROM public.teyra_service_quorum_v1"+_KEY+" AND method=$5 AND version=$6 AND payload=$7 AND deadline=$8 AND retain_until=$9",&a)?;
+        if same.rows.length!=1{return Err(ReplicationError.Conflict);}
+    }
+    return _state(j._db,&keys,now);
+}
+export fn ReplicatedJournal.submit(self:&mut Self,box:DurableMailbox,r:&DurableRequest,now:i64):Result<ReplicationReceipt,ReplicationError>{
+    if !_validId(&r.id)||!_name(&r.method)||r.version<=0||r.payload.length>1048576||r.deadline<=0||r.retainUntil<=r.deadline||now<0{return Err(ReplicationError.Invalid);}
+    _start(self._db)?;let result=_submit(self,box,r,now);return _seal(self,result);
+}
+export fn ReplicatedJournal.status(self:&mut Self,box:DurableMailbox,id:&DurableId,now:i64):Result<ReplicationReceipt,ReplicationError>{
+    if !_validId(id)||now<0{return Err(ReplicationError.Invalid);}_start(self._db)?;const keys=_params(box,id);const result=_state(self._db,&keys,now);return _seal(self,result);
+}
+fn _record(db:&mut PgConnection,tenant:&string,key:&string):Result<DurableRecord,ReplicationError>{
+    const a=[SqlValue.Text(clone(tenant)),SqlValue.Text(clone(key))];
+    const row=_query(db,"SELECT revision,encode(value,'hex') FROM public.teyra_service_quorum_records_v1 WHERE tenant=$1 AND key=$2",&a)?;
+    if row.rows.length==0{return Ok(new DurableRecord{revision:0,value:[]});}
+    const revision=_revision(_cell(&row,0)?)?;
+    const value=match decodeHex(_cell(&row,1)?){Ok(v)=>{v},Err(_)=>{return Err(ReplicationError.InvalidProviderState);}};
+    return Ok(new DurableRecord{revision:revision,value:value});
+}
+// record() is a local read. Only a Quorum receipt is a replication ACK.
+export fn ReplicatedJournal.record(self:&mut Self,tenant:&string,key:&string):Result<DurableRecord,ReplicationError>{
+    if !_name(tenant)||!_name(key){return Err(ReplicationError.Invalid);}return _record(self._db,tenant,key);
+}
+fn _finish(j:&mut ReplicatedJournal,box:DurableMailbox,id:&DurableId,now:i64,rejected:bool,reply:&u8[],edits:&DurableEdit[],event:&(DurableRequest|null)):Result<DurableReceipt,ReplicationError>{
+    const none:SqlValue[]=[];_query(j._db,"LOCK TABLE public.teyra_service_quorum_v1 IN SHARE ROW EXCLUSIVE MODE",&none)?;
+    const keys=_params(box,id);const prior=_state(j._db,&keys,now)?;if prior.phase!=DurablePhase.Pending{return Ok(prior);}
+    for(let i=0;i<edits.length;i+=1){const e=&edits[i];const old=_record(j._db,&id.tenant,&e.key)?;
+        if old.revision!=e.expectedRevision{return Err(ReplicationError.Conflict);}
+        const a=[SqlValue.Text(clone(id.tenant)),SqlValue.Text(clone(e.key)),SqlValue.I64(old.revision+1),SqlValue.Bytes(clone(e.value))];
+        _query(j._db,"INSERT INTO public.teyra_service_quorum_records_v1 VALUES($1,$2,$3,$4) ON CONFLICT(tenant,key) DO UPDATE SET revision=excluded.revision,value=excluded.value",&a)?;
+    }
+    match &event{r:DurableRequest=>{_submit(j,DurableMailbox.Outbox,r,now)?;},null=>{}}
+    let a=clone(keys);let state:i64=1;if rejected{state=2;}a.push(SqlValue.I64(state));a.push(SqlValue.Bytes(clone(reply)));
+    _query(j._db,"UPDATE public.teyra_service_quorum_v1 SET state=$5,reply=$6"+_KEY+" AND state=0",&a)?;return _state(j._db,&keys,now);
+}
+export fn ReplicatedJournal.finish(self:&mut Self,box:DurableMailbox,id:&DurableId,now:i64,rejected:bool,reply:&u8[],edits:&DurableEdit[]):Result<ReplicationReceipt,ReplicationError>{
+    const event:DurableRequest|null=null;return _commitEffects(self,box,id,now,rejected,reply,edits,&event);
+}
+export fn ReplicatedJournal.finishAndEnqueue(self:&mut Self,id:&DurableId,now:i64,reply:&u8[],edits:&DurableEdit[],event:&DurableRequest):Result<ReplicationReceipt,ReplicationError>{
+    if !_validId(&event.id)||!_name(&event.method)||event.version<1||event.payload.length>1048576||event.deadline<=now||event.retainUntil<=event.deadline||event.id.tenant!=id.tenant{return Err(ReplicationError.Invalid);}
+    const next:DurableRequest|null=clone<DurableRequest>(event);return _commitEffects(self,DurableMailbox.Inbox,id,now,false,reply,edits,&next);
+}
+fn _commitEffects(j:&mut ReplicatedJournal,box:DurableMailbox,id:&DurableId,now:i64,rejected:bool,reply:&u8[],edits:&DurableEdit[],event:&(DurableRequest|null)):Result<ReplicationReceipt,ReplicationError>{
+    if !_validId(id)||now<0||reply.length>1048576||edits.length>64||((rejected||box==DurableMailbox.Outbox)&&edits.length!=0){return Err(ReplicationError.Invalid);}
+    let total=0;for(let i=0;i<edits.length;i+=1){const e=&edits[i];if !_name(&e.key)||e.expectedRevision<0||e.expectedRevision>=9223372036854775807||e.value.length>1048576-total{return Err(ReplicationError.Invalid);}total+=e.value.length;for(let k=0;k<i;k+=1){if edits[k].key==e.key{return Err(ReplicationError.Invalid);}}}
+    _start(j._db)?;const result=_finish(j,box,id,now,rejected,reply,edits,event);return _seal(j,result);
+}
+// Recovery returns work only after a witness covers its locally read row.
+// Concurrent workers can see the same row; finish serializes business effects.
+export fn ReplicatedJournal.nextPending(self:&mut Self,box:DurableMailbox,now:i64):Result<ReplicationWork,ReplicationError>{
+    if now<0{return Err(ReplicationError.Invalid);}let b:i64=0;if box==DurableMailbox.Inbox{b=1;}
+    const a=[SqlValue.I64(b),SqlValue.I64(now)];
+    const row=_query(self._db,"SELECT tenant,caller,token,method,version,encode(payload,'hex'),deadline,retain_until FROM public.teyra_service_quorum_v1 WHERE box=$1 AND state=0 AND deadline>$2 ORDER BY deadline,tenant,caller,token LIMIT 1",&a)?;
+    if row.rows.length==0{if !_witness(self)?{return Ok(ReplicationWork.AwaitingWitness);}return Ok(ReplicationWork.Empty);}
+    const version=_revision(_cell(&row,4)?)?;if version>2147483647{return Err(ReplicationError.InvalidProviderState);}
+    const payload=match decodeHex(_cell(&row,5)?){Ok(v)=>{v},Err(_)=>{return Err(ReplicationError.InvalidProviderState);}};
+    const r=new DurableRequest{id:new DurableId{tenant:_cell(&row,0)?,caller:_cell(&row,1)?,token:_cell(&row,2)?},method:_cell(&row,3)?,version:int(version),payload:payload,deadline:_revision(_cell(&row,6)?)?,retainUntil:_revision(_cell(&row,7)?)?};
+    if !_validId(&r.id)||!_name(&r.method)||r.payload.length>1048576||r.retainUntil<=r.deadline{return Err(ReplicationError.InvalidProviderState);}
+    match self.status(box,&r.id,now)?{ReplicationReceipt.Quorum(receipt)=>{if receipt.phase!=DurablePhase.Pending{return Ok(ReplicationWork.Empty);}return Ok(ReplicationWork.Ready(r));},ReplicationReceipt.AwaitingWitness=>{return Ok(ReplicationWork.AwaitingWitness);}}
+}
+// Retention cleanup is bounded to 1024 rows per call. AwaitingWitness conveys
+// no committed deletion count; retrying may legitimately report zero.
+export fn ReplicatedJournal.prune(self:&mut Self,now:i64):Result<ReplicationPrune,ReplicationError>{
+    if now<0{return Err(ReplicationError.Invalid);}_start(self._db)?;
+    const result=_prune(self,now);const count=match result{Ok(v)=>{v},Err(e)=>{const ignored=rollback(self._db);return Err(e);}};
+    match commit(self._db){Ok(_)=>{},Err(_)=>{return Err(ReplicationError.Uncertain);}}
+    if !_witness(self)?{return Ok(ReplicationPrune.AwaitingWitness);}return Ok(ReplicationPrune.Quorum(count));
+}
+fn _prune(j:&mut ReplicatedJournal,now:i64):Result<int,ReplicationError>{
+    const none:SqlValue[]=[];_query(j._db,"LOCK TABLE public.teyra_service_quorum_v1 IN SHARE ROW EXCLUSIVE MODE",&none)?;
+    const a=[SqlValue.I64(now)];const removed=_query(j._db,"DELETE FROM public.teyra_service_quorum_v1 WHERE ctid IN (SELECT ctid FROM public.teyra_service_quorum_v1 WHERE retain_until<=$1 AND (deadline<=$1 OR state<>0) LIMIT 1024) RETURNING 1",&a)?;
+    return Ok(removed.rows.length);
+}
+}

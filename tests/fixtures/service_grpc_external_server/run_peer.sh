@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 server=${1:?upstream grpc-go server}
-client=${2:?Veyra client}
+client=${2:?Teyra client}
 pki=${3:?synthetic fixture certificates}
 out=${4:?new run directory}
 group=${5:-standard}

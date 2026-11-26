@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal aioquic WebTransport echo peer for the Veyra loopback test.
+"""Minimal aioquic WebTransport echo peer for the Teyra loopback test.
 
 It speaks HTTP/3 extended CONNECT with :protocol=webtransport, echoes each
 bidirectional WebTransport stream on the stream it arrived on, and echoes each
@@ -61,7 +61,7 @@ class EchoProtocol(QuicConnectionProtocol):
                     headers=[
                         (b":status", b"200"),
                         (b"sec-webtransport-http3-draft", b"draft02"),
-                        (b"server", b"veyra-aioquic-echo"),
+                        (b"server", b"teyra-aioquic-echo"),
                     ],
                 )
                 self.transmit()

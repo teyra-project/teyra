@@ -1,0 +1,911 @@
+// Lower a fully checked project into LLVM and its C boundary sources. The
+// semantic driver supplies the reachable bodies and checked dynamic/FFI plans.
+import { Map } from "std/maps";
+import { toString } from "std/text";
+import { Span } from "./source";
+import { ModuleItemKind } from "./ast";
+import { ModuleGraph } from "./modules";
+import { TypeStore, SemanticType } from "./semantic_types";
+import { SemanticWorld, SemanticWorldExtension } from "./semantic_world";
+import { CheckedFunctionBody } from "./semantic_function_body";
+import { CallDispatch, CheckedTypeQueryKind } from "./semantic_expression_facts";
+import { FunctionBodyState } from "./semantic_body_state";
+import { CheckedLambda, CheckedFieldDefault } from "./semantic_project_checker";
+import { ResolvedProjectRoots } from "./project_seed";
+import { ReachableProject, reachableProject } from "./project_reachability";
+import { selectReachableDynamicProject } from "./project_dynamic_erasure";
+import { planProjectBoundaries, validateWasmComponentBoundary } from "./project_ffi";
+import { WasmComponentExports, selectsComponentExport } from "./wasm_component_exports";
+import { DeclarationError } from "./semantic_declarations";
+import { checkedTypeRoots } from "./semantic_reference_presence";
+import { ReferenceProjectResult, ReferenceDiagnostic } from "./reference_project";
+import { prepareReferenceProject } from "./reference_project_prepare";
+import { NativeTypeCatalog, canonicalNativeDescriptor, llvmFunctionSymbol, llvmWords } from "./llvm_types";
+import { LinkManifest, LinkSymbol, LinkInterface, LinkDependency } from "./link_manifest";
+import { objectFunctionSymbol, objectNativeTypeSymbol } from "./native_symbol_abi";
+import { ProjectInterfaceIndex, projectInterfaces } from "./project_interface";
+import { CheckedProjectFacts, checkedProjectFacts } from "./checked_facts";
+import { NativeObject, nativeAbiText } from "./native_object";
+import { prepareNativeTypes } from "./llvm_semantic_types";
+import { LlvmGlobals } from "./llvm_data";
+import { emitStaticFixedArrays } from "./llvm_static_globals";
+import { NativeDynamicPlan } from "./llvm_vtable_plan";
+import { NativeAsyncPlan, AsyncBodyPlan } from "./project_async_plan";
+import { AwaitLoweringPlan } from "./llvm_coroutines";
+import { ContextKind } from "./semantic_context_intrinsics";
+import { llvmDispatchAdapter } from "./llvm_dispatch";
+import { llvmUiAdapter } from "./llvm_ui";
+import { emitWorkerEntries } from "./llvm_worker_entry";
+import { NativeDescriptors } from "./llvm_dynamic";
+import { NativeExpressionRuntimeHost, syntheticNativeRoots } from "./llvm_expression_host";
+import { NativeBodyOutput, emitNativeFunction, lowerNativeValueMatchBlock } from "./llvm_statements";
+import { emitNativeDefault, emitNativeLambda } from "./llvm_synthetic_bodies";
+import { LlvmFunctionPlan, LlvmExternalFunction, LlvmModulePlan, llvmModule } from "./llvm_module";
+import { FfiPlan, validateFfiPlan } from "./semantic_ffi";
+import { llvmFfiBridge, llvmWasmComponentResultExport, llvmWasmComponentStringExport, llvmWasmExportBridge } from "./llvm_ffi";
+import { llvmWasmImportDeclaration } from "./wasm_imports";
+import { linkWasiValueRuntime, wasmValueHeapRequired } from "./llvm_wasi_values";
+import { linkWasiClocks, validateWasiScalarIr } from "./wasi_preview1";
+import { llvmWasiFdReadSupport, llvmWasiStdinSupport, llvmWasiStdioSupport, llvmWasiUtf8ScalarSupport } from "./llvm_wasi_stdio";
+import { llvmWasiByteArrayResult, llvmWasiRandomSupport } from "./llvm_wasi_bytes";
+import { llvmWasiReadPreopenedSupport } from "./llvm_wasi_fs";
+import {wasiStorageTypeAllowed} from "./wasi_storage";
+import { ffiHeader, ffiSource, ffiNeedsPackageHeaders } from "./ffi_emit";
+import { clone } from "std/memory";
+import {DevEntryPlan} from "./project_dev_plan";
+import {Target} from "./target";
+import {devBoundaryRoots,validateDevLiveBoundaries,validateDevRetainedBoundaries} from "./project_dev_boundaries";
+import {ProfileAllocatorKind, ProfileEntryKind} from "./profile_entry";
+
+export struct CheckedNativeOptions {
+    source: string; entry: string | null; library: bool; dev: bool; wasm: bool; wasi: bool;
+    devEntry:DevEntryPlan|null = null; target:Target|null=null;
+    componentExports: WasmComponentExports = new WasmComponentExports {};
+    profileEntry: ProfileEntryKind = ProfileEntryKind.None;
+    allocatorKind: ProfileAllocatorKind = ProfileAllocatorKind.None;
+    // Opt-in native coverage instrumentation. An uninstrumented build keeps
+    // the exact previous IR and runtime selection.
+    coverage: bool = false;
+}
+export struct CheckedNativeOutput {
+    ir: string; ffi: string; ffiNeedsHeaders: bool = false; header: string; records: NativeTypeCatalog;
+    references: ReferenceProjectResult;
+    // BUILD-01 serialized object-symbol/descriptor manifest for the cache and
+    // native object container.
+    linkManifest: string;
+    // Per-module interface sidecar and canonical checked/ownership facts.
+    interfaces: string;
+    checkedFacts: string;
+    // Whole native object container (target/ABI + manifest + interfaces +
+    // checked-fact digest + LLVM payload).
+    nativeObject: string;
+    // Exact checked function symbols in emission order (asynchronous bodies
+    // contribute wrapper and coroutine symbols) and the entry symbol. These
+    // drive split-IR partitioning; they are not part of the LLVM payload.
+    functionSymbols: string[] = [];
+    entrySymbol: string = "";
+}
+struct Roots { values: int[]; seen: Map<int, int>; }
+fn fallback(): Span => new Span { start: 0, end: 0, line: 1, column: 1 };
+fn devModule(graph:&ModuleGraph,modules:&mut string[],module:int):Result<null,string>{
+    if module<0||module>=graph.modules.length{return Err("dev reachable body has an invalid checked module");}
+    modules.push(graph.modules[module].path);return Ok(null);
+}
+fn devStandards(graph:&ModuleGraph):string[]{
+    let result:string[]=[];
+    for(let i=0;i<graph.modules.length;i+=1){if graph.modules[i].validatedStandard()||graph.modules[i].validatedNativeSdk(){result.push(graph.modules[i].path);}}
+    return result;
+}
+fn appendRoots(roots: &mut Roots, store: &TypeStore, values: &int[]): Result<bool, string> {
+    let index = 0;
+    while index < values.length {
+        const value = values[index]; store.getType(value)?;
+        if !roots.seen.has(value) {
+            if roots.values.length >= 65536 { return Err( "native project exceeds its type root budget"); }
+            roots.seen.set(value, 1); roots.values.push(value);
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn usesUiRun(state: &FunctionBodyState): bool {
+    const calls = state.checked.runtimes(); let index = 0;
+    while index < calls.length { if calls[index].intrinsic.name == "uiRunPrimitive" { return true; } index += 1; } return false;
+}
+fn usesWasiStdio(state: &FunctionBodyState): bool {
+    const calls = state.checked.runtimes(); let index = 0;
+    while index < calls.length {
+        if calls[index].intrinsic.symbol == "teyra.wasi.io.stdout" || calls[index].intrinsic.symbol == "teyra.wasi.io.stderr" { return true; }
+        index += 1;
+    }
+    return false;
+}
+fn usesRuntimeSymbol(state: &FunctionBodyState, symbol: &string): bool {
+    const calls = state.checked.runtimes();
+    for (let i = 0; i < calls.length; i += 1) {
+        if calls[i].intrinsic.symbol == symbol { return true; }
+    }
+    return false;
+}
+fn addCallableParts(store: &TypeStore, signature: int, roots: &mut Roots): Result<bool, string> {
+    match store.getType(signature)? {
+        SemanticType.Function(shape) => {
+            appendRoots(roots, store, [shape.result])?;
+            let index = 0;
+            while index < shape.parameters.length {
+                appendRoots(roots, store, [shape.parameters[index].typeId])?;
+                index += 1;
+            }
+        },
+        _ => { return Err("checked callable signature is not a function type"); }
+    }
+    return Ok(true);
+}
+fn addFunctionValues(store: &TypeStore, types: &int[], values: &mut Map<int, int>): Result<bool, string> {
+    let index = 0;
+    while index < types.length {
+        match store.getType(types[index])? { SemanticType.Function(_) => { values.set(types[index], 1); }, _ => {} }
+        index += 1;
+    }
+    return Ok(true);
+}
+// Reference analysis intentionally uses checkedTypeRoots unchanged. Wasm's
+// storage roots omit only Function type IDs that originate from declarations
+// or direct-call signatures, unless an independent checked value origin uses
+// the same type ID. This avoids manufacturing closure layouts for a plain
+// direct-call program while preserving same-signature local closures.
+fn wasmBodyStorageRoots(store: &TypeStore, body: &CheckedFunctionBody): Result<int[], string> {
+    let all = checkedTypeRoots(body.state, body.signature)?;
+    let suppress = Map<int, int>.make();
+    let preserve = Map<int, int>.make();
+    let signatureParts = new Roots { values: [], seen: Map<int, int>.make() };
+    match store.getType(body.signature)? {
+        SemanticType.Function(_) => {
+            suppress.set(body.signature, 1);
+            addCallableParts(store, body.signature, signatureParts)?;
+        }, _ => {}
+    }
+    const calls = body.state.checked.calls(); let index = 0;
+    while index < calls.length {
+        const call = &calls[index];
+        if call.dispatch == CallDispatch.Direct || call.dispatch == CallDispatch.Foreign || call.dispatch == CallDispatch.Intrinsic {
+            match store.getType(call.signature)? {
+                SemanticType.Function(_) => { suppress.set(call.signature, 1); addCallableParts(store, call.signature, signatureParts)?; },
+                _ => {}
+            }
+        } else {
+            addFunctionValues(store, [call.signature], preserve)?;
+        }
+        index += 1;
+    }
+    // Expression and binding types are value origins. A function type found
+    // here must keep its closure representation even if it aliases a
+    // declaration or direct-call signature type ID.
+    const expressions = body.state.checked.expressionTypes(); index = 0;
+    while index < expressions.length {
+        addFunctionValues(store, [expressions[index].original, expressions[index].result], preserve)?;
+        index += 1;
+    }
+    const bindings = body.state.checked.bindings(); index = 0;
+    while index < bindings.length { addFunctionValues(store, [bindings[index].typeId], preserve)?; index += 1; }
+    const functionValues = body.state.checked.functionValues(); index = 0;
+    while index < functionValues.length { preserve.set(functionValues[index].signature, 1); index += 1; }
+    let result: int[] = []; let resultSeen = Map<int, int>.make(); index = 0;
+    while index < all.length {
+        if (!suppress.has(all[index]) || preserve.has(all[index])) && !resultSeen.has(all[index]) {
+            result.push(all[index]); resultSeen.set(all[index], 1);
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < signatureParts.values.length {
+        if !resultSeen.has(signatureParts.values[index]) { result.push(signatureParts.values[index]); resultSeen.set(signatureParts.values[index], 1); }
+        index += 1;
+    }
+    return Ok(result);
+}
+fn wasmFrameStorageRoots(store: &TypeStore, body: &CheckedFunctionBody, frameRoots: &int[]): Result<int[], string> {
+    const storageRoots = wasmBodyStorageRoots(store, body)?;
+    let storageSet = Map<int, int>.make(); let index = 0;
+    while index < storageRoots.length { storageSet.set(storageRoots[index], 1); index += 1; }
+    let result: int[] = []; index = 0;
+    while index < frameRoots.length {
+        const root = frameRoots[index]; let closureStorage = false;
+        match store.getType(root)? { SemanticType.Function(_) => { closureStorage = true; }, _ => {} }
+        if !closureStorage || storageSet.has(root) { result.push(root); }
+        index += 1;
+    }
+    return Ok(result);
+}
+fn bodyRoots(store: &TypeStore, bodies: &CheckedFunctionBody[], roots: &mut Roots, wasm: bool): Result<bool, string> {
+    let index = 0;
+    while index < bodies.length {
+        if wasm { appendRoots(roots, store, wasmBodyStorageRoots(store, &bodies[index])?)?; }
+        else { appendRoots(roots, store, checkedTypeRoots(bodies[index].state, bodies[index].signature)?)?; }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn appendDescriptorRoot(descriptors: &mut Roots, store: &TypeStore, value: int): Result<bool, string> {
+    match store.getType(value)? {
+        SemanticType.Union(values) => { appendRoots(descriptors, store, values)?; },
+        _ => { appendRoots(descriptors, store, [value])?; },
+    }
+    return Ok(true);
+}
+fn queryDescriptors(store: &TypeStore, state: &FunctionBodyState, descriptors: &mut Roots): Result<bool, string> {
+    const targets = state.checked.dynamicMatchTargets(); let target = 0;
+    while target < targets.length { appendDescriptorRoot(descriptors, store, targets[target])?; target += 1; }
+    const queries = state.checked.typeQueries(); let index = 0;
+    while index < queries.length {
+        match store.getType(queries[index].source)? {
+            SemanticType.Dynamic(_) => {
+                let exactUnion = false;
+                if queries[index].kind == CheckedTypeQueryKind.View {
+                    match store.getType(queries[index].target)? { SemanticType.Union(_) => { exactUnion = true; }, _ => {} }
+                }
+                if exactUnion { appendRoots(descriptors, store, [queries[index].target])?; }
+                else { appendDescriptorRoot(descriptors, store, queries[index].target)?; }
+            }, _ => {},
+        }
+        index += 1;
+    }
+    const tasks = state.checked.tasks(); index = 0;
+    while index < tasks.length {
+        if tasks[index].intrinsic.kind.callback() {
+            match store.getType(tasks[index].signature)? {
+                SemanticType.Function(shape) => {
+                    if shape.parameters.length == 0 { return Err( "task callback descriptor is missing"); }
+                    appendRoots(descriptors, store, [shape.parameters[shape.parameters.length - 1].typeId])?;
+                },
+                _ => { return Err( "task descriptor has no checked signature"); },
+            }
+        }
+        index += 1;
+    }
+    const contexts = state.checked.contexts(); index = 0;
+    while index < contexts.length {
+        match contexts[index].descriptor { value: int => { appendRoots(descriptors, store, [value])?; }, null => {} }
+        if contexts[index].intrinsic.kind == ContextKind.InitDefault {
+            match store.getType(contexts[index].signature)? { SemanticType.Function(shape) => {
+                if shape.parameters.length != 3 { return Err( "context cleanup descriptor is missing"); }
+                appendRoots(descriptors, store, [shape.parameters[2].typeId])?;
+            }, _ => { return Err( "context cleanup has no checked signature"); } }
+        }
+        index += 1;
+    }
+    const runtimes = state.checked.runtimes(); index = 0;
+    while index < runtimes.length {
+        if runtimes[index].intrinsic.symbol == "teyra.types.nativeType" || runtimes[index].intrinsic.symbol == "teyra.entity.schema" {
+            let root = 0;
+            while root < runtimes[index].typeMetadata.length {
+                appendRoots(descriptors, store, [runtimes[index].typeMetadata[root]])?; root += 1;
+            }
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn contextAdapters(store: &TypeStore, records: &NativeTypeCatalog, state: &FunctionBodyState,
+    seen: &mut Map<int, int>, output: &mut string[]): Result<bool, string> {
+    const contexts = state.checked.contexts(); let index = 0;
+    while index < contexts.length {
+        const fact = clone(contexts[index]);
+        if fact.intrinsic.kind == ContextKind.Dispatch {
+            match fact.descriptor { work: int => { if !seen.has(work) {
+                match store.getType(fact.signature)? { SemanticType.Function(shape) => {
+                    if shape.parameters.length != 1 || shape.parameters[0].typeId != work { return Err( "dispatch signature differs from its work descriptor"); }
+                    if output.length >= 65536 { return Err( "too many native context adapters"); }
+                    output.push(llvmDispatchAdapter(store, records, work, shape.result)?); seen.set(work, 1);
+                }, _ => { return Err( "dispatch has no checked signature"); } }
+            } }, null => { return Err( "dispatch work descriptor is missing"); } }
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn adapters(output: &mut string[], seen: &mut Map<string, int>, names: &string[]): Result<bool, string> {
+    let index = 0;
+    while index < names.length {
+        if !seen.has(names[index]) {
+            if output.length >= 65536 { return Err( "native project exceeds its adapter budget"); }
+            seen.set(names[index], 1); output.push(names[index]);
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+fn addBody(output: &mut LlvmFunctionPlan[], adaptersOut: &mut string[], seen: &mut Map<string, int>, support: &mut string[],
+    result: &NativeBodyOutput): Result<bool, string> {
+    if output.length >= 65536 { return Err( "native project exceeds its function budget"); }
+    output.push(clone(result.function)); adapters(adaptersOut, seen, result.adapters)?;
+    let index = 0; while index < result.support.length {
+        if support.length >= 65536 { return Err( "native project exceeds its support-body budget"); }
+        support.push(result.support[index]); index += 1;
+    }
+    return Ok(true);
+}
+// A private checked body does not need a linker-visible symbol: the whole
+// project is emitted as one module and every C ABI export has its own bridge.
+// Keep module exports and the entry point external, and leave every other
+// definition internal so LLVM may inline transparent wrappers.
+fn externalFunctionNames(graph: &ModuleGraph, bodies: &CheckedFunctionBody[], entry: string | null): Result<string[], string> {
+    let result: string[] = []; let seen = Map<string, int>.make();
+    match entry { name: string => { result.push(clone(name)); seen.set(clone(name), 1); }, null => {} }
+    let index = 0;
+    while index < bodies.length {
+        const body = &bodies[index];
+        if body.module < 0 || body.module >= graph.modules.length || body.item < 0 || body.item >= graph.modules[body.module].syntax.items.length {
+            return Err( "checked native function has an invalid visibility owner");
+        }
+        let exported = false;
+        match &graph.modules[body.module].syntax.items[body.item].kind {
+            ModuleItemKind.Function(value) => { exported = value.exported || value.nativeExport; },
+            _ => {},
+        }
+        if exported && !seen.has(body.name) {
+            seen.set(clone(body.name), 1); result.push(clone(body.name));
+        }
+        index += 1;
+    }
+    return Ok(result);
+}
+fn bodyIndex(bodies: &CheckedFunctionBody[]): Result<Map<string, int>, string> {
+    let result = Map<string, int>.make(); let index = 0;
+    while index < bodies.length {
+        if bodies[index].name.length == 0 || result.has(bodies[index].name) { return Err( "duplicate checked native function"); }
+        result.set(bodies[index].name, index); index += 1;
+    }
+    return Ok(result);
+}
+fn validateBoundaries(store: &TypeStore, records: &NativeTypeCatalog, bodies: &CheckedFunctionBody[],
+    boundaries: &FfiPlan[], component: &WasmComponentExports): Result<LlvmExternalFunction[], string> {
+    const index = bodyIndex(bodies)?; let imports = Map<string, int>.make(); let exports = Map<string, int>.make();
+    let external: LlvmExternalFunction[] = []; let position = 0;
+    while position < boundaries.length {
+        const plan = clone(boundaries[position]); if plan.index != position { return Err( "C boundary indices must be contiguous"); }
+        const stringInput = !plan.imported && selectsComponentExport(plan.symbol, component.stringInput);
+        const resultOutput = !plan.imported && selectsComponentExport(plan.symbol, component.resultOutput);
+        if stringInput || resultOutput {
+            validateWasmComponentBoundary(store, records, plan, stringInput, resultOutput)?;
+        } else {
+            validateFfiPlan(store, records, plan)?;
+        }
+        let body = -1;
+        match index.get(plan.function) { value: int => { body = value; }, null => { return Err( "C boundary has no checked function"); } }
+        if bodies[body].signature != plan.signature || bodies[body].foreign != plan.imported { return Err( "C boundary differs from its checked function"); }
+        if plan.imported {
+            if imports.has(plan.function) { return Err( "duplicate foreign function boundary"); }
+            imports.set(plan.function, 1); external.push(new LlvmExternalFunction { name: plan.function, signature: plan.signature });
+        } else {
+            if exports.has(plan.symbol) { return Err( "duplicate native export symbol"); } exports.set(plan.symbol, 1);
+        }
+        position += 1;
+    }
+    position = 0;
+    while position < bodies.length { if bodies[position].foreign && !imports.has(bodies[position].name) { return Err( "checked foreign function has no C boundary"); } position += 1; }
+    return Ok(external);
+}
+// This implementation is private: callers must first validate the exact
+// checked project. The whole-project path below retains that proof while
+// selecting a subset of the same immutable checked bodies.
+// BUILD-01: every reachable checked body and every registered nominal record
+// contributes one object-level symbol to the emission link manifest. The
+// manifest is the cache/link boundary; it does not rename LLVM functions yet.
+fn addLinkSymbol(symbols: &mut LinkSymbol[], seen: &mut Map<string, string>, symbol: &string, key: &string): Result<null, string> {
+    match seen.get(symbol) {
+        existing: string => {
+            if existing != key { return Err("emission link symbol conflict: " + symbol); }
+            return Ok(null);
+        }, null => {}
+    }
+    seen.set(clone(symbol), clone(key));
+    symbols.push(new LinkSymbol { symbol: clone(symbol), key: clone(key) });
+    return Ok(null);
+}
+struct CodegenTarget { header: string; pointerBits: int; }
+fn nativeCodegenTarget(options: &CheckedNativeOptions): CodegenTarget {
+    match &options.target {
+        value: Target => {
+            let arch = "";
+            match &value.arch { found: string => { arch = found; }, null => {} }
+            let triple = "";
+            match &value.triple { found: string => { triple = found; }, null => {} }
+            if triple.length > 0 && (arch == "i686" || arch == "armv7" || arch == "riscv32") {
+                let layout = "";
+                if arch == "i686" { layout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"; }
+                else if arch == "armv7" { layout = "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"; }
+                else { layout = "e-m:e-p:32:32-i64:64-n32-S128"; }
+                return new CodegenTarget { header: "target triple = \"" + triple + "\"\ntarget datalayout = \"" + layout + "\"\n", pointerBits: 32 };
+            }
+        }, null => {},
+    }
+    return new CodegenTarget { header: "", pointerBits: 64 };
+}
+
+fn nativeObjectAbi(options: &CheckedNativeOptions): Result<string, string> {
+    let pointerBits = 64;
+    let layout = "e-m:e-p:64:64-i64:64-i128:128-n8:16:32:64-S128";
+    match &options.target {
+        value: Target => {
+            match &value.arch {
+                arch: string => {
+                    if arch == "i686" { pointerBits = 32; layout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"; }
+                    else if arch == "armv7" { pointerBits = 32; layout = "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"; }
+                    else if arch == "riscv32" { pointerBits = 32; layout = "e-m:e-p:32:32-i64:64-n32-S128"; }
+                }, null => {},
+            }
+        }, null => {},
+    }
+    return nativeAbiText(pointerBits, 64, 8, layout);
+}
+
+fn linkTarget(options: &CheckedNativeOptions): string {
+    match &options.target {
+        value: Target => {
+            let os = "host"; let arch = "host";
+            match &value.os { item: string => { os = item; }, null => {} }
+            match &value.arch { item: string => { arch = item; }, null => {} }
+            return os + "-" + arch;
+        }, null => { return "host"; }
+    }
+    return "host";
+}
+fn linkBodySymbols(store: &TypeStore, graph: &ModuleGraph, symbols: &mut LinkSymbol[], seen: &mut Map<string, string>,
+    bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[]): Result<null, string> {
+    let index = 0;
+    while index < bodies.length {
+        const body = &bodies[index];
+        if body.module < 0 || body.module >= graph.modules.length { return Err("emission link body has an invalid module"); }
+        const modulePath = graph.modules[body.module].path;
+        const symbol = objectFunctionSymbol(&modulePath, &body.name)?;
+        const key = "fn|" + modulePath + "|" + body.name + "|" + store.typeIdentity(body.signature)?;
+        addLinkSymbol(symbols, seen, &symbol, &key)?;
+        index += 1;
+    }
+    index = 0;
+    while index < lambdas.length {
+        const lambda = &lambdas[index];
+        if lambda.module < 0 || lambda.module >= graph.modules.length { return Err("emission link lambda has an invalid module"); }
+        const modulePath = graph.modules[lambda.module].path;
+        const symbol = objectFunctionSymbol(&modulePath, &lambda.name)?;
+        const key = "lambda|" + modulePath + "|" + lambda.name + "|" + store.typeIdentity(lambda.signature)?;
+        addLinkSymbol(symbols, seen, &symbol, &key)?;
+        index += 1;
+    }
+    index = 0;
+    while index < defaults.length {
+        const value = &defaults[index];
+        if value.module < 0 || value.module >= graph.modules.length { return Err("emission link default has an invalid module"); }
+        const modulePath = graph.modules[value.module].path;
+        const symbol = objectFunctionSymbol(&modulePath, &value.name)?;
+        const key = "default|" + modulePath + "|" + value.name + "|" + store.typeIdentity(value.signature)?;
+        addLinkSymbol(symbols, seen, &symbol, &key)?;
+        index += 1;
+    }
+    return Ok(null);
+}
+fn emissionLinkManifest(store: &TypeStore, graph: &ModuleGraph, records: &NativeTypeCatalog,
+    bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[],
+    interfaces: &ProjectInterfaceIndex, options: &CheckedNativeOptions): Result<LinkManifest, string> {
+    let symbols: LinkSymbol[] = [];
+    let seen = Map<string, string>.make();
+    linkBodySymbols(store, graph, symbols, seen, bodies, lambdas, defaults)?;
+    let index = 0;
+    while index < records.count() {
+        const record = records.at(index)?;
+        // A zero-sized nominal has no native descriptor identity and no
+        // addressable representation, so no object symbol is required.
+        match canonicalNativeDescriptor(store, records, record.value) {
+            Ok(descriptor) => {
+                // The symbol ABI emission uses hashes structural identity plus
+                // the native word count; the manifest key keeps the full
+                // canonical descriptor and is the loader's authority.
+                const symbol = objectNativeTypeSymbol(store.typeIdentity(record.value)?, llvmWords(store, record.value)?)?;
+                const key = "type|" + descriptor;
+                addLinkSymbol(symbols, seen, &symbol, &key)?;
+            },
+            Err(message) => {
+                if message.indexOf("void has no native descriptor identity", 0) < 0 { return Err(message); }
+            }
+        }
+        index += 1;
+    }
+    let interfaceEntries: LinkInterface[] = [];
+    let dependencies: LinkDependency[] = [];
+    let summaryIndex = 0;
+    while summaryIndex < interfaces.summaries.length {
+        const summary = &interfaces.summaries[summaryIndex];
+        interfaceEntries.push(new LinkInterface { module: clone(summary.module), digest: summary.digest()? });
+        let dependency = 0;
+        while dependency < summary.dependencies.length {
+            dependencies.push(new LinkDependency { module: clone(summary.dependencies[dependency].module), digest: clone(summary.dependencies[dependency].digest) });
+            dependency += 1;
+        }
+        summaryIndex += 1;
+    }
+    const target = linkTarget(options);
+    const manifest = LinkManifest.make(&target, &symbols, &interfaceEntries, &dependencies)?;
+    manifest.verify()?;
+    return Ok(manifest);
+}
+
+fn profileEntryBody(bodies: &CheckedFunctionBody[], entry: string | null): int {
+    match &entry { value: string => {
+        let index = 0;
+        while index < bodies.length { if bodies[index].name == value { return index; } index += 1; }
+    }, null => {} }
+    return -1;
+}
+// A kernel/embedded entry is a native executable with its own wrapper symbol.
+// Validate the checked shape once more against the prepared records so the
+// wrapper never loads or passes a type that emission would not define.
+fn validateProfileEntry<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    records: &NativeTypeCatalog, bodies: &CheckedFunctionBody[], options: &CheckedNativeOptions): Result<null, string> {
+    if options.profileEntry == ProfileEntryKind.None { return Ok(null); }
+    if options.library || options.dev || options.wasm || options.wasi { return Err("kernel and embedded entries require a native freestanding executable"); }
+    match &options.target {
+        value: Target => {
+            match &value.os {
+                os: string => { if os != "none" { return Err("kernel and embedded entries require a freestanding -none target"); } },
+                null => { return Err("kernel and embedded entries require a freestanding -none target"); }
+            }
+        }, null => { return Err("kernel and embedded entries require a target"); }
+    }
+    const bodyIndex = profileEntryBody(bodies, options.entry);
+    if bodyIndex < 0 { return Err("checked profile entry body is missing"); }
+    const body = &bodies[bodyIndex];
+    const result = world.resolve(store, body.logicalResult, fallback())?;
+    match store.getType(result)? { SemanticType.Void => {}, _ => { return Err("profile.entry-return: the entry must return void or noreturn"); } }
+    const signature = match store.getType(body.signature)? {
+        SemanticType.Function(value) => { value },
+        _ => { return Err("checked profile entry signature is not a function"); }
+    };
+    if options.profileEntry == ProfileEntryKind.Kernel {
+        if signature.parameters.length != 1 || signature.parameters[0].mode != 0 { return Err("profile.entry-kernel-signature: the entry must take one by-value BootInfo parameter"); }
+        const boot = signature.parameters[0].typeId;
+        records.record(boot)?;
+        let bootVersion = 1;
+        match &options.target { target: Target => { match &target.triple { triple: string => { if triple == "x86_64-unknown-none" { bootVersion = 2; } }, null => {} } }, null => {} }
+        let expectedWords = 55;
+        if bootVersion == 2 { expectedWords = 56; }
+        if llvmWords(store, boot)? != expectedWords { return Err("profile.entry-bootinfo: BootInfo must occupy " + toString(expectedWords) + " cells"); }
+        return Ok(null);
+    }
+    if options.allocatorKind == ProfileAllocatorKind.StaticArena {
+        if signature.parameters.length != 1 || signature.parameters[0].mode != 0 { return Err("profile.entry-embedded-signature: the entry must take one StaticArena parameter"); }
+        const arena = signature.parameters[0].typeId;
+        records.record(arena)?;
+        if llvmWords(store, arena)? != 1 { return Err("profile.entry-embedded-signature: StaticArena must occupy one cell"); }
+        return Ok(null);
+    }
+    if signature.parameters.length != 0 { return Err("profile.entry-embedded-signature: the entry must take no parameters"); }
+    return Ok(null);
+}
+fn lowerCheckedNativeProjectValidated<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    graph: &ModuleGraph, bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[],
+    dynamic: &NativeDynamicPlan, asynchronous: &NativeAsyncPlan, descriptorRoots: &int[], boundaries: &FfiPlan[], options: &CheckedNativeOptions,
+    referenceResult: &ReferenceProjectResult): Result<CheckedNativeOutput, string> {
+    if !dynamic.isSealed() || !referenceResult.validated || options.source.length == 0 || options.library && options.entry != null || options.dev && options.library {
+        return Err( "invalid checked native project options or reference proof");
+    }
+    if options.coverage {
+        match &options.target { target: Target => { match &target.os {
+            os: string => { if os == "none" { return Err("coverage instrumentation requires a hosted target"); } },
+            null => {},
+        } }, null => {} }
+    }
+    validateDevRetainedBoundaries(boundaries,options.dev)?;
+    let roots = new Roots { values: [], seen: Map<int, int>.make() }; bodyRoots(store, bodies, roots, options.wasm)?;
+    let requiredDescriptors = new Roots { values: [], seen: Map<int, int>.make() };
+    appendRoots(requiredDescriptors, store, descriptorRoots)?; let item = 0;
+    while item < bodies.length { queryDescriptors(store, bodies[item].state, requiredDescriptors)?; item += 1; }
+    item = 0; while item < lambdas.length { queryDescriptors(store, lambdas[item].state, requiredDescriptors)?; item += 1; }
+    item = 0; while item < defaults.length { queryDescriptors(store, defaults[item].state, requiredDescriptors)?; item += 1; }
+    const synthetic = syntheticNativeRoots(store, defaults, lambdas)?; appendRoots(roots, store, synthetic)?;
+    const dynamicRoots = dynamic.nativeRoots(store)?; appendRoots(roots, store, dynamicRoots)?;
+    const asyncRoots = asynchronous.typeRoots()?; appendRoots(roots, store, asyncRoots)?; appendRoots(roots, store, requiredDescriptors.values)?;
+    if options.wasm && !options.wasi {
+        if !options.library || options.dev || options.entry != null { return Err("WebAssembly scalar modules require --lib and cannot use dev or an executable entry"); }
+        if asyncRoots.length != 0 { return Err("WebAssembly scalar modules do not support async functions"); }
+    }
+    if options.wasi {
+        if options.library || options.dev || options.entry == null { return Err("WASI Preview 1 requires a standalone executable entry"); }
+        if asyncRoots.length != 0 { return Err("WASI Preview 1 scalar executables do not support async functions"); }
+        if boundaries.length != 0 { return Err("WASI Preview 1 scalar executables do not support native ABI boundaries"); }
+        if lambdas.length != 0 { return Err("WASI Preview 1 scalar executables do not support closures"); }
+        if defaults.length != 0 { return Err("WASI Preview 1 scalar executables do not support record field defaults"); }
+        if requiredDescriptors.values.length != 0 { return Err("WASI Preview 1 scalar executables do not support runtime type descriptors"); }
+        let storageIndex = 0;
+        while storageIndex < roots.values.length {
+            if !wasiStorageTypeAllowed(store, roots.values[storageIndex])? {
+                return Err("WASI Preview 1 stdio supports only scalar values, strings and Result of scalar values; unsupported storage: " + store.typeIdentity(roots.values[storageIndex])?);
+            }
+            storageIndex += 1;
+        }
+    }
+    if !options.wasi {
+        let wasiUseIndex = 0;
+        while wasiUseIndex < bodies.length {
+            if usesWasiStdio(bodies[wasiUseIndex].state) { return Err("std/io.writeStdout and writeStderr require wasm32-wasip1"); }
+            if usesRuntimeSymbol(bodies[wasiUseIndex].state,"__teyra_wasi_read_stdin") { return Err("std/io.readStdinChunk requires wasm32-wasip1"); }
+            wasiUseIndex += 1;
+        }
+    }
+    let index = 0; while index < boundaries.length { appendRoots(roots, store, [boundaries[index].signature])?; index += 1; }
+    // Descriptor callbacks are represented by arrays of their payload type.
+    index = 0;
+    while index < requiredDescriptors.values.length {
+        const array = store.internType(SemanticType.Array(requiredDescriptors.values[index]))?; appendRoots(roots, store, [array])?; index += 1;
+    }
+    const records = prepareNativeTypes(store, world, roots.values, fallback())?;
+    validateProfileEntry(store, world, records, bodies, options)?;
+    const external = validateBoundaries(store, records, bodies, boundaries, options.componentExports)?;
+    // Literal VStr headers are pointer-width dependent; select the target ABI
+    // before any function body emits a literal.
+    const codegen = nativeCodegenTarget(options);
+    let globals = LlvmGlobals.make(); globals.setPointerBits(codegen.pointerBits)?;
+    // WASI strings keep a 64-bit length header, while its VArr uses wasm32
+    // four-byte length/width fields and a four-byte data pointer.
+    let arrayBits = codegen.pointerBits; if options.wasm || options.wasi { arrayBits = 32; }
+    globals.setArrayBits(arrayBits)?;
+    // Immutable literal fixed arrays become read-only module constants before
+    // any body is emitted, so an indexed read can take their address directly.
+    emitStaticFixedArrays(store, graph, bodies, globals)?;
+    let host = NativeExpressionRuntimeHost<External>.make(defaults, lambdas, dynamic, asynchronous, lowerNativeValueMatchBlock);
+    let functions: LlvmFunctionPlan[] = []; let adapterNames: string[] = []; let adapterIndex = Map<string, int>.make(); let support: string[] = [];
+    const loanEntry = asynchronous.loanEntry()?;
+    if loanEntry != null {
+        if options.library || options.dev || options.wasm || options.wasi {
+            return Err("async loan runtime requires a standalone native executable");
+        }
+        support.push("declare ptr @llvm.coro.promise(ptr, i32, i1)");
+    }
+    let workerEntries=Map<string,bool>.make();index=0;
+    while index<bodies.length{emitWorkerEntries(bodies[index].state.checked,workerEntries,support,clone(options.target))?;index+=1;}
+    index=0;while index<lambdas.length{emitWorkerEntries(lambdas[index].state.checked,workerEntries,support,clone(options.target))?;index+=1;}
+    index=0;while index<defaults.length{emitWorkerEntries(defaults[index].state.checked,workerEntries,support,clone(options.target))?;index+=1;}
+    let ui = false; index = 0; while index < bodies.length { if usesUiRun(bodies[index].state) { ui = true; } index += 1; }
+    index = 0; while index < lambdas.length { if usesUiRun(lambdas[index].state) { ui = true; } index += 1; }
+    index = 0; while index < defaults.length { if usesUiRun(defaults[index].state) { ui = true; } index += 1; }
+    if ui { support.push(llvmUiAdapter()); }
+    if options.wasi {
+        let stdin = false;
+        let output = false;
+        let random = false;
+        let files = false;
+        for (let i = 0; i < bodies.length; i += 1) {
+            if usesRuntimeSymbol(bodies[i].state,"__teyra_wasi_read_stdin") { stdin = true; }
+            if usesWasiStdio(bodies[i].state) { output = true; }
+            if usesRuntimeSymbol(bodies[i].state,"__teyra_wasi_random_bytes") { random = true; }
+            if usesRuntimeSymbol(bodies[i].state,"__teyra_wasi_read_preopened") { files = true; }
+        }
+        if stdin || random || files { support.push(llvmWasiByteArrayResult()); }
+        if stdin || files { support.push(llvmWasiFdReadSupport()); }
+        if stdin { support.push(llvmWasiStdinSupport()); }
+        if output { support.push(llvmWasiStdioSupport()); }
+        else if files { support.push(llvmWasiUtf8ScalarSupport()); }
+        if random { support.push(llvmWasiRandomSupport()); }
+        if files { support.push(llvmWasiReadPreopenedSupport()); }
+    }
+    let dispatchIndex = Map<int, int>.make(); index = 0;
+    while index < bodies.length { contextAdapters(store, records, bodies[index].state, dispatchIndex, support)?; index += 1; }
+    index = 0; while index < lambdas.length { contextAdapters(store, records, lambdas[index].state, dispatchIndex, support)?; index += 1; }
+    index = 0; while index < defaults.length { contextAdapters(store, records, defaults[index].state, dispatchIndex, support)?; index += 1; }
+    index = 0;
+    while index < bodies.length {
+        const body = clone(bodies[index]);
+        if !body.foreign {
+            if body.module < 0 || body.module >= graph.modules.length || body.item < 0 || body.item >= graph.modules[body.module].syntax.items.length {
+                return Err( "checked native function has an invalid syntax owner");
+            }
+            const tree = clone(graph.modules[body.module].syntax); const source = clone(graph.modules[body.module].source); const span = clone(tree.items[body.item].span);
+            let output = emitNativeFunction(host, globals, store, world, records, body, source, tree, span, referenceResult.approves(body.name), options.coverage)?;
+            if options.wasm { output.function.roots = wasmFrameStorageRoots(store, body, output.function.roots)?; }
+            output.function.debugPath = graph.modules[body.module].path; addBody(functions, adapterNames, adapterIndex, support, output)?;
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < defaults.length {
+        const value = clone(defaults[index]); if value.module < 0 || value.module >= graph.modules.length { return Err( "invalid native field default module"); }
+        const tree = clone(graph.modules[value.module].syntax); if value.expression < 0 || value.expression >= tree.expressions.length { return Err( "invalid native field default syntax"); }
+        let output = emitNativeDefault(host, globals, store, world, records, value, graph.modules[value.module].source, tree,
+            tree.expressions[value.expression].span, referenceResult.approves(value.name), options.coverage)?;
+        output.function.debugPath = graph.modules[value.module].path; addBody(functions, adapterNames, adapterIndex, support, output)?; index += 1;
+    }
+    index = 0;
+    while index < lambdas.length {
+        const value = clone(lambdas[index]); if value.module < 0 || value.module >= graph.modules.length { return Err( "invalid native closure module"); }
+        const tree = clone(graph.modules[value.module].syntax); let span = fallback();
+        match value.expression { root: int => { if root < 0 || root >= tree.expressions.length { return Err( "invalid native closure syntax"); } span = clone(tree.expressions[root].span); },
+            null => { match value.statement { root: int => { if root < 0 || root >= tree.statements.length { return Err( "invalid native defer syntax"); } span = clone(tree.statements[root].span); },
+                null => { return Err( "native closure has no syntax owner"); } } } }
+        let output = emitNativeLambda(host, globals, store, world, records, value, graph.modules[value.module].source, tree, span, referenceResult.approves(value.name), options.coverage)?;
+        output.function.debugPath = graph.modules[value.module].path; addBody(functions, adapterNames, adapterIndex, support, output)?; index += 1;
+    }
+    index = 0;
+    let wasmExports = 0;
+    while index < boundaries.length {
+        if options.wasm {
+            if boundaries[index].imported {
+                support.push(llvmWasmImportDeclaration(store, records, boundaries[index])?);
+            } else {
+                const stringInput = selectsComponentExport(boundaries[index].symbol, options.componentExports.stringInput);
+                if selectsComponentExport(boundaries[index].symbol, options.componentExports.resultOutput) {
+                    support.push(llvmWasmComponentResultExport(store, records, boundaries[index], stringInput)?);
+                } else if stringInput {
+                    support.push(llvmWasmComponentStringExport(store, records, boundaries[index])?);
+                } else {
+                    support.push(llvmWasmExportBridge(store, records, boundaries[index])?);
+                }
+                wasmExports += 1;
+            }
+        } else { support.push(llvmFfiBridge(store, records, boundaries[index])?); }
+        index += 1;
+    }
+    if options.wasm && !options.wasi && wasmExports == 0 { return Err("WebAssembly scalar module requires at least one export native function"); }
+    if options.wasm {
+        support.push("declare void @llvm.trap()\ndefine void @vr_fail(i32 %code) noreturn {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n");
+    }
+    let cSource = ""; let header = "";
+    const needsHeaders = !options.wasm && ffiNeedsPackageHeaders(boundaries);
+    if !options.wasm && !needsHeaders { cSource = ffiSource(store, records, boundaries, options.library)?; }
+    if options.library && !options.wasm { header = ffiHeader(store, records, boundaries)?; }
+    let descriptors = NativeDescriptors.make(); index = 0;
+    while index < requiredDescriptors.values.length { descriptors.add(store, requiredDescriptors.values[index])?; index += 1; }
+    let asyncEntry: AwaitLoweringPlan | null = null;
+    match options.entry { name: string => { match asynchronous.find(name) { value: AsyncBodyPlan => { asyncEntry = clone(value.root); }, null => {} } }, null => {} }
+    const externalNames = externalFunctionNames(graph, bodies, options.entry)?;
+    let functionSymbols: string[] = []; index = 0;
+    while index < functions.length {
+        const function = &functions[index]; const symbol = llvmFunctionSymbol(function.name)?;
+        functionSymbols.push(symbol);
+        if function.asynchronous { functionSymbols.push(symbol + "_coroutine_create"); }
+        index += 1;
+    }
+    let entrySymbol = "";
+    match options.entry { name: string => { entrySymbol = llvmFunctionSymbol(name)?; }, null => {} }
+    const plan = new LlvmModulePlan { source: options.source, functions: functions, externals: external, adapters: adapterNames,
+        entry: options.entry, library: options.library, dev: options.dev, wasm: options.wasm, wasi: options.wasi, nativeExports: cSource.length > 0 || needsHeaders,
+        asyncEntry: asyncEntry, externalFunctions: externalNames, loanEntry: loanEntry, devEntry:clone(options.devEntry), extraRoots: asyncRoots, supportGlobals: [], supportBodies: support,
+        targetHeader: codegen.header, pointerBits: codegen.pointerBits, profileEntry: options.profileEntry, allocatorKind: options.allocatorKind,
+        coverage: options.coverage };
+    let ir = llvmModule(store, records, dynamic, descriptors, globals, plan)?;
+    if options.wasi {
+        ir = linkWasiClocks(&ir);
+        validateWasiScalarIr(&ir)?;
+        ir = linkWasiValueRuntime(&ir);
+    } else if options.wasm && wasmValueHeapRequired(&ir) {
+        if lambdas.length != 0 || defaults.length != 0 || requiredDescriptors.values.length != 0 {
+            return Err("WebAssembly owned values require bounded storage without closures, field defaults or runtime type descriptors");
+        }
+        let values = new Roots { values: [], seen: Map<int, int>.make() };
+        bodyRoots(store, bodies, values, true)?;
+        for (let i = 0; i < values.values.length; i += 1) {
+            const storage = values.values[i];
+            if !wasiStorageTypeAllowed(store, storage)? {
+                return Err("WebAssembly library has unsupported owned storage: " + store.typeIdentity(storage)?);
+            }
+        }
+        ir = linkWasiValueRuntime(&ir);
+    }
+    const interfaceTarget = linkTarget(options);
+    const interfaces = projectInterfaces(store, graph, records, bodies, lambdas, defaults, &interfaceTarget)?;
+    const manifest = emissionLinkManifest(store, graph, records, bodies, lambdas, defaults, &interfaces, options)?;
+    const linkManifest = manifest.serialize()?;
+    const interfaceText = interfaces.serialize()?;
+    const facts = checkedProjectFacts(store, graph, bodies, lambdas, defaults)?;
+    const factsText = facts.serialize()?;
+    const factsDigest = facts.digest()?;
+    // The container ABI string is target-independent until a 32-bit profile
+    // is selected; native toolchain planning verifies the exact triple.
+    const abi = nativeObjectAbi(options)?;
+    const containerTarget = linkTarget(options);
+    const object = NativeObject.make(&containerTarget, &abi, &linkManifest, &interfaceText, &factsDigest, &ir)?;
+    object.verify()?;
+    const nativeObject = object.serialize()?;
+    return Ok(new CheckedNativeOutput { ir: ir, ffi: cSource, ffiNeedsHeaders: needsHeaders, header: header, records: records,
+        references: clone(referenceResult), linkManifest: linkManifest, interfaces: interfaceText,
+        checkedFacts: factsText, nativeObject: nativeObject, functionSymbols: functionSymbols, entrySymbol: entrySymbol });
+}
+
+// Full-project checking is complete before this point. Reachable dynamic
+// witnesses can themselves introduce calls and erasures, so grow the selected
+// bodies and their checked tables together to a bounded fixed point.
+struct ReachableNativePlans { project: ReachableProject; dynamic: NativeDynamicPlan; asynchronous: NativeAsyncPlan; }
+fn reachableNativePlans<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    graph: &ModuleGraph, roots: &ResolvedProjectRoots, bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[],
+    defaults: &CheckedFieldDefault[], checked: &NativeDynamicPlan, asynchronous: &NativeAsyncPlan): Result<ReachableNativePlans, string> {
+    let dynamic = NativeDynamicPlan.make(); dynamic.seal()?;
+    let project = reachableProject(roots, bodies, lambdas, defaults, dynamic, asynchronous)?;
+    let work = 0;
+    while true {
+        work += bodies.length + lambdas.length + defaults.length + 1;
+        if work > 16777216 { return Err( "reachable native planning exceeds its work budget"); }
+        dynamic = selectReachableDynamicProject(store, world, graph, checked, project.functions, project.lambdas, project.defaults)?;
+        const next = reachableProject(roots, bodies, lambdas, defaults, dynamic, asynchronous)?;
+        if next.functions.length < project.functions.length || next.lambdas.length < project.lambdas.length || next.defaults.length < project.defaults.length {
+            return Err( "reachable native planning lost a checked body");
+        }
+        if next.functions.length == project.functions.length && next.lambdas.length == project.lambdas.length && next.defaults.length == project.defaults.length {
+            let selectedAsync = NativeAsyncPlan.make(); let index = 0;
+            while index < next.functions.length {
+                match asynchronous.find(next.functions[index].name) { value: AsyncBodyPlan => { selectedAsync.add(value)?; }, null => {} }
+                index += 1;
+            }
+            index = 0;
+            while index < next.lambdas.length {
+                match asynchronous.find(next.lambdas[index].name) { value: AsyncBodyPlan => { selectedAsync.add(value)?; }, null => {} }
+                index += 1;
+            }
+            return Ok(new ReachableNativePlans { project: next, dynamic: dynamic, asynchronous: selectedAsync });
+        }
+        project = next;
+    }
+}
+
+// Public lower-level entry points still perform their own reference check.
+// No caller can supply a detached or fabricated reference proof here.
+export fn lowerCheckedNativeProject<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    graph: &ModuleGraph, bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[],
+    dynamic: &NativeDynamicPlan, asynchronous: &NativeAsyncPlan, descriptorRoots: &int[], boundaries: &FfiPlan[], options: &CheckedNativeOptions): Result<CheckedNativeOutput, string> {
+    if !dynamic.isSealed() || options.source.length == 0 || options.library && options.entry != null || options.dev && options.library {
+        return Err( "invalid checked native project options");
+    }
+    if options.dev{
+        let modules:string[]=[];
+        for(let i=0;i<bodies.length;i+=1){devModule(graph,modules,bodies[i].module)?;}
+        for(let i=0;i<lambdas.length;i+=1){devModule(graph,modules,lambdas[i].module)?;}
+        for(let i=0;i<defaults.length;i+=1){devModule(graph,modules,defaults[i].module)?;}
+        validateDevLiveBoundaries(boundaries,modules,devStandards(graph))?;
+    }
+    const references = prepareReferenceProject(store, world, graph, bodies, lambdas, defaults, dynamic)?;
+    if !references.validated {
+        if references.errors.length == 0 { return Err( "reference analysis did not produce a checked project"); }
+        const issue = references.errors[0]; return Err( issue.function + ":" + toString(issue.span.line) + ":" + toString(issue.span.column) + ": " + issue.message);
+    }
+    return lowerCheckedNativeProjectValidated(store, world, graph, bodies, lambdas, defaults, dynamic, asynchronous,
+        descriptorRoots, boundaries, options, references);
+}
+
+export struct WholeProjectReferenceFailure { issue: ReferenceDiagnostic | null; }
+export struct CheckedWholeProjectOutput { native: CheckedNativeOutput; boundaries: FfiPlan[]; }
+fn declarationMessage(graph: &ModuleGraph, error: &DeclarationError): string {
+    let file = "<project>";
+    if error.module >= 0 && error.module < graph.modules.length { file = graph.modules[error.module].path; }
+    return file + ":" + toString(error.span.line) + ":" + toString(error.span.column) + ": " + error.message;
+}
+// Analyze every checked body before reachability. The validated result never
+// escapes to a caller-supplied lowering function: this module immediately uses
+// it for a subset of the same bodies and the selected checked dynamic plan.
+export fn lowerCheckedWholeProject<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    graph: &ModuleGraph, bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[],
+    roots: &ResolvedProjectRoots, dynamic: &NativeDynamicPlan, asynchronous: &NativeAsyncPlan, descriptorRoots: &int[],
+    options: &CheckedNativeOptions, failure: &mut WholeProjectReferenceFailure): Result<CheckedWholeProjectOutput, string> {
+    failure.issue = null;
+    const references = prepareReferenceProject(store, world, graph, bodies, lambdas, defaults, dynamic)?;
+    if !references.validated {
+        if references.errors.length == 0 { return Err( "reference analysis did not produce a checked project"); }
+        const issue = clone(references.errors[0]); failure.issue = clone(issue);
+        return Err( issue.function + ":" + toString(issue.span.line) + ":" + toString(issue.span.column) + ": " + issue.message);
+    }
+    let selectedRoots=clone(roots);let allBoundaries:FfiPlan[]=[];
+    if options.dev{
+        match planProjectBoundaries(graph,store,bodies,lambdas,defaults){Ok(value)=>{allBoundaries=value;},Err(error)=>{return Err(declarationMessage(graph,error));}}
+        selectedRoots.exports=devBoundaryRoots(roots.exports,allBoundaries,devStandards(graph))?;
+    }
+    const selected = reachableNativePlans(store, world, graph, selectedRoots, bodies, lambdas, defaults, dynamic, asynchronous)?;
+    const reachable = clone(selected.project); let boundaries: FfiPlan[] = [];
+    if options.dev{
+        let modules:string[]=[];
+        for(let i=0;i<reachable.functions.length;i+=1){devModule(graph,modules,reachable.functions[i].module)?;}
+        for(let i=0;i<reachable.lambdas.length;i+=1){devModule(graph,modules,reachable.lambdas[i].module)?;}
+        for(let i=0;i<reachable.defaults.length;i+=1){devModule(graph,modules,reachable.defaults[i].module)?;}
+        validateDevLiveBoundaries(allBoundaries,modules,devStandards(graph))?;
+    }
+    match planProjectBoundaries(graph, store, reachable.functions, reachable.lambdas, reachable.defaults) { Ok(value) => { boundaries = value; }, Err(error) => { return Err( declarationMessage(graph, error)); } }
+    const native = lowerCheckedNativeProjectValidated(store, world, graph, reachable.functions, reachable.lambdas, reachable.defaults,
+        selected.dynamic, selected.asynchronous, descriptorRoots, boundaries, options, references)?;
+    return Ok(new CheckedWholeProjectOutput { native: native, boundaries: boundaries });
+}

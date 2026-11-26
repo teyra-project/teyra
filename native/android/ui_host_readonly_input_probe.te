@@ -1,0 +1,380 @@
+import {Pointer, fromAddress, nullPointer, utf8, free} from "std/ffi";
+import {canSuspend} from "std/context";
+import {clone} from "std/memory";
+import {Store, store} from "std/reactivity";
+import {toString} from "std/text";
+import {Button, Column, Node, TextInput, TextInputMode} from "std/ui";
+import {TextEditor} from "std/ui/input";
+import {ActivityEvent} from "std/mobile_android_lifecycle";
+import {JNIHost, withJNIHost, jniString} from "native/android/JNI";
+import {
+    JValue, javaBoolean, javaDeleteGlobal, javaGlobal, javaInt, javaObject, javaObjectNullable, javaStringBounded, javaVoid, newJavaObject
+} from "./jni_calls";
+import {AndroidActivityDispatch} from "./activity_dispatch";
+import {
+    AndroidActivityApplication, AndroidActivityOwner, ANativeActivity_onCreate, configureNativeActivityApplication,
+    withAndroidActivityOwnerJNI, withAndroidActivityOwnerCleanupJNI
+} from "./native_activity_host";
+import {isAndroidComponentMainThread} from "./component_owner";
+import {mountAndroidUi} from "./ui_host";
+import {
+    AndroidSurface, androidSurfaceCleanupComplete, requestAndroidSurfaceDraw, setAndroidSurfaceActive, setAndroidSurfaceAfterDraw
+} from "../ui/android/surface";
+
+import native fn androidLog(priority:int, tag:Pointer, text:Pointer):int from "liblog.so" as "__android_log_write";
+
+struct ProbeSample {
+    text:string;
+    marked:string;
+    copied:string;
+    selectionEnd:int;
+    mode:TextInputMode;
+}
+let sample:ProbeSample=new ProbeSample {
+    text:"aΩ😀z",marked:"aλΩ😀z",copied:"Ω😀",selectionEnd:4,mode:TextInputMode.Plain
+};
+const actionCopy=16384;
+const actionPaste=32768;
+const actionSetSelection=131072;
+const actionSetText=2097152;
+enum Phase {Initial, Editing, Composing, Switching, WaitingFocus, Selecting, Verified, Recreating, Finished}
+let phase:Phase=Phase.Initial;
+let configured:bool=false;
+let cycle:int=0;
+let closed:int=0;
+let heldInput:u64=0;
+let heldReadOnlyView:u64=0;
+let retainedAnchor:int=0;
+let retainedFocus:int=0;
+let active:AndroidSurface|null=null;
+let previous:AndroidSurface|null=null;
+
+fn require(value:bool,message:&string):Result<null,string> {
+    if !value { return Err(message); }
+    return Ok(null);
+}
+
+unsafe fn record(message:&string):Result<null,string> {
+    const tag=utf8("TeyraReadonlyInput")?.address();
+    defer free(fromAddress(tag));
+    const body=utf8(message)?.address();
+    defer free(fromAddress(body));
+    androidLog(4,fromAddress(tag),fromAddress(body));
+    return Ok(null);
+}
+
+unsafe fn editorView(host:&JNIHost,activity:&Pointer):Result<Pointer,string> {
+    const root=javaObject(host,activity,"findViewById","(I)Landroid/view/View;",[JValue.Int(16908290)])?;
+    const matches=newJavaObject(host,"java/util/ArrayList","()V",[])?;
+    const label=jniString(host,"Read-only editor")?;
+    javaVoid(host,root,"findViewsWithText","(Ljava/util/ArrayList;Ljava/lang/CharSequence;I)V",
+        [JValue.Object(matches.address()),JValue.Object(label.address()),JValue.Int(2)])?;
+    const count=javaInt(host,matches,"size","()I",[])?;
+    if count==0 { return Ok(nullPointer()); }
+    require(count==1,"read-only editor View was ambiguous")?;
+    return javaObject(host,matches,"get","(I)Ljava/lang/Object;",[JValue.Int(0)]);
+}
+
+unsafe fn inspectEditor(host:&JNIHost,editor:&Pointer,readOnly:bool):Result<null,string> {
+    require(!editor.isNull(),"read-only editor View is absent")?;
+    require(javaBoolean(host,editor,"isEnabled","()Z",[])? && javaBoolean(host,editor,"isFocusable","()Z",[])?,
+        "native editor is not focusable")?;
+    const cls=javaObject(host,editor,"getClass","()Ljava/lang/Class;",[])?;
+    const name=javaObject(host,cls,"getName","()Ljava/lang/String;",[])?;
+    const expected=match readOnly { true=>"dev.teyra.runtime.TeyraEdit$SelectableText", false=>"dev.teyra.runtime.TeyraEdit" };
+    require(javaStringBounded(host,name,96)?==expected,"native editor View class differs")?;
+    if readOnly {
+        require(javaBoolean(host,editor,"isTextSelectable","()Z",[])?,"native read-only editor is not selectable")?;
+        require(!javaBoolean(host,editor,"getShowSoftInputOnFocus","()Z",[])?, "read-only editor requested IME")?;
+    } else {
+        const multiline=(javaInt(host,editor,"getInputType","()I",[])?&131072)!=0;
+        require(multiline==(sample.mode==TextInputMode.Multiline),"editable View input mode differs")?;
+    }
+    const text=javaObject(host,editor,"getText","()Ljava/lang/CharSequence;",[])?;
+    const value=javaObject(host,text,"toString","()Ljava/lang/String;",[])?;
+    return require(javaStringBounded(host,value,64)?==sample.text,"native read-only text changed");
+}
+
+unsafe fn multilineProfile(owner:&AndroidActivityOwner):Result<bool,string> {
+    return withAndroidActivityOwnerJNI(owner,(_env:&Pointer,activity:&Pointer):Result<bool,string>=>withJNIHost((host:&JNIHost):Result<bool,string>=>{
+        const intent=javaObject(host,activity,"getIntent","()Landroid/content/Intent;",[])?;
+        const key=jniString(host,"readonly_multiline")?;
+        return javaBoolean(host,intent,"getBooleanExtra","(Ljava/lang/String;Z)Z",[JValue.Object(key.address()),JValue.Boolean(false)]);
+    })?)?;
+}
+
+unsafe fn checkMultilineLayout(host:&JNIHost,editor:&Pointer):Result<null,string>{
+    if sample.mode==TextInputMode.Multiline {
+        return require(javaInt(host,editor,"getLineCount","()I",[])?==2,"native read-only multiline layout differs");
+    }
+    return Ok(null);
+}
+
+unsafe fn action(host:&JNIHost,editor:&Pointer,kind:int,args:&Pointer):Result<bool,string> {
+    return javaBoolean(host,editor,"performAccessibilityAction","(ILandroid/os/Bundle;)Z",[JValue.Int(kind),JValue.Object(args.address())]);
+}
+
+unsafe fn beginMarkedInput(owner:&AndroidActivityOwner):Result<u64,string> {
+    return withAndroidActivityOwnerJNI(owner,(_env:&Pointer,activity:&Pointer):Result<u64,string>=>withJNIHost((host:&JNIHost):Result<u64,string>=>{
+        const editor=editorView(host,activity)?;
+        if editor.isNull() || !javaBoolean(host,editor,"hasFocus","()Z",[])? || !javaBoolean(host,editor,"hasWindowFocus","()Z",[])? {
+            return Ok(u64(0));
+        }
+        const info=newJavaObject(host,"android/view/inputmethod/EditorInfo","()V",[])?;
+        const input=javaObject(host,editor,"onCreateInputConnection","(Landroid/view/inputmethod/EditorInfo;)Landroid/view/inputmethod/InputConnection;",
+            [JValue.Object(info.address())])?;
+        require(javaBoolean(host,input,"beginBatchEdit","()Z",[])?, "read-only transition batch refused")?;
+        const composed=():Result<null,string>=>{
+            require(javaBoolean(host,input,"setSelection","(II)Z",[JValue.Int(1),JValue.Int(1)])?, "transition selection refused")?;
+            const marked=jniString(host,"λ")?;
+            return require(javaBoolean(host,input,"setComposingText","(Ljava/lang/CharSequence;ILandroid/view/inputmethod/TextAttribute;)Z",
+                [JValue.Object(marked.address()),JValue.Int(1),JValue.Object(0)])?, "transition preedit refused");
+        };
+        const result=composed();
+        javaBoolean(host,input,"endBatchEdit","()Z",[])?;
+        result?;
+        return Ok(javaGlobal(host,input)?.address());
+    })?)?;
+}
+
+unsafe fn checkReadonlyTransition(owner:&AndroidActivityOwner):Result<null,string> {
+    const held=heldInput;
+    require(held!=0,"missing retired editable connection")?;
+    return withAndroidActivityOwnerJNI(owner,(_env:&Pointer,activity:&Pointer):Result<null,string>=>withJNIHost((host:&JNIHost):Result<null,string>=>{
+        const input=fromAddress(held);
+        defer { javaDeleteGlobal(host,input); heldInput=0; }
+        const editor=editorView(host,activity)?;
+        unsafe inspectEditor(host,editor,true)?;
+        require(!javaBoolean(host,editor,"hasFocus","()Z",[])?, "replacement read-only View inherited the old platform focus")?;
+        const blocked=jniString(host,"discarded")?;
+        require(!javaBoolean(host,input,"commitText","(Ljava/lang/CharSequence;I)Z",[JValue.Object(blocked.address()),JValue.Int(1)])?,
+            "retired editable connection accepted a commit")?;
+        const leaked=javaObjectNullable(host,input,"getTextBeforeCursor","(II)Ljava/lang/CharSequence;",[JValue.Int(4),JValue.Int(0)])?;
+        return require(leaked.isNull(),"retired editable connection disclosed text");
+    })?)?;
+}
+
+unsafe fn selectText(owner:&AndroidActivityOwner):Result<bool,string> {
+    return withAndroidActivityOwnerJNI(owner,(_env:&Pointer,activity:&Pointer):Result<bool,string>=>withJNIHost((host:&JNIHost):Result<bool,string>=>{
+        const editor=editorView(host,activity)?;
+        if editor.isNull() || !javaBoolean(host,editor,"hasFocus","()Z",[])? || !javaBoolean(host,editor,"hasWindowFocus","()Z",[])? {
+            return Ok(false);
+        }
+        unsafe inspectEditor(host,editor,true)?;
+        const info=newJavaObject(host,"android/view/inputmethod/EditorInfo","()V",[])?;
+        const input=javaObjectNullable(host,editor,"onCreateInputConnection","(Landroid/view/inputmethod/EditorInfo;)Landroid/view/inputmethod/InputConnection;",
+            [JValue.Object(info.address())])?;
+        require(input.isNull(),"read-only editor admitted a new InputConnection")?;
+        const node=javaObject(host,editor,"createAccessibilityNodeInfo","()Landroid/view/accessibility/AccessibilityNodeInfo;",[])?;
+        const actions=javaInt(host,node,"getActions","()I",[])?;
+        require((actions&actionSetText)==0 && (actions&actionSetSelection)!=0 &&
+            !javaBoolean(host,node,"isEditable","()Z",[])?, "read-only node advertised editing")?;
+        const args=newJavaObject(host,"android/os/Bundle","()V",[])?;
+        const first=jniString(host,"ACTION_ARGUMENT_SELECTION_START_INT")?;
+        const last=jniString(host,"ACTION_ARGUMENT_SELECTION_END_INT")?;
+        javaVoid(host,args,"putInt","(Ljava/lang/String;I)V",[JValue.Object(first.address()),JValue.Int(1)])?;
+        javaVoid(host,args,"putInt","(Ljava/lang/String;I)V",[JValue.Object(last.address()),JValue.Int(sample.selectionEnd)])?;
+        require(action(host,editor,actionSetSelection,args)?,"Android refused accessible text selection")?;
+        return Ok(true);
+    })?)?;
+}
+
+unsafe fn copyAndRejectEdits(owner:&AndroidActivityOwner):Result<null,string> {
+    return withAndroidActivityOwnerJNI(owner,(_env:&Pointer,activity:&Pointer):Result<null,string>=>withJNIHost((host:&JNIHost):Result<null,string>=>{
+        const editor=editorView(host,activity)?;
+        require(javaInt(host,editor,"getSelectionStart","()I",[])?==1 && javaInt(host,editor,"getSelectionEnd","()I",[])?==sample.selectionEnd,
+            "repaint discarded native UTF-16 selection")?;
+        checkMultilineLayout(host,editor)?;
+        const service=jniString(host,"clipboard")?;
+        const clipboard=javaObject(host,activity,"getSystemService","(Ljava/lang/String;)Ljava/lang/Object;",[JValue.Object(service.address())])?;
+        require(!javaBoolean(host,clipboard,"hasPrimaryClip","()Z",[])?, "private proof clipboard is occupied")?;
+        require(action(host,editor,actionCopy,nullPointer())?,"Android refused read-only copy")?;
+        defer { javaVoid(host,clipboard,"clearPrimaryClip","()V",[]); }
+        const clip=javaObject(host,clipboard,"getPrimaryClip","()Landroid/content/ClipData;",[])?;
+        const item=javaObject(host,clip,"getItemAt","(I)Landroid/content/ClipData$Item;",[JValue.Int(0)])?;
+        const selected=javaObject(host,item,"getText","()Ljava/lang/CharSequence;",[])?;
+        const string=javaObject(host,selected,"toString","()Ljava/lang/String;",[])?;
+        require(javaStringBounded(host,string,64)?==sample.copied,"native clipboard changed the selected graphemes or newline")?;
+        require(!action(host,editor,actionPaste,nullPointer())?,"Android admitted read-only paste")?;
+        const args=newJavaObject(host,"android/os/Bundle","()V",[])?;
+        const name=jniString(host,"ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE")?;
+        const replacement=jniString(host,"rejected")?;
+        javaVoid(host,args,"putCharSequence","(Ljava/lang/String;Ljava/lang/CharSequence;)V",
+            [JValue.Object(name.address()),JValue.Object(replacement.address())])?;
+        require(!action(host,editor,actionSetText,args)?,"Android admitted read-only accessibility replacement")?;
+        return unsafe inspectEditor(host,editor,true);
+    })?)?;
+}
+
+fn wake(owner:&AndroidActivityOwner):Result<null,string> {
+    if phase==Phase.Editing {
+        const connection=unsafe beginMarkedInput(owner)?;
+        if connection!=0 {
+            heldInput=connection;
+            phase=Phase.Composing;
+        }
+    }
+    if phase==Phase.WaitingFocus && unsafe selectText(owner)? { phase=Phase.Selecting; }
+    return Ok(null);
+}
+
+fn drawn(owner:&AndroidActivityOwner,model:&Store<TextEditor>,readOnly:&Store<bool>):Result<null,string> {
+    require(canSuspend(),"read-only probe afterDraw retained JNI")?;
+    if phase==Phase.Initial || phase==Phase.Recreating {
+        const replacement=phase==Phase.Recreating;
+        const inspected=unsafe withAndroidActivityOwnerJNI(owner,(_env:&Pointer,activity:&Pointer):Result<null,string>=>
+            withJNIHost((host:&JNIHost):Result<null,string>=>{
+                const editor=unsafe editorView(host,activity)?;
+                unsafe inspectEditor(host,editor,replacement)?;
+                if replacement {
+                    require(unsafe javaInt(host,editor,"getSelectionStart","()I",[])?==1 &&
+                        unsafe javaInt(host,editor,"getSelectionEnd","()I",[])?==sample.selectionEnd, "recreated read-only range differs")?;
+                }
+                return Ok(null);
+            })?);
+        inspected??;
+        if phase==Phase.Initial { phase=Phase.Editing; return unsafe record("readonly.editable"); }
+        phase=Phase.Finished;
+        return unsafe record("readonly.recreated");
+    }
+    if phase==Phase.Composing && model.read(editor=>editor.preeditLength()>0)? {
+        require(model.read(editor=>editor.text()==sample.text && editor.displayText()==sample.marked)?,"transition lost the committed text")?;
+        phase=Phase.Switching;
+        unsafe record(match sample.mode==TextInputMode.Multiline {true=>"readonly.multiline-preedit",false=>"readonly.preedit aλΩ😀z"})?;
+        return readOnly.set(true);
+    }
+    if phase==Phase.Switching && model.read(editor=>editor.preeditLength()==0)? {
+        require(model.read(editor=>editor.text()==sample.text)?,"read-only transition changed committed text")?;
+        unsafe checkReadonlyTransition(owner)?;
+        phase=Phase.WaitingFocus;
+        return unsafe record("readonly.switched");
+    }
+    if phase==Phase.Selecting && model.read(editor=>editor.selectionStart()==1 && editor.selectionEnd()==sample.selectionEnd)? {
+        require(model.read(editor=>editor.text()==sample.text && editor.preeditLength()==0)?,"selection mutated the read-only model")?;
+        unsafe copyAndRejectEdits(owner)?;
+        phase=Phase.Verified;
+        return unsafe record(match sample.mode==TextInputMode.Multiline {true=>"readonly.multiline-selected-copied 1:5",false=>"readonly.selected-copied Ω😀"});
+    }
+    return Ok(null);
+}
+
+unsafe fn retainMultilineView(owner:&AndroidActivityOwner):Result<null,string>{
+    return withAndroidActivityOwnerJNI(owner,(_env:&Pointer,activity:&Pointer):Result<null,string>=>withJNIHost((host:&JNIHost):Result<null,string>=>{
+        const editor=editorView(host,activity)?;
+        require(!editor.isNull(),"multiline read-only View is missing")?;
+        heldReadOnlyView=javaGlobal(host,editor)?.address();
+        return Ok(null);
+    })?)?;
+}
+
+unsafe fn checkRetiredMultilineView(owner:&AndroidActivityOwner):Result<null,string>{
+    const address=heldReadOnlyView;
+    require(address!=0,"retired multiline read-only View is absent")?;
+    return withAndroidActivityOwnerJNI(owner,(_env:&Pointer,_activity:&Pointer):Result<null,string>=>withJNIHost((host:&JNIHost):Result<null,string>=>{
+        const view=fromAddress(address);
+        defer { javaDeleteGlobal(host,view); heldReadOnlyView=0; }
+        require(javaObjectNullable(host,view,"getParent","()Landroid/view/ViewParent;",[])?.isNull()
+            && !javaBoolean(host,view,"hasFocus","()Z",[])?, "retired multiline read-only View is still attached or focused")?;
+        const info=newJavaObject(host,"android/view/inputmethod/EditorInfo","()V",[])?;
+        return require(javaObjectNullable(host,view,"onCreateInputConnection","(Landroid/view/inputmethod/EditorInfo;)Landroid/view/inputmethod/InputConnection;",
+            [JValue.Object(info.address())])?.isNull(),"retired read-only View admitted an InputConnection");
+    })?)?;
+}
+
+fn activate(owner:&AndroidActivityOwner,model:&Store<TextEditor>,generation:int):Result<null,string> {
+    require(canSuspend() && model.read(editor=>editor.text()==sample.text)?,"read-only model changed before Activity action")?;
+    if generation==1 {
+        require(phase==Phase.Verified,"recreation requested before read-only checks")?;
+        retainedAnchor=model.read(editor=>editor.anchor())?;
+        retainedFocus=model.read(editor=>editor.cursor())?;
+        if sample.mode==TextInputMode.Multiline { unsafe retainMultilineView(owner)?; }
+        phase=Phase.Recreating;
+        return require(owner.withActivity(activity=>activity.recreate())??,"read-only Activity recreation failed");
+    }
+    require(phase==Phase.Finished,"finish requested before recreation")?;
+    if sample.mode==TextInputMode.Multiline {
+        unsafe withAndroidActivityOwnerJNI(owner,(_env:&Pointer,activity:&Pointer):Result<null,string>=>
+            withJNIHost((host:&JNIHost):Result<null,string>=>unsafe checkMultilineLayout(host,unsafe editorView(host,activity)?))?)??;
+        unsafe record("readonly.recreated-multiline-lines 2")?;
+    }
+    return require(owner.withActivity(activity=>activity.finish())??,"read-only Activity finish failed");
+}
+
+fn ready(owner:&AndroidActivityOwner,pump:&AndroidActivityDispatch):Result<null,string> {
+    cycle+=1;
+    require(cycle<=2,"unexpected extra read-only Activity")?;
+    if cycle==1 && unsafe multilineProfile(owner)? {
+        sample=new ProbeSample {
+            text:"aΩ\n😀z",marked:"aλΩ\n😀z",copied:"Ω\n😀",selectionEnd:5,mode:TextInputMode.Multiline
+        };
+    }
+    if cycle==2 {
+        const retired=match clone(previous) { surface:AndroidSurface=>surface, null=>{return Err("missing retired Surface");} };
+        require(!requestAndroidSurfaceDraw(retired) && androidSurfaceCleanupComplete(retired)?,"retired Surface accepted redraw")?;
+        previous=null;
+        if sample.mode==TextInputMode.Multiline {
+            unsafe checkRetiredMultilineView(owner)?;
+            unsafe record("readonly.retired-multiline-view")?;
+        }
+    }
+    const generation=cycle;
+    const retained=clone(owner);
+    let editor=TextEditor.make(sample.text);
+    if generation==2 { editor.select(retainedAnchor,retainedFocus)?; }
+    const model=store(editor);
+    const readOnly=store(generation==2);
+    // Keep the lifecycle Button below Android's floating selection toolbar.
+    const surface=unsafe mountAndroidUi(owner,pump,_size=>Node.Column(new Column {padding:20.0,gap:104.0,children:[
+        Node.TextInput(new TextInput {key:2,label:"Read-only editor",model:clone(model),width:260.0,size:21.0,
+            background:u32(0xff37536c),mode:sample.mode,
+            readOnly:match readOnly.read(value=>value) { Ok(value)=>value,Err(error)=>{panic(error);} }}),
+        Node.Button(new Button {key:3,value:match generation==1 { true=>"Recreate", false=>"Finish" },width:180.0,onClick:()=>{
+            match activate(retained,model,generation) { Ok(_)=>{},Err(error)=>{unsafe record("readonly.error "+error);} }
+        }})
+    ]}),(result:&Result<null,string>)=>{
+        match &result { Ok(_)=>{closed+=1;},Err(error)=>{unsafe record("readonly.error "+error);} }
+    })?;
+    active=clone(surface);
+    if cycle==1 { previous=clone(surface); pump.subscribe(()=>wake(retained),()=>{})?; }
+    return setAndroidSurfaceAfterDraw(surface,()=>drawn(retained,model,readOnly));
+}
+
+fn lifecycle(event:ActivityEvent):Result<null,string> {
+    const surface=match clone(active) { value:AndroidSurface=>value, null=>{return Ok(null);} };
+    if event==ActivityEvent.Resume { return unsafe setAndroidSurfaceActive(surface,true); }
+    if event==ActivityEvent.Pause { return unsafe setAndroidSurfaceActive(surface,false); }
+    return Ok(null);
+}
+
+fn closing(owner:&AndroidActivityOwner):Result<null,string> {
+    if heldInput!=0 {
+        const held=heldInput;
+        unsafe withAndroidActivityOwnerCleanupJNI(owner,(_env:&Pointer,_activity:&Pointer):Result<null,string>=>
+            withJNIHost((host:&JNIHost)=>javaDeleteGlobal(host,fromAddress(held)))?)??;
+        heldInput=0;
+    }
+    if heldReadOnlyView!=0 && phase!=Phase.Recreating {
+        const address=heldReadOnlyView;
+        unsafe withAndroidActivityOwnerCleanupJNI(owner,(_env:&Pointer,_activity:&Pointer):Result<null,string>=>
+            withJNIHost((host:&JNIHost)=>javaDeleteGlobal(host,fromAddress(address)))?)??;
+        heldReadOnlyView=0;
+    }
+    const surface=match clone(active) { value:AndroidSurface=>value, null=>{return Err("closing read-only input has no Surface");} };
+    active=null;
+    require(canSuspend() && androidSurfaceCleanupComplete(surface)? && closed==cycle,"read-only input owner did not close")?;
+    unsafe record("readonly.cleaned "+toString(cycle))?;
+    if cycle==2 {
+        unsafe record(match sample.mode==TextInputMode.Multiline {true=>"ANDROID_READONLY_MULTILINE_INPUT_OK",false=>"ANDROID_READONLY_TEXT_INPUT_OK"})?;
+    }
+    return Ok(null);
+}
+
+export native unsafe fn TeyraReadonlyInput_onCreate(activity:Pointer,saved:Pointer,size:u64) {
+    if !isAndroidComponentMainThread() { return; }
+    if !configured {
+        match configureNativeActivityApplication("libteyra_canvas.so",new AndroidActivityApplication {ready:ready,lifecycle:lifecycle,closing:closing}) {
+            Ok(_)=>{configured=true;},Err(error)=>{record("readonly.error "+error);return;}
+        }
+    }
+    ANativeActivity_onCreate(activity,saved,size);
+}

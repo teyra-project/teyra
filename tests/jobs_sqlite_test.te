@@ -1,0 +1,224 @@
+// Live SQLite backend tests: durable enqueue/claim/ack/nack, idempotency across
+// reopen, crash/restart lease recovery, two connections, terminal bounds and
+// pruning. Run with --memory-check in the focused gate.
+import {
+    expect
+}
+from "std/testing";
+import {
+    Job, JobBackend, JobLease, JobNackOutcome, JobPayload, JobPayloadKind, JobQueue, JobRequest, JobsError, JobsErrorKind, JobsPolicy, openJobQueue
+}
+from "std/jobs";
+import {
+    sqliteJobBackend
+}
+from "std/jobs/sqlite";
+import {
+    BackoffPolicy
+}
+from "std/resilience";
+import {
+    toString
+}
+from "std/text";
+import {
+    removeFile
+}
+from "std/fs";
+fn ok<T>(value: Result<T, JobsError>): T => match value {
+    Ok(found) => found, Err(error) => panic(error.rule),
+};
+fn failure<T>(value: Result<T, JobsError>): JobsError => match value {
+    Ok(_) => panic("expected a job queue failure"), Err(error) => error,
+};
+fn policy(): JobsPolicy => new JobsPolicy {
+    maxAttempts: 3, visibilityMs: 100, maxPending: 64, maxDone: 64, maxDeadLetters: 8, backoff: new BackoffPolicy {
+        baseDelayMs: 50, maxDelayMs: 500, multiplier: 2, jitterPercent: 0, seed: u64(11)
+    }
+};
+fn backendOf(path: &string, settings: &JobsPolicy): JobBackend => match sqliteJobBackend(path, settings) {
+    Ok(value) => value, Err(error) => panic(error.rule),
+};
+fn queueOf(backend: &JobBackend, settings: &JobsPolicy): JobQueue => match openJobQueue(backend, settings, () => i64(0)) {
+    Ok(value) => value, Err(error) => panic(error.rule),
+};
+fn leaseOf(value: JobLease | null): JobLease => match value {
+    value: JobLease => value, null => panic("claim returned no job"),
+};
+fn removeDb(path: &string) {
+    match removeFile(path) {
+        Ok(_) => {}, Err(_) => {},
+    }
+}
+
+test "SQLite persists enqueue, claim, ack and idempotency across reopen" {
+    const path = "/tmp/teyra-jobs-sqlite-basic.sqlite";
+    removeDb(path);
+    const settings = policy();
+    const backend = backendOf(path, &settings);
+    const jobs = queueOf(&backend, &settings);
+    const first = ok(jobs.enqueueAt(new JobRequest {
+        kind: "persist", idempotencyKey: "stable", payload: new JobPayload {
+            kind: JobPayloadKind.Bytes, bytes: [u8(104), u8(105)]
+        }
+    }, 1000));
+    const lease = leaseOf(ok(jobs.claimAt(1000, 100)));
+    ok(jobs.ackAt(&lease, 1001));
+    jobs.close();
+    const reopened = backendOf(path, &settings);
+    const second = queueOf(&reopened, &settings);
+    expect(ok(second.stats()).done).toBe(1);
+    const duplicate = ok(second.enqueueAt(new JobRequest {
+        kind: "persist", idempotencyKey: "stable"
+    }, 2000));
+    expect(duplicate.id).toBe(first.id);
+    expect(ok(second.stats()).total()).toBe(1);
+    second.close();
+    removeDb(path);
+}
+
+test "SQLite recovers an abandoned lease after restart" {
+    const path = "/tmp/teyra-jobs-sqlite-restart.sqlite";
+    removeDb(path);
+    const settings = policy();
+    const backend = backendOf(path, &settings);
+    const jobs = queueOf(&backend, &settings);
+    const job = ok(jobs.enqueueAt(new JobRequest {
+        kind: "crash", maxAttempts: 3
+    }, 1000));
+    const leased = leaseOf(ok(jobs.claimAt(1000, 100)));
+    expect(leased.job.id).toBe(job.id);
+    jobs.close();
+    const reopened = backendOf(path, &settings);
+    const second = queueOf(&reopened, &settings);
+    expect(ok(second.stats()).running).toBe(1);
+    const recovered = leaseOf(ok(second.claimAt(1101, 100)));
+    expect(recovered.job.id).toBe(job.id);
+    expect(recovered.job.attempts).toBe(2);
+    expect(failure(second.ackAt(&leased, 1101)).kind).toBe(JobsErrorKind.LeaseMismatch);
+    ok(second.ackAt(&recovered, 1102));
+    expect(ok(second.stats()).done).toBe(1);
+    second.close();
+    removeDb(path);
+}
+
+test "SQLite retries with bounded backoff and dead-letters in one transaction" {
+    const path = "/tmp/teyra-jobs-sqlite-retry.sqlite";
+    removeDb(path);
+    const settings = new JobsPolicy {
+        maxAttempts: 2, visibilityMs: 100, maxPending: 8, maxDone: 8, maxDeadLetters: 4, backoff: new BackoffPolicy {
+            baseDelayMs: 50, maxDelayMs: 500, multiplier: 2, jitterPercent: 0, seed: u64(5)
+        }
+    };
+    const backend = backendOf(path, &settings);
+    const jobs = queueOf(&backend, &settings);
+    const job = ok(jobs.enqueueAt(new JobRequest {
+        kind: "retry", maxAttempts: 2
+    }, 0));
+    const first = leaseOf(ok(jobs.claimAt(0, 100)));
+    expect(match ok(jobs.nackAt(&first, "first", 0)) {
+        JobNackOutcome.Retried => true, _ => false,
+    }).toBeTrue();
+    const pending = match ok(jobs.get(job.id)) {
+        value: Job => value, null => panic("retry job disappeared"),
+    };
+    expect(pending.runAtMs).toBe(50);
+    expect(ok(jobs.claimAt(49, 100))).toBeNull();
+    const second = leaseOf(ok(jobs.claimAt(50, 100)));
+    expect(second.job.attempts).toBe(2);
+    expect(match ok(jobs.nackAt(&second, "second", 50)) {
+        JobNackOutcome.DeadLettered => true, _ => false,
+    }).toBeTrue();
+    expect(ok(jobs.stats()).deadLetters).toBe(1);
+    const dead = ok(jobs.deadLetters(4));
+    expect(dead.length).toBe(1);
+    expect(dead[0].id).toBe(job.id);
+    jobs.close();
+    removeDb(path);
+}
+
+test "two SQLite connections never claim the same row" {
+    const path = "/tmp/teyra-jobs-sqlite-two-workers.sqlite";
+    removeDb(path);
+    const settings = new JobsPolicy {
+        maxAttempts: 3, visibilityMs: 100, maxPending: 64, maxDone: 64, maxDeadLetters: 8
+    };
+    const firstBackend = backendOf(path, &settings);
+    const secondBackend = backendOf(path, &settings);
+    const first = queueOf(&firstBackend, &settings);
+    const second = queueOf(&secondBackend, &settings);
+    let index = 0;
+    while index < 12 {
+        ok(first.enqueueAt(new JobRequest {
+            kind: "shared", idempotencyKey: "job-" + toString(index)
+        }, 0));
+        index += 1;
+    }
+    let seen: u64[] = [];
+    let turn = 0;
+    while turn < 12 {
+        const lease = match turn % 2 {
+            0 => leaseOf(ok(first.claimAt(0, 100))), _ => leaseOf(ok(second.claimAt(0, 100))),
+        };
+        let duplicate = false;
+        let scan = 0;
+        while scan < seen.length {
+            if seen[scan] == lease.job.id {
+                duplicate = true;
+            }
+            scan += 1;
+        }
+        expect(duplicate).toBeFalse();
+        seen.push(lease.job.id);
+        match turn % 2 {
+            0 => ok(first.ackAt(&lease, 1)), _ => ok(second.ackAt(&lease, 1)),
+        };
+        turn += 1;
+    }
+    expect(seen.length).toBe(12);
+    first.close();
+    second.close();
+    removeDb(path);
+}
+
+test "SQLite bounds terminal rows and prunes both terminal partitions" {
+    const path = "/tmp/teyra-jobs-sqlite-prune.sqlite";
+    removeDb(path);
+    const settings = new JobsPolicy {
+        maxAttempts: 1, visibilityMs: 100, maxPending: 16, maxDone: 2, maxDeadLetters: 1
+    };
+    const backend = backendOf(path, &settings);
+    const jobs = queueOf(&backend, &settings);
+    let index = 0;
+    while index < 3 {
+        const job = ok(jobs.enqueueAt(new JobRequest {
+            kind: "done"
+        }, 0));
+        const lease = leaseOf(ok(jobs.claimAt(0, 100)));
+        ok(jobs.ackAt(&lease, i64(index + 1)));
+        index += 1;
+    }
+    expect(ok(jobs.stats()).done).toBe(2);
+    let deadIds: u64[] = [];
+    index = 0;
+    while index < 2 {
+        const job = ok(jobs.enqueueAt(new JobRequest {
+            kind: "dead", maxAttempts: 1
+        }, 10));
+        const lease = leaseOf(ok(jobs.claimAt(10, 100)));
+        expect(match ok(jobs.nackAt(&lease, "expired", 10)) {
+            JobNackOutcome.DeadLettered => true, _ => false,
+        }).toBeTrue();
+        deadIds.push(job.id);
+        index += 1;
+    }
+    expect(ok(jobs.stats()).deadLetters).toBe(1);
+    const dead = ok(jobs.deadLetters(8));
+    expect(dead.length).toBe(1);
+    expect(dead[0].id).toBe(deadIds[1]);
+    const pruned = ok(jobs.prune(100, 8));
+    expect(pruned).toBe(3);
+    expect(ok(jobs.stats()).total()).toBe(0);
+    jobs.close();
+    removeDb(path);
+}

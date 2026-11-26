@@ -7,9 +7,9 @@ const {Views,parseLayouts,recordLayout,layoutSize,futurePayload,parseType,elemen
 const {EventEmitter} = require('node:events');
 const {contributes} = require('../package.json');
 
-test('debug launch contributes Veyra source breakpoints and backend-neutral parameters', () => {
-  assert.deepEqual(contributes.breakpoints, [{language:'veyra'}]);
-  const entry = contributes.debuggers.find(debug => debug.type === 'veyra');
+test('debug launch contributes Teyra source breakpoints and backend-neutral parameters', () => {
+  assert.deepEqual(contributes.breakpoints, [{language:'teyra'}]);
+  const entry = contributes.debuggers.find(debug => debug.type === 'teyra');
   assert.deepEqual(entry.configurationAttributes.launch.required, ['program']);
   assert.equal(entry.initialConfigurations[0].request, 'launch');
 });

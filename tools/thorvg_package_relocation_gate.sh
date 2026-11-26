@@ -2,11 +2,11 @@
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
-  echo "usage: $0 <accepted-veyra-executable> <task-root> <fresh-output-root>" >&2
+  echo "usage: $0 <accepted-teyra-executable> <task-root> <fresh-output-root>" >&2
   exit 64
 fi
 
-veyra_bin="$1"
+teyra_bin="$1"
 task_root="$2"
 out_root="$3"
 archive="${THORVG_ARCHIVE:-/tmp/thorvg-v1.1.2.tar.gz}"
@@ -15,7 +15,7 @@ local_library="${THORVG_LIBRARY_PATH:-/tmp/thorvg-build-1.1.2/src/libthorvg-1.1.
 expected_archive="cd466f4abf2522a6dcdc1a69a75d04a214b7163c89731fb8481eceaa6cb73842"
 expected_library="${THORVG_EXPECTED_LIBRARY_SHA256:-e2ed31bdf7fd88168ec9fb99e8584a0fcc9fc538da56a4858ea3ae7334041bd6}"
 
-if [[ ! -x "$veyra_bin" || ! -d "$task_root/std" || ! -f "$archive" || ! -d "$source_tree" || ! -f "$local_library" ]]; then
+if [[ ! -x "$teyra_bin" || ! -d "$task_root/std" || ! -f "$archive" || ! -d "$source_tree" || ! -f "$local_library" ]]; then
   echo "missing accepted compiler, task std source, pinned archive, source tree, or local library" >&2
   exit 66
 fi
@@ -40,7 +40,7 @@ export PATH="$out_root/no-network/curl-bin:$tool_bin:/usr/bin:/bin"
 
 archive_hash="$(/usr/bin/shasum -a 256 "$archive" | /usr/bin/awk '{print $1}')"
 library_hash="$(/usr/bin/shasum -a 256 "$local_library" | /usr/bin/awk '{print $1}')"
-compiler_hash="$(/usr/bin/shasum -a 256 "$veyra_bin" | /usr/bin/awk '{print $1}')"
+compiler_hash="$(/usr/bin/shasum -a 256 "$teyra_bin" | /usr/bin/awk '{print $1}')"
 if [[ "$archive_hash" != "$expected_archive" || "$library_hash" != "$expected_library" ]]; then
   echo "pinned local archive or dylib hash mismatch" >&2
   exit 65
@@ -86,13 +86,13 @@ fi
 # This test overlay changes only the ThorVG library identifier to a relative
 # staged path and the two newly collected module imports to task-local paths.
 # Production source and shared catalogs are untouched.
-/bin/cp "$task_root/std/media_svg.ve" "$out_root/package/tests/media_svg.ve"
-/bin/cp "$task_root/std/media_lottie.ve" "$out_root/package/tests/media_lottie.ve"
-/bin/cp "$task_root/std/media_svg_test.ve" "$out_root/package/tests/svg_test.ve"
-/bin/cp "$task_root/std/media_lottie_test.ve" "$out_root/package/tests/lottie_test.ve"
-/usr/bin/perl -pi -e 's/from "thorvg"/from "\.\.\/lib\/libthorvg-1.1.dylib"/g' "$out_root/package/tests/media_svg.ve" "$out_root/package/tests/media_lottie.ve"
-/usr/bin/perl -pi -e 's/from "std\/media\/svg"/from "\.\/media_svg"/g' "$out_root/package/tests/svg_test.ve"
-/usr/bin/perl -pi -e 's/from "std\/media\/lottie"/from "\.\/media_lottie"/g' "$out_root/package/tests/lottie_test.ve"
+/bin/cp "$task_root/std/media_svg.te" "$out_root/package/tests/media_svg.te"
+/bin/cp "$task_root/std/media_lottie.te" "$out_root/package/tests/media_lottie.te"
+/bin/cp "$task_root/std/media_svg_test.te" "$out_root/package/tests/svg_test.te"
+/bin/cp "$task_root/std/media_lottie_test.te" "$out_root/package/tests/lottie_test.te"
+/usr/bin/perl -pi -e 's/from "thorvg"/from "\.\.\/lib\/libthorvg-1.1.dylib"/g' "$out_root/package/tests/media_svg.te" "$out_root/package/tests/media_lottie.te"
+/usr/bin/perl -pi -e 's/from "std\/media\/svg"/from "\.\/media_svg"/g' "$out_root/package/tests/svg_test.te"
+/usr/bin/perl -pi -e 's/from "std\/media\/lottie"/from "\.\/media_lottie"/g' "$out_root/package/tests/lottie_test.te"
 /bin/cp "$task_root/fixtures/lottie-two-color-layers.json" "$out_root/package/fixtures/lottie-two-color-layers.json"
 
 if [[ "${DYLD_LIBRARY_PATH+x}" == x || "${DYLD_FRAMEWORK_PATH+x}" == x || "${DYLD_FALLBACK_LIBRARY_PATH+x}" == x ]]; then
@@ -104,9 +104,9 @@ receipt="$out_root/receipt.txt"
 {
   echo "source_archive=$archive"
   echo "source_archive_sha256=$archive_hash"
-  echo "compiler=$veyra_bin"
+  echo "compiler=$teyra_bin"
   echo "compiler_sha256=$compiler_hash"
-  echo "compiler_version_output=$($veyra_bin --version 2>&1 | /usr/bin/tr '\n' ' ')"
+  echo "compiler_version_output=$($teyra_bin --version 2>&1 | /usr/bin/tr '\n' ' ')"
   echo "clang_version_output=$(/usr/bin/clang --version 2>&1 | /usr/bin/head -n 1)"
   echo "ninja_version=$(${NINJA_BIN:-ninja} --version)"
   echo "source_archive_extraction=byte-identical to $source_tree (diff -qr exit 0)"
@@ -121,12 +121,12 @@ receipt="$out_root/receipt.txt"
   echo "feature_profile=cpu,shared,capi,threads,svg,lottie; Meson 1.12.1 profile recorded in build receipt"
   echo "build_input=$local_library"
   echo "relocation=package tree copied to a fresh directory and loaded via module-relative dlopen path; DYLD_* overrides unset"
-  echo "test_command=$veyra_bin test $out_root/relocated/tests/svg_test.ve $out_root/relocated/tests/lottie_test.ve --jobs 1 --memory-check"
+  echo "test_command=$teyra_bin test $out_root/relocated/tests/svg_test.te $out_root/relocated/tests/lottie_test.te --jobs 1 --memory-check"
   echo "gate_source_commit=$(/usr/bin/git -C "$task_root" rev-parse HEAD)"
   echo "build_script_sha256=$(/usr/bin/shasum -a 256 "$task_root/tools/build_thorvg_1_1_2.sh" | /usr/bin/awk '{print $1}')"
   echo "package_gate_script_sha256=$(/usr/bin/shasum -a 256 "$task_root/tools/thorvg_package_relocation_gate.sh" | /usr/bin/awk '{print $1}')"
-  echo "svg_module_sha256=$(/usr/bin/shasum -a 256 "$task_root/std/media_svg.ve" | /usr/bin/awk '{print $1}')"
-  echo "lottie_module_sha256=$(/usr/bin/shasum -a 256 "$task_root/std/media_lottie.ve" | /usr/bin/awk '{print $1}')"
+  echo "svg_module_sha256=$(/usr/bin/shasum -a 256 "$task_root/std/media_svg.te" | /usr/bin/awk '{print $1}')"
+  echo "lottie_module_sha256=$(/usr/bin/shasum -a 256 "$task_root/std/media_lottie.te" | /usr/bin/awk '{print $1}')"
   echo "lottie_fixture_sha256=$(/usr/bin/shasum -a 256 "$task_root/fixtures/lottie-two-color-layers.json" | /usr/bin/awk '{print $1}')"
 } > "$receipt"
 
@@ -136,8 +136,8 @@ receipt="$out_root/receipt.txt"
 /bin/cp -R "$out_root/package" "$out_root/relocated"
 cd "$out_root/relocated"
 unset DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH DYLD_FALLBACK_LIBRARY_PATH
-export VEYRA_STD_SOURCE_DIR="$task_root/std"
-"$veyra_bin" test "$out_root/relocated/tests/svg_test.ve" "$out_root/relocated/tests/lottie_test.ve" --jobs 1 --memory-check 2>&1 | /usr/bin/tee "$out_root/runtime.log"
+export TEYRA_STD_SOURCE_DIR="$task_root/std"
+"$teyra_bin" test "$out_root/relocated/tests/svg_test.te" "$out_root/relocated/tests/lottie_test.te" --jobs 1 --memory-check 2>&1 | /usr/bin/tee "$out_root/runtime.log"
 
 echo "runtime_result=passed" >> "$receipt"
 echo "runtime_log_sha256=$(/usr/bin/shasum -a 256 "$out_root/runtime.log" | /usr/bin/awk '{print $1}')" >> "$receipt"

@@ -8,7 +8,7 @@ fixture_dir=$(cd "$(dirname "$0")" && pwd)
 timeout_bin=${TIMEOUT_BIN:-gtimeout}
 ossl=${OPENSSL_BIN:-openssl}
 mkdir -p "$out"; umask 077
-creds=$(mktemp -d "${TMPDIR:-/tmp}/veyra-grpc-test.XXXXXXXX")
+creds=$(mktemp -d "${TMPDIR:-/tmp}/teyra-grpc-test.XXXXXXXX")
 peer=''
 cleanup() {
   if [[ -n "$peer" ]]; then kill "$peer" 2>/dev/null || true; wait "$peer" 2>/dev/null || true; fi

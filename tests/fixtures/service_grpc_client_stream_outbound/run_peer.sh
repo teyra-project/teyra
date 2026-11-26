@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 server=${1:?pinned grpc-go interop server}
-client=${2:?Veyra TLS upload fixture}
+client=${2:?Teyra TLS upload fixture}
 pki=${3:?synthetic certificate directory}
 out=${4:?new evidence directory}
 mkdir "$out" "$out/client-trust"

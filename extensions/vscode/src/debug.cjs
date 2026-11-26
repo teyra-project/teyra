@@ -3,13 +3,13 @@ const path = require('node:path');
 const {executable} = require('./server.cjs');
 
 async function nativeAdapter({backend = 'lldb', configured, trusted, platform = process.platform, searchPath = process.env.PATH || ''}) {
-  if (!trusted) throw new Error('Debugging Veyra programs requires a trusted workspace.');
-  if (backend !== 'lldb' && backend !== 'gdb') throw new Error('Veyra debugger must be lldb or gdb.');
+  if (!trusted) throw new Error('Debugging Teyra programs requires a trusted workspace.');
+  if (backend !== 'lldb' && backend !== 'gdb') throw new Error('Teyra debugger must be lldb or gdb.');
   const name = backend === 'lldb' ? 'lldb-dap' : 'gdb';
   const args = backend === 'lldb' ? [] : ['--nx', '--quiet', '--interpreter=dap'];
   if (configured) {
     if (!path.isAbsolute(configured) || !await executable(configured)) {
-      throw new Error('The configured Veyra debug adapter must be an absolute executable path.');
+      throw new Error('The configured Teyra debug adapter must be an absolute executable path.');
     }
     return {command: configured, args};
   }
@@ -21,7 +21,7 @@ async function nativeAdapter({backend = 'lldb', configured, trusted, platform = 
   if (platform === 'darwin' && backend === 'lldb' && await executable('/usr/bin/xcrun')) {
     return {command: '/usr/bin/xcrun', args: ['lldb-dap']};
   }
-  throw new Error('Install ' + name + ' or set the absolute adapter executable in your Veyra debug configuration.');
+  throw new Error('Install ' + name + ' or set the absolute adapter executable in your Teyra debug configuration.');
 }
 
 async function nativeAdapterWithViews(options) {
@@ -34,7 +34,7 @@ async function nativeAdapterWithViews(options) {
 }
 
 function registerDebug(vscode) {
-  return vscode.debug.registerDebugAdapterDescriptorFactory('veyra', {
+  return vscode.debug.registerDebugAdapterDescriptorFactory('teyra', {
     async createDebugAdapterDescriptor(session) {
       const result = await nativeAdapterWithViews({
         backend: session.configuration.backend,

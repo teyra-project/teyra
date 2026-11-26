@@ -2,11 +2,11 @@
 # Run every checked-in conformance suite and fixture validator.
 #
 # Usage:
-#   [VEYRA=/path/to/veyra] tools/conformance_all.sh [--jobs N]
+#   [TEYRA=/path/to/teyra] tools/conformance_all.sh [--jobs N]
 #       [--receipt-dir PATH] [--work-dir PATH] [--keep-work]
 #
 # Suites run in a bounded process pool. Each suite gets a private work tree
-# with its own .veyra build cache and dist directory, so concurrent suites do
+# with its own .teyra build cache and dist directory, so concurrent suites do
 # not share the compiler build lock or overwrite one another's artifacts. The
 # checked-in tools remain read-only: the runner copies only the suite entry
 # file and links the source trees it may import.
@@ -29,7 +29,7 @@ set -u
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root" || exit 2
-veyra=${VEYRA:-"$root/bin/veyra"}
+teyra=${TEYRA:-"$root/bin/teyra"}
 
 usage() {
     echo "usage: tools/conformance_all.sh [--jobs N] [--receipt-dir PATH]" >&2
@@ -82,8 +82,8 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ ! -x "$veyra" ]; then
-    echo "conformance: compiler is not executable: $veyra" >&2
+if [ ! -x "$teyra" ]; then
+    echo "conformance: compiler is not executable: $teyra" >&2
     exit 2
 fi
 
@@ -198,7 +198,7 @@ trap 'exit 143' TERM
 if [ -n "$receipt_dir" ]; then
     mkdir -p "$receipt_dir" || exit 2
 else
-    receipt_dir=$(mktemp -d "${TMPDIR:-/tmp}/veyra-conformance.XXXXXX") || exit 2
+    receipt_dir=$(mktemp -d "${TMPDIR:-/tmp}/teyra-conformance.XXXXXX") || exit 2
     own_receipts=1
 fi
 
@@ -217,7 +217,7 @@ if [ -n "$work_dir" ]; then
     fi
     work=$work_dir
 else
-    work=$(mktemp -d "${TMPDIR:-/tmp}/veyra-conformance-work.XXXXXX") || exit 2
+    work=$(mktemp -d "${TMPDIR:-/tmp}/teyra-conformance-work.XXXXXX") || exit 2
     own_work=1
 fi
 
@@ -226,17 +226,17 @@ prepare_suite() {
     folder=$work/$name
     mkdir -p "$folder/tools" || return 1
     case $name in
-        json) script=conformance.ve ;;
-        http1) script=http1_conformance.ve ;;
-        http2) script=http2_conformance.ve ;;
-        protobuf) script=protobuf_conformance.ve ;;
-        sql-plan) script=sql_plan_conformance.ve ;;
-        unicode) script=unicode_conformance.ve ;;
-        memory-spec) script=memory_spec_fixtures.ve ;;
+        json) script=conformance.te ;;
+        http1) script=http1_conformance.te ;;
+        http2) script=http2_conformance.te ;;
+        protobuf) script=protobuf_conformance.te ;;
+        sql-plan) script=sql_plan_conformance.te ;;
+        unicode) script=unicode_conformance.te ;;
+        memory-spec) script=memory_spec_fixtures.te ;;
         *) return 1 ;;
     esac
     cp "$root/tools/$script" "$folder/tools/$script" || return 1
-    # Relative module imports such as ../std/protobuf_struct.ve resolve inside
+    # Relative module imports such as ../std/protobuf_struct.te resolve inside
     # the private tree. Source roots are linked, never copied or modified.
     for resource in compiler std runtime extensions native tests docs fixtures third_party; do
         if [ -e "$root/$resource" ] && [ ! -e "$folder/$resource" ]; then
@@ -250,19 +250,19 @@ run_suite() {
     name=$1
     folder=$work/$name
     case $name in
-        json) script=conformance.ve; set -- --manifest tests/conformance/manifest.json ;;
-        http1) script=http1_conformance.ve; set -- --manifest tests/conformance/http1/manifest.json ;;
-        http2) script=http2_conformance.ve; set -- --manifest tests/conformance/http2/manifest.json ;;
-        protobuf) script=protobuf_conformance.ve; set -- --manifest tests/conformance/protobuf/manifest.json ;;
-        sql-plan) script=sql_plan_conformance.ve; set -- --manifest tests/conformance/sql-plan/manifest.json ;;
-        unicode) script=unicode_conformance.ve; set -- --manifest tests/conformance/unicode-manifest.json ;;
-        memory-spec) script=memory_spec_fixtures.ve; set -- --root "$root" ;;
+        json) script=conformance.te; set -- --manifest tests/conformance/manifest.json ;;
+        http1) script=http1_conformance.te; set -- --manifest tests/conformance/http1/manifest.json ;;
+        http2) script=http2_conformance.te; set -- --manifest tests/conformance/http2/manifest.json ;;
+        protobuf) script=protobuf_conformance.te; set -- --manifest tests/conformance/protobuf/manifest.json ;;
+        sql-plan) script=sql_plan_conformance.te; set -- --manifest tests/conformance/sql-plan/manifest.json ;;
+        unicode) script=unicode_conformance.te; set -- --manifest tests/conformance/unicode-manifest.json ;;
+        memory-spec) script=memory_spec_fixtures.te; set -- --root "$root" ;;
         *) return 1 ;;
     esac
     if [ "$name" != memory-spec ]; then
         set -- "$@" --receipt "$receipt_dir/$name.json"
     fi
-    "$veyra" run "$folder/tools/$script" -- "$@" >"$folder/stdout" 2>"$folder/stderr"
+    "$teyra" run "$folder/tools/$script" -- "$@" >"$folder/stdout" 2>"$folder/stderr"
     printf '%s\n' "$?" >"$folder/status"
 }
 

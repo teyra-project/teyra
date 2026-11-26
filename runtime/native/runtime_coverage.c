@@ -1,14 +1,14 @@
-/* Native Veyra coverage counters.
+/* Native Teyra coverage counters.
  *
  * The compiler emits a fixed registration table and one call to
- * __veyra_cov_hit(id) at the start of every instrumented basic block. This
+ * __teyra_cov_hit(id) at the start of every instrumented basic block. This
  * file owns the bounded counter storage and the clean-exit dump. It is linked
  * only when the generated program contains coverage calls, so ordinary
  * binaries keep the previous runtime bytes and memory footprint.
  *
  * Dump selection:
- *   VEYRA_COVERAGE_FILE  exact output path (atomic replace);
- *   VEYRA_COVERAGE_DIR   directory selected by the test runner, which writes
+ *   TEYRA_COVERAGE_FILE  exact output path (atomic replace);
+ *   TEYRA_COVERAGE_DIR   directory selected by the test runner, which writes
  *                        one cov-<pid>.json file per test child.
  * With neither variable set the counters stay in memory and nothing is written.
  */
@@ -67,7 +67,7 @@ static int cov_atexit_registered;
 static int cov_flushed;
 
 static void cov_fail(const char *message) {
-    fprintf(stderr, "Veyra coverage error: %s\n", message);
+    fprintf(stderr, "Teyra coverage error: %s\n", message);
     fflush(NULL);
     exit(72);
 }
@@ -99,13 +99,13 @@ static void cov_json_string(FILE *out, const char *text, size_t length) {
 }
 
 static int cov_target(char *buffer, size_t capacity) {
-    const char *file = getenv("VEYRA_COVERAGE_FILE");
+    const char *file = getenv("TEYRA_COVERAGE_FILE");
     if (file && *file) {
         if (strlen(file) >= capacity) { return 0; }
         strcpy(buffer, file);
         return 1;
     }
-    const char *directory = getenv("VEYRA_COVERAGE_DIR");
+    const char *directory = getenv("TEYRA_COVERAGE_DIR");
     if (!directory || !*directory) { return 0; }
     int written = snprintf(buffer, capacity, "%s/cov-%ld.json", directory, (long)vr_cov_pid());
     return written > 0 && (size_t)written < capacity;
@@ -123,7 +123,7 @@ static int cov_write_dump(const char *target) {
 #endif
     FILE *out = fopen(temporary, "wb");
     if (!out) { free(temporary); return 0; }
-    fputs("{\"schema_version\":1,\"tool\":\"veyra-coverage\",\"pid\":", out);
+    fputs("{\"schema_version\":1,\"tool\":\"teyra-coverage\",\"pid\":", out);
     fprintf(out, "%ld", (long)vr_cov_pid());
     fputs(",\"blocks\":[", out);
     for (int32_t index = 0; index < cov_block_count; index++) {
@@ -173,7 +173,7 @@ static void cov_atexit(void) {
     if (!cov_target(target, sizeof(target))) { cov_flushed = 1; return; }
     cov_flushed = 1;
     if (!cov_write_dump(target)) {
-        fprintf(stderr, "Veyra coverage error: cannot write the coverage dump\n");
+        fprintf(stderr, "Teyra coverage error: cannot write the coverage dump\n");
         fflush(NULL);
         _Exit(72);
     }
@@ -187,7 +187,7 @@ static void cov_prepare_exit(void) {
     if (atexit(cov_atexit) != 0) { cov_fail("cannot register the coverage exit handler"); }
 }
 
-void __veyra_cov_register_function(int32_t id, const char *file, int64_t file_len,
+void __teyra_cov_register_function(int32_t id, const char *file, int64_t file_len,
     const char *name, int64_t name_len, int32_t line, int32_t column) {
     if (id != cov_function_count || id < 0 || id >= VR_COV_MAX_FUNCTIONS ||
         file_len < 0 || name_len < 0 || !file || !name) {
@@ -203,7 +203,7 @@ void __veyra_cov_register_function(int32_t id, const char *file, int64_t file_le
     cov_prepare_exit();
 }
 
-void __veyra_cov_register_block(int32_t id, int32_t function, int32_t line, int32_t column) {
+void __teyra_cov_register_block(int32_t id, int32_t function, int32_t line, int32_t column) {
     if (id != cov_block_count || id < 0 || id >= VR_COV_MAX_BLOCKS ||
         function < 0 || function >= cov_function_count || line < 0 || column < 0) {
         cov_fail("invalid coverage block registration");
@@ -213,7 +213,7 @@ void __veyra_cov_register_block(int32_t id, int32_t function, int32_t line, int3
     block->function = function; block->line = line; block->column = column;
 }
 
-void __veyra_cov_register_branch(int32_t id, int32_t target_block, int32_t function, int32_t line, int32_t column) {
+void __teyra_cov_register_branch(int32_t id, int32_t target_block, int32_t function, int32_t line, int32_t column) {
     if (id != cov_branch_count || id < 0 || id >= VR_COV_MAX_BRANCHES ||
         target_block < 0 || target_block >= cov_block_count ||
         function < 0 || function >= cov_function_count || line < 0 || column < 0) {
@@ -224,12 +224,12 @@ void __veyra_cov_register_branch(int32_t id, int32_t target_block, int32_t funct
     branch->line = line; branch->column = column;
 }
 
-void __veyra_cov_hit(int32_t id) {
+void __teyra_cov_hit(int32_t id) {
     if (id < 0 || id >= cov_block_count) { cov_fail("coverage block id is not registered"); }
     atomic_fetch_add_explicit(&cov_blocks[id].hits, 1, memory_order_relaxed);
 }
 
-void __veyra_cov_flush(void) {
+void __teyra_cov_flush(void) {
     if (cov_flushed) { return; }
     if (cov_block_count == 0) { cov_flushed = 1; return; }
     char target[4096];

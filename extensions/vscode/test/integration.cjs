@@ -24,30 +24,30 @@ async function replace(document, contents) {
 exports.run = async function () {
   const report = [];
   try {
-  const root = process.env.VEYRA_VSCODE_TEST_ROOT;
+  const root = process.env.TEYRA_VSCODE_TEST_ROOT;
   assert.ok(root, 'isolated fixture root is provided');
-  const extension = vscode.extensions.getExtension('veyra-local.veyra-language');
+  const extension = vscode.extensions.getExtension('teyra-local.teyra-language');
   assert.ok(extension, 'development extension is registered');
   const api = await extension.activate();
   assert.ok(api.getClient(), 'native language client started');
-  const uri = vscode.Uri.file(path.join(root, 'main.ve'));
+  const uri = vscode.Uri.file(path.join(root, 'main.te'));
   const document = await vscode.workspace.openTextDocument(uri);
   await vscode.window.showTextDocument(document);
-  assert.equal(document.languageId, 'veyra');
+  assert.equal(document.languageId, 'teyra');
   const original = await fs.readFile(uri.fsPath, 'utf8');
-  const configuration = vscode.workspace.getConfiguration('veyra');
+  const configuration = vscode.workspace.getConfiguration('teyra');
   const definitions = () => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(document.getText().indexOf('value();')));
   await configuration.update('target', 'macos', vscode.ConfigurationTarget.Workspace);
-  await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.macos.ve')), 'macOS definition');
-  report.push('VS Code definition selects .macos.ve');
+  await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.macos.te')), 'macOS definition');
+  report.push('VS Code definition selects .macos.te');
   const hoverPosition = document.positionAt(document.getText().lastIndexOf('saved'));
   const hovers = await until(() => vscode.commands.executeCommand('vscode.executeHoverProvider', uri, hoverPosition), values => hoverText(values).includes('int'), 'inferred hover type');
   assert.ok(hoverText(hovers).includes('int'));
   report.push('compiler-inferred hover type');
   await configuration.update('target', 'windows', vscode.ConfigurationTarget.Workspace);
-  await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.windows.ve')), 'Windows definition');
+  await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.windows.te')), 'Windows definition');
   report.push('target change invalidates platform resolution');
-  const dependency = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, 'value.windows.ve')));
+  const dependency = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, 'value.windows.te')));
   const dependencyDisk = await fs.readFile(dependency.uri.fsPath, 'utf8');
   await replace(dependency, 'export fn value():int=>"wrong";');
   await until(async () => { await definitions(); return vscode.languages.getDiagnostics(uri); }, values => values.length > 0, 'unsaved dependent error');
@@ -68,14 +68,14 @@ exports.run = async function () {
   assert.ok(completion.items.length > 0);
   report.push('completion in an unfinished statement');
   await replace(document, 'import {trim} from "std/text";fn main():int{const text=trim(" hi ");return 0;}');
-  const stdDefinitions = await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(document.getText().lastIndexOf('trim'))), values => values?.some(value => (value.uri || value.targetUri).scheme === 'veyra-stdlib'), 'standard definition');
-  const stdUri = stdDefinitions.map(value => value.uri || value.targetUri).find(value => value.scheme === 'veyra-stdlib');
+  const stdDefinitions = await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(document.getText().lastIndexOf('trim'))), values => values?.some(value => (value.uri || value.targetUri).scheme === 'teyra-stdlib'), 'standard definition');
+  const stdUri = stdDefinitions.map(value => value.uri || value.targetUri).find(value => value.scheme === 'teyra-stdlib');
   const standard = await vscode.workspace.openTextDocument(stdUri);
   assert.ok(standard.getText().includes('fn trim'));
   report.push('read-only standard source provider');
   await replace(document, 'struct Box{value:int;}fn Box.render(self:&Self):int=>self.value;fn main():int=><Box value={1}/>;');
   await until(async () => { await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', uri); return vscode.languages.getDiagnostics(uri); }, values => values.length === 0, 'JSX check');
-  report.push('native JSX without macro imports or wrapper in .ve');
+  report.push('native JSX without macro imports or wrapper in .te');
   const tagDefinitions = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(document.getText().lastIndexOf('<Box') + 1));
   assert.ok(tagDefinitions.length > 0);
   report.push('native JSX tag definition');
@@ -86,8 +86,8 @@ exports.run = async function () {
   await configuration.update('target', 'macos', vscode.ConfigurationTarget.Workspace);
   const sdk = 'import {NSProcessInfo} from "native/macos/Foundation";fn probe():Result<string,string>{const info=NSProcessInfo.processInfo()?;return info.processName();}fn main():int=>0;';
   await replace(document, sdk);
-  const sdkDefinitions = await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(sdk.lastIndexOf('processName'))), values => values?.some(value => (value.uri || value.targetUri).scheme === 'veyra-sdk'), 'native SDK definition');
-  const sdkUri = sdkDefinitions.map(value => value.uri || value.targetUri).find(value => value.scheme === 'veyra-sdk');
+  const sdkDefinitions = await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(sdk.lastIndexOf('processName'))), values => values?.some(value => (value.uri || value.targetUri).scheme === 'teyra-sdk'), 'native SDK definition');
+  const sdkUri = sdkDefinitions.map(value => value.uri || value.targetUri).find(value => value.scheme === 'teyra-sdk');
   const sdkDocument = await vscode.workspace.openTextDocument(sdkUri);
   assert.ok(sdkDocument.getText().includes('fn NSProcessInfo.processName'));
   report.push('native SDK definitions open the bundled read-only declaration');
@@ -143,16 +143,16 @@ exports.run = async function () {
   assert.equal(await fs.readFile(uri.fsPath, 'utf8'), editorFeatures);
   report.push('range formatting through VS Code without saving');
   await fs.mkdir(path.join(root, 'src', 'model'), {recursive: true});
-  await fs.writeFile(path.join(root, 'src', 'main.ve'), 'import {value} from "@/model/value";fn main():int=>value();');
-  await fs.writeFile(path.join(root, 'src', 'model', 'value.ve'), 'export fn value():int=>7;');
-  const nested = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, 'src', 'main.ve')));
-  await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', nested.uri, nested.positionAt(nested.getText().lastIndexOf('value'))), values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith(path.join('src','model','value.ve'))), 'nested entry alias root');
-  report.push('nested src/main.ve defines the same @/ root as the compiler');
+  await fs.writeFile(path.join(root, 'src', 'main.te'), 'import {value} from "@/model/value";fn main():int=>value();');
+  await fs.writeFile(path.join(root, 'src', 'model', 'value.te'), 'export fn value():int=>7;');
+  const nested = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, 'src', 'main.te')));
+  await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', nested.uri, nested.positionAt(nested.getText().lastIndexOf('value'))), values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith(path.join('src','model','value.te'))), 'nested entry alias root');
+  report.push('nested src/main.te defines the same @/ root as the compiler');
   const restartText = 'fn main():int{const resumed="still open";return resumed.length;}';
   await replace(document, restartText);
   const restartHover = document.positionAt(restartText.lastIndexOf('resumed') + 2);
   assert.equal(await fs.readFile(uri.fsPath, 'utf8'), editorFeatures, 'restart fixture remains an unsaved buffer');
-  await vscode.commands.executeCommand('veyra.restartServer');
+  await vscode.commands.executeCommand('teyra.restartServer');
   const restarted = api.getClient();
   assert.ok(restarted);
   await until(() => vscode.commands.executeCommand('vscode.executeHoverProvider', uri, restartHover), values => hoverText(values).includes('string'), 'hover after restart');
@@ -164,9 +164,9 @@ exports.run = async function () {
   }
   await vscode.commands.executeCommand('workbench.action.closeAllEditors');
   await extension.exports.getClient().stop();
-  await fs.writeFile(process.env.VEYRA_VSCODE_TEST_REPORT, JSON.stringify({passed: true, tests: report}, null, 2) + '\n');
+  await fs.writeFile(process.env.TEYRA_VSCODE_TEST_REPORT, JSON.stringify({passed: true, tests: report}, null, 2) + '\n');
   } catch (error) {
-    const reportPath = process.env.VEYRA_VSCODE_TEST_REPORT;
+    const reportPath = process.env.TEYRA_VSCODE_TEST_REPORT;
     if (reportPath) {
       await fs.writeFile(reportPath, JSON.stringify({passed: false, tests: report, error: String(error?.stack || error)}, null, 2) + '\n').catch(() => {});
     }

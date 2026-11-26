@@ -6,7 +6,7 @@ grpcurl=${2:?grpcurl binary}
 schema=${3:?Echo schema}
 pki=${4:?synthetic certificate directory}
 out=${5:?new proof directory}
-veyra_client=${6-}
+teyra_client=${6-}
 mkdir "$out"
 server_pid= client_pid=
 cleanup(){
@@ -28,8 +28,8 @@ if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then cat "$out/se
 flags=(-v -authority localhost -cacert "$pki/ca.pem" -cert "$pki/approved.pem" -key "$pki/approved.key"
        -import-path "$(dirname "$schema")" -proto "$(basename "$schema")" -d '{"value":42}')
 endpoint="127.0.0.1:$port"
-if [[ -n "$veyra_client" ]]; then
-    timeout --kill-after=1 12 "$veyra_client" "$pki" "$port" > "$out/admitted.log" 2>&1 &
+if [[ -n "$teyra_client" ]]; then
+    timeout --kill-after=1 12 "$teyra_client" "$pki" "$port" > "$out/admitted.log" 2>&1 &
 else
     GODEBUG=http2debug=2 timeout --kill-after=1 11 "$grpcurl" -connect-timeout 1 -max-time 9 "${flags[@]}" "$endpoint" grpc.v1.Demo/Call > "$out/admitted.log" 2>&1 &
 fi
@@ -58,8 +58,8 @@ if ! wait "$server_pid"; then server_pid=; tail -n 24 "$out/server.log" "$out/ad
 server_pid=
 grep -Fxq 'releasing admitted unary reply' "$out/server.log"
 grep -Fxq 'drain completed reply and released transport and route' "$out/server.log"
-if [[ -n "$veyra_client" ]]; then
-    grep -Fxq 'Veyra unary received admitted reply and trailers and retired its transport' "$out/admitted.log"
+if [[ -n "$teyra_client" ]]; then
+    grep -Fxq 'Teyra unary received admitted reply and trailers and retired its transport' "$out/admitted.log"
 else
     grep -Eq '^[[:space:]]*"value": 84$' "$out/admitted.log"
     grep -Fxq 'x-drain-phase: retiring' "$out/admitted.log"

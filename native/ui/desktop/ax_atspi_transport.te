@@ -1,0 +1,777 @@
+// Real AT-SPI 2.x transport and object-tree server for the VYAX snapshot.
+//
+// The wire codec lives in ax_atspi.te; this module owns the AF_UNIX socket,
+// the D-Bus authentication/handshake, request decoding, the object-tree
+// methods (GetChildren, GetRole, GetName, GetState, GetInterfaces and the Text
+// range methods) and signal emission from snapshot diffs.
+//
+// The transport is compiled for Linux (the AT-SPI platform) and macOS (for
+// loopback execution only). Every entry point fails closed when the bus
+// address, socket, authentication or handshake is unavailable; there is no
+// silent in-memory fallback that would claim a screen reader is connected.
+import {monotonicNanos} from "std/time";
+import {clone} from "std/memory";
+import {codeUnitAt,fromUtf8,toString,utf8} from "std/text";
+import {AxNode,AxSnapshot} from "./accessibility";
+import {
+    ATSPI_ACCESSIBLE_ROOT,AtspiHost,AtspiTransport,AtspiTransportKind,
+    hostFromEnvironment,methodCall,methodReturnMessage,errorMessage,
+    propertyChangedSignal,registerEventCall,stateChangedSignal,textChangedSignal
+} from "./ax_atspi";
+import {ATSPI_ROLE_APPLICATION,atspiInterfaces,atspiRole,atspiStates} from "./ax_bridge";
+
+export const ATSPI_TRANSPORT_VERSION:int=1;
+export const ATSPI_MAX_MESSAGE_BYTES:int=16777216;
+export const ATSPI_MAX_FIELDS_BYTES:int=1048576;
+export const ATSPI_MAX_PENDING_BYTES:int=33554432;
+
+// D-Bus header field codes (version 1).
+const _FIELD_PATH:u8=u8(1);
+const _FIELD_INTERFACE:u8=u8(2);
+const _FIELD_MEMBER:u8=u8(3);
+const _FIELD_ERROR_NAME:u8=u8(4);
+const _FIELD_REPLY_SERIAL:u8=u8(5);
+const _FIELD_DESTINATION:u8=u8(6);
+const _FIELD_SENDER:u8=u8(7);
+const _FIELD_SIGNATURE:u8=u8(8);
+
+export struct DecodedMessage {
+    kind:u8;
+    flags:u8;
+    serial:u32;
+    path:string;
+    interfaceName:string;
+    member:string;
+    destination:string;
+    sender:string;
+    signature:string;
+    replySerial:u32;
+    errorName:string;
+    body:u8[];
+}
+fn _alignTo(value:int,alignment:int):int{
+    if alignment<=1{return value;}
+    let result=value;
+    while result%alignment!=0{result+=1;}
+    return result;
+}
+fn _readU32(bytes:&u8[],at:int):Result<u32,string>{
+    if at<0||at+4>bytes.length{return Err("D-Bus message ended inside a uint32");}
+    return Ok(u32(bytes[at])|(u32(bytes[at+1])<<u32(8))|(u32(bytes[at+2])<<u32(16))|(u32(bytes[at+3])<<u32(24)));
+}
+fn _readString(bytes:&u8[],at:int,limit:int):Result<string,string>{
+    if at<0||at+4>limit{return Err("D-Bus message ended inside a string length");}
+    const length=match _readU32(bytes,at){Ok(value)=>int(value),Err(error)=>{return Err(error);}};
+    if length<0||at+4+length+1>limit{return Err("D-Bus string exceeds its message field");}
+    const slice=bytes.slice(at+4,at+4+length);
+    const text=match fromUtf8(&slice){Ok(value)=>value,Err(_)=>{return Err("D-Bus string is not valid UTF-8");}};
+    if bytes[at+4+length]!=u8(0){return Err("D-Bus string is not NUL terminated");}
+    return Ok(text);
+}
+fn _readSignature(bytes:&u8[],at:int,limit:int):Result<string,string>{
+    if at<0||at+1>limit{return Err("D-Bus signature ended inside its length");}
+    const length=int(bytes[at]);
+    if at+1+length+1>limit{return Err("D-Bus signature exceeds its message field");}
+    const slice=bytes.slice(at+1,at+1+length);
+    const text=match fromUtf8(&slice){Ok(value)=>value,Err(_)=>{return Err("D-Bus signature is not valid UTF-8");}};
+    if bytes[at+1+length]!=u8(0){return Err("D-Bus signature is not NUL terminated");}
+    return Ok(text);
+}
+
+// Decodes one complete little-endian D-Bus message. Only the header fields
+// needed by the accessibility bridge are interpreted; an unsupported field
+// type fails the message instead of guessing a length.
+export fn decodeMessage(bytes:&u8[],offset:int):Result<DecodedMessage,string>{
+    if offset<0||offset+16>bytes.length{return Err("D-Bus message is shorter than its fixed header");}
+    if bytes[offset]!=u8(108){return Err("D-Bus message endianness marker is invalid");}
+    const kind=bytes[offset+1];
+    if kind<u8(1)||kind>u8(4){return Err("D-Bus message type is unsupported");}
+    const flags=bytes[offset+2];
+    if bytes[offset+3]!=u8(1){return Err("D-Bus protocol version is unsupported");}
+    const bodyLength=match _readU32(bytes,offset+4){Ok(value)=>int(value),Err(error)=>{return Err(error);}};
+    const serial=match _readU32(bytes,offset+8){Ok(value)=>value,Err(error)=>{return Err(error);}};
+    const fieldsLength=match _readU32(bytes,offset+12){Ok(value)=>int(value),Err(error)=>{return Err(error);}};
+    if serial==u32(0){return Err("D-Bus message serial is zero");}
+    if bodyLength<0||bodyLength>ATSPI_MAX_MESSAGE_BYTES{return Err("D-Bus body exceeds the message budget");}
+    if fieldsLength<0||fieldsLength>ATSPI_MAX_FIELDS_BYTES{return Err("D-Bus header fields exceed the message budget");}
+    const fieldsEnd=offset+16+fieldsLength;
+    const bodyAt=_alignTo(fieldsEnd,8);
+    const total=bodyAt+bodyLength;
+    if fieldsEnd>bytes.length{return Err("D-Bus header fields exceed the message");}
+    if total>bytes.length{return Err("D-Bus body exceeds the message");}
+    let path="";let interfaceName="";let member="";let destination="";let sender="";
+    let signature="";let errorName="";let replySerial=u32(0);
+    let at=offset+16;
+    while at<fieldsEnd{
+        at=_alignTo(at,8);
+        if at+2>fieldsEnd{break;}
+        const code=bytes[at];at+=1;
+        const variantSignature=match _readSignature(bytes,at,fieldsEnd){Ok(value)=>value,Err(error)=>{return Err(error);}};
+        at=at+1+variantSignature.length+1;
+        if variantSignature=="o"||variantSignature=="s"{
+            at=_alignTo(at,4);
+            const value=match _readString(bytes,at,fieldsEnd){Ok(item)=>item,Err(error)=>{return Err(error);}};
+            at=at+4+value.length+1;
+            if code==_FIELD_PATH{path=value;}
+            else if code==_FIELD_INTERFACE{interfaceName=value;}
+            else if code==_FIELD_MEMBER{member=value;}
+            else if code==_FIELD_ERROR_NAME{errorName=value;}
+            else if code==_FIELD_DESTINATION{destination=value;}
+            else if code==_FIELD_SENDER{sender=value;}
+        }else if variantSignature=="u"{
+            at=_alignTo(at,4);
+            const value=match _readU32(bytes,at){Ok(item)=>item,Err(error)=>{return Err(error);}};
+            at+=4;
+            if code==_FIELD_REPLY_SERIAL{replySerial=value;}
+        }else if variantSignature=="g"{
+            const value=match _readSignature(bytes,at,fieldsEnd){Ok(item)=>item,Err(error)=>{return Err(error);}};
+            at=at+1+value.length+1;
+            if code==_FIELD_SIGNATURE{signature=value;}
+        }else{
+            return Err("D-Bus header field type is unsupported");
+        }
+    }
+    return Ok(new DecodedMessage{kind:kind,flags:flags,serial:serial,path:path,interfaceName:interfaceName,member:member,
+        destination:destination,sender:sender,signature:signature,replySerial:replySerial,errorName:errorName,
+        body:bytes.slice(bodyAt,total)});
+}
+
+fn _putU32(bytes:&mut u8[],value:u32){
+    bytes.push(u8(value&u32(255)));bytes.push(u8((value>>u32(8))&u32(255)));
+    bytes.push(u8((value>>u32(16))&u32(255)));bytes.push(u8((value>>u32(24))&u32(255)));
+}
+fn _patchU32(bytes:&mut u8[],at:int,value:u32){
+    bytes[at]=u8(value&u32(255));bytes[at+1]=u8((value>>u32(8))&u32(255));
+    bytes[at+2]=u8((value>>u32(16))&u32(255));bytes[at+3]=u8((value>>u32(24))&u32(255));
+}
+fn _pad(bytes:&mut u8[],alignment:int){
+    while bytes.length%alignment!=0{bytes.push(u8(0));}
+}
+fn _putString(bytes:&mut u8[],value:&string):Result<null,string>{
+    _pad(bytes,4);
+    const encoded=utf8(value)?;
+    _putU32(bytes,u32(encoded.length));
+    bytes.pushAll(&encoded);
+    bytes.push(u8(0));
+    return Ok(null);
+}
+export fn bodyString(value:&string):Result<u8[],string>{
+    let body:u8[]=[];
+    _putString(body,value)?;
+    return Ok(body);
+}
+export fn bodyU32(value:u32):u8[]{
+    let body:u8[]=[];
+    _putU32(body,value);
+    return body;
+}
+export fn bodyStringArray(values:&string[]):Result<u8[],string>{
+    let body:u8[]=[];
+    const lengthAt=body.length;_putU32(body,u32(0));
+    _pad(body,4);
+    const start=body.length;
+    for(let index=0;index<values.length;index+=1){_putString(body,&values[index])?;}
+    const length=body.length-start;
+    _patchU32(body,lengthAt,u32(length));
+    return Ok(body);
+}
+
+export struct AtspiReply {signature:string;body:u8[];}
+fn _nodeText(node:&AxNode):string{
+    if node.value.length>0{return clone(node.value);}
+    return clone(node.label);
+}
+fn _nodeIndex(snapshot:&AxSnapshot,key:u64):int{
+    let index=0;
+    while index<snapshot.nodes.length{
+        if snapshot.nodes[index].key==key{return index;}
+        index+=1;
+    }
+    return -1;
+}
+fn _containsNode(parent:&AxNode,child:&AxNode):bool{
+    if parent.key==child.key{return false;}
+    return parent.x<=child.x&&parent.y<=child.y&&child.x+child.width<=parent.x+parent.width&&child.y+child.height<=parent.y+parent.height;
+}
+// The VYAX snapshot is draw ordered and carries boxes, not parent keys. The
+// nearest preceding containing box is the parent; nodes without one are
+// top-level children of the application root. This gives a stable tree for
+// AT-SPI without inventing nesting that the service did not commit.
+fn _parentIndex(snapshot:&AxSnapshot,index:int):int{
+    let best=-1;let bestArea=0.0;
+    let candidate=0;
+    while candidate<index{
+        const parent=&snapshot.nodes[candidate];
+        const child=&snapshot.nodes[index];
+        if _containsNode(parent,child){
+            const area=parent.width*parent.height;
+            if best<0||area<bestArea{best=candidate;bestArea=area;}
+        }
+        candidate+=1;
+    }
+    return best;
+}
+export struct AtspiNodeRef {busName:string;path:string;}
+export fn nodeObjectPath(key:u64):string{
+    if key==u64(0){return ATSPI_ACCESSIBLE_ROOT;}
+    return "/org/a11y/atspi/accessible/"+toString(key);
+}
+fn _childRefs(snapshot:&AxSnapshot,parentKey:u64,busName:&string):Result<AtspiNodeRef[],string>{
+    let result:AtspiNodeRef[]=[];
+    if parentKey==u64(0){
+        let index=0;
+        while index<snapshot.nodes.length{
+            if _parentIndex(snapshot,index)<0{result.push(new AtspiNodeRef{busName:clone(busName),path:nodeObjectPath(snapshot.nodes[index].key)});}
+            index+=1;
+        }
+        return Ok(result);
+    }
+    const parent=_nodeIndex(snapshot,parentKey);
+    if parent<0{return Err("AT-SPI node key is not in the committed snapshot");}
+    let index=parent+1;
+    while index<snapshot.nodes.length{
+        if _parentIndex(snapshot,index)==parent{result.push(new AtspiNodeRef{busName:clone(busName),path:nodeObjectPath(snapshot.nodes[index].key)});}
+        index+=1;
+    }
+    return Ok(result);
+}
+fn _childrenBody(refs:&AtspiNodeRef[]):Result<u8[],string>{
+    let body:u8[]=[];
+    const lengthAt=body.length;_putU32(body,u32(0));
+    _pad(body,8);
+    const start=body.length;
+    for(let index=0;index<refs.length;index+=1){
+        _pad(body,8);
+        _putString(body,&refs[index].busName)?;
+        _putString(body,&refs[index].path)?;
+    }
+    const length=body.length-start;
+    _patchU32(body,lengthAt,u32(length));
+    return Ok(body);
+}
+fn _stateBody(states:u64):u8[]{
+    let body:u8[]=[];
+    _putU32(body,u32(2));
+    _putU32(body,u32(states&u64(4294967295)));
+    _putU32(body,u32((states>>u64(32))&u64(4294967295)));
+    return body;
+}
+fn _introspection():string{
+    return "<node><interface name=\"org.a11y.atspi.Accessible\">"+
+        "<method name=\"GetChildren\"><arg type=\"a(so)\" direction=\"out\"/></method>"+
+        "<method name=\"GetRole\"><arg type=\"u\" direction=\"out\"/></method>"+
+        "<method name=\"GetName\"><arg type=\"s\" direction=\"out\"/></method>"+
+        "<method name=\"GetState\"><arg type=\"au\" direction=\"out\"/></method>"+
+        "<method name=\"GetInterfaces\"><arg type=\"as\" direction=\"out\"/></method>"+
+        "<method name=\"GetDescription\"><arg type=\"s\" direction=\"out\"/></method>"+
+        "</interface><interface name=\"org.a11y.atspi.Text\">"+
+        "<method name=\"GetText\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"out\"/></method>"+
+        "<method name=\"GetCharacterCount\"><arg type=\"i\" direction=\"out\"/></method>"+
+        "<method name=\"GetRangeExtents\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/><arg type=\"iiii\" direction=\"out\"/></method>"+
+        "</interface></node>";
+}
+fn _bodyArguments(body:&u8[]):Result<int[],string>{
+    let result:int[]=[];
+    let at=0;
+    while at+4<=body.length{
+        const value=match _readU32(body,at){Ok(item)=>item,Err(_)=>{return Err("AT-SPI text range is malformed");}};
+        result.push(int(value));at+=4;
+    }
+    return Ok(result);
+}
+// Serves one method call against the committed snapshot. Unknown members and
+// out-of-range nodes return Err so the caller emits a D-Bus error reply.
+export fn serveMethod(snapshot:&AxSnapshot,path:&string,busName:&string,interface:&string,member:&string,args:&u8[]):Result<AtspiReply,string>{
+    if interface=="org.freedesktop.DBus.Introspectable"&&member=="Introspect"{
+        return Ok(new AtspiReply{signature:"s",body:bodyString(_introspection())?});
+    }
+    const key=match decodeObjectPath(path){value:u64=>value,null=>{return Err("AT-SPI object path is not a Teyra accessible node");}};
+    if interface=="org.a11y.atspi.Accessible"{
+        if member=="GetChildren"{
+            const refs=_childRefs(snapshot,key,busName)?;
+            return Ok(new AtspiReply{signature:"a(so)",body:_childrenBody(&refs)?});
+        }
+        if member=="GetRole"{
+            if key==u64(0){return Ok(new AtspiReply{signature:"u",body:bodyU32(u32(ATSPI_ROLE_APPLICATION))});}
+            const index=_nodeIndex(snapshot,key);
+            if index<0{return Err("AT-SPI node key is not in the committed snapshot");}
+            const node=&snapshot.nodes[index];
+            return Ok(new AtspiReply{signature:"u",body:bodyU32(u32(atspiRole(node.role,node.kind)))});
+        }
+        if member=="GetName"{
+            if key==u64(0){return Ok(new AtspiReply{signature:"s",body:bodyString("Teyra Desktop")?});}
+            const index=_nodeIndex(snapshot,key);
+            if index<0{return Err("AT-SPI node key is not in the committed snapshot");}
+            return Ok(new AtspiReply{signature:"s",body:bodyString(&snapshot.nodes[index].label)?});
+        }
+        if member=="GetDescription"{
+            if key==u64(0){return Ok(new AtspiReply{signature:"s",body:bodyString("Teyra accessibility root")?});}
+            const index=_nodeIndex(snapshot,key);
+            if index<0{return Err("AT-SPI node key is not in the committed snapshot");}
+            return Ok(new AtspiReply{signature:"s",body:bodyString(&snapshot.nodes[index].value)?});
+        }
+        if member=="GetState"{
+            if key==u64(0){
+                const states:u64=(u64(1)<<u64(8))|(u64(1)<<u64(24))|(u64(1)<<u64(25))|(u64(1)<<u64(30));
+                return Ok(new AtspiReply{signature:"au",body:_stateBody(states)});
+            }
+            const index=_nodeIndex(snapshot,key);
+            if index<0{return Err("AT-SPI node key is not in the committed snapshot");}
+            const node=&snapshot.nodes[index];
+            return Ok(new AtspiReply{signature:"au",body:_stateBody(atspiStates(node.role,node.kind,node.flags,node.focus))});
+        }
+        if member=="GetInterfaces"{
+            let names:string[]=[];
+            if key==u64(0){names=["Accessible","Component","Application"];}
+            else{
+                const index=_nodeIndex(snapshot,key);
+                if index<0{return Err("AT-SPI node key is not in the committed snapshot");}
+                const node=&snapshot.nodes[index];
+                names.push("Accessible");
+                const extra=atspiInterfaces(node.role,node.kind);
+                for(let i=0;i<extra.length;i+=1){names.push(extra[i]);}
+            }
+            return Ok(new AtspiReply{signature:"as",body:bodyStringArray(&names)?});
+        }
+        if member=="GetChildAtIndex"{
+            const values=_bodyArguments(args)?;
+            if values.length!=1{return Err("GetChildAtIndex requires one integer");}
+            const refs=_childRefs(snapshot,key,busName)?;
+            const index=values[0];
+            if index<0||index>=refs.length{return Err("AT-SPI child index is out of range");}
+            let body:u8[]=[];
+            _putString(body,&refs[index].busName)?;
+            _putString(body,&refs[index].path)?;
+            return Ok(new AtspiReply{signature:"(so)",body:body});
+        }
+    }
+    if interface=="org.a11y.atspi.Text"{
+        const index=_nodeIndex(snapshot,key);
+        if index<0{return Err("AT-SPI text node is not in the committed snapshot");}
+        const text=_nodeText(&snapshot.nodes[index]);
+        if member=="GetCharacterCount"{
+            return Ok(new AtspiReply{signature:"i",body:bodyU32(u32(text.length))});
+        }
+        if member=="GetText"{
+            const values=_bodyArguments(args)?;
+            if values.length!=2{return Err("GetText requires start and end offsets");}
+            const start=values[0];const end=values[1];
+            if start<0||end<start||end>text.length{return Err("AT-SPI text range is outside the committed text");}
+            return Ok(new AtspiReply{signature:"s",body:bodyString(text.slice(start,end))?});
+        }
+        if member=="GetRangeExtents"{
+            const values=_bodyArguments(args)?;
+            if values.length<3{return Err("GetRangeExtents requires start, end and coordinate type");}
+            const node=&snapshot.nodes[index];
+            let body:u8[]=[];
+            _putU32(body,u32(int(node.x)));_putU32(body,u32(int(node.y)));
+            _putU32(body,u32(int(node.width)));_putU32(body,u32(int(node.height)));
+            return Ok(new AtspiReply{signature:"iiii",body:body});
+        }
+    }
+    return Err("AT-SPI interface or member is unsupported");
+}
+export fn decodeObjectPath(path:&string):u64|null{
+    if path==ATSPI_ACCESSIBLE_ROOT{return u64(0);}
+    const prefix="/org/a11y/atspi/accessible/";
+    if path.length<=prefix.length||!path.startsWith(prefix){return null;}
+    const digits=path.slice(prefix.length,path.length);
+    if digits.length==0||digits.length>19{return null;}
+    let value:u64=u64(0);
+    let index=0;
+    while index<digits.length{
+        const unit=match codeUnitAt(digits,index){Ok(found)=>int(found),Err(_)=>{return null;}};
+        if unit<48||unit>57{return null;}
+        value=value*u64(10)+u64(unit-48);
+        if value>=u64(9223372036854775807){return null;}
+        index+=1;
+    }
+    if value==u64(0){return null;}
+    return value;
+}
+
+// Snapshot diff events. The service emits only committed changes; a node that
+// disappeared is not reported as a live state change.
+export enum AtspiEventKind {State,Property,Text}
+export struct AtspiEvent {kind:AtspiEventKind;key:u64;detail:string;value:string;textKind:int;enabled:bool;}
+fn _findNode(snapshot:&AxSnapshot,key:u64):AxNode|null{
+    const index=_nodeIndex(snapshot,key);
+    if index<0{return null;}
+    return clone(snapshot.nodes[index]);
+}
+fn _stateEvents(key:u64,previous:&AxNode,next:&AxNode):AtspiEvent[]{
+    let result:AtspiEvent[]=[];
+    if previous.focus!=next.focus{
+        result.push(new AtspiEvent{kind:AtspiEventKind.State,key:key,detail:"focused",value:"",textKind:0,enabled:next.focus});
+    }
+    const changed=previous.flags^next.flags;
+    if (changed&u32(1))!=0{
+        result.push(new AtspiEvent{kind:AtspiEventKind.State,key:key,detail:"enabled",value:"",textKind:0,enabled:(next.flags&u32(1))==0});
+    }
+    if (changed&u32(2))!=0{
+        result.push(new AtspiEvent{kind:AtspiEventKind.State,key:key,detail:"read-only",value:"",textKind:0,enabled:(next.flags&u32(2))!=0});
+    }
+    if (changed&u32(4))!=0{
+        result.push(new AtspiEvent{kind:AtspiEventKind.State,key:key,detail:"selected",value:"",textKind:0,enabled:(next.flags&u32(4))!=0});
+    }
+    if (changed&u32(8))!=0{
+        result.push(new AtspiEvent{kind:AtspiEventKind.State,key:key,detail:"expanded",value:"",textKind:0,enabled:(next.flags&u32(8))!=0});
+    }
+    if (changed&u32(16))!=0{
+        result.push(new AtspiEvent{kind:AtspiEventKind.State,key:key,detail:"checked",value:"",textKind:0,enabled:(next.flags&u32(16))!=0});
+    }
+    if (changed&u32(64))!=0{
+        result.push(new AtspiEvent{kind:AtspiEventKind.State,key:key,detail:"busy",value:"",textKind:0,enabled:(next.flags&u32(64))!=0});
+    }
+    return result;
+}
+export fn diffEvents(previous:&AxSnapshot|null,next:&AxSnapshot):AtspiEvent[]{
+    let result:AtspiEvent[]=[];
+    match &previous{value:AxSnapshot=>{
+        for(let index=0;index<next.nodes.length;index+=1){
+            const node=&next.nodes[index];
+            match _findNode(&value,node.key){old:AxNode=>{
+                const stateEvents=_stateEvents(node.key,&old,node);
+                for(let eventIndex=0;eventIndex<stateEvents.length;eventIndex+=1){result.push(clone(stateEvents[eventIndex]));}
+                if old.label!=node.label{
+                    result.push(new AtspiEvent{kind:AtspiEventKind.Property,key:node.key,detail:"accessible-name",value:clone(node.label),textKind:0,enabled:true});
+                }
+                if old.value!=node.value{
+                    let kind=0;
+                    if node.value.length>old.value.length{kind=1;}
+                    else if node.value.length<old.value.length{kind=2;}
+                    result.push(new AtspiEvent{kind:AtspiEventKind.Text,key:node.key,detail:"text",value:clone(node.value),textKind:kind,enabled:true});
+                    result.push(new AtspiEvent{kind:AtspiEventKind.Property,key:node.key,detail:"accessible-value",value:clone(node.value),textKind:0,enabled:true});
+                }
+                if old.x!=node.x||old.y!=node.y||old.width!=node.width||old.height!=node.height{
+                    result.push(new AtspiEvent{kind:AtspiEventKind.Property,key:node.key,detail:"component-bounds",value:"",textKind:0,enabled:true});
+                }
+            },null=>{
+                result.push(new AtspiEvent{kind:AtspiEventKind.Property,key:node.key,detail:"accessible-name",value:clone(node.label),textKind:0,enabled:true});
+            }}
+        }
+    },null=>{
+        for(let index=0;index<next.nodes.length;index+=1){
+            result.push(new AtspiEvent{kind:AtspiEventKind.Property,key:next.nodes[index].key,detail:"accessible-name",value:clone(next.nodes[index].label),textKind:0,enabled:true});
+        }
+    }}
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// AF_UNIX transport. The wire is synchronous: the host calls poll/publish from
+// its own loop. No background thread or implicit run loop is created.
+// ---------------------------------------------------------------------------
+@cfg(os=="macos"||os=="linux"){
+    import {Pointer,fromAddress,bytes as packedBytes,free,readBytes} from "std/ffi";
+    import {addressOf,allocate,release,offset,loadU16,loadU32,storeI32,storeU16} from "std/raw";
+    import native fn _socket(domain:int,kind:int,protocol:int):int from "c" as "socket";
+    import native fn _connect(fd:int,address:Pointer,length:u32):int from "c" as "connect";
+    import native fn _send(fd:int,data:Pointer,length:u64,flags:int):i64 from "c" as "send";
+    import native fn _recv(fd:int,data:Pointer,length:u64,flags:int):i64 from "c" as "recv";
+    import native fn _close(fd:int):int from "c" as "close";
+    import native fn _shutdown(fd:int,how:int):int from "c" as "shutdown";
+    import native fn _uid():u32 from "c" as "getuid";
+    @cfg(os=="macos"){
+        import native fn _poll(fds:Pointer,count:u32,timeout:int):int from "c" as "poll";
+        fn _sendFlags():int=>0;
+        fn _pollCount(value:u64):u32=>u32(value);
+    }else{
+        import native fn _poll(fds:Pointer,count:u64,timeout:int):int from "c" as "poll";
+        fn _sendFlags():int=>16384;
+        fn _pollCount(value:u64):u64=>value;
+    }
+    fn _unixAddress(transport:&AtspiTransport):Result<u8[],string>{
+        const encoded=match utf8(transport.value){Ok(value)=>value,Err(_)=>{return Err("AT-SPI socket address is not valid UTF-8");}};
+        if transport.kind==AtspiTransportKind.UnixPath{
+            if transport.value.length<2||transport.value.length>103||!transport.value.startsWith("/"){return Err("AT-SPI unix socket path must be absolute and at most 103 bytes");}
+            let address:u8[]=[u8(1),u8(0)];
+            address.pushAll(&encoded);address.push(u8(0));
+            return Ok(address);
+        }
+        // Linux abstract sockets: sun_path[0] is NUL and the name follows.
+        if encoded.length==0||encoded.length>107{return Err("AT-SPI abstract socket name must contain 1..107 bytes");}
+        let address:u8[]=[u8(1),u8(0),u8(0)];
+        address.pushAll(&encoded);
+        return Ok(address);
+    }
+    export fn unixSocketAddress(transport:&AtspiTransport):Result<u8[],string>=>_unixAddress(transport);
+    export struct AtspiWire {private _fd:int;private _pending:u8[];}
+    export fn wireFromFd(fd:int):AtspiWire=>new AtspiWire{_fd:fd,_pending:[]};
+    export fn AtspiWire.fd(self:&Self):int=>self._fd;
+    export fn AtspiWire.close(self:&mut Self):bool{
+        if self._fd<0{return false;}
+        const fd=self._fd;self._fd= -1;self._pending=[];
+        const _ignored=unsafe _shutdown(fd,2);
+        return unsafe _close(fd)==0;
+    }
+    fn _waitReadable(fd:int,timeoutMillis:int):Result<bool,string>{
+        const frame=unsafe allocate(u64(8));
+        const address=frame.address();
+        defer {unsafe release(fromAddress(address));}
+        unsafe storeI32(fromAddress(address),fd);
+        unsafe storeU16(offset(fromAddress(address),4),u16(1));
+        unsafe storeU16(offset(fromAddress(address),6),u16(0));
+        const ready=unsafe _poll(clone(frame),_pollCount(u64(1)),timeoutMillis);
+        if ready<0{return Err("AT-SPI poll failed");}
+        if ready==0{return Ok(false);}
+        return Ok((unsafe loadU16(offset(fromAddress(address),6))&u16(1))!=u16(0));
+    }
+    fn _receiveSome(self:&mut AtspiWire,timeoutMillis:int):Result<int,string>{
+        if self._fd<0{return Err("AT-SPI socket is closed");}
+        const ready=_waitReadable(self._fd,timeoutMillis)?;
+        if !ready{return Ok(0);}
+        const buffer=unsafe allocate(u64(65536));
+        const address=buffer.address();
+        defer {unsafe release(fromAddress(address));}
+        const count=unsafe _recv(self._fd,fromAddress(address),u64(65536),0);
+        if count<0{return Err("AT-SPI receive failed");}
+        if count==0{return Err("AT-SPI bus closed the connection");}
+        if self._pending.length+int(count)>ATSPI_MAX_PENDING_BYTES{return Err("AT-SPI pending input exceeds the buffer budget");}
+        const chunk=match unsafe readBytes(fromAddress(address),int(count)){Ok(value)=>value,Err(_)=>{return Err("AT-SPI receive buffer is invalid");}};
+        self._pending.pushAll(&chunk);
+        return Ok(int(count));
+    }
+    export fn AtspiWire.write(self:&mut Self,data:&u8[]):Result<null,string>{
+        if self._fd<0{return Err("AT-SPI socket is closed");}
+        if data.length==0{return Ok(null);}
+        const native=packedBytes(data);
+        const address=native.address();
+        defer {unsafe free(fromAddress(address));}
+        let sent=0;
+        while sent<data.length{
+            const count=unsafe _send(self._fd,fromAddress(address+u64(sent)),u64(data.length-sent),_sendFlags());
+            if count<=0{return Err("AT-SPI send failed");}
+            sent+=int(count);
+        }
+        return Ok(null);
+    }
+    export fn AtspiWire.readMessage(self:&mut Self,timeoutMillis:int):Result<DecodedMessage|null,string>{
+        if timeoutMillis<0||timeoutMillis>60000{return Err("AT-SPI poll timeout must be 0..60000 ms");}
+        while true{
+            if self._pending.length>=16{
+                const bodyLength=match _readU32(&self._pending,4){Ok(value)=>int(value),Err(error)=>{return Err(error);}};
+                const fieldsLength=match _readU32(&self._pending,12){Ok(value)=>int(value),Err(error)=>{return Err(error);}};
+                if bodyLength<0||bodyLength>ATSPI_MAX_MESSAGE_BYTES||fieldsLength<0||fieldsLength>ATSPI_MAX_FIELDS_BYTES{return Err("AT-SPI message header exceeds the budget");}
+                const total=_alignTo(16+fieldsLength,8)+bodyLength;
+                if self._pending.length>=total{
+                    const decoded=decodeMessage(&self._pending,0)?;
+                    self._pending=self._pending.slice(total,self._pending.length);
+                    return Ok(decoded);
+                }
+            }
+            const received=_receiveSome(self,timeoutMillis)?;
+            if received==0{return Ok(null);}
+        }
+    }
+    export fn AtspiWire.readLine(self:&mut Self,timeoutMillis:int):Result<string,string>{
+        while true{
+            let end=-1;let index=0;
+            while index<self._pending.length{if self._pending[index]==u8(10){end=index;break;}index+=1;}
+            if end>=0{
+                const slice=self._pending.slice(0,end);
+                let line=fromUtf8(&slice)?;
+                self._pending=self._pending.slice(end+1,self._pending.length);
+                if line.endsWith("\r"){line=line.slice(0,line.length-1);}
+                return Ok(line);
+            }
+            if self._pending.length>4096{return Err("AT-SPI authentication line exceeds 4096 bytes");}
+            const received=_receiveSome(self,timeoutMillis)?;
+            if received==0{return Err("AT-SPI authentication timed out");}
+        }
+    }
+    // D-Bus EXTERNAL sends the hex encoding of the ASCII decimal uid.
+    fn _hexText(value:&string):Result<string,string>{
+        const digits="0123456789abcdef";
+        let output="";
+        let index=0;
+        while index<value.length{
+            const unit=match codeUnitAt(value,index){Ok(found)=>int(found),Err(error)=>{return Err(error);}};
+            if unit<0||unit>255{return Err("AT-SPI uid contains a non-ASCII unit");}
+            output=output+digits.slice(unit/16,unit/16+1)+digits.slice(unit%16,unit%16+1);
+            index+=1;
+        }
+        return Ok(output);
+    }
+    // Authenticates with the D-Bus EXTERNAL mechanism on the current uid. The
+    // bus must answer OK; DATA, REJECTED and timeouts fail closed.
+    export fn authenticate(wire:&mut AtspiWire,timeoutMillis:int):Result<null,string>{
+        let handshake:u8[]=[u8(0)];
+        const identity=_hexText(toString(unsafe _uid()))?;
+        const line=utf8("AUTH EXTERNAL "+identity+"\r\n")?;
+        handshake.pushAll(&line);
+        wire.write(&handshake)?;
+        const answer=wire.readLine(timeoutMillis)?;
+        if !answer.startsWith("OK "){return Err("AT-SPI bus rejected EXTERNAL authentication: "+answer);}
+        const begin=utf8("BEGIN\r\n")?;
+        wire.write(&begin)?;
+        return Ok(null);
+    }
+    export fn openTransport(transport:&AtspiTransport,timeoutMillis:int):Result<AtspiWire,string>{
+        if timeoutMillis<0||timeoutMillis>60000{return Err("AT-SPI connect timeout must be 0..60000 ms");}
+        const address=_unixAddress(transport)?;
+        const fd=unsafe _socket(1,1,0);
+        if fd<0{return Err("AT-SPI socket creation failed");}
+        const native=packedBytes(&address);
+        const nativeAddress=native.address();
+        const status=unsafe _connect(fd,fromAddress(nativeAddress),u32(address.length));
+        unsafe free(fromAddress(nativeAddress));
+        if status!=0{const _ignored=unsafe _close(fd);return Err("AT-SPI bus connection failed");}
+        return Ok(new AtspiWire{_fd:fd,_pending:[]});
+    }
+    export fn connectWire(transport:&AtspiTransport,timeoutMillis:int):Result<AtspiWire,string>{
+        let wire=openTransport(transport,timeoutMillis)?;
+        let wireRef=&mut wire;
+        match authenticate(wireRef,timeoutMillis){Ok(_)=>{},Err(error)=>{wire.close();return Err(error);}}
+        return Ok(wire);
+    }
+    export struct AtspiSession {
+        private _wire:AtspiWire;
+        private _serial:u32;
+        private _uniqueName:string;
+        private _snapshot:AxSnapshot|null;
+    }
+    fn AtspiSession.nextSerial(self:&mut Self):u32{
+        self._serial+=u32(1);
+        if self._serial==u32(0){self._serial=u32(1);}
+        return self._serial;
+    }
+    export fn AtspiSession.connected(self:&Self):bool=>self._wire.fd()>=0;
+    export fn AtspiSession.uniqueName(self:&Self):string=>clone(self._uniqueName);
+    export fn AtspiSession.snapshot(self:&Self):AxSnapshot|null=>clone(self._snapshot);
+    export fn AtspiSession.close(self:&mut Self):bool=>self._wire.close();
+    fn _remainingMillis(deadline:u64):int{
+        const now=monotonicNanos();
+        if now>=deadline{return 0;}
+        return int((deadline-now)/u64(1000000));
+    }
+    fn AtspiSession.roundTrip(self:&mut Self,message:&u8[],timeoutMillis:int):Result<DecodedMessage,string>{
+        self._wire.write(message)?;
+        const deadline=monotonicNanos()+u64(timeoutMillis)*u64(1000000);
+        while true{
+            const reply=self._wire.readMessage(_remainingMillis(deadline))?;
+            match reply{value:DecodedMessage=>{
+                if value.kind==u8(3){return Err("AT-SPI bus error "+value.errorName);}
+                if value.kind==u8(2){return Ok(value);}
+                if _remainingMillis(deadline)==0{return Err("AT-SPI bus reply timed out");}
+            },null=>{return Err("AT-SPI bus reply timed out");}}
+        }
+    }
+    // Connects, authenticates, calls Hello and registers the object event
+    // classes consumed by the emitted signals. Registration failure closes the
+    // socket instead of leaving a half-connected bridge.
+    // Establishes Hello and event registration on an already-authenticated
+    // wire. A host that owns its own D-Bus connection uses this entry point;
+    // connectSession is the socket-owning convenience wrapper.
+    export fn connectSessionOnWire(wire:AtspiWire,timeoutMillis:int):Result<AtspiSession,string>{
+        let session=new AtspiSession{_wire:wire,_serial:u32(1),_uniqueName:"",_snapshot:null};
+        const body:u8[]=[];
+        const hello=match methodCall(session._serial,"org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","Hello","",&body){Ok(value)=>value,Err(error)=>{session._wire.close();return Err(error);}};
+        const helloReply=match session.roundTrip(&hello,timeoutMillis){Ok(value)=>value,Err(error)=>{session._wire.close();return Err(error);}};
+        if helloReply.signature!="s"{session._wire.close();return Err("D-Bus Hello reply has an unexpected signature");}
+        session._uniqueName=match _readString(&helloReply.body,0,helloReply.body.length){Ok(value)=>value,Err(error)=>{session._wire.close();return Err(error);}};
+        let events:string[]=["object:state-changed","object:property-change","object:text-changed","object:children-changed"];
+        for(let index=0;index<events.length;index+=1){
+            const serial=session.nextSerial();
+            const call=match registerEventCall(serial,&events[index],&session._uniqueName){Ok(value)=>value,Err(error)=>{session._wire.close();return Err(error);}};
+            match session.roundTrip(&call,timeoutMillis){Ok(_)=>{},Err(error)=>{session._wire.close();return Err(error);}}
+        }
+        return Ok(session);
+    }
+    export fn connectSession(host:&AtspiHost,timeoutMillis:int):Result<AtspiSession,string>{
+        const wire=connectWire(&host.transport,timeoutMillis)?;
+        return connectSessionOnWire(wire,timeoutMillis);
+    }
+    // Serves every complete request currently buffered plus at most one
+    // timeout wait. Returns the number of method calls answered.
+    export fn AtspiSession.poll(self:&mut Self,timeoutMillis:int):Result<int,string>{
+        if timeoutMillis<0||timeoutMillis>60000{return Err("AT-SPI poll timeout must be 0..60000 ms");}
+        let handled=0;
+        let spin=true;
+        let waited=false;
+        while spin{
+            const message=self._wire.readMessage(match waited{true=>0,false=>timeoutMillis})?;
+            match message{value:DecodedMessage=>{
+                waited=true;
+                if value.kind==u8(1){
+                    const stored=clone(self._snapshot);
+                    const snapshot=match stored{value:AxSnapshot=>value,null=>{return Err("AT-SPI request arrived before a committed snapshot was published");}};
+                    if value.sender.length==0{return Err("AT-SPI method call has no sender");}
+                    const reply=match serveMethod(&snapshot,&value.path,&self._uniqueName,&value.interfaceName,&value.member,&value.body){
+                        Ok(item)=>item,
+                        Err(error)=>{
+                            const serial=self.nextSerial();
+                            const failure=match errorMessage(serial,value.serial,&value.sender,"org.freedesktop.DBus.Error.UnknownMethod",&error){Ok(item)=>item,Err(_)=>{return Err(error);}};
+                            self._wire.write(&failure)?;
+                            handled+=1;
+                            return Ok(handled);
+                        }
+                    };
+                    const serial=self.nextSerial();
+                    const wire=match methodReturnMessage(serial,value.serial,&value.sender,&reply.signature,&reply.body){Ok(item)=>item,Err(error)=>{return Err(error);}};
+                    self._wire.write(&wire)?;
+                    handled+=1;
+                }
+            },null=>{spin=false;}}
+        }
+        return Ok(handled);
+    }
+    // Publishes a committed snapshot. The first snapshot is stored without
+    // events; later snapshots emit AT-SPI signals for state, property, text and
+    // bounds changes. The stored snapshot advances only after every signal was
+    // written successfully.
+    export fn AtspiSession.publish(self:&mut Self,snapshot:&AxSnapshot):Result<int,string>{
+        const events=diffEvents(&self._snapshot,snapshot);
+        let emitted=0;
+        for(let index=0;index<events.length;index+=1){
+            const event=&events[index];
+            const serial=self.nextSerial();
+            const wire=match event.kind{
+                AtspiEventKind.State=>stateChangedSignal(serial,event.key,&event.detail,event.enabled,&event.value),
+                AtspiEventKind.Property=>propertyChangedSignal(serial,event.key,&event.detail,&event.value),
+                AtspiEventKind.Text=>textChangedSignal(serial,event.key,event.textKind)
+            };
+            const encoded=match wire{Ok(value)=>value,Err(error)=>{return Err(error);}};
+            self._wire.write(&encoded)?;
+            emitted+=1;
+        }
+        self._snapshot=clone(snapshot);
+        return Ok(emitted);
+    }
+    export fn AtspiSession.setSnapshot(self:&mut Self,snapshot:&AxSnapshot){self._snapshot=clone(snapshot);}
+    export fn AtspiSession.clearSnapshot(self:&mut Self){self._snapshot=null;}
+    // The bridge entry point resolves AT_SPI_BUS_ADDRESS first and only then
+    // the session bus. It never invents a socket path.
+    export fn connectFromEnvironment(timeoutMillis:int):Result<AtspiSession,string>{
+        const host=match hostFromEnvironment(){Ok(value)=>value,Err(error)=>{return Err(error);}};
+        return connectSession(&host,timeoutMillis);
+    }
+    export fn busAddressPresent():bool=>match hostFromEnvironment(){Ok(_)=>true,Err(_)=>false};
+    export fn availableHint():string=>"AT-SPI D-Bus transport compiled for this Unix target";
+}else{
+    export struct AtspiWire {private _fd:int;}
+    export fn wireFromFd(fd:int):AtspiWire=>new AtspiWire{_fd:fd};
+    export fn AtspiWire.fd(self:&Self):int=>self._fd;
+    export fn AtspiWire.close(self:&mut Self):bool=>false;
+    export fn AtspiWire.write(self:&mut Self,data:&u8[]):Result<null,string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn AtspiWire.readMessage(self:&mut Self,timeoutMillis:int):Result<DecodedMessage|null,string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn AtspiWire.readLine(self:&mut Self,timeoutMillis:int):Result<string,string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn unixSocketAddress(transport:&AtspiTransport):Result<u8[],string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn authenticate(wire:&mut AtspiWire,timeoutMillis:int):Result<null,string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn connectWire(transport:&AtspiTransport,timeoutMillis:int):Result<AtspiWire,string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn openTransport(transport:&AtspiTransport,timeoutMillis:int):Result<AtspiWire,string>=>Err("AT-SPI transport is unavailable on this target");
+    export struct AtspiSession {private _snapshot:AxSnapshot|null;}
+    export fn AtspiSession.connected(self:&Self):bool=>false;
+    export fn AtspiSession.uniqueName(self:&Self):string=>"";
+    export fn AtspiSession.snapshot(self:&Self):AxSnapshot|null=>clone(self._snapshot);
+    export fn AtspiSession.close(self:&mut Self):bool=>false;
+    export fn connectSessionOnWire(wire:AtspiWire,timeoutMillis:int):Result<AtspiSession,string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn connectSession(host:&AtspiHost,timeoutMillis:int):Result<AtspiSession,string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn AtspiSession.poll(self:&mut Self,timeoutMillis:int):Result<int,string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn AtspiSession.publish(self:&mut Self,snapshot:&AxSnapshot):Result<int,string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn AtspiSession.setSnapshot(self:&mut Self,snapshot:&AxSnapshot){self._snapshot=clone(snapshot);}
+    export fn AtspiSession.clearSnapshot(self:&mut Self){self._snapshot=null;}
+    export fn connectFromEnvironment(timeoutMillis:int):Result<AtspiSession,string>=>Err("AT-SPI transport is unavailable on this target");
+    export fn busAddressPresent():bool=>false;
+    export fn availableHint():string=>"AT-SPI transport is unavailable on this target";
+}

@@ -1,0 +1,260 @@
+// End-to-end measured RPC over the real Unix byte transport and SQLite or
+// PostgreSQL durable profiles. This is a process fixture, not a unit mock.
+import {ServiceUnixError,ServiceUnixMethod,ServiceUnixListener,listenPrivateServiceUnix,callServiceUnix} from "std/service/transport/unix";
+import {ServicePrincipal,ServiceTarget,ServiceRoute,ServiceRuntime,makeServiceRuntime} from "std/service/runtime";
+import {DurableJournal,DurableMailbox,DurablePhase,DurableId,DurableRequest,DurableReceipt,DurableEdit,openDurableJournal} from "std/service/durable";
+import {ReplicatedJournal,ReplicationReceipt,ReplicationWork,ReplicationPrune,openReplicatedJournal} from "std/service/replicated";
+import {ServicePerfSample,summarizeServicePerf} from "std/service/internal/perf";
+import {allocationCount,arrayCloneCount,stringCloneCount} from "std/testing";
+import {IoLoop} from "std/io_loop";
+import {Future,Poll} from "std/tasks";
+import {monotonicNanos,sleep} from "std/time";
+import {toString} from "std/text";
+import {args} from "std/process";
+import {print,eprint} from "std/io";
+import {clone,share,read,write} from "std/memory";
+import native fn _uid():u32 from "c" as "getuid";
+import native fn _pid():int from "c" as "getpid";
+import native fn _kill(pid:int,signal:int):int from "c" as "kill";
+
+const _CALLS:int=64;
+const _MAX_FRAME:int=256;
+const _TOKEN:int=200;
+
+fn nowMs():i64=>i64(monotonicNanos()/u64(1000000));
+fn request(token:u8,index:int,now:i64):DurableRequest=>
+    new DurableRequest{id:new DurableId{tenant:"tenant",caller:"bench",token:toString(index)},
+        method:"reserve",version:1,payload:[0,255,token],deadline:now+60000,retainUntil:now+120000};
+fn crashRequest():DurableRequest=>
+    new DurableRequest{id:new DurableId{tenant:"tenant",caller:"bench",token:"crash"},
+        method:"reserve",version:1,payload:[0,255,u8(_TOKEN)],deadline:i64(4102444800000),retainUntil:i64(4102444920000)};
+fn eventOf(r:&DurableRequest):DurableRequest=>new DurableRequest{
+    id:new DurableId{tenant:"tenant",caller:"bench",token:"event-"+r.id.token},
+    method:"reserved",version:1,payload:clone(r.payload),deadline:r.deadline,retainUntil:r.retainUntil};
+fn edit(index:int,token:u8):DurableEdit=>new DurableEdit{key:"stock",expectedRevision:i64(index),value:[token]};
+fn application(message:string):ServiceUnixError=>ServiceUnixError.Application(message);
+
+fn localReply(state:Shared<DurableJournal>,token:u8,index:int):Result<u8[],ServiceUnixError>{
+    return read(state,journal=>{
+        const now=nowMs();const r=request(token,index,now);
+        match journal.submit(DurableMailbox.Inbox,&r,now){Ok(_)=>{},Err(_)=>{return Err(application("local submit failed"));}}
+        const edits=[edit(index,token)];const next=eventOf(&r);
+        const receipt=match journal.finishAndEnqueue(&r.id,now+1,[5,255,token],&edits,&next){
+            Ok(value)=>{value},Err(_)=>{return Err(application("local atomic finish failed"));}
+        };
+        if receipt.phase!=DurablePhase.Succeeded||receipt.reply.length!=3||receipt.reply[0]!=5||receipt.reply[1]!=255||receipt.reply[2]!=token{
+            return Err(application("local terminal receipt changed"));
+        }
+        return Ok(clone(receipt.reply));
+    });
+}
+fn crashReply(state:Shared<DurableJournal>):Result<u8[],ServiceUnixError>{
+    return read(state,journal=>{
+        const now=nowMs();const r=crashRequest();
+        match journal.submit(DurableMailbox.Inbox,&r,now){Ok(_)=>{},Err(_)=>{return Err(application("crash submit failed"));}}
+        const edits=[new DurableEdit{key:"stock",expectedRevision:0,value:[u8(_TOKEN)]}];
+        const next=eventOf(&r);
+        match journal.finishAndEnqueue(&r.id,now+1,[5,255,u8(_TOKEN)],&edits,&next){
+            Ok(_)=>{},Err(_)=>{return Err(application("crash atomic finish failed"));}
+        }
+        const ignored=unsafe _kill(unsafe _pid(),9);
+        return Err(application("SIGKILL did not terminate the process"));
+    });
+}
+fn recoverReply(state:Shared<DurableJournal>):Result<u8[],ServiceUnixError>{
+    return read(state,journal=>{
+        const now=nowMs();const r=crashRequest();
+        const receipt=match journal.statusRequest(DurableMailbox.Inbox,&r,now){
+            Ok(value)=>{value},Err(_)=>{return Err(application("stored request is missing"));}
+        };
+        if receipt.phase!=DurablePhase.Succeeded{return Err(application("stored request is not succeeded"));}
+        return Ok(clone(receipt.reply));
+    });
+}
+fn waitQuorum(journal:&mut ReplicatedJournal,id:&DurableId,initial:ReplicationReceipt,deadline:i64):Result<DurableReceipt,string>{
+    let receipt=initial;
+    while true{
+        match receipt{ReplicationReceipt.Quorum(value)=>{return Ok(value);},ReplicationReceipt.AwaitingWitness=>{}}
+        if nowMs()>=deadline{return Err("replication did not witness ACK before deadline");}
+        sleep(1);
+        receipt=match journal.status(DurableMailbox.Inbox,id,nowMs()){Ok(value)=>{value},Err(_)=>{return Err("replication witness query failed");}};
+    }
+}
+fn replicatedReply(state:Shared<ReplicatedJournal>,token:u8,index:int,drop:bool):Result<u8[],ServiceUnixError>{
+    return write(state,journal=>{
+        const now=nowMs();const r=request(token,index,now);
+        const submitted=match journal.submit(DurableMailbox.Inbox,&r,now){Ok(value)=>{value},Err(_)=>{return Err(application("replicated submit failed"));}};
+        match waitQuorum(journal,&r.id,submitted,nowMs()+5000){Ok(_)=>{},Err(message)=>{return Err(application(message));}}
+        const edits=[edit(index,token)];const next=eventOf(&r);
+        const finished=match journal.finishAndEnqueue(&r.id,nowMs(),[6,255,token],&edits,&next){Ok(value)=>{value},Err(_)=>{return Err(application("replicated atomic finish failed"));}};
+        const ack=match waitQuorum(journal,&r.id,finished,nowMs()+5000){Ok(value)=>{value},Err(message)=>{return Err(application(message));}};
+        if ack.phase!=DurablePhase.Succeeded||ack.reply.length!=3||ack.reply[0]!=6||ack.reply[1]!=255||ack.reply[2]!=token{
+            return Err(application("replicated receipt changed"));
+        }
+        if drop{const ignored=unsafe _kill(unsafe _pid(),9);return Err(application("SIGKILL did not terminate the process"));}
+        return Ok(clone(ack.reply));
+    });
+}
+fn fastReply(uid:u32,payload:&u8[]):Result<u8[],ServiceUnixError>{
+    if payload.length!=3||payload[0]!=0||payload[1]!=255{return Err(application("invalid fast request"));}
+    return Ok([4,255,payload[2]]);
+}
+fn localHandler(state:Shared<DurableJournal>):fn(u32,&u8[]):Result<u8[],ServiceUnixError>{
+    return (uid,payload)=>{
+        if payload.length!=3||payload[0]!=0||payload[1]!=255{return Err(application("invalid local request"));}
+        return localReply(clone(state),payload[2],int(payload[2]));
+    };
+}
+fn crashHandler(state:Shared<DurableJournal>):fn(u32,&u8[]):Result<u8[],ServiceUnixError>{
+    return (uid,payload)=>{return crashReply(clone(state));};
+}
+fn recoverHandler(state:Shared<DurableJournal>):fn(u32,&u8[]):Result<u8[],ServiceUnixError>{
+    return (uid,payload)=>{return recoverReply(clone(state));};
+}
+fn replicatedHandler(state:Shared<ReplicatedJournal>,drop:bool):fn(u32,&u8[]):Result<u8[],ServiceUnixError>{
+    return (uid,payload)=>{
+        if payload.length!=3||payload[0]!=0||payload[1]!=255{return Err(application("invalid replicated request"));}
+        return replicatedReply(clone(state),payload[2],int(payload[2]),drop);
+    };
+}
+
+fn drive<T>(loop:&IoLoop,future:&Future<T>):T{
+    match loop.driveFuture<T>(future,30000,4096){Ok(value)=>{match value{Poll.Ready(ready)=>{return ready;},_=>{panic("future did not settle");}}},Err(_)=>{panic("readiness driver failed");}}
+}
+fn serveLoop(listener:&ServiceUnixListener,loop:&IoLoop,runtime:&ServiceRuntime,method:&ServiceUnixMethod,calls:int,
+    handler:fn(u32,&u8[]):Result<u8[],ServiceUnixError>):Result<null,string>{
+    for(let i=0;i<calls;i+=1){
+        const waiting=listener.serveUnary(loop,runtime,method,30000,clone(handler));
+        const result=drive<Result<null,ServiceUnixError>>(loop,&waiting);
+        match result{Ok(_)=>{},Err(_)=>{return Err("served call failed");}}
+    }
+    return Ok(null);
+}
+fn runtimeFor(path:&string,uid:u32):ServiceRuntime{
+    const route=new ServiceRoute{tenant:"tenant",service:"Bench",method:"reserve",version:1,
+        peer:ServicePrincipal.LocalUid(i64(uid)),target:ServiceTarget.UnixSocket(clone(path)),
+        maxInFlight:1,maxDurationMs:30000,callsPerWindow:4096,windowMs:1000};
+    return match makeServiceRuntime([route]){Ok(value)=>{value},Err(_)=>{panic("policy initialization failed");}};
+}
+fn methodFor(uid:u32):ServiceUnixMethod=>new ServiceUnixMethod{tenant:"tenant",service:"Bench",method:"reserve",version:1,expectedUid:uid,maxFrameBytes:_MAX_FRAME};
+
+fn server(profile:string,extra:&string):Result<null,string>{
+    const loop=IoLoop.make();defer{loop.close();}
+    const listener=match listenPrivateServiceUnix(16){Ok(value)=>{value},Err(_)=>{return Err("listen failed");}};
+    defer{const ignored=listener.close();}
+    const path=listener.path();print("ready "+path);
+    const uid=unsafe _uid();const runtime=runtimeFor(&path,uid);const method=methodFor(uid);
+    const allocations=allocationCount();const arrays=arrayCloneCount();const strings=stringCloneCount();
+    let calls=_CALLS;
+    if profile=="local-drop"||profile=="local-recover"||profile=="replicated-drop"||profile=="replicated-fault"{calls=1;}
+    if profile=="fast"{
+        const h=fastReply;
+        (serveLoop(listener,loop,runtime,method,calls,h))?;
+    }else if profile=="local"{
+        const journal=match openDurableJournal(extra,1024){Ok(value)=>{value},Err(_)=>{return Err("local journal open failed");}};
+        defer{const ignored=journal.close();}
+        const h=localHandler(share(journal));
+        (serveLoop(listener,loop,runtime,method,calls,h))?;
+    }else if profile=="local-drop"{
+        const journal=match openDurableJournal(extra,1024){Ok(value)=>{value},Err(_)=>{return Err("local journal open failed");}};
+        const h=crashHandler(share(journal));
+        (serveLoop(listener,loop,runtime,method,calls,h))?;
+    }else if profile=="local-recover"{
+        const journal=match openDurableJournal(extra,1024){Ok(value)=>{value},Err(_)=>{return Err("local journal open failed");}};
+        defer{const ignored=journal.close();}
+        const h=recoverHandler(share(journal));
+        (serveLoop(listener,loop,runtime,method,calls,h))?;
+    }else if profile=="replicated"{
+        const journal=match openReplicatedJournal(extra,"teyra_s1","teyra_s2",1024){Ok(value)=>{value},Err(_)=>{return Err("replicated journal open failed");}};
+        defer{journal.close();}
+        const h=replicatedHandler(share(journal),false);
+        (serveLoop(listener,loop,runtime,method,calls,h))?;
+    }else if profile=="replicated-drop"{
+        const journal=match openReplicatedJournal(extra,"teyra_s1","teyra_s2",1024){Ok(value)=>{value},Err(_)=>{return Err("replicated journal open failed");}};
+        const h=replicatedHandler(share(journal),true);
+        (serveLoop(listener,loop,runtime,method,calls,h))?;
+    }else if profile=="replicated-fault"{
+        const journal=match openReplicatedJournal(extra,"teyra_s1","teyra_s2",1024){Ok(value)=>{value},Err(_)=>{return Err("replicated journal open failed");}};
+        defer{journal.close();}
+        const h=replicatedHandler(share(journal),false);
+        (serveLoop(listener,loop,runtime,method,calls,h))?;
+    }else{return Err("invalid benchmark profile");}
+    const a=allocationCount()-allocations;const b=arrayCloneCount()-arrays;const c=stringCloneCount()-strings;
+    runtime.drain();if runtime.active()!=0{return Err("admission lease leaked");}
+    print("{\"phase\":\""+profile+"-server\",\"calls\":"+toString(calls)+",\"allocations\":"+toString(a)+",\"array_clones\":"+toString(b)+",\"string_clones\":"+toString(c)+"}");
+    return Ok(null);
+}
+fn replyCode(profile:&string):u8{if profile=="local"{return 5;}if profile=="replicated"{return 6;}return 4;}
+fn call(loop:&IoLoop,path:&string,token:u8,code:u8):Result<null,string>{
+    const request:u8[]=[0,255,token];
+    const uid=unsafe _uid();
+    const calling=callServiceUnix(path,loop,uid,request,256,30000);
+    const reply=drive<Result<u8[],ServiceUnixError>>(loop,&calling);
+    match reply{
+        Ok(value)=>{if value.length!=3||value[0]!=code||value[1]!=255||value[2]!=token{return Err("wrong server reply");}return Ok(null);},
+        Err(_)=>{return Err("authenticated call failed");}
+    }
+}
+fn client(path:string,profile:string):Result<null,string>{
+    const loop=IoLoop.make();defer{loop.close();}
+    const target=clone(path);
+    if profile=="expect-lost"{
+        const token=u8(_TOKEN);
+        const attempt=call(loop,&target,token,5);
+        match attempt{Ok(_)=>{return Err("crashed server replied");},Err(_)=>{print("lost reply observed");return Ok(null);}}
+    }
+    if profile=="recover"{
+        const token=u8(_TOKEN);
+        const attempt=call(loop,&target,token,5);
+        attempt?;print("lost reply replayed once");return Ok(null);
+    }
+    const code=replyCode(&profile);
+    let samples:ServicePerfSample[]=[];
+    for(let i=0;i<_CALLS;i+=1){
+        const a=allocationCount();const b=arrayCloneCount();const c=stringCloneCount();
+        const start=monotonicNanos();
+        const token=u8(i);
+        const attempt=call(loop,&target,token,code);
+        attempt?;
+        const nanos=monotonicNanos()-start;
+        samples.push(new ServicePerfSample{nanos:nanos,allocations:allocationCount()-a,arrayClones:arrayCloneCount()-b,stringClones:stringCloneCount()-c});
+    }
+    const report=match summarizeServicePerf(&samples){Ok(value)=>{value},Err(_)=>{return Err("performance summary failed");}};
+    print("{\"phase\":\""+profile+"-client\",\"samples\":"+toString(report.samples)+",\"p50_ns\":"+toString(report.p50Nanos)+",\"p95_ns\":"+toString(report.p95Nanos)+",\"p99_ns\":"+toString(report.p99Nanos)+",\"allocations\":"+toString(report.allocations)+",\"array_clones\":"+toString(report.arrayClones)+",\"string_clones\":"+toString(report.stringClones)+"}");
+    return Ok(null);
+}
+fn execute():Result<null,string>{
+    const av=match args(){Ok(value)=>{value},Err(_)=>{return Err("argument decoding failed");}};
+    if av.length==2&&av[0]=="maintenance"{
+        let journal=match openReplicatedJournal(&av[1],"teyra_s1","teyra_s2",1024){Ok(value)=>{value},Err(_)=>{return Err("replicated journal open failed");}};
+        defer{journal.close();}
+        const now=nowMs();
+        match journal.nextPending(DurableMailbox.Inbox,now){
+            Ok(value)=>{match value{ReplicationWork.Empty=>{},ReplicationWork.Ready(_)=>{return Err("completed inbox still pending");},ReplicationWork.AwaitingWitness=>{return Err("recovery nextPending lacks witness");}}},
+            Err(_)=>{return Err("recovery nextPending failed");}
+        }
+        const pruned=match journal.prune(now+200000){Ok(value)=>{value},Err(_)=>{return Err("replicated prune failed");}};
+        match pruned{ReplicationPrune.Quorum(_)=>{},ReplicationPrune.AwaitingWitness=>{return Err("prune lacks witness");}}
+        match journal.nextPending(DurableMailbox.Outbox,now+200000){
+            Ok(value)=>{match value{ReplicationWork.Empty=>{},_=>{return Err("pruned outbox still pending");}}},
+            Err(_)=>{return Err("outbox nextPending failed");}
+        }
+        print("replicated maintenance passed");
+        return Ok(null);
+    }
+    if av.length==2&&av[0]=="inspect"{
+        const journal=match openDurableJournal(&av[1],1024){Ok(value)=>{value},Err(_)=>{return Err("local journal open failed");}};
+        defer{const ignored=journal.close();}
+        const record=match journal.record("tenant","stock"){Ok(value)=>{value},Err(_)=>{return Err("business record read failed");}};
+        const outbox=match journal.nextPending(DurableMailbox.Outbox,nowMs()){Ok(value)=>{value},Err(_)=>{return Err("outbox read failed");}};
+        const count=match outbox{item:DurableRequest=>{1},null=>{0}};
+        print("{\"phase\":\"inspect\",\"revision\":"+toString(record.revision)+",\"outbox\":"+toString(count)+"}");
+        return Ok(null);
+    }
+    if av.length==2&&av[0]=="server"{const mode=clone(av[1]);const extra="";return server(mode,&extra);}
+    if av.length==3&&av[0]=="server"{const mode=clone(av[1]);const extra=clone(av[2]);return server(mode,&extra);}
+    if av.length==4&&av[0]=="server"{const mode=clone(av[1]);const extra=clone(av[3]);return server(mode,&extra);}
+    if av.length==3&&av[0]=="client"{const pathValue=clone(av[1]);const profile=clone(av[2]);return client(pathValue,profile);}
+    return Err("usage: peer server <profile> [path|conninfo] | peer client <path> <profile> | peer inspect <path>");
+}
+fn main():int{match execute(){Ok(_)=>{return 0;},Err(message)=>{eprint(message);return 1;}}}

@@ -1,16 +1,16 @@
 #!/bin/sh
-# Build and run the Veyra WebTransport server, then exercise it with both the
-# Veyra client tests and the aioquic client. Uses only loopback UDP and a
+# Build and run the Teyra WebTransport server, then exercise it with both the
+# Teyra client tests and the aioquic client. Uses only loopback UDP and a
 # temporary self-signed ECDSA certificate.
 #
-#   VEYRA=build/veyra-dev PYTHON=.venv/bin/python \
+#   TEYRA=build/teyra-dev PYTHON=.venv/bin/python \
 #       tests/fixtures/webtransport/run_server_loopback.sh
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 cd "$root"
 
-veyra=${VEYRA:-"$root/build/veyra-dev"}
+teyra=${TEYRA:-"$root/build/teyra-dev"}
 python=${PYTHON:-"$root/.venv/bin/python"}
 work="$root/build/webtransport-server-live"
 cert="$work/cert.pem"
@@ -19,8 +19,8 @@ server_bin="$root/build/webtransport-server"
 server_out="$work/server.out"
 server_err="$work/server.err"
 
-if [ ! -x "$veyra" ]; then
-    echo "run_server_loopback: missing compiler: $veyra" >&2
+if [ ! -x "$teyra" ]; then
+    echo "run_server_loopback: missing compiler: $teyra" >&2
     exit 2
 fi
 if [ ! -x "$python" ] || ! "$python" -c 'import aioquic' 2>/dev/null; then
@@ -36,7 +36,7 @@ openssl req -new -x509 -key "$key" -out "$cert" -days 14 -sha256 \
     -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
 pin=$(openssl x509 -in "$cert" -outform der | shasum -a 256 | awk '{print $1}')
 
-"$veyra" build tests/fixtures/webtransport/veyra_server.ve -o "$server_bin"
+"$teyra" build tests/fixtures/webtransport/teyra_server.te -o "$server_bin"
 
 start_server() {
     port_file=$1
@@ -72,11 +72,11 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 start_server "$server_out" 32
-echo "run_server_loopback: Veyra server on 127.0.0.1:$port sha256=$pin"
+echo "run_server_loopback: Teyra server on 127.0.0.1:$port sha256=$pin"
 
-"$veyra" test tests/webtransport_server_unit_test.ve --jobs 1 --memory-check
-VEYRA_SERVER_PORT="$port" VEYRA_SERVER_HASH="$pin" \
-    "$veyra" test tests/webtransport_server_loopback_test.ve --jobs 1
+"$teyra" test tests/webtransport_server_unit_test.te --jobs 1 --memory-check
+TEYRA_SERVER_PORT="$port" TEYRA_SERVER_HASH="$pin" \
+    "$teyra" test tests/webtransport_server_loopback_test.te --jobs 1
 
 "$python" tests/fixtures/webtransport/aioquic_client.py \
     --port "$port" --path /echo --origin https://allowed.example

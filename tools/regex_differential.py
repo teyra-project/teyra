@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Optional independent comparison of Veyra regex captures against Node.js.
+"""Optional independent comparison of Teyra regex captures against Node.js.
 
-Example: python3 tools/regex_differential.py --compiler bin/veyra --seed 771
+Example: python3 tools/regex_differential.py --compiler bin/teyra --seed 771
 Requires Node.js with the RegExp indices (`d`) flag and the native Clang toolchain.
 All generated sources and build artifacts live in a temporary directory.
 """
@@ -62,12 +62,12 @@ program += '''let p=0;while p<patterns.length{let r=must(patterns[p],flags[p]);l
 payload = json.dumps({"patterns": patterns, "flags": flags, "texts": texts}, ensure_ascii=True)
 reference = '''const x=JSON.parse(require('fs').readFileSync(0,'utf8'));for(let i=0;i<x.patterns.length;i++){let r=new RegExp(x.patterns[i],x.flags[i]+'d');for(const t of x.texts){let m=r.exec(t);if(!m){console.log(-1);continue}console.log(m.indices.length);for(const group of m.indices){console.log(group?group[0]:-1);console.log(group?group[1]:-1)}}}'''
 expected = subprocess.run(["node", "-e", reference], input=payload, text=True, capture_output=True, check=True, timeout=60).stdout.splitlines()
-with tempfile.TemporaryDirectory(prefix="veyra-regex-oracle-") as tmp:
+with tempfile.TemporaryDirectory(prefix="teyra-regex-oracle-") as tmp:
     project = Path(tmp)
-    (project / "main.ve").write_text(program)
-    result = subprocess.run([str(compiler), "run", "main.ve", "--release"], cwd=project, text=True, capture_output=True, timeout=300)
+    (project / "main.te").write_text(program)
+    result = subprocess.run([str(compiler), "run", "main.te", "--release"], cwd=project, text=True, capture_output=True, timeout=300)
     if result.returncode:
-        raise RuntimeError(f"Veyra failed: {result.stderr[-3000:]}")
+        raise RuntimeError(f"Teyra failed: {result.stderr[-3000:]}")
     actual = result.stdout.splitlines()
 
 if actual != expected:

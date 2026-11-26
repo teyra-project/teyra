@@ -75,17 +75,17 @@ node = subprocess.run(
     ["node", "-e", reference], input=payload, text=True, capture_output=True, check=True, timeout=60
 )
 expected = node.stdout.splitlines()
-with tempfile.TemporaryDirectory(prefix="veyra-regex-template-oracle-") as tmp:
+with tempfile.TemporaryDirectory(prefix="teyra-regex-template-oracle-") as tmp:
     root = Path(tmp)
     if args.regex_source:
-        shutil.copy2(args.regex_source.resolve(), root / "regex.ve")
-    (root / "main.ve").write_text(program)
+        shutil.copy2(args.regex_source.resolve(), root / "regex.te")
+    (root / "main.te").write_text(program)
     result = subprocess.run(
-        [str(compiler), "run", "main.ve", "--release"],
+        [str(compiler), "run", "main.te", "--release"],
         cwd=root, text=True, capture_output=True, timeout=300,
     )
     if result.returncode:
-        raise RuntimeError(f"Veyra failed: {result.stderr[-4000:]}")
+        raise RuntimeError(f"Teyra failed: {result.stderr[-4000:]}")
     actual = result.stdout.splitlines()
 
 if actual != expected:

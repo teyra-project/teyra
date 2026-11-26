@@ -6,11 +6,11 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-out=${VEYRA_KERNEL64_OUT:-"$root/.build/kernel-qemu64"}
+out=${TEYRA_KERNEL64_OUT:-"$root/.build/kernel-qemu64"}
 mkdir -p "$out"
 receipt="$out/receipt.txt"
 : > "$receipt"
-mode=${VEYRA_KERNEL_QEMU:-required}
+mode=${TEYRA_KERNEL_QEMU:-required}
 
 fail_or_skip() {
     message=$1
@@ -18,30 +18,30 @@ fail_or_skip() {
         printf 'SKIP: %s (optional gate)\n' "$message" | tee -a "$receipt"
         exit 0
     fi
-    printf 'FAIL: %s (set VEYRA_KERNEL_QEMU=optional to skip)\n' "$message" | tee -a "$receipt" >&2
+    printf 'FAIL: %s (set TEYRA_KERNEL_QEMU=optional to skip)\n' "$message" | tee -a "$receipt" >&2
     exit 2
 }
 
 qemu=$(command -v qemu-system-x86_64 2>/dev/null || true)
 [ -n "$qemu" ] || fail_or_skip "qemu-system-x86_64 is not installed"
 
-linker=${VEYRA_FREESTANDING_LINKER:-}
+linker=${TEYRA_FREESTANDING_LINKER:-}
 [ -z "$linker" ] && linker=$(command -v ld.lld 2>/dev/null || true)
 [ -n "$linker" ] || fail_or_skip "no ELF linker (ld.lld) is available"
 _real=$(realpath "$linker" 2>/dev/null || true)
 [ -n "$_real" ] && linker=$_real
 
-objcopy=${VEYRA_OBJCOPY:-}
+objcopy=${TEYRA_OBJCOPY:-}
 if [ -z "$objcopy" ]; then
     objcopy=$(command -v llvm-objcopy 2>/dev/null || true)
 fi
 if [ -z "$objcopy" ] && [ -x /opt/homebrew/opt/llvm/bin/llvm-objcopy ]; then
     objcopy=/opt/homebrew/opt/llvm/bin/llvm-objcopy
 fi
-[ -n "$objcopy" ] || fail_or_skip "llvm-objcopy/objcopy is not available (set VEYRA_OBJCOPY)"
-export VEYRA_OBJCOPY="$objcopy"
+[ -n "$objcopy" ] || fail_or_skip "llvm-objcopy/objcopy is not available (set TEYRA_OBJCOPY)"
+export TEYRA_OBJCOPY="$objcopy"
 
-readelf=${VEYRA_READELF:-}
+readelf=${TEYRA_READELF:-}
 if [ -z "$readelf" ]; then
     readelf=$(command -v llvm-readelf 2>/dev/null || true)
 fi
@@ -50,18 +50,18 @@ if [ -z "$readelf" ] && [ -x /opt/homebrew/opt/llvm/bin/llvm-readelf ]; then
 fi
 [ -n "$readelf" ] || fail_or_skip "llvm-readelf is not available"
 
-clang=${VEYRA_CLANG:-clang}
+clang=${TEYRA_CLANG:-clang}
 [ -x "$clang" ] || clang=$(command -v "$clang" 2>/dev/null || true)
 [ -n "$clang" ] || fail_or_skip "clang is not available for the two-stage toolchain"
-export VEYRA_CLANG="$clang"
+export TEYRA_CLANG="$clang"
 
-veyra=${VEYRA_BIN:-}
-if [ -z "$veyra" ] || [ ! -x "$veyra" ]; then
-    fail_or_skip "VEYRA_BIN must name an executable branch compiler"
+teyra=${TEYRA_BIN:-}
+if [ -z "$teyra" ] || [ ! -x "$teyra" ]; then
+    fail_or_skip "TEYRA_BIN must name an executable branch compiler"
 fi
 
-printf 'compiler: %s\n' "$veyra" >> "$receipt"
-printf 'compiler sha256: %s\n' "$(shasum -a 256 "$veyra" | cut -d' ' -f1)" >> "$receipt"
+printf 'compiler: %s\n' "$teyra" >> "$receipt"
+printf 'compiler sha256: %s\n' "$(shasum -a 256 "$teyra" | cut -d' ' -f1)" >> "$receipt"
 printf 'qemu: %s\n' "$("$qemu" --version | head -1)" >> "$receipt"
 printf 'linker: %s\n' "$linker" >> "$receipt"
 printf 'objcopy: %s\n' "$objcopy" >> "$receipt"
@@ -74,8 +74,8 @@ mkdir -p "$work"
 build_one() {
     name=$1
     cp -R "$root/tests/kernel/positive/$name" "$work/$name"
-    if ! VEYRA_FREESTANDING_LINKER="$linker" VEYRA_CLANG="$clang" VEYRA_OBJCOPY="$objcopy" \
-        "$veyra" build "$work/$name/main.ve" -o "$out/$name.elf" > "$out/$name-build.log" 2>&1; then
+    if ! TEYRA_FREESTANDING_LINKER="$linker" TEYRA_CLANG="$clang" TEYRA_OBJCOPY="$objcopy" \
+        "$teyra" build "$work/$name/main.te" -o "$out/$name.elf" > "$out/$name-build.log" 2>&1; then
         cat "$out/$name-build.log" >&2
         printf 'FAIL: %s build failed\n' "$name" >> "$receipt"
         exit 1
@@ -98,7 +98,7 @@ run_one() {
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 -smp 1 \
         -kernel "$out/$name.elf" > "$out/$name-qemu.log" 2>&1 &
     qpid=$!
-    ( sleep "${VEYRA_KERNEL_TIMEOUT:-60}"; kill -TERM "$qpid" 2>/dev/null || true ) &
+    ( sleep "${TEYRA_KERNEL_TIMEOUT:-60}"; kill -TERM "$qpid" 2>/dev/null || true ) &
     wpid=$!
     status=0
     wait "$qpid" || status=$?
@@ -124,8 +124,8 @@ run_one() {
 }
 
 build_one x86_64-boot
-run_one x86_64-boot 101 'VEYRA-LOADER-BOOT
-VEYRA-KERNEL64-BOOT
-VEYRA-KERNEL64-OK'
+run_one x86_64-boot 101 'TEYRA-LOADER-BOOT
+TEYRA-KERNEL64-BOOT
+TEYRA-KERNEL64-OK'
 
 printf 'PASS: x86_64 QEMU matrix\n' | tee -a "$receipt"

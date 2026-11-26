@@ -1,11 +1,11 @@
 /*
- * Flat C ABI for the Veyra OpenGL/GLES compatibility backend.
+ * Flat C ABI for the Teyra OpenGL/GLES compatibility backend.
  *
  * The shim owns the platform GL context on macOS (CGL, no visible window) and
  * adopts an already-current context on other platforms.  It exposes a
  * single-threaded, explicit command-recording model: create resources, record
  * commands into a bounded replay buffer, submit once, then present.  It never
- * creates a Veyra thread and never calls back into Veyra code.
+ * creates a Teyra thread and never calls back into Teyra code.
  *
  * Desktop GL 4.1 and GLES 3.1 are the supported profiles.  Features that a
  * profile does not provide are reported as unavailable by vglContextInfo and
@@ -15,8 +15,8 @@
  * ABI: C, 64-bit.  Structs contain only fixed-width scalar fields and pointers
  * are never embedded in a returned value struct.
  */
-#ifndef VEYRA_GL_H
-#define VEYRA_GL_H
+#ifndef TEYRA_GL_H
+#define TEYRA_GL_H
 
 #include <stdint.h>
 #include <stddef.h>
@@ -46,7 +46,7 @@ typedef struct VglCommandBuffer VglCommandBuffer;
 typedef struct VglFence VglFence;
 typedef struct VglQuerySet VglQuerySet;
 
-/* Status values shared with the Veyra adapter.  Zero is success. */
+/* Status values shared with the Teyra adapter.  Zero is success. */
 enum {
     VGL_OK = 0,
     VGL_INVALID_ARGUMENT = 1,

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# VEYRA_TLS_PEER_ROOT holds the prebuilt peer client and test PEM pair.
-# VEYRA_OPENSSL selects the OpenSSL CLI used to host the test server.
-peer_root=${VEYRA_TLS_PEER_ROOT:-/tmp/root011-tls-peer}
+# TEYRA_TLS_PEER_ROOT holds the prebuilt peer client and test PEM pair.
+# TEYRA_OPENSSL selects the OpenSSL CLI used to host the test server.
+peer_root=${TEYRA_TLS_PEER_ROOT:-/tmp/root011-tls-peer}
 client="$peer_root/peer-client"
 cert="$peer_root/server.pem"
 key="$peer_root/server.key"
-openssl_bin=${VEYRA_OPENSSL:-openssl}
+openssl_bin=${TEYRA_OPENSSL:-openssl}
 logdir=${1:?expected log directory}
 selected=${2:-all}
 pin=2CFCC93C55EDDE4D6FC7ED9E36C07536AF2643A8177B2F971196D3656B7EC207

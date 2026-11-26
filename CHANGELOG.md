@@ -1,35 +1,35 @@
 # Changelog
 
-All notable changes to Veyra are recorded here. Veyra is experimental before
+All notable changes to Teyra are recorded here. Teyra is experimental before
 1.0; minor versions may break source compatibility.
 
 ## 0.106.0 — 2026-11-26
 
 ### Language and compiler
 
-- Project cache (`--cache`, `VEYRA_CACHE=1`): successful whole-graph checks and
+- Project cache (`--cache`, `TEYRA_CACHE=1`): successful whole-graph checks and
   test builds are cached by content. Receipt keys include the compiler build
   identity (SHA-256 of the running executable), so rebuilding the compiler
   invalidates stale receipts even without a version bump. Warm
-  `check compiler/main.ve` fell from ~289 s to 2.94 s.
+  `check compiler/main.te` fell from ~289 s to 2.94 s.
 - Parsed-module header index beside the receipt cache: warm
-  `check compiler/main.ve --cache` is 2.24 s versus the 2.94 s receipt-only
+  `check compiler/main.te --cache` is 2.24 s versus the 2.94 s receipt-only
   baseline, with 503/503 module headers reused, no lexing or parsing, and no
-  cold regression (238.3 s). The remaining warm time is the pure-Veyra SHA-256
+  cold regression (238.3 s). The remaining warm time is the pure-Teyra SHA-256
   compiler identity (about 2.1 s for the 58 MiB executable); a fast native
   identity provider is the next slice. Opt-in, bounded, project-relative and
   fail-closed.
-- `veyra check a.ve b.ve ... --jobs N`: independent entry files are checked in
+- `teyra check a.te b.te ... --jobs N`: independent entry files are checked in
   isolated compiler processes with ordered output; a 60-file corpus went from
   641.7 s at one worker to 87.0 s at 16 (7.37x), with byte-identical output.
-- `veyra build --dev [--split-ir N]`: opt-in development profile (`-O2`, no
+- `teyra build --dev [--split-ir N]`: opt-in development profile (`-O2`, no
   debug metadata, 16-way IR split compiled concurrently). Cold compiler build
   fell from 611.5 s to 450.1 s; the default release path keeps `-O3 -g` and a
   single module. Whole-program checking remains serial, so incremental edits
   are still minutes, not seconds.
 - `tools/conformance_all.sh --jobs N` runs the seven conformance suites in
   isolated workers: 52.36 s sequential to 10.70 s at 7 effective workers
-  (4.89x), receipts byte-identical. `veyra test --file-jobs N` is opt-in for
+  (4.89x), receipts byte-identical. `teyra test --file-jobs N` is opt-in for
   independent test files.
 
 ### Standard library and developer experience
@@ -53,7 +53,7 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
   representation/fetch/work limits. Cross-subgraph joins are rejected in this
   slice.
 - Native compiler identity: CommonCrypto/OpenSSL/BCrypt SHA-256 with a
-  known-answer self-test and pure-Veyra fallback; identity cost 22 ms instead
+  known-answer self-test and pure-Teyra fallback; identity cost 22 ms instead
   of 2.37 s, warm compiler check 0.51 s with 505/505 parsed headers.
 - External standard bundle: std-only changes reuse the compiler image
   (0 s rebuild, ~15 s bundle regeneration) while hermetic release binaries keep
@@ -96,7 +96,7 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 
 - Native line/branch coverage: `--coverage` on test/build/run/debug, atomic
   per-process dumps and deterministic merged reports; uninstrumented IR is
-  unchanged and the default `veyra test` overhead is about 4%.
+  unchanged and the default `teyra test` overhead is about 4%.
 - Inline dynamic `.length` and closure/coroutine element access; zero
   `vr_arr_len`/`vr_arr_at` call sites in generated code; literal fixed arrays
   become linker-static data (SHA-512 +35%).
@@ -119,7 +119,7 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
   `std/math/fft`, `std/media/image_transform`; `std/net/mqtt`, `std/net/amqp`,
   `std/storage/azure_blob`; `std/net/ssh`, `std/net/sftp`, `std/net/ldap`;
   `std/jobs` with SQLite/Redis backends and a scheduler; WebTransport server
-  with live Veyra/aioquic loopback.
+  with live Teyra/aioquic loopback.
 
 ### Data and numerics
 
@@ -211,7 +211,7 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 
 - Relocatable, unsigned compiler install bundle with deterministic staging,
   verification, tamper detection and safe uninstall.
-- Single compiler version source in `compiler/version.ve`; `--version`, the
+- Single compiler version source in `compiler/version.te`; `--version`, the
   usage banner, the LLVM `DICompileUnit` producer, the ownership graph
   generator and release tests derive from it. A drift test fails when a second
   literal appears.

@@ -1,4 +1,4 @@
-// Bounded C ABI for the Veyra Metal backend.
+// Bounded C ABI for the Teyra Metal backend.
 //
 // This header is deliberately plain C: no Objective-C types, no C++ types and
 // no Metal types cross the boundary. Every object is an opaque handle. All
@@ -19,14 +19,14 @@
 // Build (macOS 13+, Objective-C manual retain/release):
 //   clang -fno-objc-arc -Wall -Wextra -Werror -mmacosx-version-min=11.0 \
 //     -framework Metal -framework QuartzCore -framework Foundation \
-//     -dynamiclib -install_name @rpath/libveyra_metal.dylib \
-//     native/gpu/metal.m -o build/native/libveyra_metal.dylib
+//     -dynamiclib -install_name @rpath/libteyra_metal.dylib \
+//     native/gpu/metal.m -o build/native/libteyra_metal.dylib
 //
 // The runtime gate is macOS 13.0 / iOS 16.0. On an older OS every entry point
 // fails closed with VG_METAL_ERROR_UNAVAILABLE before touching Metal.
 
-#ifndef VEYRA_GPU_METAL_H
-#define VEYRA_GPU_METAL_H
+#ifndef TEYRA_GPU_METAL_H
+#define TEYRA_GPU_METAL_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -613,4 +613,4 @@ void vg_metal_drawable_destroy(vg_metal_drawable drawable);
 }
 #endif
 
-#endif /* VEYRA_GPU_METAL_H */
+#endif /* TEYRA_GPU_METAL_H */

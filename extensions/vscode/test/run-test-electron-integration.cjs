@@ -17,10 +17,10 @@ async function main() {
   const extensionRoot = path.resolve(__dirname, '..');
   const taskRoot = path.resolve(extensionRoot, '..', '..');
   const logs = path.join(taskRoot, 'logs');
-  const server = process.env.VEYRA_LSP_SERVER || '';
+  const server = process.env.TEYRA_LSP_SERVER || '';
   const vscodeExecutable = canonicalCodeExecutable(process.env.VSCODE_TEST_EXECUTABLE || '');
   if (!path.isAbsolute(server) || !path.isAbsolute(vscodeExecutable)) {
-    throw new Error('VEYRA_LSP_SERVER and VSCODE_TEST_EXECUTABLE must be explicit absolute paths.');
+    throw new Error('TEYRA_LSP_SERVER and VSCODE_TEST_EXECUTABLE must be explicit absolute paths.');
   }
   await fs.access(server, fsNative.constants.X_OK);
   await fs.access(vscodeExecutable, fsNative.constants.X_OK);
@@ -45,8 +45,8 @@ async function main() {
   const profileUser = path.join(profile, 'User');
   const profileSettings = path.join(profileUser, 'settings.json');
   await fs.mkdir(profileUser, {recursive:true});
-  await fs.writeFile(profileSettings, JSON.stringify({'veyra.serverPath':server}, null, 2) + '\n');
-  await fs.writeFile(path.join(workspace, 'main.ve'), 'fn main():int=>0;\n');
+  await fs.writeFile(profileSettings, JSON.stringify({'teyra.serverPath':server}, null, 2) + '\n');
+  await fs.writeFile(path.join(workspace, 'main.te'), 'fn main():int=>0;\n');
   const stdout = fsNative.createWriteStream(stdoutPath);
   const stderr = fsNative.createWriteStream(stderrPath);
   const changedEnvironment = ['PATH','VSCODE_IPC_HOOK_CLI','VSCODE_PID','ELECTRON_RUN_AS_NODE'];
@@ -87,9 +87,9 @@ async function main() {
       extensionTestsPath: path.join(extensionRoot, 'test', 'integration.cjs'),
       launchArgs: [workspace, '--disable-extensions', `--user-data-dir=${profile}`, `--extensions-dir=${extensions}`],
       extensionTestsEnv: {
-        VEYRA_LSP_SERVER: server,
-        VEYRA_VSCODE_TEST_ROOT: workspace,
-        VEYRA_VSCODE_TEST_REPORT: reportPath
+        TEYRA_LSP_SERVER: server,
+        TEYRA_VSCODE_TEST_ROOT: workspace,
+        TEYRA_VSCODE_TEST_REPORT: reportPath
       },
       reuseMachineInstall: false,
       stdout,

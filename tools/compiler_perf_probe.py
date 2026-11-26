@@ -14,9 +14,9 @@ the embedded standard-library payload as part of the measured work.
 Example:
 
   python3 -B tools/compiler_perf_probe.py \
-      --compiler-a bin/veyra \
-      --compiler-b build/veyra-self \
-      --input tools/perf_benchmark/fixtures/control_arrays/main.ve \
+      --compiler-a bin/teyra \
+      --compiler-b build/teyra-self \
+      --input tools/perf_benchmark/fixtures/control_arrays/main.te \
       --repeats 3
 """
 
@@ -34,7 +34,7 @@ import tempfile
 import time
 from pathlib import Path
 
-SCHEMA = "veyra-compiler-perf-v1"
+SCHEMA = "teyra-compiler-perf-v1"
 COMMANDS = ("check", "emit-ir", "build-cold", "build-cached")
 
 
@@ -135,7 +135,7 @@ def _run_timed(time_bin, command, cwd, timeout):
 
 
 def _copy_input(source: Path, directory: Path) -> Path:
-    target = directory / "main.ve"
+    target = directory / "main.te"
     shutil.copyfile(source, target)
     return target
 
@@ -154,7 +154,7 @@ def _compiler_identity(path: Path):
 
 def _run_iteration(compiler: Path, source: Path, time_bin, timeout):
     """Run all four commands once in a fresh project directory."""
-    with tempfile.TemporaryDirectory(prefix="veyra-perf-") as raw:
+    with tempfile.TemporaryDirectory(prefix="teyra-perf-") as raw:
         directory = Path(raw)
         entry = _copy_input(source, directory)
         ir = directory / "program.ll"

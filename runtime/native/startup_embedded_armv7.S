@@ -23,7 +23,7 @@ _reset:
     str r0, [r1], #4
     b 1b
 2:
-    bl veyra_embedded_start
+    bl teyra_embedded_start
 3:
     wfi
     b 3b

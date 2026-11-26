@@ -32,9 +32,9 @@ static int32_t event(void *context, const UiEvent *value) {
 }
 int main(void) {
     int calls = 0;
-    static const uint8_t title[] = "Veyra Wayland clipboard guard";
+    static const uint8_t title[] = "Teyra Wayland clipboard guard";
     int32_t result = vr_ui_run(event, &calls, title, sizeof(title) - 1, 160, 100, next_wake);
     if (result != 0 || calls) return 1;
-    puts("VEYRA_WAYLAND_CLIPBOARD_GUARD_OK");
+    puts("TEYRA_WAYLAND_CLIPBOARD_GUARD_OK");
     return 0;
 }

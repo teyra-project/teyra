@@ -1,0 +1,1222 @@
+// Bounded webhook signing, verification, idempotency and delivery policy.
+//
+// Wire format follows the Standard Webhooks conventions:
+//
+//     webhook-id: <id>
+//     webhook-timestamp: <unix seconds>
+//     webhook-signature: v1,<base64 HMAC-SHA256>
+//     idempotency-key: <key>
+//
+// The signed content is `id + "." + timestamp + "." + body`. Verification
+// compares the HMAC with the constant-time comparison in `std/crypto/hmac`,
+// requires the timestamp to be within an explicit tolerance window, and can
+// record accepted message ids to reject replays. A replay is only recorded
+// after the signature has been accepted.
+//
+// Secrets are bounded UTF-8 values. A `whsec_` prefix selects Standard
+// Webhooks base64 material; any other value is used as raw UTF-8 bytes. Secrets
+// shorter than 16 bytes are rejected so a deployment cannot silently use a
+// trivially guessable key.
+//
+// Delivery is caller-driven. `WebhookSender` never opens a socket itself: a
+// `WebhookTransport` value is injected, so tests use a deterministic fake and
+// production code can wrap libcurl (`std/web/webhooks_curl`). The transport
+// receives a fully built request; signing, retries, the delivery log and
+// destination policy stay in this module. No background timer, thread or
+// hidden queue exists.
+//
+// Server-side request forgery is controlled by an exact-origin allowlist.
+// Destinations must be `https` unless the allowlist explicitly enables `http`,
+// userinfo, fragments, malformed host names and non-allowlisted origins are
+// rejected. The check is repeated when a delivery is dispatched. DNS
+// rebinding and redirects are transport concerns: the curl adapter disables
+// redirects and keeps TLS verification on, but this module does not resolve
+// names itself.
+//
+// Limits are exact: 64 endpoints, 2048 URL units, 4096 secret bytes, 1 MiB
+// payloads, 256 delivery-log entries, 128 message-id units, 86400 seconds of
+// timestamp tolerance and 4096 tracked replay ids. Error messages contain
+// stable rule identifiers and fixed text; they never contain a secret,
+// signature, body or URL from the caller.
+//
+// Cuts: no outbound DNS/transport implementation, no background retry queue,
+// no persistent delivery log, no wildcard origins, no request signing method
+// other than HMAC-SHA256 v1 and no receiver HTTP middleware.
+import {
+    HmacAlgorithm, hmac, hmacVerify
+}
+from "std/crypto/hmac";
+import {
+    decodeBase64, encodeBase64
+}
+from "std/encoding";
+import {
+    codeUnitAt, fromUtf8, isWellFormed, split, toLowerCase, trim, utf8
+}
+from "std/text";
+import {
+    Map
+}
+from "std/maps";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+
+/// Maximum endpoints registered on one sender.
+export const WEBHOOK_MAX_ENDPOINTS: int = 64;
+/// Maximum destination URL length in UTF-16 units.
+export const WEBHOOK_MAX_URL_UNITS: int = 2048;
+/// Maximum secret length in UTF-8 bytes.
+export const WEBHOOK_MAX_SECRET_BYTES: int = 4096;
+/// Minimum secret length in bytes.
+export const WEBHOOK_MIN_SECRET_BYTES: int = 16;
+/// Maximum request body length in bytes.
+export const WEBHOOK_MAX_PAYLOAD_BYTES: int = 1048576;
+/// Maximum delivery-log entries retained by one sender.
+export const WEBHOOK_MAX_LOG_ENTRIES: int = 256;
+/// Maximum message id length in UTF-16 units.
+export const WEBHOOK_MAX_ID_UNITS: int = 128;
+/// Maximum event type length in UTF-16 units.
+export const WEBHOOK_MAX_EVENT_TYPE_UNITS: int = 128;
+/// Maximum timestamp tolerance in seconds.
+export const WEBHOOK_MAX_TOLERANCE_SECONDS: i64 = 86400;
+/// Maximum replay ids tracked by one verifier.
+export const WEBHOOK_MAX_TRACKED_IDS: int = 4096;
+/// Maximum delivery attempts in one retry policy.
+export const WEBHOOK_MAX_ATTEMPTS: int = 16;
+/// Maximum backoff cap in milliseconds.
+export const WEBHOOK_MAX_DELAY_MILLIS: int = 3600000;
+/// Maximum delivery timeout in milliseconds.
+export const WEBHOOK_MAX_TIMEOUT_MILLIS: int = 3600000;
+/// Maximum response body retained from one transport call.
+export const WEBHOOK_MAX_RESPONSE_BYTES: int = 65536;
+export enum WebhookErrorKind {
+    InvalidOptions, InvalidUrl, InsecureOrigin, OriginDenied, InvalidSecret, InvalidSignature, TimestampOutsideTolerance, Replay, LimitExceeded, Clock, Transport, Payload, EndpointMissing, DuplicateEndpoint, RetryExhausted
+}
+/// Typed error. No field contains caller secret, signature or body bytes.
+export struct WebhookError {
+    kind: WebhookErrorKind;
+    rule: string;
+    message: string;
+}
+fn _error(kind: WebhookErrorKind, rule: &string, message: &string): WebhookError => new WebhookError {
+    kind: kind, rule: rule, message: clone(message)
+};
+fn _unit(text: &string, index: int): int => match codeUnitAt(text, index) {
+    Ok(value) => value, Err(_) => - 1
+};
+fn _visibleAscii(text: &string, maxUnits: int): bool {
+    if text.length < 1 || text.length > maxUnits || !isWellFormed(text) {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 33 || unit > 126 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _floorDiv(value: i64, divisor: i64): i64 {
+    let quotient = value / divisor;
+    if value % divisor != i64(0) && value < i64(0) {
+        quotient -= i64(1);
+    }
+    return quotient;
+}
+fn _abs64(value: i64): i64 => match value < i64(0) {
+    true => - value, false => value
+};
+fn _parseDecimal(text: &string, maxValue: i64): Result<i64, WebhookError> {
+    if text.length < 1 || text.length > 19 {
+        return Err(_error(WebhookErrorKind.InvalidSignature, "webhook.timestamp.format", "timestamp is empty or too long"));
+    }
+    let value = i64(0);
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 48 || unit > 57 {
+            return Err(_error(WebhookErrorKind.InvalidSignature, "webhook.timestamp.format", "timestamp is not a decimal integer"));
+        }
+        if value > (maxValue - i64(unit - 48)) / i64(10) {
+            return Err(_error(WebhookErrorKind.InvalidSignature, "webhook.timestamp.range", "timestamp is outside the supported range"));
+        }
+        value = value * i64(10) + i64(unit - 48);
+        index += 1;
+    }
+    return Ok(value);
+}
+fn _formatI64(value: i64): string {
+    if value == i64(0) {
+        return "0";
+    }
+    let negative = value < i64(0);
+    let magnitude = value;
+    if negative {
+        magnitude = - magnitude;
+    }
+    let digits = "";
+    while magnitude > i64(0) {
+        const digit = int(magnitude % i64(10));
+        digits = _digitText(digit) + digits;
+        magnitude = magnitude / i64(10);
+    }
+    if negative {
+        return "-" + digits;
+    }
+    return digits;
+}
+fn _digitText(value: int): string => match value {
+    0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9"
+};
+
+// ---------------------------------------------------------------------------
+// Destination policy
+// ---------------------------------------------------------------------------
+/// Exact-origin destination allowlist. `allowHttp` is false by default.
+export struct WebhookAllowlist {
+    origins: string[];
+    allowHttp: bool = false;
+}
+/// One validated destination. `origin` is canonical `scheme://host[:port]`.
+export struct WebhookDestination {
+    url: string;
+    origin: string;
+    host: string;
+    port: int;
+    secure: bool;
+}
+struct _UrlParts {
+    scheme: string;
+    host: string;
+    port: int;
+    path: string;
+    query: string;
+    origin: string;
+    url: string;
+}
+fn _hostValid(host: &string): bool {
+    if host.length < 1 || host.length > 253 {
+        return false;
+    }
+    let labels = split(host, ".");
+    let index = 0;
+    while index < labels.length {
+        const label = &labels[index];
+        if label.length < 1 || label.length > 63 {
+            return false;
+        }
+        let at = 0;
+        while at < label.length {
+            const unit = _unit(label, at);
+            const alpha = (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122);
+            const digit = unit >= 48 && unit <= 57;
+            if !alpha && !digit && unit != 45 {
+                return false;
+            }
+            if unit == 45 && (at == 0 || at + 1 == label.length) {
+                return false;
+            }
+            at += 1;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _pathValid(text: &string, allowEmpty: bool): bool {
+    if text.length == 0 {
+        return allowEmpty;
+    }
+    if text.length > 2048 {
+        return false;
+    }
+    let index = 0;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit < 33 || unit > 126 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _defaultPort(scheme: &string): int => match scheme == "https" {
+    true => 443, false => 80
+};
+fn _parseUrl(text: &string, allowHttp: bool, allowPath: bool): Result<_UrlParts, WebhookError> {
+    if text.length < 1 || text.length > WEBHOOK_MAX_URL_UNITS || !isWellFormed(text) {
+        return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.length", "destination URL is empty, too long or malformed"));
+    }
+    if trim(text) != text {
+        return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.whitespace", "destination URL has leading or trailing whitespace"));
+    }
+    const schemeEnd = text.indexOf("://");
+    if schemeEnd < 1 {
+        return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.scheme", "destination URL must be absolute"));
+    }
+    const scheme = toLowerCase(text.slice(0, schemeEnd));
+    if scheme != "https" && scheme != "http" {
+        return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.scheme", "destination URL scheme must be https or http"));
+    }
+    if scheme == "http" && !allowHttp {
+        return Err(_error(WebhookErrorKind.InsecureOrigin, "webhook.url.insecure", "plain http destinations require an explicit allowlist opt-in"));
+    }
+    const afterScheme = schemeEnd + 3;
+    let authorityEnd = text.length;
+    let queryStart = - 1;
+    let pathStart = - 1;
+    let index = afterScheme;
+    while index < text.length {
+        const unit = _unit(text, index);
+        if unit == 35 {
+            return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.fragment", "destination URL cannot contain a fragment"));
+        }
+        if unit == 64 {
+            return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.userinfo", "destination URL cannot contain user information"));
+        }
+        if unit == 63 && queryStart < 0 {
+            queryStart = index;
+            if pathStart < 0 {
+                authorityEnd = index;
+            }
+        }
+        if unit == 47 && pathStart < 0 && queryStart < 0 {
+            pathStart = index;
+            authorityEnd = index;
+        }
+        index += 1;
+    }
+    if authorityEnd <= afterScheme {
+        return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.host", "destination URL has no host"));
+    }
+    const authority = text.slice(afterScheme, authorityEnd);
+    let host = authority;
+    let port = _defaultPort(&scheme);
+    const colon = authority.lastIndexOf(":");
+    if colon >= 0 {
+        if authority.indexOf(":") != colon {
+            return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.host", "destination URL host is malformed"));
+        }
+        host = authority.slice(0, colon);
+        const portText = authority.slice(colon + 1, authority.length);
+        if portText.length < 1 || portText.length > 5 {
+            return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.port", "destination URL port is malformed"));
+        }
+        if portText.length > 1 && _unit(portText, 0) == 48 {
+            return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.port", "destination URL port has a leading zero"));
+        }
+        let value = 0;
+        let digit = 0;
+        while digit < portText.length {
+            const unit = _unit(portText, digit);
+            if unit < 48 || unit > 57 {
+                return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.port", "destination URL port is not decimal"));
+            }
+            value = value * 10 + (unit - 48);
+            digit += 1;
+        }
+        if value < 1 || value > 65535 {
+            return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.port", "destination URL port is outside 1..65535"));
+        }
+        port = value;
+    }
+    host = toLowerCase(host);
+    if !_hostValid(&host) {
+        return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.host", "destination URL host is not a valid DNS name"));
+    }
+    let path = "/";
+    let query = "";
+    if pathStart >= 0 {
+        let pathEnd = text.length;
+        if queryStart >= 0 {
+            pathEnd = queryStart;
+        }
+        path = text.slice(pathStart, pathEnd);
+    }
+    if queryStart >= 0 {
+        query = text.slice(queryStart + 1, text.length);
+    }
+    if !allowPath && (path != "/" || query.length > 0) {
+        return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.origin", "an allowlist entry must be a bare origin without path or query"));
+    }
+    if !_pathValid(&path, false) || !_pathValid(&query, true) {
+        return Err(_error(WebhookErrorKind.InvalidUrl, "webhook.url.characters", "destination URL path or query contains invalid characters"));
+    }
+    let origin = scheme + "://" + host;
+    if port != _defaultPort(&scheme) {
+        origin = origin + ":" + _formatI64(i64(port));
+    }
+    let url = origin + path;
+    if query.length > 0 {
+        url = url + "?" + query;
+    }
+    return Ok(new _UrlParts {
+        scheme: scheme, host: host, port: port, path: path, query: query, origin: origin, url: url
+    });
+}
+/// Builds an exact-origin allowlist. Duplicate entries and malformed origins
+/// are rejected. Paths, queries, fragments, userinfo, wildcards and non-http
+/// schemes never become allowlist entries.
+export fn WebhookAllowlist.make(origins: &string[], allowHttp: bool): Result<WebhookAllowlist, WebhookError> {
+    if origins.length > WEBHOOK_MAX_ENDPOINTS {
+        return Err(_error(WebhookErrorKind.LimitExceeded, "webhook.allowlist.count", "webhook allowlist exceeds 64 origins"));
+    }
+    let canonical: string[] = [];
+    let seen = Map<string, bool>.make();
+    let index = 0;
+    while index < origins.length {
+        const parts = _parseUrl(&origins[index], allowHttp, false)?;
+        if seen.has(&parts.origin) {
+            return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.allowlist.duplicate", "webhook allowlist contains a duplicate origin"));
+        }
+        seen.set(clone(&parts.origin), true);
+        canonical.push(parts.origin);
+        index += 1;
+    }
+    return Ok(new WebhookAllowlist {
+        origins: canonical, allowHttp: allowHttp
+    });
+}
+/// Re-parses a destination and requires its canonical origin to be listed.
+export fn WebhookAllowlist.check(self: &Self, url: &string): Result<WebhookDestination, WebhookError> {
+    const parts = _parseUrl(url, self.allowHttp, true)?;
+    let index = 0;
+    while index < self.origins.length {
+        if self.origins[index] == parts.origin {
+            return Ok(new WebhookDestination {
+                url: parts.url, origin: parts.origin, host: parts.host, port: parts.port, secure: parts.scheme == "https"
+            });
+        }
+        index += 1;
+    }
+    return Err(_error(WebhookErrorKind.OriginDenied, "webhook.url.origin-denied", "destination origin is not in the webhook allowlist"));
+}
+/// Returns true when the origin is allowed without building a destination.
+export fn WebhookAllowlist.permits(self: &Self, url: &string): bool => match self.check(url) {
+    Ok(_) => true, Err(_) => false
+};
+
+// ---------------------------------------------------------------------------
+// Secrets and signing
+// ---------------------------------------------------------------------------
+/// Converts a configured secret to bytes. `whsec_` values are base64 decoded;
+/// other values are raw UTF-8. Secrets below 16 bytes are rejected.
+export fn webhookSecretBytes(secret: &string): Result<u8[], WebhookError> {
+    if secret.length < 1 || secret.length > WEBHOOK_MAX_SECRET_BYTES {
+        return Err(_error(WebhookErrorKind.InvalidSecret, "webhook.secret.length", "webhook secret is empty or exceeds 4096 units"));
+    }
+    let bytes: u8[] = [];
+    if secret.startsWith("whsec_") {
+        const encoded = secret.slice(6, secret.length);
+        if encoded.length < 1 || encoded.length > WEBHOOK_MAX_SECRET_BYTES {
+            return Err(_error(WebhookErrorKind.InvalidSecret, "webhook.secret.base64", "webhook secret has invalid base64 material"));
+        }
+        bytes = match decodeBase64(&encoded) {
+            Ok(value) => value, Err(_) => {
+                return Err(_error(WebhookErrorKind.InvalidSecret, "webhook.secret.base64", "webhook secret has invalid base64 material"));
+            }
+        };
+    } else {
+        bytes = match utf8(secret) {
+            Ok(value) => value, Err(_) => {
+                return Err(_error(WebhookErrorKind.InvalidSecret, "webhook.secret.utf8", "webhook secret is not valid UTF-8"));
+            }
+        };
+    }
+    if bytes.length < WEBHOOK_MIN_SECRET_BYTES {
+        return Err(_error(WebhookErrorKind.InvalidSecret, "webhook.secret.weak", "webhook secret must contain at least 16 bytes"));
+    }
+    if bytes.length > WEBHOOK_MAX_SECRET_BYTES {
+        return Err(_error(WebhookErrorKind.InvalidSecret, "webhook.secret.length", "webhook secret exceeds 4096 bytes"));
+    }
+    return Ok(bytes);
+}
+fn _signingContent(id: &string, timestampSeconds: i64, body: &u8[]): u8[] {
+    let content = match utf8(id) {
+        Ok(value) => value, Err(_) => []
+    };
+    content.push(u8(46));
+    const timestamp = _formatI64(timestampSeconds);
+    const timestampBytes = match utf8(&timestamp) {
+        Ok(value) => value, Err(_) => []
+    };
+    let index = 0;
+    while index < timestampBytes.length {
+        content.push(timestampBytes[index]);
+        index += 1;
+    }
+    content.push(u8(46));
+    index = 0;
+    while index < body.length {
+        content.push(body[index]);
+        index += 1;
+    }
+    return content;
+}
+fn _signBytes(key: &u8[], id: &string, timestampSeconds: i64, body: &u8[]): Result<u8[], WebhookError> {
+    const content = _signingContent(id, timestampSeconds, body);
+    return match hmac(HmacAlgorithm.Sha256, key, &content) {
+        Ok(value) => Ok(value), Err(_) => {
+            return Err(_error(WebhookErrorKind.InvalidSecret, "webhook.sign.primitive", "HMAC-SHA256 rejected validated webhook input"));
+        }
+    };
+}
+/// Signs one message and returns the complete `v1,<base64>` signature value.
+export fn webhookSign(secret: &string, id: &string, timestampSeconds: i64, body: &u8[]): Result<string, WebhookError> {
+    if !_visibleAscii(id, WEBHOOK_MAX_ID_UNITS) {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.sign.id", "webhook message id is empty, too long or contains non-visible characters"));
+    }
+    if timestampSeconds < i64(0) {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.sign.timestamp", "webhook timestamp cannot be negative"));
+    }
+    if body.length > WEBHOOK_MAX_PAYLOAD_BYTES {
+        return Err(_error(WebhookErrorKind.LimitExceeded, "webhook.payload.size", "webhook body exceeds the 1048576-byte limit"));
+    }
+    const key = webhookSecretBytes(secret)?;
+    const signature = _signBytes(&key, id, timestampSeconds, body)?;
+    return Ok("v1," + encodeBase64(&signature));
+}
+fn _signatureEntries(header: &string, maxEntries: int): Result<u8[][], WebhookError> {
+    const trimmed = trim(header);
+    if trimmed.length < 1 || trimmed.length > 8192 {
+        return Err(_error(WebhookErrorKind.InvalidSignature, "webhook.signature.format", "signature header is empty or too long"));
+    }
+    const parts = split(&trimmed, " ");
+    let expected: u8[][] = [];
+    let malformed = false;
+    let index = 0;
+    while index < parts.length {
+        const part = trim(&parts[index]);
+        if part.length > 0 {
+            if expected.length >= maxEntries {
+                return Err(_error(WebhookErrorKind.LimitExceeded, "webhook.signature.count", "signature header has too many entries"));
+            }
+            const comma = part.indexOf(",");
+            if comma < 1 || part.slice(0, comma) != "v1" {
+                return Err(_error(WebhookErrorKind.InvalidSignature, "webhook.signature.version", "signature header contains an unsupported version"));
+            }
+            const encoded = part.slice(comma + 1, part.length);
+            if encoded.length < 1 || encoded.indexOf(",") >= 0 {
+                malformed = true;
+                index += 1;
+                continue;
+            }
+            const bytes = match decodeBase64(&encoded) {
+                Ok(value) => value, Err(_) => {
+                    malformed = true;
+                    index += 1;
+                    continue;
+                }
+            };
+            if bytes.length != 32 {
+                malformed = true;
+                index += 1;
+                continue;
+            }
+            expected.push(bytes);
+        }
+        index += 1;
+    }
+    if expected.length == 0 {
+        if malformed {
+            return Err(_error(WebhookErrorKind.InvalidSignature, "webhook.signature.format", "signature header contains malformed base64 material"));
+        }
+        return Err(_error(WebhookErrorKind.InvalidSignature, "webhook.signature.format", "signature header has no v1 entry"));
+    }
+    return Ok(expected);
+}
+fn _verifyWithKey(key: &u8[], id: &string, timestampSeconds: i64, body: &u8[], signature: &string, nowSeconds: i64, toleranceSeconds: i64): Result<null, WebhookError> {
+    if !_visibleAscii(id, WEBHOOK_MAX_ID_UNITS) {
+        return Err(_error(WebhookErrorKind.InvalidSignature, "webhook.verify.id", "webhook message id is empty, too long or contains non-visible characters"));
+    }
+    if timestampSeconds < i64(0) || nowSeconds < i64(0) {
+        return Err(_error(WebhookErrorKind.InvalidSignature, "webhook.verify.timestamp", "webhook timestamp and clock must be non-negative"));
+    }
+    if toleranceSeconds < i64(0) || toleranceSeconds > WEBHOOK_MAX_TOLERANCE_SECONDS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.verify.tolerance", "webhook timestamp tolerance is outside 0..86400 seconds"));
+    }
+    if body.length > WEBHOOK_MAX_PAYLOAD_BYTES {
+        return Err(_error(WebhookErrorKind.LimitExceeded, "webhook.payload.size", "webhook body exceeds the 1048576-byte limit"));
+    }
+    if _abs64(nowSeconds - timestampSeconds) > toleranceSeconds {
+        return Err(_error(WebhookErrorKind.TimestampOutsideTolerance, "webhook.verify.tolerance-window", "webhook timestamp is outside the accepted tolerance window"));
+    }
+    const expected = _signatureEntries(signature, 4)?;
+    const content = _signingContent(id, timestampSeconds, body);
+    let accepted = false;
+    let index = 0;
+    while index < expected.length {
+        const verified = match hmacVerify(HmacAlgorithm.Sha256, key, &content, &expected[index]) {
+            Ok(value) => value, Err(_) => false
+        };
+        if verified {
+            accepted = true;
+        }
+        index += 1;
+    }
+    if !accepted {
+        return Err(_error(WebhookErrorKind.InvalidSignature, "webhook.verify.signature", "webhook signature does not match the signed content"));
+    }
+    return Ok(null);
+}
+/// Verifies one signature value at an explicit clock reading. The signature is
+/// accepted only when a `v1` HMAC-SHA256 entry matches and
+/// `abs(nowSeconds - timestampSeconds) <= toleranceSeconds`.
+export fn verifyWebhookSignature(secret: &string, id: &string, timestampSeconds: i64, body: &u8[], signature: &string, nowSeconds: i64, toleranceSeconds: i64): Result<null, WebhookError> {
+    const key = webhookSecretBytes(secret)?;
+    return _verifyWithKey(&key, id, timestampSeconds, body, signature, nowSeconds, toleranceSeconds);
+}
+
+// ---------------------------------------------------------------------------
+// Replay verification
+// ---------------------------------------------------------------------------
+struct _VerifierState {
+    key: u8[];
+    toleranceSeconds: i64;
+    clockMillis: fn(): i64;
+    maxTracked: int;
+    seen: Map<string, i64>;
+}
+/// Stateful verifier with a bounded replay cache. `verify` adds a message id
+/// only after its signature is accepted. When the cache is full the oldest
+/// timestamp is evicted; the cache is not a durable deduplication store.
+export struct WebhookVerifier {
+    private _state: Shared<_VerifierState>;
+}
+struct _VerifierSnapshot {
+    key: u8[];
+    toleranceSeconds: i64;
+}
+export fn WebhookVerifier.make(secret: &string, toleranceSeconds: i64, clockMillis: fn(): i64, maxTracked: int): Result<Self, WebhookError> {
+    if toleranceSeconds < i64(0) || toleranceSeconds > WEBHOOK_MAX_TOLERANCE_SECONDS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.verify.tolerance", "webhook timestamp tolerance is outside 0..86400 seconds"));
+    }
+    if maxTracked < 1 || maxTracked > WEBHOOK_MAX_TRACKED_IDS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.verify.tracked", "webhook replay capacity is outside 1..4096"));
+    }
+    const key = webhookSecretBytes(secret)?;
+    return Ok(new Self {
+        _state: share(new _VerifierState {
+            key: key, toleranceSeconds: toleranceSeconds, clockMillis: clockMillis, maxTracked: maxTracked, seen: Map<string, i64>.make()
+        })
+    });
+}
+export fn WebhookVerifier.toleranceSeconds(self: &Self): i64 => read(self._state, state => state.toleranceSeconds);
+export fn WebhookVerifier.tracked(self: &Self): int => read(self._state, state => state.seen.size());
+fn _pruneSeen(state: &mut _VerifierState, nowSeconds: i64) {
+    if state.seen.size() < state.maxTracked {
+        return;
+    }
+    while state.seen.size() >= state.maxTracked {
+        const entries = state.seen.entries();
+        if entries.length == 0 {
+            return;
+        }
+        let oldestKey = clone(&entries[0].key);
+        let oldestValue = entries[0].value;
+        let index = 1;
+        while index < entries.length {
+            if entries[index].value < oldestValue {
+                oldestValue = entries[index].value;
+                oldestKey = clone(&entries[index].key);
+            }
+            index += 1;
+        }
+        state.seen.remove(&oldestKey);
+    }
+    // Entries outside twice the tolerance can no longer pass the timestamp
+    // check, so they need not occupy the replay cache.
+    const horizon = nowSeconds - state.toleranceSeconds - state.toleranceSeconds;
+    if horizon <= i64(0) {
+        return;
+    }
+    const entries = state.seen.entries();
+    let index = 0;
+    while index < entries.length {
+        if entries[index].value < horizon {
+            state.seen.remove(&entries[index].key);
+        }
+        index += 1;
+    }
+}
+/// Verifies a received message against the injected clock and the replay
+/// cache. Duplicate ids within the tolerance window are rejected.
+export fn WebhookVerifier.verify(self: &Self, id: &string, timestampSeconds: i64, body: &u8[], signature: &string): Result<null, WebhookError> {
+    const clock = read(self._state, state => clone(state.clockMillis));
+    const nowMillis = clock();
+    if nowMillis < i64(0) {
+        return Err(_error(WebhookErrorKind.Clock, "webhook.verify.clock", "webhook clock returned a negative millisecond value"));
+    }
+    const nowSeconds = _floorDiv(nowMillis, i64(1000));
+    const snapshot = read(self._state, state => new _VerifierSnapshot {
+        key: clone(&state.key), toleranceSeconds: state.toleranceSeconds
+    });
+    _verifyWithKey(&snapshot.key, id, timestampSeconds, body, signature, nowSeconds, snapshot.toleranceSeconds)?;
+    const outcome = write(self._state, state => {
+        if state.seen.has(id) {
+            return false;
+        }
+        _pruneSeen(state, nowSeconds); state.seen.set(clone(id), timestampSeconds); return true;
+    });
+    if !outcome {
+        return Err(_error(WebhookErrorKind.Replay, "webhook.verify.replay", "webhook message id was already accepted"));
+    }
+    return Ok(null);
+}
+
+// ---------------------------------------------------------------------------
+// Delivery transport
+// ---------------------------------------------------------------------------
+/// One delivery header. Header names are fixed by the sender.
+export struct WebhookHeader {
+    name: string;
+    value: string;
+}
+/// Fully built delivery request handed to a transport.
+export struct WebhookDeliveryRequest {
+    url: string;
+    method: string;
+    headers: WebhookHeader[];
+    body: u8[];
+    timeoutMillis: int;
+    idempotencyKey: string;
+}
+/// Transport response. Only the status and a bounded body are retained.
+export struct WebhookDeliveryResponse {
+    status: int;
+    body: u8[];
+}
+export enum WebhookTransportErrorKind {
+    Connect, Timeout, Tls, Protocol, ResponseTooLarge, Provider, Rejected
+}
+/// Typed transport failure. `retryable` is the transport's own classification;
+/// the sender still applies its attempt and status policy.
+export struct WebhookTransportError {
+    kind: WebhookTransportErrorKind;
+    rule: string;
+    message: string;
+    retryable: bool = true;
+}
+/// Injected delivery seam. It must not be called concurrently for the same
+/// sender instance; the sender itself is single-threaded like the caller.
+export type WebhookTransport = fn(&WebhookDeliveryRequest): Result<WebhookDeliveryResponse, WebhookTransportError>;
+/// Injected wait seam for retries. Production code can pass a sleep function;
+/// tests pass a no-op and inspect the planned delays through the log.
+export type WebhookSleeper = fn(int): void;
+
+// ---------------------------------------------------------------------------
+// Retry policy
+// ---------------------------------------------------------------------------
+/// Deterministic exponential backoff for delivery retries.
+export struct WebhookRetryPolicy {
+    maxAttempts: int = 5;
+    baseDelayMillis: int = 500;
+    maxDelayMillis: int = 60000;
+    jitterPercent: int = 20;
+    seed: u64 = 0;
+}
+fn _add64(left: u64, right: u64): u64 => u64((u128(left) + u128(right)) & u128(0xffffffffffffffff));
+fn _mul64(left: u64, right: u64): u64 => u64((u128(left) * u128(right)) & u128(0xffffffffffffffff));
+fn _mix64(value: u64): u64 {
+    let mixed = _add64(value, u64(0x9e3779b97f4a7c15));
+    mixed = _mul64(mixed ^ (mixed >> 30), u64(0xbf58476d1ce4e5b9));
+    mixed = _mul64(mixed ^ (mixed >> 27), u64(0x94d049bb133111eb));
+    return mixed ^ (mixed >> 31);
+}
+fn _stringSeed(text: &string): u64 {
+    let value = u64(14695981039346656037);
+    let index = 0;
+    while index < text.length {
+        value = _mul64(value ^ u64(_unit(text, index) & 255), u64(1099511628211));
+        index += 1;
+    }
+    return value;
+}
+export fn validateWebhookRetryPolicy(policy: &WebhookRetryPolicy): Result<null, WebhookError> {
+    if policy.maxAttempts < 1 || policy.maxAttempts > WEBHOOK_MAX_ATTEMPTS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.retry.attempts", "webhook retry attempts must be in 1..16"));
+    }
+    if policy.baseDelayMillis < 0 || policy.baseDelayMillis > WEBHOOK_MAX_DELAY_MILLIS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.retry.base", "webhook retry base delay is outside 0..3600000 milliseconds"));
+    }
+    if policy.maxDelayMillis < policy.baseDelayMillis || policy.maxDelayMillis > WEBHOOK_MAX_DELAY_MILLIS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.retry.max", "webhook retry maximum delay is outside the base and 3600000 milliseconds"));
+    }
+    if policy.jitterPercent < 0 || policy.jitterPercent > 100 {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.retry.jitter", "webhook retry jitter is outside 0..100 percent"));
+    }
+    return Ok(null);
+}
+/// Planned delay after a one-based failed attempt. The result is stable for a
+/// message id, attempt and policy seed.
+export fn WebhookRetryPolicy.delayMillis(self: &Self, messageId: &string, attempt: int): int {
+    if attempt < 1 {
+        return 0;
+    }
+    let delay = i64(self.baseDelayMillis);
+    let index = 1;
+    while index < attempt {
+        delay = delay * i64(2);
+        if delay >= i64(self.maxDelayMillis) {
+            delay = i64(self.maxDelayMillis);
+            break;
+        }
+        index += 1;
+    }
+    if delay > i64(self.maxDelayMillis) {
+        delay = i64(self.maxDelayMillis);
+    }
+    if self.jitterPercent > 0 && delay > i64(0) {
+        const span = (delay * i64(self.jitterPercent)) / i64(100);
+        const mixed = _mix64(_stringSeed(messageId) ^ self.seed ^ (u64(attempt) * u64(0x9e3779b97f4a7c15)));
+        const offset = i64(mixed % u64(span + i64(1)));
+        delay = delay - span / i64(2) + offset;
+        if delay < i64(0) {
+            delay = i64(0);
+        }
+        if delay > i64(self.maxDelayMillis) {
+            delay = i64(self.maxDelayMillis);
+        }
+    }
+    return int(delay);
+}
+
+// ---------------------------------------------------------------------------
+// Delivery log
+// ---------------------------------------------------------------------------
+export enum WebhookDeliveryState {
+    Prepared, Delivered, Retrying, Failed, Rejected
+}
+/// Bounded delivery-log record. `attempts` counts completed transport calls.
+export struct WebhookDeliveryRecord {
+    messageId: string;
+    idempotencyKey: string;
+    endpointId: string;
+    eventType: string;
+    url: string;
+    state: WebhookDeliveryState;
+    attempts: int;
+    lastStatus: int;
+    lastRule: string;
+    lastError: string;
+    firstAttemptAtMillis: i64;
+    updatedAtMillis: i64;
+    nextRetryAtMillis: i64 | null;
+    totalDelayMillis: int;
+}
+export struct WebhookSenderStats {
+    prepared: u64;
+    delivered: u64;
+    retried: u64;
+    failed: u64;
+    logEvictions: u64;
+}
+struct _Endpoint {
+    id: string;
+    destination: WebhookDestination;
+    secret: u8[];
+}
+struct _SenderState {
+    endpoints: Map<string, _Endpoint>;
+    log: WebhookDeliveryRecord[];
+    limits: WebhookLimits;
+    allowlist: WebhookAllowlist;
+    clockMillis: fn(): i64;
+    idGenerator: fn(): string;
+    transport: WebhookTransport;
+    retry: WebhookRetryPolicy;
+    stats: WebhookSenderStats;
+}
+/// Sender bounds. All values are validated before any state is created.
+export struct WebhookLimits {
+    maxEndpoints: int = WEBHOOK_MAX_ENDPOINTS;
+    maxUrlUnits: int = WEBHOOK_MAX_URL_UNITS;
+    maxPayloadBytes: int = WEBHOOK_MAX_PAYLOAD_BYTES;
+    maxLogEntries: int = WEBHOOK_MAX_LOG_ENTRIES;
+    maxIdUnits: int = WEBHOOK_MAX_ID_UNITS;
+    maxEventTypeUnits: int = WEBHOOK_MAX_EVENT_TYPE_UNITS;
+    maxResponseBytes: int = WEBHOOK_MAX_RESPONSE_BYTES;
+    maxTimeoutMillis: int = WEBHOOK_MAX_TIMEOUT_MILLIS;
+}
+fn _validateLimits(limits: &WebhookLimits): Result<null, WebhookError> {
+    if limits.maxEndpoints < 1 || limits.maxEndpoints > WEBHOOK_MAX_ENDPOINTS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.limits.endpoints", "webhook endpoint limit is outside 1..64"));
+    }
+    if limits.maxUrlUnits < 1 || limits.maxUrlUnits > WEBHOOK_MAX_URL_UNITS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.limits.url", "webhook URL limit is outside 1..2048"));
+    }
+    if limits.maxPayloadBytes < 1 || limits.maxPayloadBytes > WEBHOOK_MAX_PAYLOAD_BYTES {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.limits.payload", "webhook payload limit is outside 1..1048576"));
+    }
+    if limits.maxLogEntries < 1 || limits.maxLogEntries > WEBHOOK_MAX_LOG_ENTRIES {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.limits.log", "webhook delivery log limit is outside 1..256"));
+    }
+    if limits.maxIdUnits < 1 || limits.maxIdUnits > WEBHOOK_MAX_ID_UNITS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.limits.id", "webhook id limit is outside 1..128"));
+    }
+    if limits.maxEventTypeUnits < 1 || limits.maxEventTypeUnits > WEBHOOK_MAX_EVENT_TYPE_UNITS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.limits.event", "webhook event type limit is outside 1..128"));
+    }
+    if limits.maxResponseBytes < 1 || limits.maxResponseBytes > WEBHOOK_MAX_RESPONSE_BYTES {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.limits.response", "webhook response limit is outside 1..65536"));
+    }
+    if limits.maxTimeoutMillis < 1 || limits.maxTimeoutMillis > WEBHOOK_MAX_TIMEOUT_MILLIS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.limits.timeout", "webhook timeout limit is outside 1..3600000 milliseconds"));
+    }
+    return Ok(null);
+}
+/// One signed webhook message. The secret is not retained here.
+export struct WebhookMessage {
+    endpointId: string;
+    eventType: string;
+    id: string;
+    idempotencyKey: string;
+    timestampSeconds: i64;
+    body: u8[];
+    signature: string;
+    url: string;
+    timeoutMillis: int;
+}
+/// Outcome of one attempt or a complete retry run.
+export struct WebhookDeliveryOutcome {
+    delivered: bool;
+    retryable: bool;
+    attempts: int;
+    status: int;
+    errorRule: string | null;
+    nextRetryAtMillis: i64 | null;
+    totalDelayMillis: int;
+}
+/// Caller-driven sender. Values are cloned on construction; the shared state
+/// is mutable but all bounds are enforced before it grows.
+export struct WebhookSender {
+    private _state: Shared<_SenderState>;
+}
+fn _recordIndex(entries: &WebhookDeliveryRecord[], messageId: &string): int {
+    let index = 0;
+    while index < entries.length {
+        if entries[index].messageId == messageId {
+            return index;
+        }
+        index += 1;
+    }
+    return - 1;
+}
+struct _LogUpdate {
+    entries: WebhookDeliveryRecord[];
+    evicted: bool;
+}
+fn _upsertLog(entries: &WebhookDeliveryRecord[], record: &WebhookDeliveryRecord, maxEntries: int) -> _LogUpdate {
+    let result = clone(entries);
+    const index = _recordIndex(&result, &record.messageId);
+    if index >= 0 {
+        result[index] = clone(record);
+        return new _LogUpdate {
+            entries: result, evicted: false
+        };
+    }
+    let evicted = false;
+    if result.length >= maxEntries {
+        const dropped = result.shift();
+        evicted = true;
+    }
+    result.push(clone(record));
+    return new _LogUpdate {
+        entries: result, evicted: evicted
+    };
+}
+fn _nowSeconds(value: i64): i64 => _floorDiv(value, i64(1000));
+fn _preparedRecord(message: &WebhookMessage, now: i64) -> WebhookDeliveryRecord {
+    return new WebhookDeliveryRecord {
+        messageId: message.id, idempotencyKey: message.idempotencyKey, endpointId: message.endpointId, eventType: message.eventType, url: message.url, state: WebhookDeliveryState.Prepared, attempts: 0, lastStatus: 0, lastRule: "", lastError: "", firstAttemptAtMillis: now, updatedAtMillis: now, nextRetryAtMillis: null, totalDelayMillis: 0
+    };
+}
+/// Creates a sender around an injected clock, id generator and transport.
+export fn WebhookSender.make(allowlist: &WebhookAllowlist, clockMillis: fn(): i64, idGenerator: fn(): string, transport: WebhookTransport, limits: &WebhookLimits, retry: &WebhookRetryPolicy): Result<WebhookSender, WebhookError> {
+    _validateLimits(limits)?;
+    validateWebhookRetryPolicy(retry)?;
+    return Ok(new Self {
+        _state: share(new _SenderState {
+            endpoints: Map<string, _Endpoint>.make(), log: [], limits: clone(limits), allowlist: clone(allowlist), clockMillis: clockMillis, idGenerator: idGenerator, transport: transport, retry: clone(retry), stats: new WebhookSenderStats {
+                prepared: u64(0), delivered: u64(0), retried: u64(0), failed: u64(0), logEvictions: u64(0)
+            }
+        })
+    });
+}
+/// Registers one destination. The URL is validated against the sender's
+/// allowlist at registration and again at every dispatch.
+export fn WebhookSender.register(self: &Self, id: &string, url: &string, secret: &string): Result<null, WebhookError> {
+    if !_visibleAscii(id, 64) {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.endpoint.id", "webhook endpoint id is empty, too long or contains non-visible characters"));
+    }
+    const key = webhookSecretBytes(secret)?;
+    return write(self._state, state => {
+        if state.endpoints.has(id) {
+            return Err(_error(WebhookErrorKind.DuplicateEndpoint, "webhook.endpoint.duplicate", "webhook endpoint id is already registered"));
+        }
+        if state.endpoints.size() >= state.limits.maxEndpoints {
+            return Err(_error(WebhookErrorKind.LimitExceeded, "webhook.endpoint.count", "webhook sender has reached its endpoint limit"));
+        }
+        const destination = state.allowlist.check(url)?; if destination.url.length > state.limits.maxUrlUnits {
+            return Err(_error(WebhookErrorKind.LimitExceeded, "webhook.endpoint.url", "webhook destination URL exceeds the configured limit"));
+        }
+        state.endpoints.set(clone(id), new _Endpoint {
+            id: clone(id), destination: clone(&destination), secret: clone(&key)
+        }); return Ok(null);
+    });
+}
+/// Removes one endpoint. Returns true when an entry was present.
+export fn WebhookSender.unregister(self: &Self, id: &string): bool {
+    return write(self._state, state => state.endpoints.delete(id));
+}
+export fn WebhookSender.endpointCount(self: &Self): int => read(self._state, state => state.endpoints.size());
+/// Builds one message with a generated id and the current clock. The body is
+/// not modified; callers own the JSON encoding.
+export fn WebhookSender.prepare(self: &Self, endpointId: &string, eventType: &string, body: &u8[]): Result<WebhookMessage, WebhookError> => self.prepareWith(endpointId, eventType, body, null);
+/// Builds one message with an explicit idempotency key. A null key uses the
+/// generated message id, which is also stable across retries.
+export fn WebhookSender.prepareWith(self: &Self, endpointId: &string, eventType: &string, body: &u8[], idempotencyKey: string | null): Result<WebhookMessage, WebhookError> {
+    const snapshot = read(self._state, state => new _PrepareSnapshot {
+        endpoint: match state.endpoints.get(endpointId) {
+            value: _Endpoint => new _EndpointSnapshot {
+                found: true, id: clone(&value.id), url: clone(&value.destination.url), secret: clone(&value.secret)
+            }, null => new _EndpointSnapshot {
+                found: false, id: "", url: "", secret: []
+            }
+        }, idGenerator: clone(state.idGenerator), clockMillis: clone(state.clockMillis), limits: clone(&state.limits), allowlist: clone(&state.allowlist)
+    });
+    if !snapshot.endpoint.found {
+        return Err(_error(WebhookErrorKind.EndpointMissing, "webhook.endpoint.missing", "webhook endpoint id is not registered"));
+    }
+    const generatedId = snapshot.idGenerator();
+    const clock = snapshot.clockMillis();
+    if clock < i64(0) {
+        return Err(_error(WebhookErrorKind.Clock, "webhook.sender.clock", "webhook clock returned a negative millisecond value"));
+    }
+    if !_visibleAscii(eventType, snapshot.limits.maxEventTypeUnits) {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.event.type", "webhook event type is empty, too long or contains non-visible characters"));
+    }
+    if body.length > snapshot.limits.maxPayloadBytes {
+        return Err(_error(WebhookErrorKind.LimitExceeded, "webhook.payload.size", "webhook body exceeds the configured payload limit"));
+    }
+    if !_visibleAscii(&generatedId, snapshot.limits.maxIdUnits) {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.id.generated", "webhook id generator returned an invalid message id"));
+    }
+    let key = clone(&generatedId);
+    match &idempotencyKey {
+        value: string => {
+            if !_visibleAscii(value, snapshot.limits.maxIdUnits) {
+                return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.idempotency.key", "webhook idempotency key is empty, too long or contains non-visible characters"));
+            }
+            key = clone(value);
+        }, null => {}
+    }
+    if !snapshot.allowlist.permits(&snapshot.endpoint.url) {
+        return Err(_error(WebhookErrorKind.OriginDenied, "webhook.endpoint.origin-denied", "webhook endpoint origin is no longer allowlisted"));
+    }
+    const timestamp = _nowSeconds(clock);
+    const signature = _signBytes(&snapshot.endpoint.secret, &generatedId, timestamp, body)?;
+    const message = new WebhookMessage {
+        endpointId: clone(endpointId), eventType: clone(eventType), id: clone(&generatedId), idempotencyKey: key, timestampSeconds: timestamp, body: clone(body), signature: "v1," + encodeBase64(&signature), url: clone(&snapshot.endpoint.url), timeoutMillis: 10000
+    };
+    write(self._state, state => {
+        const record = _preparedRecord(&message, clock); let update = _upsertLog(&state.log, &record, state.limits.maxLogEntries); state.log = clone(&update.entries); if update.evicted {
+            state.stats.logEvictions += u64(1);
+        }
+        state.stats.prepared += u64(1);
+    });
+    return Ok(message);
+}
+export fn WebhookMessage.withTimeout(self: &Self, timeoutMillis: int): Result<WebhookMessage, WebhookError> {
+    if timeoutMillis < 1 || timeoutMillis > WEBHOOK_MAX_TIMEOUT_MILLIS {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.message.timeout", "webhook timeout is outside 1..3600000 milliseconds"));
+    }
+    let result = clone(self);
+    result.timeoutMillis = timeoutMillis;
+    return Ok(result);
+}
+fn _retryableStatus(status: int): bool => status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599);
+fn _deliveryRecord(state: &_SenderState, message: &WebhookMessage, endpoint: &_EndpointSnapshot, attempt: int, now: i64, outcome: &WebhookDeliveryOutcome) -> WebhookDeliveryRecord {
+    const existing = _recordIndex(&state.log, &message.id);
+    let first = now;
+    let totalDelay = 0;
+    if existing >= 0 {
+        first = state.log[existing].firstAttemptAtMillis;
+        totalDelay = state.log[existing].totalDelayMillis;
+    }
+    let status = outcome.status;
+    if status < 0 {
+        status = 0;
+    }
+    return new WebhookDeliveryRecord {
+        messageId: clone(&message.id), idempotencyKey: clone(&message.idempotencyKey), endpointId: clone(&message.endpointId), eventType: clone(&message.eventType), url: clone(&endpoint.url), state: match outcome.delivered {
+            true => WebhookDeliveryState.Delivered, false => match outcome.nextRetryAtMillis {
+                value: i64 => WebhookDeliveryState.Retrying, null => WebhookDeliveryState.Failed
+            }
+        }, attempts: attempt, lastStatus: status, lastRule: match &outcome.errorRule {
+            value: string => clone(value), null => ""
+        }, lastError: match &outcome.errorRule {
+            value: string => clone(value), null => ""
+        }, firstAttemptAtMillis: first, updatedAtMillis: now, nextRetryAtMillis: clone(&outcome.nextRetryAtMillis), totalDelayMillis: totalDelay
+    };
+}
+fn _dispatch(self: &WebhookSender, message: &WebhookMessage, attempt: int) -> Result<WebhookDeliveryOutcome, WebhookError> {
+    const snapshot = read(self._state, state => new _DispatchSnapshot {
+        endpoint: match state.endpoints.get(&message.endpointId) {
+            value: _Endpoint => new _EndpointSnapshot {
+                found: true, id: clone(&value.id), url: clone(&value.destination.url), secret: clone(&value.secret)
+            }, null => new _EndpointSnapshot {
+                found: false, id: "", url: "", secret: []
+            }
+        }, allowlist: clone(&state.allowlist), retry: clone(&state.retry), clock: state.clockMillis(), transport: clone(state.transport), limits: clone(&state.limits)
+    });
+    if !snapshot.endpoint.found {
+        return Err(_error(WebhookErrorKind.EndpointMissing, "webhook.endpoint.missing", "webhook endpoint id is not registered"));
+    }
+    if snapshot.clock < i64(0) {
+        return Err(_error(WebhookErrorKind.Clock, "webhook.sender.clock", "webhook clock returned a negative millisecond value"));
+    }
+    if message.timeoutMillis < 1 || message.timeoutMillis > snapshot.limits.maxTimeoutMillis {
+        return Err(_error(WebhookErrorKind.InvalidOptions, "webhook.message.timeout", "webhook timeout is outside the sender limit"));
+    }
+    const destination = snapshot.allowlist.check(&snapshot.endpoint.url)?;
+    let headers: WebhookHeader[] = [];
+    headers.push(new WebhookHeader {
+        name: "content-type", value: "application/json"
+    });
+    headers.push(new WebhookHeader {
+        name: "user-agent", value: "teyra-webhooks/1"
+    });
+    headers.push(new WebhookHeader {
+        name: "webhook-id", value: clone(&message.id)
+    });
+    headers.push(new WebhookHeader {
+        name: "webhook-timestamp", value: _formatI64(message.timestampSeconds)
+    });
+    headers.push(new WebhookHeader {
+        name: "webhook-signature", value: clone(&message.signature)
+    });
+    headers.push(new WebhookHeader {
+        name: "idempotency-key", value: clone(&message.idempotencyKey)
+    });
+    headers.push(new WebhookHeader {
+        name: "webhook-event", value: clone(&message.eventType)
+    });
+    const request = new WebhookDeliveryRequest {
+        url: destination.url, method: "POST", headers: headers, body: clone(&message.body), timeoutMillis: message.timeoutMillis, idempotencyKey: clone(&message.idempotencyKey)
+    };
+    const transport = clone(snapshot.transport);
+    const response = transport(&request);
+    let outcome = match &response {
+        Ok(value) => {
+            const delivered = value.status >= 200 && value.status <= 299 && value.body.length <= snapshot.limits.maxResponseBytes;
+            const retryable = !delivered && _retryableStatus(value.status);
+            let rule: string | null = null;
+            if !delivered {
+                rule = match value.body.length > snapshot.limits.maxResponseBytes {
+                    true => "webhook.delivery.response-too-large", false => "webhook.delivery.status"
+                };
+            }
+            new WebhookDeliveryOutcome {
+                delivered: delivered, retryable: retryable, attempts: attempt, status: value.status, errorRule: rule, nextRetryAtMillis: null, totalDelayMillis: 0
+            }
+        }, Err(error) => {
+            new WebhookDeliveryOutcome {
+                delivered: false, retryable: error.retryable, attempts: attempt, status: 0, errorRule: clone(&error.rule), nextRetryAtMillis: null, totalDelayMillis: 0
+            }
+        }
+    };
+    if !outcome.delivered && outcome.retryable && attempt < snapshot.retry.maxAttempts {
+        outcome.nextRetryAtMillis = snapshot.clock + i64(snapshot.retry.delayMillis(&message.id, attempt));
+    }
+    write(self._state, state => {
+        const record = _deliveryRecord(state, message, &snapshot.endpoint, attempt, snapshot.clock, &outcome); let total = record.totalDelayMillis; const existing = _recordIndex(&state.log, &message.id); if existing >= 0 {
+            total = state.log[existing].totalDelayMillis;
+        }
+        let updated = clone(&record); updated.totalDelayMillis = total; let update = _upsertLog(&state.log, &updated, state.limits.maxLogEntries); state.log = clone(&update.entries); if update.evicted {
+            state.stats.logEvictions += u64(1);
+        }
+        if outcome.delivered {
+            state.stats.delivered += u64(1);
+        } else if outcome.retryable {
+            state.stats.retried += u64(1);
+        } else {
+            state.stats.failed += u64(1);
+        }
+    });
+    return Ok(outcome);
+}
+/// Performs exactly one transport attempt. Retry timing is reported through
+/// `nextRetryAtMillis`; no sleep happens here.
+export fn WebhookSender.deliver(self: &Self, message: &WebhookMessage): Result<WebhookDeliveryOutcome, WebhookError> => _dispatch(self, message, 1);
+/// Performs up to `retry.maxAttempts` attempts. `sleeper` is called with the
+/// planned delay before each retry; tests inject a no-op.
+export fn WebhookSender.deliverWithRetry(self: &Self, message: &WebhookMessage, sleeper: WebhookSleeper): Result<WebhookDeliveryOutcome, WebhookError> {
+    const policy = read(self._state, state => clone(&state.retry));
+    let totalDelay = 0;
+    let attempt = 1;
+    while attempt <= policy.maxAttempts {
+        const outcome = _dispatch(self, message, attempt)?;
+        if outcome.delivered || !outcome.retryable || attempt >= policy.maxAttempts {
+            let final = outcome;
+            if !final.delivered && attempt >= policy.maxAttempts {
+                final.retryable = false;
+            }
+            final.totalDelayMillis = totalDelay;
+            write(self._state, state => {
+                const index = _recordIndex(&state.log, &message.id); if index >= 0 {
+                    state.log[index].totalDelayMillis = totalDelay;
+                }
+            });
+            return Ok(final);
+        }
+        const delay = policy.delayMillis(&message.id, attempt);
+        totalDelay += delay;
+        write(self._state, state => {
+            const index = _recordIndex(&state.log, &message.id); if index >= 0 {
+                state.log[index].totalDelayMillis = totalDelay;
+            }
+        });
+        sleeper(delay);
+        attempt += 1;
+    }
+    return Ok(new WebhookDeliveryOutcome {
+        delivered: false, retryable: false, attempts: attempt - 1, status: 0, errorRule: "webhook.delivery.exhausted", nextRetryAtMillis: null, totalDelayMillis: totalDelay
+    });
+}
+/// Delivery-log snapshot in insertion order.
+export fn WebhookSender.logEntries(self: &Self): WebhookDeliveryRecord[] => read(self._state, state => clone(&state.log));
+export fn WebhookSender.logSize(self: &Self): int => read(self._state, state => state.log.length);
+export fn WebhookSender.delivery(self: &Self, messageId: &string): WebhookDeliveryRecord | null {
+    return read(self._state, state => {
+        const index = _recordIndex(&state.log, messageId); if index < 0 {
+            return null;
+        }
+        return clone(&state.log[index]);
+    });
+}
+export fn WebhookSender.stats(self: &Self): WebhookSenderStats => read(self._state, state => clone(&state.stats));
+struct _EndpointSnapshot {
+    found: bool;
+    id: string;
+    url: string;
+    secret: u8[];
+}
+struct _PrepareSnapshot {
+    endpoint: _EndpointSnapshot;
+    idGenerator: fn(): string;
+    clockMillis: fn(): i64;
+    limits: WebhookLimits;
+    allowlist: WebhookAllowlist;
+}
+struct _DispatchSnapshot {
+    endpoint: _EndpointSnapshot;
+    allowlist: WebhookAllowlist;
+    retry: WebhookRetryPolicy;
+    clock: i64;
+    transport: WebhookTransport;
+    limits: WebhookLimits;
+}

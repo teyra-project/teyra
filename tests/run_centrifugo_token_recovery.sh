@@ -11,7 +11,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-token-recovery.XXXXXX")"
 server_pid=""
 port=27883
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
 probe="$task_dir/.tokenrecover-probe"
 client="$probe/out/token-recovery"
 logs="$task_dir/logs"
@@ -33,19 +33,19 @@ printf 'stage=before-overlay-mkdir\n' >> "$trace"
 mkdir -p "$logs" "$probe/std/net" "$probe/tests" "$probe/out"
 printf 'stage=overlay-mkdir-complete\n' >> "$trace"
 printf 'stage=before-overlay-copy\n' >> "$trace"
-cp "$task_dir/std/net_websocket_frame.ve" "$probe/std/net/websocket_frame.ve"
-cp "$task_dir/std/net_websocket_handshake.ve" "$probe/std/net/websocket_handshake.ve"
-cp "$task_dir/std/net_websocket_client.ve" "$probe/std/net/websocket_client.ve"
-cp "$task_dir/std/net_centrifugo.ve" "$probe/std/net/centrifugo.ve"
+cp "$task_dir/std/net_websocket_frame.te" "$probe/std/net/websocket_frame.te"
+cp "$task_dir/std/net_websocket_handshake.te" "$probe/std/net/websocket_handshake.te"
+cp "$task_dir/std/net_websocket_client.te" "$probe/std/net/websocket_client.te"
+cp "$task_dir/std/net_centrifugo.te" "$probe/std/net/centrifugo.te"
 printf 'stage=before-overlay-rewrite\n' >> "$trace"
-sed 's#"std/net/websocket/frame"#"./websocket_frame.ve"#g; s#"std/net/websocket/handshake"#"./websocket_handshake.ve"#g' "$probe/std/net/websocket_client.ve" > "$probe/std/net/websocket_client.ve.tmp"
-mv "$probe/std/net/websocket_client.ve.tmp" "$probe/std/net/websocket_client.ve"
-sed 's#"std/net/websocket/client"#"./websocket_client.ve"#g; s#"std/net/websocket/frame"#"./websocket_frame.ve"#g' "$probe/std/net/centrifugo.ve" > "$probe/std/net/centrifugo.ve.tmp"
-mv "$probe/std/net/centrifugo.ve.tmp" "$probe/std/net/centrifugo.ve"
-sed 's#../../std/net_centrifugo.ve#../std/net/centrifugo.ve#g; s#../../std/net_websocket_client.ve#../std/net/websocket_client.ve#g' "$task_dir/tests/fixtures/centrifugo_token_recovery.ve" > "$probe/tests/token_recovery.ve"
+sed 's#"std/net/websocket/frame"#"./websocket_frame.te"#g; s#"std/net/websocket/handshake"#"./websocket_handshake.te"#g' "$probe/std/net/websocket_client.te" > "$probe/std/net/websocket_client.te.tmp"
+mv "$probe/std/net/websocket_client.te.tmp" "$probe/std/net/websocket_client.te"
+sed 's#"std/net/websocket/client"#"./websocket_client.te"#g; s#"std/net/websocket/frame"#"./websocket_frame.te"#g' "$probe/std/net/centrifugo.te" > "$probe/std/net/centrifugo.te.tmp"
+mv "$probe/std/net/centrifugo.te.tmp" "$probe/std/net/centrifugo.te"
+sed 's#../../std/net_centrifugo.te#../std/net/centrifugo.te#g; s#../../std/net_websocket_client.te#../std/net/websocket_client.te#g' "$task_dir/tests/fixtures/centrifugo_token_recovery.te" > "$probe/tests/token_recovery.te"
 
 printf 'stage=overlay-ready\n' >> "$trace"
-shasum -a 256 "$task_dir/std/net_centrifugo.ve" "$task_dir/tests/fixtures/centrifugo_token_recovery.ve" > "$logs/db-08-token-recovery-source.sha256"
+shasum -a 256 "$task_dir/std/net_centrifugo.te" "$task_dir/tests/fixtures/centrifugo_token_recovery.te" > "$logs/db-08-token-recovery-source.sha256"
 shasum -a 256 "$compiler" > "$logs/db-08-token-recovery-compiler.sha256"
 shasum -a 256 "$centrifugo" > "$logs/db-08-token-recovery-server.sha256"
 shasum -a 256 "$task_dir/tests/run_centrifugo_token_recovery.sh" > "$logs/db-08-token-recovery-runner.sha256"
@@ -53,12 +53,12 @@ printf 'stage=before-compiler-version\n' >> "$trace"
 "$compiler" --version > "$logs/db-08-token-recovery-compiler.txt" 2>&1
 set +e
 printf 'stage=before-source-check\n' >> "$trace"
-"$compiler" check "$probe/tests/token_recovery.ve" > "$logs/db-08-token-recovery-source-check.log" 2>&1
+"$compiler" check "$probe/tests/token_recovery.te" > "$logs/db-08-token-recovery-source-check.log" 2>&1
 status=$?; printf '%s\n' "$status" > "$logs/db-08-token-recovery-source-check.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi
 printf 'stage=source-check-passed\n' >> "$trace"
 rm -f "$client"
-"$compiler" build "$probe/tests/token_recovery.ve" -o "$client" > "$logs/db-08-token-recovery-build.log" 2>&1
+"$compiler" build "$probe/tests/token_recovery.te" -o "$client" > "$logs/db-08-token-recovery-build.log" 2>&1
 status=$?; printf '%s\n' "$status" > "$logs/db-08-token-recovery-build.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi
 set -e
@@ -96,14 +96,14 @@ lsof -nP -iTCP:"$port" -sTCP:LISTEN > "$logs/db-08-token-recovery-listener.txt" 
 run_client() {
   local mode="$1" log="$2"; shift 2
   set +e
-  VEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" VEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" VEYRA_TOKEN_RECOVERY_MODE="$mode" "$@" "$client" > "$logs/$log" 2>&1
+  TEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" TEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" TEYRA_TOKEN_RECOVERY_MODE="$mode" "$@" "$client" > "$logs/$log" 2>&1
   local result=$?
   set -e
   printf '%s\n' "$result" > "$logs/$log.exit"
   return "$result"
 }
 set +e
-VEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" VEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" VEYRA_TOKEN_RECOVERY_MODE=start "$client" > "$logs/db-08-token-recovery-start.log" 2>&1
+TEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" TEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" TEYRA_TOKEN_RECOVERY_MODE=start "$client" > "$logs/db-08-token-recovery-start.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-token-recovery-start.exit"
 set -e
@@ -120,7 +120,7 @@ publish() {
 publish 1
 publish 2
 set +e
-VEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" VEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" VEYRA_TOKEN_RECOVERY_MODE=recover VEYRA_TOKEN_RECOVERY_EPOCH="$epoch" "$client" > "$logs/db-08-token-recovery-replay.log" 2>&1
+TEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" TEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" TEYRA_TOKEN_RECOVERY_MODE=recover TEYRA_TOKEN_RECOVERY_EPOCH="$epoch" "$client" > "$logs/db-08-token-recovery-replay.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-token-recovery-replay.exit"
 set -e
@@ -129,7 +129,7 @@ publish 3
 publish 4
 publish 5
 set +e
-VEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" VEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" VEYRA_TOKEN_RECOVERY_MODE=gap VEYRA_TOKEN_RECOVERY_EPOCH="$epoch" "$client" > "$logs/db-08-token-recovery-gap.log" 2>&1
+TEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" TEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" TEYRA_TOKEN_RECOVERY_MODE=gap TEYRA_TOKEN_RECOVERY_EPOCH="$epoch" "$client" > "$logs/db-08-token-recovery-gap.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-token-recovery-gap.exit"
 set -e

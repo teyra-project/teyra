@@ -8,7 +8,7 @@
 #   IOS_SCENE_TIMEOUT seconds to wait for each marker (default 60)
 set -euo pipefail
 device="${1:?supply a booted simulator UDID}"
-app="${2:?absolute path to the freshly built VeyraMobile.app}"
+app="${2:?absolute path to the freshly built TeyraMobile.app}"
 out="${3:?new absolute receipt directory}"
 shift 3
 [[ $# -ge 1 ]] || { echo 'supply at least one expected marker' >&2; exit 2; }
@@ -21,7 +21,7 @@ if xcrun simctl get_app_container "$device" "$bundle" app >"$out/preexisting.log
 fi
 xcrun simctl install "$device" "$app"
 trap 'xcrun simctl uninstall "$device" "$bundle" > "$out/uninstall.log" 2>&1' EXIT
-SIMCTL_CHILD_VEYRA_IOS_HOST_GATE=1 xcrun simctl launch --stdout="$out/stdout.txt" --stderr="$out/stderr.txt" "$device" "$bundle" > "$out/launch.txt"
+SIMCTL_CHILD_TEYRA_IOS_HOST_GATE=1 xcrun simctl launch --stdout="$out/stdout.txt" --stderr="$out/stderr.txt" "$device" "$bundle" > "$out/launch.txt"
 timeout="${IOS_SCENE_TIMEOUT:-60}"
 wait_for() {
   local marker="$1"
@@ -45,4 +45,4 @@ shift
 for marker in "$@"; do wait_for "$marker"; done
 xcrun simctl io "$device" screenshot "$out/ui.png"
 xcrun simctl terminate "$device" "$bundle"
-shasum -a 256 "$app/VeyraMobile" "$app/Info.plist" "$out/ui.png" > "$out/sha256.txt"
+shasum -a 256 "$app/TeyraMobile" "$app/Info.plist" "$out/ui.png" > "$out/sha256.txt"

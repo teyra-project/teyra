@@ -16,11 +16,11 @@ from pathlib import Path
 program = Path(sys.argv[1]).resolve()
 # A missing display must produce an actionable error instead of only an ABI code.
 invalid_env = os.environ.copy()
-invalid_env.update(DISPLAY="veyra-invalid-display", WINIT_UNIX_BACKEND="x11")
+invalid_env.update(DISPLAY="teyra-invalid-display", WINIT_UNIX_BACKEND="x11")
 failed = subprocess.run([str(program), "--smoke"], env=invalid_env, text=True, capture_output=True, timeout=15)
-if failed.returncode == 0 or "Veyra UI: cannot initialize the event loop:" not in failed.stderr:
+if failed.returncode == 0 or "Teyra UI: cannot initialize the event loop:" not in failed.stderr:
     raise RuntimeError(f"missing event-loop diagnostic: {failed.stdout}\n{failed.stderr}")
-print("VEYRA_LINUX_UI_INIT_FAILURE_OK")
+print("TEYRA_LINUX_UI_INIT_FAILURE_OK")
 read_fd, write_fd = os.pipe()
 server = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1280x720x24", "-nolisten", "tcp"], pass_fds=(write_fd,), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 os.close(write_fd)
@@ -33,7 +33,7 @@ try:
         raise RuntimeError("Xvfb returned an invalid display")
     env = os.environ.copy()
     env.update(DISPLAY=":" + display_number, WINIT_UNIX_BACKEND="x11", WINIT_X11_SCALE_FACTOR="1")
-    with tempfile.TemporaryDirectory(prefix="veyra-linux-ui-") as temp:
+    with tempfile.TemporaryDirectory(prefix="teyra-linux-ui-") as temp:
         output = Path(temp) / "stdout"
         errors = Path(temp) / "stderr"
         with output.open("w") as stdout, errors.open("w") as stderr:
@@ -43,7 +43,7 @@ try:
         while time.monotonic() < deadline:
             if child.poll() is not None:
                 raise RuntimeError("window exited early: " + errors.read_text(errors="replace"))
-            found = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Veyra Software Probe$"], env=env, text=True, capture_output=True)
+            found = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Teyra Software Probe$"], env=env, text=True, capture_output=True)
             if found.returncode == 0 and found.stdout.strip() and "WINDOW_FRAME_READY" in output.read_text(errors="replace"):
                 window = int(found.stdout.split()[0]); break
             time.sleep(0.05)
@@ -86,7 +86,7 @@ try:
         status = child.wait(timeout=15)
         if status or "SOFTWARE_WINDOW_EVENTS_OK" not in output.read_text(errors="replace"):
             raise RuntimeError(f"window input probe failed ({status}): " + errors.read_text(errors="replace"))
-        print("VEYRA_LINUX_SOFTWARE_UI_OK")
+        print("TEYRA_LINUX_SOFTWARE_UI_OK")
 finally:
     os.close(read_fd)
     if child is not None and child.poll() is None:

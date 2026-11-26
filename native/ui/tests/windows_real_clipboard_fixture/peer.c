@@ -5,7 +5,7 @@
 #include <string.h>
 #include <wchar.h>
 static int trigger(void) {
-    HWND window=FindWindowW(NULL,L"Veyra real clipboard probe");
+    HWND window=FindWindowW(NULL,L"Teyra real clipboard probe");
     if (!window) { fprintf(stderr,"window not found\n"); return 1; }
     UINT scan=MapVirtualKeyW(VK_ESCAPE,MAPVK_VK_TO_VSC);
     if (!PostMessageW(window,WM_KEYDOWN,VK_ESCAPE,(LPARAM)(1u|(scan<<16))) ||
@@ -21,7 +21,7 @@ static int read_clipboard(void) {
     if (p) GlobalUnlock(handle);
     CloseClipboard();
     if (!ok) return 3;
-    puts("VEYRA_WIN_PEER_RECEIVED_CRLF_UTF16_OK"); return 0;
+    puts("TEYRA_WIN_PEER_RECEIVED_CRLF_UTF16_OK"); return 0;
 }
 static int write_clipboard(void) {
     const uint16_t text[]={69,120,116,101,114,110,97,108,32,0x2713,0};
@@ -33,7 +33,7 @@ static int write_clipboard(void) {
     void *p=GlobalLock(handle); if (!p) { GlobalFree(handle); CloseClipboard(); return 4; }
     memcpy(p,text,sizeof(text)); GlobalUnlock(handle);
     if (!SetClipboardData(CF_UNICODETEXT,handle)) { GlobalFree(handle); CloseClipboard(); return 5; }
-    CloseClipboard(); puts("VEYRA_WIN_PEER_EXTERNAL_OWNER_READY"); fflush(stdout); Sleep(120000); DestroyWindow(owner); return 0;
+    CloseClipboard(); puts("TEYRA_WIN_PEER_EXTERNAL_OWNER_READY"); fflush(stdout); Sleep(120000); DestroyWindow(owner); return 0;
 }
 int main(int argc,char **argv) {
     if (argc!=2) return 1;

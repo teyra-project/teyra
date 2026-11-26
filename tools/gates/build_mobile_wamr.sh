@@ -33,7 +33,7 @@ case "$platform" in
     framework="$out/iwasm.framework";mkdir "$framework";cp "$out/build/libiwasm.dylib" "$framework/iwasm"
     install_name_tool -id '@rpath/iwasm.framework/iwasm' "$framework/iwasm"
     plutil -create xml1 "$framework/Info.plist"
-    for row in CFBundleExecutable:iwasm CFBundleIdentifier:dev.veyra.wamr CFBundlePackageType:FMWK CFBundleVersion:1 CFBundleShortVersionString:2.4.4 MinimumOSVersion:15.0; do
+    for row in CFBundleExecutable:iwasm CFBundleIdentifier:dev.teyra.wamr CFBundlePackageType:FMWK CFBundleVersion:1 CFBundleShortVersionString:2.4.4 MinimumOSVersion:15.0; do
       plutil -insert "${row%%:*}" -string "${row#*:}" "$framework/Info.plist"
     done
     if [[ "$platform" == ios-simulator ]]; then codesign --force --sign - "$framework"; fi ;;

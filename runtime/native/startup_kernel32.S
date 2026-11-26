@@ -40,7 +40,7 @@ _reset:
     subl $8, %esp
     pushl %ebx
     pushl %eax
-    call veyra_boot_main
+    call teyra_boot_main
 2:
     cli
     hlt

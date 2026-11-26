@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--compiler', required=True, help='path to the Veyra compiler')
+parser.add_argument('--compiler', required=True, help='path to the Teyra compiler')
 args = parser.parse_args()
 compiler = str(Path(args.compiler).resolve())
 texts = [[], [97], [97, 44, 98, 44], [0xD83D, 0xDE00],
@@ -24,7 +24,7 @@ def declarations(name, values):
     lines += [f'{name}.push(fromCodeUnits({array(value)}));' for value in values]
     return '\n'.join(lines)
 
-veyra = '''import {print} from "std/io";
+teyra = '''import {print} from "std/io";
 import {fromCodeUnits,codeUnits} from "std/text";
 fn emit(text:&string){const units=codeUnits(text);print(units.length);let i=0;while i<units.length{print(units[i]);i+=1;}}
 fn main(){
@@ -53,11 +53,11 @@ for (const text of texts) {
   for (const size of data.pads) { emit(text.padStart(size)); emit(text.padEnd(size)); }
 }
 '''
-with tempfile.TemporaryDirectory(prefix='veyra-text-options-') as directory:
+with tempfile.TemporaryDirectory(prefix='teyra-text-options-') as directory:
     root = Path(directory)
-    (root/'main.ve').write_text(veyra)
+    (root/'main.te').write_text(teyra)
     expected = subprocess.run(['node', '-e', node], cwd=root, check=True, capture_output=True, timeout=120).stdout.replace(b'\r\n', b'\n')
-    result = subprocess.run([compiler, 'run', 'main.ve', '--release'], cwd=root, capture_output=True, timeout=240)
+    result = subprocess.run([compiler, 'run', 'main.te', '--release'], cwd=root, capture_output=True, timeout=240)
     if result.returncode:
         raise RuntimeError(result.stderr.decode(errors='replace'))
     actual = result.stdout.replace(b'\r\n', b'\n')
@@ -65,4 +65,4 @@ with tempfile.TemporaryDirectory(prefix='veyra-text-options-') as directory:
         a, b = actual.splitlines(), expected.splitlines()
         index = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
         raise RuntimeError(f'difference at output line {index + 1}: {a[index:index+3]} vs {b[index:index+3]}')
-    print(f'VEYRA_TEXT_OPTIONS_NODE_DIFFERENTIAL_OK {len(actual.splitlines())} output lines')
+    print(f'TEYRA_TEXT_OPTIONS_NODE_DIFFERENTIAL_OK {len(actual.splitlines())} output lines')

@@ -1,5 +1,5 @@
 /*
- * Veyra Direct3D 12 provider implementation.
+ * Teyra Direct3D 12 provider implementation.
  *
  * Windows-only. Build with the Windows SDK (d3d12.h, dxgi1_6.h,
  * d3d12sdklayers.h, d3dcompiler.h). The macOS host has no Windows SDK, so
@@ -3371,7 +3371,7 @@ VD3D12_API Vd3d12Handle vd3d12_create_shader(Vd3d12Handle deviceHandle, uint32_t
         }
         ID3DBlob* code = nullptr;
         ID3DBlob* errors = nullptr;
-        const HRESULT hr = D3DCompile(data, static_cast<SIZE_T>(size), "veyra-inline.hlsl",
+        const HRESULT hr = D3DCompile(data, static_cast<SIZE_T>(size), "teyra-inline.hlsl",
             nullptr, nullptr, entryPoint, target, compileFlags, 0, &code, &errors);
         if (FAILED(hr) || code == nullptr) {
             char text[VD3D12_ERROR_MESSAGE_BYTES] = {};

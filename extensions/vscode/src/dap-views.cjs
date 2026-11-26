@@ -1,6 +1,6 @@
 'use strict';
 // DAP middleware that keeps the native LLDB/GDB adapter authoritative and adds
-// bounded read-only string/collection/record/Future summaries for Veyra values.
+// bounded read-only string/collection/record/Future summaries for Teyra values.
 // It never evaluates source, never writes target memory, and never invents a
 // value when the native adapter or target memory cannot answer.
 const {spawn} = require('node:child_process');
@@ -13,7 +13,7 @@ const maxElementBytes = 2048;
 const maxLayoutFiles = 64;
 const maxLayoutBytes = 1024 * 1024;
 const syntheticBase = 2000000000;
-// 64-bit Veyra ABI: VShared header is five eight-byte words; alignof(max_align_t)
+// 64-bit Teyra ABI: VShared header is five eight-byte words; alignof(max_align_t)
 // rounds the payload to offset 48. _Completion variant 1 is Pending, 2 Ready
 // (payload is Shared<T>) and 3 Cancelled.
 const sharedDataOffset = 48;
@@ -400,7 +400,7 @@ class Views {
     return result;
   }
   captureLayouts(path) {
-    if (typeof path !== 'string' || !path.endsWith('.ve') || this.layoutFiles >= maxLayoutFiles) return;
+    if (typeof path !== 'string' || !path.endsWith('.te') || this.layoutFiles >= maxLayoutFiles) return;
     let text = '';
     try { text = fs.readFileSync(path, 'utf8'); } catch (_) { return; }
     this.layoutFiles += 1;

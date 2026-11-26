@@ -1,0 +1,188 @@
+// Bounded ClickHouse HTTP client. Each API call owns one independent HTTP request.
+import { DbError, DbErrorKind, DbOperation, DbOutcome } from "std/db/core";
+import { Header, Request, Response, fetch } from "std/net";
+import { Json, JsonEntry, parse as parseJson, stringify as stringifyJson } from "std/json";
+import { clone } from "std/memory";
+import { Future } from "std/tasks";
+import { utf8, split, trim, slice, startsWith, endsWith, indexOf, codeUnitAt, fromCodeUnits, toString } from "std/text";
+
+const _MAX_QUERY_BYTES=1048576;
+const _MAX_PARAMS=256;
+const _MAX_PARAMETER_URL_BYTES=65536;
+const _MAX_ROWS=10000;
+const _MAX_INSERT_BYTES=16777216;
+const _MAX_RESPONSE_BYTES=33554432;
+
+export enum ClickHouseScalarType { String, Int64, UInt64, Float64, Bool }
+export enum ClickHouseScalarValue { Text(string), Signed(i64), Unsigned(u64), Floating(float), Boolean(bool) }
+export struct ClickHouseParameter { name:string; scalarType:ClickHouseScalarType; value:ClickHouseScalarValue; }
+export struct ClickHouseLimits {
+    maxQueryBytes:int=1048576;
+    maxParameterUrlBytes:int=65536;
+    maxResponseBytes:int=33554432;
+    maxRows:int=10000;
+    maxInsertBytes:int=16777216;
+    maxParameters:int=256;
+}
+export struct ClickHouseClient { private _endpoint:string; private _limits:ClickHouseLimits; }
+export struct ClickHouseRows { rows:Json[]; queryId:string|null; }
+export struct ClickHouseCommandResult { status:int; body:string; }
+export struct ClickHouseError { error:DbError; httpStatus:int|null; }
+
+fn _dbError(kind:DbErrorKind,operation:DbOperation,outcome:DbOutcome,providerCode:string|null,message:&string):ClickHouseError=>new ClickHouseError {
+    error:new DbError{kind:kind,operation:operation,outcome:outcome,providerCode:providerCode,message:message},httpStatus:null
+};
+fn _httpError(status:int,outcome:DbOutcome,body:&string):ClickHouseError=>new ClickHouseError {
+    error:new DbError{kind:DbErrorKind.Provider,operation:DbOperation.Execute,outcome:outcome,providerCode:toString(status),message:slice(body,0,_minimum(body.length,4096))},httpStatus:status
+};
+fn _unit(text:&string,at:int):int{match codeUnitAt(text,at){Ok(value)=>{return value;},Err(_)=>{return -1;}}}
+fn _unitString(value:int):string{const units=[u16(value)];return fromCodeUnits(&units);}
+fn _minimum(left:int,right:int):int{if left<right{return left;}return right;}
+fn _responseBytes(body:&string):int{match utf8(body){Ok(bytes)=>{return bytes.length;},Err(_)=>{return -1;}}}
+fn _validLimits(limits:&ClickHouseLimits):bool=>limits.maxQueryBytes>0&&limits.maxQueryBytes<=_MAX_QUERY_BYTES&&limits.maxParameterUrlBytes>0&&limits.maxParameterUrlBytes<=_MAX_PARAMETER_URL_BYTES&&limits.maxResponseBytes>0&&limits.maxResponseBytes<=_MAX_RESPONSE_BYTES&&limits.maxRows>0&&limits.maxRows<=_MAX_ROWS&&limits.maxInsertBytes>0&&limits.maxInsertBytes<=_MAX_INSERT_BYTES&&limits.maxParameters>=0&&limits.maxParameters<=_MAX_PARAMS;
+fn _identifier(text:&string):bool{
+    if text.length==0||text.length>128{return false;}
+    let i=0;while i<text.length{const c=_unit(text,i);const letter=(c>=65&&c<=90)||(c>=97&&c<=122);if i==0{if !letter&&c!=95{return false;}}else if !letter&&(c<48||c>57)&&c!=95{return false;}i+=1;}
+    return true;
+}
+fn _parameterName(text:&string):bool=>_identifier(text);
+fn _hex(value:int):int{if value<10{return 48+value;}return 55+value;}
+fn _urlEncode(text:&string):Result<string,ClickHouseError>{
+    const bytes=match utf8(text){Ok(value)=>{value},Err(_)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse URL parameter is not valid UTF-8"));}};let result="";let i=0;
+    while i<bytes.length{const b=int(bytes[i]);const safe=(b>=65&&b<=90)||(b>=97&&b<=122)||(b>=48&&b<=57)||b==45||b==46||b==95||b==126;
+        if safe{result+=_unitString(b);}else{result+="%"+_unitString(_hex(b/16))+_unitString(_hex(b%16));}i+=1;}
+    return Ok(result);
+}
+fn _scalarText(parameter:&ClickHouseParameter):Result<string,string>{
+    match parameter.scalarType{
+        ClickHouseScalarType.String=>{match &parameter.value{ClickHouseScalarValue.Text(value)=>{return Ok(clone(value));},_=>{return Err("ClickHouse String parameter requires Text value");}}}
+        ClickHouseScalarType.Int64=>{match &parameter.value{ClickHouseScalarValue.Signed(value)=>{return Ok(toString(value));},_=>{return Err("ClickHouse Int64 parameter requires Signed value");}}}
+        ClickHouseScalarType.UInt64=>{match &parameter.value{ClickHouseScalarValue.Unsigned(value)=>{return Ok(toString(value));},_=>{return Err("ClickHouse UInt64 parameter requires Unsigned value");}}}
+        ClickHouseScalarType.Float64=>{match &parameter.value{ClickHouseScalarValue.Floating(value)=>{if value!=value||value>1.7976931348623157e308||value< -1.7976931348623157e308{return Err("ClickHouse Float64 parameter must be finite");}return Ok(toString(value));},_=>{return Err("ClickHouse Float64 parameter requires Floating value");}}}
+        ClickHouseScalarType.Bool=>{match &parameter.value{ClickHouseScalarValue.Boolean(value)=>{if value{return Ok("1");}return Ok("0");},_=>{return Err("ClickHouse Bool parameter requires Boolean value");}}}
+    }
+}
+fn _parameterUrl(client:&ClickHouseClient,parameters:&ClickHouseParameter[],format:string|null,sql:string|null):Result<string,ClickHouseError>{
+    if parameters.length>client._limits.maxParameters{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse parameter count exceeds configured limit"));}
+    let url=clone(client._endpoint);if !endsWith(&url,"/"){url+="/";}url+="?";let hasOption=false;let encodedBytes=0;
+    if format!=null{url+="default_format="+_urlEncode(format)?;hasOption=true;}
+    if sql!=null{if hasOption{url+="&";}url+="query="+_urlEncode(sql)?;hasOption=true;}
+    let i=0;while i<parameters.length{const p=&parameters[i];if !_parameterName(&p.name){return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse parameter name must be a short ASCII identifier"));}
+        let j=0;while j<i{if parameters[j].name==p.name{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"duplicate ClickHouse parameter name"));}j+=1;}
+        const value=match _scalarText(p){Ok(text)=>{text},Err(message)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,message));}};
+        const key="param_"+p.name;const keyEncoded=_urlEncode(&key)?;const valueEncoded=_urlEncode(&value)?;const pair=keyEncoded+"="+valueEncoded;
+        encodedBytes+=pair.length+1;if encodedBytes>client._limits.maxParameterUrlBytes{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse encoded parameter URL exceeds configured limit"));}
+        if hasOption{url+="&";}url+=pair;hasOption=true;i+=1;}
+    if url.length>1048576{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse encoded request URL exceeds 1 MiB"));}
+    return Ok(url);
+}
+fn _request(url:string,body:string):Request{
+    let request=Request.make("POST",&url);request.headers.push(new Header{name:"Content-Type",value:"text/plain; charset=utf-8"});request.body=body;return request;
+}
+async fn _send(request:Request,operation:DbOperation,submittedOutcome:DbOutcome):Result<Response,ClickHouseError>{
+    const pending=fetch(&request);defer{pending.cancel();}
+    match await pending{Ok(response)=>{return Ok(response);},Err(message)=>{return Err(_dbError(DbErrorKind.Disconnected,operation,submittedOutcome,null,message));}}
+}
+export fn defaultClickHouseLimits():ClickHouseLimits=>new ClickHouseLimits{};
+export fn newClickHouseClient(endpoint:&string,limits:&ClickHouseLimits):Result<ClickHouseClient,ClickHouseError>{
+    if !_validLimits(limits){return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse limits exceed hard defaults"));}
+    if !startsWith(endpoint,"http://")||indexOf(endpoint,"?",0)>=0||indexOf(endpoint,"#",0)>=0||endpoint.length>2048{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse endpoint must be an HTTP URL without query or fragment"));}
+    let authorityEnd=indexOf(endpoint,"/",7);if authorityEnd<0{authorityEnd=endpoint.length;}
+    const authority=slice(endpoint,7,authorityEnd);if authority.length==0||indexOf(&authority,"@",0)>=0||indexOf(&authority," ",0)>=0{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse endpoint authority is empty or contains credentials/whitespace"));}
+    return Ok(new ClickHouseClient{_endpoint:clone(endpoint),_limits:clone(limits)});
+}
+fn _validateQuery(client:&ClickHouseClient,sql:&string):Result<null,ClickHouseError>{
+    const bytes=match utf8(sql){Ok(value)=>{value},Err(_)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse SQL is not valid UTF-8"));}};if bytes.length==0||bytes.length>client._limits.maxQueryBytes{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse SQL is empty or exceeds configured query limit"));}return Ok(null);
+}
+fn _parseRows(response:&Response,limits:&ClickHouseLimits):Result<ClickHouseRows,ClickHouseError>{
+    const bodyBytes=_responseBytes(&response.body);if bodyBytes<0||bodyBytes>limits.maxResponseBytes{return Err(_dbError(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.KnownFailure,null,"ClickHouse response exceeds configured limit or is not valid UTF-8"));}
+    let rows:Json[]=[];const lines=split(&response.body,"\n");let i=0;
+    while i<lines.length{const line=trim(&lines[i]);if line.length>0{if rows.length>=limits.maxRows{return Err(_dbError(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.KnownFailure,null,"ClickHouse row count exceeds configured limit"));}
+        match parseJson(&line){Ok(value)=>{match &value{Json.Object(_)=>{rows.push(clone(value));},_=>{return Err(_dbError(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.KnownFailure,null,"ClickHouse JSONEachRow value must be an object"));}}},Err(_)=>{return Err(_dbError(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.KnownFailure,null,"ClickHouse JSONEachRow response contains malformed JSON"));}}
+    }i+=1;}
+    return Ok(new ClickHouseRows{rows:rows,queryId:response.header("X-ClickHouse-Query-Id")});
+}
+export fn queryJsonEachRow(client:&ClickHouseClient,sql:&string,parameters:&ClickHouseParameter[]):Future<Result<ClickHouseRows,ClickHouseError>>=>_queryJsonEachRow(clone(client),clone(sql),clone(parameters));
+async fn _queryJsonEachRow(client:ClickHouseClient,sql:string,parameters:ClickHouseParameter[]):Result<ClickHouseRows,ClickHouseError>{
+    _validateQuery(&client,&sql)?;
+    const url=_parameterUrl(&client,&parameters,"JSONEachRow",null)?;
+    const request=_request(url,sql);
+    const pending=_send(request,DbOperation.Execute,DbOutcome.Unknown);defer{pending.cancel();}
+    const response=await pending;
+    const fetched=response?;
+    if !fetched.ok(){return Err(_httpError(fetched.status,DbOutcome.KnownFailure,&fetched.body));}return _parseRows(&fetched,&client._limits);
+}
+export fn runCommand(client:&ClickHouseClient,sql:&string):Future<Result<ClickHouseCommandResult,ClickHouseError>>=>_runCommand(clone(client),clone(sql));
+async fn _runCommand(client:ClickHouseClient,sql:string):Result<ClickHouseCommandResult,ClickHouseError>{
+    _validateQuery(&client,&sql)?;
+    let url=clone(client._endpoint);if !endsWith(&url,"/"){url+="/";}
+    const request=_request(url,sql);
+    const pending=_send(request,DbOperation.Execute,DbOutcome.Unknown);defer{pending.cancel();}
+    const response=await pending;
+    const fetched=response?;
+    if !fetched.ok(){return Err(_httpError(fetched.status,DbOutcome.Unknown,&fetched.body));}if _responseBytes(&fetched.body)>client._limits.maxResponseBytes{return Err(_dbError(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,null,"ClickHouse command acknowledgement exceeds configured limit"));}
+    return Ok(new ClickHouseCommandResult{status:fetched.status,body:clone(fetched.body)});
+}
+fn _quoteIdentifier(text:&string):string=>"`"+text+"`";
+fn _validateInsertRow(row:&Json,columns:&string[]):bool{
+    match &row{Json.Object(fields)=>{if fields.length!=columns.length{return false;}let i=0;while i<columns.length{let found=false;let j=0;while j<fields.length{if fields[j].key==columns[i]{found=true;break;}j+=1;}if !found{return false;}i+=1;}
+        i=0;while i<fields.length{let j=i+1;while j<fields.length{if fields[i].key==fields[j].key{return false;}j+=1;}i+=1;}return true;},_=>{return false;}}
+}
+export fn insertJsonEachRow(client:&ClickHouseClient,database:&string,table:&string,columns:&string[],rows:&Json[]):Future<Result<int,ClickHouseError>>=>_insertJsonEachRow(clone(client),clone(database),clone(table),clone(columns),clone(rows));
+async fn _insertJsonEachRow(client:ClickHouseClient,database:string,table:string,columns:string[],rows:Json[]):Result<int,ClickHouseError>{
+    if !_identifier(&database)||!_identifier(&table)||columns.length==0||columns.length>256||rows.length>client._limits.maxRows{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse insert identifiers, columns, or row count are invalid"));}
+    let i=0;while i<columns.length{if !_identifier(&columns[i]){return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse insert column name is invalid"));}let j=0;while j<i{if columns[j]==columns[i]{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"duplicate ClickHouse insert column"));}j+=1;}i+=1;}
+    if rows.length==0{return Ok(0);}
+    let body="";let bodyBytes=0;i=0;while i<rows.length{if !_validateInsertRow(&rows[i],&columns){return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse JSONEachRow object fields must exactly match insert columns"));}
+        const encoded=match stringifyJson(&rows[i]){Ok(value)=>{value},Err(_)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse insert row cannot be encoded as JSON"));}};
+        const encodedBytes=match utf8(&encoded){Ok(value)=>{value.length},Err(_)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse insert row is not valid UTF-8"));}};bodyBytes+=encodedBytes+1;if bodyBytes>client._limits.maxInsertBytes{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse JSONEachRow request exceeds configured input limit"));}body+=encoded+"\n";i+=1;}
+    const sql="INSERT INTO "+_quoteIdentifier(&database)+"."+_quoteIdentifier(&table)+" ("+_joinQuoted(&columns)+") FORMAT JSONEachRow";
+    // Keep the INSERT prefix and format payload in one POST stream. The server
+    // switches from SQL parsing to JSONEachRow input at FORMAT; it must not
+    // treat the request body as an unrelated query parameter payload.
+    let request=_request(client._endpoint,sql+"\n"+body);request.headers.push(new Header{name:"X-ClickHouse-Format",value:"JSONEachRow"});
+    const pending=_send(request,DbOperation.Execute,DbOutcome.Unknown);defer{pending.cancel();}
+    const response=await pending;
+    const fetched=response?;
+    if !fetched.ok(){return Err(_httpError(fetched.status,DbOutcome.Unknown,&fetched.body));}if _responseBytes(&fetched.body)>client._limits.maxResponseBytes{return Err(_dbError(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,null,"ClickHouse insert acknowledgement exceeds configured limit"));}return Ok(rows.length);
+}
+fn _joinQuoted(columns:&string[]):string{let output="";let i=0;while i<columns.length{if i>0{output+=",";}output+=_quoteIdentifier(&columns[i]);i+=1;}return output;}
+
+// Optional bounded RFC1950 HTTP compression. The shared byte HTTP client owns
+// DNS/socket/TLS/parser/cancellation; this adapter owns only ClickHouse framing
+// and zlib conversion. A dispatched failure is never replayed automatically.
+@cfg((os=="macos"||os=="linux")&&(arch=="aarch64"||arch=="x86_64")) {
+import {ByteRequest,ByteResponse,fetchBytesBoundedUntil} from "std/net";
+import {monotonicNanos} from "std/time";
+import {toLowerCase,fromUtf8} from "std/text";
+import {ClickHouseCompressionLimits,compressClickHouseDeflate,decompressClickHouseDeflate} from "std/db/clickhouse/compression";
+export struct ClickHouseCompressionMetrics {requestBytes:int;requestWireBytes:int;responseWireBytes:int;responseBytes:int;responseDeflated:bool;}
+export struct ClickHouseCompressedResult<T> {value:T;metrics:ClickHouseCompressionMetrics;}
+struct _CompressedResponse {response:Response;metrics:ClickHouseCompressionMetrics;}
+fn _compressedDeadline(deadline:u64,outcome:DbOutcome):Result<null,ClickHouseError>{if deadline<=monotonicNanos(){return Err(_dbError(DbErrorKind.DeadlineExceeded,DbOperation.Execute,outcome,null,"ClickHouse absolute deadline expired"));}return Ok(null);}
+fn _compressionUrl(client:&ClickHouseClient,parameters:&ClickHouseParameter[],format:string|null):Result<string,ClickHouseError>{let url=_parameterUrl(client,parameters,format,null)?;if !endsWith(&url,"?"){url+="&";}return Ok(url+"enable_http_compression=1");}
+async fn _sendCompressed(client:ClickHouseClient,url:string,body:u8[],deadline:u64):Result<_CompressedResponse,ClickHouseError>{
+ _compressedDeadline(deadline,DbOutcome.NotSubmitted)?;if body.length>16777216{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse compression input exceeds16 MiB"));}const requestBytes=body.length;const limits=new ClickHouseCompressionLimits{maxInputBytes:16777216,maxOutputBytes:16777216,level:3};const encoded=match compressClickHouseDeflate(&body,&limits){Ok(value)=>{value},Err(error)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,error.message));}};const wireBytes=encoded.length;
+ _compressedDeadline(deadline,DbOutcome.NotSubmitted)?;let request=ByteRequest.make("POST",&url);request.body=encoded;request.headers.push(new Header{name:"Content-Type",value:"text/plain; charset=utf-8"});request.headers.push(new Header{name:"Content-Encoding",value:"deflate"});request.headers.push(new Header{name:"Accept-Encoding",value:"deflate"});let wireLimit=client._limits.maxResponseBytes;if wireLimit>16777216{wireLimit=16777216;}const pending=fetchBytesBoundedUntil(&request,deadline,wireLimit);defer{pending.cancel();}const fetched=match await pending{Ok(value)=>{value},Err(message)=>{let kind=DbErrorKind.Disconnected;if deadline<=monotonicNanos(){kind=DbErrorKind.DeadlineExceeded;}return Err(_dbError(kind,DbOperation.Execute,DbOutcome.Unknown,null,message));}};
+ _compressedDeadline(deadline,DbOutcome.Unknown)?;let encoding="";let count=0;let i=0;while i<fetched.headers.length{if toLowerCase(&fetched.headers[i].name)=="content-encoding"{count+=1;encoding=toLowerCase(trim(&fetched.headers[i].value));}i+=1;}if count>1||(encoding!=""&&encoding!="identity"&&encoding!="deflate"){return Err(_dbError(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,null,"ClickHouse response has duplicate or unsupported Content-Encoding"));}const deflated=encoding=="deflate";let decoded:u8[]=[];if deflated{const responseLimits=new ClickHouseCompressionLimits{maxInputBytes:16777216,maxOutputBytes:client._limits.maxResponseBytes,level:3};decoded=match decompressClickHouseDeflate(&fetched.body,&responseLimits){Ok(value)=>{value},Err(error)=>{return Err(_dbError(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,null,error.message));}};}else{if fetched.body.length>client._limits.maxResponseBytes{return Err(_dbError(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,null,"ClickHouse response exceeds configured byte limit"));}decoded=clone(fetched.body);}const decodedBytes=decoded.length;const text=match fromUtf8(&decoded){Ok(value)=>{value},Err(_)=>{return Err(_dbError(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,null,"ClickHouse decompressed response is not valid UTF8"));}};_compressedDeadline(deadline,DbOutcome.Unknown)?;
+ return Ok(new _CompressedResponse{response:new Response{status:fetched.status,headers:clone(fetched.headers),body:text},metrics:new ClickHouseCompressionMetrics{requestBytes:requestBytes,requestWireBytes:wireBytes,responseWireBytes:fetched.body.length,responseBytes:decodedBytes,responseDeflated:deflated}});
+}
+async fn _compressedFailure<T>(error:ClickHouseError):Result<ClickHouseCompressedResult<T>,ClickHouseError>{return Err(error);}
+fn _compressedAdmission(client:&ClickHouseClient,sql:&string,parameters:&ClickHouseParameter[],deadline:u64):Result<null,ClickHouseError>{_compressedDeadline(deadline,DbOutcome.NotSubmitted)?;if sql.length<1||sql.length>client._limits.maxQueryBytes||parameters.length>client._limits.maxParameters{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse compressed query source exceeds pre-copy count/text bound"));}let units=0;let i=0;while i<parameters.length{if !_parameterName(&parameters[i].name){return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse parameter name exceeds pre-copy identifier bound"));}match &parameters[i].value{ClickHouseScalarValue.Text(value)=>{if value.length>client._limits.maxParameterUrlBytes-units{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse compressed parameter source exceeds pre-copy text bound"));}units+=value.length;},_=>{}}i+=1;}return Ok(null);}
+export fn queryJsonEachRowCompressedUntil(client:&ClickHouseClient,sql:&string,parameters:&ClickHouseParameter[],deadlineNanos:u64):Future<Result<ClickHouseCompressedResult<ClickHouseRows>,ClickHouseError>>{match _compressedAdmission(client,sql,parameters,deadlineNanos){Err(error)=>{return _compressedFailure<ClickHouseRows>(error);},Ok(_)=>{}}return _queryCompressed(clone(client),clone(sql),clone(parameters),deadlineNanos,null);}
+async fn _queryCompressed(client:ClickHouseClient,sql:string,parameters:ClickHouseParameter[],deadline:u64,queryId:string|null):Result<ClickHouseCompressedResult<ClickHouseRows>,ClickHouseError>{_compressedDeadline(deadline,DbOutcome.NotSubmitted)?;_validateQuery(&client,&sql)?;let url=_compressionUrl(&client,&parameters,"JSONEachRow")?;match queryId{value:string=>{if value.length<1||value.length>128{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse explicit query ID must contain1..128 units"));}url+="&query_id="+_urlEncode(&value)?;},null=>{}}const bytes=match utf8(&sql){Ok(value)=>{value},Err(_)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse query is not valid UTF8"));}};const pending=_sendCompressed(clone(client),url,bytes,deadline);defer{pending.cancel();}const fetched=(await pending)?;if !fetched.response.ok(){return Err(_httpError(fetched.response.status,DbOutcome.KnownFailure,&fetched.response.body));}const rows=_parseRows(&fetched.response,&client._limits)?;_compressedDeadline(deadline,DbOutcome.Unknown)?;return Ok(new ClickHouseCompressedResult<ClickHouseRows>{value:rows,metrics:clone(fetched.metrics)});}
+export fn runClickHouseCompressedUntil(client:&ClickHouseClient,sql:&string,deadlineNanos:u64):Future<Result<ClickHouseCompressedResult<ClickHouseCommandResult>,ClickHouseError>>{const parameters:ClickHouseParameter[]=[];match _compressedAdmission(client,sql,&parameters,deadlineNanos){Err(error)=>{return _compressedFailure<ClickHouseCommandResult>(error);},Ok(_)=>{}}return _commandCompressed(clone(client),clone(sql),deadlineNanos);}
+async fn _commandCompressed(client:ClickHouseClient,sql:string,deadline:u64):Result<ClickHouseCompressedResult<ClickHouseCommandResult>,ClickHouseError>{_compressedDeadline(deadline,DbOutcome.NotSubmitted)?;_validateQuery(&client,&sql)?;const parameters:ClickHouseParameter[]=[];const url=_compressionUrl(&client,&parameters,null)?;const bytes=match utf8(&sql){Ok(value)=>{value},Err(_)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse command is not valid UTF8"));}};const pending=_sendCompressed(client,url,bytes,deadline);defer{pending.cancel();}const fetched=(await pending)?;if !fetched.response.ok(){return Err(_httpError(fetched.response.status,DbOutcome.Unknown,&fetched.response.body));}return Ok(new ClickHouseCompressedResult<ClickHouseCommandResult>{value:new ClickHouseCommandResult{status:fetched.response.status,body:clone(fetched.response.body)},metrics:clone(fetched.metrics)});}
+fn _compressedJsonBudget(value:&Json,depth:int,work:&mut int,units:&mut int,bound:int):bool{if depth>64||work>=100000{return false;}work+=1;match &value{Json.String(text)=>{if text.length>bound-units{return false;}units+=text.length;},Json.Number(text)=>{if text.length>128||text.length>bound-units{return false;}units+=text.length;},Json.Array(items)=>{let i=0;while i<items.length{if !_compressedJsonBudget(&items[i],depth+1,work,units,bound){return false;}i+=1;}},Json.Object(fields)=>{let i=0;while i<fields.length{if fields[i].key.length>bound-units{return false;}units+=fields[i].key.length;if !_compressedJsonBudget(&fields[i].value,depth+1,work,units,bound){return false;}i+=1;}},_=>{}}return true;}
+export fn insertJsonEachRowCompressedUntil(client:&ClickHouseClient,database:&string,table:&string,columns:&string[],rows:&Json[],deadlineNanos:u64):Future<Result<ClickHouseCompressedResult<int>,ClickHouseError>>{match _compressedDeadline(deadlineNanos,DbOutcome.NotSubmitted){Err(error)=>{return _compressedFailure<int>(error);},Ok(_)=>{}}if rows.length>client._limits.maxRows||columns.length==0||columns.length>256||!_identifier(database)||!_identifier(table){return _compressedFailure<int>(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse compressed insert source count or identifiers invalid"));}let column=0;while column<columns.length{if !_identifier(&columns[column]){return _compressedFailure<int>(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse insert column exceeds pre-copy identifier bound"));}column+=1;}let work=0;let units=0;let i=0;while i<rows.length{if !_compressedJsonBudget(&rows[i],0,work,units,client._limits.maxInsertBytes){return _compressedFailure<int>(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse compressed insert source exceeds pre-copy JSON work/depth/payload bound"));}i+=1;}return _insertCompressed(clone(client),clone(database),clone(table),clone(columns),clone(rows),deadlineNanos);}
+async fn _insertCompressed(client:ClickHouseClient,database:string,table:string,columns:string[],rows:Json[],deadline:u64):Result<ClickHouseCompressedResult<int>,ClickHouseError>{
+ _compressedDeadline(deadline,DbOutcome.NotSubmitted)?;if !_identifier(&database)||!_identifier(&table)||columns.length==0||columns.length>256||rows.length>client._limits.maxRows{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse compressed insert identifiers or counts invalid"));}let c=0;while c<columns.length{if !_identifier(&columns[c]){return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse insert column identifier invalid"));}let p=0;while p<c{if columns[p]==columns[c]{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"duplicate ClickHouse insert column"));}p+=1;}c+=1;}if rows.length==0{return Ok(new ClickHouseCompressedResult<int>{value:0,metrics:new ClickHouseCompressionMetrics{requestBytes:0,requestWireBytes:0,responseWireBytes:0,responseBytes:0,responseDeflated:false}});}
+ let body="INSERT INTO "+_quoteIdentifier(&database)+"."+_quoteIdentifier(&table)+" ("+_joinQuoted(&columns)+") FORMAT JSONEachRow\n";let bytes=match utf8(&body){Ok(value)=>{value.length},Err(_)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse INSERT prefix invalid"));}};let r=0;while r<rows.length{if !_validateInsertRow(&rows[r],&columns){return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse JSONEachRow fields must match insert columns"));}const encoded=match stringifyJson(&rows[r]){Ok(value)=>{value},Err(_)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse insert row cannot be encoded"));}};const size=match utf8(&encoded){Ok(value)=>{value.length},Err(_)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse insert row invalid UTF8"));}};if size>=client._limits.maxInsertBytes-bytes{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse compressed INSERT source exceeds configured byte limit including prefix"));}bytes+=size+1;body+=encoded+"\n";r+=1;}const payload=match utf8(&body){Ok(value)=>{value},Err(_)=>{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse insert source invalid UTF8"));}};const parameters:ClickHouseParameter[]=[];const url=_compressionUrl(&client,&parameters,null)?;const pending=_sendCompressed(client,url,payload,deadline);defer{pending.cancel();}const fetched=(await pending)?;if !fetched.response.ok(){return Err(_httpError(fetched.response.status,DbOutcome.Unknown,&fetched.response.body));}return Ok(new ClickHouseCompressedResult<int>{value:rows.length,metrics:clone(fetched.metrics)});
+}
+// Explicit query identity is needed for authoritative server cancellation;
+// closing an HTTP socket alone does not promise that ClickHouse stopped work.
+export fn queryJsonEachRowCompressedWithIdUntil(client:&ClickHouseClient,sql:&string,parameters:&ClickHouseParameter[],queryId:&string,deadlineNanos:u64):Future<Result<ClickHouseCompressedResult<ClickHouseRows>,ClickHouseError>>{match _compressedAdmission(client,sql,parameters,deadlineNanos){Err(error)=>{return _compressedFailure<ClickHouseRows>(error);},Ok(_)=>{}}if queryId.length<1||queryId.length>128{return _compressedFailure<ClickHouseRows>(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse query ID exceeds pre-copy bound"));}return _queryCompressed(clone(client),clone(sql),clone(parameters),deadlineNanos,clone(queryId));}
+export fn cancelClickHouseQueryUntil(client:&ClickHouseClient,queryId:&string,deadlineNanos:u64):Future<Result<ClickHouseCompressedResult<ClickHouseRows>,ClickHouseError>>{if queryId.length<1||queryId.length>128{return _compressedFailure<ClickHouseRows>(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse cancellation query ID exceeds pre-copy bound"));}return _cancelCompressed(clone(client),clone(queryId),deadlineNanos);}
+async fn _cancelCompressed(client:ClickHouseClient,queryId:string,deadline:u64):Result<ClickHouseCompressedResult<ClickHouseRows>,ClickHouseError>{if queryId.length<1||queryId.length>128{return Err(_dbError(DbErrorKind.InvalidParameter,DbOperation.Validate,DbOutcome.NotSubmitted,null,"ClickHouse cancellation query ID must contain1..128 units"));}const parameters=[new ClickHouseParameter{name:"teyraQueryId",scalarType:ClickHouseScalarType.String,value:ClickHouseScalarValue.Text(queryId)}];const pending=_queryCompressed(client,"KILL QUERY WHERE query_id={teyraQueryId:String} SYNC",parameters,deadline,null);defer{pending.cancel();}return await pending;}
+
+}

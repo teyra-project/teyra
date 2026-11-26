@@ -17,10 +17,10 @@ try:
     if not select.select([read_fd], [], [], 15)[0]: raise RuntimeError('Xvfb did not start')
     number = os.read(read_fd, 64).decode().strip()
     if not number.isdigit(): raise RuntimeError('invalid Xvfb display')
-    with tempfile.TemporaryDirectory(prefix='veyra-wayland-clipboard-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='teyra-wayland-clipboard-') as temporary:
         root = Path(temporary); runtime = root/'runtime'; runtime.mkdir(mode=0o700)
         env = os.environ.copy()
-        env.update(DISPLAY=':'+number, XDG_RUNTIME_DIR=str(runtime), WAYLAND_DISPLAY='wayland-veyra', WINIT_UNIX_BACKEND='wayland')
+        env.update(DISPLAY=':'+number, XDG_RUNTIME_DIR=str(runtime), WAYLAND_DISPLAY='wayland-teyra', WINIT_UNIX_BACKEND='wayland')
         source = root/'source'; source.write_bytes(b'private-sentinel')
         with source.open('rb') as stream:
             owner = subprocess.Popen(['xclip','-selection','clipboard','-quiet','-i'], env=env, stdin=stream,
@@ -37,18 +37,18 @@ try:
         else: raise RuntimeError('private X11 clipboard not ready')
         log = root/'weston.log'
         with log.open('w') as stream:
-            compositor = subprocess.Popen(['weston','--backend=headless-backend.so','--socket=wayland-veyra',
+            compositor = subprocess.Popen(['weston','--backend=headless-backend.so','--socket=wayland-teyra',
                                            '--idle-time=0','--no-config'], env=env, stdout=stream, stderr=stream)
         deadline = time.monotonic() + 20
-        while not (runtime/'wayland-veyra').exists():
+        while not (runtime/'wayland-teyra').exists():
             if compositor.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError('Weston failed: '+log.read_text(errors='replace'))
             time.sleep(0.05)
         result = subprocess.run([str(program)], env=env, capture_output=True, text=True, timeout=30)
-        if result.returncode or 'VEYRA_WAYLAND_CLIPBOARD_GUARD_OK' not in result.stdout:
+        if result.returncode or 'TEYRA_WAYLAND_CLIPBOARD_GUARD_OK' not in result.stdout:
             raise RuntimeError((result.returncode,result.stdout,result.stderr))
         if clipboard() != b'private-sentinel': raise RuntimeError('Wayland app altered private X11 clipboard')
-        print('VEYRA_WAYLAND_DID_NOT_TOUCH_X11_CLIPBOARD_OK')
+        print('TEYRA_WAYLAND_DID_NOT_TOUCH_X11_CLIPBOARD_OK')
 finally:
     os.close(read_fd)
     for process in (owner, compositor, xserver):

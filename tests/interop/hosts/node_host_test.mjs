@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { open } from "../../../examples/interop/hosts/veyra_host.mjs";
+import { open } from "../../../examples/interop/hosts/teyra_host.mjs";
 
 const library = process.argv[2];
 const reloadLibrary = process.argv[3];
@@ -8,12 +8,12 @@ if (!library || !reloadLibrary) throw new Error("two library paths are required"
 const host = open(library);
 assert.deepEqual(host.abi, { major: 1, minor: 0, features: 7n });
 
-const original = host.put("Veyra");
+const original = host.put("Teyra");
 const alias = host.retain(original);
-assert.equal(host.read(original), "Veyra");
+assert.equal(host.read(original), "Teyra");
 assert.equal(host.release(original), true);
 assert.equal(host.release(original), false);
-assert.equal(host.read(alias), "Veyra");
+assert.equal(host.read(alias), "Teyra");
 assert.equal(host.release(alias), true);
 
 const bytes = host.put(Buffer.from([0, 255, 7]));

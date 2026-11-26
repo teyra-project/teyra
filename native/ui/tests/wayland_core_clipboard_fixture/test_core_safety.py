@@ -16,12 +16,12 @@ def demote():
 def run(cmd,env):
     return subprocess.run(cmd,env=env,preexec_fn=demote,capture_output=True,timeout=15)
 def find(node):
-    if node.get('name')=='Veyra core clipboard probe': return node
+    if node.get('name')=='Teyra core clipboard probe': return node
     for child in node.get('nodes',[])+node.get('floating_nodes',[]):
         value=find(child)
         if value: return value
     return None
-with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
+with tempfile.TemporaryDirectory(prefix='teyra-core-wayland-') as directory:
     root=Path(directory)
     if os.geteuid()==0: os.chown(root,uid,gid)
     root.chmod(0o700)
@@ -46,9 +46,9 @@ with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
             time.sleep(.05)
         else:raise RuntimeError('no compositor socket')
         out,err=root/'stdout',root/'stderr'
-        launcher=env.get('VEYRA_SECURITY_LAUNCHER')
+        launcher=env.get('TEYRA_SECURITY_LAUNCHER')
         if launcher:
-            env['VEYRA_ASSERT_SANDBOX']='1'
+            env['TEYRA_ASSERT_SANDBOX']='1'
         command=[launcher,binary] if launcher else [binary]
         with out.open('w') as stdout,err.open('w') as stderr:
             child=subprocess.Popen(command,env=env,preexec_fn=demote,stdout=stdout,stderr=stderr)
@@ -74,12 +74,12 @@ with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
             raise RuntimeError(('timeout',marker,data,err.read_text(errors='replace')))
         key('c','CORE_COPY Ok(true)\n')
         copied=run(['wl-paste','--no-newline','--type','text/plain;charset=utf-8'],env)
-        assert copied.returncode==0 and copied.stdout=='Veyra core 😀'.encode(),copied.stderr
+        assert copied.returncode==0 and copied.stdout=='Teyra core 😀'.encode(),copied.stderr
         key('i','CORE_INVALID false\n')
         key('o','CORE_OVERSIZE_WRITE false\n')
         copied=run(['wl-paste','--no-newline','--type','text/plain;charset=utf-8'],env)
-        assert copied.returncode==0 and copied.stdout=='Veyra core 😀'.encode(),copied.stderr
-        print('VEYRA_CORE_INVALID_WRITE_PRESERVES_OWNER_OK',flush=True)
+        assert copied.returncode==0 and copied.stdout=='Teyra core 😀'.encode(),copied.stderr
+        print('TEYRA_CORE_INVALID_WRITE_PRESERVES_OWNER_OK',flush=True)
         key('g','CORE_LARGE_COPY true\n')
         large=('🙂漢a\n'*70000).encode()
         reader=subprocess.Popen(['wl-paste','--no-newline','--type','text/plain;charset=utf-8'],env=env,
@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
         copied=run(['wl-paste','--no-newline','--type','text/plain;charset=utf-8'],env)
         assert copied.returncode==0 and copied.stdout==large,(len(copied.stdout),copied.stderr)
         key('l','CORE_LARGE_READ true\n')
-        print('VEYRA_CORE_LARGE_SELF_AND_CLOSED_PIPE_OK',len(large),flush=True)
+        print('TEYRA_CORE_LARGE_SELF_AND_CLOSED_PIPE_OK',len(large),flush=True)
         source=root/'external'; source.write_bytes(b'\xff\xfe')
         if os.geteuid()==0:os.chown(source,uid,gid)
         def owner_for_file(expected):
@@ -110,15 +110,15 @@ with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
         try:
             key('b','CORE_EMPTY true\n',1)
         finally:owner.terminate();owner.wait(timeout=5)
-        print('VEYRA_CORE_INVALID_UTF8_REJECTED_OK',flush=True)
+        print('TEYRA_CORE_INVALID_UTF8_REJECTED_OK',flush=True)
         oversized=b'A'*(8*1024*1024*3+1)
         source.write_bytes(oversized)
         owner=owner_for_file(oversized)
         try:
             key('b','CORE_EMPTY true\n',2)
         finally:owner.terminate();owner.wait(timeout=5)
-        print('VEYRA_CORE_OVERSIZE_READ_REJECTED_OK',flush=True)
-        staller_path=env.get('VEYRA_STALL_FIXTURE')
+        print('TEYRA_CORE_OVERSIZE_READ_REJECTED_OK',flush=True)
+        staller_path=env.get('TEYRA_STALL_FIXTURE')
         if staller_path:
             staller=subprocess.Popen([staller_path,'stall_owner','stalled'],env=env,preexec_fn=demote,
                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE)
@@ -129,15 +129,15 @@ with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
                 key('b','CORE_EMPTY true\n',3,hold_ms=4000)
                 elapsed=time.monotonic()-started
                 assert 3 <= elapsed < 7,elapsed
-                print('VEYRA_CORE_STALLED_OWNER_TIMEOUT_OK',flush=True)
+                print('TEYRA_CORE_STALLED_OWNER_TIMEOUT_OK',flush=True)
             finally:staller.terminate();staller.wait(timeout=5)
             key('c','CORE_COPY Ok(true)\n',2)
-            key('v','CORE_PASTE Ok(Some("Veyra core 😀"))\n',1)
-            print('VEYRA_CORE_POST_TIMEOUT_RECOVERY_OK',flush=True)
-        result=run(['swaymsg','-r','[title="^Veyra core clipboard probe$"] kill'],env)
+            key('v','CORE_PASTE Ok(Some("Teyra core 😀"))\n',1)
+            print('TEYRA_CORE_POST_TIMEOUT_RECOVERY_OK',flush=True)
+        result=run(['swaymsg','-r','[title="^Teyra core clipboard probe$"] kill'],env)
         assert result.returncode==0,result.stderr
         assert child.wait(timeout=15)==0,err.read_text(errors='replace')
-        print('VEYRA_CORE_SANDBOX_SAFETY_OK',flush=True)
+        print('TEYRA_CORE_SANDBOX_SAFETY_OK',flush=True)
     finally:
         if child is not None and child.poll() is None:child.kill();child.wait(timeout=5)
         compositor.terminate()

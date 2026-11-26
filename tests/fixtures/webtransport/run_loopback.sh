@@ -1,9 +1,9 @@
 #!/bin/sh
-# Start the aioquic WebTransport echo peer and run the live Veyra client tests.
+# Start the aioquic WebTransport echo peer and run the live Teyra client tests.
 #
 # Usage:
 #   tests/fixtures/webtransport/run_loopback.sh
-#   VEYRA=build/veyra-dev PYTHON=.venv/bin/python tests/fixtures/webtransport/run_loopback.sh
+#   TEYRA=build/teyra-dev PYTHON=.venv/bin/python tests/fixtures/webtransport/run_loopback.sh
 #
 # The peer uses a fresh self-signed ECDSA certificate for localhost and
 # 127.0.0.1. The client trusts it only through its SHA-256 DER pin, the same
@@ -14,7 +14,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 cd "$root"
 
-veyra=${VEYRA:-"$root/build/veyra-dev"}
+teyra=${TEYRA:-"$root/build/teyra-dev"}
 python=${PYTHON:-"$root/.venv/bin/python"}
 work="$root/build/webtransport-live"
 cert="$work/cert.pem"
@@ -22,9 +22,9 @@ key="$work/key.pem"
 server_out="$work/server.out"
 server_err="$work/server.err"
 
-if [ ! -x "$veyra" ]; then
-    echo "run_loopback: missing compiler: $veyra" >&2
-    echo "run_loopback: VEYRA=/path/to/veyra $0" >&2
+if [ ! -x "$teyra" ]; then
+    echo "run_loopback: missing compiler: $teyra" >&2
+    echo "run_loopback: TEYRA=/path/to/teyra $0" >&2
     exit 2
 fi
 if [ ! -x "$python" ]; then
@@ -77,5 +77,5 @@ done
 
 echo "run_loopback: aioquic on 127.0.0.1:$port sha256=$pin"
 
-VEYRA_WEBTRANSPORT_PORT="$port" VEYRA_WEBTRANSPORT_HASH="$pin" \
-    "$veyra" test tests/webtransport_unit_test.ve tests/webtransport_loopback_test.ve --jobs 1
+TEYRA_WEBTRANSPORT_PORT="$port" TEYRA_WEBTRANSPORT_HASH="$pin" \
+    "$teyra" test tests/webtransport_unit_test.te tests/webtransport_loopback_test.te --jobs 1

@@ -20,8 +20,8 @@ while [ "$#" -gt 0 ]; do
         *) out=$1; shift ;;
     esac
 done
-out=${out:-"$root/build/veyra-dev"}
-compiler=${VEYRA:-"$root/bin/veyra"}
+out=${out:-"$root/build/teyra-dev"}
+compiler=${TEYRA:-"$root/bin/teyra"}
 receipt="$out.source-digest"
 
 source_digest() {
@@ -32,8 +32,8 @@ import sys
 
 root = sys.argv[1]
 skip = {
-    os.path.join("compiler", "standard_sources.ve"),
-    os.path.join("compiler", "standard_catalog_data.ve"),
+    os.path.join("compiler", "standard_sources.te"),
+    os.path.join("compiler", "standard_catalog_data.te"),
 }
 files = []
 for base in ("compiler", "extensions/jsx"):
@@ -43,7 +43,7 @@ for base in ("compiler", "extensions/jsx"):
             subdirectories[:] = []
             continue
         for name in names:
-            if not name.endswith(".ve"):
+            if not name.endswith(".te"):
                 continue
             path = os.path.join(directory, name)
             relative = os.path.relpath(path, root)
@@ -75,13 +75,13 @@ refresh_bundle() {
     generator="$root/tools/dist/generate_std_bundle"
     stale=0
     [ -x "$generator" ] || stale=1
-    for source in "$root/tools/generate_std_bundle.ve" "$root/tools/generate_sources.ve" "$root/tools/generate_catalog.ve"; do
+    for source in "$root/tools/generate_std_bundle.te" "$root/tools/generate_sources.te" "$root/tools/generate_catalog.te"; do
         [ -f "$source" ] || continue
         [ "$source" -nt "$generator" ] && stale=1
     done
     if [ "$stale" -eq 1 ]; then
         mkdir -p "$root/tools/dist"
-        if ! "$out" build "$root/tools/generate_std_bundle.ve" -o "$generator" >/dev/null 2>&1; then
+        if ! "$out" build "$root/tools/generate_std_bundle.te" -o "$generator" >/dev/null 2>&1; then
             echo "compiler-dev: warning: could not build the standard bundle generator" >&2
             return 0
         fi
@@ -97,9 +97,9 @@ if [ "$print_digest" -eq 1 ]; then
     exit 0
 fi
 if [ "$force" -eq 0 ] && [ -x "$out" ] && [ -f "$receipt" ] && [ "$(cat "$receipt")" = "$current" ]; then
-    manifest="$root/std/.veyra-standard-bundle.json"
-    if [ ! -f "$manifest" ] || [ -n "$(find "$root/std" -name '*.ve' -newer "$manifest" -print -quit 2>/dev/null)" ] || [ "$root/tools/standard_exports.json" -nt "$manifest" ]; then
-        echo "compiler-dev: standard bundle manifest is stale; run tools/generate_std_bundle.ve" >&2
+    manifest="$root/std/.teyra-standard-bundle.json"
+    if [ ! -f "$manifest" ] || [ -n "$(find "$root/std" -name '*.te' -newer "$manifest" -print -quit 2>/dev/null)" ] || [ "$root/tools/standard_exports.json" -nt "$manifest" ]; then
+        echo "compiler-dev: standard bundle manifest is stale; run tools/generate_std_bundle.te" >&2
     fi
     echo "compiler-dev: compiler sources unchanged; reused $out"
     exit 0
@@ -108,7 +108,7 @@ fi
 # Serialize heavyweight compiler builds across parallel agents and worktrees:
 # at most three clang/LLVM images at a time. Coding and tests still run
 # concurrently.
-slots="${VEYRA_COMPILER_BUILD_SLOTS:-$HOME/.cache/veyra/compiler-dev-slots}"
+slots="${TEYRA_COMPILER_BUILD_SLOTS:-$HOME/.cache/teyra/compiler-dev-slots}"
 mkdir -p "$slots"
 slot=""
 while [ -z "$slot" ]; do
@@ -121,7 +121,7 @@ while [ -z "$slot" ]; do
     if [ -z "$slot" ]; then sleep 5; fi
 done
 trap 'rmdir "$slot" 2>/dev/null' EXIT INT TERM
-"$compiler" build "$root/compiler/main.ve" --dev -o "$out"
+"$compiler" build "$root/compiler/main.te" --dev -o "$out"
 printf '%s\n' "$current" > "$receipt"
 refresh_bundle
 echo "compiler-dev: built $out"

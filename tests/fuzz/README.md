@@ -1,18 +1,18 @@
 # Compiler fuzz corpus
 
 This directory holds the bounded input corpus and the notes for
-`tools/compiler_fuzz.ve`. The harness treats the selected compiler's `check` as a black box:
+`tools/compiler_fuzz.te`. The harness treats the selected compiler's `check` as a black box:
 it spawns the compiler for each unmutated seed and each mutation, with a
 per-case timeout, and classifies the result.
 
 ## Corpus
 
-`corpus/manifest.json` lists every seed with an id, a relative `.ve` path and an
+`corpus/manifest.json` lists every seed with an id, a relative `.te` path and an
 oracle (`accept` or `reject`). All files are small, self-contained programs with
 no imports so a campaign does not depend on the standard library build cache.
 
-- `valid_*.ve` must be accepted by `check` (`exit 0`).
-- `invalid_*.ve` must be rejected with an `error:` diagnostic (`exit 1`).
+- `valid_*.te` must be accepted by `check` (`exit 0`).
+- `invalid_*.te` must be rejected with an `error:` diagnostic (`exit 1`).
 
 The manifest path is relative to this directory. Paths may not contain `/` or
 `\`; ids must be unique. Add a seed only when its oracle has been checked
@@ -28,7 +28,7 @@ the same case order and the same operation log. Each iteration:
 2. Applies 1 to 3 mutations. Each mutation is bounded to a small byte span and
    the case is capped at 4096 bytes.
 3. Writes the resulting bytes to a fresh directory and runs
-   `bin/veyra check case.ve` there with `--timeout-ms`.
+   `bin/teyra check case.te` there with `--timeout-ms`.
 
 Mutation families, selected by a fixed integer roll from the same generator:
 
@@ -77,12 +77,12 @@ acceptance but is not a failure, because the mutation oracle is unknown.
 ## Running
 
 ```sh
-./bin/veyra run tools/compiler_fuzz.ve -- --iterations 100 --seed 1
-./bin/veyra run tools/compiler_fuzz.ve -- --iterations 100 --seed 1 --json
-./bin/veyra run tools/compiler_fuzz.ve -- --iterations 200 --seed 7 \
+./bin/teyra run tools/compiler_fuzz.te -- --iterations 100 --seed 1
+./bin/teyra run tools/compiler_fuzz.te -- --iterations 100 --seed 1 --json
+./bin/teyra run tools/compiler_fuzz.te -- --iterations 200 --seed 7 \
   --timeout-ms 15000 --keep-failures
-./bin/veyra run tools/compiler_fuzz.ve -- --iterations 100 --seed 1 \
-  --timeout-ms 30000 --compiler "$PWD/build/veyra-current"
+./bin/teyra run tools/compiler_fuzz.te -- --iterations 100 --seed 1 \
+  --timeout-ms 30000 --compiler "$PWD/build/teyra-current"
 ```
 
 A compiler built from source is considerably slower than the pinned seed.
@@ -94,21 +94,21 @@ Options:
 - `--iterations N` (default 100, must be positive)
 - `--seed N` (default 1, decimal u64)
 - `--timeout-ms N` (default 10000)
-- `--root PATH` (default `.`; compiler defaults to `PATH/bin/veyra`, corpus is
+- `--root PATH` (default `.`; compiler defaults to `PATH/bin/teyra`, corpus is
   `PATH/tests/fuzz/corpus`)
 - `--compiler PATH` (optional; use a compiler built from current source instead
-  of `PATH/bin/veyra`)
+  of `PATH/bin/teyra`)
 - `--json` (one deterministic JSON object on stdout)
 - `--keep-failures` (keep only failure artifacts under the work directory;
   the directory is printed when a failure is kept)
 - `--work PATH` (optional and must be new or empty; otherwise a directory
-  under the system temporary directory named `veyra-compiler-fuzz-<seed>` is
+  under the system temporary directory named `teyra-compiler-fuzz-<seed>` is
   used)
 - `--help`
 
 Failure artifacts are never committed. By default the work directory is
 removed after the campaign. With `--keep-failures`, only
-`failures/*.ve`, `failures/*.stderr.txt` and `failures/*.json` are retained;
+`failures/*.te`, `failures/*.stderr.txt` and `failures/*.json` are retained;
 the directory is printed at the end.
 
 A hang is timing-dependent. The rest of the output and the case/operation log

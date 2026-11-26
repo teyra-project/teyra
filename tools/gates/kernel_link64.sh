@@ -1,16 +1,16 @@
 #!/bin/sh
 # KERNEL-02 link gate. Builds a loader32 + kernel64 payload pair from the
 # checked runtime sources and asserts ELF32/ELF64 entry, section, PHDR and
-# embedded-payload invariants. With VEYRA_BIN set it also builds the
+# embedded-payload invariants. With TEYRA_BIN set it also builds the
 # x86_64-boot fixture and checks the compiler-produced loader.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-out=${VEYRA_KERNEL_LINK64_OUT:-"$root/.build/kernel-link64"}
+out=${TEYRA_KERNEL_LINK64_OUT:-"$root/.build/kernel-link64"}
 mkdir -p "$out"
 receipt="$out/receipt.txt"
 : > "$receipt"
-mode=${VEYRA_KERNEL_LINK:-optional}
+mode=${TEYRA_KERNEL_LINK:-optional}
 
 fail_or_skip() {
     message=$1
@@ -22,33 +22,33 @@ fail_or_skip() {
     exit 2
 }
 
-clang=${VEYRA_CLANG:-clang}
+clang=${TEYRA_CLANG:-clang}
 [ -x "$clang" ] || clang=$(command -v "$clang" 2>/dev/null || true)
 [ -n "$clang" ] || fail_or_skip "clang is not available"
-linker=${VEYRA_FREESTANDING_LINKER:-}
+linker=${TEYRA_FREESTANDING_LINKER:-}
 [ -z "$linker" ] && linker=$(command -v ld.lld 2>/dev/null || true)
 [ -n "$linker" ] || fail_or_skip "ld.lld is not available"
 _real=$(realpath "$linker" 2>/dev/null || true)
 [ -n "$_real" ] && linker=$_real
-objcopy=${VEYRA_OBJCOPY:-}
+objcopy=${TEYRA_OBJCOPY:-}
 [ -z "$objcopy" ] && objcopy=$(command -v llvm-objcopy 2>/dev/null || true)
 if [ -z "$objcopy" ] && [ -x /opt/homebrew/opt/llvm/bin/llvm-objcopy ]; then objcopy=/opt/homebrew/opt/llvm/bin/llvm-objcopy; fi
 [ -n "$objcopy" ] || fail_or_skip "llvm-objcopy is not available"
-readelf=${VEYRA_READELF:-}
+readelf=${TEYRA_READELF:-}
 [ -z "$readelf" ] && readelf=$(command -v llvm-readelf 2>/dev/null || true)
 if [ -z "$readelf" ] && [ -x /opt/homebrew/opt/llvm/bin/llvm-readelf ]; then readelf=/opt/homebrew/opt/llvm/bin/llvm-readelf; fi
 [ -n "$readelf" ] || fail_or_skip "llvm-readelf is not available"
 
 flavor=""
 case "$linker" in */lld|lld) flavor="-flavor gnu";; esac
-printf 'compiler: %s\n' "${VEYRA_BIN:-manual-link-only}" >> "$receipt"
+printf 'compiler: %s\n' "${TEYRA_BIN:-manual-link-only}" >> "$receipt"
 printf 'clang: %s\n' "$("$clang" --version | head -1)" >> "$receipt"
 printf 'linker: %s\n' "$linker" >> "$receipt"
 
 x64flags="--target=x86_64-unknown-none -std=c11 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -mno-red-zone -mno-sse -mno-mmx -mno-80387 -mcmodel=small -O2 -g"
 i686flags="--target=i686-unknown-none -std=c11 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-asynchronous-unwind-tables -mno-sse -mno-sse2 -mno-mmx -O2 -g"
 
-"$clang" $x64flags -DVEYRA_FREESTANDING_PROFILE=1 -DVEYRA_FREESTANDING64_ARENA_BYTES=0 -c "$root/runtime/native/runtime_freestanding64.c" -o "$out/runtime64.o"
+"$clang" $x64flags -DTEYRA_FREESTANDING_PROFILE=1 -DTEYRA_FREESTANDING64_ARENA_BYTES=0 -c "$root/runtime/native/runtime_freestanding64.c" -o "$out/runtime64.o"
 "$clang" $x64flags -c "$root/runtime/native/kernel_platform64.c" -o "$out/platform64.o"
 "$clang" $x64flags -c "$root/runtime/native/startup_kernel64.c" -o "$out/startup64.o"
 "$clang" --target=x86_64-unknown-none -c -O2 "$root/runtime/native/kernel64_entry.S" -o "$out/kernel64_entry.o"
@@ -99,15 +99,15 @@ if ! cmp -s "$out/kernel64.bin" "$out/embedded.bin"; then
 fi
 printf 'embedded payload: byte-identical (%s)\n' "$(shasum -a 256 "$out/kernel64.bin" | cut -d' ' -f1)" >> "$receipt"
 
-veyra=${VEYRA_BIN:-}
-if [ -n "$veyra" ]; then
-    [ -x "$veyra" ] || fail_or_skip "VEYRA_BIN is not executable"
+teyra=${TEYRA_BIN:-}
+if [ -n "$teyra" ]; then
+    [ -x "$teyra" ] || fail_or_skip "TEYRA_BIN is not executable"
     work="$out/work"
     rm -rf "$work"
     mkdir -p "$work"
     cp -R "$root/tests/kernel/positive/x86_64-boot" "$work/x86_64-boot"
-    if ! VEYRA_FREESTANDING_LINKER="$linker" VEYRA_CLANG="$clang" VEYRA_OBJCOPY="$objcopy" \
-        "$veyra" build "$work/x86_64-boot/main.ve" -o "$out/compiler-loader32.elf" > "$out/compiler-build.log" 2>&1; then
+    if ! TEYRA_FREESTANDING_LINKER="$linker" TEYRA_CLANG="$clang" TEYRA_OBJCOPY="$objcopy" \
+        "$teyra" build "$work/x86_64-boot/main.te" -o "$out/compiler-loader32.elf" > "$out/compiler-build.log" 2>&1; then
         cat "$out/compiler-build.log" >&2
         printf 'FAIL: compiler x86_64 kernel build failed\n' >> "$receipt" >&2
         exit 1

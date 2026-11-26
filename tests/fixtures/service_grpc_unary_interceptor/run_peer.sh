@@ -2,14 +2,14 @@
 set -euo pipefail
 umask 077
 unset HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy
-server=${1:?Veyra unary interceptor fixture}
+server=${1:?Teyra unary interceptor fixture}
 grpcurl=${2:?pinned grpcurl}
 schema=${3:?existing metadata schema}
 pki=${4:?synthetic client and server certificates}
 out=${5:?new run directory}
 for value in "$server" "$grpcurl" "$schema" "$pki" "$out"; do [[ "$value" == /* ]] || exit 64; done
 mkdir "$out"
-export VEYRA_TEST_PEER="$server"
+export TEYRA_TEST_PEER="$server"
 pid=
 cleanup(){
     if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi

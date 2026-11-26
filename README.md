@@ -1,20 +1,20 @@
-# Veyra
+# Teyra
 
 [Типизированные native API](docs/native-sdk.md): системные SDK через `native/<os>/<package>`, обычные импорты, проверка target и навигация LSP.
 
-[Нативный JSX](docs/jsx.md): `<Component />` прямо в `.ve`, обычный `veyra`, без `jsx!`, macro-файла и отдельного драйвера.
+[Нативный JSX](docs/jsx.md): `<Component />` прямо в `.te`, обычный `teyra`, без `jsx!`, macro-файла и отдельного драйвера.
 
-[LSP и VS Code](docs/lsp.md): нативный сервер на Veyra, диагностика несохранённых файлов, hover/completion/definitions, JSX и выбор целевой ОС.
+[LSP и VS Code](docs/lsp.md): нативный сервер на Teyra, диагностика несохранённых файлов, hover/completion/definitions, JSX и выбор целевой ОС.
 
-[Создание проекта](docs/create-project.md): `veyra create project-name` — интерактивный выбор CLI, библиотеки или UI; для UI выбираются целевые ОС и создаются платформенные файлы.
+[Создание проекта](docs/create-project.md): `teyra create project-name` — интерактивный выбор CLI, библиотеки или UI; для UI выбираются целевые ОС и создаются платформенные файлы.
 
-[Платформенные файлы](docs/platform-modules.md): `.windows.ve`/`.linux.ve`/`.macos.ve`/`.ios.ve`/`.android.ve`, общий fallback, compiler index и проверка пяти ОС. [Ошибки](docs/errors-result.md): Result/return Err/?, без дублирующего throw; trySort/tryToSorted для callbacks с ошибкой.
+[Платформенные файлы](docs/platform-modules.md): `.windows.te`/`.linux.te`/`.macos.te`/`.ios.te`/`.android.te`, общий fallback, compiler index и проверка пяти ОС. [Ошибки](docs/errors-result.md): Result/return Err/?, без дублирующего throw; trySort/tryToSorted для callbacks с ошибкой.
 
 Текущие незакрытые задачи и критерии готовности: [единый backlog](docs/unfinished-work.md).
 
-Добавлены [глобальные переменные и прикладные API](docs/app-libraries.md): router, stack/bottom/top tabs, queries/mutations, forms/wizard, MMKV storage и UI bindings. [Пример](examples/app-libraries.ve). В руководстве отдельно отмечены текущие ограничения мобильного host и Android-биометрии.
+Добавлены [глобальные переменные и прикладные API](docs/app-libraries.md): router, stack/bottom/top tabs, queries/mutations, forms/wizard, MMKV storage и UI bindings. [Пример](examples/app-libraries.te). В руководстве отдельно отмечены текущие ограничения мобильного host и Android-биометрии.
 
-**Самокомпиляция ядра:** основной бинарник для macOS ARM64 — `bin/veyra`. Rust bootstrap и Cargo удалены из рабочего дерева; проверяются два последовательных поколения самохоста. Перенос тестов и C runtime продолжается; полная совместимость ещё не подтверждена. [Подробнее](docs/self-hosting.md).
+**Самокомпиляция ядра:** основной бинарник для macOS ARM64 — `bin/teyra`. Rust bootstrap и Cargo удалены из рабочего дерева; проверяются два последовательных поколения самохоста. Перенос тестов и C runtime продолжается; полная совместимость ещё не подтверждена. [Подробнее](docs/self-hosting.md).
 
 Экспериментальный Linux UI поддерживает текстовый буфер X11 и Wayland: через data-control или стандартный протокол для окна с фокусом. Обмен с отдельными клиентами и JSX-поле проверены на приватных виртуальных дисплеях. Доступны компилятор и UI-библиотека для ARM64 и x86-64. Реальные рабочие столы и несколько Wayland seat ещё не проверены. [Условия](docs/ui.md).
 
@@ -30,9 +30,9 @@
 
 В 0.100 `std/process.run` работает на Android API ниже 28 через `fork` и `execve`, не требуя отсутствующего там `posix_spawnp`. Реализация запуска процессов подключается только при её использовании. [Подробнее](docs/standard-library.md#stdprocess).
 
-В 0.98 `@cfg` выбирает объявления и импорты для целевой ОС и архитектуры до связывания модулей. [Синтаксис и ограничения](docs/target-cfg.md), [пример](examples/target-cfg.ve).
+В 0.98 `@cfg` выбирает объявления и импорты для целевой ОС и архитектуры до связывания модулей. [Синтаксис и ограничения](docs/target-cfg.md), [пример](examples/target-cfg.te).
 
-В 0.97 `std/regex` поддерживает [шаблоны замены с захватывающими группами](docs/regex.md); буквальная замена остаётся отдельным вариантом. [Пример](examples/regex-template.ve).
+В 0.97 `std/regex` поддерживает [шаблоны замены с захватывающими группами](docs/regex.md); буквальная замена остаётся отдельным вариантом. [Пример](examples/regex-template.te).
 
 Экспериментальный Linux UI использует программный рендерер Skia с X11/Wayland; текстовый буфер работает на X11 и некоторых композиторах Wayland. Полные IME/accessibility, поддержка остальных композиторов Wayland и сравнение производительности с Flutter ещё впереди. [Подробности](docs/ui.md).
 
@@ -40,7 +40,7 @@
 
 В0.92 `dev` [переиспользует разбор неизменённых модулей](docs/incremental.md) в ограниченном кэше памяти.
 
-В0.91 добавлен ограниченный [движок регулярных выражений](docs/regex.md) на Veyra с UTF-16 индексами и проверяемым размером программы.
+В0.91 добавлен ограниченный [движок регулярных выражений](docs/regex.md) на Teyra с UTF-16 индексами и проверяемым размером программы.
 
 В0.90 начальное поле `TextInput` поддерживает выделение всего текста и системный буфер обмена на macOS; вырезание и вставка участвуют в истории изменений. [Правила и текущие ограничения](docs/ui.md#начальное-jsx-поле-ввода).
 
@@ -74,7 +74,7 @@
 
 В0.74 нажатие в реактивном UI копирует только выбранный обработчик, не копируя всё дерево представления; обработчик запускается после завершения чтения дерева.
 
-В0.73 добавлена [команда `veyra debug`](docs/debugging.md) для запуска LLDB/GDB с исходными символами. Живая проверка GDB прошла на Linux; проверка LLDB на macOS пока ограничена.
+В0.73 добавлена [команда `teyra debug`](docs/debugging.md) для запуска LLDB/GDB с исходными символами. Живая проверка GDB прошла на Linux; проверка LLDB на macOS пока ограничена.
 
 В0.72 добавлены [переносимые операции с путями](docs/path.md), включая Windows drive-relative и UNC и лексическую нормализацию без доступа к файловой системе.
 
@@ -84,7 +84,7 @@
 
 В0.69 диагностика отсутствующих приватных полей конструктора одинаково сообщает об ограничении доступа на поддерживаемых платформах. Нативная UI-библиотека macOS больше не зависит от пути её сборки.
 
-В0.68 `match` разбирает варианты полного enum непосредственно внутри union, включая `null` и разные generic-специализации. Исправлена проверка discriminated unions при совпадающих именах вариантов разных enum. [Контракт](docs/enums.md), [пример](examples/enum-unions.ve).
+В0.68 `match` разбирает варианты полного enum непосредственно внутри union, включая `null` и разные generic-специализации. Исправлена проверка discriminated unions при совпадающих именах вариантов разных enum. [Контракт](docs/enums.md), [пример](examples/enum-unions.te).
 
 В0.67 `std/fs` дополнен типом файловой записи, проверкой существования и операциями над отдельными каталогами и файлами. Список каталога возвращает независимый снимок; ошибки и ограничения описаны в [контракте](docs/standard-library.md#stdfs).
 
@@ -94,37 +94,37 @@
 
 В0.64 UI-сервис рядом с компилятором автоматически упаковывается рядом с приложением, когда окно действительно используется. Повторные сборки переиспользуют файл, а существующие чужие библиотеки не перезаписываются. [Подробнее](docs/ui.md).
 
-В0.63 добавлены нативные кнопки с JSX `onClick`, реактивным состоянием, клавиатурным фокусом и действием AppKit. Проверена полная цепочка от системного события до обработчика на Veyra. [Экспериментальный UI](docs/ui.md), [пример](examples/ui.ve).
+В0.63 добавлены нативные кнопки с JSX `onClick`, реактивным состоянием, клавиатурным фокусом и действием AppKit. Проверена полная цепочка от системного события до обработчика на Teyra. [Экспериментальный UI](docs/ui.md), [пример](examples/ui.te).
 
-В0.62 появился [экспериментальный нативный UI на macOS](docs/ui.md): окно, Skia/Metal, текст, JSX layout и начальная доступность статического текста. [Пример](examples/ui.ve). Остальная UI-архитектура и другие платформы продолжают разрабатываться.
-
-
-В0.61 добавлены [нативные перегрузки функций и методов](docs/overloads.md): generic bounds, callbacks, интерфейсы и обычная проверка владения. `effect` и `Effect.use` принимают синхронные и асинхронные обработчики под единым именем. [Пример](examples/overloads.ve).
+В0.62 появился [экспериментальный нативный UI на macOS](docs/ui.md): окно, Skia/Metal, текст, JSX layout и начальная доступность статического текста. [Пример](examples/ui.te). Остальная UI-архитектура и другие платформы продолжают разрабатываться.
 
 
-В0.60 добавлен [проверяемый JSX adapter](docs/jsx.md): raw Unicode text, properties/children, generic и function components, source diagnostics и раскрытие в обычные native calls/records. [Пример](examples/jsx.ve). Полноценный UI/MVVM продолжает реализовываться.
+В0.61 добавлены [нативные перегрузки функций и методов](docs/overloads.md): generic bounds, callbacks, интерфейсы и обычная проверка владения. `effect` и `Effect.use` принимают синхронные и асинхронные обработчики под единым именем. [Пример](examples/overloads.te).
 
-Veyra — экспериментальный нативный язык с расширением `.ve`, синтаксисом в духе JS/TypeScript и проверкой передачи владения. Основной `bin/veyra` написан на Veyra: он проверяет программу, генерирует LLVM IR и использует Clang для получения машинного кода. Самосборка подтверждена точным совпадением LLVM двух поколений. Первоначальный Rust-компилятор сохранён для проверки паритета; часть среды выполнения ещё написана на C. Программе не нужна виртуальная машина Veyra.
+
+В0.60 добавлен [проверяемый JSX adapter](docs/jsx.md): raw Unicode text, properties/children, generic и function components, source diagnostics и раскрытие в обычные native calls/records. [Пример](examples/jsx.te). Полноценный UI/MVVM продолжает реализовываться.
+
+Teyra — экспериментальный нативный язык с расширением `.te`, синтаксисом в духе JS/TypeScript и проверкой передачи владения. Основной `bin/teyra` написан на Teyra: он проверяет программу, генерирует LLVM IR и использует Clang для получения машинного кода. Самосборка подтверждена точным совпадением LLVM двух поколений. Первоначальный Rust-компилятор сохранён для проверки паритета; часть среды выполнения ещё написана на C. Программе не нужна виртуальная машина Teyra.
 
 В репозитории уже есть работающий ограниченный прототип. Полная архитектура языка описана в [docs/architecture.md](docs/architecture.md), а реализованное подмножество и его ограничения — в [docs/prototype.md](docs/prototype.md). Архитектурный план не является перечнем готовых возможностей.
 
-В0.59 добавлены [token grammars и compile-time rest/spread](docs/token-macros.md): импортируемые declarative rules создают обычные checked expressions/items, сохраняют caller context и не требуют runtime unpacking. [Пример](examples/token-macros.ve). JSX и native UI продолжают разрабатываться.
+В0.59 добавлены [token grammars и compile-time rest/spread](docs/token-macros.md): импортируемые declarative rules создают обычные checked expressions/items, сохраняют caller context и не требуют runtime unpacking. [Пример](examples/token-macros.te). JSX и native UI продолжают разрабатываться.
 
-В0.58 добавлены [item templates и identifier fragments](docs/macro-items.md): генерация проверяемых деклараций до связывания модулей, обычные exports/imports, hygienic helpers, generic/default/enum/ref/async и native C API. [Пример](examples/macro-items.ve). Token grammars, JSX и native UI остаются в работе.
+В0.58 добавлены [item templates и identifier fragments](docs/macro-items.md): генерация проверяемых деклараций до связывания модулей, обычные exports/imports, hygienic helpers, generic/default/enum/ref/async и native C API. [Пример](examples/macro-items.te). Token grammars, JSX и native UI остаются в работе.
 
-В0.57 добавлены [нативные разнотипные tuple](docs/tuples.md): `[T,U]`, `(a,b)`, generic/default/partial types, ссылки в полях, const-индексы и get/set на Veyra. Оболочка не выделяет heap; сохраняются обычные clone/drop, async-frame и privacy. [Пример](examples/tuples.ve).
+В0.57 добавлены [нативные разнотипные tuple](docs/tuples.md): `[T,U]`, `(a,b)`, generic/default/partial types, ссылки в полях, const-индексы и get/set на Teyra. Оболочка не выделяет heap; сохраняются обычные clone/drop, async-frame и privacy. [Пример](examples/tuples.te).
 
-В0.56 добавлены [defaults параметров generics](docs/generic-defaults.md): типы, const values и constructors, зависимые defaults, обычный вывод с приоритетом над fallback, методы и aliases. Сохраняются нативные layouts, tree shaking и статические владельцы ссылок. [Пример](examples/generic-defaults.ve).
+В0.56 добавлены [defaults параметров generics](docs/generic-defaults.md): типы, const values и constructors, зависимые defaults, обычный вывод с приоритетом над fallback, методы и aliases. Сохраняются нативные layouts, tree shaking и статические владельцы ссылок. [Пример](examples/generic-defaults.te).
 
-В0.55 добавлена [глобальная reactivity](docs/reactivity-global.md): stores, computed, events и effects работают без внешнего scoped. [Нативные default providers](docs/context-defaults.md) сохраняют masking, owned snapshots и lifecycle shutdown. UI и остальной план продолжают реализовываться. [Пример](examples/reactivity-global.ve).
+В0.55 добавлена [глобальная reactivity](docs/reactivity-global.md): stores, computed, events и effects работают без внешнего scoped. [Нативные default providers](docs/context-defaults.md) сохраняют masking, owned snapshots и lifecycle shutdown. UI и остальной план продолжают реализовываться. [Пример](examples/reactivity-global.te).
 
-В0.54 добавлены [асинхронные effects](docs/effects.md): typed lifecycle, per-scope pending/inFlight, variants, handler overrides и отмена вместе с дочерними задачами. [CancellationSource/Token](docs/cancellation.md) будят native continuations. Глобальная активация добавлена в0.55; UI и остальные блоки продолжают реализовываться. [Пример](examples/effects.ve).
+В0.54 добавлены [асинхронные effects](docs/effects.md): typed lifecycle, per-scope pending/inFlight, variants, handler overrides и отмена вместе с дочерними задачами. [CancellationSource/Token](docs/cancellation.md) будят native continuations. Глобальная активация добавлена в0.55; UI и остальные блоки продолжают реализовываться. [Пример](examples/effects.te).
 
-В0.53 добавлены [синхронные события reactivity](docs/events.md): map/filter/filterMap, owner cleanup и нативная FIFO-очередь. [ExecutionContext](docs/execution-context.md) переносит owned context cells, включая пользовательские каналы. Async effects добавлены в0.54; глобальная активация и остальной план ещё выполняются. [Пример](examples/events.ve).
+В0.53 добавлены [синхронные события reactivity](docs/events.md): map/filter/filterMap, owner cleanup и нативная FIFO-очередь. [ExecutionContext](docs/execution-context.md) переносит owned context cells, включая пользовательские каналы. Async effects добавлены в0.54; глобальная активация и остальной план ещё выполняются. [Пример](examples/events.te).
 
-В 0.52 добавлены [статические ссылки с выводом владельцев](docs/references.md): ссылки в полях, возвращаемые ссылки, последнее использование, эксклюзивный доступ и зависимости после изменения структуры/массива. Lifetimes не записываются в исходнике; обязательного ARC нет. Локальные ссылки поддержаны через await; внешние task-ссылки, escaping closures и dyn ещё ограничены. [Пример](examples/references.ve).
+В 0.52 добавлены [статические ссылки с выводом владельцев](docs/references.md): ссылки в полях, возвращаемые ссылки, последнее использование, эксклюзивный доступ и зависимости после изменения структуры/массива. Lifetimes не записываются в исходнике; обязательного ARC нет. Локальные ссылки поддержаны через await; внешние task-ссылки, escaping closures и dyn ещё ограничены. [Пример](examples/references.te).
 
-В 0.51 упрощён [match](docs/patterns.md): `expected => ...` сравнивает с существующим значением, `let rest => ...` явно связывает оставшееся. Единственный диапазон `a..b` включает a и исключает b. [Пример границ](examples/match-ranges.ve): `veyra run examples/match-ranges.ve`.
+В 0.51 упрощён [match](docs/patterns.md): `expected => ...` сравнивает с существующим значением, `let rest => ...` явно связывает оставшееся. Единственный диапазон `a..b` включает a и исключает b. [Пример границ](examples/match-ranges.te): `teyra run examples/match-ranges.te`.
 
 В0.50 [enum-вариант выбирается как тип или значение по контексту](docs/enums.md): `const text:string=NodeType.Arrow`, `print(NodeType.Arrow)`, scalar-параметры/операции и ключи match. Номинальные типы вариантов и discriminated unions сохранены.
 
@@ -132,45 +132,45 @@ Veyra — экспериментальный нативный язык с рас
 
 В 0.48 добавлены [классический for и defaults полей](docs/for-defaults.md), [экспорт C API и импорт динамических библиотек](docs/native-api.md), генерируемый C-заголовок и явные Pointer/UTF-8 helpers. Сохраняемые/возвращаемые ссылки добавлены в0.52; оставшиеся ограничения перечислены в docs/references.md.
 
-В 0.47 добавлены [константные enum и типы вариантов](docs/enums.md), discriminated unions с сужением по `id` и [вычисляемые ключи/диапазоны в match](docs/patterns.md). Проверочный пример: `veyra run examples/enum-patterns.ve`.
+В 0.47 добавлены [константные enum и типы вариантов](docs/enums.md), discriminated unions с сужением по `id` и [вычисляемые ключи/диапазоны в match](docs/patterns.md). Проверочный пример: `teyra run examples/enum-patterns.te`.
 
 ## Запуск
 
-На macOS ARM64 основной компилятор — самособранный `bin/veyra`; Rust для запуска и пересборки не нужен. Для компиляции программ необходимы современный Clang с поддержкой LLVM IR с непрозрачными указателями (`ptr`) и системный линкер. На macOS нужен также `dsymutil` для сохранения отладочных символов после удаления промежуточных файлов. Можно задать пути через `VEYRA_CLANG` и `VEYRA_DSYMUTIL`. Подробнее — в [документе о toolchains](docs/toolchains.md).
+На macOS ARM64 основной компилятор — самособранный `bin/teyra`; Rust для запуска и пересборки не нужен. Для компиляции программ необходимы современный Clang с поддержкой LLVM IR с непрозрачными указателями (`ptr`) и системный линкер. На macOS нужен также `dsymutil` для сохранения отладочных символов после удаления промежуточных файлов. Можно задать пути через `TEYRA_CLANG` и `TEYRA_DSYMUTIL`. Подробнее — в [документе о toolchains](docs/toolchains.md).
 
 Из корня репозитория:
 
 ```sh
-./bin/veyra run examples/hello.ve
-./bin/veyra run examples/ownership.ve
-./bin/veyra run examples/modules/main.ve
-./bin/veyra run examples/results.ve
-./bin/veyra run examples/records.ve
-./bin/veyra run examples/methods.ve
-./bin/veyra run examples/interfaces.ve
-./bin/veyra run examples/dynamic.ve
-./bin/veyra run examples/numbers.ve
-./bin/veyra run examples/types.ve
-./bin/veyra run examples/shared.ve
-./bin/veyra run examples/scopes.ve
-./bin/veyra run examples/tasks.ve
-./bin/veyra run examples/futures.ve
-./bin/veyra run examples/async.ve
-./bin/veyra run examples/async-closures.ve
-./bin/veyra run examples/timers.ve
-./bin/veyra run examples/task-groups.ve
-./bin/veyra run examples/fixed-arrays.ve
-./bin/veyra run examples/maps.ve
-./bin/veyra run examples/arrays.ve
-./bin/veyra run examples/nullable.ve
-./bin/veyra run examples/unions.ve
-./bin/veyra run examples/text.ve
-./bin/veyra run examples/read_source.ve
-./bin/veyra run examples/calculator/main.ve -- "(10 + 4) * 3"
-./bin/veyra run examples/process.ve -- clang --version
+./bin/teyra run examples/hello.te
+./bin/teyra run examples/ownership.te
+./bin/teyra run examples/modules/main.te
+./bin/teyra run examples/results.te
+./bin/teyra run examples/records.te
+./bin/teyra run examples/methods.te
+./bin/teyra run examples/interfaces.te
+./bin/teyra run examples/dynamic.te
+./bin/teyra run examples/numbers.te
+./bin/teyra run examples/types.te
+./bin/teyra run examples/shared.te
+./bin/teyra run examples/scopes.te
+./bin/teyra run examples/tasks.te
+./bin/teyra run examples/futures.te
+./bin/teyra run examples/async.te
+./bin/teyra run examples/async-closures.te
+./bin/teyra run examples/timers.te
+./bin/teyra run examples/task-groups.te
+./bin/teyra run examples/fixed-arrays.te
+./bin/teyra run examples/maps.te
+./bin/teyra run examples/arrays.te
+./bin/teyra run examples/nullable.te
+./bin/teyra run examples/unions.te
+./bin/teyra run examples/text.te
+./bin/teyra run examples/read_source.te
+./bin/teyra run examples/calculator/main.te -- "(10 + 4) * 3"
+./bin/teyra run examples/process.te -- clang --version
 ```
 
-Компилятор пересобирается командой `./bin/veyra build compiler/main.ve --release -o build/veyra` (каталог `build` нужно создать заранее). Для проверки двух поколений используйте `tools/bootstrap.ve`. Профиль компилятора и профиль создаваемой им программы — разные вещи. Последняя по умолчанию собирается в debug; для неё используется `veyra build --release` или `veyra run --release`.
+Компилятор пересобирается командой `./bin/teyra build compiler/main.te --release -o build/teyra` (каталог `build` нужно создать заранее). Для проверки двух поколений используйте `tools/bootstrap.te`. Профиль компилятора и профиль создаваемой им программы — разные вещи. Последняя по умолчанию собирается в debug; для неё используется `teyra build --release` или `teyra run --release`.
 
 ```ts
 import { print } from "std/io";
@@ -184,7 +184,7 @@ fn main() {
 }
 ```
 
-В подготовленной локальной копии есть `bin/veyra` для macOS ARM64, `bin/veyra-linux-arm64` и `bin/libveyra_ui_native.so` для Linux ARM64, `bin/linux-x86_64/veyra` и `bin/linux-x86_64/libveyra_ui_native.so` для Linux x86-64, а также экспериментальные `bin/veyra.exe` и `bin/veyra_ui_native.dll` для Windows x86-64. Linux ARM64 проверен в контейнере, Linux x86-64 — под эмуляцией, Windows — под Wine; проверки на обычных установках ОС ещё нужны. Необходимые системные библиотеки и другие toolchain-зависимости перечислены в [условиях запуска](docs/toolchains.md). На остальных архитектурах компилятор нужно собрать из исходников.
+В подготовленной локальной копии есть `bin/teyra` для macOS ARM64, `bin/teyra-linux-arm64` и `bin/libteyra_ui_native.so` для Linux ARM64, `bin/linux-x86_64/teyra` и `bin/linux-x86_64/libteyra_ui_native.so` для Linux x86-64, а также экспериментальные `bin/teyra.exe` и `bin/teyra_ui_native.dll` для Windows x86-64. Linux ARM64 проверен в контейнере, Linux x86-64 — под эмуляцией, Windows — под Wine; проверки на обычных установках ОС ещё нужны. Необходимые системные библиотеки и другие toolchain-зависимости перечислены в [условиях запуска](docs/toolchains.md). На остальных архитектурах компилятор нужно собрать из исходников.
 
 ## Ошибки как значения
 
@@ -208,7 +208,7 @@ fn main(): int {
 
 ## Массивы и методы
 
-В 0.9 работают методы `push`, `splice`, `move`, `swap`, `slice`, `sort`, `toSorted`, `includes`, `join`, `pop`, `shift`, `at` и другие — всего 48. Алгоритмы написаны на Veyra в `std/collections.ve`; в бинарник попадают только используемые специализации и их зависимости.
+В 0.9 работают методы `push`, `splice`, `move`, `swap`, `slice`, `sort`, `toSorted`, `includes`, `join`, `pop`, `shift`, `at` и другие — всего 48. Алгоритмы написаны на Teyra в `std/collections.te`; в бинарник попадают только используемые специализации и их зависимости.
 
 ```ve
 let items = [30, 10, 20];
@@ -218,7 +218,7 @@ items.move(0, 2);
 let sorted = items.toSorted();
 ```
 
-Обычные объявленные или импортированные функции также доступны через точку с первым аргументом в роли получателя. Его режим владения определяется сигнатурой. [Контракты и ограничения](docs/collections.md); [исполняемый пример](examples/arrays.ve). `pop`, `shift`, `at` возвращают `T | null`; сужение через `match` описано в [nullable.md](docs/nullable.md). В 0.8 добавлены `map`, `filter`, `reduce`, `forEach`, `some`, `every`, `find`, `findIndex`.
+Обычные объявленные или импортированные функции также доступны через точку с первым аргументом в роли получателя. Его режим владения определяется сигнатурой. [Контракты и ограничения](docs/collections.md); [исполняемый пример](examples/arrays.te). `pop`, `shift`, `at` возвращают `T | null`; сужение через `match` описано в [nullable.md](docs/nullable.md). В 0.8 добавлены `map`, `filter`, `reduce`, `forEach`, `some`, `every`, `find`, `findIndex`.
 
 ## Функции как значения и замыкания
 
@@ -233,7 +233,7 @@ print([1, 2, 3].map(value => value * 10));
 print([1, 2, 3].reduce((sum, value) => sum + value, 0));
 ```
 
-[Контракт функций, захватов и стоимости](docs/functions.md); [исполняемый пример](examples/callbacks.ve).
+[Контракт функций, захватов и стоимости](docs/functions.md); [исполняемый пример](examples/callbacks.te).
 
 ## Объединения типов
 
@@ -280,7 +280,7 @@ fn main() {
 
 `clone` создаёт независимую копию массива или структуры; обычное присваивание таких значений передаёт владение. Примитивы и строки копируются. Generic-функции специализируются при компиляции; повторяющийся `T` должен обозначать один тип. Описание синтаксиса и ограничений — в [records.md](docs/records.md), текстовых и файловых API — в [standard-library.md](docs/standard-library.md).
 
-Исходный компилятор на Veyra находится в `compiler/`; для следующей сборки используется сохранённое поколение на Veyra. Rust bootstrap удалён; JSX adapter из `extensions/jsx` подключён к публичному frontend автоматически. Состояние и критерии готовой цепочки — в [self-hosting.md](docs/self-hosting.md).
+Исходный компилятор на Teyra находится в `compiler/`; для следующей сборки используется сохранённое поколение на Teyra. Rust bootstrap удалён; JSX adapter из `extensions/jsx` подключён к публичному frontend автоматически. Состояние и критерии готовой цепочки — в [self-hosting.md](docs/self-hosting.md).
 
 ## Передача параметров
 
@@ -326,24 +326,24 @@ fn evaluate(expression: &Expr): Result<int, string> {
 }
 ```
 
-Рекурсивные значения имеют конечный layout через массивы. `?` возвращает ошибку и очищает уже созданные временные значения. Подробности: [enum](docs/enums.md), [Result](docs/results.md), [стандартные API](docs/standard-library.md). В `examples/calculator` lexer, parser, AST и evaluator написаны на Veyra; это проверочный пример, а не полный перенос компилятора.
+Рекурсивные значения имеют конечный layout через массивы. `?` возвращает ошибку и очищает уже созданные временные значения. Подробности: [enum](docs/enums.md), [Result](docs/results.md), [стандартные API](docs/standard-library.md). В `examples/calculator` lexer, parser, AST и evaluator написаны на Teyra; это проверочный пример, а не полный перенос компилятора.
 
 ## Команды
 
-В таблице `veyra` означает собранный исполняемый файл, например `./bin/veyra`.
+В таблице `teyra` означает собранный исполняемый файл, например `./bin/teyra`.
 
 | Команда | Действие |
 |---|---|
-| `veyra check examples/hello.ve` | Разбор, разрешение импортов, проверка типов и владения без Clang |
-| `veyra build examples/hello.ve` | Нативная debug-сборка |
-| `veyra build examples/hello.ve --release` | Нативная сборка с `-O3` |
-| `veyra build examples/hello.ve -o app` | Сохранение бинарника по указанному пути |
-| `veyra run examples/hello.ve` | Сборка и запуск |
-| `veyra emit-ir examples/hello.ve` | Вывод сгенерированного LLVM IR |
-| `veyra dev examples/hot.ve` | Наблюдение за файлами и замена нативного модуля |
-| `veyra dev examples/hot.ve --once` | Один успешный запуск dev-модуля без ожидания изменений |
+| `teyra check examples/hello.te` | Разбор, разрешение импортов, проверка типов и владения без Clang |
+| `teyra build examples/hello.te` | Нативная debug-сборка |
+| `teyra build examples/hello.te --release` | Нативная сборка с `-O3` |
+| `teyra build examples/hello.te -o app` | Сохранение бинарника по указанному пути |
+| `teyra run examples/hello.te` | Сборка и запуск |
+| `teyra emit-ir examples/hello.te` | Вывод сгенерированного LLVM IR |
+| `teyra dev examples/hot.te` | Наблюдение за файлами и замена нативного модуля |
+| `teyra dev examples/hot.te --once` | Один успешный запуск dev-модуля без ожидания изменений |
 
-По умолчанию бинарник создаётся в `dist` рядом с входным `.ve`-файлом: для `examples/hello.ve` это `examples/dist/hello` на macOS/Linux. Кэш находится там же в `.veyra/build`.
+По умолчанию бинарник создаётся в `dist` рядом с входным `.te`-файлом: для `examples/hello.te` это `examples/dist/hello` на macOS/Linux. Кэш находится там же в `.teyra/build`.
 
 `build --target <LLVM-triple>` передаёт цель Clang; `check` и `emit-ir` используют этот флаг для выбора `@cfg`. Поддерживаются только 64-битные семейства `x86_64`, `aarch64` и `arm64`; наличие флага не устанавливает SDK, sysroot или кросс-линкер и не означает проверенную поддержку платформы.
 
@@ -352,7 +352,7 @@ fn evaluate(expression: &Expr): Result<int, string> {
 `dev` компилирует динамическую библиотеку и вызывает её синхронную `main`. После возврата функции библиотека выгружается. Следующая успешная сборка загружается в тот же хост, который сохраняет именованные целочисленные значения `state`/`setState`.
 
 ```sh
-./bin/veyra dev examples/hot.ve
+./bin/teyra dev examples/hot.te
 ```
 
 Измените строку или прибавляемое число в примере и сохраните файл. Это уже замена нативного кода с сохранением небольшого состояния, но ещё не HMR произвольного приложения: нет миграции объектов, активных стеков, async-задач и компонентов UI. `std/reactivity` уже предоставляет stores, computed, события, эффекты и scopes; это не означает сохранения их произвольного состояния между заменами кода.
@@ -363,10 +363,10 @@ fn evaluate(expression: &Expr): Result<int, string> {
 
 ## Проверки и границы прототипа
 
-Проверки запускаются компилятором Veyra: `bin/veyra test tests/raw_memory_test.ve --jobs 1` и исполнителями `tools/selftests.ve`, `tools/corpus.ve`, `tools/fixtures.ve`, `tools/spec.ve`. Точные команды и проверка двух поколений — в [toolchains.md](docs/toolchains.md).
+Проверки запускаются компилятором Teyra: `bin/teyra test tests/raw_memory_test.te --jobs 1` и исполнителями `tools/selftests.te`, `tools/corpus.te`, `tools/fixtures.te`, `tools/spec.te`. Точные команды и проверка двух поколений — в [toolchains.md](docs/toolchains.md).
 
 ## OTA для приложений
 
-В `runtime/update` добавлен механизм подписанных обновлений. `bin/veyra-updates` создаёт и проверяет пакеты, устанавливает их и запускает desktop-приложение с подтверждением работоспособности и откатом. Полный цикл проверен на macOS ARM64, Linux ARM64 в Docker и Windows x86-64 под Wine.
+В `runtime/update` добавлен механизм подписанных обновлений. `bin/teyra-updates` создаёт и проверяет пакеты, устанавливает их и запускает desktop-приложение с подтверждением работоспособности и откатом. Полный цикл проверен на macOS ARM64, Linux ARM64 в Docker и Windows x86-64 под Wine.
 
 Мобильный пример для iOS исполняет ограниченный кадр Wasm из подписанного пакета, подтверждает его после показа и восстанавливает предыдущую версию после ошибки. Расширение поддерживаемых операций и проверка на физических устройствах остаются открытыми. [Контракт и команды](docs/ota-updates.md), [проверки desktop](handoff/2026-11-09/ota-platforms/verification.json).

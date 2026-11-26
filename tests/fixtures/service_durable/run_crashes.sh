@@ -1,6 +1,6 @@
 #!/bin/bash
 set -eu
-worker=${1:?worker binary required}; tmp=$(mktemp -d "${TMPDIR:-/tmp}/veyra-crash.XXXXXXXX")
+worker=${1:?worker binary required}; tmp=$(mktemp -d "${TMPDIR:-/tmp}/teyra-crash.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 for mode in before missing accept pending commit replay business business-replay; do
   rc=0; "$worker" "$tmp/service.db" "$mode" || rc=$?

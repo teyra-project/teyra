@@ -1,0 +1,621 @@
+// Only compiler-checked scalar leaf code reaches the foreign thread. The rest
+// of this module runs on the owning executor. No managed handles cross threads.
+@cfg(((os=="macos" || os=="linux") && (arch=="aarch64" || arch=="x86_64")) || (os=="windows" && arch=="x86_64")) {
+    import {Pointer, fromAddress, nullPointer} from "std/ffi";
+    import {allocate, release, fill, offset, loadU64, storeU64, atomicLoadAligned, atomicStoreAligned, atomicCompareExchangeAligned, atomicExchangeAligned} from "std/raw";
+    import {clone, read, share, write} from "std/memory";
+    import {Map} from "std/maps";
+    import {indexOf,slice} from "std/text";
+    import {Future, ownFuture, sleep} from "std/tasks";
+    import {NativeLease} from "std/ffi/resource";
+
+    // Compiler-known RT-02 marker capabilities. These interfaces have no
+    // structural members: only the canonical declarations in this module grant
+    // them. The initial audited slice admits copy scalars and payload-free
+    // enums; Shared/Weak, scheduler values, closures, arrays and borrowed
+    // storage fail closed. The helpers are checked no-ops, not runtime casts.
+    export interface Send {}
+    export interface Sync {}
+    export fn assertSend<T:Send>(value:T):T=>value;
+    export fn assertSync<T:Sync>(value:&T):bool=>true;
+
+    export struct ScalarWorkerEntry {private _address:u64;}
+    fn _scalarWorkerEntry(address:u64):ScalarWorkerEntry=>new ScalarWorkerEntry{_address:address};
+    export macro scalarWorkerEntry(leaf:expr)=>_scalarWorkerEntry(workerEntryPrimitive(leaf));
+
+    struct _WorkerWake {descriptor:int;address:u64;lease:NativeLease;}
+    struct _WorkerState {thread:u64;job:u64;pin:u64;result:u64;cancelled:bool;joined:bool;wakeLease:NativeLease|null;}
+    export struct ScalarWorker {private _state: Shared<_WorkerState>;}
+    export enum WorkerPoll { Pending, Ready(u64), Cancelled }
+    const _LIMIT=16;
+    let _activeWorkers:Shared<int> = share(0);
+    @cfg(os=="windows") {
+    const _JOB_BYTES:u64=24;
+    fn _configureWake(job:&Pointer,wake:&(_WorkerWake|null)){}
+    import native fn _createThread(attrs:Pointer,stack:u64,entry:Pointer,job:Pointer,flags:u32,id:Pointer):u64 from "kernel32.dll" as "CreateThread";
+    import native fn _waitThread(thread:u64,milliseconds:u32):u32 from "kernel32.dll" as "WaitForSingleObject";
+    import native fn _closeThread(thread:u64):int from "kernel32.dll" as "CloseHandle";
+    import native fn _pinModule(flags:u32,address:Pointer,module:&mut u64):int from "kernel32.dll" as "GetModuleHandleExW";
+    import native fn _freeModule(module:u64):int from "kernel32.dll" as "FreeLibrary";
+    fn _pin(entry:u64):Result<u64,string>{
+        let module=u64(0);
+        // FROM_ADDRESS increments the existing image reference count. Neither
+        // UNCHANGED_REFCOUNT nor permanent PIN is appropriate for a scoped job.
+        if unsafe _pinModule(u32(4),unsafe fromAddress(entry),module)==0||module==0{return Err("cannot pin worker code image");}
+        return Ok(module);
+    }
+    fn _unpin(pin:u64){if pin!=0{unsafe _freeModule(pin);}}
+    fn _startNative(entry:u64,job:&Pointer):Result<u64,string>{
+        const thread=unsafe _createThread(nullPointer(),0,unsafe fromAddress(entry),clone(job),u32(0),nullPointer());
+        if thread==0{return Err("CreateThread failed");}return Ok(thread);
+    }
+    fn _joinNative(thread:u64):Result<null,string>{
+        // Completion publication is not thread termination. Keep job and image
+        // pinned through the successful kernel wait, then close the HANDLE.
+        if unsafe _waitThread(thread,u32(4294967295))!=0{return Err("worker thread wait failed");}
+        if unsafe _closeThread(thread)==0{return Err("worker thread handle close failed");}
+        return Ok(null);
+    }
+    } else {
+    import {loadI32,storeI32} from "std/raw";
+    const _JOB_BYTES:u64=40;
+    fn _configureWake(job:&Pointer,wake:&(_WorkerWake|null)){
+        // The compiler's POSIX trampoline reads this optional suffix after
+        // publishing the result. The ordinary scalar path leaves it zeroed.
+        match &wake {
+            value:_WorkerWake=>{
+                unsafe storeU64(unsafe offset(job,24),value.address);
+                unsafe storeI32(unsafe offset(job,32),value.descriptor);
+            },
+            null=>{}
+        }
+    }
+    import native fn _create(thread:&mut u64,attrs:Pointer,entry:Pointer,job:Pointer):int from "c" as "pthread_create";
+    import native fn _join(thread:u64,result:Pointer):int from "c" as "pthread_join";
+    import native fn _dladdr(address:Pointer,info:Pointer):int from "c" as "dladdr";
+    import native fn _dlopen(path:Pointer,flags:int):Pointer from "c" as "dlopen";
+    import native fn _dlclose(handle:Pointer):int from "c" as "dlclose";
+    @cfg(os=="macos") {
+        import native fn _mainImage(index:u32):Pointer from "c" as "_dyld_get_image_header";
+        fn _mainBase(info:&Pointer):u64=>unsafe _mainImage(u32(0)).address();
+        fn _noLoad():int=>18; // RTLD_NOW | RTLD_NOLOAD
+    } else {
+        import native fn _aux(key:u64):u64 from "c" as "getauxval";
+        fn _mainBase(info:&Pointer):u64 {
+            const phdr=unsafe _aux(3); // AT_PHDR points into the executable
+            if phdr==0 || unsafe _dladdr(unsafe fromAddress(phdr),clone(info))==0{return 0;}
+            return unsafe loadU64(unsafe offset(info,8));
+        }
+        fn _noLoad():int=>6;
+    }
+    fn _pin(entry:u64):Result<u64,string> {
+        const info=unsafe allocate(32);
+        const address=info.address();defer {unsafe release(unsafe fromAddress(address));}
+        if unsafe _dladdr(unsafe fromAddress(entry),clone(info))==0{return Err("worker entry has no loaded image");}
+        const name=unsafe loadU64(info);const base=unsafe loadU64(unsafe offset(info,8));
+        if base!=0 && base==_mainBase(info){return Ok(u64(0));}
+        if name==0{return Err("worker image has no loader name");}
+        const handle=unsafe _dlopen(unsafe fromAddress(name),_noLoad());
+        if handle.isNull(){return Err("cannot pin worker code image");}
+        return Ok(handle.address());
+    }
+    fn _unpin(pin:u64){if pin!=0{unsafe _dlclose(unsafe fromAddress(pin));}}
+    fn _startNative(entry:u64,job:&Pointer):Result<u64,string>{
+        let thread=u64(0);
+        if unsafe _create(thread,nullPointer(),unsafe fromAddress(entry),clone(job))!=0{return Err("pthread_create failed");}
+        return Ok(thread);
+    }
+    fn _joinNative(thread:u64):Result<null,string>{
+        if unsafe _join(thread,nullPointer())!=0{return Err("pthread_join failed");}return Ok(null);
+    }
+    }
+    fn _leave(){write(_activeWorkers,count=>{count-=1;});}
+    fn _startScalarWorker(entry:ScalarWorkerEntry,input:u64,wake:_WorkerWake|null):Result<ScalarWorker,string>{
+        const pin=_pin(entry._address)?;
+        if !write(_activeWorkers,count=>{if count>=_LIMIT{return false;}count+=1;return true;}) {
+            _unpin(pin);return Err("scalar worker limit reached");
+        }
+        const job=unsafe allocate(_JOB_BYTES);const address=job.address();
+        if job.isNull(){_leave();_unpin(pin);return Err("cannot allocate scalar worker job");}
+        unsafe fill(job,u8(0),_JOB_BYTES);unsafe storeU64(job,input);
+        _configureWake(job,wake);
+        const thread=match _startNative(entry._address,job){Ok(value)=>value,Err(message)=>{unsafe release(job);_leave();_unpin(pin);return Err(message);}};
+        const lease:NativeLease|null=match &wake{value:_WorkerWake=>clone(value.lease),null=>null};
+        return Ok(new ScalarWorker{_state:share(new _WorkerState{
+            thread:thread,job:address,pin:pin,result:0,cancelled:false,joined:false,wakeLease:lease
+        })});
+    }
+    fn _snapshot(state:&_WorkerState):WorkerPoll{
+        if state.cancelled{return WorkerPoll.Cancelled;}
+        return WorkerPoll.Ready(state.result);
+    }
+    export fn ScalarWorker.join(self:&Self):Result<WorkerPoll,string>{
+        let state=read(self._state,state=>clone<_WorkerState>(state));
+        if state.joined{return Ok(_snapshot(state));}
+        _joinNative(state.thread)?;
+        const value=unsafe loadU64(unsafe fromAddress(state.job+8));
+        const outcome=write(self._state,current=>{
+            current.result=value;current.joined=true;current.wakeLease=null;
+            return _snapshot(current);
+        });
+        unsafe release(unsafe fromAddress(state.job));_unpin(state.pin);_leave();
+        match &state.wakeLease {lease:NativeLease=>{lease.release();},null=>{}}
+        return Ok(outcome);
+    }
+    fn _published(worker:&ScalarWorker):bool{
+        const job=read(worker._state,state=>{if state.joined{return u64(0);}return state.job;});
+        return job==0 || unsafe atomicLoadAligned(unsafe fromAddress(job+16))!=0;
+    }
+    export fn ScalarWorker.poll(self:&Self):Result<WorkerPoll,string>{
+        if !_published(self){return Ok(WorkerPoll.Pending);}
+        return self.join();
+    }
+    // Cancellation discards the result. The leaf may already be executing.
+    // Join before releasing its storage or code pin.
+    export fn ScalarWorker.cancel(self:&Self):bool{
+        return write(self._state,state=>{
+            if state.cancelled||state.joined{return false;}
+            state.cancelled=true;return true;
+        });
+    }
+    export fn withScalarWorker<T>(entry:ScalarWorkerEntry,input:u64,body:&fn(&ScalarWorker):Result<T,string>):Result<T,string>{
+        const worker=_startScalarWorker(entry,input,null)?;
+        const value=body(worker);worker.join()?;
+        return value;
+    }
+
+    // ------------------------------------------------------------------
+    // Owned managed-message workers (RT-02).
+    //
+    // The worker leaf is a normal top-level fn(u64):u64 compiled by Teyra,
+    // but it is explicitly unsafe: it runs on a foreign native thread and
+    // must use a ManagedMailbox for every cross-thread value. Strings and
+    // string arrays cross by moving the runtime-owned header word, not by
+    // serialization and not by sharing a pointer with the source. The
+    // mailbox is a bounded one-slot queue in each direction; a full or empty
+    // slot is a checked error. The leaf must not use Shared, tasks, context,
+    // reactivity or native UI state; the compiler rejects closures, globals,
+    // task/context intrinsics and owner-thread state calls in its body.
+    export struct ManagedWorkerEntry {private _address:u64;}
+    fn _managedWorkerEntry(address:u64):ManagedWorkerEntry=>new ManagedWorkerEntry{_address:address};
+    export macro managedWorkerEntry(leaf:expr)=>_managedWorkerEntry(managedWorkerEntryPrimitive(leaf));
+
+    // Layout: owner->worker word, worker->owner word, closed flag. Each word
+    // is an atomic slot; zero means empty. Text words are VStr* headers and
+    // array words are VArr* headers, both owned by the worker runtime.
+    const _MAILBOX_BYTES:u64=24;
+    export struct ManagedMailbox {private _address:u64;}
+    fn _managedMailbox(address:u64):ManagedMailbox=>new ManagedMailbox{_address:address};
+    export fn ManagedMailbox.attach(address:u64):ManagedMailbox {
+        if address==0{panic("managed mailbox address is null");}
+        return _managedMailbox(address);
+    }
+    fn _mailboxSlot(mailbox:&ManagedMailbox,offsetBytes:u64):Pointer=>unsafe offset(unsafe fromAddress(mailbox._address),i64(offsetBytes));
+    fn _mailboxPublish(mailbox:&ManagedMailbox,offsetBytes:u64,word:u64):bool {
+        return unsafe atomicCompareExchangeAligned(_mailboxSlot(mailbox,offsetBytes),0,word)==0;
+    }
+    fn _mailboxTake(mailbox:&ManagedMailbox,offsetBytes:u64):u64=>unsafe atomicExchangeAligned(_mailboxSlot(mailbox,offsetBytes),0);
+    fn _mailboxClosed(mailbox:&ManagedMailbox):bool=>unsafe atomicLoadAligned(_mailboxSlot(mailbox,16))!=0;
+    fn _mailboxClose(mailbox:&ManagedMailbox){unsafe atomicStoreAligned(_mailboxSlot(mailbox,16),1);}
+    fn _dropRejectedText(value:string){}
+    fn _dropRejectedTexts(value:string[]){}
+    fn _rejectText(word:u64,message:&string):Result<null,string>{
+        _dropRejectedText(workerTextRestorePrimitive(word));return Err(message);
+    }
+    fn _rejectTexts(word:u64,message:&string):Result<null,string>{
+        _dropRejectedTexts(workerStringArrayRestorePrimitive(word));return Err(message);
+    }
+    // Owner side.
+    export fn ManagedMailbox.sendToWorker(self:&Self,text:string):Result<null,string>{
+        if _mailboxClosed(self){return Err("managed mailbox is closed");}
+        const word=workerTextTakePrimitive(text);
+        if !_mailboxPublish(self,0,word){return _rejectText(word,"managed mailbox outbound slot is full");}
+        return Ok(null);
+    }
+    export fn ManagedMailbox.receiveFromWorker(self:&Self):Result<string,string>{
+        const word=_mailboxTake(self,8);
+        if word==0{return Err("managed mailbox inbound slot is empty");}
+        return Ok(workerTextRestorePrimitive(word));
+    }
+    export fn ManagedMailbox.sendTextsToWorker(self:&Self,values:string[]):Result<null,string>{
+        if _mailboxClosed(self){return Err("managed mailbox is closed");}
+        const word=workerStringArrayTakePrimitive(values);
+        if !_mailboxPublish(self,0,word){return _rejectTexts(word,"managed mailbox outbound slot is full");}
+        return Ok(null);
+    }
+    export fn ManagedMailbox.receiveTextsFromWorker(self:&Self):Result<string[],string>{
+        const word=_mailboxTake(self,8);
+        if word==0{return Err("managed mailbox inbound slot is empty");}
+        return Ok(workerStringArrayRestorePrimitive(word));
+    }
+    // Worker side.
+    export fn ManagedMailbox.receiveFromOwner(self:&Self):Result<string,string>{
+        const word=_mailboxTake(self,0);
+        if word==0{return Err("managed mailbox outbound slot is empty");}
+        return Ok(workerTextRestorePrimitive(word));
+    }
+    export fn ManagedMailbox.sendToOwner(self:&Self,text:string):Result<null,string>{
+        if _mailboxClosed(self){return _rejectText(workerTextTakePrimitive(text),"managed mailbox is closed");}
+        const word=workerTextTakePrimitive(text);
+        if !_mailboxPublish(self,8,word){return _rejectText(word,"managed mailbox inbound slot is full");}
+        return Ok(null);
+    }
+    export fn ManagedMailbox.receiveTextsFromOwner(self:&Self):Result<string[],string>{
+        const word=_mailboxTake(self,0);
+        if word==0{return Err("managed mailbox outbound slot is empty");}
+        return Ok(workerStringArrayRestorePrimitive(word));
+    }
+    export fn ManagedMailbox.sendTextsToOwner(self:&Self,values:string[]):Result<null,string>{
+        const word=workerStringArrayTakePrimitive(values);
+        if !_mailboxPublish(self,8,word){return _rejectTexts(word,"managed mailbox inbound slot is full");}
+        return Ok(null);
+    }
+
+    struct _ManagedState {worker:ScalarWorker;mailbox:u64;joined:bool;result:WorkerPoll;}
+    export struct ManagedWorker {private _state:Shared<_ManagedState>;}
+    export fn ManagedWorker.make(entry:ManagedWorkerEntry):Result<ManagedWorker,string>{
+        const storage=unsafe allocate(_MAILBOX_BYTES);
+        if storage.isNull(){return Err("cannot allocate managed worker mailbox");}
+        unsafe fill(storage,u8(0),_MAILBOX_BYTES);
+        const address=storage.address();
+        match _startScalarWorker(new ScalarWorkerEntry{_address:entry._address},address,null){
+            Ok(worker)=>{return Ok(new ManagedWorker{_state:share(new _ManagedState{worker:worker,mailbox:address,joined:false,result:WorkerPoll.Pending})});},
+            Err(message)=>{unsafe release(storage);return Err(message);}
+        }
+    }
+    export fn ManagedWorker.mailbox(self:&Self):ManagedMailbox=>_managedMailbox(read(self._state,state=>state.mailbox));
+    export fn ManagedWorker.send(self:&Self,text:string):Result<null,string>{
+        const address=read(self._state,state=>{if state.joined{return u64(0);}return state.mailbox;});
+        if address==0{return Err("managed worker is joined");}
+        return _managedMailbox(address).sendToWorker(text);
+    }
+    export fn ManagedWorker.sendTexts(self:&Self,values:string[]):Result<null,string>{
+        const address=read(self._state,state=>{if state.joined{return u64(0);}return state.mailbox;});
+        if address==0{return Err("managed worker is joined");}
+        return _managedMailbox(address).sendTextsToWorker(values);
+    }
+    export fn ManagedWorker.receive(self:&Self):Result<string,string>{
+        const address=read(self._state,state=>{if state.joined{return u64(0);}return state.mailbox;});
+        if address==0{return Err("managed worker is joined");}
+        return _managedMailbox(address).receiveFromWorker();
+    }
+    export fn ManagedWorker.receiveTexts(self:&Self):Result<string[],string>{
+        const address=read(self._state,state=>{if state.joined{return u64(0);}return state.mailbox;});
+        if address==0{return Err("managed worker is joined");}
+        return _managedMailbox(address).receiveTextsFromWorker();
+    }
+    export fn ManagedWorker.close(self:&Self){
+        const address=read(self._state,state=>{if state.joined{return u64(0);}return state.mailbox;});
+        if address!=0{_mailboxClose(_managedMailbox(address));}
+    }
+    export fn ManagedWorker.join(self:&Self):Result<WorkerPoll,string>{
+        const address=write(self._state,state=>{
+            if state.joined{return u64(0);}
+            state.joined=true;return state.mailbox;
+        });
+        if address==0{return Ok(read(self._state,state=>clone<WorkerPoll>(state.result)));}
+        const mailbox=_managedMailbox(address);
+        _mailboxClose(mailbox);
+        const worker=read(self._state,state=>clone<ScalarWorker>(state.worker));
+        const poll=match worker.join(){Ok(value)=>{value},Err(message)=>{return Err(message);}};
+        write(self._state,state=>{state.mailbox=0;state.result=clone<WorkerPoll>(poll);});
+        unsafe release(unsafe fromAddress(address));
+        return Ok(poll);
+    }
+
+    // A cross-thread host service request is a single managed string message.
+    // The first line names the service; every following UTF-16 unit is the
+    // payload. Requests and responses move as owned strings through the same
+    // bounded mailbox, so no callback runs on the foreign thread.
+    fn _serviceRequest(name:&string,payload:&string):Result<string,string>{
+        if name.length==0{return Err("host service name is empty");}
+        if indexOf(name,"\n",0)>=0{return Err("host service name cannot contain a newline");}
+        return Ok(name+"\n"+payload);
+    }
+    fn _serviceSplit(request:&string):Result<ServiceRequest,string>{
+        const at=indexOf(request,"\n",0);
+        if at<=0{return Err("host service request has no name separator");}
+        return Ok(new ServiceRequest{name:slice(request,0,at),payload:slice(request,at+1,request.length)});
+    }
+    export struct ServiceRequest {name:string;payload:string;}
+    export fn ManagedMailbox.requestService(self:&Self,name:&string,payload:&string):Result<null,string>{
+        const request=_serviceRequest(name,payload)?;
+        return self.sendToOwner(request);
+    }
+    export fn ManagedMailbox.receiveServiceResponse(self:&Self):Result<string,string>=>self.receiveFromOwner();
+    export struct HostServices {private _handlers:Map<string,fn(&string):Result<string,string>>;}
+    export fn HostServices.make():HostServices=>new HostServices{_handlers:Map<string,fn(&string):Result<string,string>>.make()};
+    export fn HostServices.register(self:&mut Self,name:&string,handler:fn(&string):Result<string,string>):Result<null,string>{
+        if name.length==0||indexOf(name,"\n",0)>=0{return Err("invalid host service name");}
+        if self._handlers.has(name){return Err("host service is already registered");}
+        self._handlers.set(name,handler);return Ok(null);
+    }
+    export fn HostServices.contains(self:&Self,name:&string):bool=>self._handlers.has(name);
+    // Serve one request on the owner thread. The handler is never invoked from
+    // the worker thread; the worker only sends an owned request string.
+    export fn HostServices.serveOnce(self:&Self,worker:&ManagedWorker):Result<bool,string>{
+        const received=worker.receive();
+        let request=new ServiceRequest{name:"",payload:""};
+        match received{
+            Ok(value)=>{request=_serviceSplit(value)?;},
+            Err(_)=>{return Ok(false);}
+        }
+        match self._handlers.get(request.name){
+            handler:fn(&string):Result<string,string>=>{
+                match handler(request.payload){Ok(response)=>{worker.send(response)?;return Ok(true);},Err(message)=>{worker.send("!"+message)?;return Ok(true);}}
+            },
+            null=>{worker.send("!unknown host service: "+request.name)?;return Ok(true);}
+        }
+    }
+    export fn HostServices.serve(self:&Self,worker:&ManagedWorker):Result<null,string>{
+        if !self.serveOnce(worker)?{return Err("managed mailbox inbound slot is empty");}
+        return Ok(null);
+    }
+
+    fn _drainCancelledWorker(worker:&ScalarWorker):void{
+        worker.cancel();
+        worker.join();
+    }
+
+    export async fn withScalarWorkerAsync<T>(entry:ScalarWorkerEntry,input:u64,body:fn(&ScalarWorker):Future<Result<T,string>>):Result<T,string>{
+        const worker=_startScalarWorker(entry,input,null)?;
+        const needsDrain=share(true);
+        defer {
+            if read(needsDrain,needed=>needed){_drainCancelledWorker(worker);}
+        }
+        const result=await ownFuture(body(worker));
+        while !_published(worker){await ownFuture(sleep(1));}
+        // Preserve a native join error and keep its storage conservatively pinned.
+        // Cancellation cleanup only owns paths that exit before this join.
+        write(needsDrain,needed=>{needed=false;});
+        worker.join()?;
+        return result;
+    }
+
+    @cfg(os=="macos"||os=="linux") {
+    import {utf8,free} from "std/ffi";
+    import {NativeResource,ownNativeResource} from "std/ffi/resource";
+    import {IoLoop,IoStatus} from "std/io_loop";
+    import native fn _wakeSymbol(image:Pointer,name:Pointer):Pointer from "c" as "dlsym";
+    import native fn _socketPair(domain:int,kind:int,protocol:int,descriptors:Pointer):int from "c" as "socketpair";
+    import native fn _descriptorFlags(fd:int,command:int,... flags:int):int from "c" as "fcntl";
+    import native fn _closeDescriptor(fd:int):int from "c" as "close";
+
+    struct _WakePair {resource:NativeResource;readFd:int;writeFd:int;shutdown:u64;}
+    @cfg(os=="macos") {
+        fn _wakeLibraries():string[]=>["/usr/lib/libSystem.B.dylib"];
+        const _WAKE_SOCKET_KIND=1;
+        const _WAKE_OPEN_FLAGS=6; // RTLD_NOW | RTLD_LOCAL
+    } else {
+        fn _wakeLibraries():string[]=>["libc.so.6","libc.so"];
+        const _WAKE_SOCKET_KIND=524289; // SOCK_STREAM | SOCK_CLOEXEC
+        const _WAKE_OPEN_FLAGS=2; // RTLD_NOW; RTLD_LOCAL is zero
+    }
+    fn _openWakeLibrary():Result<Pointer,string>{
+        const libraries=_wakeLibraries();
+        for(let i=0;i<libraries.length;i+=1){
+            const name=utf8(libraries[i])?;
+            const image=unsafe _dlopen(clone(name),_WAKE_OPEN_FLAGS);
+            unsafe free(name);
+            if !image.isNull(){return Ok(image);}
+        }
+        return Err("cannot open the POSIX worker notification library");
+    }
+    fn _closeWakePair(storage:Pointer){
+        const reader=unsafe loadI32(storage);const writer=unsafe loadI32(unsafe offset(storage,4));
+        unsafe _closeDescriptor(reader);unsafe _closeDescriptor(writer);unsafe release(storage);
+    }
+    fn _prepareWakePair(image:&Pointer):Result<_WakePair,string>{
+        const operation=utf8("shutdown")?;
+        const shutdown=unsafe _wakeSymbol(clone(image),clone(operation));unsafe free(operation);
+        if shutdown.isNull(){return Err("cannot resolve the POSIX worker shutdown function");}
+        const storage=unsafe allocate(8);
+        if storage.isNull(){return Err("cannot allocate POSIX worker descriptors");}
+        if unsafe _socketPair(1,_WAKE_SOCKET_KIND,0,clone(storage))!=0{
+            unsafe release(storage);return Err("cannot create POSIX worker notification socketpair");
+        }
+        const readFd=unsafe loadI32(storage);const writeFd=unsafe loadI32(unsafe offset(storage,4));
+        // F_SETFD / FD_CLOEXEC is needed on Darwin. Linux also sets it at creation.
+        if unsafe _descriptorFlags(readFd,2,1)!=0||unsafe _descriptorFlags(writeFd,2,1)!=0{
+            _closeWakePair(storage);return Err("cannot mark POSIX worker descriptors close-on-exec");
+        }
+        const library=image.address();
+        const resource=match unsafe ownNativeResource(clone(storage),pointer=>{
+            _closeWakePair(pointer);_unpin(library);
+        }){
+            Ok(value)=>value,
+            Err(message)=>{_closeWakePair(storage);return Err(message);}
+        };
+        return Ok(new _WakePair{resource:resource,readFd:readFd,writeFd:writeFd,shutdown:shutdown.address()});
+    }
+    fn _makeWakePair():Result<_WakePair,string>{
+        const image=_openWakeLibrary()?;
+        match _prepareWakePair(image){
+            Ok(pair)=>{return Ok(pair);},
+            Err(message)=>{_unpin(image.address());return Err(message);}
+        }
+    }
+
+    export async fn withScalarWorkerOnLoop<T>(loop:IoLoop,entry:ScalarWorkerEntry,input:u64,body:fn(&ScalarWorker):Future<Result<T,string>>):Result<T,string>{
+        const pair=_makeWakePair()?;
+        defer{pair.resource.close();}
+        const wait=match loop.waitReadable(pair.readFd,-1){
+            Ok(value)=>value,
+            Err(_)=>{return Err("scalar worker completion needs a live I/O loop registration");}
+        };
+        defer{wait.cancel();}
+        const lease=pair.resource.acquire()?;
+        const wake=new _WorkerWake{descriptor:pair.writeFd,address:pair.shutdown,lease:clone(lease)};
+        const worker=match _startScalarWorker(entry,input,wake){
+            Ok(value)=>value,
+            Err(message)=>{lease.release();return Err(message);}
+        };
+        const needsDrain=share(true);
+        defer{if read(needsDrain,needed=>needed){_drainCancelledWorker(worker);}}
+        const result=await ownFuture(body(worker));
+        if !_published(worker){
+            const ready=await ownFuture(wait.future());
+            if ready.status!=IoStatus.Ready||ready.invalid||ready.error||!_published(worker){
+                return Err("scalar worker completion listener closed or failed");
+            }
+        }
+        write(needsDrain,needed=>{needed=false;});
+        worker.join()?;
+        return result;
+    }
+    }
+
+    // A bounded pool of the existing compiler-checked scalar workers. The pool
+    // owns admission, FIFO queueing, cancellation and deterministic join; the
+    // native worker trampoline still executes only a checked scalar leaf.
+    export enum WorkerTicketState { Pending, Ready(u64), Cancelled, Failed(string) }
+    struct _Ticket { entry:ScalarWorkerEntry; input:u64; state:WorkerTicketState; }
+    struct _RunningEntry { ticket:int; worker:ScalarWorker; cancelled:bool; }
+    struct _PoolState {
+        limit:int; queueLimit:int; closed:bool; next:int;
+        tickets:Map<int,WorkerTicket>; queue:Map<int,bool>; running:_RunningEntry[];
+    }
+    export struct WorkerTicket {private _id:int;private _state:Shared<_Ticket>;}
+    export struct WorkerPool {private _state:Shared<_PoolState>;}
+    export fn WorkerPool.make(limit:int,queueLimit:int):Result<WorkerPool,string> {
+        if limit<1||limit>16{return Err("worker pool size must be 1..16");}
+        if queueLimit<0||queueLimit>1024{return Err("worker pool queue limit must be 0..1024");}
+        return Ok(new WorkerPool{_state:share(new _PoolState{
+            limit:limit,queueLimit:queueLimit,closed:false,next:1,
+            tickets:Map<int,WorkerTicket>.make(),queue:Map<int,bool>.make(),running:[]
+        })});
+    }
+    export fn WorkerTicket.id(self:&Self):int=>self._id;
+    export fn WorkerTicket.state(self:&Self):WorkerTicketState=>read(self._state,state=>clone<WorkerTicketState>(state.state));
+    export fn WorkerTicket.pending(self:&Self):bool=>read(self._state,state=>match &state.state{WorkerTicketState.Pending=>true,_=>false});
+    fn _setTicket(ticket:&WorkerTicket,value:WorkerTicketState){write(ticket._state,state=>{state.state=clone<WorkerTicketState>(value);});}
+    fn _setTicketById(state:&mut _PoolState,id:int,value:WorkerTicketState){
+        match state.tickets.get(id){ticket:WorkerTicket=>{_setTicket(ticket,clone<WorkerTicketState>(value));},null=>{}}
+    }
+    fn _setTicketInPool(pool:&Shared<_PoolState>,id:int,value:WorkerTicketState){
+        write(pool,state=>{match state.tickets.get(id){ticket:WorkerTicket=>{_setTicket(ticket,clone<WorkerTicketState>(value));},null=>{}}});
+    }
+    fn _nextQueued(queue:&Map<int,bool>):int {
+        let best=-1;const keys=queue.keys();let i=0;
+        while i<keys.length{if best<0||keys[i]<best{best=keys[i];}i+=1;}return best;
+    }
+    fn _admitQueued(state:&mut _PoolState):int {
+        let completed=0;
+        while state.running.length<state.limit&&state.queue.size()>0 {
+            const id=_nextQueued(state.queue);if id<0{break;}
+            state.queue.delete(id);
+            match state.tickets.get(id) {
+                null=>{continue;},
+                ticket:WorkerTicket=>{
+                    const entry=read(ticket._state,value=>clone<ScalarWorkerEntry>(value.entry));
+                    const input=read(ticket._state,value=>value.input);
+                    match _startScalarWorker(entry,input,null){
+                        Ok(worker)=>{state.running.push(new _RunningEntry{ticket:id,worker:worker,cancelled:false});},
+                        Err(message)=>{_setTicket(ticket,WorkerTicketState.Failed(message));state.tickets.delete(id);completed+=1;}
+                    }
+                }
+            }
+        }
+        return completed;
+    }
+    export fn WorkerPool.submit(self:&Self,entry:ScalarWorkerEntry,input:u64):Result<WorkerTicket,string> {
+        return write(self._state,(state:&mut _PoolState):Result<WorkerTicket,string>=>{
+            if state.closed{return Err("worker pool is closed");}
+            if state.running.length>=state.limit&&state.queue.size()>=state.queueLimit{return Err("worker pool queue is full");}
+            if state.next==2147483647{return Err("worker pool ticket space exhausted");}
+            const id=state.next;state.next+=1;
+            const ticket=new WorkerTicket{_id:id,_state:share(new _Ticket{entry:clone(entry),input:input,state:WorkerTicketState.Pending})};
+            state.tickets.set(id,clone(ticket));
+            if state.running.length<state.limit {
+                match _startScalarWorker(clone(entry),input,null){
+                    Ok(worker)=>{state.running.push(new _RunningEntry{ticket:id,worker:worker,cancelled:false});},
+                    Err(message)=>{_setTicket(ticket,WorkerTicketState.Failed(message));state.tickets.delete(id);return Err(message);}
+                }
+            } else {state.queue.set(id,true);}
+            return Ok(ticket);
+        });
+    }
+    export fn WorkerPool.poll(self:&Self):int {
+        return write(self._state,(state:&mut _PoolState):int=>{
+            let completed=0;let next:_RunningEntry[]=[];let i=0;
+            while i<state.running.length {
+                const entry=clone<_RunningEntry>(state.running[i]);
+                match entry.worker.poll() {
+                    Ok(value)=>{match value{
+                        WorkerPoll.Ready(result)=>{
+                            if entry.cancelled{_setTicketById(state,entry.ticket,WorkerTicketState.Cancelled);}
+                            else{_setTicketById(state,entry.ticket,WorkerTicketState.Ready(result));}
+                            state.tickets.delete(entry.ticket);completed+=1;
+                        },
+                        WorkerPoll.Cancelled=>{_setTicketById(state,entry.ticket,WorkerTicketState.Cancelled);state.tickets.delete(entry.ticket);completed+=1;},
+                        WorkerPoll.Pending=>{next.push(entry);}
+                    }},
+                    Err(message)=>{_setTicketById(state,entry.ticket,WorkerTicketState.Failed(message));state.tickets.delete(entry.ticket);completed+=1;}
+                }
+                i+=1;
+            }
+            state.running=next;completed+=_admitQueued(state);return completed;
+        });
+    }
+    export fn WorkerPool.cancel(self:&Self,ticket:&WorkerTicket):bool {
+        return write(self._state,(state:&mut _PoolState):bool=>{
+            match state.tickets.get(ticket._id) {
+                null=>{return false;},
+                current:WorkerTicket=>{
+                    match current.state(){WorkerTicketState.Pending=>{},_=>{return false;}}
+                    if state.queue.has(ticket._id){state.queue.delete(ticket._id);_setTicket(current,WorkerTicketState.Cancelled);state.tickets.delete(ticket._id);return true;}
+                    let i=0;
+                    while i<state.running.length {
+                        if state.running[i].ticket==ticket._id {
+                            let entry=clone<_RunningEntry>(state.running[i]);entry.cancelled=true;entry.worker.cancel();state.running[i]=entry;
+                            _setTicket(current,WorkerTicketState.Cancelled);return true;
+                        }
+                        i+=1;
+                    }
+                    return false;
+                }
+            }
+        });
+    }
+    export fn WorkerPool.active(self:&Self):int=>read(self._state,state=>state.running.length);
+    export fn WorkerPool.queued(self:&Self):int=>read(self._state,state=>state.queue.size());
+    export fn WorkerPool.closed(self:&Self):bool=>read(self._state,state=>state.closed);
+    struct _ShutdownPlan {running:_RunningEntry[];queued:int[];alreadyClosed:bool;}
+    export fn WorkerPool.shutdown(self:&Self):Result<null,string> {
+        const plan=write(self._state,(state:&mut _PoolState):_ShutdownPlan=>{
+            if state.closed{return new _ShutdownPlan{running:[],queued:[],alreadyClosed:true};}
+            const queued=state.queue.keys();
+            const running=clone<_RunningEntry[]>(state.running);
+            state.closed=true;state.running=[];state.queue=Map<int,bool>.make();
+            return new _ShutdownPlan{running:running,queued:queued,alreadyClosed:false};
+        });
+        if plan.alreadyClosed{return Ok(null);}
+        let i=0;
+        while i<plan.queued.length {
+            _setTicketInPool(self._state,plan.queued[i],WorkerTicketState.Cancelled);
+            write(self._state,state=>{state.tickets.delete(plan.queued[i]);});
+            i+=1;
+        }
+        let failure:string|null=null;i=0;
+        while i<plan.running.length {
+            const entry=clone<_RunningEntry>(plan.running[i]);
+            _setTicketInPool(self._state,entry.ticket,WorkerTicketState.Cancelled);
+            entry.worker.cancel();
+            match entry.worker.join(){Ok(_)=>{},Err(message)=>{if failure==null{failure=message;}}}
+            write(self._state,state=>{state.tickets.delete(entry.ticket);});
+            i+=1;
+        }
+        match failure{message:string=>{return Err(message);},null=>{return Ok(null);}}
+    }
+    export async fn WorkerPool.awaitTicket(pool:WorkerPool,ticket:WorkerTicket):Result<u64,string> {
+        while true {
+            pool.poll();
+            match ticket.state() {
+                WorkerTicketState.Ready(value)=>{return Ok(value);},
+                WorkerTicketState.Cancelled=>{return Err("worker ticket was cancelled");},
+                WorkerTicketState.Failed(message)=>{return Err(message);},
+                WorkerTicketState.Pending=>{await ownFuture(sleep(1));}
+            }
+        }
+    }
+}

@@ -17,7 +17,7 @@
 #include <fenv.h>
 #include <stdatomic.h>
 #include <time.h>
-_Static_assert(sizeof(float)==4 && sizeof(double)==8 && FLT_RADIX==2 && FLT_MANT_DIG==24 && DBL_MANT_DIG==53,"Veyra requires IEEE binary32/binary64");
+_Static_assert(sizeof(float)==4 && sizeof(double)==8 && FLT_RADIX==2 && FLT_MANT_DIG==24 && DBL_MANT_DIG==53,"Teyra requires IEEE binary32/binary64");
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -48,7 +48,7 @@ __attribute__((unused)) static void vr_free_external(void *allocation) { free(al
 
 typedef struct { size_t len; uint16_t *data; } VStr;
 /* The payload owns the immutable UTF-16 contents and an atomic shared count.
-   String hashing and equality are Veyra code in std/hash; the runtime keeps
+   String hashing and equality are Teyra code in std/hash; the runtime keeps
    no cached fingerprint or second key state. */
 typedef struct { _Atomic size_t references; } VStrPayload;
 typedef void (*VClone)(void *, const void *, void *);
@@ -83,7 +83,7 @@ typedef struct {
 static const VHost *host;
 void vr_set_host(const VHost *api) { host = api; }
 /* x86 CPUID and XGETBV probe used by std/hardware. The result is ten native
-   u64 cells so the Veyra side never depends on a C aggregate layout:
+   u64 cells so the Teyra side never depends on a C aggregate layout:
      0 max basic leaf, 1..4 leaf 1 EAX/EBX/ECX/EDX,
      5..8 leaf 7 subleaf 0 EAX/EBX/ECX/EDX, 9 XCR0.
    XCR0 is written only when leaf 1 advertises both XSAVE and OSXSAVE, so
@@ -138,7 +138,7 @@ _Noreturn void vr_fail(int32_t code) {
         case 18: message = "cannot restore execution context inside synchronous context"; break;
         case 19: message = "invalid native dispatch state"; break;
     }
-    fprintf(stderr, "Veyra runtime error: %s\n", message);
+    fprintf(stderr, "Teyra runtime error: %s\n", message);
     fflush(NULL);
     exit(70);
 }
@@ -185,7 +185,7 @@ static void str_ensure_unique(VStr *value) {
 /* String copies reuse header blocks from a bounded per-thread list; the
    runtime end releases it. Dev modules stay synchronous and avoid native TLS,
    as for the context head below. */
-#ifdef VEYRA_DEV_MODULE
+#ifdef TEYRA_DEV_MODULE
 #define VR_STRING_LOCAL
 #else
 #define VR_STRING_LOCAL _Thread_local
@@ -545,11 +545,11 @@ void *vr_weak_clone_in(VShared *s,void *context) {(void)context;return vr_weak_c
 void *vr_weak_upgrade(VShared *s) {return s && s->strong ? vr_shared_clone(s) : NULL;}
 void vr_weak_drop(VShared *s) {if(s){if(!s->weak)vr_fail(12);s->weak--;if(!s->weak){if(s->strong)vr_fail(12);free(s);}}}
 void vr_weak_drop_in(VShared *s,void *context) {(void)context;vr_weak_drop(s);}
-_Static_assert(offsetof(VBox,data)%_Alignof(max_align_t)==0,"Veyra box payload alignment");
+_Static_assert(offsetof(VBox,data)%_Alignof(max_align_t)==0,"Teyra box payload alignment");
 enum { WORK_ARRAY, WORK_BOX };
 typedef struct { int kind; const void *source; void *target; } OwnershipJob;
 typedef struct { union { OwnershipJob *items; uintptr_t drop_head; }; size_t len, cap; } ArrayWork;
-_Static_assert(sizeof(ArrayWork)==24, "Veyra ownership work context ABI");
+_Static_assert(sizeof(ArrayWork)==24, "Teyra ownership work context ABI");
 static void ownership_job(ArrayWork *work,int kind,const void *source,void *target) {
     if(work->cap==SIZE_MAX)vr_fail(8);
     if(work->len==work->cap) {
@@ -671,7 +671,7 @@ _Static_assert(sizeof(ContextFrame)==24 && _Alignof(ContextFrame)==8,"context fr
 /* macOS keeps dylibs with native TLS alive after dlclose. The current dev
    entry is synchronous and cannot spawn threads, so its generation-local head
    must not register TLS. A threaded dev host needs a host-owned TLS service. */
-#ifdef VEYRA_DEV_MODULE
+#ifdef TEYRA_DEV_MODULE
 #define VR_THREAD_LOCAL
 #else
 #define VR_THREAD_LOCAL _Thread_local
@@ -1245,7 +1245,7 @@ static void print_string(FILE *stream, const VStr *s) {
 void vr_print_string(const VStr *s) { print_string(stdout,s); }
 void vr_eprint_string(const VStr *s) { print_string(stderr,s); }
 void vr_print_array(const VArr *a) { putchar('['); for(size_t i=0;i<a->len;i++) printf(i ? ", %d" : "%d",*(const int32_t *)(a->data+i*a->width)); puts("]"); fflush(stdout); }
-_Noreturn void vr_panic(const VStr *s) { fputs("Veyra panic: ",stderr); print_string(stderr,s); exit(70); }
+_Noreturn void vr_panic(const VStr *s) { fputs("Teyra panic: ",stderr); print_string(stderr,s); exit(70); }
 int32_t vr_float_to_int(double d) { if(!isfinite(d) || d < -2147483648.0 || d >= 2147483648.0) vr_fail(5); return (int32_t)d; }
 typedef struct State { VStr *key; int32_t value; struct State *next; } State;
 static State *states;
@@ -1261,7 +1261,7 @@ void vr_set_state(const VStr *key,int32_t value) {
     vr_state(key,value);
 }
 /* Managed worker transfer keeps the runtime allocation/refcount boundary as a
-   typed pointer move. Veyra owns the value before take and after restore; the
+   typed pointer move. Teyra owns the value before take and after restore; the
    native word is never a second owner and is stored only in an atomic slot. */
 uint64_t vr_text_take(VStr *value) {return (uint64_t)(uintptr_t)value;}
 VStr *vr_text_restore(uint64_t word) {return (VStr *)(uintptr_t)word;}
@@ -1277,7 +1277,7 @@ void vr_runtime_end(void) { if(ui_runtime_cleanup){ui_runtime_cleanup();ui_runti
 
 /* Stable out-pointer ABI: all present Result payloads occupy one 8-byte word. */
 typedef struct { uint64_t tag; union { VStr *text; VArr *items; int32_t integer; uint8_t boolean; double floating; } payload; } VResult;
-_Static_assert(sizeof(VResult)==16,"Veyra Result ABI requires 64-bit pointers");
+_Static_assert(sizeof(VResult)==16,"Teyra Result ABI requires 64-bit pointers");
 static VStr *ascii_string(const char *text) {
     size_t len=strlen(text);uint16_t small[64];
     uint16_t *units=len<=64?small:allocate(len,sizeof(uint16_t));

@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 server=${1:?pinned grpc-go interop server}
-client=${2:?Veyra TLS unary fixture}
+client=${2:?Teyra TLS unary fixture}
 grpcurl=${3:?pinned grpcurl wire reference}
 schema=${4:?local interop unary schema}
 pki=${5:?synthetic server certificate directory}
@@ -63,7 +63,7 @@ exercise bad-pin pin 'server pin rejected'
 exercise echo-after-rejections echo 'TLS-only typed unary reply and application header matched'
 
 test "$(grep -Ec ': read HEADERS .*stream=1' "$out/server.log")" = 4
-printf '%s\n' 'peer received four application requests from seven Veyra connections'
+printf '%s\n' 'peer received four application requests from seven Teyra connections'
 if [[ "$group" == detailed ]]; then
     exercise detailed-echo echo 'detailed TLS-only unary success matched' detailed
     exercise detailed-aborted application-error 'detailed TLS-only ABORTED retained its header and decoded message' detailed

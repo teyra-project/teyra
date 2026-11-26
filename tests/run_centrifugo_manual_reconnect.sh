@@ -11,7 +11,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-manual-reconnect.XXXXXX")"
 server_pid=""
 port=27884
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
 probe="$task_dir/.manualreconnect-probe"
 client="$probe/out/manual-reconnect"
 logs="$task_dir/logs"
@@ -29,27 +29,27 @@ cleanup() {
 trap cleanup EXIT
 printf 'stage=lock-acquired tmp=%s\n' "$tmp" > "$trace"
 mkdir -p "$logs" "$probe/std/net" "$probe/tests" "$probe/out"
-cp "$task_dir/std/net_websocket_frame.ve" "$probe/std/net/websocket_frame.ve"
-cp "$task_dir/std/net_websocket_handshake.ve" "$probe/std/net/websocket_handshake.ve"
-cp "$task_dir/std/net_websocket_client.ve" "$probe/std/net/websocket_client.ve"
-cp "$task_dir/std/net_centrifugo.ve" "$probe/std/net/centrifugo.ve"
-sed 's#"std/net/websocket/frame"#"./websocket_frame.ve"#g; s#"std/net/websocket/handshake"#"./websocket_handshake.ve"#g' "$probe/std/net/websocket_client.ve" > "$probe/std/net/websocket_client.ve.tmp"
-mv "$probe/std/net/websocket_client.ve.tmp" "$probe/std/net/websocket_client.ve"
-sed 's#"std/net/websocket/client"#"./websocket_client.ve"#g; s#"std/net/websocket/frame"#"./websocket_frame.ve"#g' "$probe/std/net/centrifugo.ve" > "$probe/std/net/centrifugo.ve.tmp"
-mv "$probe/std/net/centrifugo.ve.tmp" "$probe/std/net/centrifugo.ve"
-sed 's#../../std/net_centrifugo.ve#../std/net/centrifugo.ve#g; s#../../std/net_websocket_client.ve#../std/net/websocket_client.ve#g' "$task_dir/tests/fixtures/centrifugo_manual_reconnect.ve" > "$probe/tests/manual_reconnect.ve"
+cp "$task_dir/std/net_websocket_frame.te" "$probe/std/net/websocket_frame.te"
+cp "$task_dir/std/net_websocket_handshake.te" "$probe/std/net/websocket_handshake.te"
+cp "$task_dir/std/net_websocket_client.te" "$probe/std/net/websocket_client.te"
+cp "$task_dir/std/net_centrifugo.te" "$probe/std/net/centrifugo.te"
+sed 's#"std/net/websocket/frame"#"./websocket_frame.te"#g; s#"std/net/websocket/handshake"#"./websocket_handshake.te"#g' "$probe/std/net/websocket_client.te" > "$probe/std/net/websocket_client.te.tmp"
+mv "$probe/std/net/websocket_client.te.tmp" "$probe/std/net/websocket_client.te"
+sed 's#"std/net/websocket/client"#"./websocket_client.te"#g; s#"std/net/websocket/frame"#"./websocket_frame.te"#g' "$probe/std/net/centrifugo.te" > "$probe/std/net/centrifugo.te.tmp"
+mv "$probe/std/net/centrifugo.te.tmp" "$probe/std/net/centrifugo.te"
+sed 's#../../std/net_centrifugo.te#../std/net/centrifugo.te#g; s#../../std/net_websocket_client.te#../std/net/websocket_client.te#g' "$task_dir/tests/fixtures/centrifugo_manual_reconnect.te" > "$probe/tests/manual_reconnect.te"
 printf 'stage=overlay-ready\n' >> "$trace"
-shasum -a 256 "$task_dir/std/net_centrifugo.ve" "$task_dir/tests/fixtures/centrifugo_manual_reconnect.ve" > "$logs/db-08-manual-reconnect-source.sha256"
+shasum -a 256 "$task_dir/std/net_centrifugo.te" "$task_dir/tests/fixtures/centrifugo_manual_reconnect.te" > "$logs/db-08-manual-reconnect-source.sha256"
 shasum -a 256 "$compiler" > "$logs/db-08-manual-reconnect-compiler.sha256"
 shasum -a 256 "$centrifugo" > "$logs/db-08-manual-reconnect-server.sha256"
 shasum -a 256 "$task_dir/tests/run_centrifugo_manual_reconnect.sh" > "$logs/db-08-manual-reconnect-runner.sha256"
 "$compiler" --version > "$logs/db-08-manual-reconnect-compiler.txt" 2>&1
 set +e
-"$compiler" check "$probe/tests/manual_reconnect.ve" > "$logs/db-08-manual-reconnect-source-check.log" 2>&1
+"$compiler" check "$probe/tests/manual_reconnect.te" > "$logs/db-08-manual-reconnect-source-check.log" 2>&1
 status=$?; printf '%s\n' "$status" > "$logs/db-08-manual-reconnect-source-check.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi
 rm -f "$client"
-"$compiler" build "$probe/tests/manual_reconnect.ve" -o "$client" > "$logs/db-08-manual-reconnect-build.log" 2>&1
+"$compiler" build "$probe/tests/manual_reconnect.te" -o "$client" > "$logs/db-08-manual-reconnect-build.log" 2>&1
 status=$?; printf '%s\n' "$status" > "$logs/db-08-manual-reconnect-build.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi
 set -e
@@ -83,14 +83,14 @@ lsof -nP -iTCP:"$port" -sTCP:LISTEN > "$logs/db-08-manual-reconnect-listener.txt
 run_client() {
   local mode="$1" log="$2" epoch="${3:-}"; shift 3
   set +e
-  VEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" VEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" VEYRA_MANUAL_RECONNECT_MODE="$mode" VEYRA_MANUAL_RECONNECT_EPOCH="$epoch" "$client" > "$logs/$log" 2>&1
+  TEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" TEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" TEYRA_MANUAL_RECONNECT_MODE="$mode" TEYRA_MANUAL_RECONNECT_EPOCH="$epoch" "$client" > "$logs/$log" 2>&1
   local result=$?
   set -e
   printf '%s\n' "$result" > "$logs/$log.exit"
   return "$result"
 }
 set +e
-VEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" VEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" VEYRA_MANUAL_RECONNECT_MODE=start "$client" > "$logs/db-08-manual-reconnect-start.log" 2>&1
+TEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" TEYRA_CENTRIFUGO_SUBSCRIPTION_TOKEN="$subscription_token" TEYRA_MANUAL_RECONNECT_MODE=start "$client" > "$logs/db-08-manual-reconnect-start.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-manual-reconnect-start.exit"
 set -e

@@ -1,0 +1,138 @@
+import {clone,share,read,write} from "std/memory";
+import {readBytes} from "std/fs";
+import {args} from "std/process";
+import {print,eprint} from "std/io";
+import {toString} from "std/text";
+import {monotonicNanos} from "std/time";
+import {IoLoop} from "std/io_loop";
+import {Poll,ownFuture} from "std/tasks";
+import {StreamRole} from "std/net/stream";
+import {TcpListener} from "std/tcp_server";
+import {TlsServerProtocol,ClientCertificatePolicy,newTlsServerContext} from "std/server/tls";
+import {newH2TlsConnection} from "std/http2/tls";
+import {H2ServerLimits,newH2ServerConnection} from "std/http2/server";
+import {GrpcMetadata,GrpcStatusCode,GrpcUnaryResult} from "std/grpc/unary_mapping";
+import {ServiceTlsTarget,makeServiceRuntime} from "std/service/runtime";
+import {GrpcMtlsUnaryCallContext,GrpcMtlsUnaryInterceptor,bindGrpcMtlsUnary,dispatchGrpcMtlsUnaryIntercepted,
+    dispatchGrpcMtlsUnaryWithMetadata} from "std/service/grpc/transport";
+import {contract,route,isPing} from "../service_grpc_metadata/peer.te";
+
+type Reply=GrpcUnaryResult<Result<u8[],GrpcStatusCode>>;
+
+fn metadataPair(metadata:&GrpcMetadata[]):bool{
+    let values:string[]=[];
+    for(let i=0;i<metadata.length;i+=1){
+        if metadata[i].name=="x-proof-id"{values.push(metadata[i].value);}
+    }
+    return values.length==2&&values[0]=="first"&&values[1]=="second";
+}
+
+fn samePeer(observed:&u8[],expected:&u8[]):bool{
+    if observed.length!=32||expected.length!=32{return false;}
+    for(let i=0;i<observed.length;i+=1){if observed[i]!=expected[i]{return false;}}
+    return true;
+}
+
+fn inspect(context:&GrpcMtlsUnaryCallContext,expectedPeer:&u8[]):Result<null,GrpcStatusCode>{
+    const now=monotonicNanos();
+    if context.tenant!="west"||context.service!="Metadata"||context.method!="Echo"||
+        context.methodPath!="/proof.Metadata/Echo"||context.version!=1||context.authority!="localhost"||
+        context.deadlineNanos<=now||context.deadlineNanos-now>u64(1500000000)||
+        !samePeer(&context.peerSha256,expectedPeer)||!metadataPair(&context.metadata){
+        return Err(GrpcStatusCode.InvalidArgument);
+    }
+    for(let i=0;i<context.metadata.length;i+=1){
+        const field=&context.metadata[i];
+        if field.name=="x-proof-decision"{
+            match field.value{
+                "allow"=>{return Ok(null);},
+                "decline"=>{return Err(GrpcStatusCode.FailedPrecondition);},
+                "invalid"=>{return Err(GrpcStatusCode.Success);},
+                _=>{return Err(GrpcStatusCode.InvalidArgument);}
+            }
+        }
+    }
+    return Err(GrpcStatusCode.InvalidArgument);
+}
+
+async fn serve(loop:IoLoop,root:string,path:string,mode:string):Result<null,string>{
+    const policy=newTlsServerContext(root+"/server.pem",root+"/server.key",TlsServerProtocol.Http2,
+        ClientCertificatePolicy.Required,root+"/ca.pem")?;
+    defer{policy.close();}
+    const listener=TcpListener.bindIpv4("127.0.0.1",0)?;
+    defer{listener.shutdown();}
+    const port=listener.localPort();
+    const endpoint=new ServiceTlsTarget{host:"127.0.0.1",port:port,authority:"localhost"};
+    const fingerprint=readBytes(root+"/approved.sha256")?;
+    let settings=route("Echo",&endpoint,&fingerprint);
+    settings.maxDurationMs=1500;
+    const runtime=match makeServiceRuntime([settings]){
+        Ok(value)=>value,
+        Err(_)=>{return Err("cannot configure interceptor fixture");}
+    };
+    const schema=contract(&path)?;
+    const maxPayload=match mode{"decline"=>1,_=>64};
+    const binding=bindGrpcMtlsUnary(&schema,0,"west","Metadata",1,&endpoint,maxPayload)?;
+    print("ready "+toString(port));
+    const accepted=(await ownFuture(listener.acceptTlsByteStream(&policy,&loop,monotonicNanos()+4000000000)))?;
+    const tls=newH2TlsConnection(accepted,StreamRole.Server,1,32768)?;
+    const connection=newH2ServerConnection(tls,new H2ServerLimits{maxStreams:1,maxWriteBytes:8192,
+        maxQueuedOutputBytes:8192,ioTimeoutNanos:4000000000})?;
+    defer{connection.close();}
+    const inspections=share(0);
+    const invoked=share(0);
+    const interceptor:GrpcMtlsUnaryInterceptor=context=>{
+        write(inspections,calls=>{calls+=1;});
+        if runtime.active()!=1{return Err(GrpcStatusCode.Internal);}
+        return inspect(context,&fingerprint);
+    };
+    const handler:fn(&u8[],&GrpcMetadata[]):Reply=(payload,metadata)=>{
+        write(invoked,calls=>{calls+=1;});
+        const expected=match mode{"legacy"=>0,_=>1};
+        if runtime.active()!=1||read(inspections,count=>count)!=expected||!isPing(payload)||!metadataPair(metadata){
+            return new Reply{value:Err(GrpcStatusCode.Internal),headers:[],trailers:[]};
+        }
+        return new Reply{value:Ok(clone(payload)),headers:[new GrpcMetadata{name:"x-proof-header",value:"admitted"}],
+            trailers:[new GrpcMetadata{name:"x-proof-trailer",value:"finished"}]};
+    };
+    const serving=connection.serve((request,stream)=>{
+        const deadline=monotonicNanos()+3500000000;
+        if mode=="legacy"{
+            return dispatchGrpcMtlsUnaryWithMetadata(clone(binding),clone(runtime),request,stream,deadline,
+                (payload:&u8[],metadata:&GrpcMetadata[]):Reply=>handler(payload,metadata));
+        }
+        return dispatchGrpcMtlsUnaryIntercepted(clone(binding),clone(runtime),request,stream,deadline,clone(interceptor),clone(handler));
+    });
+    const stats=(await ownFuture(serving))?;
+    const inspected=read(inspections,count=>count);
+    const providers=read(invoked,count=>count);
+    const expectedChecks=match mode{"wrong-peer"=>0,"legacy"=>0,_=>1};
+    const expectedCalls=match mode{"allow"=>1,"legacy"=>1,_=>0};
+    if inspected!=expectedChecks||providers!=expectedCalls||runtime.active()!=0||
+        stats.started!=1||stats.completed!=1||stats.failed!=0||stats.receivedBytes!=stats.acknowledgedBytes{
+        return Err("interceptor, provider, credit or route lease did not settle");
+    }
+    if expectedCalls==1&&stats.receivedBytes!=u64(11){return Err("admitted call did not credit its complete request");}
+    print("case "+mode+" interceptor "+toString(inspected)+" provider "+toString(providers)+" leases 0");
+    return Ok(null);
+}
+
+fn main():int{
+    const values=match args(){Ok(value)=>value,Err(error)=>{eprint(error);return 2;}};
+    if values.length!=3{eprint("expected PKI directory, schema path and interceptor case");return 2;}
+    const mode=values[2];
+    if mode!="allow"&&mode!="decline"&&mode!="invalid"&&mode!="wrong-peer"&&mode!="legacy"{return 2;}
+    const loop=IoLoop.make();
+    defer{loop.close();}
+    const task=serve(clone(loop),values[0],values[1],mode);
+    defer{task.cancel();}
+    match loop.driveFuture(task,8500,1000){
+        Ok(polled)=>{match polled{
+            Poll.Ready(result)=>{match result{Ok(_)=>{return 0;},Err(error)=>{eprint(error);return 3;}}},
+            _=>{}
+        }},
+        Err(_)=>{}
+    }
+    eprint("unary interceptor fixture exceeded its process bound");
+    return 4;
+}

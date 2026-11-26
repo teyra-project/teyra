@@ -1,0 +1,351 @@
+// Bounded Teyra source execution: compile, cache, execute and diagnose user
+// modules in a child process.
+//
+// The module text never becomes code in the calling process. A generated
+// driver imports the user module and evaluates one exported function. Sandbox
+// mode first rejects imports, native declarations, unsafe blocks, macros and
+// attributes; trusted mode allows them. Process isolation is not an OS sandbox:
+// sandbox-mode user code has no import path to std I/O, filesystem, network or
+// process APIs, and the driver exchanges one input and one output file.
+import {outputLimited,ProcessResult} from "std/process";
+import {readText,writeText,readDirectory,kind,FileKind,createDirectory,removeFile,removeDirectory} from "std/fs";
+import {join} from "std/path";
+import {Json,parse} from "std/json";
+import {sha256,hex} from "std/crypto/sha256_stream";
+import {utf8,trim,slice,codeUnitAt} from "std/text";
+import {share,read,write,clone} from "std/memory";
+import {monotonicNanos} from "std/time";
+
+export enum SourceProfile { Sandbox, Trusted }
+export enum SourceMode { Integer, Text }
+export enum SourceErrorKind { InvalidOptions, Rejected, CompileFailed, ExecutionFailed, Timeout, OutputLimit, Closed, Cache }
+
+export struct SourceOptions {
+    compiler:string;
+    workRoot:string;
+    target:string;
+    release:bool;
+    timeoutMillis:int;
+}
+
+struct _ProgramState {
+    source:string;
+    cacheDir:string;
+    executable:string;
+    key:string;
+    compilerVersion:string;
+    profile:SourceProfile;
+    mode:SourceMode;
+    timeoutMillis:int;
+    closed:bool;
+    cached:bool;
+}
+
+export struct SourceProgram { private _state: Shared<_ProgramState>; }
+
+fn _tag(kind:SourceErrorKind):string{
+    match kind {
+        SourceErrorKind.InvalidOptions=>{return "options:";},
+        SourceErrorKind.Rejected=>{return "rejected:";},
+        SourceErrorKind.CompileFailed=>{return "compile:";},
+        SourceErrorKind.ExecutionFailed=>{return "execute:";},
+        SourceErrorKind.Timeout=>{return "timeout:";},
+        SourceErrorKind.OutputLimit=>{return "output:";},
+        SourceErrorKind.Closed=>{return "closed:";},
+        SourceErrorKind.Cache=>{return "cache:";}
+    }
+}
+
+export fn sourceErrorKind(message:&string):SourceErrorKind{
+    if message.startsWith("options:"){return SourceErrorKind.InvalidOptions;}
+    if message.startsWith("rejected:"){return SourceErrorKind.Rejected;}
+    if message.startsWith("compile:"){return SourceErrorKind.CompileFailed;}
+    if message.startsWith("execute:"){return SourceErrorKind.ExecutionFailed;}
+    if message.startsWith("timeout:"){return SourceErrorKind.Timeout;}
+    if message.startsWith("output:"){return SourceErrorKind.OutputLimit;}
+    if message.startsWith("closed:"){return SourceErrorKind.Closed;}
+    return SourceErrorKind.Cache;
+}
+
+fn _error(kind:SourceErrorKind,message:string):string=>_tag(kind)+message;
+
+fn _validate(options:&SourceOptions):Result<null,string>{
+    if options.compiler.length==0||options.compiler.length>4096||!options.compiler.startsWith("/"){
+        return Err(_error(SourceErrorKind.InvalidOptions,"compiler path must be absolute"));
+    }
+    if options.workRoot.length==0||options.workRoot.length>4096||!options.workRoot.startsWith("/")||options.workRoot.indexOf("..")>=0{
+        return Err(_error(SourceErrorKind.InvalidOptions,"work root must be an absolute normalized path"));
+    }
+    if options.timeoutMillis<1000||options.timeoutMillis>600000{
+        return Err(_error(SourceErrorKind.InvalidOptions,"timeout must be 1000..600000 ms"));
+    }
+    if options.target.length>256||options.target.indexOf("\"")>=0||options.target.indexOf("\n")>=0{
+        return Err(_error(SourceErrorKind.InvalidOptions,"invalid target"));
+    }
+    return Ok(null);
+}
+
+fn _identStart(unit:int):bool=>(unit>=65&&unit<=90)||(unit>=97&&unit<=122)||unit==95;
+fn _identContinue(unit:int):bool=>_identStart(unit)||(unit>=48&&unit<=57);
+
+fn _sandboxAccepted(source:&string):Result<null,string>{
+    let i=0;
+    while i<source.length{
+        const unit=match codeUnitAt(source,i){Ok(value)=>value,Err(_)=>{return Err(_error(SourceErrorKind.Rejected,"invalid source text"));}};
+        if unit==34{
+            i+=1;
+            while i<source.length{
+                const next=match codeUnitAt(source,i){Ok(value)=>value,Err(_)=>{return Err(_error(SourceErrorKind.Rejected,"unterminated string"));}};
+                if next==92{i+=2;}else{if next==34{i+=1;break;}i+=1;}
+            }
+            continue;
+        }
+        if unit==47&&i+1<source.length{
+            const next=match codeUnitAt(source,i+1){Ok(value)=>value,Err(_)=>{return Err(_error(SourceErrorKind.Rejected,"invalid comment"));}};
+            if next==47{
+                i+=2;
+                while i<source.length{
+                    const current=match codeUnitAt(source,i){Ok(value)=>value,Err(_)=>{return Err(_error(SourceErrorKind.Rejected,"invalid comment"));}};
+                    i+=1;
+                    if current==10{break;}
+                }
+                continue;
+            }
+            if next==42{
+                i+=2;let closed=false;
+                while i+1<source.length{
+                    const current=match codeUnitAt(source,i){Ok(value)=>value,Err(_)=>{return Err(_error(SourceErrorKind.Rejected,"invalid comment"));}};
+                    const after=match codeUnitAt(source,i+1){Ok(value)=>value,Err(_)=>{return Err(_error(SourceErrorKind.Rejected,"invalid comment"));}};
+                    if current==42&&after==47{i+=2;closed=true;break;}
+                    i+=1;
+                }
+                if !closed{return Err(_error(SourceErrorKind.Rejected,"unterminated block comment"));}
+                continue;
+            }
+        }
+        if unit==64{return Err(_error(SourceErrorKind.Rejected,"sandbox source cannot use attributes"));}
+        if _identStart(unit){
+            const start=i;
+            while i<source.length{
+                const current=match codeUnitAt(source,i){Ok(value)=>value,Err(_)=>{return Err(_error(SourceErrorKind.Rejected,"invalid identifier"));}};
+                if !_identContinue(current){break;}
+                i+=1;
+            }
+            const word=slice(source,start,i);
+            if word=="import"||word=="native"||word=="unsafe"||word=="macro"||word=="extern"||word=="asm"{
+                return Err(_error(SourceErrorKind.Rejected,"sandbox source cannot use "+word));
+            }
+            continue;
+        }
+        i+=1;
+    }
+    return Ok(null);
+}
+
+fn _driver(mode:SourceMode):string{
+    let modeName="text";let evaluate="const value=readText(values[1])?;\n    writeText(values[2],evaluate(value))?;";
+    if mode==SourceMode.Integer{
+        modeName="int";
+        evaluate="const parsed=parse(readText(values[1])?)?;\n    const number=match parsed.asInt(){Ok(found)=>found,Err(_)=>{return Err(\"input is not an integer\");}};\n    writeText(values[2],evaluate(i64(number)).toString())?;";
+    }
+    return "import {args} from \"std/process\";\n"+
+        "import {readText,writeText} from \"std/fs\";\n"+
+        "import {parse} from \"std/json\";\n"+
+        "import {evaluate} from \"./mod.te\";\n"+
+        "fn run():Result<int,string>{\n"+
+        "    const values=args()?;\n"+
+        "    if values.length!=3{return Err(\"mode, input and output are required\");}\n"+
+        "    if values[0]!=\""+modeName+"\"{return Err(\"unexpected evaluation mode\");}\n"+
+        "    "+evaluate+"\n"+
+        "    return Ok(0);\n"+
+        "}\n"+
+        "fn main():int{match run(){Ok(code)=>{return code;},Err(message)=>{return 1;}}}\n";
+}
+
+fn _removeTree(path:&string,depth:int):Result<null,string>{
+    if depth>16{return Err(_error(SourceErrorKind.Cache,"source cache tree exceeds16 levels"));}
+    match kind(path)? {
+        null=>{return Ok(null);},
+        FileKind.File=>{removeFile(path)?;return Ok(null);},
+        FileKind.Directory=>{
+            const entries=readDirectory(path)?;
+            if entries.length>4096{return Err(_error(SourceErrorKind.Cache,"source cache directory exceeds4096 entries"));}
+            let i=0;
+            while i<entries.length{
+                const child=join(path,entries[i])?;
+                _removeTree(child,depth+1)?;
+                i+=1;
+            }
+            removeDirectory(path)?;
+            return Ok(null);
+        },
+        _=>{return Err(_error(SourceErrorKind.Cache,"source cache path is not a file or directory"));}
+    }
+}
+
+fn _diagnostic(result:&ProcessResult):string{
+    let text=trim(result.stderr);
+    if text.length==0{text=trim(result.stdout);}
+    if text.length>65536{text=slice(text,0,65536);}
+    return text;
+}
+
+fn _compilerVersion(options:&SourceOptions):Result<string,string>{
+    const result=outputLimited(options.compiler,["--version"],options.workRoot,30000,65536)?;
+    if result.status!=0{return Err(_error(SourceErrorKind.CompileFailed,"compiler --version failed: "+_diagnostic(&result)));}
+    return Ok(trim(result.stdout));
+}
+
+fn _cacheKey(options:&SourceOptions,profile:SourceProfile,mode:SourceMode,source:&string,compilerVersion:&string):Result<string,string>{
+    let modeName="text";if mode==SourceMode.Integer{modeName="int";}
+    let profileName="trusted";if profile==SourceProfile.Sandbox{profileName="sandbox";}
+    const identity="teyra-source-v1\0"+compilerVersion+"\0"+options.target+"\0"+profileName+"\0"+modeName+"\0"+source;
+    const bytes=utf8(identity)?;
+    return Ok(hex(sha256(bytes)));
+}
+
+export fn compile(source:&string,options:&SourceOptions,profile:SourceProfile,mode:SourceMode):Result<SourceProgram,string>{
+    _validate(options)?;
+    if source.length==0||source.length>262144{return Err(_error(SourceErrorKind.Rejected,"source must contain 1..256 Ki UTF-16 units"));}
+    if profile==SourceProfile.Sandbox{_sandboxAccepted(source)?;}
+    const compilerVersion=_compilerVersion(options)?;
+    const key=_cacheKey(options,profile,mode,source,&compilerVersion)?;
+    const cacheRoot=join(options.workRoot,"cache")?;
+    match kind(cacheRoot)? {
+        null=>{createDirectory(cacheRoot)?;},
+        FileKind.Directory=>{},
+        _=>{return Err(_error(SourceErrorKind.Cache,"source cache root is not a directory"));}
+    }
+    const cacheDir=join(cacheRoot,key)?;
+    const executable=join(cacheDir,"program")?;
+    const marker=join(cacheDir,".ok")?;
+    let cached=false;
+    if match kind(cacheDir)? {FileKind.Directory=>true,_=>false} {
+        if match kind(executable)? {FileKind.File=>true,_=>false} {
+            if match kind(marker)? {FileKind.File=>true,_=>false} {
+                cached=trim(readText(marker)?)==key;
+            }
+        }
+    }
+    if !cached{
+        _removeTree(cacheDir,0)?;
+        createDirectory(cacheDir)?;
+        const modPath=join(cacheDir,"mod.te")?;
+        const driverPath=join(cacheDir,"driver.te")?;
+        writeText(modPath,source)?;
+        writeText(driverPath,_driver(mode))?;
+        let arguments:string[]=["build",driverPath];
+        if options.release{arguments.push("--release");}
+        if options.target.length!=0{arguments.push("--target");arguments.push(options.target);}
+        arguments.push("-o");arguments.push(executable);
+        const built=outputLimited(options.compiler,arguments,cacheDir,options.timeoutMillis,1048576)?;
+        if built.status!=0{return Err(_error(SourceErrorKind.CompileFailed,_diagnostic(&built)));}
+        if !(match kind(executable)? {FileKind.File=>true,_=>false}){
+            return Err(_error(SourceErrorKind.CompileFailed,"compiler did not publish an executable"));
+        }
+        writeText(marker,key)?;
+    }
+    return Ok(new SourceProgram{_state:share(new _ProgramState{
+        source:clone(source),cacheDir:cacheDir,executable:executable,key:key,compilerVersion:compilerVersion,
+        profile:profile,mode:mode,timeoutMillis:options.timeoutMillis,closed:false,cached:cached
+    })});
+}
+
+export fn SourceProgram.source(self:&Self):string=>read(self._state,state=>clone(state.source));
+export fn SourceProgram.key(self:&Self):string=>read(self._state,state=>clone(state.key));
+export fn SourceProgram.executable(self:&Self):string=>read(self._state,state=>clone(state.executable));
+export fn SourceProgram.compilerVersion(self:&Self):string=>read(self._state,state=>clone(state.compilerVersion));
+export fn SourceProgram.profile(self:&Self):SourceProfile=>read(self._state,state=>state.profile);
+export fn SourceProgram.mode(self:&Self):SourceMode=>read(self._state,state=>state.mode);
+export fn SourceProgram.cached(self:&Self):bool=>read(self._state,state=>state.cached);
+export fn SourceProgram.closed(self:&Self):bool=>read(self._state,state=>state.closed);
+
+fn _parseI64(text:&string):Result<i64,string>{
+    const value=trim(text);
+    if value.length==0||value.length>32{return Err(_error(SourceErrorKind.ExecutionFailed,"invalid integer output"));}
+    let i=0;let negative=false;
+    const first=match codeUnitAt(value,0){Ok(unit)=>unit,Err(_)=>{return Err(_error(SourceErrorKind.ExecutionFailed,"invalid integer output"));}};
+    if first==45{negative=true;i=1;}
+    if i>=value.length{return Err(_error(SourceErrorKind.ExecutionFailed,"invalid integer output"));}
+    let any=false;let result=u64(0);
+    let limit=u64(9223372036854775807);if negative{limit=u64(9223372036854775808);}
+    while i<value.length{
+        const unit=match codeUnitAt(value,i){Ok(found)=>found,Err(_)=>{return Err(_error(SourceErrorKind.ExecutionFailed,"invalid integer output"));}};
+        if unit<48||unit>57{return Err(_error(SourceErrorKind.ExecutionFailed,"invalid integer output"));}
+        const digit=u64(unit-48);
+        if result>(limit-digit)/u64(10){return Err(_error(SourceErrorKind.ExecutionFailed,"integer output is out of range"));}
+        result=result*u64(10)+digit;any=true;i+=1;
+    }
+    if !any{return Err(_error(SourceErrorKind.ExecutionFailed,"invalid integer output"));}
+    if negative{
+        if result==u64(9223372036854775808){return Ok(i64(-9223372036854775807-1));}
+        return Ok(-i64(result));
+    }
+    return Ok(i64(result));
+}
+
+fn _execute(state:&_ProgramState,modeName:&string,inputPath:&string,outputPath:&string):Result<ProcessResult,string>{
+    const result=outputLimited(state.executable,[modeName,inputPath,outputPath],state.cacheDir,state.timeoutMillis,1048576)?;
+    if result.timedOut{return Err(_error(SourceErrorKind.Timeout,"source execution timed out"));}
+    if result.status!=0{return Err(_error(SourceErrorKind.ExecutionFailed,_diagnostic(&result)));}
+    return Ok(result);
+}
+
+export fn SourceProgram.executeInteger(self:&Self,value:i64):Result<i64,string>{
+    const state=read(self._state,found=>clone(found));
+    if state.closed{return Err(_error(SourceErrorKind.Closed,"source program is closed"));}
+    if state.mode!=SourceMode.Integer{return Err(_error(SourceErrorKind.Rejected,"program is not an integer evaluator"));}
+    const stamp=monotonicNanos().toString();
+    const inputPath=join(state.cacheDir,"in-"+stamp+".json")?;
+    const outputPath=join(state.cacheDir,"out-"+stamp)?;
+    defer { const ignored=removeFile(inputPath); const ignoredOutput=removeFile(outputPath); }
+    writeText(inputPath,value.toString())?;
+    _execute(&state,"int",&inputPath,&outputPath)?;
+    return _parseI64(readText(outputPath)?);
+}
+
+export fn SourceProgram.executeText(self:&Self,value:&string):Result<string,string>{
+    const state=read(self._state,found=>clone(found));
+    if state.closed{return Err(_error(SourceErrorKind.Closed,"source program is closed"));}
+    if state.mode!=SourceMode.Text{return Err(_error(SourceErrorKind.Rejected,"program is not a text evaluator"));}
+    if value.length>1048576{return Err(_error(SourceErrorKind.OutputLimit,"source input exceeds1 Mi UTF-16 units"));}
+    const stamp=monotonicNanos().toString();
+    const inputPath=join(state.cacheDir,"in-"+stamp+".txt")?;
+    const outputPath=join(state.cacheDir,"out-"+stamp)?;
+    defer { const ignored=removeFile(inputPath); const ignoredOutput=removeFile(outputPath); }
+    writeText(inputPath,value)?;
+    _execute(&state,"text",&inputPath,&outputPath)?;
+    const result=readText(outputPath)?;
+    if result.length>1048576{return Err(_error(SourceErrorKind.OutputLimit,"source output exceeds1 Mi UTF-16 units"));}
+    return Ok(result);
+}
+
+export fn SourceProgram.close(self:&Self):bool{
+    return write(self._state,state=>{if state.closed{return false;}state.closed=true;return true;});
+}
+
+export fn SourceProgram.remove(self:&Self):Result<bool,string>{
+    const state=read(self._state,found=>clone(found));
+    write(self._state,current=>{current.closed=true;});
+    _removeTree(state.cacheDir,0)?;
+    return Ok(true);
+}
+
+export fn clearSourceCache(options:&SourceOptions):Result<bool,string>{
+    _validate(options)?;
+    const cacheRoot=join(options.workRoot,"cache")?;
+    _removeTree(cacheRoot,0)?;
+    return Ok(true);
+}
+
+export fn evalInteger(source:&string,options:&SourceOptions,profile:SourceProfile,value:i64):Result<i64,string>{
+    const program=compile(source,options,profile,SourceMode.Integer)?;
+    defer { const ignored=program.remove(); }
+    return program.executeInteger(value);
+}
+
+export fn evalText(source:&string,options:&SourceOptions,profile:SourceProfile,value:&string):Result<string,string>{
+    const program=compile(source,options,profile,SourceMode.Text)?;
+    defer { const ignored=program.remove(); }
+    return program.executeText(value);
+}

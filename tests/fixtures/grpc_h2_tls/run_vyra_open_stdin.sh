@@ -3,14 +3,14 @@ set -euo pipefail
 
 logdir=${1:?usage: run_vyra_open_stdin.sh <log-directory>}
 port=50941
-# VEYRA_TLS_PEER_ROOT holds the prebuilt peer client and test PEM pair.
-# VEYRA_OPENSSL and VEYRA_GTIMEOUT select the host TLS tools.
-peer_root=${VEYRA_TLS_PEER_ROOT:-/tmp/root011-tls-peer}
+# TEYRA_TLS_PEER_ROOT holds the prebuilt peer client and test PEM pair.
+# TEYRA_OPENSSL and TEYRA_GTIMEOUT select the host TLS tools.
+peer_root=${TEYRA_TLS_PEER_ROOT:-/tmp/root011-tls-peer}
 client="$peer_root/peer-client"
 cert="$peer_root/server.pem"
 key="$peer_root/server.key"
-openssl_bin=${VEYRA_OPENSSL:-openssl}
-timeout_bin=${VEYRA_GTIMEOUT:-gtimeout}
+openssl_bin=${TEYRA_OPENSSL:-openssl}
+timeout_bin=${TEYRA_GTIMEOUT:-gtimeout}
 pin=2CFCC93C55EDDE4D6FC7ED9E36C07536AF2643A8177B2F971196D3656B7EC207
 fifo="$logdir/server.stdin"
 server_pid=''

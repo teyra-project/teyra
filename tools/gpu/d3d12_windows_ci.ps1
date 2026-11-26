@@ -1,14 +1,14 @@
 # Direct3D 12 native compile/link gate.
 #
 # Runs on Windows only. It compiles the flat ABI smoke probe with the C
-# compiler, compiles native/gpu/d3d12.cpp into veyra_d3d12.dll with the C++/COM
-# shim and links d3d12/dxgi/d3dcompiler. If a Veyra compiler and the portable
+# compiler, compiles native/gpu/d3d12.cpp into teyra_d3d12.dll with the C++/COM
+# shim and links d3d12/dxgi/d3dcompiler. If a Teyra compiler and the portable
 # GPU core are present, it also checks the Windows-only source gate.
 #
 # The macOS host has no Windows SDK, so d3d12_windows_ci.sh fails closed there.
 param(
     [string]$Configuration = "Release",
-    [string]$Veyra = "",
+    [string]$Teyra = "",
     [switch]$SkipSourceCheck
 )
 
@@ -67,7 +67,7 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 
 $optimization = if ($Configuration -eq "Debug") { "/Od" } else { "/O2" }
 $abiExe = Join-Path $outDir "d3d12_abi_smoke.exe"
-$dll = Join-Path $outDir "veyra_d3d12.dll"
+$dll = Join-Path $outDir "teyra_d3d12.dll"
 
 Write-Host "Compiling the ABI layout probe"
 & cl.exe /nologo /std:c11 /W4 /WX $optimization "/Fe:$abiExe" (Join-Path $tests "d3d12_abi_smoke.c")
@@ -75,31 +75,31 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $abiExe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "Compiling veyra_d3d12.dll"
+Write-Host "Compiling teyra_d3d12.dll"
 & cl.exe /nologo /std:c++17 /EHsc /W4 $optimization /DUNICODE /D_UNICODE /LD "/Fe:$dll" `
     (Join-Path $native "d3d12.cpp") d3d12.lib dxgi.lib d3dcompiler.lib
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if (-not (Test-Path $dll)) {
-    Write-Error "link did not produce veyra_d3d12.dll"
+    Write-Error "link did not produce teyra_d3d12.dll"
     exit 1
 }
 
-$sourceGate = Join-Path $root "tests/gpu/d3d12_availability_test.ve"
-$coreFacade = Join-Path $root "std/gpu.ve"
+$sourceGate = Join-Path $root "tests/gpu/d3d12_availability_test.te"
+$coreFacade = Join-Path $root "std/gpu.te"
 if (-not $SkipSourceCheck -and (Test-Path $sourceGate) -and (Test-Path $coreFacade)) {
-    if (-not $Veyra) {
-        $Veyra = $env:VEYRA_COMPILER
+    if (-not $Teyra) {
+        $Teyra = $env:TEYRA_COMPILER
     }
-    if (-not $Veyra) {
-        $Veyra = Join-Path $root "bin/veyra.exe"
+    if (-not $Teyra) {
+        $Teyra = Join-Path $root "bin/teyra.exe"
     }
-    if (-not (Test-Path $Veyra)) {
-        Write-Error "Windows toolchain required: a Veyra compiler is needed for the source gate (set -Veyra or VEYRA_COMPILER)"
+    if (-not (Test-Path $Teyra)) {
+        Write-Error "Windows toolchain required: a Teyra compiler is needed for the source gate (set -Teyra or TEYRA_COMPILER)"
         exit 1
     }
     Write-Host "Checking the Windows-only source gate"
-    & $Veyra test $sourceGate --target x86_64-pc-windows-msvc
+    & $Teyra test $sourceGate --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } elseif (-not $SkipSourceCheck) {
     Write-Host "Source gate skipped: std/gpu core is absent; rebase after the core slice."

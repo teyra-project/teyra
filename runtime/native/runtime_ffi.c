@@ -1,4 +1,4 @@
-/* Foreign addresses are never dereferenced by safe Veyra code. */
+/* Foreign addresses are never dereferenced by safe Teyra code. */
 #ifndef _WIN32
 #include <sched.h>
 #ifdef __APPLE__

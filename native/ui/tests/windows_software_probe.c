@@ -51,7 +51,7 @@ static BOOL CALLBACK find_own_window(HWND window, LPARAM value) {
     GetWindowThreadProcessId(window, &process);
     if (process == GetCurrentProcessId()
         && GetWindowTextW(window, title, (int)(sizeof(title) / sizeof(title[0]))) > 0
-        && wcscmp(title, L"Veyra Windows Software Probe") == 0) {
+        && wcscmp(title, L"Teyra Windows Software Probe") == 0) {
         *result = window;
         return FALSE;
     }
@@ -155,7 +155,7 @@ int main(void) {
     if (!length || length >= sizeof(dll_path) / sizeof(dll_path[0])) return 1;
     wchar_t *slash = wcsrchr(dll_path, L'\\');
     if (!slash) return 1;
-    static const wchar_t dll_name[] = L"veyra_ui_native.dll";
+    static const wchar_t dll_name[] = L"teyra_ui_native.dll";
     size_t prefix = (size_t)(slash - dll_path + 1);
     if (prefix + sizeof(dll_name) / sizeof(dll_name[0]) > sizeof(dll_path) / sizeof(dll_path[0])) return 1;
     wmemcpy(dll_path + prefix, dll_name, sizeof(dll_name) / sizeof(dll_name[0]));
@@ -171,7 +171,7 @@ int main(void) {
     if (!run || !state.clear || !state.rect || !state.button || !state.text) { FreeLibrary(library); return 1; }
     HANDLE driver = CreateThread(NULL, 0, drive_window, &state, 0, NULL);
     if (!driver) { FreeLibrary(library); return 1; }
-    static const uint8_t title[] = "Veyra Windows Software Probe";
+    static const uint8_t title[] = "Teyra Windows Software Probe";
     int32_t status = run(event, &state, title, sizeof(title) - 1, 160, 100, next_wake);
     InterlockedExchange(&state.done, 1);
     DWORD wait = WaitForSingleObject(driver, 5000);
@@ -188,6 +188,6 @@ int main(void) {
                 (long)load_counter(&state.driver_error));
         return 1;
     }
-    puts("VEYRA_WINDOWS_SOFTWARE_UI_OK");
+    puts("TEYRA_WINDOWS_SOFTWARE_UI_OK");
     return 0;
 }

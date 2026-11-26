@@ -3,7 +3,7 @@ set -euo pipefail
 
 task_dir="$(cd "$(dirname "$0")/.." && pwd)"
 work_root="$(cd "$task_dir/../.." && pwd)"
-slot_name="${VEYRA_NATIVE_SLOT:-F}"
+slot_name="${TEYRA_NATIVE_SLOT:-F}"
 slot="$work_root/native-slot-$slot_name.lock"
 if ! mkdir "$slot" 2>/dev/null; then echo "native slot $slot_name is busy" >&2; exit 90; fi
 printf 'task=DB08-CLIENT-PUBLISH-LIVE slot=%s pid=%s\n' "$slot_name" "$$" > "$slot/owner"
@@ -14,7 +14,7 @@ logs="$task_dir/logs"
 port=27891
 server_pid=""
 compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/veyra-centrifugo-db07/centrifugo}"
+centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
 client="$probe/out/centrifugo-client-publish-live"
 mkdir -p "$logs"
 cleanup() {
@@ -29,21 +29,21 @@ cleanup() {
 trap cleanup EXIT
 if [[ ! -x "$centrifugo" ]]; then echo "pinned Centrifugo executable is missing" >&2; exit 2; fi
 mkdir -p "$probe/std/net" "$probe/tests" "$probe/out"
-cp "$task_dir/std/net_websocket_frame.ve" "$probe/std/net/websocket_frame.ve"
-cp "$task_dir/std/net_websocket_handshake.ve" "$probe/std/net/websocket_handshake.ve"
-cp "$task_dir/std/net_websocket_client.ve" "$probe/std/net/websocket_client.ve"
-cp "$task_dir/std/net_centrifugo.ve" "$probe/std/net/centrifugo.ve"
-sed 's#"std/net/websocket/frame"#"./websocket_frame.ve"#g; s#"std/net/websocket/handshake"#"./websocket_handshake.ve"#g' "$probe/std/net/websocket_client.ve" > "$probe/std/net/websocket_client.ve.tmp"
-mv "$probe/std/net/websocket_client.ve.tmp" "$probe/std/net/websocket_client.ve"
-sed 's#"std/net/websocket/client"#"./websocket_client.ve"#g; s#"std/net/websocket/frame"#"./websocket_frame.ve"#g' "$probe/std/net/centrifugo.ve" > "$probe/std/net/centrifugo.ve.tmp"
-mv "$probe/std/net/centrifugo.ve.tmp" "$probe/std/net/centrifugo.ve"
-cp "$task_dir/tests/fixtures/centrifugo_client_publish_live.ve" "$probe/tests/"
+cp "$task_dir/std/net_websocket_frame.te" "$probe/std/net/websocket_frame.te"
+cp "$task_dir/std/net_websocket_handshake.te" "$probe/std/net/websocket_handshake.te"
+cp "$task_dir/std/net_websocket_client.te" "$probe/std/net/websocket_client.te"
+cp "$task_dir/std/net_centrifugo.te" "$probe/std/net/centrifugo.te"
+sed 's#"std/net/websocket/frame"#"./websocket_frame.te"#g; s#"std/net/websocket/handshake"#"./websocket_handshake.te"#g' "$probe/std/net/websocket_client.te" > "$probe/std/net/websocket_client.te.tmp"
+mv "$probe/std/net/websocket_client.te.tmp" "$probe/std/net/websocket_client.te"
+sed 's#"std/net/websocket/client"#"./websocket_client.te"#g; s#"std/net/websocket/frame"#"./websocket_frame.te"#g' "$probe/std/net/centrifugo.te" > "$probe/std/net/centrifugo.te.tmp"
+mv "$probe/std/net/centrifugo.te.tmp" "$probe/std/net/centrifugo.te"
+cp "$task_dir/tests/fixtures/centrifugo_client_publish_live.te" "$probe/tests/"
 shasum -a 256 "$compiler" > "$logs/db08-client-publish-live.compiler.sha256"
 shasum -a 256 "$centrifugo" > "$logs/db08-client-publish-live.server.sha256"
-shasum -a 256 "$task_dir/std/net_centrifugo.ve" "$task_dir/tests/fixtures/centrifugo_client_publish_live.ve" "$task_dir/tests/run_centrifugo_client_publish_live.sh" "$task_dir/docs/db08-client-publish-contract.md" > "$logs/db08-client-publish-live.source.sha256"
+shasum -a 256 "$task_dir/std/net_centrifugo.te" "$task_dir/tests/fixtures/centrifugo_client_publish_live.te" "$task_dir/tests/run_centrifugo_client_publish_live.sh" "$task_dir/docs/db08-client-publish-contract.md" > "$logs/db08-client-publish-live.source.sha256"
 "$centrifugo" version > "$logs/db08-client-publish-live.server-version.txt" 2>&1
-"$compiler" check "$probe/tests/centrifugo_client_publish_live.ve" > "$logs/db08-client-publish-live-check.log" 2>&1
-"$compiler" build "$probe/tests/centrifugo_client_publish_live.ve" -o "$client" > "$logs/db08-client-publish-live-build.log" 2>&1
+"$compiler" check "$probe/tests/centrifugo_client_publish_live.te" > "$logs/db08-client-publish-live-check.log" 2>&1
+"$compiler" build "$probe/tests/centrifugo_client_publish_live.te" -o "$client" > "$logs/db08-client-publish-live-build.log" 2>&1
 shasum -a 256 "$client" > "$logs/db08-client-publish-live.client.sha256"
 secret="$(openssl rand -hex 32)"
 cat > "$tmp/centrifugo.json" <<JSON
@@ -71,7 +71,7 @@ done
 if [[ "$ready" != 1 ]]; then echo "Centrifugo did not become ready" >&2; cat "$logs/db08-client-publish-live.server.log" >&2; exit 91; fi
 lsof -nP -iTCP:"$port" -sTCP:LISTEN > "$logs/db08-client-publish-live-listener.txt" 2>&1
 if ! rg -q '127\.0\.0\.1:' "$logs/db08-client-publish-live-listener.txt"; then echo "Centrifugo is not confirmed loopback-only" >&2; exit 92; fi
-VEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" "$client" > "$logs/db08-client-publish-live.client.log" 2>&1
+TEYRA_CENTRIFUGO_CONNECTION_TOKEN="$connection_token" "$client" > "$logs/db08-client-publish-live.client.log" 2>&1
 rg -q '^DB08_CLIENT_PUBLISH_LIVE_OK$' "$logs/db08-client-publish-live.client.log"
 rg -q '^LIVE_REJECTION_PRESERVED_SESSION$' "$logs/db08-client-publish-live.client.log"
 if rg -F "$secret" "$logs"/db08-client-publish-live*; then echo "HMAC secret leaked into logs" >&2; exit 94; fi

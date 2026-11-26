@@ -4,8 +4,8 @@ set -u
 TASK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PARALLEL_ROOT="$(cd "$TASK_ROOT/../.." && pwd)"
 SLOT_LOCK="$PARALLEL_ROOT/native-slot-B.lock"
-CLICKHOUSE="${CLICKHOUSE_BIN:-/tmp/veyra-clickhouse-db06/clickhouse}"
-BASE="${CLICKHOUSE_RUN_DIR:-/tmp/veyra-clickhouse-db06/live-run}"
+CLICKHOUSE="${CLICKHOUSE_BIN:-/tmp/teyra-clickhouse-db06/clickhouse}"
+BASE="${CLICKHOUSE_RUN_DIR:-/tmp/teyra-clickhouse-db06/live-run}"
 EXPECTED_SHA256="1b9d2e49aa14f280776da744df25a7d5852488fb4ba147bd902326e54bc7ecb6"
 GENERATION2="$PARALLEL_ROOT/verify-pipeline-006-attempt-3-continuation/generation-2"
 RUNNER_LOG="$TASK_ROOT/logs/db-clickhouse-live-runner.log"
@@ -54,7 +54,7 @@ printf 'server_ready=%s\n' "$ready" >> "$RUNNER_LOG"
 if [[ "$ready" -ne 1 ]]; then cat "$SERVER_STDERR" >> "$RUNNER_LOG"; exit 6; fi
 
 cd "$TASK_ROOT"
-"$GENERATION2" test --jobs 1 --memory-check tests/db_clickhouse_live_test.ve > "$CLIENT_LOG" 2>&1
+"$GENERATION2" test --jobs 1 --memory-check tests/db_clickhouse_live_test.te > "$CLIENT_LOG" 2>&1
 test_exit=$?
 printf 'client_exit=%s\n' "$test_exit" >> "$RUNNER_LOG"
 cat "$CLIENT_LOG" >> "$RUNNER_LOG"

@@ -1,12 +1,12 @@
 'use strict';
 // Live DAP view probe: the proxy must preserve native breakpoints/locals and
-// add bounded read-only summaries for Veyra strings and collections.
+// add bounded read-only summaries for Teyra strings and collections.
 const {spawn} = require('node:child_process');
 const assert = require('node:assert/strict');
 const {nativeAdapterWithViews} = require('../src/debug.cjs');
 
 async function run([backend, program, source, line]) {
-  const adapter = await nativeAdapterWithViews({backend, configured:process.env.VEYRA_DAP, trusted:true});
+  const adapter = await nativeAdapterWithViews({backend, configured:process.env.TEYRA_DAP, trusted:true});
   const child = spawn(adapter.command, adapter.args, {stdio:['pipe','pipe','inherit'], env:adapter.options.env});
   let buffered = Buffer.alloc(0), sequence = 1;
   const requests = new Map(), events = new Map(), queued = [];
@@ -56,7 +56,7 @@ async function run([backend, program, source, line]) {
     return new Promise((resolve, reject) => events.set(name, {resolve, reject}));
   }
   try {
-    await request('initialize', {adapterID:'veyra',pathFormat:'path',linesStartAt1:true,columnsStartAt1:true});
+    await request('initialize', {adapterID:'teyra',pathFormat:'path',linesStartAt1:true,columnsStartAt1:true});
     const launch = request('launch', {program});
     await Promise.race([event('initialized'), launch.then(() => new Promise(() => {}))]);
     const result = await request('setBreakpoints', {source:{path:source},breakpoints:[{line:Number(line)}]});

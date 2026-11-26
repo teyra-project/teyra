@@ -1,0 +1,472 @@
+// BUILD-01: per-module checked interface extraction.
+//
+// The compiler previously carried only the interface-summary primitives and
+// left the emission manifest's interface/dependency arrays empty. This module
+// derives one summary per loaded module from the exact checked bodies and
+// registered native records, then assigns dependency digests from each
+// imported module's interface-only content. Dependency digests deliberately
+// use the *interface-local* digest (functions/types without dependencies), so
+// a dependency cycle terminates while an exported-contract edit still
+// invalidates every importer. Body-only edits change the source digest but not
+// the interface digest.
+import { Map } from "std/maps";
+import { TextBuilder, codeUnitAt, fromUtf8, toString } from "std/text";
+import { clone } from "std/memory";
+import { ModuleGraph } from "./modules";
+import { ModuleItemKind } from "./ast";
+import { TypeStore, SemanticType, NominalKind } from "./semantic_types";
+import { NativeTypeCatalog, llvmWords } from "./llvm_types";
+import { CheckedFunctionBody } from "./semantic_function_body";
+import { CheckedLambda, CheckedFieldDefault } from "./semantic_project_checker";
+import {
+    InterfaceSummary, InterfaceFunction, InterfaceParameter, InterfaceType,
+    InterfaceDependency, InterfaceMode, InterfaceTypeKind, InterfaceDependencyKind, summaryDigest, parse
+} from "./interface_summary";
+
+export struct ProjectInterfaceIndex {
+    summaries: InterfaceSummary[];
+    // interface-local digest per module, excluding dependency digests
+    local: Map<string, string>;
+    // full content digest per module, including dependency digests
+    content: Map<string, string>;
+}
+
+fn _kindValue(value: InterfaceTypeKind): int => match value {
+    InterfaceTypeKind.Structure => 0, InterfaceTypeKind.Enumeration => 1,
+    InterfaceTypeKind.Interface => 2, InterfaceTypeKind.Alias => 3
+};
+
+fn _isResource(store: &TypeStore, root: int, depth: int, budget: &mut int): Result<bool, string> {
+    if depth > 128 || budget <= 0 { return Err("interface resource traversal exceeds its work budget"); }
+    budget -= 1;
+    match store.getType(root)? {
+        SemanticType.Text => { return Ok(true); }, SemanticType.StringLiteral(_) => { return Ok(true); },
+        SemanticType.Array(_) => { return Ok(true); }, SemanticType.Shared(_) => { return Ok(true); },
+        SemanticType.Weak(_) => { return Ok(true); }, SemanticType.Owned(_) => { return Ok(true); }, SemanticType.Dynamic(_) => { return Ok(true); },
+        SemanticType.Function(_) => { return Ok(true); },
+        SemanticType.Nominal(value) => { return Ok(value.resource); },
+        SemanticType.FixedArray(value) => {
+            if value.length == 0 { return Ok(false); }
+            return _isResource(store, value.element, depth + 1, budget);
+        },
+        SemanticType.Result(value) => {
+            if _isResource(store, value.first, depth + 1, budget)? { return Ok(true); }
+            return _isResource(store, value.second, depth + 1, budget);
+        },
+        SemanticType.Union(values) => {
+            let index = 0;
+            while index < values.length {
+                if _isResource(store, values[index], depth + 1, budget)? { return Ok(true); }
+                index += 1;
+            }
+            return Ok(false);
+        },
+        _ => { return Ok(false); },
+    }
+}
+
+fn _resource(store: &TypeStore, root: int): Result<bool, string> {
+    let budget = 1048576;
+    return _isResource(store, root, 0, budget);
+}
+
+fn _parameterMode(value: int): Result<InterfaceMode, string> {
+    if value == 0 { return Ok(InterfaceMode.Copy); }
+    if value == 1 { return Ok(InterfaceMode.Read); }
+    if value == 2 { return Ok(InterfaceMode.Mut); }
+    if value == 3 { return Ok(InterfaceMode.Move); }
+    return Err("invalid checked parameter mode in interface extraction");
+}
+
+fn _sortedFunctions(values: &InterfaceFunction[]): InterfaceFunction[] {
+    // InterfaceSummary.make sorts canonical entries; keep source order here so
+    // extraction does not hide a duplicate symbol before make rejects it.
+    return clone(values);
+}
+
+fn _spanText(source: &string, start: int, end: int): string {
+    if start < 0 || end < start || end > source.length { return ""; }
+    return source.slice(start, end);
+}
+
+fn _sourceDigest(graph: &ModuleGraph, module: int): Result<string, string> {
+    if module < 0 || module >= graph.modules.length { return Err("interface extraction has an invalid module"); }
+    const bytes = graph.modules[module].source.fileBytes();
+    match fromUtf8(bytes) {
+        Ok(text) => {
+            // Interface summaries require a nonempty source digest; empty
+            // generated modules still receive a stable domain-separated value.
+            if text.length == 0 { return summaryDigest("teyra-empty-source-1"); }
+            return summaryDigest("teyra-source-1:" + text);
+        },
+        Err(_) => { return Err("module source is not valid UTF-8 for interface extraction"); },
+    }
+}
+
+fn _exportedFunction(graph: &ModuleGraph, module: int, item: int): Result<bool, string> {
+    if module < 0 || module >= graph.modules.length { return Err("interface function has an invalid module"); }
+    if item < 0 || item >= graph.modules[module].syntax.items.length { return Ok(false); }
+    match &graph.modules[module].syntax.items[item].kind {
+        ModuleItemKind.Function(value) => { return Ok(value.exported); },
+        _ => { return Ok(false); },
+    }
+}
+
+fn _functionSummary(store: &TypeStore, body: &CheckedFunctionBody): Result<InterfaceFunction, string> {
+    match store.getType(body.signature)? {
+        SemanticType.Function(signature) => {
+            let parameters: InterfaceParameter[] = [];
+            let index = 0;
+            while index < signature.parameters.length {
+                const parameter = &signature.parameters[index];
+                parameters.push(new InterfaceParameter {
+                    name: "p" + toString(index),
+                    typeName: store.typeIdentity(parameter.typeId)?,
+                    mode: _parameterMode(parameter.mode)?,
+                });
+                index += 1;
+            }
+            let ownership = "copy";
+            if _resource(store, body.logicalResult)? { ownership = "resource"; }
+            return Ok(new InterfaceFunction {
+                name: clone(body.name), parameters: parameters,
+                result: store.typeIdentity(body.logicalResult)?,
+                asynchronous: body.logicalResult != body.externalResult,
+                unsafeCall: body.foreign,
+                ownership: ownership,
+            });
+        },
+        _ => { return Err("checked function signature is not callable"); },
+    }
+}
+
+fn _recordType(store: &TypeStore, records: &NativeTypeCatalog, module: &string, name: &string): Result<InterfaceType | null, string> {
+    let index = 0;
+    while index < records.count() {
+        const record = records.at(index)?;
+        match store.getType(record.value)? {
+            SemanticType.Nominal(value) => {
+                if value.name == name {
+                    // Declarations record the source spelling as `origin`;
+                    // embedded/module-qualified spellings are also accepted.
+                    // The same name in a different module remains a distinct
+                    // nominal identity and must not be merged silently.
+                    if value.origin == name || value.origin == module || value.origin == "@embedded:" + module ||
+                       value.origin.endsWith("/" + name) || value.origin.endsWith("." + name) {
+                        const resource = _resource(store, record.value)?;
+                        let kind = InterfaceTypeKind.Structure;
+                        match &value.kind {
+                            NominalKind.Structure => { kind = InterfaceTypeKind.Structure; },
+                            NominalKind.Enumeration => { kind = InterfaceTypeKind.Enumeration; },
+                        }
+                        return Ok(new InterfaceType {
+                            name: clone(name), descriptor: store.typeIdentity(record.value)?,
+                            resource: resource, kind: kind, words: llvmWords(store, record.value)?,
+                        });
+                    }
+                }
+            },
+            _ => {},
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+
+fn _moduleFunctions(store: &TypeStore, graph: &ModuleGraph, module: int, bodies: &CheckedFunctionBody[],
+    lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[]): Result<InterfaceFunction[], string> {
+    let result: InterfaceFunction[] = [];
+    let names = Map<string, int>.make();
+    let index = 0;
+    while index < bodies.length {
+        const body = &bodies[index];
+        if body.module == module && _exportedFunction(graph, module, body.item)? {
+            if names.has(body.name) { return Err("duplicate exported function in interface extraction"); }
+            names.set(clone(body.name), 1);
+            result.push(_functionSummary(store, body)?);
+        }
+        index += 1;
+    }
+    // Lambdas/defaults have no export declaration and therefore never enter a
+    // module interface. Reference them to keep the extraction contract clear.
+    if lambdas.length > 1000000 || defaults.length > 1000000 { return Err("interface extraction input exceeds its budget"); }
+    return Ok(_sortedFunctions(result));
+}
+
+fn _moduleTypes(store: &TypeStore, graph: &ModuleGraph, records: &NativeTypeCatalog, module: int): Result<InterfaceType[], string> {
+    let result: InterfaceType[] = [];
+    const path = graph.modules[module].path;
+    const sourceText = fromUtf8(graph.modules[module].source.fileBytes())?;
+    let index = 0;
+    while index < graph.modules[module].syntax.items.length {
+        match &graph.modules[module].syntax.items[index].kind {
+            ModuleItemKind.Structure(value) => {
+                if value.exported {
+                    const name = _spanText(&sourceText, value.name.start, value.name.end);
+                    match _recordType(store, records, &path, &name)? {
+                        record: InterfaceType => { result.push(record); },
+                        null => { result.push(new InterfaceType { name: clone(name), descriptor: "unregistered-nominal:" + path + ":" + name, resource: false, kind: InterfaceTypeKind.Structure }); },
+                    }
+                }
+            },
+            ModuleItemKind.Enumeration(value) => {
+                if value.exported {
+                    const name = _spanText(&sourceText, value.name.start, value.name.end);
+                    match _recordType(store, records, &path, &name)? {
+                        record: InterfaceType => { result.push(record); },
+                        null => { result.push(new InterfaceType { name: clone(name), descriptor: "unregistered-nominal:" + path + ":" + name, resource: false, kind: InterfaceTypeKind.Enumeration }); },
+                    }
+                }
+            },
+            ModuleItemKind.Alias(value) => {
+                if value.exported {
+                    const name = _spanText(&sourceText, value.name.start, value.name.end);
+                    result.push(new InterfaceType {
+                        name: name, descriptor: store.typeIdentity(value.typeRoot)?,
+                        resource: false, kind: InterfaceTypeKind.Alias,
+                    });
+                }
+            },
+            ModuleItemKind.Interface(value) => {
+                if value.exported {
+                    const name = _spanText(&sourceText, value.name.start, value.name.end);
+                    result.push(new InterfaceType {
+                        name: name, descriptor: name,
+                        resource: false, kind: InterfaceTypeKind.Interface,
+                    });
+                }
+            },
+            _ => {},
+        }
+        index += 1;
+    }
+    return Ok(result);
+}
+
+fn _dependencies(graph: &ModuleGraph, module: int, local: &Map<string, string>): Result<InterfaceDependency[], string> {
+    let result: InterfaceDependency[] = [];
+    let seen = Map<string, int>.make();
+    let index = 0;
+    while index < graph.edges.length {
+        const edge = &graph.edges[index];
+        if edge.from == module {
+            match edge.target {
+                target: int => {
+                    if target == module { index += 1; continue; }
+                    if target < 0 || target >= graph.modules.length { return Err("interface dependency has an invalid module target"); }
+                    const path = graph.modules[target].path;
+                    if !seen.has(path) {
+                        seen.set(clone(path), 1);
+                        let digest = "";
+                        match local.get(path) {
+                            value: string => { digest = value; },
+                            null => { return Err("interface dependency is missing its local digest"); },
+                        }
+                        result.push(new InterfaceDependency { module: path, digest: digest, kind: InterfaceDependencyKind.Value });
+                    }
+                },
+                null => {},
+            }
+        }
+        index += 1;
+    }
+    return Ok(result);
+}
+
+fn _makeSummaries(store: &TypeStore, graph: &ModuleGraph, records: &NativeTypeCatalog,
+    bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[],
+    target: &string): Result<InterfaceSummary[], string> {
+    let result: InterfaceSummary[] = [];
+    let index = 0;
+    while index < graph.modules.length {
+        const path = graph.modules[index].path;
+        const functions = _moduleFunctions(store, graph, index, bodies, lambdas, defaults)?;
+        const types = _moduleTypes(store, graph, records, index)?;
+        const sourceDigest = _sourceDigest(graph, index)?;
+        let noDependencies: InterfaceDependency[] = [];
+        result.push(InterfaceSummary.make(&path, &sourceDigest, target, &functions, &types, &noDependencies)?);
+        index += 1;
+    }
+    return Ok(result);
+}
+
+fn _indexOf(summaries: &InterfaceSummary[], module: &string): int {
+    let index = 0;
+    while index < summaries.length {
+        if summaries[index].module == module { return index; }
+        index += 1;
+    }
+    return -1;
+}
+
+// Full extraction. The returned index has one summary per loaded module and
+// canonical dependency digests in module order.
+export fn projectInterfaces(store: &TypeStore, graph: &ModuleGraph, records: &NativeTypeCatalog,
+    bodies: &CheckedFunctionBody[], lambdas: &CheckedLambda[], defaults: &CheckedFieldDefault[],
+    target: &string): Result<ProjectInterfaceIndex, string> {
+    if graph.modules.length == 0 || graph.modules.length > 65536 { return Err("interface extraction has no modules or exceeds its budget"); }
+    // Pass 1: interface-only content, no dependency digests.
+    const localSummaries = _makeSummaries(store, graph, records, bodies, lambdas, defaults, target)?;
+    let local = Map<string, string>.make();
+    let index = 0;
+    while index < localSummaries.length {
+        const digest = summaryDigest(localSummaries[index].contentSerialize())?;
+        local.set(clone(localSummaries[index].module), digest);
+        index += 1;
+    }
+    // Pass 2: attach each imported module's local digest.
+    let finalSummaries: InterfaceSummary[] = [];
+    index = 0;
+    while index < graph.modules.length {
+        const path = graph.modules[index].path;
+        const found = _indexOf(localSummaries, &path);
+        if found < 0 { return Err("interface extraction lost a module summary"); }
+        const deps = _dependencies(graph, index, &local)?;
+        const base = clone(localSummaries[found]);
+        finalSummaries.push(InterfaceSummary.make(&base.module, &base.sourceDigest, &base.target,
+            &base.functions, &base.types, &deps)?);
+        index += 1;
+    }
+    let content = Map<string, string>.make();
+    index = 0;
+    while index < finalSummaries.length {
+        content.set(clone(finalSummaries[index].module), summaryDigest(finalSummaries[index].contentSerialize())?);
+        index += 1;
+    }
+    return Ok(new ProjectInterfaceIndex { summaries: finalSummaries, local: local, content: content });
+}
+
+// Canonical sidecar text: one length-prefixed summary per module in module
+// order. The summary serializer is order-independent and round-trips exactly.
+export fn ProjectInterfaceIndex.serialize(self: &Self): Result<string, string> {
+    let output = TextBuilder.make();
+    output.append("project-interfaces-1;");
+    output.append(toString(self.summaries.length));
+    output.append(";");
+    let index = 0;
+    while index < self.summaries.length {
+        const text = self.summaries[index].serialize();
+        output.append(toString(text.length));
+        output.append(":");
+        output.append(text);
+        index += 1;
+    }
+    return Ok(output.finish());
+}
+
+export fn ProjectInterfaceIndex.dependencyDigests(self: &Self): InterfaceDependency[] {
+    let result: InterfaceDependency[] = [];
+    let index = 0;
+    while index < self.summaries.length {
+        const summary = &self.summaries[index];
+        let dependency = 0;
+        while dependency < summary.dependencies.length {
+            result.push(clone(summary.dependencies[dependency]));
+            dependency += 1;
+        }
+        index += 1;
+    }
+    return result;
+}
+
+// Exact invalidation: a changed module invalidates itself and every module
+// whose dependency closure reaches it. Returns module indices in ascending
+// order. Cycles terminate and the work is bounded by the edge budget.
+export fn ProjectInterfaceIndex.invalidate(self: &Self, changed: &string): Result<int[], string> {
+    let position = -1;
+    let index = 0;
+    while index < self.summaries.length {
+        if self.summaries[index].module == changed { position = index; break; }
+        index += 1;
+    }
+    if position < 0 { return Ok([]); }
+    let affected = Map<int, int>.make();
+    affected.set(position, 1);
+    let pending: int[] = [position];
+    let work = 1048576;
+    while pending.length > 0 {
+        if work <= 0 { return Err("interface invalidation exceeds its work budget"); }
+        work -= 1;
+        const current = pending[pending.length - 1];
+        pending.pop();
+        let module = 0;
+        while module < self.summaries.length {
+            if !affected.has(module) {
+                let dependency = 0;
+                while dependency < self.summaries[module].dependencies.length {
+                    if self.summaries[module].dependencies[dependency].module == self.summaries[current].module {
+                        affected.set(module, 1);
+                        pending.push(module);
+                        break;
+                    }
+                    dependency += 1;
+                }
+            }
+            module += 1;
+        }
+    }
+    let result: int[] = [];
+    index = 0;
+    while index < self.summaries.length {
+        if affected.has(index) { result.push(index); }
+        index += 1;
+    }
+    return Ok(result);
+}
+
+// Loader for the interface sidecar. Only the canonical length-prefixed form
+// produced by serialize is accepted; each summary must parse exactly.
+export fn parseProjectInterfaces(text: &string): Result<ProjectInterfaceIndex, string> {
+    const marker = "project-interfaces-1;";
+    if text.length < marker.length || text.slice(0, marker.length) != marker { return Err("invalid project interface sidecar header"); }
+    let at = marker.length;
+    const count = _readNumber(text, at)?;
+    at = count.next;
+    if at < text.length && text.slice(at, at + 1) == ";" { at += 1; }
+    if count.value > 65536 { return Err("project interface sidecar exceeds its module budget"); }
+    let summaries: InterfaceSummary[] = [];
+    let local = Map<string, string>.make();
+    let content = Map<string, string>.make();
+    let index = 0;
+    while index < count.value {
+        const item = _readTextPart(text, at)?;
+        at = item.next;
+        const summary = parse(item.value)?;
+        const module = clone(summary.module);
+        let noDependencies: InterfaceDependency[] = [];
+        const localSummary = InterfaceSummary.make(&summary.module, &summary.sourceDigest, &summary.target,
+            &summary.functions, &summary.types, &noDependencies)?;
+        const localDigest = summaryDigest(localSummary.contentSerialize())?;
+        const contentDigest = summaryDigest(summary.contentSerialize())?;
+        summaries.push(summary);
+        local.set(module, localDigest);
+        content.set(clone(module), contentDigest);
+        index += 1;
+    }
+    if at != text.length { return Err("trailing bytes in project interface sidecar"); }
+    return Ok(new ProjectInterfaceIndex { summaries: summaries, local: local, content: content });
+}
+
+struct _ReadNumber { value: int; next: int; }
+struct _ReadText { value: string; next: int; }
+fn _readNumber(text: &string, start: int): Result<_ReadNumber, string> {
+    let at = start; let value = 0;
+    while at < text.length {
+        let unit = -1;
+        match codeUnitAt(text, at) { Ok(found) => { unit = int(found); }, Err(_) => { break; } }
+        if unit < 48 || unit > 57 { break; }
+        value = value * 10 + (unit - 48);
+        if value > 268435456 { return Err("project interface number exceeds its budget"); }
+        at += 1;
+    }
+    if at == start { return Err("project interface sidecar is missing a number"); }
+    return Ok(new _ReadNumber { value: value, next: at });
+}
+fn _readTextPart(text: &string, start: int): Result<_ReadText, string> {
+    const length = _readNumber(text, start)?;
+    let at = length.next;
+    if at >= text.length || text.slice(at, at + 1) != ":" { return Err("invalid project interface text prefix"); }
+    at += 1;
+    if at + length.value > text.length { return Err("truncated project interface text"); }
+    return Ok(new _ReadText { value: text.slice(at, at + length.value), next: at + length.value });
+}

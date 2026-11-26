@@ -38,15 +38,15 @@ esac
 if [ -f "$root/native/gpu/vulkan.c" ] && [ -f "$vk_include/vulkan/vulkan.h" ]; then
     "${CLANG:-clang}" -std=c11 -Wall -Wextra -Werror -fPIC -O2 $vk_platform \
         -I"$vk_include" -L"$vk_library" -lvulkan \
-        -o "$out/libveyra_gpu_vulkan.$vk_suffix" "$root/native/gpu/vulkan.c"
-    echo "$out/libveyra_gpu_vulkan.$vk_suffix"
+        -o "$out/libteyra_gpu_vulkan.$vk_suffix" "$root/native/gpu/vulkan.c"
+    echo "$out/libteyra_gpu_vulkan.$vk_suffix"
 else
     echo "vulkan shim skipped: headers or source unavailable" >&2
 fi
 
 "${CLANG:-clang}" -std=c11 -O2 -fPIC $gl_flags $gl_platform \
-    "$root/native/gpu/opengl.c" -o "$out/libveyra_gpu_opengl.$gl_suffix"
-echo "$out/libveyra_gpu_opengl.$gl_suffix"
+    "$root/native/gpu/opengl.c" -o "$out/libteyra_gpu_opengl.$gl_suffix"
+echo "$out/libteyra_gpu_opengl.$gl_suffix"
 
 if [ "${2:-}" = "test" ]; then
     if [ -f "$root/native/gpu/opengl_test.c" ]; then

@@ -8,7 +8,7 @@
 #endif
 
 /* Display bridges replace isolated UTF-16 surrogates without modifying the
-   original Veyra string. File and FFI encoders remain explicitly strict. */
+   original Teyra string. File and FFI encoders remain explicitly strict. */
 static unsigned char *ui_encode_text(const VStr *s,size_t *len) {
     if(s->len>(SIZE_MAX-1)/3)vr_fail(4);
     unsigned char *bytes=allocate(s->len*3+1,1);size_t n=0;
@@ -143,7 +143,7 @@ static void *ui_open_beside_executable(void) {
     }
     wchar_t *last=NULL;for(wchar_t *p=path;*p;p++)if(*p==L'\\'||*p==L'/')last=p;
     if(!last){free(path);return NULL;}
-    static const wchar_t name[]=L"veyra_ui_native.dll";size_t prefix=(size_t)(last-path)+1;
+    static const wchar_t name[]=L"teyra_ui_native.dll";size_t prefix=(size_t)(last-path)+1;
     wchar_t *bundle=allocate(prefix+sizeof(name)/sizeof(*name),sizeof(wchar_t));
     memcpy(bundle,path,prefix*sizeof(wchar_t));memcpy(bundle+prefix,name,sizeof(name));free(path);
     void *library=(void *)LoadLibraryExW(bundle,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);free(bundle);return library;
@@ -165,9 +165,9 @@ static void *ui_open_beside_executable(void) {
 #endif
     char *last=strrchr(path,'/');if(!last){free(path);return NULL;}
 #ifdef __APPLE__
-    static const char name[]="libveyra_ui_native.dylib";
+    static const char name[]="libteyra_ui_native.dylib";
 #else
-    static const char name[]="libveyra_ui_native.so";
+    static const char name[]="libteyra_ui_native.so";
 #endif
     size_t prefix=(size_t)(last-path)+1;char *bundle=allocate(prefix+sizeof(name),1);
     memcpy(bundle,path,prefix);memcpy(bundle+prefix,name,sizeof(name));free(path);
@@ -177,7 +177,7 @@ static void *ui_open_beside_executable(void) {
 static int ui_load(void) {
     if(ui_library)return 1;
     ui_incompatible=0;
-    const char *path=getenv("VEYRA_UI_LIBRARY");void *library=NULL;
+    const char *path=getenv("TEYRA_UI_LIBRARY");void *library=NULL;
     if(!path||!*path)library=ui_open_beside_executable();
     else {
 #ifdef _WIN32
@@ -257,7 +257,7 @@ static int32_t ui_callback(void *opaque,const VUiEvent *event) {
     int32_t result=call->adapter(call->body,cells);vr_str_drop(text);return result;
 }
 void vr_ui_runtime_run(VResult *out,const VStr *title,int32_t width,int32_t height,void *body,VUiAdapter adapter) {
-    if(!ui_load()){result_error(out,ui_incompatible?"native UI service ABI is incompatible with this program":"native UI service is unavailable; place it beside the executable or set VEYRA_UI_LIBRARY");return;}
+    if(!ui_load()){result_error(out,ui_incompatible?"native UI service ABI is incompatible with this program":"native UI service is unavailable; place it beside the executable or set TEYRA_UI_LIBRARY");return;}
     size_t length=0;unsigned char *bytes=ui_encode_text(title,&length);if(!bytes){result_error(out,"window title conversion failed");return;}
     VUiCall call={body,adapter,task_current,0,0};int32_t status=ui_run(ui_callback,&call,bytes,length,width,height,ui_next_wakeup);free(bytes);
     if(call.invalid_text){result_error(out,"native UI event contains invalid UTF-8");return;}
@@ -371,7 +371,7 @@ double vr_ui_text_width_checked(const VStr *text,double size,int32_t flags){
     if(!ui_library||!ui_text_width)return -1;size_t length=0;unsigned char *bytes=ui_encode_text(text,&length);if(!bytes)return -1;
     double result=ui_text_width(bytes,length,size,flags);free(bytes);return result;
 }
-/* Spans arrive as parallel Veyra arrays; every text is encoded for display and
+/* Spans arrive as parallel Teyra arrays; every text is encoded for display and
    released before return, whether or not the native call succeeds. */
 typedef struct {size_t count;unsigned char **texts;size_t *lens;uint32_t *colors;int32_t *flags;} VUiSpans;
 static void ui_spans_free(VUiSpans *spans){

@@ -2,8 +2,8 @@
 set -euo pipefail
 umask 077
 protoc=${1:?pinned protoc executable}
-generator=${2:?Veyra protobuf generator}
-verify=${3:?Veyra generated codec verifier}
+generator=${2:?Teyra protobuf generator}
+verify=${3:?Teyra generated codec verifier}
 fixture=${4:?fixture directory}
 out=${5:?new result directory}
 for path in "$protoc" "$generator" "$verify" "$fixture" "$out"; do [[ "$path" == /* ]] || exit 64; done
@@ -21,15 +21,15 @@ for name in sample.protoc.bin newer.protoc.bin sample.descriptor.pb; do
 done
 
 mkdir "$out/first" "$out/second"
-"$generator" --input "$fixture/sample.proto" --output "$out/first/sample.generated.ve"
-(cd "$fixture" && "$generator" --input sample.proto --output "$out/second/sample.generated.ve")
-cmp "$out/first/sample.generated.ve" "$out/second/sample.generated.ve"
-cmp "$out/first/sample.generated.ve" "$fixture/sample.generated.ve"
-"$generator" --input "$fixture/sample.proto" --output "$out/first/sample.generated.ve" --check
-printf '%s\n' '// stale binding' > "$out/stale.ve"
-if "$generator" --input "$fixture/sample.proto" --output "$out/stale.ve" --check > "$out/stale.log" 2>&1; then exit 65; fi
-grep -Fxq 'generated Veyra protobuf bindings are stale' "$out/stale.log"
-test "$(cat "$out/stale.ve")" = '// stale binding'
+"$generator" --input "$fixture/sample.proto" --output "$out/first/sample.generated.te"
+(cd "$fixture" && "$generator" --input sample.proto --output "$out/second/sample.generated.te")
+cmp "$out/first/sample.generated.te" "$out/second/sample.generated.te"
+cmp "$out/first/sample.generated.te" "$fixture/sample.generated.te"
+"$generator" --input "$fixture/sample.proto" --output "$out/first/sample.generated.te" --check
+printf '%s\n' '// stale binding' > "$out/stale.te"
+if "$generator" --input "$fixture/sample.proto" --output "$out/stale.te" --check > "$out/stale.log" 2>&1; then exit 65; fi
+grep -Fxq 'generated Teyra protobuf bindings are stale' "$out/stale.log"
+test "$(cat "$out/stale.te")" = '// stale binding'
 printf '%s\n' 'generation is deterministic and check leaves stale files untouched'
 
 "$verify" "$fixture" "$out"
@@ -40,7 +40,7 @@ printf '%s\n' 'generation is deterministic and check leaves stale files untouche
 )
 cmp "$out/newer.reference.txt" "$out/newer.roundtrip.txt"
 grep -Fxq 'future_label: "newer-sender"' "$out/newer.roundtrip.txt"
-printf '%s\n' 'protoc decoded identical data from the newer sender and the Veyra relay'
+printf '%s\n' 'protoc decoded identical data from the newer sender and the Teyra relay'
 
 mkdir "$out/controls"
 cd "$out/controls"
@@ -48,13 +48,13 @@ control(){
     local name=$1 verdict=$2 field=$3 protoc_ok=no generator_ok=no
     printf 'syntax = "proto3"; message Child {} message Sample { %s }\n' "$field" > "$name.proto"
     if "$protoc" --descriptor_set_out="$name.pb" "$name.proto" > "$name.protoc.log" 2>&1; then protoc_ok=yes; fi
-    if "$generator" --input "$name.proto" --output "$name.ve" > "$name.generator.log" 2>&1; then generator_ok=yes; fi
+    if "$generator" --input "$name.proto" --output "$name.te" > "$name.generator.log" 2>&1; then generator_ok=yes; fi
     if [[ "$protoc_ok" != "$verdict" || "$generator_ok" != "$verdict" ]]; then
         cat "$name.protoc.log" "$name.generator.log" >&2
-        printf '%s expected %s, protoc %s, Veyra %s\n' "$name" "$verdict" "$protoc_ok" "$generator_ok" >&2
+        printf '%s expected %s, protoc %s, Teyra %s\n' "$name" "$verdict" "$protoc_ok" "$generator_ok" >&2
         return 1
     fi
-    if [[ "$verdict" == no ]]; then test ! -e "$name.ve"; fi
+    if [[ "$verdict" == no ]]; then test ! -e "$name.te"; fi
     printf '%s %s\n' "$name" "$verdict"
 }
 control repeated-string-false yes 'repeated string values = 1 [packed = false];'

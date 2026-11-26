@@ -8,7 +8,7 @@
 # The copy is removed on exit. Use --check to assert the documented budgets.
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-compiler=${VEYRA:-"$root/bin/veyra"}
+compiler=${TEYRA:-"$root/bin/teyra"}
 work=""
 check=0
 units=16
@@ -23,7 +23,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 if [ -z "$work" ]; then
-    work=$(mktemp -d "${TMPDIR:-/tmp}/veyra-compiler-bench.XXXXXX") || exit 2
+    work=$(mktemp -d "${TMPDIR:-/tmp}/teyra-compiler-bench.XXXXXX") || exit 2
     cleanup=1
 else
     mkdir -p "$work" || exit 2
@@ -42,7 +42,7 @@ now() { python3 -c 'import time; print(time.time())'; }
 since() { python3 -c 'import sys,time; print(f"{time.time()-float(sys.argv[1]):.3f}")' "$1"; }
 
 build_dev() {
-    /usr/bin/time -l "$compiler" build "$project/compiler/main.ve" --dev --split-ir "$units" -o "$work/veyra-dev" >/dev/null 2>"$work/build.time"
+    /usr/bin/time -l "$compiler" build "$project/compiler/main.te" --dev --split-ir "$units" -o "$work/teyra-dev" >/dev/null 2>"$work/build.time"
     status=$?
     if [ "$status" -ne 0 ]; then
         echo "build failed:" >&2
@@ -57,7 +57,7 @@ build_dev() {
 
 cold=$(build_dev)
 warm=$(build_dev)
-python3 - "$project/compiler/version.ve" <<'PY'
+python3 - "$project/compiler/version.te" <<'PY'
 import sys
 path = sys.argv[1]
 with open(path, encoding="utf-8") as handle:
@@ -68,9 +68,9 @@ with open(path, "w", encoding="utf-8") as handle:
     handle.write(text.replace('0.105.0', '0.105.1', 1))
 PY
 module_edit=$(build_dev)
-cat > "$project/std/benchmark_probe.ve" <<'VEYRA'
+cat > "$project/std/benchmark_probe.te" <<'TEYRA'
 export fn benchmarkProbe(): int => 7;
-VEYRA
+TEYRA
 python3 - "$project/tools/standard_exports.json" <<'PY'
 import json, sys
 path = sys.argv[1]
@@ -82,7 +82,7 @@ with open(path, "w", encoding="utf-8") as handle:
     handle.write("\n")
 PY
 gen_start=$(now)
-"$compiler" run "$project/tools/generate_sources.ve" -- --project "$project" --standard >/dev/null 2>"$work/generate.err" || {
+"$compiler" run "$project/tools/generate_sources.te" -- --project "$project" --standard >/dev/null 2>"$work/generate.err" || {
     echo "std bundle generation failed:" >&2
     cat "$work/generate.err" >&2
     exit 1

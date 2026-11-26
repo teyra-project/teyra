@@ -16,12 +16,12 @@ def demote():
 def run(cmd,env):
     return subprocess.run(cmd,env=env,preexec_fn=demote,capture_output=True,timeout=15)
 def find(node):
-    if node.get('name')=='Veyra core clipboard probe': return node
+    if node.get('name')=='Teyra core clipboard probe': return node
     for child in node.get('nodes',[])+node.get('floating_nodes',[]):
         value=find(child)
         if value: return value
     return None
-with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
+with tempfile.TemporaryDirectory(prefix='teyra-core-wayland-') as directory:
     root=Path(directory)
     if os.geteuid()==0: os.chown(root,uid,gid)
     root.chmod(0o700)
@@ -46,9 +46,9 @@ with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
             time.sleep(.05)
         else:raise RuntimeError('no compositor socket')
         out,err=root/'stdout',root/'stderr'
-        launcher=env.get('VEYRA_SECURITY_LAUNCHER')
+        launcher=env.get('TEYRA_SECURITY_LAUNCHER')
         if launcher:
-            env['VEYRA_ASSERT_SANDBOX']='1'
+            env['TEYRA_ASSERT_SANDBOX']='1'
         command=[launcher,binary] if launcher else [binary]
         with out.open('w') as stdout,err.open('w') as stderr:
             child=subprocess.Popen(command,env=env,preexec_fn=demote,stdout=stdout,stderr=stderr)
@@ -63,17 +63,17 @@ with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
         wait('CORE_READY\n')
         if launcher:
             wait('CORE_PRIVILEGED_GLOBALS_HIDDEN_OK\n')
-            print('VEYRA_CORE_WAYLAND_PRIVILEGED_GLOBALS_HIDDEN_OK',flush=True)
+            print('TEYRA_CORE_WAYLAND_PRIVILEGED_GLOBALS_HIDDEN_OK',flush=True)
         tree=run(['swaymsg','-r','-t','get_tree'],env)
         window=find(json.loads(tree.stdout));assert window and window.get('pid')==child.pid,tree.stdout
         result=run(['wtype','-s','500','-M','ctrl','-k','c','-m','ctrl','-s','100'],env)
         assert result.returncode==0,result.stderr
         wait('CORE_COPY Ok(true)\n')
         copied=run(['wl-paste','--no-newline','--type','text/plain;charset=utf-8'],env)
-        assert copied.returncode==0 and copied.stdout=='Veyra core 😀'.encode(),(copied.stdout,copied.stderr)
+        assert copied.returncode==0 and copied.stdout=='Teyra core 😀'.encode(),(copied.stdout,copied.stderr)
         result=run(['wtype','-s','500','-M','ctrl','-k','v','-m','ctrl','-s','100'],env)
         assert result.returncode==0,result.stderr
-        wait('CORE_PASTE Ok(Some("Veyra core 😀"))\n')
+        wait('CORE_PASTE Ok(Some("Teyra core 😀"))\n')
         external=subprocess.Popen(['wl-copy','--foreground','--type','text/plain;charset=utf-8'],
                                   env=env,preexec_fn=demote,stdin=subprocess.PIPE,
                                   stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
             result=run(['wtype','-s','500','-M','ctrl','-k','v','-m','ctrl','-s','100'],env)
             assert result.returncode==0,result.stderr
             wait('CORE_PASTE Ok(Some("External clipboard ✓"))\n')
-            print('VEYRA_CORE_WAYLAND_EXTERNAL_PASTE_OK',flush=True)
+            print('TEYRA_CORE_WAYLAND_EXTERNAL_PASTE_OK',flush=True)
             delayed=subprocess.Popen(['wtype','-s','500','-M','ctrl','-k','d','-m','ctrl','-s','1500'],
                                      env=env,preexec_fn=demote,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
             try:
@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
                 unchanged=run(['wl-paste','--no-newline','--type','text/plain;charset=utf-8'],env)
                 assert unchanged.returncode==0 and unchanged.stdout=='External clipboard ✓'.encode(),unchanged.stderr
                 assert delayed.wait(timeout=5)==0,delayed.stderr.read()
-                print('VEYRA_CORE_WAYLAND_LOST_FOCUS_REJECTED_OK',flush=True)
+                print('TEYRA_CORE_WAYLAND_LOST_FOCUS_REJECTED_OK',flush=True)
             finally:
                 if delayed.poll() is None:delayed.terminate();delayed.wait(timeout=5)
         finally:
@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix='veyra-core-wayland-') as directory:
         result=run(['swaymsg','-r',f'[con_id={window["id"]}] kill'],env)
         assert result.returncode==0,result.stderr
         assert child.wait(timeout=15)==0,err.read_text(errors='replace')
-        print('VEYRA_CORE_WAYLAND_SELF_COPY_OK',flush=True)
+        print('TEYRA_CORE_WAYLAND_SELF_COPY_OK',flush=True)
     finally:
         if child is not None and child.poll() is None:child.kill();child.wait(timeout=5)
         compositor.terminate()

@@ -26,33 +26,33 @@ static int32_t event(void *context,const UiEvent *input) {
     State *state=context;
     if (input->kind==1) {
         if (!state->clear(UINT32_C(0xff123456))) return -1;
-        if (!state->frames++) { puts("VEYRA_WIN_REAL_UI_READY"); fflush(stdout); }
+        if (!state->frames++) { puts("TEYRA_WIN_REAL_UI_READY"); fflush(stdout); }
     }
     if (input->kind==6 && input->code==27) {
         if (state->phase==0) {
             const uint16_t value[]={65,0xd83d,0xde00,66,10,67};
             const uint16_t invalid[]={65,0,66};
             if (!state->write(value,6) || state->write(invalid,3)) goto fail;
-            state->phase=1; puts("VEYRA_WIN_REAL_COPY_OK"); fflush(stdout); return 0;
+            state->phase=1; puts("TEYRA_WIN_REAL_COPY_OK"); fflush(stdout); return 0;
         }
         const uint16_t expected[]={69,120,116,101,114,110,97,108,32,0x2713};
         Captured capture={0};
         if (!state->read(&capture,receive) || capture.calls!=1 || capture.len!=10
             || memcmp(capture.units,expected,sizeof(expected))) goto fail;
-        state->phase=2; puts("VEYRA_WIN_REAL_EXTERNAL_PASTE_OK"); fflush(stdout); return 2;
+        state->phase=2; puts("TEYRA_WIN_REAL_EXTERNAL_PASTE_OK"); fflush(stdout); return 2;
     }
     return 0;
 fail:
-    state->failed=1; puts("VEYRA_WIN_REAL_UI_FAILED"); fflush(stdout); return 2;
+    state->failed=1; puts("TEYRA_WIN_REAL_UI_FAILED"); fflush(stdout); return 2;
 }
 int main(void) {
-    HMODULE library=LoadLibraryW(L"veyra_ui_native.dll");
+    HMODULE library=LoadLibraryW(L"teyra_ui_native.dll");
     if (!library) { fprintf(stderr,"UI DLL error %lu\n",(unsigned long)GetLastError()); return 1; }
     State state={0}; RunFn run=NULL;
     LOAD_PROC(run,library,"vr_ui_run"); LOAD_PROC(state.clear,library,"vr_ui_clear");
     LOAD_PROC(state.write,library,"vr_ui_clipboard_write"); LOAD_PROC(state.read,library,"vr_ui_clipboard_read");
     if (!run || !state.clear || !state.write || !state.read) return 2;
-    const uint8_t title[]="Veyra real clipboard probe";
+    const uint8_t title[]="Teyra real clipboard probe";
     int32_t result=run(event,&state,title,sizeof(title)-1,200,100,next_wake);
     FreeLibrary(library);
     if (result || state.failed || state.phase!=2) { fprintf(stderr,"UI failed result=%d phase=%d\n",result,state.phase); return 3; }

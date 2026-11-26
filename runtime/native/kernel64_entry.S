@@ -24,7 +24,7 @@ kernel64_entry:
     rep stosb
 1:
     movq %rbx, %rdi
-    call veyra_kernel64_main
+    call teyra_kernel64_main
 2:
     cli
     hlt

@@ -1,0 +1,300 @@
+import {ProtoLimits,ProtoIdempotencyLevel,GrpcServiceDescriptor,GrpcMethodDescriptor,parseProto3} from "std/protobuf/schema";
+import {ValidatedGrpcService,validateGrpcServiceContract} from "std/service/internal/contracts";
+import {ServicePrincipal,ServiceTarget,ServiceTlsTarget,ServiceRoute,makeServiceRuntime} from "std/service/runtime";
+import {GrpcMtlsClientStreamReader,GrpcMtlsServerStreamWriter,bindGrpcMtlsBidi,dispatchGrpcMtlsBidi,bindGrpcMtlsUnary,dispatchGrpcMtlsUnary} from "std/service/grpc/transport";
+import {GrpcStreamMessage} from "std/grpc/message_stream";
+import {GrpcServerStreamError} from "std/grpc/server_stream";
+import {GrpcStatusCode} from "std/grpc/unary_mapping";
+import {encodeMessage} from "std/grpc/message_envelope";
+import {H2ServerConnection,H2ServerLimits,newH2ServerConnection} from "std/http2/server";
+import {newH2TlsConnection} from "std/http2/tls";
+import {StreamRole} from "std/net/stream";
+import {TlsServerProtocol,ClientCertificatePolicy,newTlsServerContext} from "std/server/tls";
+import {TcpListener} from "std/tcp_server";
+import {IoLoop} from "std/io_loop";
+import {Poll,Deferred,deferred,ownFuture,sleep} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {readBytes} from "std/fs";
+import {clone,share,read,write} from "std/memory";
+import {utf8Lossy,codeUnitAt,toString} from "std/text";
+import {encodeHex} from "std/encoding";
+import {args} from "std/process";
+import {print,eprint} from "std/io";
+import {Window,Wire,Call,quotas,equalBytes,chunk,connect,close,flush,open,pump,stoppedAtWindow,waitWindow,releaseWindow,terminal,waitReset,cancel,drain} from "./wire.te";
+
+struct ServerState{
+    admitted:int=0;uploadItems:int=0;mainWrites:int=0;halfClosed:int=0;earlyEnd:int=0;
+    cancelWrites:int=0;cancelReaderWaiting:bool=false;readerRetired:int=0;writerRetired:int=0;reused:int=0;
+    timeouts:int=0;sibling:int=0;
+}
+fn descriptor(name:&string,duplex:bool):GrpcMethodDescriptor{
+    return new GrpcMethodDescriptor{name:clone(name),fullMethodName:"/demo.Duplex/"+name,
+        inputType:".demo.Chunk",outputType:".demo.Reply",clientStreaming:duplex,serverStreaming:duplex,
+        deprecated:false,deprecatedSpecified:false,idempotencyLevel:ProtoIdempotencyLevel.Unknown,idempotencyLevelSpecified:false};
+}
+fn contract():Result<ValidatedGrpcService,string>{
+    const proto="syntax=\"proto3\";package demo;message Chunk{bytes value=1;}message Reply{bytes value=1;}service Duplex{rpc Chat(stream Chunk)returns(stream Reply);rpc Echo(Chunk)returns(Reply);}";
+    const budget=new ProtoLimits{maxSourceUnits:4096,maxTokens:1024,maxDeclarations:16,maxFields:32,maxOutputUnits:32768,maxMessageDepth:8};
+    const parsed=parseProto3(&proto,&budget)?;
+    const schema=new GrpcServiceDescriptor{name:"Duplex",fullName:"demo.Duplex",methods:[descriptor("Chat",true),descriptor("Echo",false)],
+        deprecated:false,deprecatedSpecified:false};
+    match validateGrpcServiceContract(&parsed,&schema){Ok(value)=>{return Ok(value);},Err(error)=>{return Err(error.message);}}
+}
+fn route(name:&string,endpoint:&ServiceTlsTarget,digest:&u8[]):ServiceRoute{
+    return new ServiceRoute{tenant:"west",service:"Duplex",method:clone(name),version:1,
+        peer:ServicePrincipal.CertificateSha256(clone(digest)),target:ServiceTarget.MutualTls(clone(endpoint)),
+        maxInFlight:1,maxDurationMs:7000,callsPerWindow:10,windowMs:10000};
+}
+fn mode(payload:&u8[]):int{
+    if payload.length!=3||payload[0]!=10||payload[1]!=1{return 0;}
+    return int(payload[2]);
+}
+fn action(status:Result<null,GrpcServerStreamError>):Result<null,GrpcStatusCode>{
+    match status{
+        Ok(_)=>{return Ok(null);},
+        Err(error)=>{
+            match error{
+                GrpcServerStreamError.Transport(detail)=>{eprint("duplex send: "+detail);},
+                _=>{eprint("duplex send did not complete");}
+            }
+            return Err(GrpcStatusCode.Internal);
+        }
+    }
+}
+async fn next(reader:GrpcMtlsClientStreamReader):Result<GrpcStreamMessage|null,GrpcStatusCode>{
+    match await ownFuture(reader.next()){Ok(value)=>{return Ok(value);},Err(_)=>{return Err(GrpcStatusCode.Internal);}}
+}
+async fn sendPair(writer:GrpcMtlsServerStreamWriter,state:Shared<ServerState>,resetCase:bool):Result<null,GrpcStatusCode>{
+    defer{if resetCase{write(state,value=>{value.writerRetired+=1;});}}
+    for(let i=0;i<2;i+=1){
+        const payload=match chunk(u8(33+11*i)){Ok(value)=>value,Err(_)=>{return Err(GrpcStatusCode.Internal);}};
+        action(await ownFuture(writer.send(&payload)))?;
+        write(state,value=>{if resetCase{value.cancelWrites+=1;}else{value.mainWrites+=1;}});
+    }
+    return Ok(null);
+}
+async fn exchange(reader:GrpcMtlsClientStreamReader,writer:GrpcMtlsServerStreamWriter,state:Shared<ServerState>,
+    release:Deferred<null>):Result<null,GrpcStatusCode>{
+    const writing=sendPair(clone(writer),clone(state),false);
+    defer{writing.cancel();}
+    await ownFuture(release.future());
+    for(let i=0;i<2;i+=1){
+        let marker:u8=17;
+        if i==1{marker=254;}
+        const wanted=match chunk(marker){Ok(value)=>value,Err(_)=>{return Err(GrpcStatusCode.Internal);}};
+        const actual=(await ownFuture(next(clone(reader))))?;
+        match actual{
+            item:GrpcStreamMessage=>{if !equalBytes(&item.payload,&wanted){return Err(GrpcStatusCode.InvalidArgument);}},
+            null=>{return Err(GrpcStatusCode.InvalidArgument);}
+        }
+        write(state,value=>{value.uploadItems+=1;});
+    }
+    if (await ownFuture(next(reader)))?!=null{return Err(GrpcStatusCode.InvalidArgument);}
+    write(state,value=>{value.halfClosed+=1;});
+    (await ownFuture(writing))?;
+    return action(await ownFuture(writer.send([10,1,59])));
+}
+async fn duplex(reader:GrpcMtlsClientStreamReader,writer:GrpcMtlsServerStreamWriter,state:Shared<ServerState>,
+    release:Deferred<null>):Result<null,GrpcStatusCode>{
+    write(state,value=>{value.admitted+=1;});
+    const first=(await ownFuture(next(clone(reader))))?;
+    const command=match first{item:GrpcStreamMessage=>mode(&item.payload),null=>0};
+    match command{
+        31=>{return await ownFuture(exchange(reader,writer,state,release));},
+        44=>{
+            action(await ownFuture(writer.send([10,1,47])))?;
+            write(state,value=>{value.earlyEnd+=1;});
+            return Err(GrpcStatusCode.Aborted);
+        },
+        55=>{
+            const writing=sendPair(writer,clone(state),true);
+            defer{writing.cancel();}
+            write(state,value=>{value.cancelReaderWaiting=true;});
+            defer{write(state,value=>{value.cancelReaderWaiting=false;value.readerRetired+=1;});}
+            await ownFuture(next(reader));
+            return Err(GrpcStatusCode.Internal);
+        },
+        66=>{
+            if read(state,value=>value.readerRetired!=1||value.writerRetired!=1){return Err(GrpcStatusCode.Internal);}
+            if (await ownFuture(next(reader)))?!=null{return Err(GrpcStatusCode.InvalidArgument);}
+            action(await ownFuture(writer.send([10,1,69])))?;
+            write(state,value=>{value.reused+=1;});
+            return Ok(null);
+        },
+        77=>{
+            defer{write(state,value=>{value.timeouts+=1;});}
+            await ownFuture(sleep(30000));
+            return Err(GrpcStatusCode.Internal);
+        },
+        _=>{return Err(GrpcStatusCode.InvalidArgument);}
+    }
+}
+fn control(connection:&H2ServerConnection,state:&Shared<ServerState>,release:&Deferred<null>,body:&u8[]):Result<u8[],GrpcStatusCode>{
+    const operation=mode(body);
+    const seen=read(state,value=>clone(value));
+    if operation==11&&seen.sibling==0&&seen.mainWrites==1&&seen.uploadItems==0&&connection.stats().receivedBytes==u64(Window+8){
+        write(state,value=>{value.sibling=1;});
+        return Ok([10,1,11]);
+    }
+    if operation==12&&seen.sibling==1&&seen.uploadItems==0{
+        write(state,value=>{value.sibling=2;});
+        release.resolve(null);
+        return Ok([10,1,12]);
+    }
+    if operation==21&&seen.sibling==2&&seen.cancelReaderWaiting&&seen.cancelWrites==1{
+        write(state,value=>{value.sibling=3;});
+        return Ok([10,1,21]);
+    }
+    return Err(GrpcStatusCode.Internal);
+}
+async fn serve(loop:IoLoop,scenario:string,root:string):Result<null,string>{
+    const policy=newTlsServerContext(root+"/server.pem",root+"/server.key",TlsServerProtocol.Http2,ClientCertificatePolicy.Required,root+"/ca.pem")?;
+    defer{policy.close();}
+    const listener=TcpListener.bindIpv4("127.0.0.1",0)?;
+    defer{listener.shutdown();}
+    const port=listener.localPort();
+    const endpoint=new ServiceTlsTarget{host:"127.0.0.1",port:port,authority:"localhost"};
+    const digest=readBytes(root+"/approved.sha256")?;
+    const routing=match makeServiceRuntime([route("Chat",&endpoint,&digest),route("Echo",&endpoint,&digest)]){
+        Ok(value)=>value,Err(_)=>{return Err("duplex route creation failed");}
+    };
+    const schema=contract()?;
+    const bidi=bindGrpcMtlsBidi(&schema,0,"west","Duplex",1,&endpoint,quotas())?;
+    const unary=bindGrpcMtlsUnary(&schema,1,"west","Duplex",1,&endpoint,64)?;
+    match bindGrpcMtlsBidi(&schema,1,"west","Duplex",1,&endpoint,quotas()){
+        Err(_)=>{},Ok(_)=>{return Err("bidi binder accepted unary method");}
+    }
+    print("ready "+toString(port));
+    const accepted=(await ownFuture(listener.acceptTlsByteStream(&policy,&loop,monotonicNanos()+4000000000)))?;
+    const tls=newH2TlsConnection(accepted,StreamRole.Server,2,131072)?;
+    const connection=newH2ServerConnection(tls,new H2ServerLimits{maxStreams:2,ioTimeoutNanos:9000000000})?;
+    defer{connection.close();}
+    const state=share(new ServerState{});
+    const release=deferred<null>();
+    const serving=connection.serve((request,stream)=>{
+        let chat=false;
+        for(let i=0;i<request.headers.length;i+=1){
+            if equalBytes(request.headers[i].name,utf8Lossy(":path"))&&equalBytes(request.headers[i].value,utf8Lossy("/demo.Duplex/Chat")){chat=true;}
+        }
+        const deadline=monotonicNanos()+8000000000;
+        if chat{return dispatchGrpcMtlsBidi(clone(bidi),clone(routing),request,stream,deadline,
+            (reader,writer)=>duplex(reader,writer,clone(state),clone(release)));}
+        return dispatchGrpcMtlsUnary(clone(unary),clone(routing),request,stream,deadline,
+            body=>control(&connection,&state,&release,body));
+    });
+    const stats=(await ownFuture(serving))?;
+    const observed=read(state,value=>clone(value));
+    if stats.receivedBytes!=stats.acknowledgedBytes||routing.active()!=0{return Err("duplex credit or route lease leaked");}
+    if scenario=="wrong-client"{
+        if stats.started!=1||observed.admitted!=0{return Err("unauthorized duplex handler executed");}
+        print("DUPLEX_HANDLER_UNREACHED_FOR_WRONG_LEAF");
+        return Ok(null);
+    }
+    if stats.started!=8||stats.completed!=7||stats.failed!=1||stats.reset!=3||
+        observed.admitted!=5||observed.halfClosed!=1||observed.uploadItems!=2||observed.mainWrites!=2||
+        observed.earlyEnd!=1||observed.readerRetired!=1||observed.writerRetired!=1||observed.reused!=1||
+        observed.timeouts!=1||observed.sibling!=3||stats.peakBufferedBytes<Window||stats.peakBufferedBytes>Window+64{
+        eprint("duplex started "+toString(stats.started)+" complete "+toString(stats.completed)+" failed "+toString(stats.failed)+
+            " reset "+toString(stats.reset)+" reader "+toString(observed.readerRetired)+" writer "+toString(observed.writerRetired)+
+            " inbound peak "+toString(stats.peakBufferedBytes));
+        return Err("duplex dispatch state differs");
+    }
+    print("DUPLEX_STREAMS_CREDIT_AND_LEASES_RELEASED");
+    return Ok(null);
+}
+async fn sendMode(wire:Wire,method:string,command:int,end:bool,claimed:string):Result<Call,string>{
+    const call=(await ownFuture(open(clone(wire),method,command,claimed)))?;
+    wire.session.sendData(call.id,encodeMessage([10,1,u8(command)])?,end)?;
+    return Ok(call);
+}
+async fn echo(wire:Wire,command:int):Result<null,string>{
+    const call=(await ownFuture(sendMode(clone(wire),"Echo",command,true,"")))?;
+    return await ownFuture(terminal(wire,call,"0",1));
+}
+async fn exchanging(wire:Wire):Result<null,string>{
+    const stream=(await ownFuture(sendMode(clone(wire),"Chat",31,false,"")))?;
+    (await ownFuture(waitWindow(clone(wire),clone(stream))))?;
+    let body=encodeMessage(chunk(17)?)?;
+    body.pushAll(encodeMessage(chunk(254)?)?);
+    wire.session.sendData(stream.id,&body,false)?;
+    (await ownFuture(echo(clone(wire),11)))?;
+    if !wire.session.dataSourcePending(stream.id)?||!stoppedAtWindow(&stream){
+        return Err("duplex flow windows did not stay held through sibling call");
+    }
+    print("BOTH_DUPLEX_FLOW_WINDOWS_HELD_WITH_LIVE_SIBLING");
+    (await ownFuture(echo(clone(wire),12)))?;
+    while wire.session.dataSourcePending(stream.id)?{
+        (await ownFuture(flush(clone(wire))))?;
+        if wire.session.dataSourcePending(stream.id)?{(await ownFuture(pump(clone(wire))))?;}
+    }
+    if !stoppedAtWindow(&stream){return Err("upload resumption changed the separate output window");}
+    wire.session.sendData(stream.id,[],true)?;
+    (await ownFuture(flush(clone(wire))))?;
+    releaseWindow(&wire,&stream)?;
+    (await ownFuture(terminal(wire,stream,"0",3)))?;
+    print("UPLOAD_HALF_CLOSE_LEFT_OUTPUT_LIVE");
+    return Ok(null);
+}
+async fn client(loop:IoLoop,scenario:string,root:string,port:int):Result<null,string>{
+    let identity="approved";
+    if scenario=="wrong-client"{identity="other";}
+    const wire=(await ownFuture(connect(loop,root,port,identity)))?;
+    defer{close(&wire);}
+    if scenario=="wrong-client"{
+        const claim=encodeHex(readBytes(root+"/approved.sha256")?);
+        const denied=(await ownFuture(sendMode(clone(wire),"Chat",99,true,claim)))?;
+        (await ownFuture(terminal(clone(wire),denied,"7",0)))?;
+        (await ownFuture(drain(wire)))?;
+        print("DUPLEX_WRONG_TRUSTED_LEAF_REJECTED");
+        return Ok(null);
+    }
+    (await ownFuture(exchanging(clone(wire))))?;
+    const early=(await ownFuture(sendMode(clone(wire),"Chat",44,false,"")))?;
+    (await ownFuture(terminal(clone(wire),clone(early),"10",1)))?;
+    (await ownFuture(waitReset(clone(wire),early)))?;
+    print("OUTPUT_TERMINATED_UNFINISHED_UPLOAD");
+    const interrupted=(await ownFuture(sendMode(clone(wire),"Chat",55,false,"")))?;
+    (await ownFuture(waitWindow(clone(wire),clone(interrupted))))?;
+    (await ownFuture(echo(clone(wire),21)))?;
+    cancel(&wire,&interrupted)?;
+    (await ownFuture(flush(clone(wire))))?;
+    const reused=(await ownFuture(sendMode(clone(wire),"Chat",66,true,"")))?;
+    (await ownFuture(terminal(clone(wire),reused,"0",1)))?;
+    print("PEER_RESET_RETIRED_TWO_DIRECTIONS_AND_REUSED_ROUTE");
+    const timeout=(await ownFuture(sendMode(clone(wire),"Chat",77,false,"")))?;
+    (await ownFuture(terminal(clone(wire),clone(timeout),"4",0)))?;
+    (await ownFuture(waitReset(clone(wire),timeout)))?;
+    (await ownFuture(drain(wire)))?;
+    print("DUPLEX_DEADLINE_CLOSED_UNFINISHED_INPUT");
+    return Ok(null);
+}
+fn parsePort(text:&string):Result<int,string>{
+    if text.length<1||text.length>5{return Err("invalid fixture port");}
+    let port=0;
+    for(let i=0;i<text.length;i+=1){
+        const digit=codeUnitAt(text,i)?-48;
+        if digit<0||digit>9{return Err("invalid fixture port");}
+        port=port*10+digit;
+    }
+    if port<1||port>65535{return Err("fixture port out of range");}
+    return Ok(port);
+}
+fn run(values:string[]):Result<null,string>{
+    if values.length<3||values[1]!="normal"&&values[1]!="wrong-client"{return Err("duplex fixture role, case and PKI required");}
+    const loop=IoLoop.make();
+    defer{loop.close();}
+    const task=match values[0]{
+        "server"=>serve(clone(loop),values[1],values[2]),
+        "client"=>{if values.length!=4{return Err("client requires port");}client(clone(loop),values[1],values[2],parsePort(&values[3])?)},
+        _=>{return Err("invalid duplex fixture role");}
+    };
+    defer{task.cancel();}
+    const result=match loop.driveFuture<Result<null,string>>(&task,12000,1024){
+        Ok(value)=>value,Err(_)=>{return Err("cannot drive duplex fixture");}
+    };
+    match result{Poll.Ready(value)=>{return value;},_=>{return Err("duplex fixture did not settle");}}
+}
+fn main():int{
+    const values=match args(){Ok(value)=>value,Err(error)=>{eprint(error);return 64;}};
+    match run(values){Ok(_)=>{return 0;},Err(error)=>{eprint(error);return 1;}}
+}

@@ -1,0 +1,1383 @@
+// Caller-driven WebTransport server over HTTP/3.
+//
+// One UDP socket is shared by all registered QUIC connections. The server
+// parses the connection ID from every datagram, creates a native ngtcp2 server
+// connection on the first client Initial, drives nghttp3 for extended CONNECT,
+// and exposes only validated WebTransport sessions. Every queue is bounded:
+// sessions, streams, stream bytes, datagrams and the HTTP/3 header section.
+//
+// The server fails closed on a missing or non-CONNECT request, a wrong
+// `:protocol`, a path or Origin mismatch, a rejected authorization hook, and
+// on ALPN other than h3 (the TLS callback aborts the handshake).
+import {clone, share, read, write} from "std/memory";
+import {monotonicNanos} from "std/time";
+import {toString} from "std/text";
+import {bytes as randomBytes} from "std/crypto/random";
+import {UdpAddress, UdpDatagram, UdpSocket} from "std/net/udp";
+import {
+    QuicConfig, QuicConnection, QuicError, QuicEvent, QuicPath, QuicState,
+    QuicStreamDirection, acceptQuicServer, defaultQuicConfig, quicErrorText,
+    validateQuicConfig
+} from "std/net/quic";
+import {
+    H3Error, H3Header, H3Limits, H3Server, H3ServerRequest, h3ErrorText, newH3Server
+} from "std/net/http3";
+import {
+    WebTransportError, WebTransportRequest, WebTransportServerConfig,
+    WebTransportServerEvent, WebTransportStreamClosed, WebTransportStreamData,
+    validateWebTransportServerConfig, webTransportOriginAllowed
+} from "std/net/webtransport/types";
+import {WebTransportStream, webTransportStream} from "std/net/webtransport/session";
+
+const _WT_STREAM_PREFIX: u64 = u64(0x41);
+const _MAX_PUMP_ROUNDS: int = 65536;
+const _MAX_DATAGRAMS_PER_PUMP: int = 64;
+const _REJECT_GRACE_NANOS: u64 = u64(500) * u64(1000000);
+
+struct _PendingStream {
+    id: int;
+    prefix: u8[];
+}
+
+struct _Session {
+    token: u64;
+    connection: QuicConnection;
+    h3: H3Server | null;
+    address: UdpAddress;
+    scid: u8[];
+    originalDcid: u8[];
+    connectId: int;
+    sessionId: int;
+    path: string;
+    authority: string;
+    origin: string;
+    accepted: bool;
+    claimed: bool;
+    closed: bool;
+    rejectedAt: u64;
+    deadline: u64;
+    events: WebTransportServerEvent[];
+    eventBytes: int;
+    pending: _PendingStream[];
+    streams: int[];
+    unis: int[];
+    openStreams: int;
+    datagrams: u8[][];
+    datagramBytes: int;
+}
+
+struct _Server {
+    socket: UdpSocket;
+    config: WebTransportServerConfig;
+    quicConfig: QuicConfig;
+    localHost: string;
+    localPort: int;
+    sessions: Shared<_Session>[];
+    nextHandle: u64;
+    accepted: u64;
+    rejected: u64;
+    closed: bool;
+}
+
+struct _Initial {
+    dcid: u8[];
+    scid: u8[];
+    version: u32;
+}
+
+struct _Varint {
+    value: u64;
+    next: int;
+}
+
+export struct WebTransportServer {
+    private owner: Shared<_Server>;
+}
+
+export struct WebTransportServerSession {
+    private server: Shared<_Server>;
+    private state: Shared<_Session>;
+    private token: u64;
+}
+
+fn _mapQuic(error: &QuicError): WebTransportError => WebTransportError.Protocol(quicErrorText(error));
+fn _mapH3(error: &H3Error): WebTransportError => WebTransportError.Protocol(h3ErrorText(error));
+
+fn _varintAt(bytes: &u8[], at: int): Result<_Varint, string> {
+    if at < 0 || at >= bytes.length {
+        return Err("truncated varint");
+    }
+    const first = int(bytes[at]);
+    const prefix = first >> 6;
+    let length = 1;
+    if prefix == 1 {
+        length = 2;
+    } else if prefix == 2 {
+        length = 4;
+    } else if prefix == 3 {
+        length = 8;
+    }
+    if at + length > bytes.length {
+        return Err("truncated varint");
+    }
+    let value = u64(first & 0x3f);
+    let index = 1;
+    while index < length {
+        value = (value << 8) | u64(bytes[at + index]);
+        index += 1;
+    }
+    return Ok(new _Varint {value: value, next: at + length});
+}
+
+fn _encodeVarint(value: u64): u8[] {
+    let result: u8[] = [];
+    if value < u64(64) {
+        result.push(u8(value));
+    } else if value < u64(16384) {
+        result.push(u8(0x40 | int(value >> 8)));
+        result.push(u8(int(value & u64(255))));
+    } else if value < u64(1073741824) {
+        result.push(u8(0x80 | int(value >> 24)));
+        result.push(u8(int((value >> 16) & u64(255))));
+        result.push(u8(int((value >> 8) & u64(255))));
+        result.push(u8(int(value & u64(255))));
+    } else {
+        result.push(u8(0xc0 | int(value >> 56)));
+        let shift = 48;
+        while shift >= 0 {
+            result.push(u8(int((value >> shift) & u64(255))));
+            shift -= 8;
+        }
+    }
+    return result;
+}
+
+fn _same(left: &u8[], right: &u8[]): bool {
+    if left.length != right.length {
+        return false;
+    }
+    let index = 0;
+    while index < left.length {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+fn _has(values: &int[], wanted: int): bool {
+    let index = 0;
+    while index < values.length {
+        if values[index] == wanted {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+
+fn _dropStream(session: &mut _Session, wanted: int) {
+    let index = 0;
+    while index < session.streams.length {
+        if session.streams[index] == wanted {
+            session.streams.splice(index, 1);
+            return;
+        }
+        index += 1;
+    }
+}
+
+fn _dropUni(session: &mut _Session, wanted: int) {
+    let index = 0;
+    while index < session.unis.length {
+        if session.unis[index] == wanted {
+            session.unis.splice(index, 1);
+            return;
+        }
+        index += 1;
+    }
+}
+
+fn _remainingMillis(deadline: u64, maximum: int): int {
+    const now = monotonicNanos();
+    if now >= deadline {
+        return 0;
+    }
+    const remaining = deadline - now;
+    let millis = remaining / u64(1000000);
+    if remaining % u64(1000000) != u64(0) {
+        millis += u64(1);
+    }
+    if millis > u64(maximum) {
+        return maximum;
+    }
+    return int(millis);
+}
+
+fn _localHost(config: &WebTransportServerConfig): string {
+    if config.host == "0.0.0.0" {
+        return "127.0.0.1";
+    }
+    return clone(config.host);
+}
+
+fn _serverConfig(config: &WebTransportServerConfig): QuicConfig {
+    let quic = defaultQuicConfig("localhost");
+    quic.alpn = ["h3"];
+    quic.datagrams = true;
+    quic.maxDatagramBytes = config.maxDatagramBytes + 16;
+    if quic.maxDatagramBytes < 1200 {
+        quic.maxDatagramBytes = 1200;
+    }
+    quic.handshakeTimeoutMs = config.handshakeTimeoutMs;
+    quic.idleTimeoutMs = config.idleTimeoutMs;
+    quic.maxBidiStreams = config.maxStreamsPerSession + 2;
+    if quic.maxBidiStreams > 65535 {
+        quic.maxBidiStreams = 65535;
+    }
+    quic.maxUniStreams = 16;
+    quic.maxDataBytes = u64(67108864);
+    quic.maxStreamDataBytes = u64(config.maxStreamChunkBytes);
+    quic.maxPendingSendBytes = u64(4194304);
+    return quic;
+}
+
+fn _parseInitial(bytes: &u8[]): _Initial | null {
+    if bytes.length < 9 || (bytes[0] & 0x80) == 0 || (bytes[0] & 0x30) != 0 {
+        return null;
+    }
+    let version: u32 = u32(bytes[1]) << 24 | u32(bytes[2]) << 16 | u32(bytes[3]) << 8 | u32(bytes[4]);
+    if version != u32(1) {
+        return null;
+    }
+    const dcidLength = int(bytes[5]);
+    if dcidLength < 8 || dcidLength > 20 || 6 + dcidLength + 1 > bytes.length {
+        return null;
+    }
+    let dcid: u8[] = [];
+    let index = 0;
+    while index < dcidLength {
+        dcid.push(bytes[6 + index]);
+        index += 1;
+    }
+    const scidLength = int(bytes[6 + dcidLength]);
+    if scidLength < 1 || scidLength > 20 || 7 + dcidLength + scidLength > bytes.length {
+        return null;
+    }
+    let scid: u8[] = [];
+    index = 0;
+    while index < scidLength {
+        scid.push(bytes[7 + dcidLength + index]);
+        index += 1;
+    }
+    return new _Initial {dcid: dcid, scid: scid, version: version};
+}
+
+fn _packetDcid(bytes: &u8[], scidLength: int): u8[] | null {
+    if bytes.length < 1 {
+        return null;
+    }
+    let length = 0;
+    let at = 0;
+    if (bytes[0] & 0x80) != 0 {
+        if bytes.length < 6 {
+            return null;
+        }
+        length = int(bytes[5]);
+        at = 6;
+    } else {
+        length = scidLength;
+        at = 1;
+    }
+    if length < 1 || length > 20 || at + length > bytes.length {
+        return null;
+    }
+    let result: u8[] = [];
+    let index = 0;
+    while index < length {
+        result.push(bytes[at + index]);
+        index += 1;
+    }
+    return result;
+}
+
+fn _findSession(owner: &Shared<_Server>, dcid: &u8[]): Shared<_Session> | null {
+    const sessions = read(owner, state => clone(state.sessions));
+    let index = 0;
+    while index < sessions.length {
+        const matched = read(sessions[index], state => {
+            return _same(&state.scid, dcid) || _same(&state.originalDcid, dcid);
+        });
+        if matched {
+            return clone(sessions[index]);
+        }
+        index += 1;
+    }
+    return null;
+}
+
+fn _findHandle(owner: &Shared<_Server>, handle: u64): Shared<_Session> | null {
+    const sessions = read(owner, state => clone(state.sessions));
+    let index = 0;
+    while index < sessions.length {
+        if read(sessions[index], state => state.token) == handle {
+            return clone(sessions[index]);
+        }
+        index += 1;
+    }
+    return null;
+}
+
+fn _enqueue(state: &Shared<_Session>, event: &WebTransportServerEvent, bytes: int, bound: int): bool {
+    return write(state, session => {
+        if session.closed {
+            return false;
+        }
+        if bytes < 0 || session.eventBytes + bytes > bound {
+            return false;
+        }
+        session.events.push(clone(event));
+        session.eventBytes += bytes;
+        return true;
+    });
+}
+
+fn _popEvent(state: &Shared<_Session>): WebTransportServerEvent | null {
+    return write(state, session => {
+        if session.events.length == 0 {
+            return null;
+        }
+        const event = clone(session.events[0]);
+        session.events.splice(0, 1);
+        match &event {
+            WebTransportServerEvent.StreamData(data) => { session.eventBytes -= data.bytes.length; },
+            WebTransportServerEvent.Datagram(bytes) => { session.eventBytes -= bytes.length; },
+            _ => {}
+        }
+        if session.eventBytes < 0 {
+            session.eventBytes = 0;
+        }
+        return event;
+    });
+}
+
+fn _sendPending(socket: &UdpSocket, connection: &QuicConnection, address: &UdpAddress): Result<int, WebTransportError> {
+    let count = 0;
+    while count < _MAX_DATAGRAMS_PER_PUMP {
+        const value = match connection.nextDatagram(monotonicNanos()) {
+            Ok(value) => value,
+            Err(error) => { return Err(_mapQuic(&error)); }
+        };
+        match value {
+            bytes: u8[] => {
+                match socket.sendTo(address, &bytes) {
+                    Ok(_) => {},
+                    Err(reason) => { return Err(WebTransportError.Protocol("UDP send failed: " + clone(reason))); }
+                }
+                count += 1;
+            },
+            null => { break; }
+        }
+    }
+    return Ok(count);
+}
+
+fn _serviceExpiry(connection: &QuicConnection): Result<null, WebTransportError> {
+    const now = monotonicNanos();
+    const expiry = match connection.expiryNanos() {
+        Ok(value) => value,
+        Err(error) => { return Err(_mapQuic(&error)); }
+    };
+    match expiry {
+        at: u64 => {
+            if now >= at {
+                match connection.handleExpiry(now) {
+                    Ok(_) => {},
+                    Err(error) => { return Err(_mapQuic(&error)); }
+                }
+            }
+        },
+        null => {}
+    }
+    return Ok(null);
+}
+
+fn _shutdown(owner: &Shared<_Server>, state: &Shared<_Session>, appCode: u64, send: bool) {
+    const already = read(state, session => session.closed);
+    if already {
+        return;
+    }
+    const snapshot = read(state, session => new _Session {
+        token: session.token, connection: clone(session.connection), h3: clone(session.h3),
+        address: clone(session.address), scid: clone(session.scid), originalDcid: clone(session.originalDcid),
+        connectId: session.connectId, sessionId: session.sessionId, path: clone(session.path),
+        authority: clone(session.authority), origin: clone(session.origin), accepted: session.accepted,
+        claimed: session.claimed, closed: true, rejectedAt: session.rejectedAt, deadline: session.deadline,
+        events: [], eventBytes: 0, pending: [], streams: [], unis: [], openStreams: 0, datagrams: [], datagramBytes: 0
+    });
+    write(state, session => {
+        session.closed = true;
+        session.events.push(WebTransportServerEvent.Closed(appCode));
+        return true;
+    });
+    if !send {
+        const ignored = snapshot.connection.close();
+        return;
+    }
+    if snapshot.connectId >= 0 {
+        if appCode == u64(0) {
+            const empty: u8[] = [];
+            const ignoredFinish = snapshot.connection.writeStreamId(snapshot.connectId, &empty, true);
+        } else {
+            const ignoredReset = snapshot.connection.resetStreamId(snapshot.connectId, appCode);
+        }
+    }
+    const socket = read(owner, server => clone(server.socket));
+    const ignoredPending = _sendPending(&socket, &snapshot.connection, &snapshot.address);
+    const packet = match snapshot.connection.closePacket(monotonicNanos()) {
+        Ok(value) => value,
+        Err(_) => null
+    };
+    match packet {
+        bytes: u8[] => {
+            const ignored = socket.sendTo(&snapshot.address, &bytes);
+        },
+        null => {}
+    }
+    const nativeH3 = clone(snapshot.h3);
+    const ignoredH3 = match nativeH3 {
+        value: H3Server => value.close(),
+        null => false
+    };
+    const ignoredConnection = snapshot.connection.close();
+}
+
+fn _purge(owner: &Shared<_Server>) {
+    write(owner, server => {
+        let kept: Shared<_Session>[] = [];
+        let index = 0;
+        while index < server.sessions.length {
+            if !read(server.sessions[index], state => state.closed) {
+                kept.push(clone(server.sessions[index]));
+            }
+            index += 1;
+        }
+        const count = kept.length;
+        server.sessions = kept;
+        return count;
+    });
+}
+
+fn _encodePrefix(sessionId: int): u8[] {
+    let prefix = _encodeVarint(_WT_STREAM_PREFIX);
+    const rest = _encodeVarint(u64(sessionId));
+    prefix.pushAll(&rest);
+    return prefix;
+}
+
+fn _pendingFor(session: &_Session, id: int): int {
+    let index = 0;
+    while index < session.pending.length {
+        if session.pending[index].id == id {
+            return index;
+        }
+        index += 1;
+    }
+    return -1;
+}
+
+fn _appendPending(session: &mut _Session, id: int, bytes: &u8[]): u8[] {
+    const index = _pendingFor(session, id);
+    if index < 0 {
+        return [];
+    }
+    session.pending[index].prefix.pushAll(bytes);
+    return clone(session.pending[index].prefix);
+}
+
+fn _removePending(session: &mut _Session, id: int) {
+    const index = _pendingFor(session, id);
+    if index >= 0 {
+        session.pending.splice(index, 1);
+    }
+}
+
+fn _streamData(state: &Shared<_Session>, id: int, bytes: &u8[], fin: bool, bound: int): Result<null, WebTransportError> {
+    if !_enqueue(state, WebTransportServerEvent.StreamData(new WebTransportStreamData {
+        id: id, bytes: clone(bytes), fin: fin
+    }), bytes.length, bound) {
+        return Err(WebTransportError.Bounds("WebTransport server inbound queue exceeded its byte bound"));
+    }
+    return Ok(null);
+}
+
+fn _streamClosed(state: &Shared<_Session>, id: int, code: u64, reset: bool, bound: int): Result<null, WebTransportError> {
+    if !_enqueue(state, WebTransportServerEvent.StreamClosed(new WebTransportStreamClosed {
+        id: id, appErrorCode: code, reset: reset
+    }), 0, bound) {
+        return Err(WebTransportError.Bounds("WebTransport server inbound queue exceeded its byte bound"));
+    }
+    return Ok(null);
+}
+
+fn _handleRequest(owner: &Shared<_Server>, state: &Shared<_Session>, request: &H3ServerRequest, now: u64): Result<null, WebTransportError> {
+    const config = read(owner, server => clone(server.config));
+    let method = "";
+    let protocol = "";
+    let path = "";
+    let authority = "";
+    let origin = "";
+    let index = 0;
+    while index < request.headers.length {
+        const header = &request.headers[index];
+        if header.name == ":method" {
+            method = clone(header.value);
+        } else if header.name == ":protocol" {
+            protocol = clone(header.value);
+        } else if header.name == ":path" {
+            path = clone(header.value);
+        } else if header.name == ":authority" {
+            authority = clone(header.value);
+        } else if header.name == "origin" {
+            origin = clone(header.value);
+        }
+        index += 1;
+    }
+    let rejection = 0;
+    if method != "CONNECT" || protocol != "webtransport" {
+        rejection = 400;
+    } else if path != config.path {
+        rejection = 404;
+    } else if !webTransportOriginAllowed(&config, &origin) {
+        rejection = 403;
+    } else {
+        let authorized = true;
+        match &config.authorize {
+            callback: fn(&WebTransportRequest): Result<null, string> => {
+                const hook = clone(callback);
+                const request = new WebTransportRequest {
+                    path: clone(path), authority: clone(authority), origin: clone(origin)
+                };
+                match hook(&request) {
+                    Ok(_) => {},
+                    Err(_) => { authorized = false; }
+                }
+            },
+            null => {}
+        }
+        if !authorized {
+            rejection = 403;
+        }
+    }
+    if rejection != 0 {
+        const h3 = read(state, session => clone(session.h3));
+        match h3 {
+            value: H3Server => {
+                match value.reject(request.id, rejection, []) {
+                    Ok(_) => {},
+                    Err(error) => { return Err(_mapH3(&error)); }
+                }
+            },
+            null => {}
+        }
+        write(state, session => {
+            session.rejectedAt = now + _REJECT_GRACE_NANOS;
+            return true;
+        });
+        write(owner, server => { server.rejected += 1; return true; });
+        return Ok(null);
+    }
+    const h3 = read(state, session => clone(session.h3));
+    match h3 {
+        value: H3Server => {
+            const headers = [new H3Header { name: "sec-webtransport-http3-draft", value: "draft02" }];
+            match value.accept(request.id, 200, &headers) {
+                Ok(_) => {},
+                Err(error) => { return Err(_mapH3(&error)); }
+            }
+        },
+        null => { return Err(WebTransportError.InvalidState("HTTP/3 server is unavailable")); }
+    }
+    write(state, session => {
+        session.accepted = true;
+        session.claimed = false;
+        session.sessionId = request.id;
+        session.connectId = request.id;
+        session.path = clone(path);
+        session.authority = clone(authority);
+        session.origin = clone(origin);
+        session.deadline = u64(0);
+        return true;
+    });
+    write(owner, server => { server.accepted += 1; return true; });
+    return Ok(null);
+}
+
+fn _handleEvent(owner: &Shared<_Server>, state: &Shared<_Session>, event: &QuicEvent, bound: int): Result<null, WebTransportError> {
+    const snapshot = read(state, session => clone(session));
+    match &event {
+        QuicEvent.StreamOpened(info) => {
+            if info.id == snapshot.connectId || info.id == snapshot.sessionId {
+                return Ok(null);
+            }
+            if info.direction == QuicStreamDirection.Unidirectional {
+                write(state, session => {
+                    if !_has(&session.unis, info.id) {
+                        session.unis.push(info.id);
+                    }
+                    return true;
+                });
+            } else if snapshot.connectId < 0 {
+                write(state, session => {
+                    session.connectId = info.id;
+                    return true;
+                });
+            } else if snapshot.accepted {
+                const limit = read(owner, server => server.config.maxStreamsPerSession);
+                if snapshot.openStreams >= limit {
+                    const ignored = snapshot.connection.resetStreamId(info.id, u64(0));
+                } else {
+                    write(state, session => {
+                        if _pendingFor(session, info.id) < 0 {
+                            session.pending.push(new _PendingStream { id: info.id, prefix: [] });
+                            session.openStreams += 1;
+                        }
+                        return true;
+                    });
+                }
+            } else {
+                const ignored = snapshot.connection.resetStreamId(info.id, u64(0));
+            }
+        },
+        QuicEvent.StreamData(data) => {
+            const current = read(state, session => clone(session));
+            if data.id == current.connectId || _has(&current.unis, data.id) {
+                if current.accepted {
+                    if data.id == current.connectId && data.bytes.length > 0 {
+                        const ignored = current.connection.resetStreamId(data.id, u64(0));
+                        _shutdown(owner, state, u64(0), false);
+                        return Ok(null);
+                    }
+                } else {
+                    const h3 = clone(current.h3);
+                    match h3 {
+                        value: H3Server => {
+                            match value.feed(event, monotonicNanos()) {
+                                Ok(_) => {},
+                                Err(error) => { return Err(_mapH3(&error)); }
+                            }
+                        },
+                        null => {}
+                    }
+                }
+            } else if current.accepted {
+                const known = _has(&current.streams, data.id);
+                if known {
+                    _streamData(state, data.id, &data.bytes, data.fin, bound)?;
+                    if data.fin {
+                        _streamClosed(state, data.id, u64(0), false, bound)?;
+                    }
+                } else {
+                    const prefix = write(state, session => _appendPending(session, data.id, &data.bytes));
+                    if prefix.length == 0 {
+                        const ignored = current.connection.resetStreamId(data.id, u64(0));
+                    } else {
+                        const first = _varintAt(&prefix, 0);
+                        let valid = false;
+                        let payloadAt = 0;
+                        match first {
+                            Ok(value) => {
+                                if value.value == _WT_STREAM_PREFIX {
+                                    const second = _varintAt(&prefix, value.next);
+                                    match second {
+                                        Ok(sessionValue) => {
+                                            if sessionValue.value == u64(current.sessionId) {
+                                                valid = true;
+                                                payloadAt = sessionValue.next;
+                                            }
+                                        },
+                                        Err(_) => {}
+                                    }
+                                }
+                            },
+                            Err(_) => {}
+                        }
+                        if valid {
+                            write(state, session => {
+                                _removePending(session, data.id);
+                                if !_has(&session.streams, data.id) {
+                                    session.streams.push(data.id);
+                                }
+                                return true;
+                            });
+                            if !_enqueue(state, WebTransportServerEvent.StreamOpened(data.id), 0, bound) {
+                                return Err(WebTransportError.Bounds("WebTransport server event queue exceeded its byte bound"));
+                            }
+                            let payload: u8[] = [];
+                            let index = payloadAt;
+                            while index < prefix.length {
+                                payload.push(prefix[index]);
+                                index += 1;
+                            }
+                            if payload.length > 0 {
+                                _streamData(state, data.id, &payload, false, bound)?;
+                            }
+                            if data.fin {
+                                _streamClosed(state, data.id, u64(0), false, bound)?;
+                            }
+                        } else {
+                            const firstValue = match _varintAt(&prefix, 0) {
+                                Ok(value) => value.value,
+                                Err(_) => u64(0)
+                            };
+                            if (firstValue != _WT_STREAM_PREFIX && prefix.length >= 2) || prefix.length > 16 {
+                                write(state, session => { _removePending(session, data.id); return true; });
+                                const ignored = current.connection.resetStreamId(data.id, u64(0));
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        QuicEvent.StreamClosed(closed) => {
+            const current = read(state, session => clone(session));
+            if closed.id == current.connectId {
+                _shutdown(owner, state, closed.appErrorCode, false);
+            } else if _has(&current.unis, closed.id) {
+                const h3 = clone(current.h3);
+                match h3 {
+                    value: H3Server => {
+                        match value.feed(event, monotonicNanos()) {
+                            Ok(_) => {},
+                            Err(_) => {}
+                        }
+                    },
+                    null => {}
+                }
+                write(state, session => { _dropUni(session, closed.id); return true; });
+            } else {
+                const known = _has(&current.streams, closed.id);
+                if known {
+                    write(state, session => { _dropStream(session, closed.id); return true; });
+                    _streamClosed(state, closed.id, closed.appErrorCode, false, bound)?;
+                } else {
+                    write(state, session => { _removePending(session, closed.id); return true; });
+                }
+            }
+        },
+        QuicEvent.StreamReset(reset) => {
+            const current = read(state, session => clone(session));
+            if reset.id == current.connectId {
+                _shutdown(owner, state, reset.appErrorCode, false);
+            } else if _has(&current.unis, reset.id) {
+                const h3 = clone(current.h3);
+                match h3 {
+                    value: H3Server => {
+                        match value.feed(event, monotonicNanos()) {
+                            Ok(_) => {},
+                            Err(_) => {}
+                        }
+                    },
+                    null => {}
+                }
+                write(state, session => { _dropUni(session, reset.id); return true; });
+            } else {
+                const known = _has(&current.streams, reset.id);
+                if known {
+                    write(state, session => { _dropStream(session, reset.id); return true; });
+                    _streamClosed(state, reset.id, reset.appErrorCode, true, bound)?;
+                } else {
+                    write(state, session => { _removePending(session, reset.id); return true; });
+                }
+            }
+        },
+        QuicEvent.Datagram(bytes) => {
+            const current = read(state, session => clone(session));
+            if !current.accepted {
+                return Ok(null);
+            }
+            const prefix = _varintAt(bytes, 0);
+            match prefix {
+                Ok(value) => {
+                    if value.value * u64(4) == u64(current.sessionId) {
+                        let payload: u8[] = [];
+                        let index = value.next;
+                        while index < bytes.length {
+                            payload.push(bytes[index]);
+                            index += 1;
+                        }
+                        const maxDatagram = read(owner, server => server.config.maxDatagramBytes);
+                        if payload.length < 1 || payload.length > maxDatagram {
+                            return Ok(null);
+                        }
+                        const payloadBytes = payload.length;
+                        if !_enqueue(state, WebTransportServerEvent.Datagram(clone(payload)), payloadBytes, bound) {
+                            return Err(WebTransportError.Bounds("WebTransport server datagram queue exceeded its byte bound"));
+                        }
+                    }
+                },
+                Err(_) => {}
+            }
+        },
+        QuicEvent.StopSending(stop) => {
+            const current = read(state, session => clone(session));
+            if _has(&current.streams, stop.id) {
+                const ignored = current.connection.resetStreamId(stop.id, stop.appErrorCode);
+            }
+        },
+        _ => {}
+    }
+    return Ok(null);
+}
+
+fn _flushDatagrams(state: &Shared<_Session>) -> Result<null, WebTransportError> {
+    let rounds = 0;
+    while rounds < _MAX_DATAGRAMS_PER_PUMP {
+        const payload = read(state, session => {
+            let empty: u8[] = [];
+            if session.closed || session.datagrams.length == 0 {
+                return empty;
+            }
+            return clone(session.datagrams[0]);
+        });
+        if payload.length == 0 {
+            return Ok(null);
+        }
+        const current = read(state, session => clone(session));
+        let framed = _encodeVarint(u64(current.sessionId) / u64(4));
+        framed.pushAll(&payload);
+        match current.connection.sendDatagram(&framed, monotonicNanos()) {
+            Ok(_) => {},
+            Err(error) => {
+                match &error {
+                    QuicError.InvalidState(_) => { return Ok(null); },
+                    _ => { return Err(_mapQuic(&error)); }
+                }
+            }
+        }
+        write(state, session => {
+            if session.datagrams.length > 0 {
+                session.datagrams.splice(0, 1);
+                session.datagramBytes -= payload.length;
+                if session.datagramBytes < 0 {
+                    session.datagramBytes = 0;
+                }
+            }
+            return true;
+        });
+        rounds += 1;
+    }
+    return Ok(null);
+}
+
+fn _serviceSession(owner: &Shared<_Server>, state: &Shared<_Session>, now: u64): Result<bool, WebTransportError> {
+    const snapshot = read(state, session => clone(session));
+    if snapshot.closed {
+        return Ok(false);
+    }
+    const config = read(owner, server => clone(server.config));
+    if snapshot.connection.isClosed() {
+        _shutdown(owner, state, u64(0), false);
+        return Ok(false);
+    }
+    if snapshot.accepted && snapshot.rejectedAt != u64(0) && now >= snapshot.rejectedAt {
+        _shutdown(owner, state, u64(0), true);
+        return Ok(false);
+    }
+    if !snapshot.accepted && snapshot.deadline != u64(0) && now >= snapshot.deadline {
+        write(owner, server => { server.rejected += 1; return true; });
+        _shutdown(owner, state, u64(0), true);
+        return Ok(false);
+    }
+    if snapshot.h3 == null && snapshot.connection.state() == QuicState.Established {
+        let limits = new H3Limits {};
+        limits.maxHeaders = 64;
+        limits.maxHeaderBytes = 65536;
+        limits.maxBodyBytes = 1024;
+        limits.maxTrailerBytes = 0;
+        limits.timeoutMs = config.handshakeTimeoutMs;
+        const server = match newH3Server(&snapshot.connection, &limits) {
+            Ok(value) => value,
+            Err(_) => {
+                _shutdown(owner, state, u64(0), true);
+                return Ok(false);
+            }
+        };
+        write(state, session => { session.h3 = clone(server); return true; });
+    }
+    const current = read(state, session => clone(session));
+    if current.h3 != null {
+        let rounds = 0;
+        while rounds < 256 {
+            const event = match current.connection.nextEvent() {
+                Ok(value) => value,
+                Err(error) => { _shutdown(owner, state, u64(0), true); return Ok(false); }
+            };
+            match event {
+                value: QuicEvent => {
+                    match _handleEvent(owner, state, &value, config.maxBufferedBytes) {
+                        Ok(_) => {},
+                        Err(_) => {
+                            _shutdown(owner, state, u64(0), true);
+                            return Ok(false);
+                        }
+                    }
+                    rounds += 1;
+                },
+                null => { break; }
+            }
+        }
+        const h3 = read(state, session => clone(session.h3));
+        match h3 {
+            value: H3Server => {
+                while true {
+                    const request = match value.nextRequest() {
+                        Ok(value) => value,
+                        Err(error) => { _shutdown(owner, state, u64(0), true); return Ok(false); }
+                    };
+                    match request {
+                        item: H3ServerRequest => {
+                            _handleRequest(owner, state, &item, now)?;
+                        },
+                        null => { break; }
+                    }
+                }
+                match value.pump(now) {
+                    Ok(_) => {},
+                    Err(_) => { _shutdown(owner, state, u64(0), true); return Ok(false); }
+                }
+            },
+            null => {}
+        }
+    }
+    match _flushDatagrams(state) {
+        Ok(_) => {},
+        Err(_) => {
+            _shutdown(owner, state, u64(0), true);
+            return Ok(false);
+        }
+    }
+    const socket = read(owner, server => clone(server.socket));
+    match _sendPending(&socket, &snapshot.connection, &snapshot.address) {
+        Ok(_) => {},
+        Err(_) => {
+            _shutdown(owner, state, u64(0), true);
+            return Ok(false);
+        }
+    }
+    match _serviceExpiry(&snapshot.connection) {
+        Ok(_) => {},
+        Err(_) => {
+            _shutdown(owner, state, u64(0), false);
+            return Ok(false);
+        }
+    }
+    return Ok(true);
+}
+
+fn _pump(owner: &Shared<_Server>, deadline: u64): Result<int, WebTransportError> {
+    if read(owner, server => server.closed) {
+        return Err(WebTransportError.Closed);
+    }
+    const socket = read(owner, server => clone(server.socket));
+    let count = 0;
+    let rounds = 0;
+    while rounds < _MAX_PUMP_ROUNDS {
+        const now = monotonicNanos();
+        const sessions = read(owner, server => clone(server.sessions));
+        let index = 0;
+        while index < sessions.length {
+            if !read(sessions[index], session => session.closed) {
+                _serviceSession(owner, clone(sessions[index]), now)?;
+            }
+            index += 1;
+        }
+        _purge(owner);
+        count += sessions.length;
+        if now >= deadline {
+            break;
+        }
+        const wait = _remainingMillis(deadline, 20);
+        let received: UdpDatagram | null = null;
+        if wait > 0 {
+            received = match socket.receive(65507, wait) {
+                Ok(value) => value,
+                Err(reason) => { return Err(WebTransportError.Protocol("UDP receive failed: " + clone(reason))); }
+            };
+        } else {
+            received = match socket.tryReceive(65507) {
+                Ok(value) => value,
+                Err(reason) => { return Err(WebTransportError.Protocol("UDP receive failed: " + clone(reason))); }
+            };
+        }
+        match received {
+            datagram: UdpDatagram => {
+                count += _route(owner, &socket, &datagram, monotonicNanos())?;
+            },
+            null => {}
+        }
+        rounds += 1;
+    }
+    return Ok(count);
+}
+
+fn _route(owner: &Shared<_Server>, socket: &UdpSocket, datagram: &UdpDatagram, now: u64): Result<int, WebTransportError> {
+    if datagram.bytes.length < 1 || datagram.truncated {
+        return Ok(0);
+    }
+    const dcid = _packetDcid(&datagram.bytes, 20);
+    match dcid {
+        value: u8[] => {
+            const existing = _findSession(owner, &value);
+            match existing {
+                state: Shared<_Session> => {
+                    const connection = read(state, session => clone(session.connection));
+                    match connection.receive(&datagram.bytes, now) {
+                        Ok(_) => {},
+                        Err(error) => {
+                            match &error {
+                                QuicError.Closed => { _shutdown(owner, state, u64(0), false); },
+                                _ => {}
+                            }
+                        }
+                    }
+                    return Ok(1);
+                },
+                null => {}
+            }
+        },
+        null => {}
+    }
+    const initial = _parseInitial(&datagram.bytes);
+    match initial {
+        value: _Initial => {
+            const config = read(owner, server => clone(server.config));
+            const count = read(owner, server => server.sessions.length);
+            if count >= config.maxSessions {
+                write(owner, server => { server.rejected += 1; return true; });
+                return Ok(0);
+            }
+            const localPort = read(owner, server => server.localPort);
+            const localHost = read(owner, server => clone(server.localHost));
+            const quic = read(owner, server => clone(server.quicConfig));
+            const path = new QuicPath {
+                localHost: localHost, localPort: localPort,
+                remoteHost: clone(datagram.sender.host), remotePort: datagram.sender.port
+            };
+            const scid = match randomBytes(20) {
+                Ok(value) => value,
+                Err(_) => { return Ok(0); }
+            };
+            const connection = match acceptQuicServer(&quic, &path, &config.certificatePath, &config.privateKeyPath, &value.dcid, &value.scid, &scid, now) {
+                Ok(value) => value,
+                Err(_) => {
+                    write(owner, server => { server.rejected += 1; return true; });
+                    return Ok(0);
+                }
+            };
+            const handle = write(owner, server => {
+                server.nextHandle += u64(1);
+                return server.nextHandle;
+            });
+            let events: WebTransportServerEvent[] = [];
+            let pending: _PendingStream[] = [];
+            let streams: int[] = [];
+            let unis: int[] = [];
+            let datagrams: u8[][] = [];
+            const state = share(new _Session {
+                token: handle, connection: clone(connection), h3: null, address: clone(datagram.sender),
+                scid: scid, originalDcid: clone(value.dcid), connectId: -1, sessionId: -1,
+                path: "", authority: "", origin: "", accepted: false, claimed: false, closed: false,
+                rejectedAt: u64(0), deadline: now + u64(config.handshakeTimeoutMs) * u64(1000000),
+                events: events, eventBytes: 0, pending: pending, streams: streams, unis: unis,
+                openStreams: 0, datagrams: datagrams, datagramBytes: 0
+            });
+            write(owner, server => { server.sessions.push(clone(state)); return true; });
+            match connection.receive(&datagram.bytes, now) {
+                Ok(_) => {},
+                Err(_) => {
+                    _shutdown(owner, state, u64(0), true);
+                }
+            }
+            return Ok(1);
+        },
+        null => {}
+    }
+    return Ok(0);
+}
+
+fn _takeAccepted(owner: &Shared<_Server>): WebTransportServerSession | null {
+    const sessions = read(owner, server => clone(server.sessions));
+    let index = 0;
+    while index < sessions.length {
+        const ready = read(sessions[index], session => session.accepted && !session.claimed && !session.closed);
+        if ready {
+            const selected = clone(sessions[index]);
+            const handle = write(selected, session => {
+                session.claimed = true;
+                return session.token;
+            });
+            return new WebTransportServerSession {
+                server: clone(owner), state: selected, token: handle
+            };
+        }
+        index += 1;
+    }
+    return null;
+}
+
+/// Bind the UDP socket and validate the certificate and key before any
+/// session is accepted. `port` 0 selects an ephemeral loopback port.
+export fn listenWebTransport(config: &WebTransportServerConfig): Result<WebTransportServer, WebTransportError> {
+    match validateWebTransportServerConfig(config) {
+        Ok(_) => {},
+        Err(reason) => { return Err(WebTransportError.InvalidConfig(reason)); }
+    }
+    const socket = match UdpSocket.bind(&config.host, config.port) {
+        Ok(value) => value,
+        Err(reason) => { return Err(WebTransportError.Unavailable("UDP bind failed: " + clone(reason))); }
+    };
+    const address = match socket.localAddress() {
+        Ok(value) => value,
+        Err(reason) => {
+            const ignored = socket.close();
+            return Err(WebTransportError.Protocol("UDP local address failed: " + clone(reason)));
+        }
+    };
+    let quic = _serverConfig(config);
+    match validateQuicConfig(&quic) {
+        Ok(value) => { quic = value; },
+        Err(reason) => {
+            const ignored = socket.close();
+            return Err(WebTransportError.InvalidConfig(reason));
+        }
+    }
+    let sessions: Shared<_Session>[] = [];
+    const owner = share(new _Server {
+        socket: socket, config: clone(config), quicConfig: quic, localHost: _localHost(config),
+        localPort: address.port, sessions: sessions, nextHandle: u64(0), accepted: u64(0),
+        rejected: u64(0), closed: false
+    });
+    return Ok(new WebTransportServer {owner: owner});
+}
+
+export fn WebTransportServer.localPort(self: &Self): int => read(self.owner, server => server.localPort);
+export fn WebTransportServer.sessionCount(self: &Self): int => read(self.owner, server => server.sessions.length);
+export fn WebTransportServer.acceptedCount(self: &Self): u64 => read(self.owner, server => server.accepted);
+export fn WebTransportServer.rejectedCount(self: &Self): u64 => read(self.owner, server => server.rejected);
+export fn WebTransportServer.isClosed(self: &Self): bool => read(self.owner, server => server.closed);
+
+/// Service all sessions and inbound UDP for up to `timeoutMs`.
+export fn WebTransportServer.pump(self: &Self, timeoutMs: int): Result<int, WebTransportError> {
+    if timeoutMs < 0 || timeoutMs > 60000 {
+        return Err(WebTransportError.InvalidConfig("WebTransport server pump timeout must be in 0..60000 milliseconds"));
+    }
+    let deadline = monotonicNanos();
+    if timeoutMs > 0 {
+        deadline += u64(timeoutMs) * u64(1000000);
+    }
+    return _pump(self.owner, deadline);
+}
+
+/// Wait for the next accepted, not-yet-claimed session. A null result means
+/// the local timeout expired.
+export fn WebTransportServer.accept(self: &Self, timeoutMs: int): Result<WebTransportServerSession | null, WebTransportError> {
+    if timeoutMs < 0 || timeoutMs > 60000 {
+        return Err(WebTransportError.InvalidConfig("WebTransport server accept timeout must be in 0..60000 milliseconds"));
+    }
+    let deadline = monotonicNanos();
+    if timeoutMs > 0 {
+        deadline += u64(timeoutMs) * u64(1000000);
+    }
+    let rounds = 0;
+    while rounds < _MAX_PUMP_ROUNDS {
+        const existing = _takeAccepted(self.owner);
+        match existing {
+            session: WebTransportServerSession => { return Ok(session); },
+            null => {}
+        }
+        const now = monotonicNanos();
+        if now >= deadline {
+            return Ok(null);
+        }
+        const boundary = now + u64(20) * u64(1000000);
+        let target = deadline;
+        if boundary < deadline {
+            target = boundary;
+        }
+        const ignored = _pump(self.owner, target)?;
+        rounds += 1;
+    }
+    return Ok(null);
+}
+
+/// Nonblocking variant of `accept`.
+export fn WebTransportServer.nextSession(self: &Self): Result<WebTransportServerSession | null, WebTransportError> {
+    const ignored = _pump(self.owner, monotonicNanos())?;
+    return Ok(_takeAccepted(self.owner));
+}
+
+export fn WebTransportServer.close(self: &Self): bool {
+    const closed = write(self.owner, server => {
+        if server.closed {
+            return false;
+        }
+        server.closed = true;
+        return true;
+    });
+    if !closed {
+        return false;
+    }
+    const sessions = read(self.owner, server => clone(server.sessions));
+    let index = 0;
+    while index < sessions.length {
+        _shutdown(self.owner, clone(sessions[index]), u64(0), true);
+        index += 1;
+    }
+    const socket = read(self.owner, server => clone(server.socket));
+    const ignored = socket.close();
+    return true;
+}
+
+export fn WebTransportServerSession.handle(self: &Self): u64 => self.token;
+export fn WebTransportServerSession.sessionId(self: &Self): int => read(self.state, session => session.sessionId);
+export fn WebTransportServerSession.path(self: &Self): string => read(self.state, session => clone(session.path));
+export fn WebTransportServerSession.authority(self: &Self): string => read(self.state, session => clone(session.authority));
+export fn WebTransportServerSession.origin(self: &Self): string => read(self.state, session => clone(session.origin));
+export fn WebTransportServerSession.isClosed(self: &Self): bool => read(self.state, session => session.closed || session.connection.isClosed());
+
+/// Wrap a client-initiated stream that has already completed the 0x41 +
+/// session-id prefix. Unknown or unaccepted stream ids fail closed.
+export fn WebTransportServerSession.stream(self: &Self, streamId: int): Result<WebTransportStream, WebTransportError> {
+    const config = read(self.server, server => clone(server.config));
+    const known = read(self.state, session => {
+        return session.accepted && (_has(&session.streams, streamId) || streamId == session.connectId);
+    });
+    if !known {
+        return Err(WebTransportError.InvalidState("WebTransport stream is not part of this session"));
+    }
+    const connection = read(self.state, session => clone(session.connection));
+    const sessionId = read(self.state, session => session.sessionId);
+    return Ok(webTransportStream(&connection, streamId, sessionId, config.maxStreamChunkBytes));
+}
+
+export fn WebTransportServerSession.openBidirectional(self: &Self): Result<WebTransportStream, WebTransportError> {
+    const config = read(self.server, server => clone(server.config));
+    const session = read(self.state, value => clone(value));
+    if session.closed || !session.accepted {
+        return Err(WebTransportError.Closed);
+    }
+    if session.openStreams >= config.maxStreamsPerSession {
+        return Err(WebTransportError.Bounds("WebTransport server stream bound exceeded"));
+    }
+    const stream = match session.connection.openBidi() {
+        Ok(value) => value,
+        Err(error) => { return Err(_mapQuic(&error)); }
+    };
+    const prefix = _encodePrefix(session.sessionId);
+    match stream.write(&prefix, false) {
+        Ok(_) => {},
+        Err(error) => { return Err(_mapQuic(&error)); }
+    }
+    write(self.state, value => {
+        if !_has(&value.streams, stream.id()) {
+            value.streams.push(stream.id());
+        }
+        value.openStreams += 1;
+        return true;
+    });
+    return Ok(webTransportStream(&session.connection, stream.id(), session.sessionId, config.maxStreamChunkBytes));
+}
+
+export fn WebTransportServerSession.sendDatagram(self: &Self, payload: &u8[]): Result<null, WebTransportError> {
+    const config = read(self.server, server => clone(server.config));
+    if payload.length < 1 || payload.length > config.maxDatagramBytes {
+        return Err(WebTransportError.Bounds("WebTransport server datagram exceeds the configured bound"));
+    }
+    const accepted = write(self.state, session => {
+        if session.closed || !session.accepted {
+            return false;
+        }
+        if session.datagramBytes + payload.length > config.maxDatagramQueueBytes {
+            return false;
+        }
+        session.datagrams.push(clone(payload));
+        session.datagramBytes += payload.length;
+        return true;
+    });
+    if !accepted {
+        return Err(WebTransportError.Bounds("WebTransport server datagram queue exceeded its byte bound"));
+    }
+    return Ok(null);
+}
+
+export fn WebTransportServerSession.pump(self: &Self, timeoutMs: int): Result<int, WebTransportError> {
+    if timeoutMs < 0 || timeoutMs > 60000 {
+        return Err(WebTransportError.InvalidConfig("WebTransport session pump timeout must be in 0..60000 milliseconds"));
+    }
+    let deadline = monotonicNanos();
+    if timeoutMs > 0 {
+        deadline += u64(timeoutMs) * u64(1000000);
+    }
+    return _pump(self.server, deadline);
+}
+
+export fn WebTransportServerSession.nextEvent(self: &Self): Result<WebTransportServerEvent | null, WebTransportError> {
+    return Ok(_popEvent(self.state));
+}
+
+/// Wait for one session event. A null result means the local timeout expired.
+export fn WebTransportServerSession.waitEvent(self: &Self, timeoutMs: int): Result<WebTransportServerEvent | null, WebTransportError> {
+    if timeoutMs < 0 || timeoutMs > 60000 {
+        return Err(WebTransportError.InvalidConfig("WebTransport session wait timeout must be in 0..60000 milliseconds"));
+    }
+    const existing = _popEvent(self.state);
+    match existing {
+        event: WebTransportServerEvent => { return Ok(event); },
+        null => {}
+    }
+    let deadline = monotonicNanos();
+    if timeoutMs > 0 {
+        deadline += u64(timeoutMs) * u64(1000000);
+    }
+    let rounds = 0;
+    while rounds < _MAX_PUMP_ROUNDS {
+        const now = monotonicNanos();
+        if now >= deadline {
+            return Ok(null);
+        }
+        const boundary = now + u64(50) * u64(1000000);
+        let target = deadline;
+        if boundary < deadline {
+            target = boundary;
+        }
+        const ignored = _pump(self.server, target)?;
+        const event = _popEvent(self.state);
+        match event {
+            value: WebTransportServerEvent => { return Ok(value); },
+            null => {}
+        }
+        if read(self.state, session => session.closed) {
+            return Err(WebTransportError.Closed);
+        }
+        rounds += 1;
+    }
+    return Ok(null);
+}
+
+export fn WebTransportServerSession.close(self: &Self): bool {
+    if read(self.state, session => session.closed) {
+        return false;
+    }
+    _shutdown(self.server, self.state, u64(0), true);
+    return true;
+}
+
+export fn WebTransportServerSession.closeWithCode(self: &Self, appCode: u64): bool {
+    if read(self.state, session => session.closed) {
+        return false;
+    }
+    _shutdown(self.server, self.state, appCode, true);
+    return true;
+}

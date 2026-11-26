@@ -92,6 +92,18 @@ All notable changes to Veyra are recorded here. Veyra is experimental before
 - `std/app_playground`: development-only, loopback-first same-origin request
   console with token/CSRF checks, route allowlist and body/timeout/rate limits.
 
+### Backend operations and P0 utilities
+
+- `std/web/static`, `std/web/multipart`, `std/web/sse`, `std/mime`: static
+  files with ETag/Range, bounded multipart uploads and server-sent events.
+- `std/db/otel`: opt-in database spans for Postgres, MySQL, SQLite, Redis and
+  Mongo; durable GraphQL persisted queries in SQLite and Redis.
+- `std/testing/property`, `snapshot`, `http`, `fake`, `coverage`: property
+  testing with shrinking, snapshots, socket-free HTTP mocks, deterministic
+  fakes and explicit coverage counters.
+- `std/console/progress`, `std/data/dataframe`, `std/math/fft`,
+  `std/media/image_transform`.
+
 ### Data and numerics
 
 - `std/math/decimal`, `std/math/bigint`, `std/math/stats`,

@@ -96,6 +96,11 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
 - `@derive(Schema)` covers fixed/sized and dynamic arrays plus nested records,
   including JSON Schema/OpenAPI emission and JSON codecs. Fixed-array codecs
   now emit element ownership helpers even without a dynamic-array sibling.
+- `@derive(Schema)` field attributes: `@rename("wire")` changes JSON
+  Schema/OpenAPI property names, codec keys and error pointers without touching
+  native storage or ORM metadata; `@optional` controls required/presence
+  semantics and rejects conflicting defaults. `Pick`/`Omit`/`Partial`/
+  `Required` preserve the declared wire metadata.
 - Nullable hidden-owner views: `borrows x: T | null` lowers to `&T | null`,
   supports views stored through caller holders, and keeps escape, owner-move
   and mutation rejection. Cross-function view summaries and `CycleGuard`

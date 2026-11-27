@@ -93,6 +93,18 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   extended with lowered global helpers, so `let`/`const` in a `*_test.te`
   file no longer produces a duplicate binding. A regression selftest covers a
   mutable global.
+- `@derive(Schema)` covers fixed/sized and dynamic arrays plus nested records,
+  including JSON Schema/OpenAPI emission and JSON codecs. Fixed-array codecs
+  now emit element ownership helpers even without a dynamic-array sibling.
+- Nullable hidden-owner views: `borrows x: T | null` lowers to `&T | null`,
+  supports views stored through caller holders, and keeps escape, owner-move
+  and mutation rejection. Cross-function view summaries and `CycleGuard`
+  remain deferred.
+- Target parsing no longer invents deployment versions for bare macOS, iOS,
+  Linux, Windows or Android triples; unknown versions stay `null` so API
+  floors fail closed. Platform subsystem facades left the eager prelude
+  (81 → 54 modules), removing unrelated native floors and bringing the heavy
+  native SDK/JSX tests under the default 60 s timeout.
 
 ### Backend middleware and transport
 
@@ -107,6 +119,10 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   `std/security/otp`, `std/security/secret`, `std/cache`,
   `std/tasks/retry`, `std/resilience`, `std/hash/blake3`, `std/semver`,
   `std/diff`, `std/i18n`, `std/html/sanitize`, `std/text/highlight`.
+- `std/fs/find_up`, `std/text/slug`, `std/html/entities`: canonicalized
+  ancestor search, Unicode/ASCII slugging and bounded HTML named/numeric
+  entity codecs. The standard manifest reaches 887 modules and 20,124
+  exports.
 
 ### Backend application framework
 
@@ -182,6 +198,18 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
 - Native evidence: Metal shim 300 checks, OpenGL harness 193 checks, Vulkan
   triangle/texture/compute via MoltenVK, 68 GPU tests including offscreen
   provider paths. D3D12 remains compile/availability-only on this host.
+
+### Release and test reliability
+
+- `release_manifest` and `package_release` keep strict text scanning and add a
+  bounded Mach-O `N_SO`/`N_OSO` debug-map exception for compiler artifacts.
+  Arbitrary absolute paths, unknown build entries and non-compiler debug maps
+  still fail with `absolute-build-path`; the Windows drive rule no longer
+  treats binary noise such as `L:/B` as a path.
+- `native_sdk_test` 17/17 and `native_jsx_test` 18/18 pass under the default
+  60 s limit with unique per-process temp roots. The SBOM test no longer
+  hardcodes a historical-module count, and the target ABI test tracks the now
+  buildable `x86_64-unknown-none` layout.
 
 ## 0.105.0 — 2026-11-24
 

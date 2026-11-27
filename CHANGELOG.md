@@ -88,6 +88,11 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   SHA-256 9x, fixed-array kernels 15.3x.
 - Dynamic-array codegen and immutable aggregate caching: `vr_arr_at` call sites
   9966 → 139, xxHash64 94x (3.53 GB/s), SHA-512 14.6x, CRC32 1.16x.
+- Test-entry insertion preserves module-level globals: the generated test
+  entry is appended to the file's real bytes instead of the source already
+  extended with lowered global helpers, so `let`/`const` in a `*_test.te`
+  file no longer produces a duplicate binding. A regression selftest covers a
+  mutable global.
 
 ### Backend middleware and transport
 

@@ -73,7 +73,8 @@ mkdir -p "$work"
 
 build_one() {
     name=$1
-    cp -R "$root/tests/kernel/positive/$name" "$work/$name"
+    source=${2:-"$root/tests/kernel/positive/$name"}
+    cp -R "$source" "$work/$name"
     if ! TEYRA_FREESTANDING_LINKER="$linker" TEYRA_CLANG="$clang" TEYRA_OBJCOPY="$objcopy" \
         "$teyra" build "$work/$name/main.te" -o "$out/$name.elf" > "$out/$name-build.log" 2>&1; then
         cat "$out/$name-build.log" >&2
@@ -127,5 +128,30 @@ build_one x86_64-boot
 run_one x86_64-boot 101 'TEYRA-LOADER-BOOT
 TEYRA-KERNEL64-BOOT
 TEYRA-KERNEL64-OK'
+
+build_one mmio-hpet
+run_one mmio-hpet 105 'TEYRA-LOADER-BOOT
+TEYRA-KERNEL64-BOOT
+TEYRA-MMIO-OK'
+
+build_one mmio-bounds "$root/tests/kernel/runtime/mmio-bounds"
+run_one mmio-bounds 67 'TEYRA-KERNEL64-BOOT
+TEYRA-FAIL 33'
+
+build_one mmio-readonly "$root/tests/kernel/runtime/mmio-readonly"
+run_one mmio-readonly 67 'TEYRA-KERNEL64-BOOT
+TEYRA-FAIL 33'
+
+build_one mmio-closed "$root/tests/kernel/runtime/mmio-closed"
+run_one mmio-closed 67 'TEYRA-KERNEL64-BOOT
+TEYRA-FAIL 33'
+
+build_one mmio-volatile-readonly "$root/tests/kernel/runtime/mmio-volatile-readonly"
+run_one mmio-volatile-readonly 67 'TEYRA-KERNEL64-BOOT
+TEYRA-FAIL 33'
+
+build_one mmio-window "$root/tests/kernel/runtime/mmio-window"
+run_one mmio-window 67 'TEYRA-KERNEL64-BOOT
+TEYRA-FAIL 33'
 
 printf 'PASS: x86_64 QEMU matrix\n' | tee -a "$receipt"

@@ -32,6 +32,8 @@ if [ -z "$linker" ]; then
     linker=$(command -v ld.lld 2>/dev/null || true)
 fi
 [ -n "$linker" ] || fail_or_skip "no ELF linker (ld.lld) is available"
+_real=$(realpath "$linker" 2>/dev/null || true)
+[ -n "$_real" ] && linker=$_real
 
 clang=${TEYRA_CLANG:-clang}
 if [ ! -x "$clang" ]; then

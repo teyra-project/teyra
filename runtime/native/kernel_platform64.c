@@ -566,13 +566,16 @@ static u8 window_live[32];
 static u64 window_physical[32];
 static u64 window_length[32];
 static u32 window_next;
+static i32 addition_overflows(u64 left, u64 right) { return right > ~0ull - left; }
 i32 vr_kernel_window_declare(u64 physical, u64 length) {
     if (window_next >= 32u || length == 0u || (physical & 0xFFFull) != 0u) { return 0; }
+    if (addition_overflows(physical, length)) { return 0; }
     window_live[window_next] = 1u; window_physical[window_next] = physical; window_length[window_next] = length;
     window_next += 1u;
     return (i32)window_next;
 }
 static i32 range_overlaps(u64 start, u64 length, u64 otherStart, u64 otherLength) {
+    if (addition_overflows(start, length) || addition_overflows(otherStart, otherLength)) { return 1; }
     return start < otherStart + otherLength && otherStart < start + length;
 }
 static i32 range_is_ram(u64 physical, u64 length) {
@@ -595,11 +598,12 @@ i32 vr_kernel_mmio_open(i32 window, u64 offset, u64 count, u64 writable, u64 ele
     if (window < 1 || window > (i32)window_next || out == (u64 *)0) { return 1; }
     const u32 slotIndex = (u32)window - 1u;
     if (window_live[slotIndex] == 0u) { return 1; }
-    if (count == 0u || elementSize == 0u || elementSize > 8u) { return 2; }
+    if (count == 0u || (elementSize != 1u && elementSize != 2u && elementSize != 4u && elementSize != 8u)) { return 2; }
     const u64 bytes = count * elementSize;
-    if (bytes / elementSize != count) { return 2; }
+    if (bytes / elementSize != count || addition_overflows(bytes, TEYRA_PAGE_BYTES - 1u)) { return 2; }
     if (offset >= window_length[slotIndex] || bytes > window_length[slotIndex] - offset) { return 4; }
-    if ((offset % elementSize) != 0u) { return 3; }
+    if ((offset & (elementSize - 1u)) != 0u) { return 3; }
+    if (addition_overflows(window_physical[slotIndex], offset)) { return 4; }
     const u64 physical = window_physical[slotIndex] + offset;
     if (range_is_ram(physical, bytes)) { return 6; }
     const u64 physicalPage = physical & ~(TEYRA_PAGE_BYTES - 1u);
@@ -613,6 +617,13 @@ i32 vr_kernel_mmio_open(i32 window, u64 offset, u64 count, u64 writable, u64 ele
     while (page < pages) {
         if (!map_page(virtualAddress + page * TEYRA_PAGE_BYTES, physicalPage + page * TEYRA_PAGE_BYTES,
             TEYRA_PRESENT | TEYRA_NX | TEYRA_PCD | TEYRA_PWT | (writable != 0u ? TEYRA_WRITABLE : 0ull))) {
+            /* A failed map must not leave a partially visible window. */
+            u64 rollback = 0u;
+            while (rollback < page) {
+                unmap_page(virtualAddress + rollback * TEYRA_PAGE_BYTES);
+                flush_address(virtualAddress + rollback * TEYRA_PAGE_BYTES);
+                rollback += 1u;
+            }
             return 5;
         }
         flush_address(virtualAddress + page * TEYRA_PAGE_BYTES);
@@ -629,10 +640,10 @@ i32 vr_kernel_mmio_open(i32 window, u64 offset, u64 count, u64 writable, u64 ele
     out[4] = (u64)mmio_generation[slot];
     return 0;
 }
-i32 vr_kernel_mmio_close(u64 mapping) {
+i32 vr_kernel_mmio_close(u64 mapping, u64 generation) {
     if (mapping == 0u || mapping > TEYRA_MMIO_SLOTS) { return 1; }
     const u32 slot = (u32)mapping - 1u;
-    if (mmio_live[slot] == 0u) { return 1; }
+    if (mmio_live[slot] == 0u || (u64)mmio_generation[slot] != generation) { return 1; }
     u32 page = 0u;
     while (page < mmio_pages[slot]) {
         unmap_page(mmio_virtual[slot] + (u64)page * TEYRA_PAGE_BYTES);
@@ -648,8 +659,20 @@ i32 vr_kernel_mmio_generation(u64 mapping) {
     if (mapping == 0u || mapping > TEYRA_MMIO_SLOTS) { return 0; }
     return (i32)mmio_generation[(u32)mapping - 1u];
 }
+static i32 mmio_width_valid(u64 size) {
+    return size == 1u || size == 2u || size == 4u || size == 8u;
+}
+static void mmio_check_access(u64 address, u64 size) {
+    if (!mmio_width_valid(size) || (address & (size - 1u)) != 0u) { vr_fail(TEYRA_TRAP_MMIO_INVALID); }
+}
 void vr_kernel_mmio_read(void *out, u64 address, u64 size, u64 order) {
+    if (out == (void *)0) { vr_fail(TEYRA_TRAP_MMIO_INVALID); }
+    mmio_check_access(address, size);
     if (order == 2u) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+    /* Teyra scalars live in eight-byte cells. Zero the cell before a narrow
+     * read so the upper bytes are deterministic; the bundle restricts T to
+     * unsigned scalars, so zero-extension is the defined value semantics. */
+    *(u64 *)out = 0u;
     switch (size) {
         case 1u: *(u8 *)out = *(volatile u8 *)(uptr)address; break;
         case 2u: *(u16 *)out = *(volatile u16 *)(uptr)address; break;
@@ -660,6 +683,8 @@ void vr_kernel_mmio_read(void *out, u64 address, u64 size, u64 order) {
     if (order == 1u || order == 2u) { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
 }
 void vr_kernel_mmio_write(u64 address, const void *value, u64 size, u64 order) {
+    if (value == (const void *)0) { vr_fail(TEYRA_TRAP_MMIO_INVALID); }
+    mmio_check_access(address, size);
     if (order == 1u || order == 2u) { __atomic_thread_fence(__ATOMIC_RELEASE); }
     switch (size) {
         case 1u: *(volatile u8 *)(uptr)address = *(const u8 *)value; break;
@@ -671,6 +696,9 @@ void vr_kernel_mmio_write(u64 address, const void *value, u64 size, u64 order) {
     if (order == 2u) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 }
 void vr_kernel_mmio_modify(void *out, u64 address, const void *mask, const void *value, u64 size) {
+    if (out == (void *)0 || mask == (const void *)0 || value == (const void *)0) { vr_fail(TEYRA_TRAP_MMIO_INVALID); }
+    mmio_check_access(address, size);
+    *(u64 *)out = 0u;
     switch (size) {
         case 1u: { volatile u8 *pointer = (volatile u8 *)(uptr)address; const u8 old = *pointer; const u8 result = (u8)((old & ~*(const u8 *)mask) | (*(const u8 *)value & *(const u8 *)mask)); *pointer = result; *(u8 *)out = old; return; }
         case 2u: { volatile u16 *pointer = (volatile u16 *)(uptr)address; const u16 old = *pointer; const u16 result = (u16)((old & ~*(const u16 *)mask) | (*(const u16 *)value & *(const u16 *)mask)); *pointer = result; *(u16 *)out = old; return; }

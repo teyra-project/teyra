@@ -1,0 +1,340 @@
+// Project-specific expression lowering for checked functions, defaults and
+// closures. Async await needs a separate coroutine plan.
+import { Source } from "../source";
+import { ModuleTree, ExprKind, MatchExpression, MatchArmBody, ValueMatchBlock } from "../ast";
+import { TypeStore, SemanticType } from "../semantic/types";
+import { SemanticWorld, SemanticWorldExtension } from "../semantic/world";
+import { FunctionBodyState } from "../semantic/body_state";
+import { checkedTypeRoots } from "../semantic/reference_presence";
+import { CheckedCall, CheckedFunctionValue, CheckedNativeCallbackTarget, CheckedPlace, CheckedDeferred, CheckedFieldAccess, CheckedTaskIntrinsic } from "../semantic/expression_facts";
+import { CheckedFieldDefault, CheckedLambda } from "../semantic/project_checker";
+import { NativeTypeCatalog } from "./types";
+import { nativeResource } from "./ownership";
+import { LlvmValue, LlvmBinding } from "./builder";
+import { LlvmGlobals, beginNativeRecord, beginNativeArray } from "./data";
+import { NativeFunctionFrame } from "./function_frame";
+import { NativeExpressionIndex } from "./expression_index";
+import { emitNativeExpression, emitCheckedValueExpression,llvmIntegerLiteral } from "./expressions";
+import {ConstValue} from "../const_eval";
+import {validScalarConstant} from "../scalar_constant_value";
+import { llvmUnionFieldValue } from "./union_fields";
+import { emitCheckedCall } from "./checked_calls";
+import { nativePlace, nativeReference } from "./places";
+import { beginDirectCall, llvmFunctionValue, llvmRetainedCallbackCarrier } from "./calls";
+import { llvmFlowBinding, llvmConvertUnion } from "./tagged";
+import { beginNativeTry, llvmPropagateErrorReturn, llvmPropagatedErrorValue } from "./control";
+import { beginNativeMatch } from "./match";
+import { NativeDynamicPlan } from "./vtable_plan";
+import { llvmDynamicFieldValue, llvmDynamicFieldPointer, llvmDynamicTarget } from "./dynamic";
+import { NativeAsyncPlan, AsyncBodyPlan } from "../project/async_plan";
+import { clone } from "std/memory";
+import { CheckedWorkerEntry } from "../semantic/expression_facts";
+import { workerEntrySymbol } from "./worker_entry";
+import { CheckedGlobalBorrow,CheckedScalarConstant } from "../semantic/expression_facts";
+import { emitGlobalBorrow } from "./global_borrow";
+import { CheckedLoanHelper, checkedScopedAwaitCall } from "../project/async_loan_plan";
+
+export struct NativeExpressionRuntimeHost<External: SemanticWorldExtension> {
+    private _defaults: &CheckedFieldDefault[]; private _lambdas: &CheckedLambda[]; private _dynamic: &NativeDynamicPlan; private _async: &NativeAsyncPlan;
+    private _lowerValueMatchBlock: fn(&CheckedFieldDefault[], &CheckedLambda[], &NativeDynamicPlan, &NativeAsyncPlan,
+        &mut NativeFunctionFrame, &mut LlvmGlobals, &mut TypeStore,
+        &mut SemanticWorld<External>, &NativeTypeCatalog, &FunctionBodyState, &Source, &ModuleTree, &NativeExpressionIndex,
+        &ValueMatchBlock, LlvmBinding | null, int, int): Result<bool, string>;
+}
+export fn NativeExpressionRuntimeHost<External: SemanticWorldExtension>.make(defaults: &CheckedFieldDefault[], lambdas: &CheckedLambda[], dynamic: &NativeDynamicPlan,
+    asynchronous: &NativeAsyncPlan, lowerValueMatchBlock: fn(&CheckedFieldDefault[], &CheckedLambda[], &NativeDynamicPlan, &NativeAsyncPlan,
+        &mut NativeFunctionFrame, &mut LlvmGlobals, &mut TypeStore,
+        &mut SemanticWorld<External>, &NativeTypeCatalog, &FunctionBodyState, &Source, &ModuleTree, &NativeExpressionIndex,
+        &ValueMatchBlock, LlvmBinding | null, int, int): Result<bool, string>): Self =>
+    new Self { _defaults: defaults, _lambdas: lambdas, _dynamic: dynamic, _async: asynchronous, _lowerValueMatchBlock: lowerValueMatchBlock };
+export fn NativeExpressionRuntimeHost<External: SemanticWorldExtension>.asyncBody(self: &Self, name: &string): Result<AsyncBodyPlan, string> {
+    match self._async.find(name) { value: AsyncBodyPlan => { return Ok(value); }, null => { return Err( "checked async body has no coroutine plan"); } }
+}
+export fn NativeExpressionRuntimeHost<External: SemanticWorldExtension>.loanTaskTarget(self: &Self, function: &string,
+    task: &CheckedTaskIntrinsic): Result<CheckedLoanHelper | null, string> {
+    return self._async.loanTaskTarget(function, task);
+}
+export fn NativeExpressionRuntimeHost<External: SemanticWorldExtension>.loanChild(self: &Self, name: &string): bool =>
+    self._async.isLoanChild(name);
+
+fn dynamicContract(store: &TypeStore, root: int): Result<int, string> {
+    match store.getType(root)? { SemanticType.Dynamic(value) => { return Ok(value); }, _ => { return Err( "dynamic field receiver has the wrong type"); } }
+}
+export fn NativeExpressionRuntimeHost<External: SemanticWorldExtension>.dynamicFieldAddress(self: &mut Self, frame: &mut NativeFunctionFrame, store: &TypeStore,
+    base: &LlvmValue, field: &CheckedFieldAccess): Result<LlvmBinding, string> {
+    if !field.dynamic || field.readonly || base.typeId != field.baseType { return Err( "dynamic field has no writable checked address"); }
+    const slot = self._dynamic.fieldSlot(dynamicContract(store, base.typeId)?, field.name)?;
+    if slot.readonly || slot.typeId != field.typeId { return Err( "dynamic field slot changed after checking"); }
+    return llvmDynamicFieldPointer(frame.builder, store, base, field.typeId, slot.slot);
+}
+export fn NativeExpressionRuntimeHost<External: SemanticWorldExtension>.dynamicMethodTarget(self: &mut Self, frame: &mut NativeFunctionFrame, store: &TypeStore,
+    receiver: &LlvmValue, request: &string, signature: int): Result<string, string> {
+    const contract = dynamicContract(store, receiver.typeId)?; const checked = self._dynamic.request(contract, request)?;
+    if checked.signature != signature { return Err( "dynamic call signature differs from its checked request"); }
+    const slot = self._dynamic.methodSlot(contract, request);
+    return llvmDynamicTarget(frame.builder, store, receiver, slot?);
+}
+// Include synthetic bodies and capture environments before creating the native
+// type catalog; their record fields may not occur in an outer expression type.
+export fn syntheticNativeRoots(store: &mut TypeStore, defaults: &CheckedFieldDefault[], lambdas: &CheckedLambda[]): Result<int[], string> {
+    let roots: int[] = []; let index = 0;
+    while index < defaults.length {
+        const value = clone(defaults[index]); const found = checkedTypeRoots(value.state, value.signature)?; let item = 0;
+        while item < found.length { if roots.length >= 65536 { return Err( "synthetic native roots exceed their budget"); } roots.push(found[item]); item += 1; }
+        index += 1;
+    }
+    index = 0;
+    while index < lambdas.length {
+        const value = clone(lambdas[index]); const found = checkedTypeRoots(value.state, value.signature)?; let item = 0;
+        while item < found.length { if roots.length >= 65536 { return Err( "synthetic native roots exceed their budget"); } roots.push(found[item]); item += 1; }
+        match value.captureType {
+            capture: int => {
+                if roots.length > 65534 { return Err( "synthetic native roots exceed their budget"); }
+                roots.push(capture); roots.push(store.internType(SemanticType.Array(capture))?);
+            }, null => {},
+        }
+        index += 1;
+    }
+    return Ok(roots);
+}
+export fn NativeExpressionRuntimeHost<External: SemanticWorldExtension>.defaultField(self: &mut Self, frame: &mut NativeFunctionFrame, store: &TypeStore,
+    function: &string, expected: int): Result<LlvmValue, string> {
+    let index = 0;
+    while index < self._defaults.length {
+        const value = clone(self._defaults[index]);
+        if value.name == function {
+            if value.result != expected { return Err( "checked default field result changed"); }
+            let call = beginDirectCall(store, value.signature, function)?; frame.addRoot(store, value.signature)?;
+            return call.finish(frame.builder, frame.lifetimes, store);
+        }
+        index += 1;
+    }
+    return Err( "checked default field function is missing");
+}
+fn closure<External: SemanticWorldExtension>(self: &NativeExpressionRuntimeHost<External>, frame: &mut NativeFunctionFrame, store: &mut TypeStore,
+    records: &NativeTypeCatalog, value: &CheckedFunctionValue): Result<LlvmValue, string> {
+    if !value.closure {
+        frame.addAdapter(value.function)?;
+        return llvmFunctionValue(frame.builder, frame.lifetimes, store, value.signature, value.function, false, null);
+    }
+    let selected: CheckedLambda | null = null; let slot = 0;
+    while slot < self._lambdas.length { if self._lambdas[slot].slot == value.specialization { selected = clone(self._lambdas[slot]); break; } slot += 1; }
+    let lambda: CheckedLambda | null = selected;
+    match lambda { null => { return Err( "checked closure specialization is missing"); }, found: CheckedLambda => {
+    if found.name != value.function || found.signature != value.signature || found.captures.length != value.captures.length {
+        return Err( "checked closure capture plan changed");
+    }
+    match found.captureType {
+        null => {
+            if found.captures.length != 0 { return Err( "closure capture schema is missing"); }
+            return llvmFunctionValue(frame.builder, frame.lifetimes, store, value.signature, value.function, true, null);
+        },
+        captureType: int => {
+            let record = beginNativeRecord(frame.builder, store, records, captureType)?; let index = 0;
+            while index < found.captures.length {
+                const capture = clone(found.captures[index]); if capture.binding != value.captures[index] { return Err( "closure capture identity changed"); }
+                const stored = frame.binding(capture.binding)?; const selected = llvmFlowBinding(frame.builder, store, stored, capture.typeId, true)?;
+                const item = frame.builder.load(store, selected)?; record.field(frame.builder, frame.lifetimes, store, records, capture.field, item)?; index += 1;
+            }
+            const environment = record.finish(frame.builder, frame.lifetimes, store, records)?;
+            const arrayType = store.internType(SemanticType.Array(captureType))?; frame.addRoot(store, arrayType)?;
+            let array = beginNativeArray(frame.builder, store, arrayType, 1)?; array.push(frame.builder, frame.lifetimes, store, environment)?;
+            const owned = array.finish(frame.builder, frame.lifetimes, store)?;
+            return llvmFunctionValue(frame.builder, frame.lifetimes, store, value.signature, value.function, true, owned);
+        },
+    } } }
+}
+export fn NativeExpressionRuntimeHost<External: SemanticWorldExtension>.deferred(self: &Self, frame: &mut NativeFunctionFrame, store: &mut TypeStore,
+    records: &NativeTypeCatalog, value: &CheckedDeferred): Result<LlvmValue, string> {
+    const checked = new CheckedFunctionValue { expression: u64(1), function: value.function, signature: value.signature,
+        specialization: value.closure, closure: true, captures: clone(value.captures) };
+    return closure(self, frame, store, records, checked);
+}
+fn matchExpression<External: SemanticWorldExtension>(self: &mut NativeExpressionRuntimeHost<External>, frame: &mut NativeFunctionFrame,
+    globals: &mut LlvmGlobals, store: &mut TypeStore, world: &mut SemanticWorld<External>, records: &NativeTypeCatalog,
+    state: &FunctionBodyState, source: &Source, tree: &ModuleTree, nodes: &NativeExpressionIndex,
+    root: int, syntax: &MatchExpression, depth: int): Result<LlvmValue, string> {
+    const identity = tree.expressions[root].id; const fact = state.checked.matchFact(identity, null)?;
+    if syntax.arms.length != fact.arms.length || syntax.borrow != fact.borrow || tree.expressions[syntax.value].id != fact.scrutinee {
+        return Err( "checked match expression changed");
+    }
+    let resultType = -1; let result: LlvmBinding | null = null;
+    match fact.result { value: int => {
+        resultType = value; match store.getType(resultType)? { SemanticType.Void => { return Err( "match expression cannot return void"); }, _ => {} }
+        result = frame.builder.slot(store, resultType, true)?; frame.addRoot(store, resultType)?;
+    }, null => {} }
+    let matchValue = beginNativeMatch(self, frame, globals, store, world, records, state, source, tree, nodes, fact, depth + 1)?;
+    let index = 0;
+    while index < syntax.arms.length {
+        const arm = clone(syntax.arms[index]); if arm.pattern.id != fact.arms[index].pattern { return Err( "checked match expression pattern changed"); }
+        matchValue.openArm(frame, store, records, index)?;
+        match clone(arm.body) {
+            MatchArmBody.Expression(root) => {
+                let value = emitCheckedValueExpression(self, frame, globals, store, world, records, state, source, tree, nodes,
+                    root, false, depth + 1)?;
+                if !value.isTerminated() && !frame.builder.terminated() {
+                    match clone(result) { slot: LlvmBinding => {
+                        if value.typeId != resultType { value = llvmConvertUnion(frame.builder, frame.lifetimes, store, records, value, resultType, false)?; }
+                        const owned = frame.lifetimes.own(frame.builder, store, value)?; frame.builder.store(store, slot, owned)?;
+                        frame.lifetimes.transfer(frame.builder, store, owned)?;
+                    }, null => { return Err( "continuing match arm has no result storage"); } }
+                }
+            },
+            MatchArmBody.ValueBlock(block) => { const lower = clone(self._lowerValueMatchBlock);
+                lower(self._defaults, self._lambdas, self._dynamic, self._async, frame, globals, store, world, records, state, source, tree,
+                    nodes, block, clone(result), resultType, depth + 1)?; },
+        }
+        matchValue.closeArm(frame, store)?; index += 1;
+    }
+    if matchValue.finish(frame)? { return Ok(LlvmValue.terminated()); }
+    match clone(result) {
+        slot: LlvmBinding => { let output = frame.builder.load(store, slot)?; output.owned = nativeResource(store, resultType)?;
+            frame.lifetimes.track(frame.builder, store, output)?; return Ok(output); },
+        null => { return Err( "continuing match expression has no result storage"); },
+    }
+}
+export fn NativeExpressionRuntimeHost<External: SemanticWorldExtension>.specialExpression(self: &mut Self,
+    frame: &mut NativeFunctionFrame, globals: &mut LlvmGlobals, store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    records: &NativeTypeCatalog, state: &FunctionBodyState, source: &Source, tree: &ModuleTree, nodes: &NativeExpressionIndex,
+    expression: int, depth: int): Result<LlvmValue, string> {
+    if depth > 128 || expression < 0 || expression >= tree.expressions.length { return Err( "invalid project native expression"); }
+    const node = clone(tree.expressions[expression]); let operator = false;
+    match state.checked.findScalarConstant(node.id){constant:CheckedScalarConstant=>{
+        if state.checked.expressionType(node.id)?.original!=constant.typeId||!validScalarConstant(store,constant.typeId,constant.value)?{return Err("scalar constant lowering has inconsistent checked facts");}
+        match &constant.value{ConstValue.Integer(number)=>{return llvmIntegerLiteral(store,constant.typeId,number.magnitude,number.negative);},ConstValue.Boolean(flag)=>{
+            let literal="false";if flag{literal="true";}return Ok(new LlvmValue{name:literal,typeId:constant.typeId,owned:false});
+        },_=>{return Err("scalar constant lowering cannot emit a managed value");}}
+    },null=>{}}
+    match state.checked.findGlobalBorrow(node.id){
+        fact:CheckedGlobalBorrow=>{
+            const reference=emitGlobalBorrow(frame,store,fact)?;
+            match state.checked.referenceTarget(node.id){target:int=>{return frame.builder.load(store,new LlvmBinding{address:reference.name,typeId:target});},null=>{return Ok(reference);}}
+        },null=>{}
+    }
+    match state.checked.findWorkerEntry(node.id){
+        entry:CheckedWorkerEntry=>{
+            const address=frame.builder.temp()?;
+            frame.builder.instruction(address+" = ptrtoint ptr @"+workerEntrySymbol(entry.function,entry.managed)?+" to i64")?;
+            return Ok(new LlvmValue{name:address,typeId:entry.result,owned:false});
+        },null=>{}
+    }
+    match &node.kind { ExprKind.Unary(_) => { operator = true; }, ExprKind.Binary(_) => { operator = true; }, _ => {} }
+    if state.checked.borrow(node.id) != null {
+        const pointer = nativeReference(self, frame, globals, store, world, records, state, source, tree, nodes, expression, depth + 1)?;
+        match state.checked.referenceTarget(node.id) {
+            target: int => {
+                match store.getType(pointer.typeId)? { SemanticType.Reference(value) => { if value.target != target { return Err( "borrow read has the wrong target"); } },
+                    _ => { return Err( "borrow read has no reference type"); } }
+                return frame.builder.load(store, new LlvmBinding { address: pointer.name, typeId: target });
+            }, null => { return Ok(pointer); },
+        }
+    }
+    match state.checked.referenceTarget(node.id) {
+        target: int => {
+            match state.checked.place(node.id) {
+                null => {
+                    match state.checked.findCall(node.id) {
+                        call: CheckedCall => {
+                            const pointer = emitCheckedCall(self, frame, globals, store, world, records, state, source, tree, nodes, call, operator, depth + 1, null)?;
+                            match store.getType(pointer.typeId)? { SemanticType.Reference(item) => { if item.target != target { return Err( "checked call returned the wrong reference"); } },
+                                _ => { return Err( "checked reference call did not return a reference"); } }
+                            return frame.builder.load(store, new LlvmBinding { address: pointer.name, typeId: target });
+                        }, null => { return Err( "reference expression has no addressable source"); },
+                    }
+                },
+                place: CheckedPlace => {
+                    const slot = nativePlace(self, frame, globals, store, world, records, state, source, tree, nodes, expression, depth + 1)?;
+                    // A reference to a box unwraps both recorded layers; the
+                    // native place already returns the payload address.
+                    match state.checked.ownedTarget(node.id) {
+                        payload: int => { if slot.typeId != payload { return Err( "checked owned reference place has the wrong payload"); } },
+                        null => { if slot.typeId != target { return Err( "checked reference place has the wrong target"); } },
+                    }
+                    return frame.builder.load(store, slot);
+                },
+            }
+        }, null => {},
+    }
+    match state.checked.ownedTarget(node.id) {
+        payload: int => {
+            match state.checked.place(node.id) {
+                null => { return Err( "owned expression has no addressable source"); },
+                place: CheckedPlace => {
+                    const slot = nativePlace(self, frame, globals, store, world, records, state, source, tree, nodes, expression, depth + 1)?;
+                    if slot.typeId != payload { return Err( "checked owned place has the wrong payload"); }
+                    return frame.builder.load(store, slot);
+                },
+            }
+        }, null => {},
+    }
+    match state.checked.findCall(node.id) {
+        call: CheckedCall => { return emitCheckedCall(self, frame, globals, store, world, records, state, source, tree, nodes, call, operator, depth + 1, null); }, null => {},
+    }
+    match state.checked.findFunctionValue(node.id) {
+        value: CheckedFunctionValue => { return closure(self, frame, store, records, value); }, null => {},
+    }
+    match state.checked.findNativeCallbackTarget(node.id){
+        value:CheckedNativeCallbackTarget=>{
+            // A distinct FFI-only carrier is consumed by the import bridge; do
+            // not route the unsafe target through ordinary closure lowering.
+            frame.addAdapter(value.function)?;
+            return llvmRetainedCallbackCarrier(frame.builder,store,value.signature,value.function);
+        },null=>{}
+    }
+    match &node.kind {
+        ExprKind.Member(value) => {
+            const field = state.checked.field(node.id)?;
+            const base = emitNativeExpression(self, frame, globals, store, world, records, state, source, tree, nodes, value.value, depth + 1)?;
+            if field.alternatives.length > 0 { return llvmUnionFieldValue(frame.builder, frame.lifetimes, store, records, base, field); }
+            if !field.dynamic { return Err( "special field has no checked dynamic or union projection"); }
+            if base.typeId != field.baseType { return Err( "dynamic member receiver differs from its checked type"); }
+            const slot = self._dynamic.fieldSlot(dynamicContract(store, base.typeId)?, field.name)?;
+            if slot.typeId != field.typeId || slot.readonly != field.readonly { return Err( "dynamic field slot changed after checking"); }
+            return llvmDynamicFieldValue(frame.builder, frame.lifetimes, store, base, field.typeId, slot.slot, field.readonly);
+        },
+        ExprKind.Match(value) => { return matchExpression(self, frame, globals, store, world, records, state, source, tree, nodes, expression, value, depth + 1); },
+        ExprKind.Unary(value) => {
+            const awaits = state.checked.awaits(); let index = 0;
+            while index < awaits.length {
+                if awaits[index].expression == node.id {
+                    if tree.expressions[value.operand].id != awaits[index].input { return Err( "checked await operand changed"); }
+                    const plan = self._async.awaitSite(frame.name(), node.id)?;
+                    if plan.futureType != awaits[index].futureType || plan.valueType != awaits[index].valueType {
+                        return Err("await plan differs from its checked types");
+                    }
+                    match &plan.loanChild {
+                        target: string => {
+                            if !self._async.isLoanChild(target) { return Err("scoped await has no checked child constructor"); }
+                            const call = checkedScopedAwaitCall(store, state, tree, nodes, value.operand, target, plan.futureType)?;
+                            const edge = frame.beginCoroutineLoan(store)?;
+                            const child = emitCheckedCall(self, frame, globals, store, world, records, state, source, tree, nodes,
+                                call, false, depth + 1, edge.childToken())?;
+                            return frame.coroutineAwait(store, records, child, plan, edge);
+                        },
+                        null => {},
+                    }
+                    const input = emitCheckedValueExpression(self, frame, globals, store, world, records, state, source, tree, nodes,
+                        value.operand, false, depth + 1)?;
+                    return frame.coroutineAwait(store, records, input, plan, null);
+                }
+                index += 1;
+            }
+            return emitNativeExpression(self, frame, globals, store, world, records, state, source, tree, nodes, value.operand, depth + 1);
+        },
+        ExprKind.Try(child) => {
+            const input = emitCheckedValueExpression(self, frame, globals, store, world, records, state, source, tree, nodes,
+                child, false, depth + 1)?;
+            let pending = beginNativeTry(frame.builder, store, input)?; const error = pending.errorValue(frame.builder, frame.lifetimes, store)?;
+            const logical = frame.logicalResult();
+            if frame.asynchronous() {
+                const failed = llvmPropagatedErrorValue(frame.builder, frame.lifetimes, store, records, logical, error)?;
+                frame.coroutineReturn(store, failed)?;
+            } else { llvmPropagateErrorReturn(frame.builder, frame.lifetimes, store, records, logical, error)?; }
+            match pending.successValue(frame.builder, frame.lifetimes, store)? {
+                value: LlvmValue => { return Ok(value); },
+                null => { const fact = state.checked.expressionType(node.id)?; return Ok(new LlvmValue { name: "", typeId: fact.original, owned: false }); },
+            }
+        },
+        _ => { return Err( "checked expression requires an unfinished native lowering plan"); },
+    }
+}

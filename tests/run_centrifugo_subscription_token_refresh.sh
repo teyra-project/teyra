@@ -40,7 +40,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$logs" "$(dirname "$client")"
-shasum -a 256 "$task_dir/std/net_centrifugo.te" "$task_dir/tests/fixtures/centrifugo_subscription_token_refresh.te" > "$logs/db-08-subauth-source.sha256"
+shasum -a 256 "$task_dir/std/net/centrifugo.te" "$task_dir/tests/fixtures/centrifugo_subscription_token_refresh.te" > "$logs/db-08-subauth-source.sha256"
 shasum -a 256 "$compiler" > "$logs/db-08-subauth-compiler.sha256"
 shasum -a 256 "$centrifugo" > "$logs/db-08-subauth-server.sha256"
 shasum -a 256 "$task_dir/tests/run_centrifugo_subscription_token_refresh.sh" > "$logs/db-08-subauth-runner.sha256"

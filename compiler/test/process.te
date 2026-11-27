@@ -1,0 +1,268 @@
+// Child processes for teyra test. Each test runs with stdin from /dev/null,
+// its stdout and stderr captured, and descriptor 3 as the report pipe of
+// std/testing. Several children are read together through poll(). The code
+// calls the operating system directly; no runtime library part is involved.
+@cfg(os == "windows") {
+    export {TestProcess, startProcess, startProcessEnvironment, pollProcesses, cancelProcesses, standardOutputIsTerminal} from "./process_windows";
+} else {
+import { Pointer, fromAddress, utf8 as packedUtf8, free, readBytes } from "std/ffi";
+import { monotonicNanos } from "std/time";
+import { toString, codeUnitAt, indexOf } from "std/text";
+import { loadU8, loadU64 } from "std/raw";
+
+import native fn _allocate(size: u64): Pointer from "c" as "malloc";
+import native fn _release(address: Pointer): void from "c" as "free";
+import native fn _readInt(target: &mut int, source: Pointer, length: u64): Pointer from "c" as "memcpy";
+import native fn _writeWord(target: Pointer, source: &u64, length: u64): Pointer from "c" as "memcpy";
+import native fn _readWord(target: &mut u64, source: Pointer, length: u64): Pointer from "c" as "memcpy";
+import native fn _close(descriptor: int): int from "c" as "close";
+import native fn _read(descriptor: int, data: Pointer, length: u64): i64 from "c" as "read";
+import native fn _poll(entries: Pointer, count: u64, timeout: int): int from "c" as "poll";
+import native fn _actionsInit(actions: Pointer): int from "c" as "posix_spawn_file_actions_init";
+import native fn _actionsDestroy(actions: Pointer): int from "c" as "posix_spawn_file_actions_destroy";
+import native fn _actionsDup(actions: Pointer, descriptor: int, target: int): int from "c" as "posix_spawn_file_actions_adddup2";
+import native fn _actionsOpen(actions: Pointer, descriptor: int, path: Pointer, flags: int, mode: int): int from "c" as "posix_spawn_file_actions_addopen";
+import native fn _spawn(pid: &mut int, file: Pointer, actions: Pointer, attributes: Pointer, arguments: Pointer, environment: Pointer): int from "c" as "posix_spawn";
+import native fn _wait(pid: int, status: &mut int, options: int): int from "c" as "waitpid";
+import native fn _kill(pid: int, signal: int): int from "c" as "kill";
+import native fn _isatty(descriptor: int): int from "c" as "isatty";
+@cfg(os == "macos") {
+    import native fn _pipe(descriptors: Pointer): int from "c" as "pipe";
+    import native fn _environmentAddress(): Pointer from "c" as "_NSGetEnviron";
+    import native fn _attributesInit(attributes: Pointer): int from "c" as "posix_spawnattr_init";
+    import native fn _attributesDestroy(attributes: Pointer): int from "c" as "posix_spawnattr_destroy";
+    import native fn _attributesFlags(attributes: Pointer, flags: int): int from "c" as "posix_spawnattr_setflags";
+    // Every descriptor not named by a file action is closed in the child
+    // (POSIX_SPAWN_CLOEXEC_DEFAULT), so siblings never hold each other's pipes.
+    unsafe fn _openPipe(descriptors: u64): int => _pipe(fromAddress(descriptors));
+    unsafe fn _attributes(): u64 {
+        const attributes = _allocate(64); if attributes.isNull() { return 0; }
+        if _attributesInit(fromAddress(attributes.address())) != 0 { _release(fromAddress(attributes.address())); return 0; }
+        if _attributesFlags(fromAddress(attributes.address()), 16384) != 0 {
+            const destroyed = _attributesDestroy(fromAddress(attributes.address())); _release(fromAddress(attributes.address())); return 0;
+        }
+        return attributes.address();
+    }
+    unsafe fn _releaseAttributes(address: u64) { if address != 0 { const destroyed = _attributesDestroy(fromAddress(address)); _release(fromAddress(address)); } }
+    unsafe fn _environment(): u64 { let address: u64 = 0; _readWord(address, _environmentAddress(), 8); return address; }
+} else {
+    import native fn _pipe2(descriptors: Pointer, flags: int): int from "c" as "pipe2";
+    import native fn _symbol(library: Pointer, name: Pointer): Pointer from "c" as "dlsym";
+    // O_CLOEXEC: the child keeps only the descriptors dup2 placed at 0 to 3.
+    unsafe fn _openPipe(descriptors: u64): int => _pipe2(fromAddress(descriptors), 524288);
+    unsafe fn _attributes(): u64 => 0;
+    unsafe fn _releaseAttributes(address: u64) {}
+    unsafe fn _environment(): u64 {
+        let address: u64 = 0;
+        match packedUtf8("environ") { Ok(text) => { const at = _symbol(fromAddress(0), fromAddress(text.address())); free(text); if !at.isNull() { _readWord(address, at, 8); } }, Err(_) => {} }
+        return address;
+    }
+}
+
+// Colors are used only when the report goes to a terminal.
+export fn standardOutputIsTerminal(): bool => unsafe _isatty(1) == 1;
+
+// `streams` holds stdout, stderr and the report in that order; a closed
+// stream has descriptor -1. `status` is the exit code, or 128 plus the signal.
+export struct TestProcess {
+    pid: int; descriptors: int[]; streams: u8[][]; reaped: bool; status: int;
+    started: u64; deadline: u64; timedOut: bool; finished: bool;
+}
+export fn TestProcess.elapsedMillis(self: &Self, now: u64): int => int((now - self.started) / u64(1000000));
+
+unsafe fn _pair(): Result<int[], string> {
+    const place = _allocate(8); if place.isNull() { return Err( "cannot allocate a pipe"); }
+    if _openPipe(place.address()) != 0 { _release(fromAddress(place.address())); return Err( "cannot create a pipe"); }
+    let reader = 0; _readInt(reader, fromAddress(place.address()), 4);
+    let writer = 0; _readInt(writer, fromAddress(place.address() + 4), 4);
+    _release(fromAddress(place.address())); return Ok([reader, writer]);
+}
+unsafe fn _closeAll(descriptors: &int[]) { let index = 0; while index < descriptors.length { if descriptors[index] >= 0 { const closed = _close(descriptors[index]); } index += 1; } }
+// Starts `program` with `arguments`; every native allocation is released before returning.
+unsafe fn _start(program: &string, arguments: &string[], environment: &string[] | null): Result<TestProcess, string> {
+    let readers: int[] = []; let writers: int[] = []; let failure = ""; let index = 0;
+    while index < 3 && failure.length == 0 {
+        match _pair() { Ok(pair) => { readers.push(pair[0]); writers.push(pair[1]); }, Err(message) => { failure = message; } }
+        index += 1;
+    }
+    if failure.length > 0 { _closeAll(readers); _closeAll(writers); return Err( failure); }
+    // argv: packed UTF-8 strings plus a terminating null pointer.
+    let packed: u64[] = [];
+    match packedUtf8(program) { Ok(text) => { packed.push(text.address()); }, Err(message) => { failure = message; } }
+    index = 0;
+    while index < arguments.length && failure.length == 0 {
+        match packedUtf8(arguments[index]) { Ok(text) => { packed.push(text.address()); }, Err(message) => { failure = message; } }
+        index += 1;
+    }
+    let environmentPacked: u64[] = []; let environmentOverrides: u64[] = [];
+    match &environment {
+        values: string[] => {
+            // Overrides extend the inherited environment. Base entries with
+            // the same key are removed so the explicit value is authoritative.
+            const base = _environment();
+            if base != 0 {
+                let at = 0;
+                while true {
+                    let entry: u64 = 0; _readWord(entry, fromAddress(base + u64(at * 8)), 8);
+                    if entry == 0 { break; }
+                    let replaced = false; let valueIndex = 0;
+                    while valueIndex < values.length && !replaced {
+                        const equals = indexOf(values[valueIndex], "=", 0);
+                        if equals > 0 {
+                            let matches = true; let unitIndex = 0;
+                            while unitIndex < equals {
+                                const unit = match codeUnitAt(values[valueIndex], unitIndex) { Ok(value) => value, Err(_) => 0 };
+                                if loadU8(fromAddress(entry + u64(unitIndex))) != u8(unit) { matches = false; break; }
+                                unitIndex += 1;
+                            }
+                            if matches && loadU8(fromAddress(entry + u64(equals))) == u8(61) { replaced = true; }
+                        }
+                        valueIndex += 1;
+                    }
+                    if !replaced { environmentPacked.push(entry); }
+                    at += 1;
+                }
+            }
+            index = 0;
+            while index < values.length && failure.length == 0 {
+                if values[index].indexOf("=", 0) <= 0 || values[index].indexOf("\0", 0) >= 0 { failure = "invalid test process environment entry"; }
+                else {
+                    match packedUtf8(values[index]) { Ok(text) => { environmentOverrides.push(text.address()); }, Err(message) => { failure = message; } }
+                }
+                index += 1;
+            }
+        },
+        null => {},
+    }
+    const vector = _allocate(u64(packed.length + 1) * u64(8)); const actions = _allocate(256);
+    let environmentVector = u64(0);
+    if environmentOverrides.length > 0 {
+        environmentVector = _allocate(u64(environmentPacked.length + environmentOverrides.length + 1) * u64(8)).address();
+    }
+    let pid = 0;
+    if failure.length == 0 && !vector.isNull() && !actions.isNull() {
+        index = 0; while index < packed.length { const word = packed[index]; _writeWord(fromAddress(vector.address() + u64(index * 8)), word, 8); index += 1; }
+        const end: u64 = 0; _writeWord(fromAddress(vector.address() + u64(packed.length * 8)), end, 8);
+        if environmentVector != 0 {
+            index = 0; while index < environmentPacked.length { const word = environmentPacked[index]; _writeWord(fromAddress(environmentVector + u64(index * 8)), word, 8); index += 1; }
+            let overrideIndex = 0;
+            while overrideIndex < environmentOverrides.length {
+                const word = environmentOverrides[overrideIndex];
+                _writeWord(fromAddress(environmentVector + u64((environmentPacked.length + overrideIndex) * 8)), word, 8);
+                overrideIndex += 1;
+            }
+            _writeWord(fromAddress(environmentVector + u64((environmentPacked.length + environmentOverrides.length) * 8)), end, 8);
+        }
+        if _actionsInit(fromAddress(actions.address())) == 0 {
+            match packedUtf8("/dev/null") {
+                Ok(empty) => {
+                    let status = _actionsOpen(fromAddress(actions.address()), 0, fromAddress(empty.address()), 0, 0);
+                    index = 0;
+                    while index < 3 && status == 0 { status = _actionsDup(fromAddress(actions.address()), writers[index], index + 1); index += 1; }
+                    const attributes = _attributes();
+                    if status == 0 {
+                        let childEnvironment = _environment();
+                        if environmentVector != 0 { childEnvironment = environmentVector; }
+                        status = _spawn(pid, fromAddress(packed[0]), fromAddress(actions.address()), fromAddress(attributes), fromAddress(vector.address()), fromAddress(childEnvironment));
+                        if status != 0 { failure = "cannot start " + program + " (error " + toString(status) + ")"; pid = 0; }
+                    } else { failure = "cannot prepare " + program; }
+                    _releaseAttributes(attributes); free(empty);
+                },
+                Err(message) => { failure = message; },
+            }
+            const destroyed = _actionsDestroy(fromAddress(actions.address()));
+        } else { failure = "cannot prepare " + program; }
+    } else if failure.length == 0 { failure = "cannot allocate process arguments"; }
+    index = 0; while index < packed.length { _release(fromAddress(packed[index])); index += 1; }
+    index = 0; while index < environmentOverrides.length { _release(fromAddress(environmentOverrides[index])); index += 1; }
+    _release(fromAddress(vector.address())); _release(fromAddress(actions.address()));
+    if environmentVector != 0 { _release(fromAddress(environmentVector)); }
+    // The child holds the write ends now; the parent keeps only the read ends.
+    _closeAll(writers);
+    if failure.length > 0 { _closeAll(readers); return Err( failure); }
+    const now = monotonicNanos();
+    return Ok(new TestProcess { pid: pid, descriptors: readers, streams: [[], [], []], reaped: false, status: 0,
+        started: now, deadline: now, timedOut: false, finished: false });
+}
+export fn startProcess(program: &string, arguments: &string[], timeoutMillis: int): Result<TestProcess, string> {
+    let child = unsafe _start(program, arguments, null)?; child.deadline = child.started + u64(timeoutMillis) * u64(1000000); return Ok(child);
+}
+export fn startProcessEnvironment(program: &string, arguments: &string[], timeoutMillis: int, environment: &string[]): Result<TestProcess, string> {
+    let child = unsafe _start(program, arguments, environment)?; child.deadline = child.started + u64(timeoutMillis) * u64(1000000); return Ok(child);
+}
+
+// POLLIN, POLLERR, POLLHUP and POLLNVAL have the same values on macOS and Linux.
+fn _readable(events: u64): bool => (events & u64(57)) != u64(0);
+unsafe fn _drain(child: &mut TestProcess, stream: int, buffer: u64): Result<bool, string> {
+    const count = _read(child.descriptors[stream], fromAddress(buffer), 65536);
+    if count > 0 { const data = readBytes(fromAddress(buffer), int(count))?; child.streams[stream].pushAll(data); return Ok(true); }
+    // End of the stream, or an error that leaves nothing more to read.
+    const closed = _close(child.descriptors[stream]); child.descriptors[stream] = -1; return Ok(false);
+}
+unsafe fn _reap(child: &mut TestProcess, options: int) {
+    if child.reaped { return; }
+    let status = 0; const done = _wait(child.pid, status, options);
+    if done == child.pid {
+        child.reaped = true; const signal = status % 128;
+        if signal == 0 { child.status = (status / 256) % 256; } else { child.status = 128 + signal; }
+    }
+}
+fn _open(child: &TestProcess): bool => child.descriptors[0] >= 0 || child.descriptors[1] >= 0 || child.descriptors[2] >= 0;
+// Waits up to `waitMillis` for output, reads what arrived, reaps exited
+// children and kills those past their deadline. A child is finished once it
+// has exited and all three streams reached their end.
+export fn pollProcesses(children: &mut TestProcess[], waitMillis: int): Result<bool, string> {
+    let owners: int[] = []; let streams: int[] = []; let index = 0;
+    while index < children.length {
+        if !children[index].finished {
+            let stream = 0; while stream < 3 { if children[index].descriptors[stream] >= 0 { owners.push(index); streams.push(stream); } stream += 1; }
+        }
+        index += 1;
+    }
+    const table = unsafe _allocate(u64(owners.length * 8 + 8)); const buffer = unsafe _allocate(65536);
+    if table.isNull() || buffer.isNull() { unsafe _release(fromAddress(table.address())); unsafe _release(fromAddress(buffer.address())); return Err( "cannot allocate the poll table"); }
+    index = 0;
+    while index < owners.length {
+        const entry = u64(children[owners[index]].descriptors[streams[index]]) | (u64(1) << u64(32));
+        unsafe _writeWord(fromAddress(table.address() + u64(index * 8)), entry, 8); index += 1;
+    }
+    const ready = unsafe _poll(fromAddress(table.address()), u64(owners.length), waitMillis);
+    let failure = "";
+    if ready > 0 {
+        index = 0;
+        while index < owners.length && failure.length == 0 {
+            let entry: u64 = 0; unsafe _readWord(entry, fromAddress(table.address() + u64(index * 8)), 8);
+            if _readable(entry >> u64(48)) {
+                match unsafe _drain(children[owners[index]], streams[index], buffer.address()) { Ok(_) => {}, Err(message) => { failure = message; } }
+            }
+            index += 1;
+        }
+    }
+    unsafe _release(fromAddress(table.address())); unsafe _release(fromAddress(buffer.address()));
+    if failure.length > 0 { return Err( failure); }
+    const now = monotonicNanos(); index = 0;
+    while index < children.length {
+        if !children[index].finished {
+            unsafe _reap(children[index], 1);
+            if !children[index].reaped && now > children[index].deadline {
+                const killed = unsafe _kill(children[index].pid, 9); children[index].timedOut = true; unsafe _reap(children[index], 0);
+            }
+            if children[index].reaped && !_open(children[index]) { children[index].finished = true; }
+        }
+        index += 1;
+    }
+    return Ok(true);
+}
+
+export fn cancelProcesses(children: &mut TestProcess[]) {
+    for (let i = 0; i < children.length; i += 1) {
+        if children[i].finished { continue; }
+        if !children[i].reaped {
+            const killed = unsafe _kill(children[i].pid, 9);
+            unsafe _reap(children[i], 0);
+        }
+        unsafe _closeAll(children[i].descriptors);
+        children[i].finished = true;
+    }
+}
+}

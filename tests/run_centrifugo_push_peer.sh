@@ -30,10 +30,10 @@ mkdir -p "$logs"
 trap cleanup EXIT
 if [[ "$mode" != mock ]]; then echo "usage: $0 mock" >&2; exit 2; fi
 mkdir -p "$probe/std/net" "$probe/tests" "$probe/out"
-cp "$task_dir/std/net_websocket_frame.te" "$probe/std/net/websocket_frame.te"
-cp "$task_dir/std/net_websocket_handshake.te" "$probe/std/net/websocket_handshake.te"
-cp "$task_dir/std/net_websocket_client.te" "$probe/std/net/websocket_client.te"
-cp "$task_dir/std/net_centrifugo.te" "$probe/std/net/centrifugo.te"
+cp "$task_dir/std/net/websocket/frame.te" "$probe/std/net/websocket_frame.te"
+cp "$task_dir/std/net/websocket/handshake.te" "$probe/std/net/websocket_handshake.te"
+cp "$task_dir/std/net/websocket/client.te" "$probe/std/net/websocket_client.te"
+cp "$task_dir/std/net/centrifugo.te" "$probe/std/net/centrifugo.te"
 sed 's#"std/net/websocket/frame"#"./websocket_frame.te"#g; s#"std/net/websocket/handshake"#"./websocket_handshake.te"#g' "$probe/std/net/websocket_client.te" > "$probe/std/net/websocket_client.te.tmp"
 mv "$probe/std/net/websocket_client.te.tmp" "$probe/std/net/websocket_client.te"
 sed 's#"std/net/websocket/client"#"./websocket_client.te"#g; s#"std/net/websocket/frame"#"./websocket_frame.te"#g' "$probe/std/net/centrifugo.te" > "$probe/std/net/centrifugo.te.tmp"
@@ -41,7 +41,7 @@ mv "$probe/std/net/centrifugo.te.tmp" "$probe/std/net/centrifugo.te"
 sed 's#../std/net/centrifugo.te#../std/net/centrifugo.te#g; s#../std/net/websocket_client.te#../std/net/websocket_client.te#g' "$task_dir/tests/fixtures/centrifugo_push_peer.te" > "$probe/tests/centrifugo_push_peer.te"
 sed 's#../std/net/centrifugo.te#../std/net/centrifugo.te#g; s#../std/net/websocket_client.te#../std/net/websocket_client.te#g' "$task_dir/tests/fixtures/centrifugo_push_peer_client.te" > "$probe/tests/centrifugo_push_peer_client.te"
 shasum -a 256 "$compiler" > "$logs/db08-push-peer.compiler.sha256"
-shasum -a 256 "$task_dir/std/net_centrifugo.te" "$task_dir/tests/fixtures/centrifugo_push_peer.te" "$task_dir/tests/fixtures/centrifugo_push_peer_client.te" "$task_dir/tests/run_centrifugo_push_peer.sh" > "$logs/db08-push-peer.source.sha256"
+shasum -a 256 "$task_dir/std/net/centrifugo.te" "$task_dir/tests/fixtures/centrifugo_push_peer.te" "$task_dir/tests/fixtures/centrifugo_push_peer_client.te" "$task_dir/tests/run_centrifugo_push_peer.sh" > "$logs/db08-push-peer.source.sha256"
 "$compiler" check "$probe/tests/centrifugo_push_peer.te" > "$logs/db08-push-peer-check.log" 2>&1
 "$compiler" check "$probe/tests/centrifugo_push_peer_client.te" >> "$logs/db08-push-peer-check.log" 2>&1
 "$compiler" build "$probe/tests/centrifugo_push_peer.te" -o "$probe/out/peer" > "$logs/db08-push-peer-build.log" 2>&1

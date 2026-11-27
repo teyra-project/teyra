@@ -8,8 +8,8 @@ tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
 bundle=$repo/build/strong14-pg-$profile
 mkdir -p "$bundle"
 cp "$repo/tests/fixtures/postgresql-$profile-manifest.json" "$bundle/manifest.json"
-cp "$repo/std/db_postgresql.te" "$bundle/db_postgresql.te"
-if test "$profile" = pool; then cp "$repo/std/db_postgresql_pool.te" "$bundle/db_postgresql_pool.te"; fi
+cp "$repo/std/db/postgresql.te" "$bundle/db_postgresql.te"
+if test "$profile" = pool; then cp "$repo/std/db/postgresql/pool.te" "$bundle/db_postgresql_pool.te"; fi
 lease=
 for lane in I J C D G H; do
  candidate=$wave/native-slot-$lane.lock

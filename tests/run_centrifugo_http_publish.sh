@@ -38,7 +38,7 @@ printf 'stage=slot-claimed tmp=%s\n' "$tmp" > "$trace"
 mkdir -p "$probe/out"
 shasum -a 256 "$compiler" > "$logs/db08-server-publish-live.compiler.sha256"
 shasum -a 256 "$centrifugo" > "$logs/db08-server-publish-live.server.sha256"
-shasum -a 256 "$task_dir/std/net_centrifugo_http_api.te" "$task_dir/tests/fixtures/centrifugo_http_publish.te" "$task_dir/tests/net_centrifugo_http_api_test.te" "$task_dir/docs/db-08-server-publish-contract.md" "$task_dir/tests/run_centrifugo_http_publish.sh" > "$logs/db08-server-publish-live.source.sha256"
+shasum -a 256 "$task_dir/std/net/centrifugo/http_api.te" "$task_dir/tests/fixtures/centrifugo_http_publish.te" "$task_dir/tests/net_centrifugo_http_api_test.te" "$task_dir/docs/db-08-server-publish-contract.md" "$task_dir/tests/run_centrifugo_http_publish.sh" > "$logs/db08-server-publish-live.source.sha256"
 "$compiler" --version > "$logs/db08-server-publish-live.compiler.txt" 2>&1
 "$centrifugo" version > "$logs/db08-server-publish-live.server-version.txt" 2>&1
 set +e

@@ -1,0 +1,498 @@
+// Forward reference provenance and conflict analysis over a checked CFG.
+// The graph producer must represent every use, call, write and lifetime end.
+import { Map } from "std/maps";
+import { clone } from "std/memory";
+import { toString } from "std/text";
+import { ReferenceGraph, ReferenceOperation, ReferenceRoot, ReferenceOrigin, ReferenceBase, ReferencePlace,
+    ReferenceArgument, ReferenceClosure, ReferenceWrite, ReferencePart,referenceChainPush } from "./graph";
+import { ReferenceSlotSet, ReferenceLiveness, referenceGraphLiveness } from "./liveness";
+import { referenceCarrierStoragePath } from "./carrier_paths";
+import { ReferenceOrigins, ReferenceState, ReferenceSets, ReferenceEffects, referenceWork, resolveReferencePlace,
+    activeReferenceOrigins, projectReferenceState, referenceConflict,projectReferenceOrigins,prefixReferenceOrigins } from "./state";
+import { referenceHasLocal, referenceHasReadonly, referenceExclusive, referenceSummaryOrigins,
+    applyReferenceStore, instantiateReferenceSummary, instantiateReferenceSummaryAt, instantiateReferenceWriteTarget, instantiateReferenceWriteTargetAt } from "./transfer";
+
+export struct ReferenceFailure { node: int; message: string; owner: ReferenceOrigin | null; }
+export struct ReferenceAnalysis { returns: ReferenceOrigin[]; writes: ReferenceWrite[]; failures: ReferenceFailure[]; live: ReferenceSlotSet[]; escapes: ReferenceOrigin[] = []; }
+// The returns and writes an open call takes from its callee's current summary,
+// in the form the call node itself would carry.
+export struct ReferenceCallSummary { returns: ReferenceOrigin[]; writes: ReferenceWrite[]; escapes: ReferenceOrigin[] = []; }
+struct Problem { message: string; owner: ReferenceOrigin | null; }
+struct ResolvedEffect { targets: ReferenceOrigins; values: ReferenceOrigins; }
+// One context serves a whole analysis: each node visit installs its input
+// state and loans, while returns and effects accumulate in place. Every state
+// of the analysis refers to the origin sets kept here.
+struct Context {
+    graph: &ReferenceGraph; state: ReferenceState; sets: ReferenceSets; loans: ReferenceOrigins;
+    reserved: &ReferenceSlotSet; returns: ReferenceOrigins; effects: ReferenceEffects; escapes: ReferenceOrigins; work: int;
+}
+fn issue(message: &string, owner: ReferenceOrigin | null): Problem => new Problem { message: message, owner: owner };
+fn derived(values: &ReferenceOrigins, destination: int, mutable: bool, append: bool): Result<ReferenceOrigins, string> {
+    let output = ReferenceOrigins.make(); const items = values.view(); let index = 0;
+    while index < items.length {
+        let item = clone(items[index]); item.mutable = mutable;
+        if append { referenceChainPush(item, destination)?;item.carrier=[];item.carrierKnown=true;item.inputCarrier=false; }
+        output.insert(item)?; index += 1;
+    }
+    return Ok(output);
+}
+fn derivedExclusive(values: &ReferenceOrigins, destination: int): Result<ReferenceOrigins, string> {
+    let output = ReferenceOrigins.make(); const items = values.view(); let index = 0;
+    while index < items.length { let item = clone(items[index]); if item.mutable { referenceChainPush(item, destination)?; } output.insert(item)?; index += 1; }
+    return Ok(output);
+}
+fn through(place: &ReferencePlace): bool { match &place.base { ReferenceBase.Dereference(_) => { return true; }, _ => { return false; } } }
+fn readThrough(context: &mut Context, slot: int, access: bool): Result<Problem | null, string> {
+    if !access { return Ok(null); }
+    const values = context.state.get(context.sets, slot); const bad = referenceConflict(values, context.loans, false, false, context.work)?;
+    match bad { owner: ReferenceOrigin => { return Ok(issue("cannot read through a reference while a conflicting exclusive reference remains in use", owner)); }, null => { return Ok(null); } }
+}
+fn carried(context: &mut Context, slot: int): Result<ReferenceOrigins, string> {
+    let output = ReferenceOrigins.make(); const values = context.state.get(context.sets, slot).values(); let index = 0;
+    let symbolic = false;
+    while index < values.length {
+        match &values[index].root {
+            ReferenceRoot.Local(owner) => {
+                const found = context.state.get(context.sets, owner);
+                const selected = projectReferenceOrigins(found, referenceCarrierStoragePath(values[index].path), context.work)?;
+                output.extend(selected, context.work)?;
+            },
+            ReferenceRoot.Input(parameter) => {
+                symbolic = true;
+                output.add(new ReferenceOrigin {
+                    root: ReferenceRoot.Reachable(parameter), path: [], mutable: false, chain: [],
+                    selection: referenceCarrierStoragePath(values[index].path), inputCarrier: true
+                })?;
+            },
+            ReferenceRoot.Reachable(parameter) => {
+                symbolic = true;
+                // Reading the contents of an exclusive pointee does not
+                // create a second loan of the pointee itself. Keep the
+                // selected input and the ancestry of the checked access.
+                let chain: int[] = [];
+                if values[index].mutable { chain = clone(values[index].chain); }
+                output.add(new ReferenceOrigin {
+                    root: ReferenceRoot.Reachable(parameter), path: [], mutable: false, chain: chain,
+                    selection: clone(values[index].selection), contentsDepth: values[index].contentsDepth + 1
+                })?;
+            },
+        }
+        index += 1;
+    }
+    if symbolic { output.extend(context.state.indirectContents(context.sets), context.work)?; }
+    return Ok(output);
+}
+fn reserveValidation(graph: &ReferenceGraph): Result<ReferenceSlotSet, string> {
+    const nodes = graph.nodeView(); const count = graph.slotCount(); let reserved = ReferenceSlotSet.make(); let initial = ReferenceSlotSet.make();
+    const inputs = graph.initialView(); let index = 0;
+    while index < inputs.length { initial.add(inputs[index].slot, count)?; index += 1; }
+    index = 0;
+    while index < nodes.length {
+        match &nodes[index].operation {
+            ReferenceOperation.Reserve(value) => {
+                if reserved.has(value.destination) || initial.has(value.destination) { return Err( "invalid exclusive reservation slot reuse"); }
+                reserved.add(value.destination, count)?;
+            }, _ => {},
+        } index += 1;
+    }
+    index = 0;
+    while index < nodes.length {
+        let destination: int | null = null;
+        match &nodes[index].operation {
+            ReferenceOperation.Empty(value) => { destination = value; }, ReferenceOperation.Copy(value) => { destination = value.destination; },
+            ReferenceOperation.ActivateCapture(value) => { destination = value.destination; },
+            ReferenceOperation.Combine(value) => { destination = value.destination; }, ReferenceOperation.Project(value) => { destination=value.destination; }, ReferenceOperation.Borrow(value) => { destination = value.destination; },
+            ReferenceOperation.ReadThrough(value) => { destination = value.destination; }, ReferenceOperation.Call(value) => { destination = value.destination; },
+            ReferenceOperation.Closure(value) => { destination = value.destination; },
+            ReferenceOperation.EndStorage(value) => { destination = value; }, ReferenceOperation.Store(value) => {
+                match &value.target.base { ReferenceBase.Storage(root) => { match &root { ReferenceRoot.Local(slot) => { destination = slot; }, _ => {} } }, _ => {} }
+            },
+            ReferenceOperation.Activate(value) => { if !reserved.has(value) { return Err( "activation has no exclusive reservation"); } },
+            _ => {},
+        }
+        match destination { value: int => { if reserved.has(value) { return Err( "invalid exclusive reservation slot reuse"); } }, null => {} }
+        index += 1;
+    }
+    return Ok(reserved);
+}
+fn escapeOrigins(context: &mut Context, origins: &ReferenceOrigins): Result<Problem | null, string> {
+    const values = origins.view(); let index = 0;
+    while index < values.length {
+        let value = clone(values[index]);
+        match &value.root {
+            ReferenceRoot.Local(_) => { return Ok(issue("borrowed storage cannot escape into a retaining operation", clone(value))); },
+            ReferenceRoot.Input(_) => { return Ok(issue("a borrowed parameter cannot escape into a retaining operation", clone(value))); },
+            ReferenceRoot.Reachable(_) => { let retained = clone(value); retained.chain = []; context.escapes.insert(retained)?; },
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+fn transferEscapes(context: &mut Context, arguments: &ReferenceArgument[], escapes: &ReferenceOrigin[]): Result<Problem | null, string> {
+    const summary = ReferenceOrigins.from(escapes)?;
+    const origins = instantiateReferenceSummary(summary, arguments, context.state, context.sets, context.work)?;
+    return escapeOrigins(context, origins);
+}
+fn transferCall(context: &mut Context, live: &ReferenceSlotSet, destination: int, arguments: &ReferenceArgument[], returns: &ReferenceOrigin[],
+    writes: &ReferenceWrite[], escapes: &ReferenceOrigin[], environment: int, explicitParameters: int): Result<Problem | null, string> {
+    let problem: Problem | null = null; let index = 0;
+    while index < arguments.length {
+        const argument = &arguments[index];
+        if argument.exclusive && referenceHasReadonly(context.state.view(context.sets, argument.value)) {
+            problem = issue("cannot transfer exclusive permission obtained through a read-only borrow", null);
+        }
+        if argument.invalidates {
+            match &argument.place {
+                original: ReferencePlace => {
+                    // A loan replaces the place by a dereference of its slot.
+                    let origins = ReferenceOrigins.make(); let indirect = true;
+                    match argument.loan {
+                        slot: int => { const place = new ReferencePlace { base: ReferenceBase.Dereference(slot), path: [] }; origins = resolveReferencePlace(place, context.state, context.sets, context.work)?; },
+                        null => { origins = resolveReferencePlace(original, context.state, context.sets, context.work)?; indirect = through(original); },
+                    }
+                    if indirect && referenceHasReadonly(origins) { problem = issue("cannot mutate storage through a read-only reference", null); }
+                    else { match referenceConflict(origins, context.loans, true, false, context.work)? {
+                        owner: ReferenceOrigin => { problem = issue("call may change or move an owner while a reference remains in use", owner); }, null => {},
+                    } }
+                }, null => {},
+            }
+        }
+        index += 1;
+    }
+    match transferEscapes(context, arguments, escapes)? { value: Problem => { problem = value; }, null => {} }
+    const summary = ReferenceOrigins.from(returns)?; let returned = instantiateReferenceSummaryAt(summary, arguments, context.state, context.sets, context.work, environment, explicitParameters)?;
+    const result = derivedExclusive(returned, destination)?; context.state.store(context.sets, destination, result)?;
+    // Every write target and value is instantiated against the same state.
+    let effects: ResolvedEffect[] = []; index = 0; let checkedIndirect = false;
+    while index < writes.length {
+        const target = &writes[index].target; const values = ReferenceOrigins.from(writes[index].values)?;
+        const resolvedTarget = instantiateReferenceWriteTargetAt(target, arguments, context.state, context.sets, context.work, environment, explicitParameters)?;
+        match &target.root {
+            ReferenceRoot.Reachable(_) => {
+                if !checkedIndirect {
+                    context.loans = activeReferenceOrigins(context.state, context.sets, live, context.work)?;
+                    checkedIndirect = true;
+                }
+                match referenceConflict(resolvedTarget, context.loans, true, false, context.work)? {
+                    owner: ReferenceOrigin => { problem = issue("call may change or move an owner while a reference remains in use", owner); },
+                    null => {},
+                }
+            },
+            _ => {},
+        }
+        const resolvedValues = instantiateReferenceSummaryAt(values, arguments, context.state, context.sets, context.work, environment, explicitParameters)?;
+        effects.push(new ResolvedEffect { targets: resolvedTarget, values: resolvedValues }); index += 1;
+    }
+    index = 0; while index < effects.length {
+        applyReferenceStore(context.graph, context.state, context.sets, context.effects, effects[index].targets, effects[index].values, context.work)?; index += 1;
+    }
+    return Ok(problem);
+}
+// Erased signatures carry no region for a newly borrowed parameter cell.
+// These category diagnostics deliberately have no particular alias owner:
+// their meaning must not depend on origin-set insertion or SCC visit order.
+fn erasedCallableContract(context:&mut Context,value:&ReferenceClosure,summary:&ReferenceCallSummary):Result<Problem|null,string>{
+ if value.opaqueMutations.length>4096||value.opaqueMutations.length>value.arguments.length{return Err("erased mutable parameter list exceeds its budget");}
+ if value.opaqueResult{let index=0;while index<summary.returns.length{
+  referenceWork(context.work,1)?;match &summary.returns[index].root{
+   ReferenceRoot.Input(_)=>{return Ok(issue("erased callable cannot return borrowed storage through an opaque result",null));},
+   ReferenceRoot.Local(_)=>{return Ok(issue("erased callable cannot return borrowed storage through an opaque result",null));},_=>{}
+  }index+=1;
+ }}
+ let mutable=Map<int,int>.make();let index=0;
+ while index<value.opaqueMutations.length{referenceWork(context.work,1)?;const parameter=value.opaqueMutations[index];if parameter<0||parameter>=value.arguments.length||mutable.has(parameter){return Err("erased mutable parameter index is invalid or duplicated");}mutable.set(parameter,1);index+=1;}
+ index=0;while index<summary.writes.length{referenceWork(context.work,1)?;let selected=false;
+  match &summary.writes[index].target.root{
+   ReferenceRoot.Input(parameter)=>{selected=mutable.has(parameter);},
+   ReferenceRoot.Reachable(_)=>{return Ok(issue("erased callable cannot publish a reference through indirect input storage",null));},
+   _=>{}
+  }
+  if selected{let origin=0;while origin<summary.writes[index].values.length{referenceWork(context.work,1)?;match &summary.writes[index].values[origin].root{
+   ReferenceRoot.Input(_)=>{return Ok(issue("erased callable cannot store borrowed storage into opaque mutable input",null));},
+   ReferenceRoot.Local(_)=>{return Ok(issue("erased callable cannot store borrowed storage into opaque mutable input",null));},_=>{}
+  }origin+=1;}}
+  index+=1;
+ }
+ return Ok(null);
+}
+fn transfer(context: &mut Context, live: &ReferenceSlotSet, operation: &ReferenceOperation, callee: int,
+    summaries: &ReferenceCallSummary[]): Result<Problem | null, string> {
+    let problem: Problem | null = null;
+    match &operation {
+        ReferenceOperation.Empty(destination) => { context.state.clear(destination); },
+        ReferenceOperation.Copy(value) => {
+            const input = context.state.get(context.sets, value.source); const exclusive = referenceExclusive(input)?;
+            match referenceConflict(exclusive, context.loans, true, false, context.work)? {
+                owner: ReferenceOrigin => { problem = issue("cannot reborrow an exclusive reference while another reference remains in use", owner); }, null => {},
+            }
+            let result = derivedExclusive(input, value.destination)?;
+            if value.deferred {
+                const items=result.view();let item=0;let marked=ReferenceOrigins.make();
+                while item<items.length{let origin=clone(items[item]);origin.deferred=true;marked.insert(origin)?;item+=1;}
+                result=marked;
+            }
+            context.state.store(context.sets, value.destination, result)?;
+        },
+        ReferenceOperation.ActivateCapture(value) => {
+            const source=context.state.get(context.sets,value.source);const items=source.view();
+            let active=ReferenceOrigins.make();let index=0;
+            while index<items.length{let origin=clone(items[index]);origin.deferred=false;active.insert(origin)?;index+=1;}
+            const exclusive=referenceExclusive(active)?;
+            match referenceConflict(exclusive, context.loans, true, false, context.work)? {
+                owner:ReferenceOrigin=>{problem=issue("cannot reborrow an exclusive reference while another reference remains in use",owner);},null=>{},
+            }
+            const result=derivedExclusive(active,value.destination)?;context.state.store(context.sets,value.destination,result)?;
+        },
+        ReferenceOperation.Combine(value) => {
+            if value.paths.length!=0&&value.paths.length!=value.sources.length{return Err("reference aggregate carrier path count changed");}
+            let result = ReferenceOrigins.make(); let index = 0;
+            while index < value.sources.length {
+                const source = context.state.view(context.sets, value.sources[index]);
+                if value.paths.length==0{
+                    const placed=prefixReferenceOrigins(source,[ReferencePart.Unknown],context.work)?;
+                    result.extend(placed,context.work)?;
+                }
+                else{const placed=prefixReferenceOrigins(source,value.paths[index],context.work)?;result.extend(placed,context.work)?;}
+                index += 1;
+            }
+            context.state.store(context.sets, value.destination, result)?;
+        },
+        ReferenceOperation.Project(value)=>{
+            const input=context.state.view(context.sets,value.source);
+            const projected=projectReferenceOrigins(input,value.path,context.work)?;
+            const exclusive=referenceExclusive(projected)?;
+            match referenceConflict(exclusive,context.loans,true,false,context.work)?{
+                owner:ReferenceOrigin=>{problem=issue("cannot reborrow an exclusive reference while another reference remains in use",owner);},null=>{}
+            }
+            const result=derivedExclusive(projected,value.destination)?;context.state.store(context.sets,value.destination,result)?;
+        },
+        ReferenceOperation.Borrow(value) => {
+            const origins = resolveReferencePlace(value.source, context.state, context.sets, context.work)?;
+            if value.mutable && through(value.source) && referenceHasReadonly(origins) { problem = issue("cannot create an exclusive reference through a read-only reference", null); }
+            else { match referenceConflict(origins, context.loans, value.mutable, false, context.work)? {
+                owner: ReferenceOrigin => { problem = issue("cannot borrow storage while a conflicting reference remains in use", owner); }, null => {},
+            } }
+            const result = derived(origins, value.destination, value.mutable, true)?; context.state.store(context.sets, value.destination, result)?;
+        },
+        ReferenceOperation.Reserve(value) => {
+            const origins = resolveReferencePlace(value.source, context.state, context.sets, context.work)?;
+            if through(value.source) && referenceHasReadonly(origins) { problem = issue("cannot create an exclusive reference through a read-only reference", null); }
+            else { match referenceConflict(origins, context.loans, false, false, context.work)? {
+                owner: ReferenceOrigin => { problem = issue("cannot reserve storage while an exclusive reference remains in use", owner); }, null => {},
+            } }
+            const result = derived(origins, value.destination, false, true)?; context.state.store(context.sets, value.destination, result)?;
+        },
+        ReferenceOperation.Activate(slot) => {
+            if !context.state.has(slot) { problem = issue("cannot activate an unavailable exclusive reservation", null); }
+            const origins = context.state.get(context.sets, slot);
+            match referenceConflict(origins, context.loans, true, false, context.work)? {
+                owner: ReferenceOrigin => { problem = issue("cannot activate an exclusive reference while another reference remains in use", owner); }, null => {},
+            }
+            const result = derived(origins, slot, true, false)?; context.state.store(context.sets, slot, result)?;
+        },
+        ReferenceOperation.Suspend => {
+            const slots = context.reserved.view(); let index = 0;
+            while index < slots.length {
+                const slot = slots[index]; referenceWork(context.work, 1)?;
+                if live.has(slot) && context.state.has(slot) {
+                    const origins = context.state.get(context.sets, slot);
+                    match referenceConflict(origins, context.loans, true, false, context.work)? {
+                        owner: ReferenceOrigin => { problem = issue("cannot suspend while an exclusive call reservation has a live alias", owner); }, null => {},
+                    }
+                    const result = derived(origins, slot, true, false)?; context.state.store(context.sets, slot, result)?;
+                }
+                index += 1;
+            }
+        },
+        ReferenceOperation.Read(source) => {
+            const origins = resolveReferencePlace(source, context.state, context.sets, context.work)?;
+            match referenceConflict(origins, context.loans, false, false, context.work)? {
+                owner: ReferenceOrigin => { problem = issue("cannot read an owner while an exclusive reference remains in use", owner); }, null => {},
+            }
+        },
+        ReferenceOperation.ReadThrough(value) => {
+            problem = readThrough(context, value.reference, value.access)?; let result = ReferenceOrigins.make();
+            if value.carriesReferences { result = carried(context, value.reference)?; } context.state.store(context.sets, value.destination, result)?;
+        },
+        ReferenceOperation.Invalidate(target) => {
+            const origins = resolveReferencePlace(target, context.state, context.sets, context.work)?;
+            if through(target) && referenceHasReadonly(origins) { problem = issue("cannot mutate storage through a read-only reference", null); }
+            else { match referenceConflict(origins, context.loans, true, false, context.work)? {
+                owner: ReferenceOrigin => { problem = issue("cannot change or move an owner while a reference remains in use", owner); }, null => {},
+            } }
+        },
+        ReferenceOperation.Store(value) => {
+            const stored = context.state.get(context.sets, value.value); if value.exclusive && referenceHasReadonly(stored) {
+                problem = issue("cannot store exclusive permission obtained through a read-only borrow", null);
+            }
+            const targets = resolveReferencePlace(value.target, context.state, context.sets, context.work)?;
+            applyReferenceStore(context.graph, context.state, context.sets, context.effects, targets, stored, context.work)?;
+        },
+        ReferenceOperation.EndStorage(slot) => {
+            let targets = ReferenceOrigins.make(); targets.add(new ReferenceOrigin { root: ReferenceRoot.Local(slot), path: [], mutable: false, chain: [] })?;
+            match referenceConflict(targets, context.loans, true, true, context.work)? {
+                owner: ReferenceOrigin => { problem = issue("a reference would outlive its local owner", owner); }, null => {},
+            } context.state.clear(slot);
+        },
+        ReferenceOperation.Call(value) => {
+            if callee >= 0 { problem = transferCall(context, live, value.destination, value.arguments, summaries[callee].returns, summaries[callee].writes, summaries[callee].escapes, value.environment, value.explicitParameters)?; }
+            else { problem = transferCall(context, live, value.destination, value.arguments, value.returns, value.writes, value.escapes, value.environment, value.explicitParameters)?; }
+        },
+        ReferenceOperation.Closure(value) => {
+            if callee < 0 { return Err("closure retention has no checked ownership summary"); }
+            let origins = ReferenceOrigins.make(); let index = 0;
+            const explicit = value.explicitParameters;
+            if explicit < 0 || explicit > value.arguments.length { return Err("closure explicit parameter count is invalid"); }
+            while index < value.arguments.length {
+                const captured=prefixReferenceOrigins(context.state.view(context.sets,value.arguments[index].value),[ReferencePart.Unknown],context.work)?;
+                const items=captured.view(); let item=0;
+                while item<items.length {
+                    let origin=clone(items[item]);
+                    if index>=explicit { origin.closureEnvironment=true; origin.captureIndex=index-explicit; }
+                    origins.insert(origin)?; item+=1;
+                }
+                index += 1;
+            }
+            context.state.store(context.sets, value.destination, origins)?;
+            // Validate the erased effect before instantiating formal-input
+            // placeholders. Those slots deliberately have no stored owner at
+            // closure creation; they are not an invocation of the body.
+            match erasedCallableContract(context,value,summaries[callee])?{found:Problem=>{return Ok(found);},null=>{}}
+            match transferEscapes(context,value.arguments,summaries[callee].escapes)?{found:Problem=>{problem=found;},null=>{}}
+            // A future invocation can publish a capture through borrowed
+            // argument storage. Creation has empty formal-input placeholders,
+            // so only actual capture origins instantiate these write sources.
+            // Require those to be owned without performing the future writes.
+            let write = 0;
+            while write < summaries[callee].writes.length {
+                match transferEscapes(context, value.arguments, summaries[callee].writes[write].values)? {
+                    found: Problem => { problem = found; }, null => {},
+                }
+                write += 1;
+            }
+        },
+        ReferenceOperation.Escape(slot) => { const origins = context.state.get(context.sets, slot); problem = escapeOrigins(context, origins)?; },
+        ReferenceOperation.Return(slot) => {
+            const origins = context.state.get(context.sets, slot);
+            if context.graph.exclusiveResult() && referenceHasReadonly(origins) { problem = issue("cannot return exclusive permission obtained through a read-only borrow", null); }
+            const items = origins.view(); let index = 0;
+            while index < items.length {
+                let item = clone(items[index]);
+                match &items[index].root {
+                    ReferenceRoot.Local(_) => { problem = issue("cannot return a reference to an owner local to this function", item); },
+                    _ => { item.chain = []; context.returns.insert(item)?; },
+                }
+                index += 1;
+            }
+        },
+        ReferenceOperation.Nop => {},
+    }
+    return Ok(problem);
+}
+// A plan holds what depends only on the graph's slots, operations and CFG
+// edges. Call summaries change between rounds, so each analysis receives them
+// separately, together with the graph the plan was prepared from.
+export struct ReferenceAnalysisPlan { private reserved: ReferenceSlotSet; private ordinary: ReferenceLiveness; private projected: ReferenceLiveness; }
+export fn prepareReferenceAnalysis(graph: &ReferenceGraph): Result<ReferenceAnalysisPlan, string> {
+    const reserved = reserveValidation(graph)?; const ordinary = referenceGraphLiveness(graph, false)?; const projected = referenceGraphLiveness(graph, true)?;
+    let work = 0; referenceWork(work, ordinary.work)?; referenceWork(work, projected.work)?;
+    return Ok(new ReferenceAnalysisPlan { reserved: reserved, ordinary: ordinary, projected: projected });
+}
+// Bound retained liveness across a whole project. An oversized plan still
+// works; it is recomputed on demand rather than held in the project cache.
+export fn ReferenceAnalysisPlan.cacheWeight(self: &Self): int {
+    const limit = 2621440; const count = self.ordinary.live.length;
+    if count > limit / 8 || self.projected.live.length != count { return limit + 1; }
+    let weight = count * 8; let index = 0;
+    while index < count {
+        const first = self.ordinary.live[index].size(); const second = self.projected.live[index].size();
+        if first > limit - weight { return limit + 1; } weight += first;
+        if second > limit - weight { return limit + 1; } weight += second; index += 1;
+    }
+    return weight + 1;
+}
+// Project inference uses only summaries and diagnostics, so it does not need
+// to copy every liveness set out of the retained plan on every iteration.
+// targets[node] selects the summary of an open call node, or is -1 when the
+// node keeps its own returns and writes.
+export fn ReferenceAnalysisPlan.summarize(self: &Self, graph: &ReferenceGraph, targets: &int[], summaries: &ReferenceCallSummary[]): Result<ReferenceAnalysis, string> =>
+    analyzePrepared(graph, self.reserved, self.ordinary, self.projected, false, targets, summaries);
+export fn analyzeReferenceGraph(graph: &ReferenceGraph): Result<ReferenceAnalysis, string> {
+    const plan = prepareReferenceAnalysis(graph)?; const targets: int[] = []; const summaries: ReferenceCallSummary[] = [];
+    return analyzePrepared(graph, plan.reserved, plan.ordinary, plan.projected, true, targets, summaries);
+}
+// Active loans are only needed by operations that test conflicts. Computing
+// their transitive closure for every no-op and value transfer is unnecessary.
+fn needsActiveLoans(operation: &ReferenceOperation, state: &ReferenceState, sets: &ReferenceSets, work: &mut int): Result<bool, string> {
+    match &operation {
+        ReferenceOperation.Empty(_) => { return Ok(false); }, ReferenceOperation.Combine(_) => { return Ok(false); },
+        ReferenceOperation.Store(_) => { return Ok(false); }, ReferenceOperation.Return(_) => { return Ok(false); },
+        ReferenceOperation.Closure(_) => { return Ok(false); }, ReferenceOperation.Escape(_) => { return Ok(false); },
+        ReferenceOperation.Nop => { return Ok(false); },
+        ReferenceOperation.Copy(value) => {
+            const origins = state.view(sets, value.source).view(); referenceWork(work, origins.length)?; let index = 0;
+            while index < origins.length { if origins[index].mutable { return Ok(true); } index += 1; }
+            return Ok(false);
+        },
+        ReferenceOperation.Project(value)=>{
+            const origins=state.view(sets,value.source).view();referenceWork(work,origins.length)?;let index=0;
+            while index<origins.length{if origins[index].mutable{return Ok(true);}index+=1;}
+            return Ok(false);
+        },
+        ReferenceOperation.ReadThrough(value) => { return Ok(value.access); },
+        ReferenceOperation.Call(value) => {
+            let index = 0; while index < value.arguments.length {
+                const argument = &value.arguments[index];
+                if argument.invalidates && argument.place != null { return Ok(true); }
+                index += 1;
+            }
+            return Ok(false);
+        },
+        _ => { return Ok(true); },
+    }
+}
+fn analyzePrepared(graph: &ReferenceGraph, reserved: &ReferenceSlotSet, ordinary: &ReferenceLiveness,
+    projected: &ReferenceLiveness, retainLive: bool, targets: &int[], summaries: &ReferenceCallSummary[]): Result<ReferenceAnalysis, string> {
+    let work = 0; referenceWork(work, ordinary.work)?; referenceWork(work, projected.work)?;
+    const nodes = graph.nodeView(); const count = nodes.length;
+    let failures: ReferenceFailure[] = []; let errors = Map<string, int>.make(); let live: ReferenceSlotSet[] = [];
+    if retainLive { live = clone(ordinary.live); }
+    if count == 0 { return Ok(new ReferenceAnalysis { returns: [], writes: [], failures: failures, live: live }); }
+    let inputs: (ReferenceState | null)[] = []; let queue: int[] = []; let queued: int[] = []; let index = 0;
+    while index < count { inputs.push(null); queue.push(0); queued.push(0); index += 1; }
+    let sets = ReferenceSets.make(); let first = ReferenceState.make(); const initial = graph.initialView(); index = 0;
+    while index < initial.length { const origins = ReferenceOrigins.from(initial[index].origins)?; first.store(sets, initial[index].slot, origins)?; index += 1; }
+    inputs[0] = first; queue[0] = 0; queued[0] = 1; let head = 0; let tail = 1 % count; let pending = 1;
+    let context = new Context { graph: graph, state: ReferenceState.make(), sets: sets, loans: ReferenceOrigins.make(), reserved: reserved,
+        returns: ReferenceOrigins.make(), effects: ReferenceEffects.make(), escapes: ReferenceOrigins.make(), work: work };
+    while pending > 0 {
+        referenceWork(context.work, 1)?; const current = queue[head]; head = (head + 1) % count; pending -= 1; queued[current] = 0;
+        match clone(inputs[current]) {
+            null => { return Err( "reference analysis queued an unreachable node"); },
+            input: ReferenceState => { context.state = input; },
+        }
+        const node = &nodes[current];
+        if needsActiveLoans(node.operation, context.state, context.sets, context.work)? {
+            context.loans = activeReferenceOrigins(context.state, context.sets, ordinary.live[current], context.work)?;
+        }
+        else { context.loans = ReferenceOrigins.make(); }
+        let callee = -1; if current < targets.length { callee = targets[current]; }
+        match transfer(context, ordinary.live[current], node.operation, callee, summaries)? {
+            failure: Problem => {
+                const key = toString(current) + ":" + failure.message;
+                if !errors.has(key) { errors.set(key, 1); failures.push(new ReferenceFailure { node: current, message: clone(failure.message), owner: clone(failure.owner) }); }
+            }, null => {},
+        }
+        const successors = &node.next; index = 0;
+        while index < successors.length {
+            const target = successors[index]; if target < 0 || target >= count { return Err( "invalid reference control-flow edge"); }
+            const output = projectReferenceState(context.state, context.sets, projected.live[target], graph.slotCount(), context.work)?; let changed = false;
+            // Join in place: an unchanged union leaves the target input untouched.
+            if inputs[target] == null { inputs[target] = output; changed = true; }
+            else { match &mut inputs[target] { previous: ReferenceState => { changed = previous.union(context.sets, output, context.work)?; }, null => {} } }
+            if changed && queued[target] == 0 { queue[tail] = target; tail = (tail + 1) % count; pending += 1; queued[target] = 1; }
+            index += 1;
+        }
+    }
+    return Ok(new ReferenceAnalysis { returns: context.returns.values(), writes: context.effects.values(), failures: failures, live: live, escapes: context.escapes.values() });
+}

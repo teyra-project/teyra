@@ -126,7 +126,7 @@ shasum -a 256 "$compiler" "$clang" "$android_jar" "$d8" "$javac" "$so" \
   "$tmp/callback-dex/dex/classes.dex" "$tmp/sec01-mailbox.apk" > "$tmp/artifact-sha256.txt"
 shasum -a 256 "$task_root/native/android/native_activity_host.te" \
   "$task_root/native/sdk/android_jni.te" "$task_root/native/sdk/manifest.json" \
-  "$task_root/compiler/native_sdk_sources.te" "$task_root/compiler/native_sdk_availability_data.te" \
+  "$task_root/compiler/native/sdk_sources.te" "$task_root/compiler/native/sdk_availability_data.te" \
   "$task_root/tools/gates/mob01_recreate_api33.sh" >> "$tmp/artifact-sha256.txt"
 
 fi

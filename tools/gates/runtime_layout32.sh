@@ -15,7 +15,7 @@ for triple in $triples; do
     object="$out/$triple.o"
     if ! "$clang" --target="$triple" -std=c11 -ffreestanding -fno-builtin -c \
         "$root/runtime/native/runtime_layout_probe.c" -o "$object" 2> "$out/$triple.err"; then
-        # The checked layout remains declared in compiler/target_abi.te; only
+        # The checked layout remains declared in compiler/target/abi.te; only
         # the local backend is missing. Never report a compiled object.
         if grep -q "No available targets" "$out/$triple.err"; then
             printf '%s\tSKIP: this clang has no backend for the target\n' "$triple" >> "$out/layout-gate.txt"

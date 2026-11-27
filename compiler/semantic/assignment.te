@@ -1,0 +1,324 @@
+// Assignment evaluates the value before locating the destination. Compound
+// forms first read a repeatable place, then perform the same checked write.
+import { fromUtf8, slice, startsWith } from "std/text";
+import { Map } from "std/maps";
+import { Source, Span } from "../source";
+import { ModuleGraph } from "../modules";
+import { ModuleTree, ExprKind, Assignment } from "../ast";
+import { MacroScopeCatalog } from "../macro/scope";
+import { diagnosticTypeName } from "./diagnostic_types";
+import { TypeStore, SemanticType } from "./types";
+import { SemanticWorld, SemanticWorldExtension } from "./world";
+import { FunctionBodyState } from "./body_state";
+import { ExpressionResolver, checkExpression } from "./expressions";
+import { expressionShapeHint } from "./shape_hint";
+import { CheckedPlace, CheckedCall, CheckedIndexAccess, CheckedAssignment, CheckedGlobalWriteback, PlaceStep, PlaceStepKind } from "./expression_facts";
+import { GeneratedNameRole } from "../syntax/materialize";
+import { checkBuiltinBinary } from "./builtin_operators";
+import { acceptsType, isResource, ownedNullMismatch, ownedBorrowMismatch } from "./relations";
+import { optionalIntEquals } from "../optional_values";
+import { ConcreteField, structuralConformance } from "./conformance";
+import { saveCheckedCondition } from "./condition_walker";
+import { checkDefaultValueTransfer } from "./value_transfer";
+import { OwnedWriteProblem, ownedWriteProblem, typeHasOwnedStorage } from "../ownership/analysis";
+import { Diagnostic, diagnostic } from "../diagnostics";
+import { clone } from "std/memory";
+
+fn fail(message: &string, span: &Span): Diagnostic => diagnostic(message, span);
+fn typeLabel(store: &TypeStore, root: int, span: &Span): Result<string, Diagnostic> {
+    match diagnosticTypeName(store, root) { Ok(value) => { return Ok(value); }, Err(message) => { return Err( fail(message, span)); } }
+}
+
+fn spelling(source: &Source, span: &Span): Result<string, Diagnostic> {
+    if span.start < 0 || span.end < span.start || span.end > source.length() || span.end - span.start > 64 { return Err( fail("invalid assignment operator", span)); }
+    let bytes: u8[] = []; let index = span.start; while index < span.end { bytes.push(u8(source.byteAt(index))); index += 1; }
+    match fromUtf8(bytes) { Ok(value) => { return Ok(value); }, Err(_) => { return Err( fail("assignment operator is not UTF-8", span)); } }
+}
+fn local(state: &FunctionBodyState, source: &Source, tree: &ModuleTree, expression: int, scope: int): Result<int | null, Diagnostic> {
+    if expression < 0 || expression >= tree.expressions.length { return Err( fail("invalid assignment target", new Span { start: 0, end: 0, line: 1, column: 1 })); }
+    const node = clone(tree.expressions[expression]);
+    match &node.kind { ExprKind.Name(name) => {
+        match state.syntax.expression(source, tree, expression, GeneratedNameRole.Name(), 0, name, scope) {
+            Err(message) => { return Err( fail(message, node.span)); },
+            Ok(value) => { match state.names.lookup(value.name, scope) { Ok(found) => { return Ok(found); }, Err(message) => { return Err( fail(message, node.span)); } } },
+        }
+    }, _ => { return Ok(null); } }
+}
+fn stored(state: &FunctionBodyState, binding: int, span: &Span): Result<int, Diagnostic> {
+    match state.environment.binding(binding) { Ok(value) => { return Ok(value.storage); }, Err(message) => { return Err( fail(message, span)); } }
+}
+fn localTarget(state: &mut FunctionBodyState, store: &TypeStore, source: &Source, tree: &ModuleTree,
+    expression: int, scope: int): Result<int | null, Diagnostic> {
+    match local(state, source, tree, expression, scope)? {
+        null => { return Ok(null); },
+        binding: int => {
+            const node = clone(tree.expressions[expression]); let storage = -1; let mutable = false; let name = "";
+            match state.environment.binding(binding) { Ok(value) => { storage = value.storage; mutable = value.mutable; name = value.name.text; }, Err(message) => { return Err( fail(message, node.span)); } }
+            if !mutable { return Err( fail("cannot assign to read-only storage; cannot mutate '" + name + "': it is const or borrowed for reading", node.span)); }
+            state.bindings.set(node.id, binding); state.types.set(node.id, storage);
+            match state.checked.recordType(store, node.id, storage, storage) { Ok(_) => {}, Err(message) => { return Err( fail(message, node.span)); } }
+            match state.checked.recordPlace(store, new CheckedPlace { expression: node.id, binding: binding, typeId: storage, mutable: true, steps: [] }) {
+                Ok(_) => {}, Err(message) => { return Err( fail(message, node.span)); },
+            }
+            return Ok(storage);
+        },
+    }
+}
+fn repeatable(tree: &ModuleTree, expression: int): bool {
+    let current = expression; let depth = 0;
+    while depth <= 128 && current >= 0 && current < tree.expressions.length {
+        match &tree.expressions[current].kind {
+            ExprKind.Name(_) => { return true; }, ExprKind.Member(value) => { current = value.value; },
+            ExprKind.Index(value) => {
+                if value.index < 0 || value.index >= tree.expressions.length { return false; }
+                match &tree.expressions[value.index].kind { ExprKind.Integer(_) => {}, ExprKind.Name(_) => {}, _ => { return false; } }
+                current = value.value;
+            }, _ => { return false; },
+        }
+        depth += 1;
+    }
+    return false;
+}
+fn require<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>, expected: int, actual: int,
+    module: string | null, span: &Span): Result<bool, Diagnostic> {
+    let good = false; match acceptsType(store, expected, actual) { Ok(value) => { good = value; }, Err(message) => { return Err( fail(message, span)); } }
+    if !good { match structuralConformance(store, world, expected, actual, module) { Ok(value) => { good = value; }, Err(message) => { return Err( fail(message, span)); } } }
+    if !good {
+        match ownedNullMismatch(store, expected, actual) { Ok(value) => { if value {
+            return Err(fail("mem.owned-null: Owned<T> is non-null; use Owned<T> | null for an optional link", span)); } }, Err(message) => { return Err(fail(message, span)); } }
+        match ownedBorrowMismatch(store, expected, actual) { Ok(value) => { if value {
+            return Err(fail("mem.owned-borrow: passing &Owned<T> where &T is expected requires ownedRef or ownedRefMut", span)); } }, Err(message) => { return Err(fail(message, span)); } }
+        const expectedName = typeLabel(store, expected, span)?; const actualName = typeLabel(store, actual, span)?;
+        return Err( fail("assignment value has an incompatible type: expected " + expectedName + ", found " + actualName, span)); } return Ok(true);
+}
+// A projected field on a union has a joined read type, but each runtime
+// alternative still has its own stored field type. Writes must satisfy every
+// possible receiver; changing a singleton discriminant in place would leave
+// the outer native union tag describing the old payload.
+fn requireUnionFieldWrite<External: SemanticWorldExtension>(state: &FunctionBodyState, store: &mut TypeStore,
+    world: &mut SemanticWorld<External>, expression: u64, actual: int, module: string | null, span: &Span): Result<bool, Diagnostic> {
+    match state.checked.field(expression) {
+        Err(_) => { return Ok(true); },
+        Ok(access) => {
+            if access.alternatives.length <= 1 { return Ok(true); }
+            let index = 0;
+            while index < access.alternatives.length {
+                match world.field(store, access.alternatives[index], access.name, module) {
+                    Err(message) => { return Err( fail(message, span)); },
+                    Ok(value) => { match value {
+                        field: ConcreteField => { require(store, world, field.value, actual, module, span)?; },
+                        null => { return Err( fail("field is not stored in every possible union alternative", span)); },
+                    } },
+                }
+                index += 1;
+            }
+        },
+    }
+    return Ok(true);
+}
+fn acquire(state: &mut FunctionBodyState, place: &CheckedPlace, span: &Span): Result<bool, Diagnostic> {
+    if !place.mutable {
+        match state.environment.binding(place.binding) {
+            Ok(binding) => {
+                if !binding.mutable { return Err( fail("cannot assign to read-only storage; cannot mutate '" + binding.name.text + "': it is const or borrowed for reading", span)); }
+                return Err( fail("cannot assign to read-only storage; cannot mutate '" + binding.name.text + "' through this place", span));
+            },
+            Err(_) => { return Err( fail("cannot assign to read-only storage", span)); },
+        }
+    }
+    const mark = state.loans.mark();
+    let field: string | null = null;
+    if place.steps.length > 0 { match clone(place.steps[0].kind) { PlaceStepKind.Field => { field = place.steps[0].field; }, _ => {} } }
+    match state.loans.acquire(place.binding, true, field) {
+        Ok(value) => { if value.conflict { return Err( fail("cannot modify a value while it is borrowed", span)); }
+            if value.requireReferenceValidation { state.referencesRequired = true; } }, Err(message) => { return Err( fail(message, span)); },
+    }
+    match state.loans.restore(mark) { Ok(_) => { return Ok(true); }, Err(message) => { return Err( fail(message, span)); } }
+}
+// Like the left operand of a binary operator, a compound target of a nominal
+// or resource type keeps a shared loan on its root while the right-hand side
+// is evaluated; a scalar target is read as a snapshot.
+fn holdCompoundTarget(state: &mut FunctionBodyState, store: &TypeStore, target: u64, readType: int, span: &Span): Result<bool, Diagnostic> {
+    match state.checked.place(target) {
+        place: CheckedPlace => {
+            let guarded = false;
+            match store.getType(readType) { Ok(found) => { match found { SemanticType.Nominal(_) => { guarded = true; }, _ => {} } }, Err(message) => { return Err( fail(message, span)); } }
+            if !guarded { match isResource(store, readType) { Ok(value) => { guarded = value; }, Err(message) => { return Err( fail(message, span)); } } }
+            if guarded && !optionalIntEquals(state.reservedSnapshot, place.binding) { match state.loans.acquire(place.binding, false, null) {
+                Ok(value) => { if value.conflict { return Err( fail("cannot read a value while it is exclusively borrowed", span)); } }, Err(message) => { return Err( fail(message, span)); },
+            } }
+        },
+        null => {},
+    }
+    return Ok(true);
+}
+// The right-hand side of a compound assignment may move the owner of a field
+// or element target that was already read; writing the result needs it.
+fn requireAvailable(state: &FunctionBodyState, binding: int, span: &Span): Result<bool, Diagnostic> {
+    match state.environment.binding(binding) {
+        Ok(value) => { if value.moved { return Err( fail("'" + value.name.text + "' was moved and is no longer available", span)); } return Ok(true); },
+        Err(message) => { return Err( fail(message, span)); },
+    }
+}
+// An owned field is initialized only by its constructor. Writing it, or
+// replacing a whole field through a mutable reference into owned storage,
+// would either duplicate or leak the inline owner.
+fn rejectOwnedWrite<External: SemanticWorldExtension>(store: &TypeStore, world: &SemanticWorld<External>,
+    state: &FunctionBodyState, place: &CheckedPlace, whole: bool, module: string | null, span: &Span): Result<bool, Diagnostic> {
+    match module {
+        path: string => { if startsWith(path, "@") { return Ok(true); } },
+        null => {},
+    }
+    match ownedWriteProblem(store, world, place, whole) {
+        Ok(value) => {
+            match value {
+                problem: OwnedWriteProblem => {
+                    match problem.field {
+                        name: string => { return Err( fail("mem.owns-assign: cannot assign to owned field '" + name +
+                            "'; owned fields are initialized only by a constructor and cannot be replaced", span)); },
+                        null => { return Err( fail("mem.owns-assign: whole-value assignment through &mut could overwrite an owned value; drop-before-store is not proved in slice 1", span)); },
+                    }
+                },
+                null => {},
+            }
+        },
+        Err(message) => { return Err( fail(message, span)); },
+    }
+    // A mode-2 parameter is mutable storage owned by the caller. Replacing the
+    // whole value through it has the same drop-before-store requirement even
+    // though the checked place has no explicit dereference step.
+    if whole {
+        match state.environment.binding(place.binding) {
+            Ok(binding) => {
+                if binding.borrowed && binding.mutable {
+                    let visiting = Map<string, int>.make();
+                    match typeHasOwnedStorage(store, world, place.typeId, 0, visiting) {
+                        Ok(found) => { if found { return Err( fail("mem.owns-assign: whole-value assignment through &mut could overwrite an owned value; drop-before-store is not proved in slice 1", span)); } },
+                        Err(message) => { return Err( fail(message, span)); },
+                    }
+                }
+            },
+            Err(_) => {},
+        }
+    }
+    return Ok(true);
+}
+export fn checkAssignment<External: SemanticWorldExtension, Host: ExpressionResolver<External>>(host: &mut Host,
+    state: &mut FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph,
+    scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, statement: int, item: &Assignment, scope: int,
+    module: string | null, span: &Span, depth: int): Result<bool, Diagnostic> {
+    if item.target < 0 || item.target >= tree.expressions.length || item.value < 0 || item.value >= tree.expressions.length { return Err( fail("invalid assignment syntax", span)); }
+    const target = clone(tree.expressions[item.target]); const value = clone(tree.expressions[item.value]);
+    if target.id == u64(0) || value.id == u64(0) { return Err( fail("assignment has no expression identity", span)); }
+    const operation = spelling(source, item.operator)?; if operation.length == 0 { return Err( fail("missing assignment operator", span)); }
+    const compound = operation != "="; if compound && !repeatable(tree, item.target) { return Err( fail("compound assignment requires a local place with a literal or variable index", item.operator)); }
+    let targetType: int | null = null; let direct: int | null = local(state, source, tree, item.target, scope)?; let retained: int | null = null;
+    let globalWriteback: CheckedGlobalWriteback | null = null;
+    match direct { binding: int => {
+        match state.environment.binding(binding) { Ok(info) => { targetType = info.storage; if info.typeId != info.storage { retained = info.typeId; } }, Err(message) => { return Err( fail(message, target.span)); } }
+    }, null => {
+        // Establish write intent before an accessor is read. The query has no
+        // runtime effects and reports an active exclusive global loan as a
+        // write conflict, rather than accidentally checking a getter first.
+        targetType = host.globalAssignmentType(state, store, world, source, tree, item.target, scope)?;
+        if targetType == null { targetType = expressionShapeHint(host, state, store, world, graph, scopes, source, tree, item.target, scope, 0)?; }
+        globalWriteback = host.globalFieldWriteback(state,store,world,source,tree,item.target,scope)?;
+        match clone(globalWriteback) { writeback: CheckedGlobalWriteback => { targetType = writeback.fieldType; }, null => {} }
+        if targetType == null { targetType = host.globalAssignmentType(state, store, world, source, tree, item.target, scope)?; }
+    } }
+    if compound && globalWriteback != null { return Err( fail("global field writeback supports only simple assignment", target.span)); }
+    let readType = -1; let mark = state.loans.mark(); let referenceWrite=false;
+    if compound {
+        readType = checkExpression(host, state, store, world, graph, scopes, source, tree, item.target, scope, null, module, depth + 1)?;
+        if host.terminatesExpression(target.id) { return Ok(true); }
+        // Compound operators read/write a reference's pointee. Simple `=`
+        // keeps its existing reference-handle rebinding semantics.
+        match store.getType(readType){Ok(found)=>{match found{SemanticType.Reference(reference)=>{
+            if !reference.mutable{return Err(fail("cannot compound-assign through a read-only reference",target.span));}
+            if state.checked.place(target.id)==null{return Err(fail("a reference needs stored source data; bind the temporary to an owner first",target.span));}
+            match state.checked.readReference(store,target.id,reference.target){Ok(_)=>{},Err(message)=>{return Err(fail(message,target.span));}}
+            match state.checked.retarget(store,target.id,readType,reference.target){Ok(_)=>{},Err(message)=>{return Err(fail(message,target.span));}}
+            readType=reference.target;referenceWrite=true;state.referencesRequired=true;
+        },_=>{}}},Err(message)=>{return Err(fail(message,target.span));}}
+        targetType = readType; mark = state.loans.mark(); holdCompoundTarget(state, store, target.id, readType, target.span)?;
+    }
+    const actual = checkExpression(host, state, store, world, graph, scopes, source, tree, item.value, scope, targetType, module, depth + 1)?;
+    if host.terminatesExpression(value.id) { return Ok(true); }
+    if compound { match state.loans.restore(mark) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } } }
+    let boolean = 0; match store.getType(actual) { Ok(__teyra_result_payload_2) => { match __teyra_result_payload_2 { SemanticType.Boolean => { match saveCheckedCondition(store, world, source, tree, state.syntax, state.names, state.conditions,
+            state.flowFacts, state.bindings, state.environment, item.value, scope) { Ok(found) => { boolean = found; }, Err(message) => { return Err( fail(message, span)); } } }, _ => {} } }, Err(message) => { return Err( fail(message, span)); } }
+    let destination = -1;
+    if compound {
+        destination = readType;
+        if !referenceWrite { match direct { binding: int => { destination = stored(state, binding, target.span)?; }, null => {} } }
+    } else {
+        match localTarget(state, store, source, tree, item.target, scope)? {
+            found: int => { destination = found; },
+            null => { destination = checkExpression(host, state, store, world, graph, scopes, source, tree, item.target, scope, null, module, depth + 1)?; },
+        }
+    }
+    let textIndex = false; let writePlace: CheckedPlace | null = state.checked.place(target.id);
+    if referenceWrite { match clone(writePlace){place:CheckedPlace=>{
+        let through=place;through.typeId=readType;through.mutable=true;
+        through.steps.push(new PlaceStep{kind:PlaceStepKind.Dereference,field:null,expression:null,typeId:readType});writePlace=through;
+    },null=>{return Err(fail("compound reference assignment has no checked source place",target.span));}} }
+    match &target.kind { ExprKind.Index(_) => {
+        match state.checked.index(target.id) {
+            Ok(info) => { if info.text {
+                match store.getType(info.baseType) { Ok(found) => { match found { SemanticType.StringLiteral(_) => { return Err( fail("cannot mutate an exact string literal through indexing", target.span)); }, _ => {} } }, Err(message) => { return Err( fail(message, target.span)); } }
+                textIndex = true; match store.internType(SemanticType.Text()) { Ok(found) => { destination = found; }, Err(message) => { return Err( fail(message, span)); } }
+                writePlace = state.checked.place(info.base);
+                match &value.kind { ExprKind.String(text) => { if text.length != 1 { return Err( fail("string index assignment requires one UTF-16 code unit", value.span)); } }, _ => {} }
+            } }, Err(message) => { return Err( fail(message, target.span)); },
+        }
+    }, _ => {} }
+    const globalSetter=host.globalAssignment(state,store,world,source,tree,item.target,scope,destination)?;
+    match writePlace { place: CheckedPlace => {
+        if compound && direct == null { requireAvailable(state, place.binding, target.span)?; }
+        match &target.kind { ExprKind.Index(_) => {}, _ => {
+            rejectOwnedWrite(store, world, state, place, true, module, target.span)?;
+        } }
+        acquire(state, place, target.span)?;
+    }, null => { if globalSetter==null && globalWriteback==null { return Err( fail("assignment requires a mutable variable, stored field or array element", target.span)); } } }
+    let finalType = actual; let overloaded: CheckedCall | null = null;
+    if compound {
+        const operator = slice(operation, 0, operation.length - 1);
+        match host.operator(state, store, world, operator, item.target, [readType, actual], destination, span)? {
+            call: CheckedCall => {
+                let selected = clone(call); selected.arguments = [target.id, value.id]; overloaded = selected;
+                match store.getType(call.signature) { Ok(__teyra_result_payload_1) => { match __teyra_result_payload_1 { SemanticType.Function(signature) => { finalType = signature.result; }, _ => { return Err( fail("compound operator is not callable", span)); } } }, Err(message) => { return Err( fail(message, span)); } }
+            },
+            null => { finalType = checkBuiltinBinary(store, world, state.coercions, operator, target.id, readType, target.span,
+                value.id, actual, value.span, span)?.typeId; },
+        }
+    }
+    require(store, world, destination, finalType, module, value.span)?;
+    requireUnionFieldWrite(state, store, world, target.id, finalType, module, value.span)?;
+    match clone(globalWriteback) { writeback: CheckedGlobalWriteback => {
+        if writeback.rootExpression<0||writeback.rootExpression>=tree.expressions.length{return Err(fail("global writeback root expression is outside the checked module",target.span));}
+        const rootIdentity=tree.expressions[writeback.rootExpression].id;
+        const rootType=match state.types.get(rootIdentity){value:int=>{value},null=>{return Err(fail("global writeback root has no checked storage type",target.span));}};
+        if rootType != writeback.rootType { return Err( fail("global writeback root differs from its declared storage type", target.span)); }
+    }, null => {} }
+    if !compound {
+        checkDefaultValueTransfer(state, store, tree, item.value, actual, false, value.span)?;
+    }
+    match direct { binding: int => {
+        if referenceWrite {
+            match state.environment.resetRefinement(state.ids,binding){Ok(_)=>{},Err(message)=>{return Err(fail(message,span));}}
+        } else {
+        // A compound assignment writes the result of the checked operator,
+        // not its right-hand operand. As in the bootstrap checker, a written
+        // value of the alternative proven before the assignment sets that tag,
+        // even if evaluating the operands invalidated the earlier refinement.
+        let keep: int | null = null; match retained { previous: int => {
+            if compound { if finalType == previous { keep = previous; } }
+            else { match state.types.get(value.id) { actualType: int => { if actualType == previous { keep = previous; } }, null => {} } }
+        }, null => {} }
+        match state.environment.assign(state.ids, binding, keep, boolean) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } }
+        }
+    }, null => {} }
+    match state.checked.recordAssignment(store, new CheckedAssignment { statement: statement, target: target.id, value: value.id,
+        typeId: destination, resultType: finalType, operation: operation, textIndex: textIndex, operatorCall: overloaded, globalSetter: globalSetter, globalWriteback: globalWriteback }) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } }
+    return Ok(false);
+}

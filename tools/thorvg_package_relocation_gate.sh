@@ -86,8 +86,8 @@ fi
 # This test overlay changes only the ThorVG library identifier to a relative
 # staged path and the two newly collected module imports to task-local paths.
 # Production source and shared catalogs are untouched.
-/bin/cp "$task_root/std/media_svg.te" "$out_root/package/tests/media_svg.te"
-/bin/cp "$task_root/std/media_lottie.te" "$out_root/package/tests/media_lottie.te"
+/bin/cp "$task_root/std/media/svg.te" "$out_root/package/tests/media_svg.te"
+/bin/cp "$task_root/std/media/lottie.te" "$out_root/package/tests/media_lottie.te"
 /bin/cp "$task_root/std/media_svg_test.te" "$out_root/package/tests/svg_test.te"
 /bin/cp "$task_root/std/media_lottie_test.te" "$out_root/package/tests/lottie_test.te"
 /usr/bin/perl -pi -e 's/from "thorvg"/from "\.\.\/lib\/libthorvg-1.1.dylib"/g' "$out_root/package/tests/media_svg.te" "$out_root/package/tests/media_lottie.te"
@@ -125,8 +125,8 @@ receipt="$out_root/receipt.txt"
   echo "gate_source_commit=$(/usr/bin/git -C "$task_root" rev-parse HEAD)"
   echo "build_script_sha256=$(/usr/bin/shasum -a 256 "$task_root/tools/build_thorvg_1_1_2.sh" | /usr/bin/awk '{print $1}')"
   echo "package_gate_script_sha256=$(/usr/bin/shasum -a 256 "$task_root/tools/thorvg_package_relocation_gate.sh" | /usr/bin/awk '{print $1}')"
-  echo "svg_module_sha256=$(/usr/bin/shasum -a 256 "$task_root/std/media_svg.te" | /usr/bin/awk '{print $1}')"
-  echo "lottie_module_sha256=$(/usr/bin/shasum -a 256 "$task_root/std/media_lottie.te" | /usr/bin/awk '{print $1}')"
+  echo "svg_module_sha256=$(/usr/bin/shasum -a 256 "$task_root/std/media/svg.te" | /usr/bin/awk '{print $1}')"
+  echo "lottie_module_sha256=$(/usr/bin/shasum -a 256 "$task_root/std/media/lottie.te" | /usr/bin/awk '{print $1}')"
   echo "lottie_fixture_sha256=$(/usr/bin/shasum -a 256 "$task_root/fixtures/lottie-two-color-layers.json" | /usr/bin/awk '{print $1}')"
 } > "$receipt"
 

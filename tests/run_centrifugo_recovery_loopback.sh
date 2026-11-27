@@ -33,7 +33,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$logs" "$(dirname "$client")"
-shasum -a 256 "$task_dir/std/net_centrifugo.te" "$task_dir/tests/fixtures/centrifugo_recovery_position.te" > "$logs/db-08-recovery-source.sha256"
+shasum -a 256 "$task_dir/std/net/centrifugo.te" "$task_dir/tests/fixtures/centrifugo_recovery_position.te" > "$logs/db-08-recovery-source.sha256"
 shasum -a 256 "$compiler" > "$logs/db-08-recovery-compiler.sha256"
 shasum -a 256 "$centrifugo" > "$logs/db-08-recovery-server.sha256"
 "$compiler" --version > "$logs/db-08-recovery-compiler.txt" 2>&1

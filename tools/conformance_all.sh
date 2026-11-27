@@ -236,7 +236,7 @@ prepare_suite() {
         *) return 1 ;;
     esac
     cp "$root/tools/$script" "$folder/tools/$script" || return 1
-    # Relative module imports such as ../std/protobuf_struct.te resolve inside
+    # Relative module imports such as ../std/protobuf/struct.te resolve inside
     # the private tree. Source roots are linked, never copied or modified.
     for resource in compiler std runtime extensions native tests docs fixtures third_party; do
         if [ -e "$root/$resource" ] && [ ! -e "$folder/$resource" ]; then

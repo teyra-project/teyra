@@ -32,8 +32,8 @@ import sys
 
 root = sys.argv[1]
 skip = {
-    os.path.join("compiler", "standard_sources.te"),
-    os.path.join("compiler", "standard_catalog_data.te"),
+    os.path.join("compiler", "standard", "sources.te"),
+    os.path.join("compiler", "standard", "catalog_data.te"),
 }
 files = []
 for base in ("compiler", "extensions/jsx"):

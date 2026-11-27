@@ -1,4 +1,4 @@
-/* Minimal runtime for compiler/int_emit.te's experimental integer subset. */
+/* Minimal runtime for compiler/int/emit.te's experimental integer subset. */
 #include <stdio.h>
 #include <stdlib.h>
 

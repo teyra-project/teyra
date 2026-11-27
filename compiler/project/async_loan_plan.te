@@ -1,0 +1,278 @@
+// Project plans for sealed asynchronous loans and the exact call sites that
+// can keep borrowed storage alive until physical child retirement.
+import {Map} from "std/maps";
+import {clone} from "std/memory";
+import {startsWith,slice} from "std/text";
+import {Span} from "../source";
+import {ModuleGraph} from "../modules";
+import {ModuleItemKind,ExprKind,ModuleTree} from "../ast";
+import {LexExtension} from "../lexer_extension";
+import {TypeStore,SemanticType,CallableType} from "../semantic/types";
+import {IntegerType} from "../numeric_types";
+import {SemanticWorld,SemanticWorldExtension} from "../semantic/world";
+import {canonicalStandardName} from "../semantic/type_names";
+import {ProjectChecker} from "../semantic/project_checker";
+import {ProjectQueryScheduler} from "./query_scheduler";
+import {FunctionInstance,SpecializationState} from "../semantic/specializations";
+import {CheckedBodyFacts,CheckedCall,CheckedFunctionValue,CheckedPlace,CallDispatch,PlaceStepKind} from "../semantic/expression_facts";
+import {checkedBodyDependencies} from "./reachability";
+import {AsyncLoanHelperRole,AsyncLoanAbi,asyncLoanAbi,asyncLoanHelperRoles,asyncLoanHelperName} from "../async/loan_abi";
+import {TaskKind} from "../semantic/task_intrinsics";
+import {validateLoanObserverValue} from "../async/loan_observer_contract";
+import {FunctionBodyState} from "../semantic/body_state";
+import {NativeExpressionIndex} from "../llvm/expression_index";
+
+export struct CheckedLoanHelper{role:AsyncLoanHelperRole;function:string;signature:int;}
+export struct CheckedAsyncLoanAttach {
+ private function: string;
+ private callback: int;
+ private producer: int;
+ private future: int;
+}
+export fn CheckedAsyncLoanAttach.name(self: &Self): string => self.function;
+export fn CheckedAsyncLoanAttach.target(self: &Self, callback: int, producer: int, future: int): Result<string, string> {
+ if self.callback != callback || self.producer != producer || self.future != future {
+  return Err("async loan task attachment does not match its coroutine");
+ }
+ return Ok(self.function);
+}
+struct ObserverSite{function:string;expression:u64;}
+export struct CheckedAsyncLoanRuntime{private helpers:CheckedLoanHelper[];private closure:string[];private observerSites:ObserverSite[];}
+export fn CheckedAsyncLoanRuntime.roots(self:&Self):string[]{
+ let names:string[]=[];for(let i=0;i<self.helpers.length;i+=1){names.push(self.helpers[i].function);}return names;
+}
+export fn CheckedAsyncLoanRuntime.target(self:&Self,role:&AsyncLoanHelperRole):Result<CheckedLoanHelper,string>{
+ for(let i=0;i<self.helpers.length;i+=1){if self.helpers[i].role==role{return Ok(clone(self.helpers[i]));}}
+ return Err("sealed async loan helper role is missing");
+}
+export fn CheckedAsyncLoanRuntime.bodyNames(self:&Self):string[]=>clone(self.closure);
+export fn CheckedAsyncLoanRuntime.replacesObserverAt(self:&Self,function:&string,expression:u64):bool{
+ for(let i=0;i<self.observerSites.length;i+=1){if self.observerSites[i].function==function&&self.observerSites[i].expression==expression{return true;}}
+ return false;
+}
+fn callable(store:&TypeStore,signature:int):Result<CallableType,string>{
+ match store.getType(signature)?{SemanticType.Function(value)=>{return Ok(value);},_=>{return Err("async loan helper has no callable signature");}}
+}
+fn exactBody(graph:&ModuleGraph,module:int):Result<null,string>{
+ if module<0||module>=graph.modules.length{return Err("async loan helper has no defining source module");}
+ const source=&graph.modules[module];const marker="@embedded:";
+ if !startsWith(source.path,marker){return Err("async loan helpers require bundled source provenance");}
+ const name=slice(source.path,marker.length,source.path.length);
+ if !source.hasBundledStandardBody(name){return Err("async loan helper closure differs from its exact bundled body: "+name);}
+ return Ok(null);
+}
+fn synchronousFacts(facts:&CheckedBodyFacts):Result<null,string>{
+ // The collector intentionally has no dynamic/async expansion. Fail closed
+ // rather than silently omitting one of those behavior dependencies.
+ if facts.awaits().length!=0||facts.dynamicRequests().length!=0{return Err("async loan runtime closure must be synchronous and concrete");}
+ const calls=facts.calls();for(let i=0;i<calls.length;i+=1){if calls[i].dispatch==CallDispatch.Dynamic{return Err("async loan runtime closure cannot use dynamic dispatch");}}
+ return Ok(null);
+}
+fn observerArgument(graph:&ModuleGraph,module:int,expression:u64):Result<u64,string>{
+ if module<0||module>=graph.modules.length{return Err("task observer call has no source module");}
+ const tree=&graph.modules[module].syntax;
+ for(let i=0;i<tree.expressions.length;i+=1){if tree.expressions[i].id==expression{
+  match &tree.expressions[i].kind{ExprKind.Call(value)=>{
+   if value.arguments.length!=1{return Err("task observer call has the wrong argument count");}
+   const index=value.arguments[0];if index<0||index>=tree.expressions.length{return Err("task observer argument has no syntax identity");}
+   return Ok(tree.expressions[index].id);
+  },_=>{return Err("checked task observer is not a call expression");}}
+ }}return Err("checked task observer expression is missing from its module");
+}
+fn observerSites(store:&mut TypeStore,graph:&ModuleGraph,facts:&CheckedBodyFacts,module:int,function:&string,
+ delegate:&FunctionInstance,output:&mut ObserverSite[]):Result<null,string>{
+ const tasks=facts.tasks();for(let i=0;i<tasks.length;i+=1){const task=&tasks[i];
+  if task.intrinsic.kind!=TaskKind.Observe||task.intrinsic.direct{continue;}
+  exactBody(graph,module)?;if graph.modules[module].path!="@embedded:std/tasks"{return Err("only the checked standard group observer may be replaced");}
+  const argument=observerArgument(graph,module,task.expression)?;
+  const target=match facts.findFunctionValue(argument){value:CheckedFunctionValue=>value,null=>{return Err("task observer argument has no exact checked function value");}};
+  validateLoanObserverValue(store,task,target,delegate.name,delegate.signature,delegate.slot)?;
+  if output.length>=1048576{return Err("async loan observer proof sites exceed their budget");}
+  output.push(new ObserverSite{function:function,expression:task.expression});
+ }
+ return Ok(null);
+}
+fn closure<External:SemanticWorldExtension,Hook:LexExtension>(graph:&ModuleGraph,
+ checker:&ProjectChecker<External,Hook>,roots:&string[]):Result<string[],string>{
+ const bodies=checker.checkedView();const lambdas=checker.checkedLambdasView();const defaults=checker.checkedDefaultsView();
+ if bodies.length>65536||lambdas.length>65536||defaults.length>65536{return Err("async loan helper closure exceeds its body budget");}
+ // Register all body identities first; every dependency must name exactly one
+ // checked body. The source is read only after the checking queue is drained.
+ let kinds=Map<string,int>.make();let slots=Map<string,int>.make();
+ for(let i=0;i<bodies.length;i+=1){if kinds.has(bodies[i].name){return Err("duplicate checked async loan body identity");}kinds.set(bodies[i].name,0);slots.set(bodies[i].name,i);}
+ for(let i=0;i<lambdas.length;i+=1){if kinds.has(lambdas[i].name){return Err("duplicate checked async loan body identity");}kinds.set(lambdas[i].name,1);slots.set(lambdas[i].name,i);}
+ for(let i=0;i<defaults.length;i+=1){if kinds.has(defaults[i].name){return Err("duplicate checked async loan body identity");}kinds.set(defaults[i].name,2);slots.set(defaults[i].name,i);}
+ let pending=clone<string[]>(roots);let seen=Map<string,bool>.make();let modules=Map<int,bool>.make();let names:string[]=[];let work=0;
+ while pending.length>0{
+  work+=1;if work>1048576{return Err("async loan helper closure exceeds its edge budget");}
+  const name=pending[pending.length-1];pending.pop();if seen.has(name){continue;}
+  if seen.size()>=65536{return Err("async loan helper closure exceeds its body budget");}
+  const kind=match kinds.get(name){value:int=>value,null=>{return Err("async loan dependency is not a checked body: "+name);}};
+  const slot=match slots.get(name){value:int=>value,null=>{return Err("async loan dependency has no body slot");}};
+  let module=-1;let dependencies:string[]=[];
+  if kind==0{const body=&bodies[slot];if body.state.asynchronous{return Err("async loan runtime helper cannot suspend");}
+   module=body.module;synchronousFacts(body.state.checked)?;dependencies=checkedBodyDependencies(body.state.checked)?;
+  }else if kind==1{const body=&lambdas[slot];if body.asynchronous{return Err("async loan runtime closure cannot suspend");}
+   module=body.module;synchronousFacts(body.state.checked)?;dependencies=checkedBodyDependencies(body.state.checked)?;
+  }else{const body=&defaults[slot];module=body.module;synchronousFacts(body.state.checked)?;dependencies=checkedBodyDependencies(body.state.checked)?;}
+  if !modules.has(module){exactBody(graph,module)?;modules.set(module,true);}
+  seen.set(name,true);names.push(name);
+  if dependencies.length>1048576-pending.length{return Err("async loan helper closure queue exceeds its edge budget");}
+  for(let i=0;i<dependencies.length;i+=1){pending.push(dependencies[i]);}
+ }return Ok(names);
+}
+fn checkedHelper<External:SemanticWorldExtension,Hook:LexExtension>(scheduler:&mut ProjectQueryScheduler,
+ store:&mut TypeStore,world:&mut SemanticWorld<External>,checker:&mut ProjectChecker<External,Hook>,
+ name:&string,types:&int[],arguments:&int[],span:&Span):Result<FunctionInstance,string>{
+ match scheduler.standardHelper(checker,store,world,"std/tasks",name,types,arguments,span){
+  Ok(value)=>{match clone(value.state){SpecializationState.Checked=>{if value.asynchronous{return Err("async loan helper cannot suspend");}return Ok(value);},_=>{return Err("async loan helper was not completely checked");}}},
+  Err(error)=>{return Err("async loan helper "+name+": "+error.message);}
+ }
+}
+fn validateLoanRoot(graph: &ModuleGraph, module: int, item: int, foreign: bool): Result<null, string> {
+ if foreign || module < 0 || module >= graph.modules.length || graph.modules[module].path != "@embedded:std/tasks" {
+  return Err("async loan helper root lost its defining identity");
+ }
+ exactBody(graph, module)?;
+ const tree = &graph.modules[module].syntax;
+ if item < 0 || item >= tree.items.length { return Err("async loan helper root lost its declaration"); }
+ match &tree.items[item].kind {
+  ModuleItemKind.Function(value) => {
+   if value.exported || value.nativeExport || value.unsafeBody { return Err("async loan helper root must be a private safe declaration"); }
+  },
+  _ => { return Err("async loan helper root is not a function declaration"); },
+ }
+ return Ok(null);
+}
+export fn prepareCheckedAsyncLoanAttach<External: SemanticWorldExtension, Hook: LexExtension>(store: &mut TypeStore,
+ world: &mut SemanticWorld<External>, graph: &ModuleGraph, checker: &mut ProjectChecker<External, Hook>,
+ payload: int, callback: int, producer: int, future: int): Result<CheckedAsyncLoanAttach, string> {
+ let scheduler = ProjectQueryScheduler.make();
+ const span = new Span { start: 0, end: 0, line: 1, column: 1 };
+ const token = store.internType(SemanticType.Integer(new IntegerType { bits: 64, signed: false }))?;
+ const attach = checkedHelper(scheduler, store, world, checker, "_asyncLoanTask", [payload], [callback, producer, token], span)?;
+ const signature = callable(store, attach.signature)?;
+ if signature.result != future || signature.predicate != null || signature.parameters.length != 3 ||
+    signature.parameters[0].typeId != callback || signature.parameters[0].mode != 3 ||
+    signature.parameters[1].typeId != producer || signature.parameters[1].mode != 1 ||
+    signature.parameters[2].typeId != token || signature.parameters[2].mode != 0 {
+  return Err("async loan task attachment has the wrong checked signature");
+ }
+ match scheduler.drain(checker, store, world) { Ok(_) => {}, Err(error) => { return Err(error.message); } }
+ const body = match checker.checkedInstance(attach.slot, span) { Ok(value) => value, Err(error) => { return Err(error.message); } };
+ if body.instance != attach.slot || body.name != attach.name || body.signature != attach.signature {
+  return Err("async loan task attachment differs from its checked body");
+ }
+ validateLoanRoot(graph, body.module, body.item, body.foreign)?;
+ closure(graph, checker, [attach.name])?;
+ return Ok(new CheckedAsyncLoanAttach { function: attach.name, callback: callback, producer: producer, future: future });
+}
+export fn prepareCheckedAsyncLoanRuntime<External:SemanticWorldExtension,Hook:LexExtension>(store:&mut TypeStore,
+ world:&mut SemanticWorld<External>,graph:&ModuleGraph,checker:&mut ProjectChecker<External,Hook>):Result<CheckedAsyncLoanRuntime,string>{
+ let scheduler=ProjectQueryScheduler.make();const span=new Span{start:0,end:0,line:1,column:1};
+ const word=store.internType(SemanticType.Integer(new IntegerType{bits:64,signed:false}))?;
+ const first=checkedHelper(scheduler,store,world,checker,"_loanBegin",[],[word],span)?;const firstShape=callable(store,first.signature)?;
+ const start=firstShape.result;const identity=canonicalStandardName("std/tasks/loans","AsyncLoanStart");
+ match store.getType(start)?{SemanticType.Nominal(value)=>{if value.origin!=identity{return Err("async loan start belongs to another declaration");}},_=>{return Err("async loan start is not a concrete registry declaration");}}
+ const fields=world.nativeStorageFields(store,start,span)?;
+ match &fields.module{module:string=>{if module!="@embedded:std/tasks/loans"{return Err("async loan start belongs to another source module");}},null=>{return Err("async loan start has no declaration module");}}
+ if fields.fields.length!=2||fields.fields[0].name!="ownerToken"||fields.fields[1].name!="childToken"||fields.fields[0].value!=word||fields.fields[1].value!=word{
+  return Err("async loan start has a different checked field layout");
+ }
+ const abi=asyncLoanAbi(store,start)?;let helpers:CheckedLoanHelper[]=[];const roles=asyncLoanHelperRoles();
+ for(let i=0;i<roles.length;i+=1){const role=roles[i];const expected=abi.signature(role);let arguments:int[]=[];
+  for(let j=0;j<expected.parameters.length;j+=1){arguments.push(expected.parameters[j].typeId);}
+  const instance=checkedHelper(scheduler,store,world,checker,asyncLoanHelperName(role),[],arguments,span)?;
+  abi.validate(store,role,instance.signature)?;helpers.push(new CheckedLoanHelper{role:role,function:instance.name,signature:instance.signature});
+ }
+ const delegate=checkedHelper(scheduler,store,world,checker,"_groupSpawn",[],[word],span)?;const delegateShape=callable(store,delegate.signature)?;
+ if delegateShape.parameters.length!=1||delegateShape.parameters[0].mode!=0||delegateShape.parameters[0].typeId!=word{return Err("standard group delegate has the wrong input ABI");}
+ match store.getType(delegateShape.result)?{SemanticType.Void=>{},_=>{return Err("standard group delegate must return void");}}
+ match scheduler.drain(checker,store,world){Ok(_)=>{},Err(error)=>{return Err(error.message);}}
+ let roots:string[]=[delegate.name];for(let i=0;i<helpers.length;i+=1){roots.push(helpers[i].function);}
+ // Intrinsic-only memory operations cannot be replaced by ABI-compatible user
+ // source, even if no ordinary dependency edge exposes that replacement.
+ for(let i=0;i<graph.modules.length;i+=1){if graph.modules[i].path=="@embedded:std/memory"{return Err("async loan runtime requires canonical intrinsic-only memory authority");}}
+ const sealed=closure(graph,checker,roots)?;
+ // All role roots themselves must remain private functions in std/tasks.
+ const bodies=checker.checkedView();for(let i=0;i<helpers.length;i+=1){let found=false;
+  for(let j=0;j<bodies.length;j+=1){const body=&bodies[j];if body.name!=helpers[i].function{continue;}found=true;
+   if body.signature!=helpers[i].signature{return Err("async loan helper root has another checked signature");}
+   validateLoanRoot(graph,body.module,body.item,body.foreign)?;
+  }if !found{return Err("async loan helper root has no checked body");}
+ }
+ let sites:ObserverSite[]=[];
+ for(let i=0;i<bodies.length;i+=1){observerSites(store,graph,bodies[i].state.checked,bodies[i].module,bodies[i].name,delegate,sites)?;}
+ const lambdas=checker.checkedLambdasView();for(let i=0;i<lambdas.length;i+=1){observerSites(store,graph,lambdas[i].state.checked,lambdas[i].module,lambdas[i].name,delegate,sites)?;}
+ const defaults=checker.checkedDefaultsView();for(let i=0;i<defaults.length;i+=1){observerSites(store,graph,defaults[i].state.checked,defaults[i].module,defaults[i].name,delegate,sites)?;}
+ return Ok(new CheckedAsyncLoanRuntime{helpers:helpers,closure:sealed,observerSites:sites});
+}
+
+fn copiedScopedArgument(store: &TypeStore, typeId: int): Result<bool, string> {
+    match store.getType(typeId)? {
+        SemanticType.Int => { return Ok(true); },
+        SemanticType.Integer(_) => { return Ok(true); },
+        SemanticType.Boolean => { return Ok(true); },
+        SemanticType.Float32 => { return Ok(true); },
+        SemanticType.Float64 => { return Ok(true); },
+        _ => { return Ok(false); },
+    }
+}
+
+export fn checkedScopedAwaitCall(store: &TypeStore, state: &FunctionBodyState, tree: &ModuleTree, nodes: &NativeExpressionIndex,
+    operand: int, target: &string, future: int): Result<CheckedCall, string> {
+    if operand < 0 || operand >= tree.expressions.length { return Err("scoped await operand is missing"); }
+    const input = &tree.expressions[operand];
+    match &input.kind {
+        ExprKind.Call(_) => {},
+        _ => { return Err("scoped await requires a direct call operand"); },
+    }
+    const call = match state.checked.findCall(input.id) {
+        value: CheckedCall => value,
+        null => { return Err("scoped await has no checked direct call"); },
+    };
+    if call.dispatch != CallDispatch.Direct || call.receiver != null || call.function != target {
+        return Err("scoped await call differs from its checked child");
+    }
+    const shape = match store.getType(call.signature)? {
+        SemanticType.Function(value) => value,
+        _ => { return Err("scoped await has no checked callable signature"); },
+    };
+    if shape.result != future || call.arguments.length != shape.parameters.length {
+        return Err("scoped await has a different checked Future or argument count");
+    }
+    // After reservation and before construction, only evaluate operations
+    // that cannot leave the caller early or borrow temporary storage.
+    for (let i = 0; i < call.arguments.length; i += 1) {
+        const argument = call.arguments[i];
+        const param = &shape.parameters[i];
+        if state.coercions.coercions().has(argument) || state.coercions.projections().has(argument) ||
+            state.dynamicConversions.has(argument) || state.checked.borrow(argument) != null {
+            return Err("scoped await argument requires an exact local or scalar literal");
+        }
+        match &tree.expressions[nodes.get(argument)?].kind {
+            ExprKind.Name(_) => {},
+            ExprKind.Member(_) => {},
+            ExprKind.Integer(_) => {
+                if param.mode != 0 { return Err("scoped await literal must be passed by value"); }
+                continue;
+            },
+            _ => { return Err("scoped await requires exact local storage or a by-value integer literal"); },
+        }
+        const place = match state.checked.place(argument) {
+            value: CheckedPlace => value,
+            null => { return Err("scoped await argument has no checked local storage"); },
+        };
+        const borrowed = param.mode == 1 || param.mode == 2;
+        if place.binding <= 0 || place.typeId != param.typeId ||
+            (!borrowed && (param.mode != 0 || !copiedScopedArgument(store, param.typeId)?)) {
+            return Err("scoped await argument must borrow exact local storage or copy a local scalar");
+        }
+        for (let step = 0; step < place.steps.length; step += 1) {
+            if place.steps[step].kind != PlaceStepKind.Field {
+                return Err("scoped await local projections require stored fields without indexing or dereference");
+            }
+        }
+    }
+    return Ok(call);
+}

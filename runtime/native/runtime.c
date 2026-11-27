@@ -34,6 +34,7 @@ _Static_assert(sizeof(float)==4 && sizeof(double)==8 && FLT_RADIX==2 && FLT_MANT
 #include <crt_externs.h>
 #include <mach/mach_time.h>
 #include <sys/event.h>
+#include <sys/sysctl.h>
 #else
 extern char **environ;
 #endif
@@ -112,6 +113,150 @@ void vr_cpu_x86_probe(uint64_t address) {
         __asm__ volatile ("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
         out[5] = (uint64_t)eax; out[6] = (uint64_t)ebx; out[7] = (uint64_t)ecx; out[8] = (uint64_t)edx;
     }
+#endif
+}
+
+/* Hardware feature mask shared with std/hardware. The bit layout is the
+   CpuFeatures mask documented by std/hardware; the compiler's @dispatch
+   resolver and the Teyra detector must therefore observe identical bits.
+   This slice implements Apple arm64 detection only; every other host reports
+   baseline (zero), which safely selects the fallback variant. */
+#define VR_FEAT_SHA1    (UINT64_C(1) << 0)
+#define VR_FEAT_SHA256  (UINT64_C(1) << 1)
+#define VR_FEAT_SHA512  (UINT64_C(1) << 2)
+#define VR_FEAT_SHA3    (UINT64_C(1) << 3)
+#define VR_FEAT_AES     (UINT64_C(1) << 4)
+#define VR_FEAT_PMULL   (UINT64_C(1) << 5)
+#define VR_FEAT_CRC32   (UINT64_C(1) << 6)
+#define VR_FEAT_DOTPROD (UINT64_C(1) << 7)
+#define VR_FEAT_I8MM    (UINT64_C(1) << 8)
+#define VR_FEAT_LSE     (UINT64_C(1) << 9)
+#define VR_FEAT_FP16    (UINT64_C(1) << 10)
+#define VR_FEAT_SVE     (UINT64_C(1) << 11)
+#define VR_FEAT_SVE2    (UINT64_C(1) << 12)
+#define VR_FEAT_NEON    (UINT64_C(1) << 13)
+
+/* Native imports resolve symbols through dlsym, so these runtime entry points
+   must survive Mach-O/ELF section garbage collection even when no Teyra
+   function calls them directly. */
+__attribute__((used)) uint64_t vr_cpu_feature_mask_raw(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    static uint64_t cached;
+    static int ready;
+    if (!ready) {
+        uint64_t bits = 0;
+        const char *keys[] = {
+            "hw.optional.arm.FEAT_SHA1", "hw.optional.arm.FEAT_SHA256", "hw.optional.arm.FEAT_SHA512",
+            "hw.optional.arm.FEAT_SHA3", "hw.optional.arm.FEAT_AES", "hw.optional.arm.FEAT_PMULL",
+            "hw.optional.arm.FEAT_CRC32", "hw.optional.arm.FEAT_DotProd", "hw.optional.arm.FEAT_I8MM",
+            "hw.optional.arm.FEAT_LSE", "hw.optional.arm.FEAT_FP16", "hw.optional.arm.FEAT_SVE",
+            "hw.optional.arm.FEAT_SVE2", "hw.optional.arm.AdvSIMD"
+        };
+        const uint64_t masks[] = { VR_FEAT_SHA1, VR_FEAT_SHA256, VR_FEAT_SHA512, VR_FEAT_SHA3,
+            VR_FEAT_AES, VR_FEAT_PMULL, VR_FEAT_CRC32, VR_FEAT_DOTPROD, VR_FEAT_I8MM,
+            VR_FEAT_LSE, VR_FEAT_FP16, VR_FEAT_SVE, VR_FEAT_SVE2, VR_FEAT_NEON };
+        for (size_t index = 0; index < sizeof(keys) / sizeof(keys[0]); index += 1) {
+            int value = 0; size_t size = sizeof(value);
+            if (sysctlbyname(keys[index], &value, &size, NULL, 0) == 0 && size == sizeof(value) && value != 0) {
+                bits |= masks[index];
+            }
+        }
+        cached = bits; ready = 1;
+    }
+    return cached;
+#else
+    return UINT64_C(0);
+#endif
+}
+
+static int vr_ascii_lower(int value) {
+    if (value >= 'A' && value <= 'Z') { return value + ('a' - 'A'); }
+    return value;
+}
+static int vr_feature_name(const char *text, size_t start, size_t end, const char *wanted) {
+    const size_t length = end - start;
+    if (strlen(wanted) != length) { return 0; }
+    for (size_t index = 0; index < length; index += 1) {
+        if (vr_ascii_lower((unsigned char)text[start + index]) != vr_ascii_lower((unsigned char)wanted[index])) { return 0; }
+    }
+    return 1;
+}
+static uint64_t vr_override_mask(const char *text, size_t start, size_t end) {
+    if (vr_feature_name(text, start, end, "sha1")) { return VR_FEAT_SHA1; }
+    if (vr_feature_name(text, start, end, "sha2")) { return VR_FEAT_SHA256 | VR_FEAT_SHA512; }
+    if (vr_feature_name(text, start, end, "sha256")) { return VR_FEAT_SHA256; }
+    if (vr_feature_name(text, start, end, "sha512")) { return VR_FEAT_SHA512; }
+    if (vr_feature_name(text, start, end, "sha3")) { return VR_FEAT_SHA3; }
+    if (vr_feature_name(text, start, end, "aes")) { return VR_FEAT_AES; }
+    if (vr_feature_name(text, start, end, "pmull")) { return VR_FEAT_PMULL; }
+    if (vr_feature_name(text, start, end, "crc32") || vr_feature_name(text, start, end, "crc") ||
+        vr_feature_name(text, start, end, "crc32c")) { return VR_FEAT_CRC32; }
+    if (vr_feature_name(text, start, end, "dotprod")) { return VR_FEAT_DOTPROD; }
+    if (vr_feature_name(text, start, end, "i8mm")) { return VR_FEAT_I8MM; }
+    if (vr_feature_name(text, start, end, "lse")) { return VR_FEAT_LSE; }
+    if (vr_feature_name(text, start, end, "fp16")) { return VR_FEAT_FP16; }
+    if (vr_feature_name(text, start, end, "sve")) { return VR_FEAT_SVE; }
+    if (vr_feature_name(text, start, end, "sve2")) { return VR_FEAT_SVE2; }
+    if (vr_feature_name(text, start, end, "neon") || vr_feature_name(text, start, end, "asimd")) { return VR_FEAT_NEON; }
+    return UINT64_C(0);
+}
+static void vr_apply_feature_list(const char *text, int enable, uint64_t *bits) {
+    if (!text || !bits) { return; }
+    size_t at = 0;
+    while (text[at] != 0) {
+        while (text[at] == ',' || text[at] == ' ' || text[at] == '\t' || text[at] == '\n' || text[at] == '\r') { at += 1; }
+        if (text[at] == 0) { return; }
+        const size_t start = at;
+        while (text[at] != 0 && text[at] != ',') { at += 1; }
+        size_t end = at;
+        while (end > start) {
+            const char trailing = text[end - 1];
+            if (trailing != ' ' && trailing != '\t' && trailing != '\n' && trailing != '\r') { break; }
+            end -= 1;
+        }
+        if (end - start <= 32) {
+            const uint64_t mask = vr_override_mask(text, start, end);
+            if (mask != UINT64_C(0)) {
+                if (enable) { *bits |= mask; } else { *bits &= ~mask; }
+            }
+        }
+    }
+}
+/* Overrides are applied once, force first and disable second, matching
+   std/hardware: a name in both lists is disabled. */
+__attribute__((used)) uint64_t vr_cpu_feature_mask(void) {
+    static uint64_t cached;
+    static int ready;
+    if (!ready) {
+        uint64_t bits = vr_cpu_feature_mask_raw();
+        vr_apply_feature_list(getenv("TEYRA_FORCE_FEATURES"), 1, &bits);
+        vr_apply_feature_list(getenv("TEYRA_DISABLE_FEATURES"), 0, &bits);
+        cached = bits; ready = 1;
+    }
+    return cached;
+}
+
+/* ARMv8 CRC32C (Castagnoli) primitive used by an @target("crc32") variant.
+   The function is called only after the resolver observes CRC32 support, so
+   the instruction is never executed on a baseline-only host. */
+__attribute__((used)) uint32_t vr_crc32c_hw(uint32_t crc, const uint8_t *data, size_t length) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    while (length >= 8) {
+        uint64_t word = 0;
+        memcpy(&word, data, sizeof(word));
+        uint32_t next = 0;
+        __asm__ volatile ("crc32cx %w0, %w1, %x2" : "=r"(next) : "r"(crc), "r"(word));
+        crc = next; data += 8; length -= 8;
+    }
+    while (length > 0) {
+        uint32_t next = 0;
+        __asm__ volatile ("crc32cb %w0, %w1, %w2" : "=r"(next) : "r"(crc), "r"((uint32_t)*data));
+        crc = next; data += 1; length -= 1;
+    }
+    return crc;
+#else
+    (void)crc; (void)data; (void)length;
+    return UINT32_C(0);
 #endif
 }
 

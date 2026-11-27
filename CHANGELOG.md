@@ -114,6 +114,11 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   variant plus a baseline fallback and select once through a feature-mask
   resolver. The first slice covers Apple arm64 CRC32C, forced/disabled feature
   hooks, checked signatures and native equivalence tests.
+- Kernel MMIO: `Mmio<T>`/`Volatile<T>` now carry real unsigned register widths,
+  bounds/alignment/writable/generation checks, read-only views, and rollback
+  for partial maps. The x86_64 QEMU gate covers HPET and VGA registers plus
+  fail-closed bounds, read-only, closed and window cases; DMA/SMP/interrupts
+  remain absent.
 
 ### Backend middleware and transport
 

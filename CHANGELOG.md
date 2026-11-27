@@ -35,6 +35,24 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   (4.89x), receipts byte-identical. `teyra test --file-jobs N` is opt-in for
   independent test files.
 
+### Repository structure
+
+- The standard library now uses its canonical nested layout: 547
+  `std/<prefix>_<name>.te` files moved to `std/<domain>/<name>.te`. The `std`
+  root fell from 887 to 340 files; facades, tests and flat public identities
+  stay at the root. Catalog module identities are unchanged, and only relative
+  imports that named the old files were rewritten.
+- Compiler sources are grouped by domain: 376 `compiler/<prefix>_<name>.te`
+  files moved under `semantic/`, `llvm/`, `native/`, `project/`, `reference/`,
+  `macro/`, `schema/`, `ffi/`, `runtime/`, `standard/` and related directories.
+  The compiler root fell from 426 to 50 entry-layer files (`main`, `cli`,
+  `parser`, `lexer`, `ast`, `modules`, `source`, `target`, `diagnostics`,
+  `formatter`, `resolve`, `token`, `cfg`, `unicode`). Relative imports,
+  absolute references in tools and docs, and generator output paths were
+  updated with the move. The grouped tree passes 526/526 conformance and a
+  strict two-generation O3 fixed point (seed `f8549966…`, gen1 `d1ad940a…`,
+  gen2 `23922a92…`, LLVM `57db542b…`, 6287 source files, inputs unchanged).
+
 ### Standard library and developer experience
 
 - Backend API reference and playground (`std/app_docs`, `std/app_docs_assets`,

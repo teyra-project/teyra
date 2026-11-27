@@ -110,6 +110,10 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   floors fail closed. Platform subsystem facades left the eager prelude
   (81 → 54 modules), removing unrelated native floors and bringing the heavy
   native SDK/JSX tests under the default 60 s timeout.
+- CPU feature dispatch: `@target`/`@dispatch` compile a private accelerated
+  variant plus a baseline fallback and select once through a feature-mask
+  resolver. The first slice covers Apple arm64 CRC32C, forced/disabled feature
+  hooks, checked signatures and native equivalence tests.
 
 ### Backend middleware and transport
 

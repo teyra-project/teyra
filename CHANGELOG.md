@@ -134,6 +134,14 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   only when the body proves one concrete, stable payload; direct `Ok`/`Err`,
   generic/overloaded exports and reference/dynamic/callable payloads require an
   explicit annotation.
+- Backtick template strings with `${expression}` interpolation, multiline
+  text, escaped delimiters and one-allocation concatenation across hosted,
+  freestanding and WASI runtimes. Records, arrays, handles, enums, `Result`
+  and callables are rejected rather than implicitly stringified.
+- Destructuring and runtime array spread: tuple/fixed-array/record binding
+  patterns with nested patterns, skips, renames and mutability; `[...a, ...b]`
+  evaluates sources left-to-right once and clones elements. Record spread,
+  rest patterns, dynamic-array destructuring and `for…of` remain cut.
 - Target parsing no longer invents deployment versions for bare macOS, iOS,
   Linux, Windows or Android triples; unknown versions stay `null` so API
   floors fail closed. Platform subsystem facades left the eager prelude

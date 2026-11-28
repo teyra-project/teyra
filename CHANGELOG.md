@@ -3,6 +3,24 @@
 All notable changes to Teyra are recorded here. Teyra is experimental before
 1.0; minor versions may break source compatibility.
 
+## Unreleased
+
+### Language and compiler
+
+- Local destructuring declarations: tuple/fixed-array patterns (including
+  nested and skipped positions) and record patterns with exact field/type
+  checks, renames, subsets and duplicate diagnostics. Resource aggregates are
+  consumed once; bound fields own independent values and skipped fields are
+  released. Reference-bearing values and dynamic-array patterns are cut from
+  this slice.
+- Runtime array spread in array literals (`[...items, value]`). Spread sources
+  are `Array<T>` or fixed arrays, are evaluated once at their position and are
+  imported by cloning their elements, so the source remains available. Result
+  type is always `Array<T>`. Record spread, tuple-literal spread, `for…of` and
+  dynamic-array destructuring remain cuts.
+- Documentation: `docs/destructuring-and-array-spread.md`. Fixtures:
+  `tests/fixtures/destructuring` and `tests/fixtures/array_spread`.
+
 ## 0.106.0 — 2026-11-26
 
 ### Language and compiler

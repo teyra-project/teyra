@@ -151,14 +151,26 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   `std/diff`, `std/i18n`, `std/html/sanitize`, `std/text/highlight`.
 - `std/fs/find_up`, `std/text/slug`, `std/html/entities`: canonicalized
   ancestor search, Unicode/ASCII slugging and bounded HTML named/numeric
-  entity codecs. The standard manifest reaches 887 modules and 20,124
-  exports.
+  entity codecs.
+- Mobile app shells: `teyra create --type ui --platforms ios,android` now emits
+  an Xcode application target and a Gradle Android application around the
+  existing mobile hosts. The generated iOS app includes a UIKit scene host, a
+  std/ui renderer bridge (CoreText/CoreGraphics, clipping, safe areas, pointer
+  input, accessibility elements), APNs registration and PushKit; Android
+  includes the NativeActivity shell, generated UI codegen and Firebase
+  Messaging registration. Simulator/source checks pass; physical-device
+  packaging, signing and provider delivery remain external.
 
 ### Backend application framework
 
 - `std/app`: chainable application builder, groups, plugins, lifecycle hooks,
   `HttpError`, `dispatch` and `listen`; request handling no longer touches
   `IoLoop`, `Future` or `TcpListener`.
+- Concurrent HTTP/WSS server: `App.listenConcurrent` and `serveConcurrentWith`
+  handle multiple connections without blocking unrelated clients; App-level
+  WSS reuses the TLS byte-stream and WebSocket upgrade paths. `std/chat` adds a
+  bounded session hub with replay/resume, slow-client policy and an in-process
+  or Redis Pub/Sub broker for multi-instance broadcast.
 - `std/app_docs`: offline OpenAPI 3.1 reference page with search, deep links,
   schemas and cURL snippets (12.5 KiB gzip for 60 routes).
 - `std/app_playground`: development-only, loopback-first same-origin request
@@ -200,6 +212,9 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   descriptive statistics and small dense linear algebra.
 - `std/graphql/sdl` and `std/graphql/federation`: bounded SDL composition,
   `_service`/`_entities` and two-subgraph entity routing.
+- `std/calls/lifecycle` and `std/calls/push`: cross-platform call lifecycle
+  joining PushKit/CallKit, Android Telecom and desktop adapters with APNs/FCM
+  call envelopes, replay/expiry, hold/resume and idempotent teardown.
 
 ### OpenTelemetry
 
@@ -210,6 +225,12 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   `baggage` parsing and injection; malformed ids fail closed.
 - `std/app_otel_client`: opt-in libcurl client spans and trace-header
   injection; database wrappers remain per driver.
+- APNs/FCM backend out-of-box slice: `std/notifications/push/backend` loads
+  `.p8`/service-account or explicit env configuration into `SecretString`
+  values, keeps a bounded token registry, exposes register/unregister/send
+  routes, and drives APNs HTTP/2/FCM v1 delivery with retries, deduplication,
+  classification and redacted outcomes. Durable stores and live provider
+  credentials remain external.
 
 ### GraphQL
 

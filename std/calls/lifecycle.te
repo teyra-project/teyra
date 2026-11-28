@@ -1,0 +1,794 @@
+// Cross-platform source-level call lifecycle. It joins the CALL-01 controller
+// with the existing iOS PushKit/CallKit, Android Telecom-service and desktop
+// adapters. Native registration, real CallKit/Telecom objects, OS audio and
+// process/background execution stay host responsibilities.
+import {clone} from "std/memory";
+import {toString} from "std/text";
+import {CallController,CallBook,CallRecord,CallStatus,CallDirection,
+    CallEvent,CallEventSource,CallEventKind,CallApplyKind} from "std/calls/core";
+import {CallPushProvider,CallPushInbox,CallPushAcceptanceKind} from "std/calls/push";
+import {CallPushKitCoordinator,PushKitEnvironment,PushKitAcceptanceKind} from "std/calls/ios/push";
+import {CallKitBridge,CallKitActionKind,CallKitActionDisposition,CallKitActionPacket,
+    CallKitActionAck,CallKitReportRequest,CallKitReportCompletion} from "std/calls/ios";
+import {CallAudioSession,CallAudioRoute,CallAudioSessionPhase,CallAudioProfile,
+    CallAudioPermissions,CallAudioRoutes} from "std/calls/ios/audio";
+import {AndroidCallService,AndroidSdkProfile,AndroidCallPermissions,AndroidAudioRoutes,
+    AndroidCallStatus,AndroidCallServiceState,AndroidCallNotification,
+    AndroidServiceActionKind} from "std/calls/android/service";
+import {CallDesktopRuntime,CallDesktopPlatform,CallDesktopAction,CallDesktopOutcome,
+    CallDesktopResult,CallDesktopEffectKind,CallDesktopNotification} from "std/calls/desktop";
+
+const _MAX_PENDING_REPORTS:int=64;
+const _U64_MAX:u64=18446744073709551615;
+const _I64_MAX:u64=9223372036854775807;
+
+export enum CallLifecyclePlatform {Ios,Android,Macos,Windows,Linux}
+export enum CallLifecycleOutcome {Applied,Replay,Duplicate,Stale,Unsupported,Expired}
+export enum CallLifecycleEffectKind {ReportIncoming,StartOutgoing,AnswerSignal,DeclineSignal,
+    HangupSignal,SetHeld,SetMuted,StartMedia,StopMedia,StartRinging,StopRinging,
+    PostNotification,UpdateNotification,CancelNotification,RouteChanged,ReportEnded,ReportFailed,Unsupported}
+export struct CallLifecycleEffect {kind:CallLifecycleEffectKind;detail:string;}
+export struct CallLifecycleResult {
+    outcome:CallLifecycleOutcome;
+    callId:string;
+    generation:u64;
+    status:CallStatus|null;
+    effects:CallLifecycleEffect[];
+    pushCompletionToken:u64;
+}
+export struct CallLifecycleConfig {
+    platform:CallLifecyclePlatform;
+    adapterGeneration:u64;
+    executorId:u64;
+    callerName:string;
+    handle:string;
+    androidSdk:AndroidSdkProfile;
+    androidPermissions:AndroidCallPermissions;
+    androidRoutes:AndroidAudioRoutes;
+    audioProfile:CallAudioProfile;
+    audioPermissions:CallAudioPermissions;
+    audioRoutes:CallAudioRoutes;
+    preferredAudioRoute:CallAudioRoute;
+}
+
+fn _androidSdkDefault():AndroidSdkProfile=>new AndroidSdkProfile{apiLevel:34,selfManaged:true,callStyle:true};
+fn _androidPermissionsDefault():AndroidCallPermissions=>new AndroidCallPermissions{microphone:true,notifications:true,manageOwnCalls:true,bluetooth:true};
+fn _androidRoutesDefault():AndroidAudioRoutes=>new AndroidAudioRoutes{earpiece:true,speaker:true,bluetoothSco:true,wiredHeadset:true,hearingAid:true};
+fn _audioProfileDefault():CallAudioProfile=>new CallAudioProfile{sampleRate:48000,channels:2,voiceProcessing:true};
+fn _audioPermissionsDefault():CallAudioPermissions=>new CallAudioPermissions{microphone:true,bluetooth:true};
+fn _audioRoutesDefault():CallAudioRoutes=>new CallAudioRoutes{receiver:true,speaker:true,bluetooth:true,headset:true,
+    wired:true,carAudio:true,hearingAid:true};
+
+/// Production defaults are explicit values, not OS permission grants. A host
+/// must replace them with the current SDK level, authorization and route set.
+export fn CallLifecycleConfig.make(platform:CallLifecyclePlatform,adapterGeneration:u64,executorId:u64):CallLifecycleConfig=>
+    new CallLifecycleConfig{platform:platform,adapterGeneration:adapterGeneration,executorId:executorId,
+        callerName:"Incoming call",handle:"unknown",androidSdk:_androidSdkDefault(),
+        androidPermissions:_androidPermissionsDefault(),androidRoutes:_androidRoutesDefault(),
+        audioProfile:_audioProfileDefault(),audioPermissions:_audioPermissionsDefault(),
+        audioRoutes:_audioRoutesDefault(),preferredAudioRoute:CallAudioRoute.Receiver};
+
+fn _effect(kind:CallLifecycleEffectKind,detail:&string):CallLifecycleEffect=>
+    new CallLifecycleEffect{kind:kind,detail:detail};
+fn _terminal(status:CallStatus):bool=>status==CallStatus.Ended||status==CallStatus.Declined||
+    status==CallStatus.Expired||status==CallStatus.Failed;
+fn _findRecord(book:&CallBook,callId:&string,generation:u64):int{
+    let index=0;while index<book.calls.length{
+        if book.calls[index].id==callId&&book.calls[index].generation==generation{return index;}
+        index+=1;
+    }
+    return -1;
+}
+fn _record(controller:&CallController,callId:&string,generation:u64):CallRecord|null{
+    const book=controller.snapshot();
+    const index=_findRecord(&book,callId,generation);
+    if index<0{return null;}
+    return clone(book.calls[index]);
+}
+fn _status(controller:&CallController,callId:&string,generation:u64):CallStatus|null{
+    match _record(controller,callId,generation){value:CallRecord=>{return value.status;},null=>{return null;}}
+}
+fn _sameStatus(left:CallStatus|null,right:CallStatus|null):bool=>match left{
+    value:CallStatus=>{match right{other:CallStatus=>{return value==other;},null=>{return false;}}},
+    null=>{match right{null=>{return true;},_=>{return false;}}}
+};
+fn _event(eventId:&string,callId:&string,generation:u64,source:CallEventSource,
+    kind:CallEventKind,expiresAtMs:u64):CallEvent=>
+    new CallEvent{eventId:eventId,callId:callId,generation:generation,source:source,kind:kind,expiresAtMs:expiresAtMs};
+fn _applyOutcome(kind:CallApplyKind):CallLifecycleOutcome=>match kind{
+    CallApplyKind.Applied=>CallLifecycleOutcome.Applied,
+    CallApplyKind.Replay=>CallLifecycleOutcome.Replay,
+    CallApplyKind.StaleGeneration=>CallLifecycleOutcome.Stale,
+};
+fn _desktopOutcome(kind:CallDesktopOutcome):CallLifecycleOutcome=>match kind{
+    CallDesktopOutcome.Applied=>CallLifecycleOutcome.Applied,
+    CallDesktopOutcome.Replay=>CallLifecycleOutcome.Replay,
+    CallDesktopOutcome.Stale=>CallLifecycleOutcome.Stale,
+    CallDesktopOutcome.Unsupported=>CallLifecycleOutcome.Unsupported,
+    CallDesktopOutcome.Unknown=>CallLifecycleOutcome.Unsupported,
+};
+fn _desktopEffect(kind:CallDesktopEffectKind):CallLifecycleEffectKind=>match kind{
+    CallDesktopEffectKind.StartRinging=>CallLifecycleEffectKind.StartRinging,
+    CallDesktopEffectKind.StopRinging=>CallLifecycleEffectKind.StopRinging,
+    CallDesktopEffectKind.PostNotification=>CallLifecycleEffectKind.PostNotification,
+    CallDesktopEffectKind.UpdateNotification=>CallLifecycleEffectKind.UpdateNotification,
+    CallDesktopEffectKind.CancelNotification=>CallLifecycleEffectKind.CancelNotification,
+    CallDesktopEffectKind.AnswerSignal=>CallLifecycleEffectKind.AnswerSignal,
+    CallDesktopEffectKind.DeclineSignal=>CallLifecycleEffectKind.DeclineSignal,
+    CallDesktopEffectKind.HangupSignal=>CallLifecycleEffectKind.HangupSignal,
+    CallDesktopEffectKind.StartMedia=>CallLifecycleEffectKind.StartMedia,
+    CallDesktopEffectKind.StopMedia=>CallLifecycleEffectKind.StopMedia,
+    CallDesktopEffectKind.MuteMedia=>CallLifecycleEffectKind.SetMuted,
+    CallDesktopEffectKind.UnmuteMedia=>CallLifecycleEffectKind.SetMuted,
+    CallDesktopEffectKind.RouteChanged=>CallLifecycleEffectKind.RouteChanged,
+    CallDesktopEffectKind.Unsupported=>CallLifecycleEffectKind.Unsupported,
+};
+fn _androidTime(nowMs:u64):Result<i64,string>{
+    if nowMs>_I64_MAX{return Err("Android call lifecycle clock exceeds i64");}
+    return Ok(i64(nowMs));
+}
+
+export struct CallLifecycle {
+    private _controller:CallController;
+    private _config:CallLifecycleConfig;
+    private _push:CallPushInbox;
+    private _iosPush:CallPushKitCoordinator|null;
+    private _iosCallkit:CallKitBridge|null;
+    private _iosAudio:CallAudioSession|null;
+    private _iosAudioRoute:CallAudioRoute;
+    private _android:AndroidCallService|null;
+    private _desktop:CallDesktopRuntime|null;
+    private _pendingReports:CallKitReportRequest[];
+    private _nextActionToken:u64;
+    private _nextReportToken:u64;
+    private _closed:bool;
+}
+
+export fn CallLifecycle.create(controller:&CallController,config:&CallLifecycleConfig):Result<Self,string>{
+    if config.adapterGeneration==0||config.executorId==0{return Err("call lifecycle generation and executor must be nonzero");}
+    if controller.snapshot().closed{return Err("cannot attach call lifecycle to a closed controller");}
+    let iosPush:CallPushKitCoordinator|null=null;
+    let iosCallkit:CallKitBridge|null=null;
+    let iosAudio:CallAudioSession|null=null;
+    let android:AndroidCallService|null=null;
+    let desktop:CallDesktopRuntime|null=null;
+    match config.platform{
+        CallLifecyclePlatform.Ios=>{
+            iosPush=CallPushKitCoordinator.make();
+            iosCallkit=CallKitBridge.create(controller,config.adapterGeneration,config.executorId,config.executorId)?;
+            iosAudio=CallAudioSession.make(&config.audioProfile,&config.audioPermissions,&config.audioRoutes)?;
+        },
+        CallLifecyclePlatform.Android=>{
+            android=AndroidCallService.make(&config.androidSdk,&config.androidPermissions,&config.androidRoutes,config.adapterGeneration)?;
+        },
+        CallLifecyclePlatform.Macos=>{desktop=CallDesktopRuntime.make(controller,CallDesktopPlatform.Macos,config.adapterGeneration)?;},
+        CallLifecyclePlatform.Windows=>{desktop=CallDesktopRuntime.make(controller,CallDesktopPlatform.Windows,config.adapterGeneration)?;},
+        CallLifecyclePlatform.Linux=>{desktop=CallDesktopRuntime.make(controller,CallDesktopPlatform.Linux,config.adapterGeneration)?;},
+    }
+    return Ok(new Self{_controller:clone(controller),_config:clone(config),_push:CallPushInbox.make(),
+        _iosPush:iosPush,_iosCallkit:iosCallkit,_iosAudio:iosAudio,_iosAudioRoute:config.preferredAudioRoute,
+        _android:android,_desktop:desktop,_pendingReports:[],_nextActionToken:u64(1),
+        _nextReportToken:u64(1),_closed:false});
+}
+export fn CallLifecycle.platform(self:&Self):CallLifecyclePlatform=>self._config.platform;
+export fn CallLifecycle.isClosed(self:&Self):bool=>self._closed;
+export fn CallLifecycle.pushInboxSeen(self:&Self):int=>self._push.seenCount();
+export fn CallLifecycle.pushKitRinging(self:&Self):int=>match &self._iosPush{
+    value:CallPushKitCoordinator=>{return value.ringing();},null=>{return 0;}};
+export fn CallLifecycle.pendingPushCompletions(self:&Self):int=>match &self._iosPush{
+    value:CallPushKitCoordinator=>{return value.pendingCompletions();},null=>{return 0;}};
+export fn CallLifecycle.pendingReports(self:&Self):int=>self._pendingReports.length;
+export fn CallLifecycle.iosAudioPhase(self:&Self):CallAudioSessionPhase=>match &self._iosAudio{
+    value:CallAudioSession=>{return value.snapshot().phase;},null=>{return CallAudioSessionPhase.Idle;}};
+export fn CallLifecycle.iosAudioRoute(self:&Self):CallAudioRoute=>match &self._iosAudio{
+    value:CallAudioSession=>{return value.snapshot().route;},null=>{return self._iosAudioRoute;}};
+export fn CallLifecycle.androidCalls(self:&Self):AndroidCallServiceState[]=>match &self._android{
+    value:AndroidCallService=>{return value.calls();},null=>{return [];}};
+export fn CallLifecycle.androidNotifications(self:&Self):AndroidCallNotification[]=>match &self._android{
+    value:AndroidCallService=>{return value.notifications();},null=>{return [];}};
+export fn CallLifecycle.desktopNotifications(self:&Self):CallDesktopNotification[]=>match &self._desktop{
+    value:CallDesktopRuntime=>{return value.notifications();},null=>{return [];}};
+
+fn _result(self:&CallLifecycle,outcome:CallLifecycleOutcome,callId:&string,generation:u64,
+    effects:CallLifecycleEffect[],completionToken:u64):CallLifecycleResult=>
+    new CallLifecycleResult{outcome:outcome,callId:clone(callId),generation:generation,
+        status:_status(&self._controller,callId,generation),effects:effects,pushCompletionToken:completionToken};
+fn _desktopResult(self:&CallLifecycle,result:&CallDesktopResult,token:u64,callId:&string,generation:u64):CallLifecycleResult{
+    let effects:CallLifecycleEffect[]=[];
+    let index=0;while index<result.effects.length{
+        effects.push(_effect(_desktopEffect(result.effects[index].kind),&result.effects[index].detail));
+        index+=1;
+    }
+    return new CallLifecycleResult{outcome:_desktopOutcome(result.outcome),callId:clone(callId),
+        generation:generation,status:result.status,effects:effects,pushCompletionToken:token};
+}
+fn _rollback(self:&CallLifecycle,callId:&string,generation:u64,nowMs:u64){
+    const eventId="lifecycle-rollback:"+callId+":"+toString(generation);
+    const event=_event(&eventId,callId,generation,CallEventSource.System,CallEventKind.End,0);
+    let _=self._controller.apply(event,nowMs);
+}
+fn _cancelIosReport(self:&mut CallLifecycle,callId:&string,generation:u64){
+    let index=0;while index<self._pendingReports.length{
+        if self._pendingReports[index].callId==callId&&self._pendingReports[index].callGeneration==generation{
+            const request=clone(self._pendingReports[index]);
+            self._pendingReports.splice(index,1);
+            match &self._iosCallkit{value:CallKitBridge=>{
+                let _=value.cancelIncomingReport(&request,"call ended",self._config.executorId);
+            },null=>{}}
+            return;
+        }
+        index+=1;
+    }
+}
+fn _beginIosReport(self:&mut CallLifecycle,callId:&string,generation:u64):Result<CallKitReportRequest,string>{
+    if self._pendingReports.length>=_MAX_PENDING_REPORTS{return Err("CallKit lifecycle report capacity is exhausted");}
+    const bridge=match &self._iosCallkit{value:CallKitBridge=>clone(value),null=>{return Err("iOS CallKit bridge is unavailable");}};
+    if self._nextReportToken==_U64_MAX{return Err("CallKit report token space is exhausted");}
+    const token=self._nextReportToken;self._nextReportToken+=1;
+    const callerName=clone(&self._config.callerName);const handle=clone(&self._config.handle);
+    const request=bridge.beginIncomingReport(callId,generation,&callerName,&handle,token,self._config.executorId)?;
+    self._pendingReports.push(clone(request));
+    return Ok(request);
+}
+fn _ensureIosAudio(self:&mut CallLifecycle):Result<CallAudioRoute,string>{
+    let route=self._iosAudioRoute;
+    match &mut self._iosAudio{
+        value:CallAudioSession=>{
+            const phase=value.snapshot().phase;
+            if phase==CallAudioSessionPhase.Idle||phase==CallAudioSessionPhase.Interrupted{
+                const command=value.activate(route)?;
+                route=command.route;
+            }
+        },
+        null=>{return Err("iOS call audio session is unavailable");}
+    }
+    self._iosAudioRoute=route;
+    return Ok(route);
+}
+fn _deactivateIosAudio(self:&mut CallLifecycle){
+    match &mut self._iosAudio{
+        value:CallAudioSession=>{let _=value.deactivate();},
+        null=>{}
+    }
+}
+fn _iosCleanup(self:&mut CallLifecycle,callId:&string,generation:u64){
+    _cancelIosReport(self,callId,generation);
+    _deactivateIosAudio(self);
+    match &mut self._iosPush{value:CallPushKitCoordinator=>{let _=value.stopRinging();},null=>{}}
+}
+fn _iosAction(self:&mut CallLifecycle,actionId:&string,callId:&string,generation:u64,
+    kind:CallKitActionKind,value:bool,nowMs:u64):Result<CallKitActionAck,string>{
+    const bridge=match &self._iosCallkit{value:CallKitBridge=>clone(value),null=>{return Err("iOS CallKit bridge is unavailable");}};
+    if self._nextActionToken==_U64_MAX{return Err("CallKit action token space is exhausted");}
+    const token=self._nextActionToken;self._nextActionToken+=1;
+    const packet=new CallKitActionPacket{adapterGeneration:self._config.adapterGeneration,
+        actionId:clone(actionId),actionToken:token,callId:clone(callId),callGeneration:generation,
+        kind:kind,value:value,nowMs:nowMs};
+    return bridge.applyNativeAction(&packet,self._config.executorId);
+}
+fn _ackResult(self:&CallLifecycle,ack:&CallKitActionAck,before:CallStatus|null,effects:CallLifecycleEffect[],
+    callId:&string,generation:u64,token:u64):Result<CallLifecycleResult,string>{
+    if ack.disposition==CallKitActionDisposition.Fail{
+        const error=match &ack.error{text:string=>clone(text),null=>"CallKit action failed"};
+        if error.indexOf("stale")>=0||error.indexOf("unknown")>=0{
+            return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],token));
+        }
+        return Err(error);
+    }
+    const after=_status(&self._controller,callId,generation);
+    if _sameStatus(before,after){return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],token));}
+    return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,token));
+}
+fn _androidCallStatus(self:&CallLifecycle,callId:&string,generation:u64):AndroidCallStatus|null{
+    const calls=self.androidCalls();
+    let index=0;while index<calls.length{
+        if calls[index].callId==callId&&calls[index].generation==generation{return calls[index].status;}
+        index+=1;
+    }
+    return null;
+}
+
+/// Validates one APNs VoIP or FCM data push before any ringing state is
+/// created. iOS APNs goes through the mandatory PushKit completion profile;
+/// FCM uses the shared bounded inbox. Duplicate pushes never create a second
+/// call and never ask the platform to ring again.
+export fn CallLifecycle.receivePush(self:&mut Self,provider:CallPushProvider,body:&string,
+    recipient:&string,generation:u64,nowMs:u64):Result<CallLifecycleResult,string>{
+    if self._closed{return Err("call lifecycle is closed");}
+    if generation==0{return Err("call lifecycle push requires a nonzero call generation");}
+    if self._config.platform==CallLifecyclePlatform.Ios{
+        if provider!=CallPushProvider.ApnsVoip{return Err("iOS call push must be an APNs VoIP payload");}
+        const accepted=match &mut self._iosPush{
+            value:CallPushKitCoordinator=>value.accept(body,recipient,nowMs)?,
+            null=>{return Err("iOS PushKit coordinator is unavailable");}
+        };
+        if accepted.kind==PushKitAcceptanceKind.Duplicate{
+            return Ok(_result(self,CallLifecycleOutcome.Duplicate,&accepted.callId,generation,[],
+                accepted.completionToken));
+        }
+        if accepted.kind!=PushKitAcceptanceKind.Ringing{
+            return Ok(_result(self,CallLifecycleOutcome.Unsupported,&accepted.callId,generation,[],
+                accepted.completionToken));
+        }
+        const before=_status(&self._controller,&accepted.callId,generation);
+        match before{value:CallStatus=>{if !_terminal(value){
+            match &mut self._iosPush{value:CallPushKitCoordinator=>{let _=value.stopRinging();},null=>{}}
+            return Ok(_result(self,CallLifecycleOutcome.Replay,&accepted.callId,generation,[],
+                accepted.completionToken));
+        }},null=>{}}
+        const event=_event(&accepted.eventId,&accepted.callId,generation,
+            CallEventSource.Signaling,CallEventKind.IncomingInvite,accepted.expiresAtMs);
+        const applied=match self._controller.apply(event,nowMs){
+            Ok(value)=>value,
+            Err(error)=>{
+                match &mut self._iosPush{value:CallPushKitCoordinator=>{let _=value.stopRinging();},null=>{}}
+                return Err(error);
+            }
+        };
+        if applied!=CallApplyKind.Applied{
+            match &mut self._iosPush{value:CallPushKitCoordinator=>{let _=value.stopRinging();},null=>{}}
+            return Ok(_result(self,_applyOutcome(applied),&accepted.callId,generation,[],
+                accepted.completionToken));
+        }
+        match _beginIosReport(self,&accepted.callId,generation){
+            Ok(_)=>{},
+            Err(error)=>{
+                _rollback(self,&accepted.callId,generation,nowMs);
+                match &mut self._iosPush{value:CallPushKitCoordinator=>{let _=value.stopRinging();},null=>{}}
+                return Err(error);
+            }
+        }
+        let effects:CallLifecycleEffect[]=[];
+        effects.push(_effect(CallLifecycleEffectKind.ReportIncoming,"CallKit incoming report requested"));
+        effects.push(_effect(CallLifecycleEffectKind.StartRinging,"PushKit invitation is ringing"));
+        return Ok(_result(self,CallLifecycleOutcome.Applied,&accepted.callId,generation,effects,
+            accepted.completionToken));
+    }
+    if self._config.platform==CallLifecyclePlatform.Android&&provider!=CallPushProvider.FcmData{
+        return Err("Android call push must be an FCM data payload");
+    }
+    const accepted=match &mut self._push{value:CallPushInbox=>value.accept(provider,body,recipient,nowMs)?};
+    if accepted.kind==CallPushAcceptanceKind.Duplicate{
+        return Ok(_result(self,CallLifecycleOutcome.Duplicate,&accepted.payload.event.callId,
+            generation,[],u64(0)));
+    }
+    if self._config.platform==CallLifecyclePlatform.Macos||self._config.platform==CallLifecyclePlatform.Windows||
+        self._config.platform==CallLifecyclePlatform.Linux{
+        const result=match &mut self._desktop{
+            value:CallDesktopRuntime=>value.onIncomingInvite(&accepted.payload.event.callId,generation,
+                &accepted.payload.event.eventId,accepted.payload.expiresAtMs,nowMs)?,
+            null=>{return Err("desktop call runtime is unavailable");}
+        };
+        return Ok(_desktopResult(self,&result,u64(0),&accepted.payload.event.callId,generation));
+    }
+    const before=_status(&self._controller,&accepted.payload.event.callId,generation);
+    match before{value:CallStatus=>{if !_terminal(value){
+        return Ok(_result(self,CallLifecycleOutcome.Replay,&accepted.payload.event.callId,generation,[],u64(0)));
+    }},null=>{}}
+    const event=_event(&accepted.payload.event.eventId,&accepted.payload.event.callId,generation,
+        CallEventSource.Signaling,CallEventKind.IncomingInvite,accepted.payload.expiresAtMs);
+    const applied=self._controller.apply(event,nowMs)?;
+    if applied!=CallApplyKind.Applied{
+        return Ok(_result(self,_applyOutcome(applied),&accepted.payload.event.callId,generation,[],u64(0)));
+    }
+    const at=_androidTime(nowMs)?;
+    const action=match &mut self._android{
+        value:AndroidCallService=>value.beginIncoming(&accepted.payload.event.callId,generation,at)?,
+        null=>{return Err("Android call service is unavailable");}
+    };
+    let effects:CallLifecycleEffect[]=[];
+    match action.kind{
+        AndroidServiceActionKind.PostNotification=>{effects.push(_effect(CallLifecycleEffectKind.PostNotification,&action.notificationKey));},
+        AndroidServiceActionKind.UpdateNotification=>{effects.push(_effect(CallLifecycleEffectKind.UpdateNotification,&action.notificationKey));},
+        _=>{}
+    }
+    effects.push(_effect(CallLifecycleEffectKind.StartRinging,"Android Telecom invitation is ringing"));
+    return Ok(_result(self,CallLifecycleOutcome.Applied,&accepted.payload.event.callId,generation,effects,u64(0)));
+}
+
+export fn CallLifecycle.startOutgoing(self:&mut Self,callId:&string,generation:u64,
+    expiresAtMs:u64,nowMs:u64):Result<CallLifecycleResult,string>{
+    if self._closed{return Err("call lifecycle is closed");}
+    if self._config.platform==CallLifecyclePlatform.Macos||self._config.platform==CallLifecyclePlatform.Windows||
+        self._config.platform==CallLifecyclePlatform.Linux{
+        const eventId="outgoing:"+callId+":"+toString(generation);
+        const result=match &mut self._desktop{value:CallDesktopRuntime=>value.onOutgoingStart(callId,generation,&eventId,expiresAtMs,nowMs)?,null=>{return Err("desktop call runtime is unavailable");}};
+        return Ok(_desktopResult(self,&result,u64(0),callId,generation));
+    }
+    const before=_status(&self._controller,callId,generation);
+    match before{value:CallStatus=>{if !_terminal(value){
+        return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));
+    }},null=>{}}
+    const eventId="outgoing:"+callId+":"+toString(generation);
+    const event=_event(&eventId,callId,generation,CallEventSource.Signaling,
+        CallEventKind.OutgoingStart,expiresAtMs);
+    const applied=self._controller.apply(event,nowMs)?;
+    if applied!=CallApplyKind.Applied{
+        return Ok(_result(self,_applyOutcome(applied),callId,generation,[],u64(0)));
+    }
+    if self._config.platform==CallLifecyclePlatform.Android{
+        const at=_androidTime(nowMs)?;
+        match &mut self._android{
+            value:AndroidCallService=>{let _=value.beginOutgoing(callId,generation,at)?;},
+            null=>{return Err("Android call service is unavailable");}
+        }
+    }
+    let effects:CallLifecycleEffect[]=[];
+    effects.push(_effect(CallLifecycleEffectKind.StartOutgoing,"outgoing call signaled"));
+    effects.push(_effect(CallLifecycleEffectKind.StartMedia,"outgoing media prepared"));
+    return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,u64(0)));
+}
+
+export fn CallLifecycle.answer(self:&mut Self,callId:&string,generation:u64,
+    actionId:&string,nowMs:u64):Result<CallLifecycleResult,string>{
+    if self._closed{return Err("call lifecycle is closed");}
+    if self._config.platform==CallLifecyclePlatform.Macos||self._config.platform==CallLifecyclePlatform.Windows||
+        self._config.platform==CallLifecyclePlatform.Linux{
+        const result=match &mut self._desktop{value:CallDesktopRuntime=>value.applyAction(CallDesktopAction.Answer,callId,generation,nowMs)?,null=>{return Err("desktop call runtime is unavailable");}};
+        return Ok(_desktopResult(self,&result,u64(0),callId,generation));
+    }
+    const before=_status(&self._controller,callId,generation);
+    if self._config.platform==CallLifecyclePlatform.Ios{
+        const ack=_iosAction(self,actionId,callId,generation,CallKitActionKind.Answer,true,nowMs)?;
+        let effects:CallLifecycleEffect[]=[];
+        effects.push(_effect(CallLifecycleEffectKind.AnswerSignal,"CallKit answer acknowledged"));
+        effects.push(_effect(CallLifecycleEffectKind.StartMedia,"activate call audio"));
+        const result=_ackResult(self,&ack,before,effects,callId,generation,u64(0))?;
+        if result.outcome==CallLifecycleOutcome.Applied{let _=_ensureIosAudio(self);}
+        return Ok(result);
+    }
+    match before{value:CallStatus=>{if _terminal(value){
+        return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));
+    }},null=>{return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],u64(0)));}}
+    const event=_event(actionId,callId,generation,CallEventSource.System,CallEventKind.Answer,0);
+    const applied=self._controller.apply(event,nowMs)?;
+    if applied!=CallApplyKind.Applied{
+        return Ok(_result(self,_applyOutcome(applied),callId,generation,[],u64(0)));
+    }
+    const at=_androidTime(nowMs)?;
+    match &mut self._android{
+        value:AndroidCallService=>{let _=value.answer(callId,generation,at)?;},
+        null=>{return Err("Android call service is unavailable");}
+    }
+    let effects:CallLifecycleEffect[]=[];
+    effects.push(_effect(CallLifecycleEffectKind.AnswerSignal,"Telecom answer accepted"));
+    effects.push(_effect(CallLifecycleEffectKind.StartMedia,"activate call audio"));
+    return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,u64(0)));
+}
+
+export fn CallLifecycle.hold(self:&mut Self,callId:&string,generation:u64,
+    actionId:&string,nowMs:u64):Result<CallLifecycleResult,string>{
+    if self._closed{return Err("call lifecycle is closed");}
+    if self._config.platform==CallLifecyclePlatform.Macos||self._config.platform==CallLifecyclePlatform.Windows||
+        self._config.platform==CallLifecyclePlatform.Linux{
+        const result=match &mut self._desktop{value:CallDesktopRuntime=>value.applyAction(CallDesktopAction.Hold,callId,generation,nowMs)?,null=>{return Err("desktop call runtime is unavailable");}};
+        return Ok(_desktopResult(self,&result,u64(0),callId,generation));
+    }
+    const before=_status(&self._controller,callId,generation);
+    if self._config.platform==CallLifecyclePlatform.Ios{
+        const ack=_iosAction(self,actionId,callId,generation,CallKitActionKind.SetHeld,true,nowMs)?;
+        let effects:CallLifecycleEffect[]=[_effect(CallLifecycleEffectKind.SetHeld,"CallKit hold acknowledged"),
+            _effect(CallLifecycleEffectKind.StopMedia,"hold pauses media")];
+        return _ackResult(self,&ack,before,effects,callId,generation,u64(0));
+    }
+    match before{value:CallStatus=>{
+        if value==CallStatus.Held{return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));}
+        if _terminal(value){return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));}
+    },null=>{return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],u64(0)));}}
+    const event=_event(actionId,callId,generation,CallEventSource.System,CallEventKind.Hold,0);
+    const applied=self._controller.apply(event,nowMs)?;
+    if applied!=CallApplyKind.Applied{
+        return Ok(_result(self,_applyOutcome(applied),callId,generation,[],u64(0)));
+    }
+    const at=_androidTime(nowMs)?;
+    match &mut self._android{
+        value:AndroidCallService=>{let _=value.hold(callId,generation,at)?;},
+        null=>{return Err("Android call service is unavailable");}
+    }
+    let effects:CallLifecycleEffect[]=[_effect(CallLifecycleEffectKind.SetHeld,"Telecom call held"),
+        _effect(CallLifecycleEffectKind.StopMedia,"hold pauses media")];
+    return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,u64(0)));
+}
+
+export fn CallLifecycle.resume(self:&mut Self,callId:&string,generation:u64,
+    actionId:&string,nowMs:u64):Result<CallLifecycleResult,string>{
+    if self._closed{return Err("call lifecycle is closed");}
+    if self._config.platform==CallLifecyclePlatform.Macos||self._config.platform==CallLifecyclePlatform.Windows||
+        self._config.platform==CallLifecyclePlatform.Linux{
+        const result=match &mut self._desktop{value:CallDesktopRuntime=>value.applyAction(CallDesktopAction.Resume,callId,generation,nowMs)?,null=>{return Err("desktop call runtime is unavailable");}};
+        return Ok(_desktopResult(self,&result,u64(0),callId,generation));
+    }
+    const before=_status(&self._controller,callId,generation);
+    if self._config.platform==CallLifecyclePlatform.Ios{
+        const ack=_iosAction(self,actionId,callId,generation,CallKitActionKind.SetHeld,false,nowMs)?;
+        let effects:CallLifecycleEffect[]=[_effect(CallLifecycleEffectKind.SetHeld,"CallKit resume acknowledged"),
+            _effect(CallLifecycleEffectKind.StartMedia,"resume restarts media")];
+        return _ackResult(self,&ack,before,effects,callId,generation,u64(0));
+    }
+    match before{value:CallStatus=>{
+        if value==CallStatus.Active{return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));}
+        if _terminal(value){return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));}
+    },null=>{return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],u64(0)));}}
+    const event=_event(actionId,callId,generation,CallEventSource.System,CallEventKind.Resume,0);
+    const applied=self._controller.apply(event,nowMs)?;
+    if applied!=CallApplyKind.Applied{
+        return Ok(_result(self,_applyOutcome(applied),callId,generation,[],u64(0)));
+    }
+    const at=_androidTime(nowMs)?;
+    match &mut self._android{
+        value:AndroidCallService=>{let _=value.resume(callId,generation,at)?;},
+        null=>{return Err("Android call service is unavailable");}
+    }
+    let effects:CallLifecycleEffect[]=[_effect(CallLifecycleEffectKind.SetHeld,"Telecom call resumed"),
+        _effect(CallLifecycleEffectKind.StartMedia,"resume restarts media")];
+    return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,u64(0)));
+}
+
+fn _toggleMute(self:&mut CallLifecycle,callId:&string,generation:u64,actionId:&string,
+    nowMs:u64,muted:bool):Result<CallLifecycleResult,string>{
+    if self._closed{return Err("call lifecycle is closed");}
+    if self._config.platform==CallLifecyclePlatform.Macos||self._config.platform==CallLifecyclePlatform.Windows||
+        self._config.platform==CallLifecyclePlatform.Linux{
+        const action:CallDesktopAction=match muted{true=>CallDesktopAction.Mute,false=>CallDesktopAction.Unmute};
+        const result=match &mut self._desktop{value:CallDesktopRuntime=>value.applyAction(action,callId,generation,nowMs)?,null=>{return Err("desktop call runtime is unavailable");}};
+        return Ok(_desktopResult(self,&result,u64(0),callId,generation));
+    }
+    const before=_record(&self._controller,callId,generation);
+    match &before{value:CallRecord=>{
+        if value.muted==muted||_terminal(value.status){
+            return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));
+        }
+    },null=>{return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],u64(0)));}}
+    if self._config.platform==CallLifecyclePlatform.Ios{
+        const ack=_iosAction(self,actionId,callId,generation,CallKitActionKind.SetMuted,muted,nowMs)?;
+        if ack.disposition==CallKitActionDisposition.Fail{
+            const error=match &ack.error{text:string=>clone(text),null=>"CallKit mute action failed"};
+            if error.indexOf("stale")>=0||error.indexOf("unknown")>=0{
+                return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],u64(0)));
+            }
+            return Err(error);
+        }
+        const after=_record(&self._controller,callId,generation);
+        match after{value:CallRecord=>{
+            if value.muted!=muted{return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));}
+        },null=>{return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],u64(0)));}}
+        let effects:CallLifecycleEffect[]=[_effect(CallLifecycleEffectKind.SetMuted,"CallKit mute acknowledged")];
+        return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,u64(0)));
+    }
+    const kind:CallEventKind=match muted{true=>CallEventKind.Mute,false=>CallEventKind.Unmute};
+    const event=_event(actionId,callId,generation,CallEventSource.System,kind,0);
+    const applied=self._controller.apply(event,nowMs)?;
+    if applied!=CallApplyKind.Applied{
+        return Ok(_result(self,_applyOutcome(applied),callId,generation,[],u64(0)));
+    }
+    let effects:CallLifecycleEffect[]=[_effect(CallLifecycleEffectKind.SetMuted,"call mute changed")];
+    return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,u64(0)));
+}
+export fn CallLifecycle.mute(self:&mut Self,callId:&string,generation:u64,
+    actionId:&string,nowMs:u64):Result<CallLifecycleResult,string>=>_toggleMute(self,callId,generation,actionId,nowMs,true);
+export fn CallLifecycle.unmute(self:&mut Self,callId:&string,generation:u64,
+    actionId:&string,nowMs:u64):Result<CallLifecycleResult,string>=>_toggleMute(self,callId,generation,actionId,nowMs,false);
+
+export fn CallLifecycle.mediaConnected(self:&mut Self,callId:&string,generation:u64,
+    eventId:&string,nowMs:u64):Result<CallLifecycleResult,string>{
+    if self._closed{return Err("call lifecycle is closed");}
+    if self._config.platform==CallLifecyclePlatform.Macos||self._config.platform==CallLifecyclePlatform.Windows||
+        self._config.platform==CallLifecyclePlatform.Linux{
+        const result=match &mut self._desktop{value:CallDesktopRuntime=>value.onMediaConnected(callId,generation,eventId,nowMs)?,null=>{return Err("desktop call runtime is unavailable");}};
+        return Ok(_desktopResult(self,&result,u64(0),callId,generation));
+    }
+    const before=_status(&self._controller,callId,generation);
+    match before{value:CallStatus=>{if value==CallStatus.Active||value==CallStatus.Held||_terminal(value){
+        return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));
+    }},null=>{return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],u64(0)));}}
+    const event=_event(eventId,callId,generation,CallEventSource.Media,CallEventKind.MediaConnected,0);
+    const applied=self._controller.apply(event,nowMs)?;
+    if applied!=CallApplyKind.Applied{
+        return Ok(_result(self,_applyOutcome(applied),callId,generation,[],u64(0)));
+    }
+    if self._config.platform==CallLifecyclePlatform.Ios{
+        const route=match _ensureIosAudio(self){Ok(value)=>value,Err(error)=>{return Err(error);}};
+        match &mut self._iosAudio{
+            value:CallAudioSession=>{if value.snapshot().phase==CallAudioSessionPhase.Activating{let _=value.activated(route)?;}},
+            null=>{return Err("iOS call audio session is unavailable");}
+        }
+    }else{
+        const at=_androidTime(nowMs)?;
+        const serviceStatus=_androidCallStatus(self,callId,generation);
+        match &mut self._android{
+            service:AndroidCallService=>{
+                match serviceStatus{status:AndroidCallStatus=>{if status==AndroidCallStatus.Ringing||status==AndroidCallStatus.Connecting{let _=service.answer(callId,generation,at)?;}},null=>{}}
+            },
+            null=>{return Err("Android call service is unavailable");}
+        }
+    }
+    let effects:CallLifecycleEffect[]=[_effect(CallLifecycleEffectKind.StartMedia,"media connected"),
+        _effect(CallLifecycleEffectKind.StopRinging,"media connected")];
+    return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,u64(0)));
+}
+
+export fn CallLifecycle.decline(self:&mut Self,callId:&string,generation:u64,
+    actionId:&string,nowMs:u64):Result<CallLifecycleResult,string>=>_finish(self,callId,generation,actionId,nowMs,true);
+export fn CallLifecycle.end(self:&mut Self,callId:&string,generation:u64,
+    actionId:&string,nowMs:u64):Result<CallLifecycleResult,string>=>_finish(self,callId,generation,actionId,nowMs,false);
+
+fn _finish(self:&mut CallLifecycle,callId:&string,generation:u64,actionId:&string,
+    nowMs:u64,declineOnly:bool):Result<CallLifecycleResult,string>{
+    if self._closed{return Err("call lifecycle is closed");}
+    if self._config.platform==CallLifecyclePlatform.Macos||self._config.platform==CallLifecyclePlatform.Windows||
+        self._config.platform==CallLifecyclePlatform.Linux{
+        const action:CallDesktopAction=match declineOnly{true=>CallDesktopAction.Decline,false=>CallDesktopAction.End};
+        const result=match &mut self._desktop{value:CallDesktopRuntime=>value.applyAction(action,callId,generation,nowMs)?,null=>{return Err("desktop call runtime is unavailable");}};
+        return Ok(_desktopResult(self,&result,u64(0),callId,generation));
+    }
+    const beforeRecord=_record(&self._controller,callId,generation);
+    const record=match &beforeRecord{value:CallRecord=>clone(value),null=>{return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],u64(0)));}};
+    if _terminal(record.status){return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));}
+    const decline=declineOnly||(record.direction==CallDirection.Incoming&&record.status==CallStatus.Ringing);
+    if self._config.platform==CallLifecyclePlatform.Ios{
+        const ack=_iosAction(self,actionId,callId,generation,CallKitActionKind.End,true,nowMs)?;
+        let effects:CallLifecycleEffect[]=[];
+        if decline{effects.push(_effect(CallLifecycleEffectKind.DeclineSignal,"CallKit decline acknowledged"));}
+        else{effects.push(_effect(CallLifecycleEffectKind.HangupSignal,"CallKit end acknowledged"));}
+        effects.push(_effect(CallLifecycleEffectKind.StopMedia,"call media stopped"));
+        const result=_ackResult(self,&ack,record.status,effects,callId,generation,u64(0))?;
+        if result.outcome==CallLifecycleOutcome.Applied{_iosCleanup(self,callId,generation);}
+        return Ok(result);
+    }
+    const kind:CallEventKind=match decline{true=>CallEventKind.Decline,false=>CallEventKind.End};
+    const event=_event(actionId,callId,generation,CallEventSource.System,kind,0);
+    const applied=self._controller.apply(event,nowMs)?;
+    if applied!=CallApplyKind.Applied{
+        return Ok(_result(self,_applyOutcome(applied),callId,generation,[],u64(0)));
+    }
+    match &mut self._android{
+        value:AndroidCallService=>{
+            if decline{let _=value.decline(callId,generation)?;}else{let _=value.end(callId,generation,false)?;}
+        },
+        null=>{return Err("Android call service is unavailable");}
+    }
+    let effects:CallLifecycleEffect[]=[];
+    if decline{effects.push(_effect(CallLifecycleEffectKind.DeclineSignal,"Telecom decline accepted"));}
+    else{effects.push(_effect(CallLifecycleEffectKind.HangupSignal,"Telecom end accepted"));}
+    effects.push(_effect(CallLifecycleEffectKind.StopMedia,"call media stopped"));
+    return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,u64(0)));
+}
+
+export fn CallLifecycle.remoteEnded(self:&mut Self,callId:&string,generation:u64,
+    eventId:&string,nowMs:u64):Result<CallLifecycleResult,string>{
+    if self._closed{return Err("call lifecycle is closed");}
+    if self._config.platform==CallLifecyclePlatform.Macos||self._config.platform==CallLifecyclePlatform.Windows||
+        self._config.platform==CallLifecyclePlatform.Linux{
+        const result=match &mut self._desktop{value:CallDesktopRuntime=>value.onRemoteEnded(callId,generation,eventId,nowMs)?,null=>{return Err("desktop call runtime is unavailable");}};
+        return Ok(_desktopResult(self,&result,u64(0),callId,generation));
+    }
+    const before=_status(&self._controller,callId,generation);
+    match before{value:CallStatus=>{if _terminal(value){
+        return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));
+    }},null=>{return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],u64(0)));}}
+    const event=_event(eventId,callId,generation,CallEventSource.Signaling,CallEventKind.RemoteEnded,0);
+    const applied=self._controller.apply(event,nowMs)?;
+    if applied!=CallApplyKind.Applied{
+        return Ok(_result(self,_applyOutcome(applied),callId,generation,[],u64(0)));
+    }
+    if self._config.platform==CallLifecyclePlatform.Ios{
+        _iosCleanup(self,callId,generation);
+    }else{
+        match &mut self._android{
+            value:AndroidCallService=>{let _=value.end(callId,generation,false)?;},
+            null=>{return Err("Android call service is unavailable");}
+        }
+    }
+    let effects:CallLifecycleEffect[]=[_effect(CallLifecycleEffectKind.HangupSignal,"remote party ended"),
+        _effect(CallLifecycleEffectKind.StopMedia,"remote ended media")];
+    return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,u64(0)));
+}
+
+export fn CallLifecycle.expire(self:&mut Self,callId:&string,generation:u64,
+    eventId:&string,nowMs:u64):Result<CallLifecycleResult,string>{
+    if self._closed{return Err("call lifecycle is closed");}
+    if self._config.platform==CallLifecyclePlatform.Macos||self._config.platform==CallLifecyclePlatform.Windows||
+        self._config.platform==CallLifecyclePlatform.Linux{
+        const result=match &mut self._desktop{value:CallDesktopRuntime=>value.onInviteExpired(callId,generation,eventId,nowMs)?,null=>{return Err("desktop call runtime is unavailable");}};
+        return Ok(_desktopResult(self,&result,u64(0),callId,generation));
+    }
+    const beforeRecord=_record(&self._controller,callId,generation);
+    const record=match &beforeRecord{value:CallRecord=>clone(value),null=>{return Ok(_result(self,CallLifecycleOutcome.Stale,callId,generation,[],u64(0)));}};
+    if _terminal(record.status){return Ok(_result(self,CallLifecycleOutcome.Replay,callId,generation,[],u64(0)));}
+    const applied=self._controller.expire(callId,generation,eventId,nowMs)?;
+    if applied!=CallApplyKind.Applied{
+        return Ok(_result(self,_applyOutcome(applied),callId,generation,[],u64(0)));
+    }
+    if self._config.platform==CallLifecyclePlatform.Ios{
+        _iosCleanup(self,callId,generation);
+    }else{
+        match &mut self._android{
+            value:AndroidCallService=>{
+                if record.status==CallStatus.Ringing{let _=value.decline(callId,generation)?;}
+                else{let _=value.end(callId,generation,false)?;}
+            },
+            null=>{return Err("Android call service is unavailable");}
+        }
+    }
+    let effects:CallLifecycleEffect[]=[_effect(CallLifecycleEffectKind.StopRinging,"invitation expired"),
+        _effect(CallLifecycleEffectKind.StopMedia,"expired media")];
+    return Ok(_result(self,CallLifecycleOutcome.Applied,callId,generation,effects,u64(0)));
+}
+
+/// Completes one pending CallKit incoming report exactly once. Duplicate or
+/// late completions return false and never invoke a second completion path.
+export fn CallLifecycle.completeIosReport(self:&mut Self,callId:&string,generation:u64,
+    succeeded:bool,error:string|null):Result<bool,string>{
+    let index=0;while index<self._pendingReports.length{
+        if self._pendingReports[index].callId==callId&&self._pendingReports[index].callGeneration==generation{
+            const request=clone(self._pendingReports[index]);
+            const bridge=match &self._iosCallkit{value:CallKitBridge=>clone(value),null=>{return Err("iOS CallKit bridge is unavailable");}};
+            const packet=new CallKitReportCompletion{adapterGeneration:request.adapterGeneration,
+                operationId:request.operationId,completionToken:request.completionToken,
+                succeeded:succeeded,error:error};
+            bridge.postReportCompletion(&packet,self._config.executorId)?;
+            bridge.drain(self._config.executorId)?;
+            self._pendingReports.splice(index,1);
+            return Ok(true);
+        }
+        index+=1;
+    }
+    return Ok(false);
+}
+export fn CallLifecycle.registerIosPushToken(self:&mut Self,hex:&string,
+    environment:PushKitEnvironment,nowMs:u64):Result<bool,string>{
+    return match &mut self._iosPush{
+        value:CallPushKitCoordinator=>{return Ok(value.registerToken(hex,environment,nowMs)?.changed);},
+        null=>{return Err("iOS PushKit coordinator is unavailable");}
+    };
+}
+export fn CallLifecycle.completePush(self:&mut Self,token:u64):bool=>match &mut self._iosPush{
+    value:CallPushKitCoordinator=>{return value.complete(token);},
+    null=>{return false;}
+};
+export fn CallLifecycle.iosAudioActivated(self:&mut Self,route:CallAudioRoute):Result<null,string>{
+    match &mut self._iosAudio{
+        value:CallAudioSession=>{let _=value.activated(route)?;},
+        null=>{return Err("iOS call audio session is unavailable");}
+    }
+    self._iosAudioRoute=route;
+    return Ok(null);
+}
+export fn CallLifecycle.iosAudioDeactivated(self:&mut Self):Result<null,string>{
+    return match &mut self._iosAudio{
+        value:CallAudioSession=>{value.deactivated()?;return Ok(null);},
+        null=>{return Err("iOS call audio session is unavailable");}
+    };
+}
+
+/// Ends every live call and releases platform state. The CallController itself
+/// remains owned by the application and is not closed.
+export fn CallLifecycle.close(self:&mut Self,nowMs:u64):int{
+    if self._closed{return 0;}
+    const book=self._controller.snapshot();
+    let releases=0;let index=0;
+    while index<book.calls.length{
+        const call=clone(book.calls[index]);
+        if !_terminal(call.status){
+            const eventId="lifecycle-close:"+call.id+":"+toString(call.generation);
+            match _finish(self,&call.id,call.generation,&eventId,nowMs,false){
+                Ok(result)=>{if result.outcome==CallLifecycleOutcome.Applied{releases+=1;}},
+                Err(_)=>{}
+            }
+        }
+        index+=1;
+    }
+    self._closed=true;
+    match &mut self._desktop{value:CallDesktopRuntime=>{let _=value.close();},null=>{}}
+    match &mut self._android{value:AndroidCallService=>{let _=value.close();},null=>{}}
+    match &mut self._iosAudio{value:CallAudioSession=>{let _=value.close();},null=>{}}
+    match &mut self._iosPush{value:CallPushKitCoordinator=>{let _=value.close();},null=>{}}
+    while self._pendingReports.length>0{
+        const pendingCallId=clone(self._pendingReports[0].callId);
+        const pendingGeneration=self._pendingReports[0].callGeneration;
+        _cancelIosReport(self,&pendingCallId,pendingGeneration);
+    }
+    match &self._iosCallkit{value:CallKitBridge=>{let _=value.close(self._config.executorId);},null=>{}}
+    let _=self._push.close();
+    return releases;
+}

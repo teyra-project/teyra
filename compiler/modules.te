@@ -2,12 +2,14 @@ import {validateNativeSdk,nativeSdkSource} from "./native/sdk_sources";
 // Experimental source graph loader. Standard imports are recorded without
 // resolving their exported symbols. It is not yet the compiler's resolver.
 import { Source, Span } from "./source";
-import {readSourceFile} from "./source/file";
+import {readSourceFile, sourceFileInfo} from "./source/file";
+import {readFileBounded} from "./checked/files";
 import { ProjectManifestLocation, locateProjectManifest, readProjectManifest, parseProjectManifest, manifestDuplicateKey } from "./project/manifest";
 import { parseModuleWithExtension,parseEditorModuleWithExtension } from "./parser";
 import { PlainLexExtension } from "./lexer";
 import { LexExtension } from "./lexer_extension";
-import { ModuleTree, ModuleItemKind, ImportDeclaration, ForeignDeclaration, GenericParameter } from "./ast";
+import { ModuleTree, ModuleItemKind, ImportDeclaration, ForeignDeclaration, GenericParameter, AssetKind } from "./ast";
+import { assetDigest, assetKindName, assetLimit, assetModuleKey, generateAssetModule } from "./assets";
 import { selectTarget } from "./cfg";
 import { lowerGlobals } from "./global_lowering";
 import { Target, hostTarget } from "./target";
@@ -56,7 +58,13 @@ export fn LoadedModule.validatedNativeSdk(self:&Self):bool{
 }
 export struct ModuleEdge { from: int; target: int | null; path: string; standard: bool; span: Span; specifier: string = ""; }
 export struct ModuleInputSnapshot { path:string;bytes:u8[];absent:bool=false;standardBundle:bool=false; }
-export struct ModuleGraph { modules: LoadedModule[]; edges: ModuleEdge[]; absentSources: string[] = []; inputs:ModuleInputSnapshot[]=[]; packageRoots:string[]=[]; }
+// Compile-time provenance for one content-addressed embedded asset. Records are
+// never emitted into the program; sourcePath stays inside the compiler graph.
+export struct AssetRecord {
+    modulePath: string; kind: AssetKind; digest: string; byteLength: int;
+    sourcePath: string; importCount: int;
+}
+export struct ModuleGraph { modules: LoadedModule[]; edges: ModuleEdge[]; absentSources: string[] = []; inputs:ModuleInputSnapshot[]=[]; packageRoots:string[]=[]; assets:AssetRecord[]=[]; }
 struct WorkspacePackages {
     loaded: bool = false; root:string=""; entries: Map<string, string> = Map<string, string>.make();
     gitUrls:Map<string,string>=Map<string,string>.make();gitCommits:Map<string,string>=Map<string,string>.make();
@@ -802,6 +810,62 @@ fn readSource(path: &string,cache:&ModuleParseCache): Result<Source, ModuleError
         Err(error) => { return Err( problem(path, "invalid UTF-8 source at byte " + toString(error.offset), null)); },
     }
 }
+struct PendingAsset {
+    key: string; digest: string; source: string; path: string; bytes: u8[]; byteLength: int;
+}
+fn assetTooLarge(kind: AssetKind): string =>
+    assetKindName(kind) + " asset exceeds the " + toString(assetLimit(kind)) + " byte limit";
+// Asset specifiers are deliberately narrower than module specifiers: relative
+// project-tree paths only. Absolute, project-root (@/), package, drive-letter
+// and backslash-separated spellings are rejected before any filesystem access.
+fn checkAssetSpecifier(specifier: &string): Result<bool, string> {
+    if specifier.length == 0 || specifier.includes("\0") { return Err("asset import path must be nonempty and cannot contain NUL"); }
+    if specifier.includes("\\") { return Err("asset import paths use '/' separators"); }
+    if startsWith(specifier, "/") { return Err("asset import path must be relative; use './' or '../'"); }
+    if startsWith(specifier, "@") { return Err("asset import path must be a relative project-tree path"); }
+    if specifier.length >= 2 {
+        match codeUnitAt(specifier, 1) {
+            Ok(value) => { if value == 58 { return Err("asset import path must be relative; use './' or '../'"); } },
+            Err(_) => {},
+        }
+    }
+    if !startsWith(specifier, "./") && !startsWith(specifier, "../") {
+        return Err("asset import path must start with './' or '../'");
+    }
+    return Ok(true);
+}
+fn loadAsset(assetType: AssetKind, projectRoot: &string, importer: &string, specifier: &string,
+    found: &mut Map<string, int>): Result<PendingAsset, string> {
+    checkAssetSpecifier(specifier)?;
+    const folder = match parent(importer)? {
+        value: string => { value },
+        null => { return Err("asset importer has no parent directory"); },
+    };
+    const raw = join(folder, specifier)?;
+    if kind(raw)? == null { return Err("asset file does not exist"); }
+    let selected = "";
+    match checkedPath(raw, false, found) {
+        Ok(value) => { selected = value; },
+        Err(message) => { return Err(message); },
+    }
+    if !inside(projectRoot, selected) { return Err("asset import resolves outside the project root"); }
+    const limit = assetLimit(assetType);
+    match sourceFileInfo(selected) {
+        Ok(info) => { if info.size > u64(limit) { return Err(assetTooLarge(assetType)); } },
+        Err(_) => { return Err("asset file could not be inspected"); },
+    }
+    let bytes: u8[] = [];
+    match readFileBounded(selected, limit) {
+        Ok(value) => { bytes = value; },
+        Err(_) => { return Err("asset file could not be read or exceeds its byte limit"); },
+    }
+    if bytes.length > limit { return Err(assetTooLarge(assetType)); }
+    const digest = assetDigest(&bytes);
+    const key = assetModuleKey(assetType, &digest);
+    const generated = generateAssetModule(assetType, &bytes, &digest)?;
+    return Ok(new PendingAsset { key: key, digest: digest, source: generated, path: selected, byteLength: bytes.length, bytes: bytes });
+}
+
 fn parseSyntax<Hook: LexExtension>(path: &string, source: &Source, hook: &mut Hook, cache: &mut ModuleParseCache): Result<ModuleTree, ModuleError> {
     cache._parseRequests += 1;
     const standard = startsWith(path, "@embedded:"); let found: CachedModule | null = null;
@@ -872,13 +936,26 @@ export fn loadModuleGraphCachedWithSources<Hook: LexExtension, Provider: Virtual
     let pending: string[] = [first]; let modules: LoadedModule[] = []; let edges: ModuleEdge[] = [];
     let absent: string[] = []; let absentSet = Map<string,int>.make();
     let ids = Map<string, int>.make();
+    let assetSources = Map<string, string>.make(); let assetRecords = Map<string, int>.make();
+    let assetInputs = Map<string, int>.make(); let assets: AssetRecord[] = [];
     while pending.length > 0 {
         let path = "";
         match pending.pop() { null => { panic("pending module disappeared"); }, value: string => { path = value; } }
         if ids.has(path) { continue; }
         if modules.length >= 1024 { return Err( problem(path, "module graph exceeds 1024 source files", null)); }
         let source: Source | null = null;let nativeSdkIdentity:string|null=null;
-        if startsWith(path,"@native:"){
+        if startsWith(path,"@asset:") {
+            const generated = match assetSources.get(path) {
+                value: string => { value },
+                null => { return Err( problem(path, "generated asset module is missing", null)); },
+            };
+            let bytes: u8[] = [];
+            match utf8(generated) { Ok(value) => { bytes = value; }, Err(message) => { return Err( problem(path, message, null)); } }
+            match Source.fromBytes(bytes) {
+                Ok(value) => { source = value; },
+                Err(_) => { return Err( problem(path, "generated asset module is not UTF-8", null)); },
+            }
+        } else if startsWith(path,"@native:"){
             const name=slice(path,8,path.length);let os="";match &target.os{value:string=>{os=value;},null=>{return Err(problem(path,"native SDK imports require a target OS",null));}}
             let contents="";match nativeSdkSource(name,os){Ok(value)=>{contents=value;},Err(message)=>{return Err(problem(path,message,null));}}
             let bytes:u8[]=[];match utf8(contents){Ok(value)=>{bytes=value;},Err(message)=>{return Err(problem(path,message,null));}}
@@ -916,26 +993,58 @@ export fn loadModuleGraphCachedWithSources<Hook: LexExtension, Provider: Virtual
                         null => {},
                         name: string => {
                             if edges.length >= 65536 { return Err( problem(path, "module graph exceeds 65536 import declarations", clone<Span>(span))); }
-                            if startsWith(name, "std/") {
-                                edges.push(new ModuleEdge { from: index, target: null, path: name, standard: true, span: clone<Span>(span) });
-                            } else {
-                                let resolved = "";
-                                if startsWith(name,"@kernel:") || name=="@profile:arch" {
-                                    resolved = name;
-                                } else if startsWith(name,"native/"){
-                                    let os="";match &target.os{value:string=>{os=value;},null=>{return Err(problem(path,"native SDK imports require a target OS",clone<Span>(span)));}}
-                                    match validateNativeSdk(name,os,startsWith(path,"@native:")){Ok(_)=>{},Err(message)=>{return Err(problem(path,message,clone<Span>(span)));}}
-                                    resolved="@native:"+name;
-                                }else{match provider.virtualSource(name) {
-                                    contents: string => { resolved = "@extension:" + name; },
-                                    null => {
-                                        if startsWith(path, "@extension:")||startsWith(path,"@native:") { return Err( problem(path, "bundled modules must import a named SDK, extension or standard module", clone<Span>(span))); }
-                                        match resolve(root, path, name, target, found, absent, absentSet,cache,packages) { Ok(value) => { resolved = value; }, Err(error) => { return Err( problem(path, error, clone<Span>(span))); } }
-                                    },
-                                }
-                                }
-                                edges.push(new ModuleEdge { from: index, target: null, path: resolved, standard: false, span: clone<Span>(span), specifier: name });
-                                dependencies.push(resolved);
+                            match clone(imported.asset) {
+                                kind: AssetKind => {
+                                    if imported.names.length != 0 || imported.namespace != null {
+                                        return Err( problem(path, "asset imports bind exactly one default name", clone<Span>(span)));
+                                    }
+                                    const asset = match loadAsset(kind, root, path, name, found) {
+                                        Ok(value) => { value },
+                                        Err(message) => { return Err( problem(path, message, clone<Span>(span))); },
+                                    };
+                                    match assetSources.get(asset.key) {
+                                        value: string => { if value != asset.source { return Err( problem(path, "asset module identity collision", clone<Span>(span))); } },
+                                        null => { assetSources.set(clone(asset.key), clone(asset.source)); },
+                                    }
+                                    match assetRecords.get(asset.key) {
+                                        value: int => { assets[value].importCount += 1; },
+                                        null => {
+                                            if assets.length >= 65536 { return Err( problem(path, "module graph exceeds 65536 embedded assets", clone<Span>(span))); }
+                                            assetRecords.set(clone(asset.key), assets.length);
+                                            assets.push(new AssetRecord { modulePath: clone(asset.key), kind: kind, digest: clone(asset.digest),
+                                                byteLength: asset.byteLength, sourcePath: clone(asset.path), importCount: 1 });
+                                        },
+                                    }
+                                    if !assetInputs.has(asset.path) {
+                                        assetInputs.set(clone(asset.path), 1);
+                                        packages.inputs.push(new ModuleInputSnapshot { path: clone(asset.path), bytes: clone(asset.bytes) });
+                                    }
+                                    edges.push(new ModuleEdge { from: index, target: null, path: clone(asset.key), standard: false, span: clone<Span>(span), specifier: name });
+                                    dependencies.push(clone(asset.key));
+                                },
+                                null => {
+                                    if startsWith(name, "std/") {
+                                        edges.push(new ModuleEdge { from: index, target: null, path: name, standard: true, span: clone<Span>(span) });
+                                    } else {
+                                        let resolved = "";
+                                        if startsWith(name,"@kernel:") || name=="@profile:arch" {
+                                            resolved = name;
+                                        } else if startsWith(name,"native/"){
+                                            let os="";match &target.os{value:string=>{os=value;},null=>{return Err(problem(path,"native SDK imports require a target OS",clone<Span>(span)));}}
+                                            match validateNativeSdk(name,os,startsWith(path,"@native:")){Ok(_)=>{},Err(message)=>{return Err(problem(path,message,clone<Span>(span)));}}
+                                            resolved="@native:"+name;
+                                        }else{match provider.virtualSource(name) {
+                                            contents: string => { resolved = "@extension:" + name; },
+                                            null => {
+                                                if startsWith(path, "@extension:")||startsWith(path,"@native:") { return Err( problem(path, "bundled modules must import a named SDK, extension or standard module", clone<Span>(span))); }
+                                                match resolve(root, path, name, target, found, absent, absentSet,cache,packages) { Ok(value) => { resolved = value; }, Err(error) => { return Err( problem(path, error, clone<Span>(span))); } }
+                                            },
+                                        }
+                                        }
+                                        edges.push(new ModuleEdge { from: index, target: null, path: resolved, standard: false, span: clone<Span>(span), specifier: name });
+                                        dependencies.push(resolved);
+                                    }
+                                },
                             }
                         },
                     }
@@ -960,7 +1069,7 @@ export fn loadModuleGraphCachedWithSources<Hook: LexExtension, Provider: Virtual
         i += 1;
     }
     let inputs=clone(packages.inputs);
-    return Ok(new ModuleGraph { modules: modules, edges: edges, absentSources: absent, inputs:inputs, packageRoots:clone(packages.packageRoots) });
+    return Ok(new ModuleGraph { modules: modules, edges: edges, absentSources: absent, inputs:inputs, packageRoots:clone(packages.packageRoots), assets:assets });
 }
 
 export fn loadModuleGraphWithExtension<Hook: LexExtension>(projectRoot: &string, entry: &string,

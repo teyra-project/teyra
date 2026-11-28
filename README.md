@@ -1,5 +1,7 @@
 # Teyra
 
+[Optional chaining и nullish coalescing](docs/optional-chaining.md): `?.`, `??` и `??=` только для явных `T | null`, с однократным вычислением, сужением и нативным codegen.
+
 [Типизированные native API](docs/native-sdk.md): системные SDK через `native/<os>/<package>`, обычные импорты, проверка target и навигация LSP.
 
 [Нативный JSX](docs/jsx.md): `<Component />` прямо в `.te`, обычный `teyra`, без `jsx!`, macro-файла и отдельного драйвера.

@@ -101,10 +101,21 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   native storage or ORM metadata; `@optional` controls required/presence
   semantics and rejects conflicting defaults. `Pick`/`Omit`/`Partial`/
   `Required` preserve the declared wire metadata.
+- Schema tags, constraints and registry: `@tag` emits `x-teyra-tag`; numeric,
+  text and dynamic-array bounds plus text `@pattern` validate in documents,
+  typed codecs and `std/schema_value`; `SchemaId`/`SchemaRegistry` provide
+  exact typed lookup without untyped casts. Fixed/sized arrays and protobuf
+  tags remain cut.
 - Nullable hidden-owner views: `borrows x: T | null` lowers to `&T | null`,
   supports views stored through caller holders, and keeps escape, owner-move
-  and mutation rejection. Cross-function view summaries and `CycleGuard`
-  remain deferred.
+  and mutation rejection.
+- Cross-function hidden-view summaries: view parameters and returns are checked
+  against the caller's owner, with move/mutation/escape rejection across the
+  call boundary. Generic/dynamic summaries and public `CycleGuard` remain cut.
+- Exported `Result<T,E>` inference: a fully omitted exported result is accepted
+  only when the body proves one concrete, stable payload; direct `Ok`/`Err`,
+  generic/overloaded exports and reference/dynamic/callable payloads require an
+  explicit annotation.
 - Target parsing no longer invents deployment versions for bare macOS, iOS,
   Linux, Windows or Android triples; unknown versions stay `null` so API
   floors fail closed. Platform subsystem facades left the eager prelude
@@ -119,6 +130,11 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   for partial maps. The x86_64 QEMU gate covers HPET and VGA registers plus
   fail-closed bounds, read-only, closed and window cases; DMA/SMP/interrupts
   remain absent.
+- Hosted atomics: `std/mem/atomic.Atomic<T>` covers admitted bool and
+  1/2/4/8-byte integer scalars with load/store orders, swap, fetch-add/sub,
+  compare-exchange and fence. `Atomic<Shared<T>>`, floats, strings, records,
+  `u128` and zero-width types stay rejected; atomic scalars are the only new
+  Send+Sync values. SMP publication remains future work.
 
 ### Backend middleware and transport
 

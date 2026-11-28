@@ -238,8 +238,17 @@ __attribute__((used)) uint64_t vr_cpu_feature_mask(void) {
 
 /* ARMv8 CRC32C (Castagnoli) primitive used by an @target("crc32") variant.
    The function is called only after the resolver observes CRC32 support, so
-   the instruction is never executed on a baseline-only host. */
-__attribute__((used)) uint32_t vr_crc32c_hw(uint32_t crc, const uint8_t *data, size_t length) {
+   the instruction is never executed on a baseline-only host.
+   The function-level target attribute is required for device iOS builds:
+   clang otherwise assembles this body for the baseline apple-ios triple,
+   where crc32cx/crc32cb are rejected even though the runtime resolver gates
+   the call. Baseline call sites stay in baseline-compiled functions. */
+#if defined(__APPLE__) && defined(__aarch64__)
+#define VR_CRC32C_TARGET __attribute__((target("+crc")))
+#else
+#define VR_CRC32C_TARGET
+#endif
+__attribute__((used)) VR_CRC32C_TARGET uint32_t vr_crc32c_hw(uint32_t crc, const uint8_t *data, size_t length) {
 #if defined(__APPLE__) && defined(__aarch64__)
     while (length >= 8) {
         uint64_t word = 0;

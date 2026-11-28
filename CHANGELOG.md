@@ -28,6 +28,14 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   run in parameter order. Overloads prefer candidates that need no default.
   Reference/default modes, duplicate/mixed/unknown names and missing required
   arguments have stable diagnostics. See `docs/function-defaults.md`.
+- Compile-time asset imports: `import data from "./test.json" with { type: "json" };`
+  plus `text` and `bytes`, with content-addressed embedding, bounded sizes,
+  project-root confinement and no runtime path lookup. Freestanding profiles,
+  URLs, globs and directory assets remain cut.
+- Optional chaining and nullish coalescing: `receiver?.field`, `?.method()`,
+  `?.[index]`, `??` and `??=` over explicit `T | null` unions, with
+  single-evaluation codegen and narrowing. No `undefined` exists; optional
+  callable calls and assignment through `?.` remain cut.
 
 ## 0.106.0 — 2026-11-26
 

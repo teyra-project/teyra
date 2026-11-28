@@ -2,11 +2,13 @@
 // response parsing and the checked access-token cache. No network call is
 // reported as success unless the endpoint returns an access token.
 import {clone} from "std/memory";
-import {codeUnitAt, fromUtf8} from "std/text";
+import {codeUnitAt, fromUtf8, utf8} from "std/text";
 import {Json, parse} from "std/json";
 import {Future} from "std/tasks";
 import {unixMillis, monotonicNanos} from "std/time";
 import {FcmAccessToken, FcmOAuthPlan, FcmTokenCache, fcmTokenCache} from "std/notifications/push/platform";
+import {PushRequestPlan, PushTransportResponse} from "std/notifications/push/provider";
+import {PushErrorClass, PushProviderKind} from "std/notifications/push/core";
 
 export const MAX_FCM_RESPONSE: int = 65536;
 
@@ -100,16 +102,24 @@ export fn cacheFcmToken(cache: &FcmTokenCache, body: &string, nowSeconds: i64): 
 }
 // One token exchange. A fresh cached token is returned without a network call.
 @cfg(os == "macos" || os == "linux" || os == "windows") {
-    import {ByteRequest, Header, fetchBytesUntil} from "std/net";
-    // One token exchange. A fresh cached token is returned without a network call.
-    export async fn fetchFcmAccessToken(cacheValue: FcmTokenCache, planValue: FcmOAuthPlan): Result<string, string> {
+    import {ByteRequest, Header, fetchBytesBoundedUntil, fetchBytesUntil} from "std/net";
+    fn _tokenStatusClass(status: int): PushErrorClass {
+        if status == 401 || status == 403 { return PushErrorClass.Authentication; }
+        if status == 429 { return PushErrorClass.RateLimited; }
+        if status >= 500 && status < 600 { return PushErrorClass.Server; }
+        return PushErrorClass.Permanent;
+    }
+    // One classified token exchange. A fresh cached token is returned without a
+    // network call. Status and transport failures are classes only; no endpoint
+    // body or assertion is carried into the error.
+    export async fn fetchFcmAccessTokenClassified(cacheValue: FcmTokenCache, planValue: FcmOAuthPlan): Result<string, PushErrorClass> {
         let cache = cacheValue;
         const plan = planValue;
         const nowSeconds = unixMillis() / i64(1000);
         match cache.fresh(nowSeconds) {
             value: string => { return Ok(value); }, null => {}
         }
-        const tokenRequest = fcmTokenRequest(&plan)?;
+        const tokenRequest = match fcmTokenRequest(&plan) {Ok(value) => value, Err(_) => { return Err(PushErrorClass.Permanent); }};
         let request = ByteRequest.make(&tokenRequest.method, &tokenRequest.url);
         let headerIndex = 0;
         while headerIndex < tokenRequest.headers.length {
@@ -118,17 +128,69 @@ export fn cacheFcmToken(cache: &FcmTokenCache, body: &string, nowSeconds: i64): 
         }
         request.body = clone(tokenRequest.body);
         const deadline = monotonicNanos() + u64(30000000000);
-        const response = (await fetchBytesUntil(&request, deadline))?;
-        if response.status != 200 { return Err("FCM token endpoint returned HTTP " + response.status.toString()); }
-        if response.body.length > MAX_FCM_RESPONSE { return Err("FCM token response exceeds 64 KiB"); }
-        const responseText = fromUtf8(clone(response.body))?;
-        const token = _parseToken(&responseText, nowSeconds)?;
-        if token.expiresAtSeconds <= nowSeconds { return Err("FCM token expires before its refresh window"); }
-        cache.publish(&token.token, token.expiresAtSeconds)?;
+        const response = match await fetchBytesUntil(&request, deadline) {Ok(value) => value, Err(_) => { return Err(PushErrorClass.Network); }};
+        if response.status != 200 { return Err(_tokenStatusClass(response.status)); }
+        if response.body.length > MAX_FCM_RESPONSE { return Err(PushErrorClass.Permanent); }
+        const responseText = match fromUtf8(clone(response.body)) {Ok(value) => value, Err(_) => { return Err(PushErrorClass.Permanent); }};
+        const token = match _parseToken(&responseText, nowSeconds) {Ok(value) => value, Err(_) => { return Err(PushErrorClass.Permanent); }};
+        if token.expiresAtSeconds <= nowSeconds { return Err(PushErrorClass.Permanent); }
+        match cache.publish(&token.token, token.expiresAtSeconds) {
+            Ok(_) => {}, Err(_) => { return Err(PushErrorClass.Permanent); }
+        }
         return Ok(token.token);
+    }
+    export async fn fetchFcmAccessToken(cacheValue: FcmTokenCache, planValue: FcmOAuthPlan): Result<string, string> {
+        return match await fetchFcmAccessTokenClassified(cacheValue, planValue) {
+            Ok(value) => Ok(value), Err(_) => Err("FCM token exchange failed")
+        };
+    }
+    fn _sendHeader(name: &string, value: &string): Result<null, string> {
+        if name.length < 1 || name.length > 128 || value.length > 4096 { return Err("FCM request header is outside its bound"); }
+        let index = 0;
+        while index < name.length {
+            const unit = match codeUnitAt(name, index) { Ok(value) => int(value), Err(_) => -1 };
+            if unit < 33 || unit > 126 || unit == 58 { return Err("FCM request header name is invalid"); }
+            index += 1;
+        }
+        index = 0;
+        while index < value.length {
+            const unit = match codeUnitAt(value, index) { Ok(value) => int(value), Err(_) => -1 };
+            if unit == 10 || unit == 13 || unit == 0 { return Err("FCM request header value contains a control character"); }
+            index += 1;
+        }
+        return Ok(null);
+    }
+    // One FCM v1 send. The provider plan is already built and bounded; this
+    // adapter performs only the HTTPS request and returns the status/body for
+    // the shared classifier. Authorization never appears in an error.
+    export async fn sendFcmRequest(request: PushRequestPlan, deadlineNanos: u64): Result<PushTransportResponse, string> {
+        if request.provider != PushProviderKind.Fcm { return Err("FCM transport received a non-FCM request plan"); }
+        if request.method != "POST" { return Err("FCM request method must be POST"); }
+        if request.url.length < 9 || request.url.length > 4096 || !request.url.startsWith("https://") { return Err("FCM request URL must be HTTPS"); }
+        if request.headers.length > 64 { return Err("FCM request has too many headers"); }
+        if request.body.length > 4096 { return Err("FCM request body exceeds 4 KiB"); }
+        if deadlineNanos <= monotonicNanos() { return Err("FCM delivery deadline expired before connect"); }
+        let byteRequest = ByteRequest.make(&request.method, &request.url);
+        let index = 0;
+        while index < request.headers.length {
+            const header = &request.headers[index];
+            _sendHeader(&header.name, &header.value)?;
+            byteRequest.headers.push(new Header {name: clone(header.name), value: clone(header.value)});
+            index += 1;
+        }
+        byteRequest.body = match utf8(&request.body) {
+            Ok(value) => value, Err(_) => { return Err("FCM request body is not valid UTF-8 text"); }
+        };
+        const response = (await fetchBytesBoundedUntil(&byteRequest, deadlineNanos, MAX_FCM_RESPONSE))?;
+        if response.body.length > MAX_FCM_RESPONSE { return Err("FCM response exceeds 64 KiB"); }
+        let body = "";
+        if response.body.length > 0 { body = fromUtf8(clone(response.body))?; }
+        return Ok(new PushTransportResponse {status: response.status, body: body});
     }
 }
 @cfg(os != "macos" && os != "linux" && os != "windows") {
     export async fn fetchFcmAccessToken(cacheValue: FcmTokenCache, planValue: FcmOAuthPlan): Result<string, string> => Err("FCM token exchange requires a desktop TLS HTTP client");
+    export async fn fetchFcmAccessTokenClassified(cacheValue: FcmTokenCache, planValue: FcmOAuthPlan): Result<string, PushErrorClass> => Err(PushErrorClass.Permanent);
+    export async fn sendFcmRequest(request: PushRequestPlan, deadlineNanos: u64): Result<PushTransportResponse, string> => Err("FCM delivery requires a desktop TLS HTTP client");
 }
 export fn fcmOAuthCache(): FcmTokenCache => fcmTokenCache();

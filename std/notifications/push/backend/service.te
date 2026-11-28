@@ -1,0 +1,572 @@
+// Bounded APNs/FCM backend delivery service. Requests are validated and
+// deduplicated by the shared push queue, provider requests are built by
+// std/notifications/push/provider and platform, and the only network boundary
+// is an injected asynchronous transport. Outcomes contain no token, body or
+// authorization value. The token registry, queue and outcomes are process-local
+// by design: durable storage is an explicit integration cut, not implied.
+import {clone, share, read, write} from "std/memory";
+import {Json, JsonEntry, parse, stringify} from "std/json";
+import {codeUnitAt} from "std/text";
+import {Future} from "std/tasks";
+import {monotonicNanos} from "std/time";
+import {
+    ApnsConfig, FcmConfig, PushContent, PushOptions, PushPriority, PushPushType, PushRequestPlan,
+    PushTransportResponse, apnsPayload, apnsRequest, fcmPayload, fcmRequest, pushProviderError
+} from "std/notifications/push/provider";
+import {
+    FcmOAuthPlan, FcmTokenCache, PushJwtSigner, apnsConfigWithJwt, apnsJwt, fcmOAuthPlanAt, fcmTokenCache
+} from "std/notifications/push/platform";
+import {
+    PushDeliveryStatus, PushEnqueueResult, PushEnvironment, PushErrorClass, PushMessage, PushProviderKind,
+    PushQueue, PushQueueEntry, PushRetryPolicy, PushToken, PushTokenRegistration, PushTokenState,
+    classifyPushResponse, expirePushToken, pushQueue, pushRetryPolicy, pushStatusAfterError
+} from "std/notifications/push/core";
+import {
+    MAX_PUSH_TOKEN_RECORDS, PushTokenRecord, PushTokenStore, pushTokenStore
+} from "std/notifications/push/backend/tokens";
+import {
+    ApnsPushConfig, FcmPushConfig, PushBackendConfig
+} from "std/notifications/push/backend/config";
+import {nativeApnsSend, nativeApnsSigner} from "std/notifications/push/native";
+import {nativeRsaJwtSigner, nativeRsaSha256Signature, pushRsaAvailability} from "std/notifications/push/native/crypto";
+import {fetchFcmAccessTokenClassified, sendFcmRequest} from "std/notifications/push/native/fcm";
+
+export const MAX_PUSH_OUTCOMES: int = 1024;
+export const MAX_PUSH_BACKEND_ATTEMPTS: int = 16;
+
+export struct PushBackendTransport {
+    send: fn(&PushRequestPlan): Future<Result<PushTransportResponse, string>>;
+}
+export struct FcmTokenPort {
+    fetch: fn(&FcmOAuthPlan): Future<Result<string, PushErrorClass>>;
+}
+export struct ApnsBackendCredentials {
+    topic: string;
+    teamId: string;
+    keyId: string;
+    environment: PushEnvironment;
+    signer: PushJwtSigner;
+}
+export struct FcmBackendCredentials {
+    projectId: string;
+    clientEmail: string;
+    tokenUri: string;
+    signer: PushJwtSigner;
+    tokens: FcmTokenPort;
+}
+export struct PushBackendProviders {
+    apns: ApnsBackendCredentials | null;
+    fcm: FcmBackendCredentials | null;
+}
+export struct PushBackendOptions {
+    queueCapacity: int = 1024;
+    dedupCapacity: int = 4096;
+    tokenCapacity: int = MAX_PUSH_TOKEN_RECORDS;
+    revisionHistory: int = 4;
+    outcomeCapacity: int = 512;
+    maxAttempts: int = 4;
+    baseDelayMillis: u64 = u64(1000);
+    maximumDelayMillis: u64 = u64(60000);
+    apnsTokenLifetimeSeconds: i64 = i64(2700);
+    transportDeadlineMillis: int = 30000;
+}
+export struct PushDeliveryRequest {
+    messageId: string;
+    installationId: string;
+    accountId: string;
+    provider: PushProviderKind;
+    content: PushContent;
+    collapseId: string | null;
+    expiresAtMillis: i64 | null;
+    pushType: PushPushType;
+}
+export struct PushDeliveryOutcome {
+    messageId: string;
+    installationId: string;
+    provider: PushProviderKind;
+    status: PushDeliveryStatus;
+    errorClass: PushErrorClass;
+    httpStatus: int;
+    attempt: int;
+    atMillis: i64;
+}
+export fn PushDeliveryOutcome.toJson(self: &Self): Json => Json.Object([
+    new JsonEntry {key: "message_id", value: Json.String(clone(self.messageId))},
+    new JsonEntry {key: "installation_id", value: Json.String(clone(self.installationId))},
+    new JsonEntry {key: "provider", value: Json.String(_providerName(self.provider))},
+    new JsonEntry {key: "status", value: Json.String(_statusName(self.status))},
+    new JsonEntry {key: "error_class", value: Json.String(_errorName(self.errorClass))},
+    new JsonEntry {key: "http_status", value: Json.Number(self.httpStatus.toString())},
+    new JsonEntry {key: "attempt", value: Json.Number(self.attempt.toString())},
+    new JsonEntry {key: "at_millis", value: Json.Number(self.atMillis.toString())}
+]);
+struct _PushOutcomeState {
+    items: PushDeliveryOutcome[];
+    capacity: int;
+}
+export struct PushOutcomeStore {
+    private _state: Shared<_PushOutcomeState>;
+}
+export fn pushOutcomeStore(capacity: int): Result<PushOutcomeStore, string> {
+    if capacity < 1 || capacity > MAX_PUSH_OUTCOMES { return Err("push outcome capacity must be in 1..1024"); }
+    return Ok(new PushOutcomeStore {_state: share(new _PushOutcomeState {items: [], capacity: capacity})});
+}
+export fn PushOutcomeStore.record(self: &Self, outcome: &PushDeliveryOutcome): void {
+    write(self._state, state => {
+        if state.items.length >= state.capacity { state.items.splice(0, 1); }
+        state.items.push(clone(outcome));
+    });
+}
+export fn PushOutcomeStore.recent(self: &Self, limit: int): PushDeliveryOutcome[] {
+    if limit < 1 { return []; }
+    return read(self._state, state => {
+        let start = 0;
+        if state.items.length > limit { start = state.items.length - limit; }
+        let output: PushDeliveryOutcome[] = [];
+        let index = start;
+        while index < state.items.length {
+            output.push(clone(state.items[index]));
+            index += 1;
+        }
+        return output;
+    });
+}
+export fn PushOutcomeStore.count(self: &Self): int => read(self._state, state => state.items.length);
+
+struct _PushEnvelope {
+    accountId: string;
+    pushType: PushPushType;
+    content: PushContent;
+}
+struct _ApnsJwtCell {
+    token: string;
+    expiresAtSeconds: i64;
+}
+struct _PlanFailure {
+    errorClass: PushErrorClass;
+    status: PushDeliveryStatus;
+}
+export struct PushBackendService {
+    private _tokens: PushTokenStore;
+    private _queue: PushQueue;
+    private _outcomes: PushOutcomeStore;
+    private _providers: PushBackendProviders;
+    private _transport: PushBackendTransport;
+    private _retry: PushRetryPolicy;
+    private _apnsJwt: Shared<_ApnsJwtCell>;
+    private _apnsLifetimeSeconds: i64;
+}
+fn _unit(value: &string, index: int): int => match codeUnitAt(value, index) {Ok(unit) => int(unit), Err(_) => -1};
+fn _simple(value: &string, maximum: int): bool {
+    if value.length < 1 || value.length > maximum { return false; }
+    let index = 0;
+    while index < value.length {
+        const unit = _unit(value, index);
+        const allowed = unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 || unit == 45 || unit == 46 || unit == 95 || unit == 58 || unit == 47 || unit == 61 || unit == 43;
+        if !allowed { return false; }
+        index += 1;
+    }
+    return true;
+}
+fn _providerName(value: PushProviderKind): string => match value {
+    PushProviderKind.Apns => "apns", PushProviderKind.Fcm => "fcm", PushProviderKind.WebPush => "webpush",
+};
+fn _statusName(value: PushDeliveryStatus): string => match value {
+    PushDeliveryStatus.Queued => "queued", PushDeliveryStatus.Retry => "retry", PushDeliveryStatus.Delivered => "delivered",
+    PushDeliveryStatus.Rejected => "rejected", PushDeliveryStatus.TokenInvalid => "token_invalid",
+    PushDeliveryStatus.Expired => "expired", PushDeliveryStatus.Duplicate => "duplicate",
+};
+fn _errorName(value: PushErrorClass): string => match value {
+    PushErrorClass.None => "none", PushErrorClass.Authentication => "authentication", PushErrorClass.Permanent => "permanent",
+    PushErrorClass.RateLimited => "rate_limited", PushErrorClass.Server => "server", PushErrorClass.Network => "network",
+    PushErrorClass.TokenInvalid => "token_invalid",
+};
+export fn pushProviderName(value: PushProviderKind): string => _providerName(value);
+export fn pushDeliveryStatusName(value: PushDeliveryStatus): string => _statusName(value);
+export fn pushErrorClassName(value: PushErrorClass): string => _errorName(value);
+fn _pushTypeName(value: PushPushType): string => match value {
+    PushPushType.Alert => "alert", PushPushType.Background => "background", PushPushType.Voip => "voip",
+    PushPushType.Complication => "complication", PushPushType.Fileprovider => "fileprovider",
+    PushPushType.Mdm => "mdm", PushPushType.Location => "location",
+};
+export fn parsePushPushType(value: &string): Result<PushPushType, string> {
+    if value == "alert" { return Ok(PushPushType.Alert); }
+    if value == "background" { return Ok(PushPushType.Background); }
+    if value == "voip" { return Ok(PushPushType.Voip); }
+    if value == "complication" { return Ok(PushPushType.Complication); }
+    if value == "fileprovider" { return Ok(PushPushType.Fileprovider); }
+    if value == "mdm" { return Ok(PushPushType.Mdm); }
+    if value == "location" { return Ok(PushPushType.Location); }
+    return Err("push type must be alert, background, voip, complication, fileprovider, mdm or location");
+}
+fn _contentJson(value: &PushContent): Json {
+    let entries: JsonEntry[] = [
+        new JsonEntry {key: "title", value: Json.String(clone(value.title))},
+        new JsonEntry {key: "body", value: Json.String(clone(value.body))}
+    ];
+    let data: JsonEntry[] = [];
+    let index = 0;
+    while index < value.dataKeys.length {
+        data.push(new JsonEntry {key: clone(value.dataKeys[index]), value: Json.String(clone(value.dataValues[index]))});
+        index += 1;
+    }
+    entries.push(new JsonEntry {key: "data", value: Json.Object(data)});
+    match value.badge {count: int => {entries.push(new JsonEntry {key: "badge", value: Json.Number(count.toString())});}, null => {}}
+    match value.sound {text: string => {entries.push(new JsonEntry {key: "sound", value: Json.String(clone(text))});}, null => {}}
+    match value.category {text: string => {entries.push(new JsonEntry {key: "category", value: Json.String(clone(text))});}, null => {}}
+    match value.threadId {text: string => {entries.push(new JsonEntry {key: "thread_id", value: Json.String(clone(text))});}, null => {}}
+    entries.push(new JsonEntry {key: "mutable_content", value: Json.Boolean(value.mutableContent)});
+    return Json.Object(entries);
+}
+fn _optionalText(value: &Json, key: &string, maximum: int): Result<string|null, string> {
+    return match value.get(key) {
+        found: Json => match &found {
+            Json.Null() => Ok(null), Json.String(text) => {
+                if text.length > maximum { return Err("push content text exceeds its bound"); }
+                return Ok(clone(text));
+            }, _ => Err("push content field must be text")
+        }, null => Ok(null)
+    }
+}
+struct _DataFields {keys: string[]; values: string[];}
+fn _dataFields(value: &Json): Result<_DataFields, string> {
+    let keys: string[] = [];
+    let values: string[] = [];
+    match &value {
+        Json.Null() => {}, Json.Object(fields) => {
+            if fields.length > 32 { return Err("push content has too many data fields"); }
+            let index = 0;
+            while index < fields.length {
+                if fields[index].key.length < 1 || fields[index].key.length > 64 { return Err("push content data key is invalid"); }
+                match &fields[index].value {
+                    Json.String(text) => {
+                        if text.length > 1024 { return Err("push content data value exceeds its bound"); }
+                        keys.push(clone(fields[index].key));
+                        values.push(clone(text));
+                    }, _ => { return Err("push content data values must be text"); }
+                }
+                index += 1;
+            }
+        }, _ => { return Err("push content data must be an object"); }
+    }
+    return Ok(new _DataFields {keys: keys, values: values});
+}
+fn _badgeField(value: &Json): Result<int|null, string> {
+    return match value.get("badge") {
+        found: Json => match &found {
+            Json.Number(_) => match found.asInt() {Ok(number) => Ok(number), Err(_) => Err("push content badge must be an integer")},
+            _ => Err("push content badge must be an integer")
+        }, null => Ok(null)
+    };
+}
+fn _contentFromJson(value: &Json): Result<PushContent, string> {
+    const title = match _optionalText(value, "title", 2048)? {text: string => text, null => ""};
+    const body = match _optionalText(value, "body", 4096)? {text: string => text, null => ""};
+    let data = new _DataFields {keys: [], values: []};
+    match value.get("data") {
+        found: Json => { data = _dataFields(&found)?; }, null => {}
+    }
+    const badge = _badgeField(value)?;
+    const sound = _optionalText(value, "sound", 64)?;
+    const category = _optionalText(value, "category", 128)?;
+    const threadId = _optionalText(value, "thread_id", 128)?;
+    const mutableContent = value.boolOr("mutable_content", false);
+    return Ok(new PushContent {
+        title: title, body: body, dataKeys: clone(data.keys), dataValues: clone(data.values), badge: badge,
+        sound: sound, category: category, threadId: threadId, mutableContent: mutableContent
+    });
+}
+fn _envelopeText(accountId: &string, pushType: PushPushType, content: &PushContent): Result<string, string> {
+    const document = Json.Object([
+        new JsonEntry {key: "account", value: Json.String(clone(accountId))},
+        new JsonEntry {key: "push_type", value: Json.String(_pushTypeName(pushType))},
+        new JsonEntry {key: "content", value: _contentJson(content)}
+    ]);
+    return match stringify(&document) {Ok(value) => Ok(value), Err(_) => Err("push content could not be encoded")};
+}
+fn _envelopeFromText(text: &string): Result<_PushEnvelope, string> {
+    if text.length < 2 || text.length > 4096 { return Err("push message envelope is outside its bound"); }
+    const document = match parse(text) {Ok(value) => value, Err(_) => { return Err("push message envelope is malformed"); }};
+    const account = match document.get("account") {
+        found: Json => match &found {Json.String(text) => {
+            if text.length < 1 || text.length > 128 { return Err("push message account is invalid"); }
+            clone(text)
+        }, _ => { return Err("push message account is invalid"); }}, null => { return Err("push message account is missing"); }
+    };
+    const pushTypeText = match document.get("push_type") {
+        found: Json => match &found {Json.String(text) => clone(text), _ => { return Err("push message type is invalid"); }},
+        null => { return Err("push message type is missing"); }
+    };
+    const pushType = parsePushPushType(&pushTypeText)?;
+    const contentJson = match document.get("content") {found: Json => found, null => { return Err("push message content is missing"); }};
+    const content = _contentFromJson(&contentJson)?;
+    return Ok(new _PushEnvelope {accountId: account, pushType: pushType, content: content});
+}
+fn _options(message: &PushMessage, pushType: PushPushType): PushOptions => new PushOptions {
+    priority: PushPriority.High, pushType: pushType, expirationMillis: message.expiresAtMillis, collapseId: message.collapseId
+};
+fn _validateProviders(providers: &PushBackendProviders): Result<null, string> {
+    match &providers.apns {
+        value: ApnsBackendCredentials => {
+            if !_simple(&value.topic, 256) || !_simple(&value.teamId, 64) || !_simple(&value.keyId, 64) { return Err("APNs backend credentials contain invalid identifiers"); }
+        }, null => {}
+    }
+    match &providers.fcm {
+        value: FcmBackendCredentials => {
+            if !_simple(&value.projectId, 128) { return Err("FCM backend project ID is invalid"); }
+            if value.clientEmail.length < 3 || value.clientEmail.length > 256 || value.clientEmail.indexOf("@") <= 0 { return Err("FCM backend client email is invalid"); }
+            if value.tokenUri.length < 9 || !value.tokenUri.startsWith("https://") { return Err("FCM backend token URI must be HTTPS"); }
+        }, null => {}
+    }
+    if providers.apns == null && providers.fcm == null { return Err("push backend requires at least one provider"); }
+    return Ok(null);
+}
+export fn pushBackendService(providers: &PushBackendProviders, transport: &PushBackendTransport, options: &PushBackendOptions): Result<PushBackendService, string> {
+    _validateProviders(providers)?;
+    if options.apnsTokenLifetimeSeconds < 1 || options.apnsTokenLifetimeSeconds > 3540 { return Err("APNs provider-token lifetime must be in 1..3540 seconds"); }
+    const queue = pushQueue(options.queueCapacity, options.dedupCapacity)?;
+    const tokens = pushTokenStore(options.tokenCapacity, options.revisionHistory)?;
+    const outcomes = pushOutcomeStore(options.outcomeCapacity)?;
+    const retry = pushRetryPolicy(options.maxAttempts, options.baseDelayMillis, options.maximumDelayMillis)?;
+    return Ok(new PushBackendService {
+        _tokens: tokens, _queue: queue, _outcomes: outcomes, _providers: clone(providers), _transport: clone(transport),
+        _retry: retry, _apnsJwt: share(new _ApnsJwtCell {token: "", expiresAtSeconds: i64(0)}),
+        _apnsLifetimeSeconds: options.apnsTokenLifetimeSeconds
+    });
+}
+export fn PushBackendService.tokens(self: &Self): PushTokenStore => clone(self._tokens);
+export fn PushBackendService.outcomes(self: &Self): PushOutcomeStore => clone(self._outcomes);
+export fn PushBackendService.pending(self: &Self): PushQueueEntry[] => self._queue.pending();
+export fn PushBackendService.pendingCount(self: &Self): int => self._queue.pendingCount();
+export fn PushBackendService.registerToken(self: &Self, token: &PushToken, nowMillis: i64): Result<PushTokenRegistration, string> => self._tokens.register(token, nowMillis);
+export fn PushBackendService.unregisterToken(self: &Self, installationId: &string, accountId: &string, provider: PushProviderKind, revision: u64, nowMillis: i64): Result<PushTokenRegistration, string> => self._tokens.unregister(installationId, accountId, provider, revision, nowMillis);
+fn _duplicateOutcome(request: &PushDeliveryRequest, nowMillis: i64): PushDeliveryOutcome => new PushDeliveryOutcome {
+    messageId: clone(request.messageId), installationId: clone(request.installationId), provider: request.provider,
+    status: PushDeliveryStatus.Duplicate, errorClass: PushErrorClass.None, httpStatus: 0, attempt: 0, atMillis: nowMillis
+};
+export fn PushBackendService.enqueue(self: &Self, request: &PushDeliveryRequest, nowMillis: i64): Result<PushEnqueueResult, string> {
+    if request.messageId.length < 1 || request.messageId.length > 128 { return Err("push message ID must be 1..128 characters"); }
+    if request.installationId.length < 1 || request.installationId.length > 128 { return Err("push installation ID must be 1..128 characters"); }
+    if request.accountId.length < 1 || request.accountId.length > 128 { return Err("push account ID must be 1..128 characters"); }
+    if request.provider == PushProviderKind.WebPush { return Err("the push backend delivers APNs and FCM only"); }
+    const record = match self._tokens.current(&request.installationId, &request.accountId, request.provider) {
+        value: PushTokenRecord => value, null => { return Err("push installation has no active token for this account and provider"); }
+    };
+    match apnsPayload(&request.content) {Ok(_) => {}, Err(message) => { return Err(message); }}
+    if request.provider == PushProviderKind.Fcm {
+        match fcmPayload(&request.content, &record.token.token) {Ok(_) => {}, Err(message) => { return Err(message); }}
+    }
+    if expirePushToken(&record.token, nowMillis) != PushTokenState.Active {
+        let ignored = self._tokens.expire(&request.installationId, &request.accountId, request.provider, nowMillis);
+        return Err("push installation token has expired");
+    }
+    const payload = _envelopeText(&request.accountId, request.pushType, &request.content)?;
+    const message = new PushMessage {
+        messageId: clone(request.messageId), installationId: clone(request.installationId), provider: request.provider,
+        payload: payload, collapseId: request.collapseId, expiresAtMillis: request.expiresAtMillis
+    };
+    const result = self._queue.enqueue(&message, nowMillis)?;
+    if result.status == PushDeliveryStatus.Duplicate {
+        const outcome = _duplicateOutcome(request, nowMillis);
+        self._outcomes.record(&outcome);
+    }
+    return Ok(result);
+}
+fn _pendingEntry(queue: &PushQueue, messageId: &string, installationId: &string): PushQueueEntry | null {
+    const entries = queue.pending();
+    let index = 0;
+    while index < entries.length {
+        if entries[index].message.messageId == messageId && entries[index].message.installationId == installationId { return clone(entries[index]); }
+        index += 1;
+    }
+    return null;
+}
+export async fn PushBackendService.deliver(self: Self, request: PushDeliveryRequest, nowMillis: i64) -> Result<PushDeliveryOutcome, string> {
+    const enqueued = self.enqueue(&request, nowMillis)?;
+    if !enqueued.queued { return Ok(_duplicateOutcome(&request, nowMillis)); }
+    const entry = match _pendingEntry(&self._queue, &request.messageId, &request.installationId) {
+        value: PushQueueEntry => value, null => { return Err("push message was not retained by the queue"); }
+    };
+    return await _deliverEntry(self, entry, nowMillis);
+}
+export async fn PushBackendService.deliverDue(self: Self, nowMillis: i64) -> Result<int, string> {
+    const due = self._queue.due(nowMillis);
+    let processed = 0;
+    let index = 0;
+    while index < due.length {
+        const ignored = await _deliverEntry(clone(self), clone(due[index]), nowMillis);
+        processed += 1;
+        index += 1;
+    }
+    return Ok(processed);
+}
+fn _apnsAuthorization(service: &PushBackendService, credentials: &ApnsBackendCredentials, nowSeconds: i64): Result<string, string> {
+    const cached = read(service._apnsJwt, cell => {
+        if cell.token.length > 0 && cell.expiresAtSeconds > nowSeconds { return clone(cell.token); }
+        return "";
+    });
+    if cached.length > 0 { return Ok(cached); }
+    const token = apnsJwt(&credentials.teamId, &credentials.keyId, nowSeconds, clone(credentials.signer))?;
+    write(service._apnsJwt, cell => {
+        cell.token = clone(token);
+        cell.expiresAtSeconds = nowSeconds + service._apnsLifetimeSeconds;
+    });
+    return Ok(token);
+}
+fn _apnsPlan(service: &PushBackendService, binding: &PushToken, envelope: &_PushEnvelope, message: &PushMessage, nowMillis: i64): Result<PushRequestPlan, string> {
+    const credentials = match &service._providers.apns {
+        value: ApnsBackendCredentials => clone(value), null => { return Err("APNs is not configured for this backend"); }
+    };
+    const nowSeconds = nowMillis / i64(1000);
+    const authorization = _apnsAuthorization(service, &credentials, nowSeconds)?;
+    const base = new ApnsConfig {
+        topic: clone(credentials.topic), teamId: clone(credentials.teamId), keyId: clone(credentials.keyId),
+        environment: credentials.environment, authorization: () => Err("APNs authorization is supplied by the backend")
+    };
+    const config = apnsConfigWithJwt(&base, &authorization)?;
+    const options = _options(message, envelope.pushType);
+    return apnsRequest(&config, binding, &message.messageId, &envelope.content, &options, nowMillis);
+}
+async fn _fcmPlan(service: PushBackendService, binding: PushToken, envelope: _PushEnvelope, message: PushMessage, nowMillis: i64) -> Result<PushRequestPlan, _PlanFailure> {
+    const credentials = match &service._providers.fcm {
+        value: FcmBackendCredentials => clone(value), null => { return Err(new _PlanFailure {errorClass: PushErrorClass.Permanent, status: PushDeliveryStatus.Rejected}); }
+    };
+    const nowSeconds = nowMillis / i64(1000);
+    const plan = match fcmOAuthPlanAt(&credentials.projectId, &credentials.clientEmail, &credentials.tokenUri, nowSeconds, clone(credentials.signer)) {
+        Ok(value) => value, Err(_) => { return Err(new _PlanFailure {errorClass: PushErrorClass.Authentication, status: PushDeliveryStatus.Rejected}); }
+    };
+    const tokens = clone(credentials.tokens);
+    const access = match await tokens.fetch(&plan) {
+        Ok(value) => value, Err(errorClass) => { return Err(new _PlanFailure {errorClass: errorClass, status: pushStatusAfterError(errorClass)}); }
+    };
+    const config = new FcmConfig {projectId: clone(credentials.projectId), authorization: () => Ok(clone(access))};
+    const options = _options(&message, envelope.pushType);
+    return match fcmRequest(&config, &binding, &message.messageId, &envelope.content, &options, nowMillis) {
+        Ok(value) => Ok(value), Err(_) => Err(new _PlanFailure {errorClass: PushErrorClass.Permanent, status: PushDeliveryStatus.Rejected})
+    };
+}
+fn _settle(service: &PushBackendService, message: &PushMessage, status: PushDeliveryStatus, errorClass: PushErrorClass, httpStatus: int, attempt: int, nowMillis: i64) -> Result<PushDeliveryOutcome, string> {
+    let finalStatus = status;
+    let finalAttempt = attempt;
+    if status == PushDeliveryStatus.Delivered {
+        const ignored = service._queue.delivered(&message.messageId, &message.installationId)?;
+    } else {
+        const decision = service._queue.failed(&message.messageId, &message.installationId, status, &service._retry, nowMillis)?;
+        finalStatus = decision.status;
+        finalAttempt = decision.attempt;
+    }
+    const outcome = new PushDeliveryOutcome {
+        messageId: clone(message.messageId), installationId: clone(message.installationId), provider: message.provider,
+        status: finalStatus, errorClass: errorClass, httpStatus: httpStatus, attempt: finalAttempt, atMillis: nowMillis
+    };
+    service._outcomes.record(&outcome);
+    return Ok(outcome);
+}
+async fn _sendPlan(service: PushBackendService, binding: PushToken, plan: PushRequestPlan, message: PushMessage, attempt: int, nowMillis: i64) -> Result<PushDeliveryOutcome, string> {
+    const transport = clone(service._transport);
+    const response = match await transport.send(&plan) {
+        Ok(value) => value, Err(_) => { return _settle(&service, &message, PushDeliveryStatus.Retry, PushErrorClass.Network, 0, attempt, nowMillis); }
+    };
+    const providerError = pushProviderError(&response.body);
+    const errorClass = classifyPushResponse(response.status, providerError);
+    if errorClass == PushErrorClass.None {
+        return _settle(&service, &message, PushDeliveryStatus.Delivered, PushErrorClass.None, response.status, attempt, nowMillis);
+    }
+    if errorClass == PushErrorClass.TokenInvalid {
+        let ignored = service._tokens.invalidate(&binding, nowMillis);
+    }
+    return _settle(&service, &message, pushStatusAfterError(errorClass), errorClass, response.status, attempt, nowMillis);
+}
+async fn _deliverEntry(service: PushBackendService, entry: PushQueueEntry, nowMillis: i64) -> Result<PushDeliveryOutcome, string> {
+    const message = clone(entry.message);
+    const attempt = entry.attempt + 1;
+    match message.expiresAtMillis {
+        expiry: i64 => {
+            if expiry <= nowMillis { return _settle(&service, &message, PushDeliveryStatus.Expired, PushErrorClass.Permanent, 0, attempt, nowMillis); }
+        }, null => {}
+    }
+    const envelope = match _envelopeFromText(&message.payload) {
+        Ok(value) => value, Err(_) => { return _settle(&service, &message, PushDeliveryStatus.Rejected, PushErrorClass.Permanent, 0, attempt, nowMillis); }
+    };
+    const ignoredExpiry = service._tokens.expire(&message.installationId, &envelope.accountId, message.provider, nowMillis);
+    const record = match service._tokens.currentByInstallation(&message.installationId, message.provider) {
+        Ok(value) => value, Err(_) => { return _settle(&service, &message, PushDeliveryStatus.Rejected, PushErrorClass.Permanent, 0, attempt, nowMillis); }
+    };
+    const binding = match record {
+        value: PushTokenRecord => clone(value.token), null => {
+            return _settle(&service, &message, PushDeliveryStatus.TokenInvalid, PushErrorClass.TokenInvalid, 0, attempt, nowMillis);
+        }
+    };
+    if binding.accountId != envelope.accountId {
+        return _settle(&service, &message, PushDeliveryStatus.Rejected, PushErrorClass.Permanent, 0, attempt, nowMillis);
+    }
+    if expirePushToken(&binding, nowMillis) != PushTokenState.Active {
+        return _settle(&service, &message, PushDeliveryStatus.TokenInvalid, PushErrorClass.TokenInvalid, 0, attempt, nowMillis);
+    }
+    if message.provider == PushProviderKind.Apns {
+        const plan = match _apnsPlan(&service, &binding, &envelope, &message, nowMillis) {
+            Ok(value) => value, Err(_) => { return _settle(&service, &message, PushDeliveryStatus.Rejected, PushErrorClass.Authentication, 0, attempt, nowMillis); }
+        };
+        return await _sendPlan(service, binding, plan, message, attempt, nowMillis);
+    }
+    if message.provider == PushProviderKind.Fcm {
+        const plan = match await _fcmPlan(clone(service), clone(binding), clone(envelope), clone(message), nowMillis) {
+            Ok(value) => value, Err(failure) => { return _settle(&service, &message, failure.status, failure.errorClass, 0, attempt, nowMillis); }
+        };
+        return await _sendPlan(service, binding, plan, message, attempt, nowMillis);
+    }
+    return _settle(&service, &message, PushDeliveryStatus.Rejected, PushErrorClass.Permanent, 0, attempt, nowMillis);
+}
+export fn fcmAccessTokenPort(cache: FcmTokenCache): FcmTokenPort => new FcmTokenPort {
+    fetch: plan => fetchFcmAccessTokenClassified(clone(cache), clone(plan))
+};
+export fn nativePushBackendTransport(deadlineMillis: int): PushBackendTransport {
+    let bounded = deadlineMillis;
+    if bounded < 1 { bounded = 1; }
+    if bounded > 120000 { bounded = 120000; }
+    return new PushBackendTransport {
+        send: plan => {
+            const deadline = monotonicNanos() + u64(bounded) * u64(1000000);
+            if plan.provider == PushProviderKind.Apns { return nativeApnsSend(plan, deadline); }
+            if plan.provider == PushProviderKind.Fcm { return sendFcmRequest(clone(plan), deadline); }
+            return Future.ready(Err("push backend transport accepts APNs and FCM only"));
+        }
+    };
+}
+fn _environment(value: &string): Result<PushEnvironment, string> {
+    if value == "sandbox" { return Ok(PushEnvironment.Sandbox); }
+    if value == "production" { return Ok(PushEnvironment.Production); }
+    return Err("APNs environment must be sandbox or production");
+}
+export fn pushBackendServiceFromConfig(config: PushBackendConfig, options: PushBackendOptions): Result<PushBackendService, string> {
+    let apns: ApnsBackendCredentials | null = null;
+    match &config.apns {
+        value: ApnsPushConfig => {
+            const signer = nativeApnsSigner(&value.keyPath)?;
+            apns = new ApnsBackendCredentials {
+                topic: clone(value.topic), teamId: clone(value.teamId), keyId: clone(value.keyId),
+                environment: _environment(&value.environment)?, signer: signer
+            };
+        }, null => {}
+    }
+    let fcm: FcmBackendCredentials | null = null;
+    match &config.fcm {
+        value: FcmPushConfig => {
+            if !pushRsaAvailability().rs256 { return Err("native RS256 signing is unavailable for FCM service-account credentials"); }
+            let secret = clone(value.privateKey);
+            const pem = secret.expose();
+            match nativeRsaSha256Signature(&pem, "teyra-fcm-key-probe") {
+                Ok(_) => {}, Err(message) => { return Err(message); }
+            }
+            const signer = nativeRsaJwtSigner(&pem);
+            secret.zeroize();
+            fcm = new FcmBackendCredentials {
+                projectId: clone(value.projectId), clientEmail: clone(value.clientEmail), tokenUri: clone(value.tokenUri),
+                signer: signer, tokens: fcmAccessTokenPort(fcmTokenCache())
+            };
+        }, null => {}
+    }
+    const providers = new PushBackendProviders {apns: apns, fcm: fcm};
+    const transport = nativePushBackendTransport(options.transportDeadlineMillis);
+    return pushBackendService(&providers, &transport, &options);
+}

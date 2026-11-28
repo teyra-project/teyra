@@ -20,6 +20,14 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   dynamic-array destructuring remain cuts.
 - Documentation: `docs/destructuring-and-array-spread.md`. Fixtures:
   `tests/fixtures/destructuring` and `tests/fixtures/array_spread`.
+- Function parameters support trailing defaults, and calls accept named
+  arguments (`fn serve(host: string, port: int = 8080)`,
+  `serve(port: 9000, host: "0.0.0.0")`). Defaults are checked in the declaring
+  module, compiled as private zero-argument initializers and evaluated once
+  per call. Supplied arguments keep source evaluation order; omitted defaults
+  run in parameter order. Overloads prefer candidates that need no default.
+  Reference/default modes, duplicate/mixed/unknown names and missing required
+  arguments have stable diagnostics. See `docs/function-defaults.md`.
 
 ## 0.106.0 — 2026-11-26
 

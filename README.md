@@ -116,6 +116,8 @@ Teyra — экспериментальный нативный язык с рас
 
 В0.56 добавлены [defaults параметров generics](docs/generic-defaults.md): типы, const values и constructors, зависимые defaults, обычный вывод с приоритетом над fallback, методы и aliases. Сохраняются нативные layouts, tree shaking и статические владельцы ссылок. [Пример](examples/generic-defaults.te).
 
+Добавлены [defaults параметров функций и именованные аргументы](docs/function-defaults.md): trailing defaults, `serve(host: "…")`, проверка на месте объявления, порядок вычисления и native-инициализаторы без повторного вычисления. Методы, static/dynamic методы и callable values пока явно отклоняют этот синтаксис.
+
 В0.55 добавлена [глобальная reactivity](docs/reactivity-global.md): stores, computed, events и effects работают без внешнего scoped. [Нативные default providers](docs/context-defaults.md) сохраняют masking, owned snapshots и lifecycle shutdown. UI и остальной план продолжают реализовываться. [Пример](examples/reactivity-global.te).
 
 В0.54 добавлены [асинхронные effects](docs/effects.md): typed lifecycle, per-scope pending/inFlight, variants, handler overrides и отмена вместе с дочерними задачами. [CancellationSource/Token](docs/cancellation.md) будят native continuations. Глобальная активация добавлена в0.55; UI и остальные блоки продолжают реализовываться. [Пример](examples/effects.te).

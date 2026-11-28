@@ -1,0 +1,405 @@
+// Bounded chat hub with monotonic sequence ids, resume-after-reconnect and
+// per-client queues.
+//
+// The broker is the only sequence authority: a publish returns the sequence
+// assigned by the broker, and frames enter sessions through `pump()`. A hub
+// keeps a bounded replay of the most recent frames. `join(client, resumeAfter)`
+// either starts at "now" (null), replays the whole retained window (0) or
+// replays every frame after `resumeAfter`. A request older than the retained
+// window fails with `ChatErrorKind.ReplayGap` instead of silently skipping.
+//
+// Every session has an independent bounded queue. `DropOldest` keeps a slow
+// client connected and reports the dropped sequence range; `Disconnect` closes
+// the session on overflow. Closing a session removes it from the hub
+// immediately. The hub is caller-driven and uses no threads.
+import {
+    ChatBroker, ChatBrokerBatch, ChatBrokerFrame
+}
+from "std/chat/broker";
+import {
+    clone, read, share, write
+}
+from "std/memory";
+export const CHAT_MAX_REPLAY: int = 4096;
+export const CHAT_MAX_QUEUE: int = 1024;
+export const CHAT_MAX_BODY_BYTES: int = 65536;
+export const CHAT_MAX_AUTHOR_BYTES: int = 128;
+export const CHAT_MAX_CLIENT_BYTES: int = 128;
+export enum ChatOverflowPolicy {
+    DropOldest, Disconnect
+}
+export struct ChatLimits {
+    maxReplay: int = 128;
+    maxQueue: int = 64;
+    maxBodyBytes: int = 4096;
+    maxAuthorBytes: int = 128;
+    overflow: ChatOverflowPolicy = ChatOverflowPolicy.DropOldest;
+}
+export enum ChatErrorKind {
+    Invalid, Closed, ReplayGap, Broker
+}
+export struct ChatError {
+    kind: ChatErrorKind;
+    message: string;
+    oldest: u64;
+}
+export struct ChatMessage {
+    seq: u64;
+    author: string;
+    body: string;
+}
+export struct ChatPoll {
+    messages: ChatMessage[];
+    dropped: u64;
+    lostFrom: u64;
+    lostTo: u64;
+    disconnected: bool;
+}
+export struct ChatPumpResult {
+    applied: int;
+    brokerDropped: u64;
+}
+export struct ChatPublishResult {
+    seq: u64;
+    applied: int;
+}
+struct _SessionState {
+    queue: ChatMessage[];
+    capacity: int;
+    dropped: u64;
+    lostFrom: u64;
+    lostTo: u64;
+    closed: bool;
+}
+struct _SessionEntry {
+    id: u64;
+    client: string;
+    state: Shared<_SessionState>;
+}
+struct _HubState {
+    limits: ChatLimits;
+    broker: dyn ChatBroker;
+    replay: ChatMessage[];
+    lastApplied: u64;
+    nextSession: u64;
+    sessions: _SessionEntry[];
+    brokerDropped: u64;
+    closed: bool;
+}
+export struct ChatHub {
+    private _state: Shared<_HubState>;
+}
+export struct ChatSession {
+    private _hub: Shared<_HubState>;
+    private _state: Shared<_SessionState>;
+    private _id: u64;
+    private _client: string;
+}
+fn _error(kind: ChatErrorKind, message:&string, oldest: u64): ChatError => new ChatError {
+    kind: kind, message: message, oldest: oldest
+};
+fn _validText(value:&string, maxBytes: int, allowEmpty: bool): bool {
+    if value.length == 0 {
+        return allowEmpty;
+    }
+    if value.length>maxBytes {
+        return false;
+    }
+    let index = 0;
+    while index<value.length {
+        const unit = match value.codeUnitAt(index) {
+            Ok(current) => current, Err(_) => {
+                return false;
+            }
+        };
+        if unit<32 || unit == 127 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validateLimits(limits:&ChatLimits): Result<null, ChatError>{
+    if limits.maxReplay<1 || limits.maxReplay>CHAT_MAX_REPLAY {
+        return Err(_error(ChatErrorKind.Invalid, "chat maxReplay must be in 1..4096", u64(0)));
+    }
+    if limits.maxQueue<1 || limits.maxQueue>CHAT_MAX_QUEUE {
+        return Err(_error(ChatErrorKind.Invalid, "chat maxQueue must be in 1..1024", u64(0)));
+    }
+    if limits.maxBodyBytes<1 || limits.maxBodyBytes>CHAT_MAX_BODY_BYTES {
+        return Err(_error(ChatErrorKind.Invalid, "chat maxBodyBytes must be in 1..65536", u64(0)));
+    }
+    if limits.maxAuthorBytes<1 || limits.maxAuthorBytes>CHAT_MAX_AUTHOR_BYTES {
+        return Err(_error(ChatErrorKind.Invalid, "chat maxAuthorBytes must be in 1..128", u64(0)));
+    }
+    return Ok(null);
+}
+fn _oldest(hub:&_HubState): u64 {
+    if hub.replay.length>0 {
+        return hub.replay[0].seq;
+    }
+    return hub.lastApplied + u64(1);
+}
+export fn ChatHub.make(broker: dyn ChatBroker, limits: ChatLimits): Result<ChatHub, ChatError>{
+    _validateLimits(&limits)?;
+    return Ok(new ChatHub {
+        _state: share(new _HubState {
+            limits: limits, broker: broker, replay: [], lastApplied: u64(0), nextSession: u64(0), sessions: [], brokerDropped: u64(0), closed: false
+        })
+    });
+}
+export fn ChatHub.sequence(self:&Self): u64 => read(self._state, hub => hub.lastApplied);
+export fn ChatHub.oldestSequence(self:&Self): u64 => read(self._state, hub => _oldest(hub));
+export fn ChatHub.online(self:&Self): int => read(self._state, hub => {
+    let count = 0; let index = 0; while index<hub.sessions.length {
+        if !read(hub.sessions[index].state, state => state.closed) {
+            count += 1;
+        }
+        index += 1;
+    }
+    return count;
+});
+export fn ChatHub.brokerDropped(self:&Self): u64 => read(self._state, hub => hub.brokerDropped);
+export fn ChatHub.isClosed(self:&Self): bool => read(self._state, hub => hub.closed);
+fn _markLost(state:&mut _SessionState, from: u64, to: u64) {
+    if state.dropped == u64(0) || from<state.lostFrom {
+        state.lostFrom = from;
+    }
+    if to>state.lostTo {
+        state.lostTo = to;
+    }
+    state.dropped += u64(1);
+}
+// Returns false when the session is closed and must be removed from the hub.
+fn _deliver(state:&Shared<_SessionState>, message:&ChatMessage, policy: ChatOverflowPolicy): bool => write(state, session => {
+    if session.closed {
+        return false;
+    }
+    if session.queue.length>=session.capacity {
+        if policy == ChatOverflowPolicy.Disconnect {
+            session.closed = true; session.queue = []; return false;
+        }
+        const removed = session.queue.splice(0, 1); if removed.length>0 {
+            _markLost(session, removed[0].seq, removed[0].seq);
+        }
+    }
+    session.queue.push(new ChatMessage {
+        seq: message.seq, author: clone(message.author), body: clone(message.body)
+    }); return true;
+});
+// Pull broker frames and fan them out. A sequence gap is recorded on every
+// affected session so a reconnecting client can ask for a fresh replay.
+export fn ChatHub.pump(self:&Self, maxFrames: int): Result<ChatPumpResult, ChatError>{
+    if maxFrames<1 || maxFrames>65536 {
+        return Err(_error(ChatErrorKind.Invalid, "chat pump limit must be in 1..65536", u64(0)));
+    }
+    const closed = read(self._state, hub => hub.closed);
+    if closed {
+        return Err(_error(ChatErrorKind.Closed, "chat hub is closed", u64(0)));
+    }
+    const drained: Result<ChatBrokerBatch, string>=write(self._state, hub => {
+        if hub.closed {
+            return Err("chat hub is closed");
+        }
+        return hub.broker.drain(maxFrames);
+    });
+    const batch = match drained {
+        Ok(value) => value, Err(message) => {
+            return Err(_error(ChatErrorKind.Broker, message, u64(0)));
+        }
+    };
+    if batch.dropped>0 {
+        write(self._state, hub => {
+            hub.brokerDropped += batch.dropped;
+        });
+    }
+    if batch.frames.length == 0 {
+        return Ok(new ChatPumpResult {
+            applied: 0, brokerDropped: batch.dropped
+        });
+    }
+    const result = write(self._state, hub => {
+        let applied = 0; let frameIndex = 0; while frameIndex<batch.frames.length {
+            const frame = clone(batch.frames[frameIndex]); if frame.seq <= hub.lastApplied {
+                frameIndex += 1; continue;
+            }
+            if hub.lastApplied>u64(0) && frame.seq>hub.lastApplied + u64(1) {
+                let sessionIndex = 0; while sessionIndex<hub.sessions.length {
+                    write(clone(hub.sessions[sessionIndex].state), session => {
+                        _markLost(session, hub.lastApplied + u64(1), frame.seq - u64(1));
+                    }); sessionIndex += 1;
+                }
+            }
+            const message = new ChatMessage {
+                seq: frame.seq, author: clone(frame.author), body: clone(frame.body)
+            }; hub.replay.push(clone(message)); if hub.replay.length>hub.limits.maxReplay {
+                hub.replay.splice(0, 1);
+            }
+            hub.lastApplied = frame.seq; let sessionIndex = 0; while sessionIndex<hub.sessions.length {
+                const alive = _deliver(clone(hub.sessions[sessionIndex].state),&message, hub.limits.overflow); sessionIndex += 1;
+            }
+            applied += 1; frameIndex += 1;
+        }
+        let kept: _SessionEntry[] = []; let index = 0; while index<hub.sessions.length {
+            if !read(hub.sessions[index].state, state => state.closed) {
+                kept.push(clone(hub.sessions[index]));
+            }
+            index += 1;
+        }
+        hub.sessions = kept; return applied;
+    });
+    return Ok(new ChatPumpResult {
+        applied: result, brokerDropped: batch.dropped
+    });
+}
+export fn ChatHub.publish(self:&Self, author:&string, body:&string): Result<ChatPublishResult, ChatError>{
+    const limits = read(self._state, hub => clone(hub.limits));
+    if read(self._state, hub => hub.closed) {
+        return Err(_error(ChatErrorKind.Closed, "chat hub is closed", u64(0)));
+    }
+    if !_validText(author, limits.maxAuthorBytes, false) {
+        return Err(_error(ChatErrorKind.Invalid, "chat author is empty, oversized or contains control characters", u64(0)));
+    }
+    if !_validText(body, limits.maxBodyBytes, true) {
+        return Err(_error(ChatErrorKind.Invalid, "chat body is oversized or contains control characters", u64(0)));
+    }
+    const published: Result<u64, string>=write(self._state, hub => {
+        if hub.closed {
+            return Err("chat hub is closed");
+        }
+        return hub.broker.publish(author, body);
+    });
+    const seq = match published {
+        Ok(value) => value, Err(message) => {
+            return Err(_error(ChatErrorKind.Broker, message, u64(0)));
+        }
+    };
+    const pumped = match self.pump(1024) {
+        Ok(value) => value, Err(message) => {
+            return Err(message);
+        }
+    };
+    return Ok(new ChatPublishResult {
+        seq: seq, applied: pumped.applied
+    });
+}
+export fn ChatHub.join(self:&Self, client:&string, resumeAfter: u64 | null): Result<ChatSession, ChatError>{
+    const capacity = read(self._state, hub => hub.limits.maxQueue);
+    return self.joinWith(client, resumeAfter, capacity);
+}
+// Join with an explicit per-session queue capacity. The hub-wide limit still
+// bounds replay retention and body sizes; this bound lets a caller give one
+// slow connection a smaller or larger queue than its peers.
+export fn ChatHub.joinWith(self:&Self, client:&string, resumeAfter: u64 | null, queueCapacity: int): Result<ChatSession, ChatError>{
+    const limits = read(self._state, hub => clone(hub.limits));
+    if read(self._state, hub => hub.closed) {
+        return Err(_error(ChatErrorKind.Closed, "chat hub is closed", u64(0)));
+    }
+    if !_validText(client, CHAT_MAX_CLIENT_BYTES, false) {
+        return Err(_error(ChatErrorKind.Invalid, "chat client id is empty, oversized or contains control characters", u64(0)));
+    }
+    if queueCapacity<1 || queueCapacity>CHAT_MAX_QUEUE {
+        return Err(_error(ChatErrorKind.Invalid, "chat session queue capacity must be in 1..1024", u64(0)));
+    }
+    const session: Result<ChatSession, ChatError>=write(self._state, hub => {
+        const oldest = _oldest(hub); let after = hub.lastApplied; match &resumeAfter {
+            value: u64 => {
+                if value<after {
+                    after = value;
+                }
+            }, null => {}
+        }
+        if resumeAfter != null && after + u64(1)<oldest && hub.lastApplied>=oldest {
+            return Err(_error(ChatErrorKind.ReplayGap, "chat replay window no longer contains the requested position", oldest));
+        }
+        let queue: ChatMessage[] = []; let dropped = u64(0); let lostFrom = u64(0); let lostTo = u64(0); let index = 0; while index<hub.replay.length {
+            const message = clone(hub.replay[index]); if message.seq>after {
+                queue.push(clone(message));
+            }
+            index += 1;
+        }
+        if queue.length>queueCapacity {
+            const excess = queue.length - queueCapacity; let removed = 0; while removed<excess {
+                const item = queue.splice(0, 1); if item.length>0 {
+                    dropped += u64(1); if lostFrom == u64(0) {
+                        lostFrom = item[0].seq;
+                    }
+                    lostTo = item[0].seq;
+                }
+                removed += 1;
+            }
+        }
+        hub.nextSession += 1; const id = hub.nextSession; const state = share(new _SessionState {
+            queue: queue, capacity: queueCapacity, dropped: dropped, lostFrom: lostFrom, lostTo: lostTo, closed: false
+        }); let kept: _SessionEntry[] = []; let existing = 0; while existing<hub.sessions.length {
+            if hub.sessions[existing].client == client {
+                write(clone(hub.sessions[existing].state), current => {
+                    current.closed = true;
+                });
+            } else {
+                kept.push(clone(hub.sessions[existing]));
+            }
+            existing += 1;
+        }
+        hub.sessions = kept; hub.sessions.push(new _SessionEntry {
+            id: id, client: clone(client), state: clone(state)
+        }); return Ok(new ChatSession {
+            _hub: clone(self._state), _state: state, _id: id, _client: clone(client)
+        });
+    });
+    return session;
+}
+export fn ChatSession.id(self:&Self): u64 => self._id;
+export fn ChatSession.client(self:&Self): string => clone(self._client);
+export fn ChatSession.pending(self:&Self): int => read(self._state, state => state.queue.length);
+export fn ChatSession.isOpen(self:&Self): bool => read(self._state, state =>!state.closed);
+export fn ChatSession.poll(self:&Self, maxMessages: int): ChatPoll {
+    if maxMessages<1 || maxMessages>CHAT_MAX_QUEUE {
+        return new ChatPoll {
+            messages: [], dropped: u64(0), lostFrom: u64(0), lostTo: u64(0), disconnected: true
+        };
+    }
+    return write(self._state, state => {
+        const count = match maxMessages<state.queue.length {
+            true => maxMessages, false => state.queue.length
+        }; const messages = match count>0 {
+            true => state.queue.splice(0, count), false => []
+        }; const dropped = state.dropped; const lostFrom = state.lostFrom; const lostTo = state.lostTo; state.dropped = u64(0); state.lostFrom = u64(0); state.lostTo = u64(0); return new ChatPoll {
+            messages: messages, dropped: dropped, lostFrom: lostFrom, lostTo: lostTo, disconnected: state.closed
+        };
+    });
+}
+export fn ChatSession.close(self:&Self): bool {
+    const changed = write(self._state, state => {
+        if state.closed {
+            return false;
+        }
+        state.closed = true; state.queue = []; return true;
+    });
+    if !changed {
+        return false;
+    }
+    write(self._hub, hub => {
+        let kept: _SessionEntry[] = []; let index = 0; while index<hub.sessions.length {
+            if hub.sessions[index].id != self._id {
+                kept.push(clone(hub.sessions[index]));
+            }
+            index += 1;
+        }
+        hub.sessions = kept;
+    });
+    return true;
+}
+export fn ChatHub.close(self:&Self): bool {
+    return write(self._state, hub => {
+        if hub.closed {
+            return false;
+        }
+        hub.closed = true; let index = 0; while index<hub.sessions.length {
+            write(clone(hub.sessions[index].state), state => {
+                state.closed = true; state.queue = [];
+            }); index += 1;
+        }
+        hub.sessions = []; hub.replay = []; hub.broker.close(); return true;
+    });
+}

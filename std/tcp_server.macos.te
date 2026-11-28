@@ -18,7 +18,7 @@ import {
 }
 from "std/text";
 import {
-    Future
+    Future, Deferred, deferred, Task
 }
 from "std/tasks";
 import {
@@ -29,6 +29,8 @@ import {
     HttpHeader, HttpRequest, RequestParser
 }
 from "std/http1_request";
+import {Map} from "std/maps";
+import {monotonicNanos} from "std/time";
 import {Http1StreamBudget, encodeHttp1ChunkPrefix, encodeHttp1ResponseHeaders} from "std/http1/stream";
 import {H2SessionLimits,H2Request,H2RequestHead,H2RequestData,H2ClientStreamEvent,H2Response,H2ResponseHeader,H2StreamDataChunk,H2ServerSession,newH2ServerSession,newH2ClientStreamSession,serverH2Preface,feedH2ServerSession,feedH2ClientStreamSession,acknowledgeH2ClientStreamData,respondH2ServerSession,finishH2ServerSession,beginH2ServerStreamResponse,availableH2ServerStreamDataBytes,writeH2ServerStreamData,finishH2ServerStreamResponse} from "std/http2/session";
 import {OwnedByteStream} from "std/net/stream";
@@ -73,6 +75,30 @@ struct _ListenerState {
 }
 struct _OwnedFd {
     fd: int;
+}
+struct _ConcurrentState {
+    maxConcurrent:int;
+    closed:bool;
+    active:int;
+    peakActive:int;
+    nextId:int;
+    accepted:u64;
+    completed:u64;
+    failed:u64;
+    rejected:u64;
+    timedOut:u64;
+    tasks:Map<int,Task>;
+    wake:Deferred<null>|null;
+}
+struct _ConcurrentSnapshot {
+    accepted:u64;
+    completed:u64;
+    failed:u64;
+    rejected:u64;
+    timedOut:u64;
+    peakActive:int;
+    active:int;
+    closed:bool;
 }
 struct _H2ResponseStreamState {
     loop:IoLoop;
@@ -119,6 +145,31 @@ export struct TcpListener {
 }
 export struct HttpResponseHeader { name: string; value: string; }
 export struct HttpServeStats {accepted:u64;completed:u64;failed:u64;}
+// Admission policy when every concurrent connection slot is occupied.
+// `Wait` stops accepting and lets the kernel backlog apply backpressure.
+// `Reject` accepts one extra socket and answers 503 without reading a request.
+export enum ConcurrentFullPolicy { Wait, Reject }
+// Options for the concurrent HTTP/1 listener mode. `maxConcurrent` bounds
+// connections with an active request/keep-alive loop; `maxTotalConnections`
+// optionally bounds the accepted batch (tests/scripted servers). Read and
+// write deadlines are per request and bound a slow or non-reading client even
+// when its slot is otherwise idle.
+export struct ConcurrentHttpOptions {
+    maxConcurrent:int = 64;
+    maxTotalConnections:int|null = null;
+    maxRequestsPerConnection:int = 16;
+    readTimeoutMillis:int = 30000;
+    writeTimeoutMillis:int = 30000;
+    fullPolicy:ConcurrentFullPolicy = ConcurrentFullPolicy.Wait;
+}
+export struct ConcurrentHttpStats {
+    accepted:u64;
+    completed:u64;
+    failed:u64;
+    rejected:u64;
+    timedOut:u64;
+    peakActive:int;
+}
 export struct HttpResponse {
     status: int;
     body: u8[];
@@ -249,6 +300,38 @@ async fn _waitReady(loop: IoLoop, fd: int, writable: bool, allowHangup: bool): R
         return await _awaitHandle(loop.waitWritable(fd, - 1), true, false);
     }
     return await _awaitHandle(loop.waitReadable(fd, - 1), false, allowHangup);
+}
+// Convert an absolute monotonic deadline into a bounded poll timeout. A
+// zero/expired deadline returns -1 so callers fail before issuing socket I/O.
+fn _remainingMillis(deadline:u64):int{
+    const now=monotonicNanos();
+    if deadline<=now{return -1;}
+    const delta=deadline-now;
+    if delta>u64(2147483647)*u64(1000000){return 2147483647;}
+    const millis=int((delta+u64(999999))/u64(1000000));
+    if millis<1{return 1;}
+    return millis;
+}
+async fn _waitReadyUntil(loop:IoLoop,fd:int,writable:bool,allowHangup:bool,deadline:u64):Result<null,string>{
+    const millis=_remainingMillis(deadline);
+    if millis<0{return Err("connection deadline expired");}
+    if writable{
+        return await _awaitHandle(loop.waitWritable(fd,millis),true,false);
+    }
+    return await _awaitHandle(loop.waitReadable(fd,millis),false,allowHangup);
+}
+async fn _sendAllUntil(loop:IoLoop,fd:int,address:u64,length:int,deadline:u64):Result<null,string>{
+    let sent=0;
+    while sent<length{
+        const count=unsafe _send(fd,unsafe offset(unsafe fromAddress(address),i64(sent)),u64(length-sent),_MSG_NOSIGNAL|_MSG_DONTWAIT);
+        if count>0{sent+=int(count);continue;}
+        if count==0{return Err("send returned zero before completing the response");}
+        const error=_errnoValue();
+        if error==_EINTR{continue;}
+        if error==_EAGAIN{(await _waitReadyUntil(clone(&loop),fd,true,false,deadline))?;continue;}
+        return Err("send failed");
+    }
+    return Ok(null);
 }
 fn _decimal(value: int): string {
     if value == 0 {
@@ -533,6 +616,32 @@ async fn _writeResponse(loop: IoLoop, fd: int, response: HttpResponse, keepAlive
     }
     (await _sendAll(clone(&loop), fd, headAddress, headBytes.length))?;
     if !headRequest&&!statusForbidsBody{(await _sendAll(clone(&loop), fd, bodyAddress, bodyLength))?;}
+    return Ok(null);
+}
+// Deadline-bounded variant used by concurrent connections so a peer that
+// stops reading cannot retain a slot indefinitely.
+async fn _writeResponseUntil(loop:IoLoop,fd:int,response:HttpResponse,keepAlive:bool,headRequest:bool,deadline:u64):Result<null,string>{
+    const status=response.status;
+    const bodyLength=response.body.length;
+    if status<200||status>599{return Err("HTTP response status must be in 200..599");}
+    if bodyLength>_MAX_BODY{return Err("HTTP response body exceeds 32 MiB");}
+    const statusForbidsBody=status==204||status==205||status==304;
+    if statusForbidsBody&&bodyLength>0{return Err("HTTP status forbids response content");}
+    const applicationHeaders=encodeHttp1ResponseHeaders(_applicationHeaders(&response.headers)?)?;
+    let connection="close";
+    if keepAlive{connection="keep-alive";}
+    let contentLength="";
+    if status!=204&&status!=304{contentLength="Content-Length: "+_decimal(bodyLength)+"\r\n";}
+    const head="HTTP/1.1 "+_decimal(status)+" Response\r\n"+applicationHeaders+contentLength+"Connection: "+connection+"\r\n\r\n";
+    const headBytes=encodeUtf8(&head)?;
+    const packedHead=packedBytes(&headBytes);
+    const headAddress=packedHead.address();
+    defer{_freeAddress(headAddress);}
+    const packedBody=packedBytes(&response.body);
+    const bodyAddress=packedBody.address();
+    defer{_freeAddress(bodyAddress);}
+    (await _sendAllUntil(clone(&loop),fd,headAddress,headBytes.length,deadline))?;
+    if !headRequest&&!statusForbidsBody{(await _sendAllUntil(clone(&loop),fd,bodyAddress,bodyLength,deadline))?;}
     return Ok(null);
 }
 async fn _sendText(loop: IoLoop, fd: int, text: string): Result<null, string>{
@@ -1240,6 +1349,30 @@ async fn _readNextRequest(loop: IoLoop, fd: int, parser: Shared<RequestParser>):
         return Err("recv failed");
     }
 }
+async fn _readNextRequestUntil(loop:IoLoop,fd:int,parser:Shared<RequestParser>,deadline:u64):Result<HttpRequest|null,string>{
+    const buffer=unsafe allocate(u64(_READ_CHUNK));
+    const bufferAddress=buffer.address();
+    defer{_releaseAddress(bufferAddress);}
+    while true{
+        match _nextBuffered(&parser)?{
+            request:HttpRequest=>{return Ok(request);},null=>{}
+        }
+        const count=unsafe _recv(fd,unsafe fromAddress(bufferAddress),u64(_READ_CHUNK),_MSG_DONTWAIT);
+        if count>0{
+            const bytes=unsafe readBytes(unsafe fromAddress(bufferAddress),int(count))?;
+            _feedBuffered(&parser,&bytes)?;
+            continue;
+        }
+        if count==0{
+            _finishBuffered(&parser)?;
+            return Ok(null);
+        }
+        const error=_errnoValue();
+        if error==_EINTR{continue;}
+        if error==_EAGAIN{(await _waitReadyUntil(clone(&loop),fd,false,true,deadline))?;continue;}
+        return Err("recv failed");
+    }
+}
 // Handle one accepted client with a bounded request sequence and shared parser.
 // Pipelined request suffixes stay in RequestParser and are served in wire order.
 export fn TcpListener.serveKeepAliveWith(self:&Self, loop:&IoLoop, maxRequests: int, handler: fn(&HttpRequest): Result<HttpResponse, string>): Future<Result<int, string>>{
@@ -1306,6 +1439,190 @@ async fn _acceptStream(state:Shared<_ListenerState>,loop:IoLoop,deadline:u64,ado
 }
 export fn TcpListener.acceptTlsByteStream(self:&Self,context:&TlsServerContext,loop:&IoLoop,deadlineNanos:u64):Future<Result<OwnedByteStream,string>>{
  const target=clone<IoLoop>(loop);const policy=clone<TlsServerContext>(context);return _acceptStream(clone(self._state),clone<IoLoop>(loop),deadlineNanos,accepted=>unsafe adoptTlsByteStream(&policy,accepted,clone(target),deadlineNanos));
+}
+
+// ---------------------------------------------------------------------------
+// Concurrent HTTP/1 listener mode.
+//
+// One accept loop owns the listening descriptor. Every accepted connection is
+// serviced by its own coroutine, so readiness for one client never blocks
+// another. `maxConcurrent` is the explicit active-connection bound. When full,
+// `Wait` stops accepting (kernel backlog backpressure) and `Reject` answers a
+// fresh socket with 503. Per-request read/write deadlines bound slow clients.
+// The sequential serve* APIs above are unchanged.
+// ---------------------------------------------------------------------------
+fn _validateConcurrentOptions(options:&ConcurrentHttpOptions):Result<null,string>{
+    if options.maxConcurrent<1||options.maxConcurrent>65536{return Err("concurrent maxConcurrent must be in 1..65536");}
+    match &options.maxTotalConnections{value:int=>{if value<1||value>2147483647{return Err("concurrent maxTotalConnections must be null or in 1..2147483647");}},null=>{}}
+    if options.maxRequestsPerConnection<1||options.maxRequestsPerConnection>16{return Err("concurrent maxRequestsPerConnection must be in 1..16");}
+    if options.readTimeoutMillis<1||options.readTimeoutMillis>86400000{return Err("concurrent readTimeoutMillis must be in 1..86400000");}
+    if options.writeTimeoutMillis<1||options.writeTimeoutMillis>86400000{return Err("concurrent writeTimeoutMillis must be in 1..86400000");}
+    return Ok(null);
+}
+fn _concurrentSnapshot(state:&Shared<_ConcurrentState>):_ConcurrentSnapshot=>read(state,s=>new _ConcurrentSnapshot{
+    accepted:s.accepted,completed:s.completed,failed:s.failed,rejected:s.rejected,timedOut:s.timedOut,
+    peakActive:s.peakActive,active:s.active,closed:s.closed
+});
+fn _concurrentStats(state:&Shared<_ConcurrentState>):ConcurrentHttpStats{
+    const snapshot=_concurrentSnapshot(state);
+    return new ConcurrentHttpStats{accepted:snapshot.accepted,completed:snapshot.completed,failed:snapshot.failed,
+        rejected:snapshot.rejected,timedOut:snapshot.timedOut,peakActive:snapshot.peakActive};
+}
+fn _concurrentWake(state:&Shared<_ConcurrentState>):Future<null>|null=>write(state,s=>{
+    if s.closed{return null;}
+    if s.wake==null{s.wake=deferred<null>();}
+    const wake=match &s.wake{value:Deferred<null>=>clone(value),null=>{return null;}};
+    return wake.future();
+});
+fn _concurrentRelease(state:Shared<_ConcurrentState>,id:int){
+    const wake=write(state,s=>{
+        s.tasks.delete(id);
+        if s.active>0{s.active-=1;}
+        return replace(s.wake,null);
+    });
+    match &wake{value:Deferred<null>=>{const ignored=value.resolve(null);},null=>{}}
+}
+async fn _serveConcurrentConnection(state:Shared<_ConcurrentState>,loop:IoLoop,fd:int,
+    options:ConcurrentHttpOptions,id:int,handler:fn(&HttpRequest):Result<HttpResponse,string>):Result<null,string>{
+    defer{unsafe _close(fd);}
+    defer{_concurrentRelease(clone(state),id);}
+    const parser=share(RequestParser.default());
+    let served=0;
+    while served<options.maxRequestsPerConnection{
+        if read(state,s=>s.closed){return Ok(null);}
+        const readDeadline=monotonicNanos()+u64(options.readTimeoutMillis)*u64(1000000);
+        const maybe=match await _readNextRequestUntil(clone(&loop),fd,clone(parser),readDeadline){
+            Ok(value)=>value,
+            Err(message)=>{
+                const timedOut=message=="connection deadline expired"||message=="socket readiness wait timed out";
+                write(state,s=>{s.failed+=1;if timedOut{s.timedOut+=1;}});
+                if timedOut{
+                    const ignored=await _writeResponseUntil(clone(&loop),fd,new HttpResponse{status:408,body:[]},false,false,monotonicNanos()+u64(250000000));
+                }
+                return Err(message);
+            }
+        };
+        match maybe{
+            request:HttpRequest=>{
+                const response=match handler(&request){Ok(value)=>value,Err(_)=>new HttpResponse{status:500,body:[]}};
+                const writeDeadline=monotonicNanos()+u64(options.writeTimeoutMillis)*u64(1000000);
+                const keepAlive=request.keepAlive&&served+1<options.maxRequestsPerConnection&&!read(state,s=>s.closed);
+                match await _writeResponseUntil(clone(&loop),fd,response,keepAlive,request.method=="HEAD",writeDeadline){
+                    Ok(_)=>{
+                        write(state,s=>{s.completed+=1;});served+=1;
+                        if !keepAlive{return Ok(null);}
+                    },
+                    Err(message)=>{
+                        const timedOut=message=="connection deadline expired"||message=="socket readiness wait timed out";
+                        write(state,s=>{s.failed+=1;if timedOut{s.timedOut+=1;}});
+                        return Err(message);
+                    }
+                }
+            },
+            null=>{return Ok(null);}
+        }
+    }
+    return Ok(null);
+}
+fn _concurrentSpawn(state:Shared<_ConcurrentState>,loop:IoLoop,fd:int,options:ConcurrentHttpOptions,
+    handler:fn(&HttpRequest):Result<HttpResponse,string>):bool{
+    const id=write(state,s=>{
+        if s.closed||s.active>=s.maxConcurrent{return -1;}
+        if s.nextId==2147483647{return -2;}
+        const value=s.nextId;s.nextId+=1;s.active+=1;
+        if s.active>s.peakActive{s.peakActive=s.active;}
+        return value;
+    });
+    if id<0{return false;}
+    const future=_serveConcurrentConnection(clone(state),clone(&loop),fd,options,id,handler);
+    match future.task(){
+        task:Task=>{
+            if task.pending(){write(state,s=>{s.tasks.set(id,clone(task));});}
+        },
+        null=>{}
+    }
+    return true;
+}
+async fn _serveConcurrent(state:Shared<_ListenerState>,loop:IoLoop,options:ConcurrentHttpOptions,
+    handler:fn(&HttpRequest):Result<HttpResponse,string>):Result<ConcurrentHttpStats,string>{
+    const fd=write(state,value=>{if value.closed||value.active{return -1;}value.active=true;return value.fd;});
+    if fd<0{return Err("TCP listener is closed or already serving connections");}
+    defer{_closeListenerState(clone(state));}
+    const shared=share(new _ConcurrentState{maxConcurrent:options.maxConcurrent,closed:false,active:0,peakActive:0,
+        nextId:1,accepted:u64(0),completed:u64(0),failed:u64(0),rejected:u64(0),timedOut:u64(0),
+        tasks:Map<int,Task>.make(),wake:null});
+    let stop=false;
+    while !stop{
+        if read(state,value=>value.closed){
+            write(shared,current=>{current.closed=true;});
+            stop=true;break;
+        }
+        match &options.maxTotalConnections{
+            limit:int=>{
+                if read(shared,current=>current.accepted>=u64(limit)){
+                    while !read(state,value=>value.closed)&&read(shared,current=>current.active>0){
+                        const wake=_concurrentWake(&shared);
+                        match &wake{value:Future<null>=>{const ignored=await clone(value);},null=>{}}
+                    }
+                    stop=true;break;
+                }
+            },null=>{}
+        }
+        const saturated=read(shared,current=>current.active>=current.maxConcurrent);
+        if saturated{
+            if options.fullPolicy==ConcurrentFullPolicy.Reject{
+                const rejectState=share(new _OwnedFd{fd:-1});
+                const client=match await _acceptOne(clone(&loop),fd,clone(rejectState)){
+                    Ok(value)=>value,
+                    Err(error)=>{
+                        _closeOwnedFd(rejectState);
+                        if read(state,value=>value.closed){write(shared,current=>{current.closed=true;});stop=true;break;}
+                        return Err(error);
+                    }
+                };
+                write(shared,current=>{current.accepted+=1;current.rejected+=1;});
+                const ignored=await _writeResponseUntil(clone(&loop),client,new HttpResponse{status:503,body:[]},false,false,monotonicNanos()+u64(1000000000));
+                _closeOwnedFd(rejectState);
+                continue;
+            }
+            const wake=_concurrentWake(&shared);
+            match &wake{value:Future<null>=>{const ignored=await clone(value);},null=>{}}
+            continue;
+        }
+        const clientState=share(new _OwnedFd{fd:-1});
+        const client=match await _acceptOne(clone(&loop),fd,clone(clientState)){
+            Ok(value)=>value,
+            Err(error)=>{
+                _closeOwnedFd(clientState);
+                if read(state,value=>value.closed){write(shared,current=>{current.closed=true;});stop=true;break;}
+                return Err(error);
+            }
+        };
+        write(shared,current=>{current.accepted+=1;});
+        const started=_concurrentSpawn(clone(shared),clone(&loop),client,clone(&options),clone(handler));
+        if !started{_closeOwnedFd(clientState);}
+        else{write(clientState,value=>{value.fd=-1;});}
+    }
+    // The accept loop owns the batch lifetime. Cancelling still-active handlers
+    // closes their descriptors through the coroutine defer.
+    const tasks=read(shared,current=>current.tasks.values());
+    let index=0;
+    while index<tasks.length{
+        const ignored=tasks[index].cancel();
+        index+=1;
+    }
+    return Ok(_concurrentStats(&shared));
+}
+// Serve an explicit, bounded number of concurrent HTTP/1 connections (or an
+// unbounded stream when maxTotalConnections is null). The caller owns the
+// IoLoop pump, exactly like the sequential serve* methods.
+export fn TcpListener.serveConcurrentWith(self:&Self,loop:&IoLoop,options:ConcurrentHttpOptions,
+    handler:fn(&HttpRequest):Result<HttpResponse,string>):Future<Result<ConcurrentHttpStats,string>>{
+    match _validateConcurrentOptions(&options){
+        Err(message)=>{return Future<Result<ConcurrentHttpStats,string>>.ready(Err(message));},
+        Ok(_)=>{}
+    }
+    return _serveConcurrent(clone(self._state),clone(loop),clone(&options),handler);
 }
 
 }

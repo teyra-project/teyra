@@ -1,0 +1,370 @@
+@cfg(os == "macos" || os == "linux") {
+// Redis Pub/Sub adapter for the chat broker seam.
+//
+// Sequence assignment and publish are one Lua script (`INCR` + `PUBLISH`), so
+// every subscriber observes the same total order even with concurrent
+// publishers. Live delivery is best-effort Redis Pub/Sub: there is no durable
+// stream, replay log or gap repair across a disconnect. Each hub keeps its own
+// bounded replay window; reconnecting a hub to Redis starts a new subscription.
+//
+// The adapter uses the existing bounded RESP codec and the shared TCP socket
+// layer. It deliberately owns two RESP2 connections (command and subscription)
+// instead of layering on a higher-level client whose mutable native handles are
+// awkward to call through a long-lived dynamic broker value.
+    import {
+        ChatBroker, ChatBrokerBatch, ChatBrokerFrame
+    }
+    from "std/chat/broker";
+    import {
+        clone
+    }
+    from "std/memory";
+    import {
+        fromUtf8, toString, utf8
+    }
+    from "std/text";
+    import {
+        monotonicNanos
+    }
+    from "std/time";
+    import {
+        TcpSocket, TcpRead, connectTcpIPv4Until, tcpWriteAllUntil, tcpReadUntil, tcpReadSome, closeTcp
+    }
+    from "std/net/tcp";
+    import {
+        RespValue, RespParse, RespLimits, defaultLimits, parseWithLimits, encodeCommand
+    }
+    from "std/db/redis/resp";
+    export struct RedisChatBrokerOptions {
+        host: string = "127.0.0.1";
+        port: int = 6379;
+        channel: string = "teyra.chat";
+        sequenceKey: string = "teyra.chat.seq";
+        connectTimeoutMillis: int = 3000;
+        publishTimeoutMillis: int = 3000;
+    }
+    const _PUBLISH_SCRIPT = "local n=redis.call('INCR',KEYS[1]);local a=ARGV[1];redis.call('PUBLISH',KEYS[2],tostring(n)..':'..tostring(string.len(a))..':'..a..ARGV[2]);return n";
+    const _MAX_AUTHOR_BYTES = 128;
+    const _MAX_BODY_BYTES = 65536;
+    struct _RedisBroker {
+        command: TcpSocket;
+        commandInput: u8[];
+        subscription: TcpSocket;
+        subscriptionInput: u8[];
+        limits: RespLimits;
+        channel: u8[];
+        sequenceKey: string;
+        publishDeadlineMillis: int;
+        closed: bool;
+    }
+    fn _closeSocket(socket: TcpSocket) {
+        let owned = socket;
+        closeTcp(owned);
+    }
+    fn _validOption(value:&string, maxBytes: int): bool {
+        if value.length == 0 || value.length>maxBytes {
+            return false;
+        }
+        let index = 0;
+        while index<value.length {
+            const unit = match value.codeUnitAt(index) {
+                Ok(current) => current, Err(_) => {
+                    return false;
+                }
+            };
+            if unit<32 || unit == 127 {
+                return false;
+            }
+            index += 1;
+        }
+        return true;
+    }
+    fn _bytes(text:&string): Result<u8[], string>=>utf8(text);
+    fn _parseDecimal(bytes:&u8[], start: int, end: int): Result<u64, string>{
+        if end <= start {
+            return Err("Redis chat frame has an empty decimal field");
+        }
+        let value = u64(0);
+        let index = start;
+        while index<end {
+            const digit = int(bytes[index]);
+            if digit<48 || digit>57 {
+                return Err("Redis chat frame has a non-decimal field");
+            }
+            if value>(u64(18446744073709551615) - u64(digit - 48)) / u64(10) {
+                return Err("Redis chat frame sequence overflow");
+            }
+            value = value * u64(10) + u64(digit - 48);
+            index += 1;
+        }
+        return Ok(value);
+    }
+    fn _decodeFrame(payload:&u8[]): Result<ChatBrokerFrame, string>{
+        let first = - 1;
+        let second = - 1;
+        let index = 0;
+        while index<payload.length {
+            if payload[index] == 58 {
+                if first<0 {
+                    first = index;
+                } else {
+                    second = index;
+                    break;
+                }
+            }
+            index += 1;
+        }
+        if first <= 0 || second <= first + 1 {
+            return Err("Redis chat frame has an invalid header");
+        }
+        const seq = _parseDecimal(payload, 0, first)?;
+        const authorLength = _parseDecimal(payload, first + 1, second)?;
+        if authorLength == u64(0) || authorLength>u64(_MAX_AUTHOR_BYTES) {
+            return Err("Redis chat frame author length is invalid");
+        }
+        const authorStart = second + 1;
+        if authorLength>u64(payload.length - authorStart) {
+            return Err("Redis chat frame is shorter than its author");
+        }
+        const authorEnd = authorStart + int(authorLength);
+        if authorEnd>payload.length {
+            return Err("Redis chat frame author overruns the payload");
+        }
+        const authorBytes = payload.slice(authorStart, authorEnd);
+        const author = fromUtf8(&authorBytes)?;
+        const bodyBytes = payload.slice(authorEnd, payload.length);
+        if bodyBytes.length>_MAX_BODY_BYTES {
+            return Err("Redis chat frame body exceeds its bound");
+        }
+        const body = fromUtf8(&bodyBytes)?;
+        if !_validOption(&author, _MAX_AUTHOR_BYTES) {
+            return Err("Redis chat frame author contains control characters");
+        }
+        return Ok(new ChatBrokerFrame {
+            seq: seq, author: author, body: body
+        });
+    }
+    fn _raw(value:&RespValue): Result<u8[], string>{
+        const owned = clone(value);
+        match owned {
+            RespValue.Simple(bytes) => {
+                return Ok(bytes);
+            }, RespValue.Bulk(bytes) => {
+                return Ok(bytes);
+            }, RespValue.Verbatim(bytes) => {
+                return Ok(bytes);
+            }, _ => {
+                return Err("Redis chat frame field is not a byte string");
+            }
+        }
+    }
+    fn _same(left:&u8[], right:&u8[]): bool {
+        if left.length != right.length {
+            return false;
+        }
+        let index = 0;
+        while index<left.length {
+            if left[index] != right[index] {
+                return false;
+            }
+            index += 1;
+        }
+        return true;
+    }
+    fn _decodePubSub(value:&RespValue, channel:&u8[]): Result<ChatBrokerFrame | null, string>{
+        const owned = clone(value);
+        match owned {
+            RespValue.Array(items) => {
+                if items.length != 3 {
+                    return Ok(null);
+                }
+                const name = _raw(&items[0])?;
+                if !_same(&name, utf8("message")?) {
+                    return Ok(null);
+                }
+                const received = _raw(&items[1])?;
+                if !_same(&received, channel) {
+                    return Ok(null);
+                }
+                const payload = _raw(&items[2])?;
+                return Ok(_decodeFrame(&payload)?);
+            }, _ => {
+                return Ok(null);
+            }
+        }
+    }
+    fn _commandReply(self:&mut _RedisBroker, deadline: u64): Result<RespValue, string>{
+        while true {
+            match parseWithLimits(&self.commandInput,&self.limits) {
+                RespParse.Complete(frame) => {
+                    const rest = self.commandInput.slice(frame.consumed, self.commandInput.length);
+                    self.commandInput.clear();
+                    self.commandInput.pushAll(rest);
+                    match &frame.value {
+                        RespValue.Push(_) => {
+                            continue;
+                        }, _ => {
+                            return Ok(clone(frame.value));
+                        }
+                    }
+                }, RespParse.Invalid(error) => {
+                    return Err("invalid Redis chat reply at byte " + toString(error.offset) + ": " + error.message);
+                }, RespParse.NeedMore => {}
+            }
+            const read = tcpReadUntil(&self.command, 65536, deadline)?;
+            if read.eof {
+                return Err("Redis chat command connection closed");
+            }
+            self.commandInput.pushAll(&read.bytes);
+        }
+        return Err("unreachable Redis chat reply");
+    }
+    export fn connectRedisChatBroker(options: RedisChatBrokerOptions): Result<dyn ChatBroker, string>{
+        if !_validOption(&options.host, 255) {
+            return Err("Redis chat host must be nonempty bounded text");
+        }
+        if options.port<1 || options.port>65535 {
+            return Err("Redis chat port must be in 1..65535");
+        }
+        if !_validOption(&options.channel, 256) {
+            return Err("Redis chat channel must be nonempty bounded text");
+        }
+        if !_validOption(&options.sequenceKey, 256) {
+            return Err("Redis chat sequence key must be nonempty bounded text");
+        }
+        if options.connectTimeoutMillis<1 || options.connectTimeoutMillis>60000 {
+            return Err("Redis chat connect timeout must be in 1..60000");
+        }
+        if options.publishTimeoutMillis<1 || options.publishTimeoutMillis>60000 {
+            return Err("Redis chat publish timeout must be in 1..60000");
+        }
+        const connectDeadline = monotonicNanos() + u64(options.connectTimeoutMillis) * u64(1000000);
+        let command = match connectTcpIPv4Until(&options.host, options.port, connectDeadline) {
+            Ok(value) => value, Err(message) => {
+                return Err("Redis chat command connect failed: " + message);
+            }
+        };
+        let subscription = match connectTcpIPv4Until(&options.host, options.port, connectDeadline) {
+            Ok(value) => value, Err(message) => {
+                _closeSocket(clone(command));
+                return Err("Redis chat subscription connect failed: " + message);
+            }
+        };
+        const channelBytes = match utf8(&options.channel) {
+            Ok(value) => value, Err(message) => {
+                _closeSocket(clone(command));
+                _closeSocket(clone(subscription));
+                return Err(message);
+            }
+        };
+        const limits = defaultLimits();
+        let subscribeArgs: u8[][] = [_bytes("SUBSCRIBE")?, clone(channelBytes)];
+        const subscribePayload = match encodeCommand(&subscribeArgs) {
+            Ok(value) => value, Err(message) => {
+                _closeSocket(clone(command));
+                _closeSocket(clone(subscription));
+                return Err(message);
+            }
+        };
+        match tcpWriteAllUntil(&subscription,&subscribePayload, connectDeadline) {
+            Ok(_) => {}, Err(message) => {
+                _closeSocket(clone(command));
+                _closeSocket(clone(subscription));
+                return Err("Redis chat subscribe write failed: " + message);
+            }
+        }
+        return Ok(new _RedisBroker {
+            command: command, commandInput: [], subscription: subscription, subscriptionInput: [], limits: limits, channel: channelBytes, sequenceKey: clone(&options.sequenceKey), publishDeadlineMillis: options.publishTimeoutMillis, closed: false
+        });
+    }
+    fn _RedisBroker.publish(self:&mut Self, author:&string, body:&string): Result<u64, string>{
+        if self.closed {
+            return Err("Redis chat broker is closed");
+        }
+        if !_validOption(author, _MAX_AUTHOR_BYTES) {
+            return Err("chat author must be nonempty bounded text");
+        }
+        if body.length>_MAX_BODY_BYTES {
+            return Err("chat body exceeds the broker bound");
+        }
+        let args: u8[][] = [_bytes("EVAL")?, _bytes(_PUBLISH_SCRIPT)?, _bytes("2")?, _bytes(&self.sequenceKey)?, clone(self.channel), _bytes(author)?, _bytes(body)?];
+        const payload = encodeCommand(&args)?;
+        const deadline = monotonicNanos() + u64(self.publishDeadlineMillis) * u64(1000000);
+        tcpWriteAllUntil(&self.command,&payload, deadline)?;
+        const reply = _commandReply(self, deadline)?;
+        match &reply {
+            RespValue.Integer(value) => {
+                if value <= i64(0) {
+                    return Err("Redis chat sequence is outside the positive range");
+                }
+                return Ok(u64(value));
+            }, _ => {
+                return Err("Redis chat publish did not return an integer sequence");
+            }
+        }
+    }
+    fn _RedisBroker.drain(self:&mut Self, maxFrames: int): Result<ChatBrokerBatch, string>{
+        if maxFrames<1 || maxFrames>65536 {
+            return Err("chat broker drain limit must be in 1..65536");
+        }
+        if self.closed {
+            return Err("Redis chat broker is closed");
+        }
+        let frames: ChatBrokerFrame[] = [];
+        while frames.length<maxFrames {
+            let parsed = false;
+            while frames.length<maxFrames {
+                match parseWithLimits(&self.subscriptionInput,&self.limits) {
+                    RespParse.Complete(frame) => {
+                        parsed = true;
+                        const rest = self.subscriptionInput.slice(frame.consumed, self.subscriptionInput.length);
+                        self.subscriptionInput.clear();
+                        self.subscriptionInput.pushAll(rest);
+                        match _decodePubSub(&frame.value,&self.channel) {
+                            Ok(value) => {
+                                match value {
+                                    message: ChatBrokerFrame => {
+                                        frames.push(message);
+                                    }, null => {}
+                                }
+                            }, Err(message) => {
+                                return Err(message);
+                            }
+                        }
+                    }, RespParse.Invalid(error) => {
+                        return Err("invalid Redis chat subscription frame at byte " + toString(error.offset) + ": " + error.message);
+                    }, RespParse.NeedMore => {
+                        break;
+                    }
+                }
+            }
+            if frames.length>=maxFrames {
+                break;
+            }
+            const read = tcpReadSome(&self.subscription, 65536)?;
+            if read.eof {
+                return Err("Redis chat subscription connection closed");
+            }
+            if read.wouldBlock {
+                break;
+            }
+            self.subscriptionInput.pushAll(&read.bytes);
+            if !parsed && read.bytes.length == 0 {
+                break;
+            }
+        }
+        return Ok(new ChatBrokerBatch {
+            frames: frames, dropped: u64(0)
+        });
+    }
+    fn _RedisBroker.close(self:&mut Self): void {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let command = clone(self.command);
+        _closeSocket(clone(command));
+        let subscription = clone(self.subscription);
+        _closeSocket(clone(subscription));
+    }
+}

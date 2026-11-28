@@ -810,6 +810,23 @@ VStr *vr_str_concat(const VStr *left, const VStr *right) {
     memcpy(result->data + left->len, right->data, (usize)right->len * sizeof(u16));
     return result;
 }
+VStr *vr_text_concat_parts(const VStr *const *parts, u64 count) {
+    if (!parts && count) { vr_fail(1); }
+    u64 total = 0; u64 index = 0;
+    while (index < count) {
+        const VStr *part = parts[index];
+        if (!part) { vr_fail(1); }
+        if ((u64)part->len + total > 2147483647u) { vr_fail(4); }
+        total += part->len; index += 1;
+    }
+    VStr *result = str_new((u32)total); u32 offset = 0; index = 0;
+    while (index < count) {
+        const VStr *part = parts[index];
+        if (part->len) { memcpy(result->data + offset, part->data, (usize)part->len * sizeof(u16)); offset += part->len; }
+        index += 1;
+    }
+    return result;
+}
 i32 vr_str_len(const VStr *value) { if (!value) { return 0; } return (i32)value->len; }
 i32 vr_str_eq(const VStr *left, const VStr *right) {
     if (left == right) { return 1; }

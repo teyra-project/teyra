@@ -754,6 +754,28 @@ VStr *vr_str_concat(const VStr *a, const VStr *b) {
     if (b->len) memcpy(s->data + a->len, b->data, b->len * sizeof(uint16_t));
     return s;
 }
+/* Template lowering passes every decoded literal and converted interpolation
+   as one pointer array. One result allocation avoids repeated copies. */
+VStr *vr_text_concat_parts(const VStr *const *parts, uint64_t count) {
+    if (!parts && count) vr_fail(1);
+    size_t total = 0;
+    for (uint64_t index = 0; index < count; index++) {
+        const VStr *part = parts[index];
+        if (!part) vr_fail(1);
+        if (part->len > INT32_MAX - total) vr_fail(4);
+        total += part->len;
+    }
+    VStr *result = str_new_with_length(total);
+    size_t offset = 0;
+    for (uint64_t index = 0; index < count; index++) {
+        const VStr *part = parts[index];
+        if (part->len) {
+            memcpy(result->data + offset, part->data, part->len * sizeof(uint16_t));
+            offset += part->len;
+        }
+    }
+    return result;
+}
 int32_t vr_str_len(const VStr *s) { if (s->len > INT32_MAX) vr_fail(1); return (int32_t)s->len; }
 /* Shared payloads are equal without comparing units. */
 int32_t vr_str_eq(const VStr *a, const VStr *b) {

@@ -282,11 +282,162 @@ _Noreturn void vr_fail(int32_t code) {
         case 17: message = "system clock unavailable or time conversion overflow"; break;
         case 18: message = "cannot restore execution context inside synchronous context"; break;
         case 19: message = "invalid native dispatch state"; break;
+        case 20: message = "invalid atomic order or width"; break;
     }
     fprintf(stderr, "Teyra runtime error: %s\n", message);
     fflush(NULL);
     exit(70);
 }
+/* Hosted atomics use the C11 builtins with a dynamic order argument. The
+   Teyra surface validates the order enum first; these checks keep a corrupted
+   or forged code from reaching an undefined C11 memory order. */
+static int vr_atomic_load_order(uint64_t order) {
+    switch (order) {
+        case 0: return __ATOMIC_RELAXED;
+        case 1: return __ATOMIC_ACQUIRE;
+        case 2: return __ATOMIC_SEQ_CST;
+        default: vr_fail(20);
+    }
+}
+static int vr_atomic_store_order(uint64_t order) {
+    switch (order) {
+        case 0: return __ATOMIC_RELAXED;
+        case 1: return __ATOMIC_RELEASE;
+        case 2: return __ATOMIC_SEQ_CST;
+        default: vr_fail(20);
+    }
+}
+static int vr_atomic_rmw_order(uint64_t order) {
+    switch (order) {
+        case 0: return __ATOMIC_RELAXED;
+        case 1: return __ATOMIC_ACQUIRE;
+        case 2: return __ATOMIC_SEQ_CST;
+        case 3: return __ATOMIC_RELEASE;
+        case 4: return __ATOMIC_ACQ_REL;
+        default: vr_fail(20);
+    }
+}
+static int vr_atomic_fence_order(uint64_t order) {
+    switch (order) {
+        case 0: return __ATOMIC_ACQUIRE;
+        case 1: return __ATOMIC_RELEASE;
+        case 2: return __ATOMIC_ACQ_REL;
+        case 3: return __ATOMIC_SEQ_CST;
+        default: vr_fail(20);
+    }
+}
+static int vr_atomic_cas_order(uint64_t success, uint64_t failure) {
+    const int success_order = vr_atomic_rmw_order(success);
+    if (failure != 0 && failure != 1 && failure != 2) vr_fail(20);
+    switch (success) {
+        case 0: if (failure != 0) vr_fail(20); break;
+        case 1: if (failure > 1) vr_fail(20); break;
+        case 3: if (failure != 0) vr_fail(20); break;
+        case 4: if (failure > 1) vr_fail(20); break;
+        case 2: break;
+        default: vr_fail(20);
+    }
+    return success_order;
+}
+static int vr_atomic_cas_failure_order(uint64_t failure) {
+    return vr_atomic_load_order(failure);
+}
+static void vr_atomic_load_width(void *out, void *cell, uint64_t size, int order) {
+    switch (size) {
+        case 1: *(uint8_t *)out = __atomic_load_n((uint8_t *)cell, order); return;
+        case 2: *(uint16_t *)out = __atomic_load_n((uint16_t *)cell, order); return;
+        case 4: *(uint32_t *)out = __atomic_load_n((uint32_t *)cell, order); return;
+        case 8: *(uint64_t *)out = __atomic_load_n((uint64_t *)cell, order); return;
+        default: vr_fail(20);
+    }
+}
+static void vr_atomic_store_width(void *cell, const void *value, uint64_t size, int order) {
+    switch (size) {
+        case 1: __atomic_store_n((uint8_t *)cell, *(const uint8_t *)value, order); return;
+        case 2: __atomic_store_n((uint16_t *)cell, *(const uint16_t *)value, order); return;
+        case 4: __atomic_store_n((uint32_t *)cell, *(const uint32_t *)value, order); return;
+        case 8: __atomic_store_n((uint64_t *)cell, *(const uint64_t *)value, order); return;
+        default: vr_fail(20);
+    }
+}
+static void vr_atomic_swap_width(void *out, void *cell, const void *value, uint64_t size, int order) {
+    switch (size) {
+        case 1: *(uint8_t *)out = __atomic_exchange_n((uint8_t *)cell, *(const uint8_t *)value, order); return;
+        case 2: *(uint16_t *)out = __atomic_exchange_n((uint16_t *)cell, *(const uint16_t *)value, order); return;
+        case 4: *(uint32_t *)out = __atomic_exchange_n((uint32_t *)cell, *(const uint32_t *)value, order); return;
+        case 8: *(uint64_t *)out = __atomic_exchange_n((uint64_t *)cell, *(const uint64_t *)value, order); return;
+        default: vr_fail(20);
+    }
+}
+static void vr_atomic_add_width(void *out, void *cell, const void *value, uint64_t size, int order) {
+    switch (size) {
+        case 1: *(uint8_t *)out = __atomic_fetch_add((uint8_t *)cell, *(const uint8_t *)value, order); return;
+        case 2: *(uint16_t *)out = __atomic_fetch_add((uint16_t *)cell, *(const uint16_t *)value, order); return;
+        case 4: *(uint32_t *)out = __atomic_fetch_add((uint32_t *)cell, *(const uint32_t *)value, order); return;
+        case 8: *(uint64_t *)out = __atomic_fetch_add((uint64_t *)cell, *(const uint64_t *)value, order); return;
+        default: vr_fail(20);
+    }
+}
+static void vr_atomic_sub_width(void *out, void *cell, const void *value, uint64_t size, int order) {
+    switch (size) {
+        case 1: *(uint8_t *)out = __atomic_fetch_sub((uint8_t *)cell, *(const uint8_t *)value, order); return;
+        case 2: *(uint16_t *)out = __atomic_fetch_sub((uint16_t *)cell, *(const uint16_t *)value, order); return;
+        case 4: *(uint32_t *)out = __atomic_fetch_sub((uint32_t *)cell, *(const uint32_t *)value, order); return;
+        case 8: *(uint64_t *)out = __atomic_fetch_sub((uint64_t *)cell, *(const uint64_t *)value, order); return;
+        default: vr_fail(20);
+    }
+}
+static void vr_atomic_cas_width(void *out, void *cell, const void *expected, const void *value,
+    uint64_t size, int success, int failure) {
+    switch (size) {
+        case 1: {
+            uint8_t current = *(const uint8_t *)expected;
+            __atomic_compare_exchange_n((uint8_t *)cell, &current, *(const uint8_t *)value, 0, success, failure);
+            *(uint8_t *)out = current; return;
+        }
+        case 2: {
+            uint16_t current = *(const uint16_t *)expected;
+            __atomic_compare_exchange_n((uint16_t *)cell, &current, *(const uint16_t *)value, 0, success, failure);
+            *(uint16_t *)out = current; return;
+        }
+        case 4: {
+            uint32_t current = *(const uint32_t *)expected;
+            __atomic_compare_exchange_n((uint32_t *)cell, &current, *(const uint32_t *)value, 0, success, failure);
+            *(uint32_t *)out = current; return;
+        }
+        case 8: {
+            uint64_t current = *(const uint64_t *)expected;
+            __atomic_compare_exchange_n((uint64_t *)cell, &current, *(const uint64_t *)value, 0, success, failure);
+            *(uint64_t *)out = current; return;
+        }
+        default: vr_fail(20);
+    }
+}
+void vr_atomic_load_ordered(void *out, uint64_t cell, uint64_t size, uint64_t order) {
+    vr_atomic_load_width(out, (void *)(uintptr_t)cell, size, vr_atomic_load_order(order));
+}
+void vr_atomic_store_ordered(uint64_t cell, const void *value, uint64_t size, uint64_t order) {
+    vr_atomic_store_width((void *)(uintptr_t)cell, value, size, vr_atomic_store_order(order));
+}
+void vr_atomic_swap_ordered(void *out, uint64_t cell, const void *value, uint64_t size, uint64_t order) {
+    vr_atomic_swap_width(out, (void *)(uintptr_t)cell, value, size, vr_atomic_rmw_order(order));
+}
+void vr_atomic_add_ordered(void *out, uint64_t cell, const void *value, uint64_t size, uint64_t order) {
+    vr_atomic_add_width(out, (void *)(uintptr_t)cell, value, size, vr_atomic_rmw_order(order));
+}
+void vr_atomic_sub_ordered(void *out, uint64_t cell, const void *value, uint64_t size, uint64_t order) {
+    vr_atomic_sub_width(out, (void *)(uintptr_t)cell, value, size, vr_atomic_rmw_order(order));
+}
+void vr_atomic_cas_ordered(void *out, uint64_t cell, const void *expected, const void *value,
+    uint64_t size, uint64_t success, uint64_t failure) {
+    vr_atomic_cas_width(out, (void *)(uintptr_t)cell, expected, value, size,
+        vr_atomic_cas_order(success, failure), vr_atomic_cas_failure_order(failure));
+}
+void vr_atomic_fence_ordered(uint64_t order) {
+    __atomic_thread_fence(vr_atomic_fence_order(order));
+}
+
+
 static void *allocate(size_t n, size_t width) {
     if (width && n > SIZE_MAX / width) vr_fail(4);
     void *p = malloc(n ? n * width : 1);

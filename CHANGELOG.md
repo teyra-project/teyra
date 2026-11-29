@@ -293,12 +293,22 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
 - `std/net/webtransport`: WebTransport client with SHA-256 certificate pinning,
   bidirectional streams and datagrams; live aioquic loopback. UDP port byte
   order, QUIC DATAGRAM marshalling and HTTP/3 body headers were fixed.
-- Synchronous WebSocket client now accepts `wss://` through the existing checked
-  `OwnedByteStream` TLS path with SNI/hostname verification, system or pinned
-  trust, fixed HTTP/1.1 ALPN and no plaintext fallback. `connectWebSocketTls`
-  exposes `TlsClientOptions`; handshake/frame/close logic is shared with the fd
-  transport. Runtime support is aarch64/x86_64 macOS and Linux; Windows, iOS and
-  Android compile a clear fail-closed error. See `docs/wss-sync-client.md`.
+- Synchronous WebSocket client now accepts `wss://` on Windows, iOS and Android
+  through the shared `_Transport` and RFC 6455 handshake/frame state. Windows
+  uses the checked `OwnedByteStream` TLS client and also carries plain `ws://`
+  over the same byte stream; its synchronous driver pumps the owner task
+  scheduler plus the native WAIT idle service instead of POSIX `IoLoop`. TLS
+  metadata requires a verified URL host, fixed HTTP/1.1 ALPN and a 32-byte peer
+  digest; missing providers, certificate/hostname failures and expired
+  deadlines fail closed with no plaintext fallback. iOS uses blocking CFStream
+  TLS with system trust, explicit peer-name validation and socket deadlines on
+  a background thread. Android uses a JNI `SSLSocket` with default trust,
+  endpoint identification `HTTPS`, SNI and ALPN `http/1.1` on a non-main JNI
+  thread. `connectWebSocketTls` remains exported on macOS, Linux and Windows;
+  iOS and Android use platform default trust and do not expose custom CA or
+  client-certificate options. Windows, iOS and Android have source-check
+  evidence only; no device or Windows runtime was executed. See
+  `docs/wss-sync-client.md`.
 - Schema-first `App.*Json` routes, typed query/path parameters, resources and
   an in-process typed client.
 - `std/console/progress`, `std/time/tz`, `std/time/format`,

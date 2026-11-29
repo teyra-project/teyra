@@ -65,6 +65,17 @@ wait "$WSS_PEER_PID"
 WSS_PEER_PID=
 cat "$OUT/wss-peer.log"
 
+echo "== WSS cross-target source checks"
+for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc \
+    aarch64-apple-ios15.0-simulator aarch64-linux-android33; do
+    echo "   $target"
+    "$COMPILER" check tests/fixtures/websocket_wss_cross_target_check.te --target "$target"
+done
+for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+    echo "   $target connectWebSocketTls"
+    "$COMPILER" check tests/fixtures/websocket_wss_windows_tls_check.te --target "$target"
+done
+
 echo "== plaintext WS regression"
 "$COMPILER" build tests/fixtures/websocket_client_peer.te --release -o "$OUT/ws-peer"
 "$COMPILER" build tests/fixtures/websocket_client_runner.te --release -o "$OUT/ws-client"

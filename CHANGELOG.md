@@ -18,6 +18,13 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   dynamic `Json` key checks and macro-template structural patterns remain
   cuts. See `docs/pattern-matching-structural.md`; fixtures are under
   `tests/fixtures/pattern_structures`.
+- Typed record keys: `KeyOf<T>`, `ValueOf<T>`, call-site-only
+  `record.keys()/values()/entries()`, `for key in record|map`, and
+  `record[key]` over literal key unions. Record views respect private-field
+  visibility, stay chainable as ordinary arrays and emit no code when unused.
+  Entries are a union of exact `{key, value}` pairs. Maps keep `K[]`, `V[]`,
+  `MapEntry<K,V>[]`; `Json`, `Set`, arrays and `dyn` stay outside record
+  iteration. See `docs/record-keys.md`.
 - Local destructuring declarations: tuple/fixed-array patterns (including
   nested and skipped positions) and record patterns with exact field/type
   checks, renames, subsets and duplicate diagnostics. Resource aggregates are

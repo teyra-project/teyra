@@ -7,6 +7,16 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
 
 ### Language and compiler
 
+- Refutable structural patterns for dynamic and fixed arrays and declared
+  records in `match` and `if let`: prefix array semantics, `...rest` bindings
+  as fresh `T[]`, nested array/record patterns, by-value ownership and
+  unreachable/non-exhaustive diagnostics requiring `[]`, `[...rest]` or `_`.
+  Plain `let` stays irrefutable for tuples and fixed arrays; dynamic arrays
+  use the total `let [a, b]? = values` form with per-slot
+  `Result<T, string>`. Borrowed structural matches, record rest patterns,
+  dynamic `Json` key checks and macro-template structural patterns remain
+  cuts. See `docs/pattern-matching-structural.md`; fixtures are under
+  `tests/fixtures/pattern_structures`.
 - Local destructuring declarations: tuple/fixed-array patterns (including
   nested and skipped positions) and record patterns with exact field/type
   checks, renames, subsets and duplicate diagnostics. Resource aggregates are

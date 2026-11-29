@@ -5,12 +5,12 @@ import { ModuleTree, ExprKind } from "../ast";
 import { TypeStore, SemanticType, NominalKind } from "../semantic/types";
 import { SemanticWorld, SemanticWorldExtension } from "../semantic/world";
 import { FunctionBodyState } from "../semantic/body_state";
-import { CheckedMatch, CheckedPattern, CheckedPatternKind, CheckedPlace } from "../semantic/expression_facts";
-import { NativeTypeCatalog } from "./types";
-import { nativeResource } from "./ownership";
+import { CheckedMatch, CheckedPattern, CheckedPatternKind, CheckedPlace, CheckedStructure, CheckedStructureKind } from "../semantic/expression_facts";
+import { NativeTypeCatalog, llvmWords } from "./types";
+import { nativeResource, llvmElementCloneName, llvmElementDropName } from "./ownership";
 import { LlvmBinding, LlvmValue } from "./builder";
 import { CleanupKind } from "./lifetimes";
-import { LlvmGlobals } from "./data";
+import { LlvmGlobals, llvmDynamicArrayLength, llvmDynamicElementAddress, llvmDynamicDataPointer, llvmFieldAddress, llvmFixedElementAddress } from "./data";
 import { NativeFunctionFrame } from "./function_frame";
 import { NativeExpressionIndex } from "./expression_index";
 import { NativeExpressionHost, emitNativeExpression, emitCheckedValueExpression, llvmIntegerLiteral } from "./expressions";
@@ -20,6 +20,7 @@ import { llvmBinaryOperator } from "./operators";
 import { llvmConvertUnion } from "./tagged";
 import { llvmMatchTagCondition, llvmMatchPayload } from "./match_tags";
 import { clone } from "std/memory";
+import { toString } from "std/text";
 
 export struct NativeMatch {
     private fact: CheckedMatch; private input: LlvmValue; private slot: LlvmBinding;
@@ -41,10 +42,197 @@ fn tags<External: SemanticWorldExtension>(store: &TypeStore, world: &mut Semanti
         }, _ => {} }
     }, _ => {} } return Ok(false);
 }
+fn structureElement(frame: &mut NativeFunctionFrame, store: &mut TypeStore, globals: &LlvmGlobals,
+    address: &LlvmBinding, plan: &CheckedStructure, index: int): Result<LlvmBinding, string> {
+    let element = -1; let length = -1;
+    match store.getType(plan.typeId)? {
+        SemanticType.Array(value) => { element = value; },
+        SemanticType.FixedArray(value) => { element = value.element; length = value.length; },
+        _ => { return Err( "checked structural array is not an array"); },
+    }
+    if index < 0 { return Err( "negative structural array position"); }
+    if length >= 0 && index >= length { return Err( "structural array position is outside its fixed length"); }
+    const intType = store.internType(SemanticType.Int())?;
+    const position = new LlvmValue { name: toString(index), typeId: intType, owned: false };
+    const width = llvmWords(store, element)? * 8;
+    let elementAddress = "";
+    if length >= 0 { elementAddress = llvmFixedElementAddress(frame.builder, address.address, position, index, length, width)?; }
+    else {
+        const value = frame.builder.load(store, address)?;
+        elementAddress = llvmDynamicElementAddress(frame.builder, value.name, position, index, globals.pointerBits())?;
+    }
+    return Ok(new LlvmBinding { address: elementAddress, typeId: element });
+}
+// Emit the runtime checks of a structural plan. Every failure branches to the
+// supplied label; success falls through at the current position. Array length
+// checks come before indexed accesses, and record fields are statically known.
+fn structureChecks(frame: &mut NativeFunctionFrame, store: &mut TypeStore, globals: &LlvmGlobals,
+    records: &NativeTypeCatalog, address: &LlvmBinding, plan: &CheckedStructure, failLabel: &string, depth: int): Result<bool, string> {
+    if depth > 64 { return Err( "structural match exceeds its depth budget"); }
+    match clone(plan.kind) {
+        CheckedStructureKind.Leaf => { return Ok(true); },
+        CheckedStructureKind.Record => {
+            let index = 0;
+            while index < plan.fields.length {
+                const fieldAddress = llvmFieldAddress(frame.builder, store, records, clone(address), plan.fields[index].name)?;
+                structureChecks(frame, store, globals, records, &fieldAddress, &plan.fields[index].pattern, failLabel, depth + 1)?; index += 1;
+            }
+            return Ok(true);
+        },
+        CheckedStructureKind.Array => {
+            if plan.minLength > 0 && plan.fixedLength == null {
+                const value = frame.builder.load(store, address)?;
+                const length = llvmDynamicArrayLength(frame.builder, value.name, globals.arrayBits())?;
+                const enough = frame.builder.temp()?;
+                frame.builder.instruction(enough + " = icmp uge i32 " + length + ", " + toString(plan.minLength))?;
+                const present = frame.builder.freshLabel("struct_array_len")?;
+                frame.builder.terminate("br i1 " + enough + ", label %" + present + ", label %" + failLabel)?;
+                frame.builder.label(present)?;
+            }
+            let index = 0;
+            while index < plan.items.length {
+                const child = structureElement(frame, store, globals, address, plan, index)?;
+                structureChecks(frame, store, globals, records, &child, &plan.items[index], failLabel, depth + 1)?; index += 1;
+            }
+            return Ok(true);
+        },
+    }
+}
+fn structuralCondition(frame: &mut NativeFunctionFrame, store: &mut TypeStore, globals: &LlvmGlobals,
+    records: &NativeTypeCatalog, address: &LlvmBinding, plan: &CheckedStructure): Result<string, string> {
+    if !plan.refutable { return Ok("true"); }
+    const fail = frame.builder.freshLabel("struct_fail")?;
+    const pass = frame.builder.freshLabel("struct_pass")?;
+    const merged = frame.builder.freshLabel("struct_test")?;
+    structureChecks(frame, store, globals, records, address, plan, fail, 0)?;
+    frame.builder.terminate("br label %" + pass)?;
+    frame.builder.label(fail)?; frame.builder.terminate("br label %" + merged)?;
+    frame.builder.label(pass)?; frame.builder.terminate("br label %" + merged)?;
+    frame.builder.label(merged)?;
+    const result = frame.builder.temp()?;
+    frame.builder.instruction(result + " = phi i1 [ false, %" + fail + " ], [ true, %" + pass + " ]")?;
+    return Ok(result);
+}
+// Rest arrays are fresh dynamic arrays filled with vr_arr_push, which invokes
+// the element clone callback. The base aggregate can therefore still be
+// dropped once after all bindings exist.
+fn bindRest(frame: &mut NativeFunctionFrame, store: &mut TypeStore, globals: &LlvmGlobals,
+    address: &LlvmBinding, plan: &CheckedStructure): Result<bool, string> {
+    if plan.rest.length == 0 { return Ok(true); }
+    if plan.rest.length > 1 { return Err( "checked structural array has more than one rest binding"); }
+    const rest = clone(plan.rest[0]);
+    match rest.binding { null => { return Ok(true); }, id: int => {
+        if id <= 0 { return Err( "checked structural rest has no binding"); }
+        let element = -1; let length = -1;
+        match store.getType(plan.typeId)? {
+            SemanticType.Array(value) => { element = value; },
+            SemanticType.FixedArray(value) => { element = value.element; length = value.length; },
+            _ => { return Err( "checked structural rest source is not an array"); },
+        }
+        const restElement = match store.getType(rest.typeId)? { SemanticType.Array(value) => { value }, _ => { return Err( "structural rest is not a dynamic array"); } };
+        if element != restElement { return Err( "structural rest element type changed"); }
+        const width = llvmWords(store, element)? * 8;
+        let count = "";
+        if length >= 0 {
+            if plan.minLength > length { return Err( "structural rest prefix exceeds its fixed array"); }
+            count = toString(length - plan.minLength);
+        } else {
+            const value = frame.builder.load(store, address)?;
+            const total = llvmDynamicArrayLength(frame.builder, value.name, globals.arrayBits())?;
+            count = frame.builder.temp()?;
+            frame.builder.instruction(count + " = sub i32 " + total + ", " + toString(plan.minLength))?;
+        }
+        let start = "";
+        if length >= 0 {
+            const offset = plan.minLength * width;
+            start = frame.builder.temp()?;
+            frame.builder.instruction(start + " = getelementptr i8, ptr " + address.address + ", i64 " + toString(offset))?;
+        } else {
+            const value = frame.builder.load(store, address)?;
+            const data = llvmDynamicDataPointer(frame.builder, value.name, globals.pointerBits())?;
+            const offset = plan.minLength * width;
+            start = frame.builder.temp()?;
+            frame.builder.instruction(start + " = getelementptr i8, ptr " + data + ", i64 " + toString(offset))?;
+        }
+        let callbacks = "ptr null, ptr null";
+        if nativeResource(store, element)? { callbacks = "ptr @" + llvmElementCloneName(store, element)? + ", ptr @" + llvmElementDropName(store, element)?; }
+        const created = frame.builder.temp()?;
+        frame.builder.instruction(created + " = call ptr @vr_arr_new(ptr null, i64 0, i64 " + toString(width) + ", " + callbacks + ")")?;
+        // vr_arr_push invokes the element clone callback. A raw vr_arr_new
+        // memcpy would make the rest array and the base aggregate own the same
+        // resource headers.
+        const intType = store.internType(SemanticType.Int())?;
+        const counter = frame.builder.slot(store, intType, true)?;
+        frame.builder.store(store, counter, new LlvmValue { name: "0", typeId: intType, owned: false })?;
+        const check = frame.builder.freshLabel("rest_check")?;
+        const body = frame.builder.freshLabel("rest_body")?;
+        const done = frame.builder.freshLabel("rest_done")?;
+        frame.builder.terminate("br label %" + check)?;
+        frame.builder.label(check)?;
+        const current = frame.builder.load(store, counter)?;
+        const finished = frame.builder.temp()?;
+        frame.builder.instruction(finished + " = icmp eq i32 " + current.name + ", " + count)?;
+        frame.builder.terminate("br i1 " + finished + ", label %" + done + ", label %" + body)?;
+        frame.builder.label(body)?;
+        const offset = frame.builder.temp()?;
+        frame.builder.instruction(offset + " = mul i32 " + current.name + ", " + toString(width))?;
+        const wideOffset = frame.builder.temp()?;
+        frame.builder.instruction(wideOffset + " = zext i32 " + offset + " to i64")?;
+        const source = frame.builder.temp()?;
+        frame.builder.instruction(source + " = getelementptr i8, ptr " + start + ", i64 " + wideOffset)?;
+        frame.builder.instruction("call void @vr_arr_push(ptr " + created + ", ptr " + source + ")")?;
+        const next = frame.builder.temp()?;
+        frame.builder.instruction(next + " = add i32 " + current.name + ", 1")?;
+        frame.builder.store(store, counter, new LlvmValue { name: next, typeId: intType, owned: false })?;
+        frame.builder.terminate("br label %" + check)?;
+        frame.builder.label(done)?;
+        const value = new LlvmValue { name: created, typeId: rest.typeId, owned: true };
+        const stored = frame.declare(store, id, rest.typeId, value)?;
+        match clone(rest.bindingName) { name: string => { match clone(rest.bindingSpan) { span: Span => { frame.builder.debugVariable(store, name, stored, span, 0, false)?; }, null => {} } }, null => {} }
+        return Ok(true);
+    } }
+}
+fn bindStructure(frame: &mut NativeFunctionFrame, store: &mut TypeStore, globals: &LlvmGlobals,
+    records: &NativeTypeCatalog, address: &LlvmBinding, plan: &CheckedStructure, depth: int): Result<bool, string> {
+    if depth > 64 { return Err( "structural binding exceeds its depth budget"); }
+    match clone(plan.kind) {
+        CheckedStructureKind.Leaf => {
+            match plan.binding { id: int => {
+                if id <= 0 { return Err( "checked structural binding has no identity"); }
+                const loaded = frame.builder.load(store, address)?;
+                const stored = frame.declare(store, id, plan.typeId, loaded)?;
+                match clone(plan.bindingName) { name: string => { match clone(plan.bindingSpan) { span: Span => { frame.builder.debugVariable(store, name, stored, span, 0, false)?; }, null => {} } }, null => {} }
+            }, null => {} }
+            return Ok(true);
+        },
+        CheckedStructureKind.Record => {
+            let index = 0;
+            while index < plan.fields.length {
+                const fieldAddress = llvmFieldAddress(frame.builder, store, records, clone(address), plan.fields[index].name)?;
+                bindStructure(frame, store, globals, records, &fieldAddress, &plan.fields[index].pattern, depth + 1)?; index += 1;
+            }
+            return Ok(true);
+        },
+        CheckedStructureKind.Array => {
+            let index = 0;
+            while index < plan.items.length {
+                const child = structureElement(frame, store, globals, address, plan, index)?;
+                bindStructure(frame, store, globals, records, &child, &plan.items[index], depth + 1)?; index += 1;
+            }
+            bindRest(frame, store, globals, address, plan)?;
+            return Ok(true);
+        },
+    }
+}
 fn condition<External: SemanticWorldExtension, Host: NativeExpressionHost<External>>(host: &mut Host, frame: &mut NativeFunctionFrame,
     globals: &mut LlvmGlobals, store: &mut TypeStore, world: &mut SemanticWorld<External>, records: &NativeTypeCatalog,
     state: &FunctionBodyState, source: &Source, tree: &ModuleTree, nodes: &NativeExpressionIndex,
     input: &LlvmValue, slot: &LlvmBinding, pattern: &CheckedPattern, depth: int): Result<string, string> {
+    if pattern.structure.length == 1 {
+        const plan = clone(pattern.structure[0]);
+        return structuralCondition(frame, store, globals, records, slot, &plan);
+    }
+    if pattern.structure.length != 0 { return Err( "checked structural match has more than one plan"); }
     match llvmMatchTagCondition(frame.builder, frame.lifetimes, globals, store, records, input, slot, pattern)? {
         value: string => { return Ok(value); }, null => {},
     }
@@ -148,11 +336,12 @@ export fn beginNativeMatch<External: SemanticWorldExtension, Host: NativeExpress
             const next = frame.builder.freshLabel("match_next")?;
             frame.builder.terminate("br i1 " + test + ", label %" + labels[index] + ", label %" + next)?; frame.builder.label(next)?; index += 1;
         }
-        frame.builder.terminate("unreachable")?;
+        if !fact.exhaustive { frame.builder.terminate("br label %" + done)?; }
+        else { frame.builder.terminate("unreachable")?; }
         return Ok(new NativeMatch { fact: clone(fact), input: value, slot: address, labels: labels, done: done, next: 0, opened: false, live: 0 });
     }, null => { return Err( "checked match storage is missing"); } } }, null => { return Err( "checked match input is missing"); } }
 }
-export fn NativeMatch.openArm(self: &mut Self, frame: &mut NativeFunctionFrame, store: &TypeStore,
+export fn NativeMatch.openArm(self: &mut Self, frame: &mut NativeFunctionFrame, globals: &LlvmGlobals, store: &mut TypeStore,
     records: &NativeTypeCatalog, index: int): Result<bool, string> {
     if self.opened || index != self.next || index < 0 || index >= self.fact.arms.length { return Err( "invalid native match arm order"); }
     frame.builder.label(self.labels[index])?; frame.lifetimes.beginScope()?; const pattern = clone(self.fact.arms[index]); frame.builder.enterDebugScope(pattern.span)?;
@@ -160,6 +349,10 @@ export fn NativeMatch.openArm(self: &mut Self, frame: &mut NativeFunctionFrame, 
     if self.fact.borrow != 0 && self.input.owned && nativeResource(store, self.input.typeId)? {
         frame.lifetimes.transfer(frame.builder, store, self.input)?; frame.lifetimes.addCleanup(store, self.slot, CleanupKind.Resource())?;
     }
+    if pattern.structure.length == 1 {
+        const plan = clone(pattern.structure[0]);
+        bindStructure(frame, store, globals, records, &self.slot, &plan, 0)?;
+    } else { if pattern.structure.length != 0 { return Err( "checked structural match has more than one plan"); } }
     match pattern.binding {
         binding: int => {
             let target = -1; match pattern.bindingType { value: int => { target = value; }, null => { return Err( "checked pattern binding has no type"); } }

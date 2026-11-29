@@ -9,12 +9,13 @@ import { ModuleTree, ExprKind, Pattern, PatternKind, MatchExpression, MatchState
 import { MacroScopeCatalog } from "../macro/scope";
 import { MacroRegion, MacroRegionKind } from "../macro/scope_api";
 import { GeneratedBindingKind, GeneratedPatternOwner } from "../macro/generated_bindings";
-import { TypeStore, SemanticType, NominalKind } from "./types";
+import { TypeStore, SemanticType, NominalKind, TypePair } from "./types";
 import { SemanticWorld, SemanticWorldExtension } from "./world";
 import { FunctionBodyState } from "./body_state";
 import { ExpressionResolver, checkExpression, enumWiden } from "./expressions";
 import { StatementResolver, checkBlock } from "./statements";
-import { CheckedPlace, PlaceStepKind, CheckedPattern, CheckedPatternKind, CheckedMatch, CheckedVariant } from "./expression_facts";
+import { CheckedPlace, PlaceStepKind, CheckedPattern, CheckedPatternKind, CheckedMatch, CheckedVariant,
+    CheckedStructure, CheckedStructureKind, CheckedStructureField } from "./expression_facts";
 import { checkDefaultValueTransfer } from "./value_transfer";
 import { MatchCoverage, CoverageKind, CoverageSelection, previousInteger } from "./match_coverage";
 import { ConstValue, ConstInteger } from "../const_eval";
@@ -22,12 +23,13 @@ import { matchConstant } from "./match_constants";
 import { FlowEnv } from "./flow";
 import { recordCheckedTypeTest, recordCheckedDynamicTypeTest, applyDiscriminantArm, DiscriminantKey } from "./discriminants";
 import { acceptsType, containsNative } from "./relations";
-import { structuralConformance } from "./conformance";
+import { structuralConformance, ConcreteField } from "./conformance";
+import { FieldOwnership } from "../mem_ownership";
 import { containsInferencePattern } from "./unify";
 import { referenceTypeContents } from "../reference/type_scan";
 import { isNumeric, integerLiteralType } from "./numbers";
 import { Diagnostic, diagnostic } from "../diagnostics";
-import { nominalMismatchHint } from "./diagnostic_types";
+import { nominalMismatchHint, diagnosticTypeName } from "./diagnostic_types";
 import { clone } from "std/memory";
 
 export struct MatchVariantInfo { origin: string; concreteOwner: int | null; }
@@ -41,7 +43,7 @@ export interface MatchResolver<External: SemanticWorldExtension> {
     patternConstant(self: &mut Self, store: &mut TypeStore, world: &mut SemanticWorld<External>,
         root: int, name: &string, span: &Span): Result<ConstValue, Diagnostic>;
 }
-struct PatternPlan { checked: CheckedPattern; bindingName: Span | null; bindingType: int | null; }
+struct PatternPlan { checked: CheckedPattern; bindingName: Span | null; bindingType: int | null; structure: CheckedStructure[]; }
 fn fail(message: &string, span: &Span): Diagnostic => diagnostic(message, span);
 fn integer(result: Result<int, string>, span: &Span): Result<int, Diagnostic> {
     match result { Ok(value) => { return Ok(value); }, Err(message) => { return Err( fail(message, span)); } }
@@ -69,6 +71,9 @@ fn compatible<External: SemanticWorldExtension>(store: &mut TypeStore, world: &m
     module: string | null, span: &Span, label: &string): Result<bool, Diagnostic> {
     if boolResult(acceptsType(store, expected, actual), span)? || boolResult(structuralConformance(store, world, expected, actual, module), span)? { return Ok(true); }
     return Err( fail(label + " has an incompatible type", span));
+}
+fn typeLabel(store: &TypeStore, root: int, span: &Span): Result<string, Diagnostic> {
+    match diagnosticTypeName(store, root) { Ok(value) => { return Ok(value); }, Err(message) => { return Err(fail(message, span)); } }
 }
 fn name(source: &Source, span: &Span): Result<string, Diagnostic> {
     if span.start < 0 || span.end < span.start || span.end > source.length() || span.end - span.start > 65536 { return Err( fail("invalid match name", span)); }
@@ -173,13 +178,150 @@ fn literalType(store: &mut TypeStore, value: &ConstValue, expected: int, span: &
         ConstValue.Text(_) => { return integer(store.internType(SemanticType.Text()), span); },
     }
 }
+// `previous` covers `current` when every value selected by `current` also
+// satisfies `previous`. Leaf bindings impose no condition. Record fields are
+// independent; array prefixes compare both their minimum length and each
+// narrowed element position.
+fn structureCovers(previous: &CheckedStructure, current: &CheckedStructure, depth: int): bool {
+    if depth > 64 { return false; }
+    match previous.kind {
+        CheckedStructureKind.Leaf => { return true; },
+        CheckedStructureKind.Record => {
+            match current.kind { CheckedStructureKind.Record => {}, _ => { return false; } }
+            let index = 0;
+            while index < previous.fields.length {
+                const field = &previous.fields[index];
+                if field.pattern.refutable {
+                    let found: CheckedStructure | null = null;
+                    let child = 0;
+                    while child < current.fields.length {
+                        if current.fields[child].name == field.name { found = clone(current.fields[child].pattern); break; }
+                        child += 1;
+                    }
+                    match found { value: CheckedStructure => { if !structureCovers(&field.pattern, &value, depth + 1) { return false; } },
+                        null => { return false; } }
+                }
+                index += 1;
+            }
+            return true;
+        },
+        CheckedStructureKind.Array => {
+            match current.kind { CheckedStructureKind.Array => {}, _ => { return false; } }
+            if previous.minLength > current.minLength { return false; }
+            let index = 0;
+            while index < previous.items.length {
+                const item = &previous.items[index];
+                if item.refutable {
+                    if index >= current.items.length { return false; }
+                    if !structureCovers(item, &current.items[index], depth + 1) { return false; }
+                }
+                index += 1;
+            }
+            return true;
+        },
+    }
+}
+// Structural pattern checking walks exactly the fields and array positions the
+// source names. Static records are irrefutable; dynamic-array prefixes are
+// refutable unless they have zero positions. Nested plans keep the same rule,
+// so `{items: [a, b]}` is refutable at the record's array field.
+fn planStructure<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    source: &Source, pattern: &Pattern, typeId: int, module: string | null, seen: &mut Map<string, bool>,
+    depth: int): Result<CheckedStructure, Diagnostic> {
+    if depth > 32 { return Err( fail("structural pattern exceeds its depth budget", pattern.span)); }
+    match &pattern.kind {
+        PatternKind.Wildcard => {
+            return Ok(new CheckedStructure { kind: CheckedStructureKind.Leaf(), typeId: typeId });
+        },
+        PatternKind.Binding(value) => {
+            const spelling = name(source, value)?;
+            if spelling == "_" { return Ok(new CheckedStructure { kind: CheckedStructureKind.Leaf(), typeId: typeId }); }
+            if spelling.length == 0 || seen.has(spelling) { return Err( fail("duplicate binding '" + spelling + "' in structural pattern", value)); }
+            seen.set(spelling, true);
+            return Ok(new CheckedStructure { kind: CheckedStructureKind.Leaf(), typeId: typeId,
+                bindingName: spelling, bindingSpan: clone(value) });
+        },
+        PatternKind.Array(value) => {
+            const items = clone(value.items); const rest = clone(value.rest);
+            let element = -1; let fixedLength: int | null = null;
+            match typeOf(store, typeId, pattern.span)? {
+                SemanticType.Array(value) => { element = value; },
+                SemanticType.FixedArray(value) => { element = value.element; fixedLength = value.length; },
+                _ => {
+                    const actual = typeLabel(store, typeId, pattern.span)?;
+                    return Err( fail("array match pattern requires a dynamic or fixed array, found " + actual, pattern.span));
+                },
+            }
+            match fixedLength { length: int => { if items.length > length {
+                return Err( fail("array match pattern has " + toString(items.length) + " positions but the fixed array has " + toString(length), pattern.span));
+            } }, null => {} }
+            let refutable = fixedLength == null && items.length > 0;
+            let planned: CheckedStructure[] = []; let index = 0;
+            while index < items.length {
+                const child = planStructure(store, world, source, &items[index], element, module, seen, depth + 1)?;
+                if child.refutable { refutable = true; }
+                planned.push(child); index += 1;
+            }
+            if rest.length > 1 { return Err( fail("array pattern has more than one rest binding", pattern.span)); }
+            let tail: CheckedStructure[] = [];
+            if rest.length == 1 {
+                const value = clone(rest[0]);
+                const arrayType = integer(store.internType(SemanticType.Array(element)), pattern.span)?;
+                const child = planStructure(store, world, source, &value, arrayType, module, seen, depth + 1)?;
+                match child.kind { CheckedStructureKind.Leaf => {}, _ => { return Err( fail("array rest pattern must bind a name or '_'", value.span)); } }
+                tail.push(child);
+            }
+            return Ok(new CheckedStructure { kind: CheckedStructureKind.Array(), typeId: typeId, minLength: items.length,
+                fixedLength: fixedLength, items: planned, rest: tail, refutable: refutable });
+        },
+        PatternKind.Record(recordPattern) => {
+            const fields = clone(recordPattern.fields); const patterns = clone(recordPattern.patterns);
+            if fields.length != patterns.length { return Err( fail("record match pattern has mismatched fields", pattern.span)); }
+            match typeOf(store, typeId, pattern.span)? {
+                SemanticType.Nominal(value) => { match clone(value.kind) { NominalKind.Enumeration => {
+                    return Err( fail("dynamic Json record patterns are not supported in this slice; match Json.Object(entries) and check keys explicitly", pattern.span));
+                }, _ => {} } },
+                SemanticType.Array(_) => { return Err( fail("record match pattern requires a record value", pattern.span)); },
+                SemanticType.FixedArray(_) => { return Err( fail("record match pattern requires a record value", pattern.span)); },
+                _ => {},
+            }
+            let planned: CheckedStructureField[] = []; let refutable = false; let index = 0;
+            while index < fields.length {
+                const fieldName = name(source, fields[index])?;
+                let concrete = -1; let ownership = FieldOwnership.Value; let accessible = false;
+                match world.field(store, typeId, fieldName, module) {
+                    Err(message) => { return Err( fail(message, fields[index])); },
+                    Ok(value) => { match value {
+                        item: ConcreteField => { concrete = item.value; ownership = item.ownership; accessible = item.accessible; },
+                        null => {
+                            const actual = typeLabel(store, typeId, fields[index])?;
+                            return Err( fail("record match pattern: type " + actual + " has no field '" + fieldName + "'", fields[index]));
+                        },
+                    } }
+                }
+                if !accessible { return Err( fail("record match pattern field '" + fieldName + "' is private", fields[index])); }
+                if ownership == FieldOwnership.Borrows { return Err( fail("record match pattern field '" + fieldName + "' is a borrowed hidden view; bind it explicitly", fields[index])); }
+                const child = planStructure(store, world, source, &patterns[index], concrete, module, seen, depth + 1)?;
+                if child.refutable { refutable = true; }
+                planned.push(new CheckedStructureField { name: fieldName, pattern: child }); index += 1;
+            }
+            return Ok(new CheckedStructure { kind: CheckedStructureKind.Record(), typeId: typeId,
+                fields: planned, refutable: refutable });
+        },
+        _ => {
+            return Err( fail("structural patterns support names, '_', arrays and records only", pattern.span));
+        },
+    }
+}
 fn preparePattern<External: SemanticWorldExtension, Host: ExpressionResolver<External> & StatementResolver<External> & MatchResolver<External>>(
     host: &mut Host, state: &mut FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph,
     scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, coverage: &mut MatchCoverage, pattern: &Pattern, matched: int,
-    ownerKind: GeneratedPatternOwner, owner: int, arm: int, scope: int, module: string | null, depth: int): Result<PatternPlan, Diagnostic> {
+    ownerKind: GeneratedPatternOwner, owner: int, arm: int, scope: int, module: string | null, modeFlag: int,
+    previous: &mut CheckedStructure[], depth: int): Result<PatternPlan, Diagnostic> {
     if pattern.id == u64(0) { return Err( fail("match pattern has no identity", pattern.span)); }
     let kind = CheckedPatternKind.Wildcard(); let selected: CoverageSelection | null = null; let bindingName: Span | null = null;
     let bindingType: int | null = null; let key: u64 | null = null; let end: u64 | null = null; let tag: int | null = null;
+    let structure: CheckedStructure[] = [];
     let generatedConstant: ConstValue | null = null; let typeTest: int | null = null;
     match &pattern.kind {
         PatternKind.Wildcard => { selected = selection(coverage.selectRemaining(), pattern.span)?; },
@@ -269,10 +411,52 @@ fn preparePattern<External: SemanticWorldExtension, Host: ExpressionResolver<Ext
                     null => { return Err( fail("empty or reversed numeric range pattern", pattern.span)); } }
             }, null => { boolResult(coverage.valueKey(null), pattern.span)?; } } }, null => { boolResult(coverage.valueKey(null), pattern.span)?; } }
         },
+        PatternKind.Array(_) => {
+            if modeFlag != 0 { return Err( fail("structural array patterns require a by-value match; use match PAT = value rather than match &value", pattern.span)); }
+            match referenceTypeContents(store, world, matched, pattern.span) {
+                Ok(info) => { if info.any || info.opaque { return Err( fail("structural array match on a reference-bearing value is not supported; match the elements explicitly", pattern.span)); } },
+                Err(message) => { return Err( fail(message, pattern.span)); },
+            }
+            let seen = Map<string, bool>.make();
+            const plan = planStructure(store, world, source, pattern, matched, module, seen, 0)?;
+            let earlier = 0;
+            while earlier < previous.length {
+                if structureCovers(&previous[earlier], &plan, 0) {
+                    return Err( fail("unreachable match arm: previous structural pattern covers this arm", pattern.span));
+                }
+                earlier += 1;
+            }
+            let fixedLength: int | null = null;
+            match typeOf(store, matched, pattern.span)? { SemanticType.FixedArray(value) => { fixedLength = value.length; }, _ => {} }
+            boolResult(coverage.arrayPrefix(plan.minLength, fixedLength), pattern.span)?;
+            previous.push(clone(plan));
+            structure = [plan]; kind = CheckedPatternKind.Structural();
+        },
+        PatternKind.Record(_) => {
+            if modeFlag != 0 { return Err( fail("structural record patterns require a by-value match; use match PAT = value rather than match &value", pattern.span)); }
+            match referenceTypeContents(store, world, matched, pattern.span) {
+                Ok(info) => { if info.any || info.opaque { return Err( fail("structural record match on a reference-bearing value is not supported; match the fields explicitly", pattern.span)); } },
+                Err(message) => { return Err( fail(message, pattern.span)); },
+            }
+            let seen = Map<string, bool>.make();
+            const plan = planStructure(store, world, source, pattern, matched, module, seen, 0)?;
+            let earlier = 0;
+            while earlier < previous.length {
+                if structureCovers(&previous[earlier], &plan, 0) {
+                    return Err( fail("unreachable match arm: previous structural pattern covers this arm", pattern.span));
+                }
+                earlier += 1;
+            }
+            if plan.refutable { boolResult(coverage.refutable(), pattern.span)?; }
+            else { boolResult(coverage.irrefutable(), pattern.span)?; }
+            previous.push(clone(plan));
+            structure = [plan]; kind = CheckedPatternKind.Structural();
+        },
     }
     let members: int[] = []; match selected { item: CoverageSelection => { members = clone(item.members); if tag == null { tag = item.tag; } }, null => {} }
     return Ok(new PatternPlan { checked: new CheckedPattern { pattern: pattern.id, span: clone(pattern.span), kind: kind, members: members, tag: tag,
-        key: key, end: end, constant: generatedConstant, typeTest: typeTest, binding: null, bindingType: null, bindingName: null, bindingSpan: null }, bindingName: bindingName, bindingType: bindingType });
+        key: key, end: end, constant: generatedConstant, typeTest: typeTest, binding: null, bindingType: null, bindingName: null, bindingSpan: null, structure: [] },
+        bindingName: bindingName, bindingType: bindingType, structure: structure });
 }
 
 struct InputArm { pattern: Pattern; expression: int | null; statements: int[]; tail: int | null; span: Span; }
@@ -300,7 +484,7 @@ fn typeTestPattern(pattern: &Pattern, kind: CheckedPatternKind, target: int | nu
     if pattern.id == u64(0) { return Err(fail("type test pattern has no identity", pattern.span)); }
     return Ok(new PatternPlan { checked: new CheckedPattern { pattern: pattern.id, span: clone(pattern.span), kind: kind, members: clone(members),
         tag: null, key: null, end: null, constant: null, typeTest: target, binding: null, bindingType: null,
-        bindingName: null, bindingSpan: null }, bindingName: null, bindingType: null });
+        bindingName: null, bindingSpan: null, structure: [] }, bindingName: null, bindingType: null, structure: [] });
 }
 fn typeTestArms(arms: &InputArm[], target: int, positiveKind: CheckedPatternKind,
     yes: &int[], no: &int[], span: &Span): Result<PatternPlan[], Diagnostic> {
@@ -475,8 +659,59 @@ fn borrowMatch(state: &mut FunctionBodyState, scrutinee: u64, mode: int, span: &
     }
     state.referencesRequired = true; return Ok(mark);
 }
+fn bindStructure(state: &mut FunctionBodyState, store: &TypeStore, source: &Source,
+    ownerKind: GeneratedPatternOwner, owner: int, arm: int, mode: int, slot: &mut int, plan: &CheckedStructure,
+    span: &Span, depth: int): Result<CheckedStructure, Diagnostic> {
+    if depth > 32 { return Err( fail("structural binding exceeds its depth budget", span)); }
+    match plan.kind {
+        CheckedStructureKind.Leaf => {
+            let result = clone(plan);
+            match clone(plan.bindingName) { nameText: string => {
+                if nameText == "_" { return Ok(result); }
+                const bindingSpan = match clone(plan.bindingSpan) { value: Span => value, null => { return Err( fail("structural binding has no span", span)); } };
+                const scope = state.scope(span)?; let spelling = "";
+                match state.syntax.binding(source, clone(GeneratedBindingKind.ExpressionPattern()), owner, arm, bindingSpan, scope) {
+                    Ok(value) => { spelling = value.text; }, Err(message) => { return Err( fail(message, span)); },
+                }
+                if spelling == "_" { return Ok(result); }
+                const position = slot; slot += 1;
+                const id = state.declare(store, source, GeneratedBindingKind.ExpressionPattern(), owner, position, bindingSpan, plan.typeId, mode != 1, mode != 0)?;
+                result.binding = id; return Ok(result);
+            }, null => { return Ok(result); } }
+        },
+        CheckedStructureKind.Array => {
+            let items: CheckedStructure[] = []; let index = 0;
+            while index < plan.items.length {
+                items.push(bindStructure(state, store, source, clone(ownerKind), owner, arm, mode, slot, &plan.items[index], span, depth + 1)?); index += 1;
+            }
+            let rest: CheckedStructure[] = []; index = 0;
+            while index < plan.rest.length {
+                rest.push(bindStructure(state, store, source, clone(ownerKind), owner, arm, mode, slot, &plan.rest[index], span, depth + 1)?); index += 1;
+            }
+            return Ok(new CheckedStructure { kind: CheckedStructureKind.Array(), typeId: plan.typeId,
+                minLength: plan.minLength, fixedLength: plan.fixedLength, items: items, rest: rest, refutable: plan.refutable });
+        },
+        CheckedStructureKind.Record => {
+            let fields: CheckedStructureField[] = []; let index = 0;
+            while index < plan.fields.length {
+                const field = clone(plan.fields[index]);
+                const child = bindStructure(state, store, source, clone(ownerKind), owner, arm, mode, slot, &field.pattern, span, depth + 1)?;
+                fields.push(new CheckedStructureField { name: field.name, pattern: child }); index += 1;
+            }
+            return Ok(new CheckedStructure { kind: CheckedStructureKind.Record(), typeId: plan.typeId,
+                fields: fields, refutable: plan.refutable });
+        },
+    }
+}
 fn bind(state: &mut FunctionBodyState, store: &TypeStore, source: &Source, ownerKind: GeneratedPatternOwner,
     owner: int, arm: int, mode: int, matched: int, plan: &mut PatternPlan, span: &Span): Result<bool, Diagnostic> {
+    if plan.structure.length == 1 {
+        let slot = arm * 1024;
+        const structure = bindStructure(state, store, source, clone(ownerKind), owner, arm, mode, slot, &plan.structure[0], span, 0)?;
+        plan.structure = [clone(structure)]; plan.checked.structure = [structure];
+        return Ok(true);
+    }
+    if plan.structure.length != 0 { return Err( fail("structural pattern has more than one plan", span)); }
     match clone(plan.bindingName) {
         null => { return Ok(false); },
         binding: Span => {
@@ -506,7 +741,7 @@ fn bind(state: &mut FunctionBodyState, store: &TypeStore, source: &Source, owner
 fn matchInput<External: SemanticWorldExtension, Host: ExpressionResolver<External> & StatementResolver<External> & MatchResolver<External>>(
     host: &mut Host, state: &mut FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph,
     scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, value: int, mode: int, arms: &InputArm[],
-    ownerKind: GeneratedPatternOwner, owner: int, scope: int, module: string | null, span: &Span, depth: int): Result<PatternPlan[], Diagnostic> {
+    ownerKind: GeneratedPatternOwner, owner: int, scope: int, module: string | null, conditional: bool, span: &Span, depth: int): Result<PatternPlan[], Diagnostic> {
     if value < 0 || value >= tree.expressions.length || arms.length == 0 || arms.length > 4096 || depth > 128 { return Err( fail("invalid or oversized match", span)); }
     let matched = checkExpression(host, state, store, world, graph, scopes, source, tree, value, scope, null, module, depth + 1)?;
     if host.terminatesExpression(tree.expressions[value].id) { return Ok([]); }
@@ -556,12 +791,25 @@ fn matchInput<External: SemanticWorldExtension, Host: ExpressionResolver<Externa
         Ok(value) => { coverage = value; }, Err(message) => { return Err( fail(message, span)); },
     }
     match coverage { initial: MatchCoverage => {
-        let current = initial; let plans: PatternPlan[] = []; index = 0;
+        let current = initial; let plans: PatternPlan[] = []; let previous: CheckedStructure[] = []; index = 0;
         while index < arms.length {
-            plans.push(preparePattern(host, state, store, world, graph, scopes, source, tree, current, arms[index].pattern,
-                matched, clone(ownerKind), owner, index, scope, module, depth + 1)?); index += 1;
+            if conditional && index == arms.length - 1 {
+                // The parser desugars `if let`'s else branch into a final
+                // wildcard. It is not a user match arm: it must remain
+                // reachable even when the first pattern is irrefutable.
+                const fallback = clone(arms[index].pattern);
+                plans.push(new PatternPlan { checked: new CheckedPattern { pattern: fallback.id, span: clone(fallback.span),
+                    kind: CheckedPatternKind.Wildcard(), members: [], tag: null, key: null, end: null, constant: null, typeTest: null,
+                    binding: null, bindingType: null, bindingName: null, bindingSpan: null, structure: [] },
+                    bindingName: null, bindingType: null, structure: [] });
+            } else {
+                plans.push(preparePattern(host, state, store, world, graph, scopes, source, tree, current, arms[index].pattern,
+                    matched, clone(ownerKind), owner, index, scope, module, mode, previous, depth + 1)?);
+            }
+            index += 1;
         }
-        boolResult(current.finish(), span)?; return Ok(plans);
+        if !conditional { boolResult(current.finish(), span)?; }
+        return Ok(plans);
     }, null => { return Err( fail("match coverage is missing", span)); } }
 }
 // Only static unit-variant keys may correlate the input with its source path,
@@ -605,12 +853,13 @@ fn checkMatch<External: SemanticWorldExtension, Host: ExpressionResolver<Externa
     host: &mut Host, state: &mut FunctionBodyState, store: &mut TypeStore, world: &mut SemanticWorld<External>, graph: &ModuleGraph,
     scopes: &MacroScopeCatalog, source: &Source, tree: &ModuleTree, value: int, mode: int, arms: &InputArm[],
     expression: int | null, statement: int | null, scope: int, moduleIndex: int, module: string | null, expected: int | null,
-    reachable: bool, span: &Span, depth: int): Result<int | null, Diagnostic> {
+    conditional: bool, reachable: bool, span: &Span, depth: int): Result<int | null, Diagnostic> {
     let owner = -1; let ownerKind = GeneratedPatternOwner.Expression(); let regionKind = MacroRegionKind.ExpressionArm();
     match expression { root: int => { owner = root; }, null => { match statement { root: int => { owner = root; }, null => { return Err( fail("match owner is missing", span)); } }
         ownerKind = GeneratedPatternOwner.Statement(); regionKind = MacroRegionKind.StatementArm(); } }
     const mark = state.loans.mark();
-    let plans = matchInput(host, state, store, world, graph, scopes, source, tree, value, mode, arms, clone(ownerKind), owner, scope, module, span, depth + 1)?;
+    if conditional && mode != 0 { return Err( fail("if let requires a by-value match; remove the preceding '&'", span)); }
+    let plans = matchInput(host, state, store, world, graph, scopes, source, tree, value, mode, arms, clone(ownerKind), owner, scope, module, conditional, span, depth + 1)?;
     const scrutinee = tree.expressions[value].id;
     if host.terminatesExpression(scrutinee) {
         match state.loans.restore(mark) { Ok(_) => {}, Err(message) => { return Err(fail(message, span)); } }
@@ -692,7 +941,7 @@ fn checkMatch<External: SemanticWorldExtension, Host: ExpressionResolver<Externa
     }, null => {} } }
     let storedResult = result; if allTerminate && expressionId != null { storedResult = null; }
     match state.checked.recordMatch(store, new CheckedMatch { expression: expressionId, statement: statement, scrutinee: scrutinee,
-        typeId: matchedType, borrow: mode, arms: checked, result: storedResult }) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } }
+        typeId: matchedType, borrow: mode, arms: checked, result: storedResult, exhaustive: !conditional }) { Ok(_) => {}, Err(message) => { return Err( fail(message, span)); } }
     match statement { value: int => { if allTerminate { return Ok(value); } return Ok(null); }, null => {
         if allTerminate { match expected { value: int => { return Ok(value); }, null => {
             match store.internType(SemanticType.Void()) { Ok(value) => { return Ok(value); }, Err(message) => { return Err(fail(message, span)); } }
@@ -715,7 +964,7 @@ export fn checkMatchExpression<External: SemanticWorldExtension, Host: Expressio
             span: clone(value.arms[index].pattern.span) }); index += 1;
     }
     match checkMatch(host, state, store, world, graph, scopes, source, tree, value.value, value.borrow, arms, expression, null,
-        scope, moduleIndex, module, expected, true, tree.expressions[expression].span, depth + 1)? {
+        scope, moduleIndex, module, expected, false, true, tree.expressions[expression].span, depth + 1)? {
         result: int => { return Ok(result); }, null => { return Err( fail("match expression has no result", tree.expressions[expression].span)); },
     }
 }
@@ -727,7 +976,7 @@ export fn checkMatchStatement<External: SemanticWorldExtension, Host: Expression
     while index < value.arms.length { arms.push(new InputArm { pattern: clone(value.arms[index].pattern), expression: null,
         statements: clone(value.arms[index].body), tail: null, span: clone(value.arms[index].span) }); index += 1; }
     match checkMatch(host, state, store, world, graph, scopes, source, tree, value.value, value.borrow, arms, null, statement,
-        scope, moduleIndex, module, null, reachable, tree.statements[statement].span, depth + 1)? {
+        scope, moduleIndex, module, null, value.conditional, reachable, tree.statements[statement].span, depth + 1)? {
         result: int => { return Ok(true); }, null => { return Ok(false); },
     }
 }

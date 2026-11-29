@@ -1,5 +1,7 @@
 # Teyra
 
+[Факты потока](docs/flow-facts.md): длина и диапазоны индексов, `key in map/set/json`, сужение `get`/`at` без изменения native layout и с явной инвалидацией при мутации.
+
 [Optional chaining и nullish coalescing](docs/optional-chaining.md): `?.`, `??` и `??=` только для явных `T | null`, с однократным вычислением, сужением и нативным codegen.
 
 [Типизированные native API](docs/native-sdk.md): системные SDK через `native/<os>/<package>`, обычные импорты, проверка target и навигация LSP.

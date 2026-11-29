@@ -91,16 +91,24 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   See `docs/net/mobile-https.md`.
 ### Backend application framework
 
-- `std/app` plain routes accept general `{name}` path parameters in any
-  segment, including multiple parameters per route. Parameters match one
+- `std/app` plain and schema-first routes accept general `{name}` path
+  parameters in any segment, including multiple parameters per route and a
+  terminal `{id}`. Every parameter is a string by default; parameters match one
   non-empty segment and are percent-decoded with the same strict UTF-8 policy
-  as query values; static routes outrank parameter routes, duplicate shapes
-  are rejected, and `Context.param` returns the decoded text. `Context.paramUuid`
-  validates canonical UUID text through `std/id` and returns a 400 without
-  echoing the supplied value. Terminal `/{id}` routes keep their positive
-  integer behavior, while typed path routes remain restricted to that form
-  and report a clear diagnostic for named parameters. See
-  `docs/backend-api.md`.
+  as query values. Static routes outrank parameter routes, duplicate shapes are
+  rejected, and `Context.param` returns the decoded text. `Context.paramInt`
+  and `Context.paramUuid` opt into strict integer/UUID validation and return a
+  400 without echoing the supplied value. Typed `getPath`/`postPath`/... and
+  path+query/full routes decode a `@derive(Schema)` `Params` record by field
+  name; `string` and `int` fields are supported, `@tag("uuid")` marks a string
+  as a canonical UUID, and missing, unknown, duplicate or mistyped fields are
+  400s with JSON Pointers. The implicit terminal-`/{id}` integer route was
+  removed, so `{id}` now matches any non-empty segment unless a handler or
+  typed record asks for an integer. Typed path-only registration now covers
+  `getPath`, `postPath`, `putPath`, `patchPath` and `deletePath` (plus `With`
+  option variants), while path+query/full variants keep the same named-param
+  decoding. OpenAPI emits string, integer and `format: uuid` path parameters.
+  See `docs/typed-path-params.md`.
 
 ### Durable chat and push
 

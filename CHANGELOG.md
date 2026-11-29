@@ -55,6 +55,20 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   single-evaluation codegen and narrowing. No `undefined` exists; optional
   callable calls and assignment through `?.` remain cut.
 
+### Security
+
+- Android `std/security/android_vault` stores bounded service/account tokens
+  with a non-exportable Android Keystore AES-256-GCM key and an app-private
+  SharedPreferences envelope (version + IV + ciphertext, alias authenticated as
+  GCM AAD). Store uses a synchronous single-key commit, delete removes both the
+  envelope and the per-identity key, and absent key/corrupt ciphertext return
+  typed errors without a plaintext fallback. The key has no user-authentication
+  requirement, so normal app start does not show BiometricPrompt; the provider
+  floor is Android API 23. Pure limits/envelope tests run on macOS, the JNI
+  adapter is source-checked and type-checked for an API 28 target, and
+  physical-device Keystore/GCM execution remains an open gate. See
+  `docs/security-android-token-vault.md`.
+
 ### Mobile
 
 - iOS `std/ui` host bridge: one native `UITextField` per visible `TextInput`

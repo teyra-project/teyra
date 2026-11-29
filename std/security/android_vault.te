@@ -1,0 +1,478 @@
+// Android secure token vault: a bounded, service/account-keyed store for
+// arbitrary session tokens.
+//
+// Storage model: every identity owns one non-exportable AES-256-GCM key in the
+// Android Keystore and one envelope in app-private SharedPreferences. The
+// envelope contains only a format version, a 12-byte GCM IV and the
+// authenticated ciphertext. No plaintext, password or biometric material is
+// written to disk, and the Keystore key has no user-authentication
+// requirement, so opening a token does not show BiometricPrompt.
+//
+// This module is a policy and orchestration layer. It validates identities,
+// token bounds and envelope framing on every platform. The actual JNI and
+// Android Keystore/SharedPreferences work is compiled only for
+// `os=="android"`; every other target returns `UnsupportedPlatform` instead of
+// pretending to persist a secret.
+//
+// Threat boundary: the Android platform, its default JCA providers and the
+// Android Keystore are trusted. The module protects tokens at rest against
+// app-data extraction and offline copying of the SharedPreferences file. It
+// does not defend a compromised app process, root, a malicious Accessibility
+// service, screen capture, debugger attachment, backups that include app data,
+// or Keystore TEE/StrongBox implementation defects. GCM authenticates the
+// ciphertext and the 64-character alias as additional authenticated data, so
+// two envelopes from the same app cannot be swapped between identities without
+// failing the tag check. That binding is not a substitute for process
+// integrity and is not a plaintext fallback.
+import {
+    clone
+}
+from "std/memory";
+import {
+    codeUnitAt, fromUtf8, slice as textSlice, startsWith, utf8
+}
+from "std/text";
+import {
+    slice as arraySlice
+}
+from "std/collections";
+import {
+    decodeBase64Url, encodeBase64Url
+}
+from "std/encoding";
+import {
+    hex, sha256
+}
+from "std/crypto/sha256_stream";
+import {
+    SecretBytes, SecretString, secretBytes, secretString
+}
+from "std/security/secrets";
+import {
+    zeroizeBytes
+}
+from "std/security/zeroize";
+
+/// Maximum token payload in bytes.
+export const ANDROID_VAULT_MAX_TOKEN_BYTES: int = 8192;
+/// Maximum service or account name in UTF-16 units.
+export const ANDROID_VAULT_MAX_NAME_UNITS: int = 256;
+/// Envelope framing version written to SharedPreferences.
+export const ANDROID_VAULT_ENVELOPE_VERSION: int = 1;
+/// AES-GCM nonce length in bytes.
+export const ANDROID_VAULT_IV_BYTES: int = 12;
+/// AES-GCM authentication tag length in bytes.
+export const ANDROID_VAULT_TAG_BYTES: int = 16;
+/// Canonical envelope text prefix.
+export const ANDROID_VAULT_ENVELOPE_PREFIX: string = "tva1.";
+/// Minimum Android API level with the Keystore AES key builder used here.
+export const ANDROID_VAULT_MIN_SDK: int = 23;
+const _MAX_CIPHERTEXT_BYTES: int = ANDROID_VAULT_MAX_TOKEN_BYTES + ANDROID_VAULT_TAG_BYTES;
+const _MIN_ENVELOPE_BYTES: int = 1 + ANDROID_VAULT_IV_BYTES + ANDROID_VAULT_TAG_BYTES + 1;
+const _MAX_ENVELOPE_BYTES: int = 1 + ANDROID_VAULT_IV_BYTES + _MAX_CIPHERTEXT_BYTES;
+const _MAX_ENVELOPE_TEXT_UNITS: int = 12000;
+
+/// Failure classes. No field contains a token, a token length, an identity or
+/// a digest of either.
+export enum AndroidVaultErrorKind {
+    UnsupportedPlatform, InvalidIdentity, EmptyToken, TokenTooLarge, InvalidText, Absent, Corrupt, UnsupportedVersion, KeyUnavailable, Unavailable, ProviderUnavailable, StorageFailure
+}
+/// Typed vault failure with stable rule and fixed message text.
+export struct AndroidVaultError {
+    kind: AndroidVaultErrorKind;
+    rule: string;
+    message: string;
+}
+/// A validated versioned AES-GCM envelope. Payload fields stay private so a
+/// caller cannot construct an unchecked version or mismatched IV length.
+export struct AndroidVaultEnvelope {
+    private _version: int;
+    private _iv: u8[];
+    private _ciphertext: u8[];
+}
+fn _error(kind: AndroidVaultErrorKind, rule: &string, message: &string): AndroidVaultError => new AndroidVaultError {
+    kind: kind, rule: rule, message: message
+};
+fn _invalidIdentity(): AndroidVaultError => _error(AndroidVaultErrorKind.InvalidIdentity, "android_vault.identity.invalid", "service and account must contain 1..256 UTF-16 units without NUL");
+fn _emptyToken(): AndroidVaultError => _error(AndroidVaultErrorKind.EmptyToken, "android_vault.token.empty", "token must contain at least one byte");
+fn _tokenTooLarge(): AndroidVaultError => _error(AndroidVaultErrorKind.TokenTooLarge, "android_vault.token.limit", "token exceeds 8192 bytes");
+fn _invalidText(): AndroidVaultError => _error(AndroidVaultErrorKind.InvalidText, "android_vault.token.text", "token text must be well-formed UTF-8");
+fn _absent(): AndroidVaultError => _error(AndroidVaultErrorKind.Absent, "android_vault.entry.absent", "no token is stored for this identity");
+fn _corrupt(): AndroidVaultError => _error(AndroidVaultErrorKind.Corrupt, "android_vault.envelope.corrupt", "the stored token envelope is truncated, malformed or not authenticated");
+fn _unsupportedVersion(): AndroidVaultError => _error(AndroidVaultErrorKind.UnsupportedVersion, "android_vault.envelope.version", "the stored token envelope uses an unsupported version");
+fn _keyUnavailable(): AndroidVaultError => _error(AndroidVaultErrorKind.KeyUnavailable, "android_vault.key.unavailable", "the Android Keystore key for this identity is unavailable");
+fn _unavailable(): AndroidVaultError => _error(AndroidVaultErrorKind.Unavailable, "android_vault.scope.unavailable", "Android token vault requires an active Activity/JNI scope");
+fn _provider(): AndroidVaultError => _error(AndroidVaultErrorKind.ProviderUnavailable, "android_vault.provider.unavailable", "Android Keystore or SharedPreferences is unavailable");
+fn _storage(): AndroidVaultError => _error(AndroidVaultErrorKind.StorageFailure, "android_vault.storage.commit", "SharedPreferences did not commit the token envelope");
+fn _platform(): AndroidVaultError => _error(AndroidVaultErrorKind.UnsupportedPlatform, "android_vault.platform", "Android token vault is unavailable on this platform");
+fn _invalidEnvelope(): AndroidVaultError => _error(AndroidVaultErrorKind.Corrupt, "android_vault.envelope.shape", "a vault envelope requires version 1, a 12-byte IV and 1..8192 token bytes plus a GCM tag");
+fn _validName(value: &string): bool {
+    if value.length < 1 || value.length > ANDROID_VAULT_MAX_NAME_UNITS {
+        return false;
+    }
+    let index = 0;
+    while index < value.length {
+        const unit = match codeUnitAt(value, index) {
+            Ok(item) => {
+                item
+            }, Err(_) => {
+                return false;
+            },
+        };
+        if unit == 0 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _identityHex(value: &string): Result<string, string> {
+    const digits = "0123456789abcdef";
+    let result = "";
+    let index = 0;
+    while index < value.length {
+        const unit = codeUnitAt(value, index)?;
+        let shift = 12;
+        while shift >= 0 {
+            const nibble = (unit >> shift) & 15;
+            result += textSlice(digits, nibble, nibble + 1);
+            shift -= 4;
+        }
+        index += 1;
+    }
+    return Ok(result);
+}
+/// Validate a service/account pair before any storage operation.
+export fn validateAndroidVaultIdentity(service: &string, account: &string): Result<null, AndroidVaultError> {
+    if !_validName(service) || !_validName(account) {
+        return Err(_invalidIdentity());
+    }
+    return Ok(null);
+}
+/// Stable 64-character lowercase SHA-256 alias for one service/account pair.
+/// The domain separator keeps vault aliases distinct from biometric aliases.
+export fn androidVaultAlias(service: &string, account: &string): Result<string, AndroidVaultError> {
+    validateAndroidVaultIdentity(service, account)?;
+    const serviceHex = match _identityHex(service) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_invalidIdentity());
+        },
+    };
+    const accountHex = match _identityHex(account) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_invalidIdentity());
+        },
+    };
+    const canonical = "teyra.android.vault.v1/" + service.length.toString() + ":" + serviceHex + account.length.toString() + ":" + accountHex;
+    const encoded = match utf8(&canonical) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_invalidIdentity());
+        },
+    };
+    const digest = sha256(&encoded);
+    return Ok(hex(&digest));
+}
+/// Validate an arbitrary byte token.
+export fn validateAndroidVaultToken(token: &u8[]): Result<null, AndroidVaultError> {
+    if token.length == 0 {
+        return Err(_emptyToken());
+    }
+    if token.length > ANDROID_VAULT_MAX_TOKEN_BYTES {
+        return Err(_tokenTooLarge());
+    }
+    return Ok(null);
+}
+/// UTF-8 bytes of a validated string token. The returned copy is owned by the
+/// caller and must be erased after use.
+fn _stringTokenBytes(token: &string): Result<u8[], AndroidVaultError> {
+    if token.length == 0 {
+        return Err(_emptyToken());
+    }
+    const bytes = match utf8(token) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_invalidText());
+        },
+    };
+    if bytes.length == 0 {
+        return Err(_emptyToken());
+    }
+    if bytes.length > ANDROID_VAULT_MAX_TOKEN_BYTES {
+        return Err(_tokenTooLarge());
+    }
+    return Ok(bytes);
+}
+/// Validate a string token after UTF-8 encoding. Validation never logs or
+/// returns the token.
+export fn validateAndroidVaultStringToken(token: &string): Result<null, AndroidVaultError> {
+    let bytes = _stringTokenBytes(token)?;
+    const result = validateAndroidVaultToken(&bytes);
+    zeroizeBytes(bytes);
+    return result;
+}
+/// Build a checked version-1 envelope from an IV and ciphertext.
+export fn androidVaultEnvelope(iv: &u8[], ciphertext: &u8[]): Result<AndroidVaultEnvelope, AndroidVaultError> {
+    if iv.length != ANDROID_VAULT_IV_BYTES {
+        return Err(_invalidEnvelope());
+    }
+    if ciphertext.length < ANDROID_VAULT_TAG_BYTES + 1 || ciphertext.length > _MAX_CIPHERTEXT_BYTES {
+        return Err(_invalidEnvelope());
+    }
+    return Ok(new AndroidVaultEnvelope {
+        _version: ANDROID_VAULT_ENVELOPE_VERSION, _iv: clone(iv), _ciphertext: clone(ciphertext)
+    });
+}
+/// Envelope format version.
+export fn AndroidVaultEnvelope.version(self: &Self): int => self._version;
+/// Independent copy of the 12-byte IV.
+export fn AndroidVaultEnvelope.ivBytes(self: &Self): u8[] => clone(self._iv);
+/// Independent copy of the authenticated ciphertext.
+export fn AndroidVaultEnvelope.ciphertextBytes(self: &Self): u8[] => clone(self._ciphertext);
+/// Ciphertext length in bytes.
+export fn AndroidVaultEnvelope.ciphertextLength(self: &Self): int => self._ciphertext.length;
+/// True only for a canonical version-1 envelope within the token bounds.
+export fn validAndroidVaultEnvelope(envelope: &AndroidVaultEnvelope): bool => envelope._version == ANDROID_VAULT_ENVELOPE_VERSION && envelope._iv.length == ANDROID_VAULT_IV_BYTES && envelope._ciphertext.length >= ANDROID_VAULT_TAG_BYTES + 1 && envelope._ciphertext.length <= _MAX_CIPHERTEXT_BYTES;
+/// Canonical `tva1.` + base64url(version || IV || ciphertext) text. The binary
+/// version byte is redundant with the prefix so a future format can reject
+/// old readers instead of misparsing them.
+export fn encodeAndroidVaultEnvelope(envelope: &AndroidVaultEnvelope): Result<string, AndroidVaultError> {
+    if !validAndroidVaultEnvelope(envelope) {
+        return Err(_invalidEnvelope());
+    }
+    let raw: u8[] = [u8(ANDROID_VAULT_ENVELOPE_VERSION)];
+    let index = 0;
+    while index < envelope._iv.length {
+        raw.push(envelope._iv[index]);
+        index += 1;
+    }
+    index = 0;
+    while index < envelope._ciphertext.length {
+        raw.push(envelope._ciphertext[index]);
+        index += 1;
+    }
+    return Ok(ANDROID_VAULT_ENVELOPE_PREFIX + encodeBase64Url(&raw));
+}
+/// Decode canonical envelope text. Unsupported versions and every truncated or
+/// non-canonical framing fail closed with a typed error.
+export fn decodeAndroidVaultEnvelope(text: &string): Result<AndroidVaultEnvelope, AndroidVaultError> {
+    if text.length == 0 || text.length > _MAX_ENVELOPE_TEXT_UNITS || !startsWith(text, ANDROID_VAULT_ENVELOPE_PREFIX) {
+        return Err(_corrupt());
+    }
+    const body = textSlice(text, ANDROID_VAULT_ENVELOPE_PREFIX.length, text.length);
+    if body.length == 0 {
+        return Err(_corrupt());
+    }
+    const raw = match decodeBase64Url(&body) {
+        Ok(value) => {
+            value
+        }, Err(_) => {
+            return Err(_corrupt());
+        },
+    };
+    if raw.length < _MIN_ENVELOPE_BYTES {
+        return Err(_corrupt());
+    }
+    if raw.length > _MAX_ENVELOPE_BYTES {
+        return Err(_corrupt());
+    }
+    if int(raw[0]) != ANDROID_VAULT_ENVELOPE_VERSION {
+        return Err(_unsupportedVersion());
+    }
+    const iv = arraySlice(&raw, 1, 1 + ANDROID_VAULT_IV_BYTES);
+    const ciphertext = arraySlice(&raw, 1 + ANDROID_VAULT_IV_BYTES, raw.length);
+    return androidVaultEnvelope(&iv, &ciphertext);
+}
+/// True only on an Android target.
+export fn androidVaultSupported(): bool => _androidVaultSupported();
+@cfg(os == "android") {
+    import {
+        Activity, currentActivity, VaultEnvelope, VaultOpenOutcome, VaultStoredValue
+    }
+    from "native/android/JNI";
+    fn _androidVaultSupported(): bool => true;
+    fn _activity(): Result<Activity, AndroidVaultError> => match currentActivity() {
+        Ok(value) => Ok(value), Err(_) => Err(_unavailable())
+    };
+    fn _storeBytes(service: &string, account: &string, token: &u8[]): Result<null, AndroidVaultError> {
+        validateAndroidVaultIdentity(service, account)?;
+        validateAndroidVaultToken(token)?;
+        const alias = androidVaultAlias(service, account)?;
+        const activity = _activity()?;
+        const encrypted: VaultEnvelope = match activity.vaultEncrypt(alias, token) {
+            Ok(value) => {
+                value
+            }, Err(_) => {
+                return Err(_provider());
+            },
+        };
+        const envelope = androidVaultEnvelope(&encrypted.iv, &encrypted.ciphertext)?;
+        const text = encodeAndroidVaultEnvelope(&envelope)?;
+        const written = match activity.vaultWrite(alias, text) {
+            Ok(value) => {
+                value
+            }, Err(_) => {
+                return Err(_storage());
+            },
+        };
+        if !written {
+            return Err(_storage());
+        }
+        return Ok(null);
+    }
+    fn _loadBytes(service: &string, account: &string): Result<u8[], AndroidVaultError> {
+        validateAndroidVaultIdentity(service, account)?;
+        const alias = androidVaultAlias(service, account)?;
+        const activity = _activity()?;
+        const stored = match activity.vaultRead(alias) {
+            Ok(value) => {
+                value
+            }, Err(_) => {
+                return Err(_provider());
+            },
+        };
+        const text = match stored {
+            VaultStoredValue.Absent => {
+                return Err(_absent());
+            }, VaultStoredValue.Present(value) => {
+                value
+            },
+        };
+        const envelope = decodeAndroidVaultEnvelope(&text)?;
+        const iv = envelope.ivBytes();
+        const ciphertext = envelope.ciphertextBytes();
+        const outcome = match activity.vaultDecrypt(alias, &iv, &ciphertext) {
+            Ok(value) => {
+                value
+            }, Err(_) => {
+                return Err(_provider());
+            },
+        };
+        return match outcome {
+            VaultOpenOutcome.Opened(bytes) => {
+                if bytes.length == 0 || bytes.length > ANDROID_VAULT_MAX_TOKEN_BYTES {
+                    return Err(_corrupt());
+                }
+                return Ok(bytes);
+            }, VaultOpenOutcome.KeyUnavailable => {
+                return Err(_keyUnavailable());
+            }, VaultOpenOutcome.Corrupt => {
+                return Err(_corrupt());
+            },
+        };
+    }
+    fn _delete(service: &string, account: &string): Result<bool, AndroidVaultError> {
+        validateAndroidVaultIdentity(service, account)?;
+        const alias = androidVaultAlias(service, account)?;
+        const activity = _activity()?;
+        let existed = false;
+        let failed = false;
+        match activity.vaultRemove(alias) {
+            Ok(value) => {
+                if value {
+                    existed = true;
+                }
+            }, Err(_) => {
+                failed = true;
+            },
+        }
+        match activity.vaultDeleteKey(alias) {
+            Ok(value) => {
+                if value {
+                    existed = true;
+                }
+            }, Err(_) => {
+                failed = true;
+            },
+        }
+        if failed {
+            return Err(_provider());
+        }
+        return Ok(existed);
+    }
+    fn _exists(service: &string, account: &string): Result<bool, AndroidVaultError> {
+        validateAndroidVaultIdentity(service, account)?;
+        const alias = androidVaultAlias(service, account)?;
+        const activity = _activity()?;
+        const hasEntry = match activity.vaultHasEntry(alias) {
+            Ok(value) => {
+                value
+            }, Err(_) => {
+                return Err(_provider());
+            },
+        };
+        if !hasEntry {
+            return Ok(false);
+        }
+        return match activity.vaultHasKey(alias) {
+            Ok(value) => Ok(value), Err(_) => Err(_provider())
+        };
+    }
+    /// Encrypt and atomically replace the envelope for this identity. The
+    /// Keystore key is created on first store and reused afterward; a commit
+    /// failure leaves the previous envelope in place.
+    export fn storeAndroidVaultToken(service: &string, account: &string, token: &u8[]): Result<null, AndroidVaultError> => _storeBytes(service, account, token);
+    /// Store a UTF-8 string token.
+    export fn storeAndroidVaultStringToken(service: &string, account: &string, token: &string): Result<null, AndroidVaultError> {
+        let bytes = _stringTokenBytes(token)?;
+        const result = _storeBytes(service, account, &bytes);
+        zeroizeBytes(bytes);
+        return result;
+    }
+    /// Store the explicit payload of a redacted `SecretBytes`.
+    export fn storeAndroidVaultSecret(service: &string, account: &string, token: &SecretBytes): Result<null, AndroidVaultError> {
+        let bytes = token.expose();
+        const result = _storeBytes(service, account, &bytes);
+        zeroizeBytes(bytes);
+        return result;
+    }
+    /// Load a token as a redacted, explicit-exposure `SecretBytes`.
+    export fn loadAndroidVaultToken(service: &string, account: &string): Result<SecretBytes, AndroidVaultError> {
+        let bytes = _loadBytes(service, account)?;
+        const result: Result<SecretBytes, AndroidVaultError> = match secretBytes(&bytes) {
+            Ok(value) => Ok(value), Err(_) => Err(_corrupt())
+        };
+        zeroizeBytes(bytes);
+        return result;
+    }
+    /// Load a token as a redacted `SecretString`. A Teyra string copy is not
+    /// zeroizable; prefer the byte API when strict erasure matters.
+    export fn loadAndroidVaultStringToken(service: &string, account: &string): Result<SecretString, AndroidVaultError> {
+        let bytes = _loadBytes(service, account)?;
+        const text = match fromUtf8(&bytes) {
+            Ok(value) => {
+                value
+            }, Err(_) => {
+                zeroizeBytes(bytes);
+                return Err(_invalidText());
+            },
+        };
+        const result: Result<SecretString, AndroidVaultError> = match secretString(&text) {
+            Ok(value) => Ok(value), Err(_) => Err(_invalidText())
+        };
+        zeroizeBytes(bytes);
+        return result;
+    }
+    /// Delete the envelope and its Keystore key. Returns true when either was
+    /// present. Both operations are attempted even if one fails.
+    export fn deleteAndroidVaultToken(service: &string, account: &string): Result<bool, AndroidVaultError> => _delete(service, account);
+    /// True only when both the envelope and its Keystore key are present. This
+    /// does not decrypt or authenticate the ciphertext.
+    export fn androidVaultTokenExists(service: &string, account: &string): Result<bool, AndroidVaultError> => _exists(service, account);
+}
+@cfg(os != "android") {
+    fn _androidVaultSupported(): bool => false;
+    export fn storeAndroidVaultToken(service: &string, account: &string, token: &u8[]): Result<null, AndroidVaultError> => Err(_platform());
+    export fn storeAndroidVaultStringToken(service: &string, account: &string, token: &string): Result<null, AndroidVaultError> => Err(_platform());
+    export fn storeAndroidVaultSecret(service: &string, account: &string, token: &SecretBytes): Result<null, AndroidVaultError> => Err(_platform());
+    export fn loadAndroidVaultToken(service: &string, account: &string): Result<SecretBytes, AndroidVaultError> => Err(_platform());
+    export fn loadAndroidVaultStringToken(service: &string, account: &string): Result<SecretString, AndroidVaultError> => Err(_platform());
+    export fn deleteAndroidVaultToken(service: &string, account: &string): Result<bool, AndroidVaultError> => Err(_platform());
+    export fn androidVaultTokenExists(service: &string, account: &string): Result<bool, AndroidVaultError> => Err(_platform());
+}

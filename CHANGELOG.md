@@ -5,6 +5,22 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
 
 ## Unreleased
 
+### Breaking changes
+
+- Dynamic-array `at` is now `Result<T, BoundsError>` instead of `T | null`.
+  Negative indices still address from the end; misses report
+  `BoundsErrorKind.NegativeIndex`/`PastEnd` with the original index and receiver
+  length. The nullable `at` and the `tryAt` alias are removed, with no public
+  `atOrNull` compatibility shim. Update callers to `?`, `Ok`/`Err`, or an
+  explicit nullable form such as `items[i]` where a runtime trap is intended.
+  A flow-proven in-bounds call still has expression type `T`; unproven calls
+  stay `Result` and must be propagated or matched. See `docs/flow-facts.md`.
+- Total dynamic-array destructuring `let [a, b]? = values` now binds each slot
+  as `Result<T, BoundsError>` instead of `Result<T, string>`. The error carries
+  the slot index, receiver length and `BoundsErrorKind.PastEnd`; this uses the
+  same `std/collections` identity as `at`. See
+  `docs/pattern-matching-structural.md`.
+
 ### Language and compiler
 
 - Refutable structural patterns for dynamic and fixed arrays and declared
@@ -14,7 +30,7 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   requiring the missing lengths, `[...rest]` or `_`.
   Plain `let` stays irrefutable for tuples and fixed arrays; dynamic arrays
   use the total `let [a, b]? = values` form with per-slot
-  `Result<T, string>`. Borrowed structural matches, record rest patterns,
+  `Result<T, BoundsError>`. Borrowed structural matches, record rest patterns,
   dynamic `Json` key checks and macro-template structural patterns remain
   cuts. See `docs/pattern-matching-structural.md`; fixtures are under
   `tests/fixtures/pattern_structures`.

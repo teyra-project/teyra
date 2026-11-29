@@ -41,7 +41,7 @@ reject mutable_argument_invalidates_length "incompatible type"
 reject key_reassignment_invalidates_membership "incompatible type"
 reject branch_join_widens_length "incompatible type"
 reject constant_negative_index "array index must be nonnegative"
-reject unproven_at_nullable "incompatible type"
+reject unproven_at_result "incompatible type"
 reject dynamic_index_unproven "incompatible type"
 trap_case dynamic_negative_trap
 trap_case dynamic_past_end_trap

@@ -139,6 +139,13 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
 
 ### Standard library and developer experience
 
+- `std/auth/password` adds bounded Argon2id hashing and verification through
+  the OpenSSL 3.2+ EVP_KDF `ARGON2ID` provider, including
+  `$argon2id$v=19$m=...,t=...,p=...$<salt>$<hash>` encoding, strict PHC
+  parsing, constant-time verification and a provider-unavailable failure path.
+  Bounds are m 8..262144 KiB, t 1..16, p 1..16, m >= 8p and m*t <= 1,048,576
+  KiB-passes. Argon2id is opt-in; `defaultPolicy()` remains scrypt. Scrypt and
+  PBKDF2 behavior is unchanged. See `docs/crypto-openssl-provider.md`.
 - Backend API reference and playground (`std/app_docs`, `std/app_docs_assets`,
   `std/app_playground`, `App.docs`/`App.playground`): a self-contained,
   OpenAPI 3.1 `/docs` page with search, deep links, schema trees and cURL

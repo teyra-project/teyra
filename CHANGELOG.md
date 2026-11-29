@@ -75,6 +75,19 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   plaintext or disables certificate validation. `eventStreamHttps` remains a
   cut on mobile. Cross-target compile evidence only; no simulator/device run.
   See `docs/net/mobile-https.md`.
+### Backend application framework
+
+- `std/app` plain routes accept general `{name}` path parameters in any
+  segment, including multiple parameters per route. Parameters match one
+  non-empty segment and are percent-decoded with the same strict UTF-8 policy
+  as query values; static routes outrank parameter routes, duplicate shapes
+  are rejected, and `Context.param` returns the decoded text. `Context.paramUuid`
+  validates canonical UUID text through `std/id` and returns a 400 without
+  echoing the supplied value. Terminal `/{id}` routes keep their positive
+  integer behavior, while typed path routes remain restricted to that form
+  and report a clear diagnostic for named parameters. See
+  `docs/backend-api.md`.
+
 ### Durable chat and push
 
 - `std/chat` adds a SQLite durable log with per-channel sequence, bounded

@@ -66,6 +66,15 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   operators as `??`; the historical double-`?` form is now written `? ?` so
   it is not parsed as nullish coalescing. A create-generator regression test
   parses every generated Android `.te` source.
+- `std/net.fetchHttps` has checked iOS and Android transports. iOS uses the
+  default-trust `NSURLSession`/`NSURLRequest` bridge with a bounded 30-second
+  timeout, no redirects, no cookies/credential store/cache and the existing
+  32 MiB response limit. Android uses `HttpsURLConnection` through JNI on a
+  process-lifetime managed-worker pool, with the default trust store, bounded
+  timeouts and the same response/head limits. Neither platform falls back to
+  plaintext or disables certificate validation. `eventStreamHttps` remains a
+  cut on mobile. Cross-target compile evidence only; no simulator/device run.
+  See `docs/net/mobile-https.md`.
 ### Durable chat and push
 
 - `std/chat` adds a SQLite durable log with per-channel sequence, bounded

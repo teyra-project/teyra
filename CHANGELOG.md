@@ -37,6 +37,18 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   single-evaluation codegen and narrowing. No `undefined` exists; optional
   callable calls and assignment through `?.` remain cut.
 
+### Mobile
+
+- iOS `std/ui` host bridge: one native `UITextField` per visible `TextInput`
+  key, with focus, insertion/deletion, selection, marked-text/preedit, Return
+  and cleanup synchronized through `EventKind.Text`, `ReplaceSelection`,
+  `Preedit`, `Focus`, `KeyDown`/`KeyUp` and `SetSelection`. Multiline native
+  wrapping and physical-device/VoiceOver acceptance remain cuts.
+- Android generated sources and probes no longer spell two propagation
+  operators as `??`; the historical double-`?` form is now written `? ?` so
+  it is not parsed as nullish coalescing. A create-generator regression test
+  parses every generated Android `.te` source.
+
 ## 0.106.0 — 2026-11-26
 
 ### Language and compiler

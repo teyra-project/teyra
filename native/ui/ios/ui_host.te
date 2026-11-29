@@ -2,23 +2,30 @@
 //
 // The surface owns the UIView and forwards draw/pointer callbacks on the main
 // thread. This module paints the shared Node tree with CoreGraphics/CoreText,
-// records button hit regions for pointer activation, and installs one UIKit
-// accessibility element per painted semantic key. It does not create native
-// text fields, keyboard input or selection handles; those remain explicit cuts.
+// records button hit regions for pointer activation, installs one UIKit
+// accessibility element per painted semantic key and keeps one native
+// UITextField per visible TextInput. Text, preedit, selection, focus and Return
+// events flow through the shared std/ui Event model; the field colors are clear
+// so the common renderer remains the only painter.
 import {Pointer,fromAddress,nullPointer,utf8,free} from "std/ffi";
 import {allocate,release,loadF64,loadU64,offset as rawOffset,storeU16,storeU64} from "std/raw";
 import {share,read,write,clone,replace} from "std/memory";
+import {Map} from "std/maps";
 import {eprint} from "std/io";
-import {toString} from "std/text";
+import {slice} from "std/text";
+import {monotonicNanos} from "std/time";
 import {
-    Event,EventKind,Node,UiRenderer,UiRenderBackend,UiRenderDrawing,WindowSize,
-    prepareUiRenderer,withUiRenderDrawing
+    Event,EventKind,Modifier,Node,UiRect,UiRenderer,UiRenderBackend,UiRenderDrawing,UiRenderInput,
+    UiRenderInputTraits,WindowSize,prepareUiRenderer,withUiRenderReadOnlyPasswordInput
 } from "std/ui";
+import {protectedText} from "std/ui/input/policy";
 import {IOSViewport,iosViewport,iosPointerEvent} from "std/mobile_ios_ui_input";
 import {IOSAccessibilityElement,IOSAccessibilityFrame,IOSAccessibilityRole} from "std/mobile_ios_accessibility";
-import {Rect,rect,onMainThread,selector,frameworkConstant} from "../appkit/cocoa";
+import {Rect,rect,onMainThread,selector} from "../appkit/cocoa";
+import {mobileTextDelta,mobileTextOrdinal} from "../mobile_text";
 import {
-    IOSRenderSurface,IOSEdgeInsets,mountIOSRenderSurface,IOSSurfaceCallbacks,IOSPointerPhase
+    IOSRenderSurface,IOSEdgeInsets,mountIOSRenderSurface,IOSSurfaceCallbacks,IOSPointerPhase,
+    IOSTextFieldCallbacks,IOSSurfaceTextField
 } from "./surface";
 
 struct _CGPoint {x:float;y:float;}
@@ -37,8 +44,12 @@ import native fn _restoreGState(context:Pointer):void
     from "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics" as "CGContextRestoreGState";
 import native fn _clipRect(context:Pointer,box:_CGRect):void
     from "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics" as "CGContextClipToRect";
-import native fn _addRoundedPath(context:Pointer,box:_CGRect,cornerWidth:float,cornerHeight:float):void
-    from "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics" as "CGContextAddRoundedRect";
+import native fn _roundedPath(box:_CGRect,cornerWidth:float,cornerHeight:float,transform:Pointer):Pointer
+    from "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics" as "CGPathCreateWithRoundedRect";
+import native fn _addPath(context:Pointer,path:Pointer):void
+    from "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics" as "CGContextAddPath";
+import native fn _releasePath(path:Pointer):void
+    from "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics" as "CGPathRelease";
 import native fn _fillPath(context:Pointer):void
     from "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics" as "CGContextFillPath";
 import native fn _beginPath(context:Pointer):void
@@ -97,6 +108,43 @@ struct _Semantic {
     width:float;
     height:float;
 }
+struct _InputPaint {
+    key:u64;
+    label:string;
+    value:string;
+    x:float;
+    y:float;
+    width:float;
+    height:float;
+    caretX:float;
+    caretY:float;
+    caretHeight:float;
+    flags:int=0;
+}
+struct _InputField {
+    key:u64;
+    field:IOSSurfaceTextField;
+    native:string="";
+    committed:string="";
+    disabled:bool=false;
+    readOnly:bool=false;
+    multiline:bool=false;
+    password:bool=false;
+    hidden:bool=false;
+    focused:bool=false;
+    composing:bool=false;
+    compositionStart:int=0;
+    compositionEnd:int=0;
+    modelAnchor:int=0;
+    modelFocus:int=0;
+    haveSelection:bool=false;
+    program:bool=false;
+    x:float=0.0;
+    y:float=0.0;
+    width:float=0.0;
+    height:float=0.0;
+    label:string="";
+}
 struct _Frame {
     context:u64;
     width:float;
@@ -106,6 +154,7 @@ struct _Frame {
     clipDepth:int;
     controls:_Control[];
     semantics:_Semantic[];
+    inputs:_InputPaint[];
 }
 struct _Host {
     surface:IOSRenderSurface|null=null;
@@ -113,8 +162,17 @@ struct _Host {
     view:fn(&WindowSize):Node;
     frame:_Frame|null=null;
     closed:bool=false;
+    width:float=0.0;
+    height:float=0.0;
+    scale:float=1.0;
 }
 const _host:Shared<_Host|null>=share<_Host|null>(null);
+const _fields:Shared<Map<u64,_InputField>>=share(Map<u64,_InputField>.make());
+let _focusedField:u64=0;
+const _inputDisabled=1;
+const _inputReadOnly=2;
+const _inputMultiline=4;
+const _inputPassword=8;
 
 fn _error(message:&string){eprint("iOS UI: "+message);}
 fn _channel(color:u32,shift:int):float=>f64((color>>shift)&u32(255))/255.0;
@@ -130,6 +188,277 @@ fn _redraw():bool{
     const host=match _state(){value:_Host=>value,null=>{return false;}};
     const surface=match clone(host.surface){value:IOSRenderSurface=>value,null=>{return false;}};
     return match surface.invalidate(){Ok(_)=>true,Err(_)=>false};
+}
+
+// ── Native text fields ──────────────────────────────────────────────────
+fn _fieldFailure(message:&string){eprint("iOS UI text field: "+message);}
+fn _markInput(key:u64,bit:int){
+    const frame=_frame();
+    match &frame{value:_Frame=>{
+        let inputs=clone(value.inputs);let i=0;
+        while i<inputs.length{
+            if inputs[i].key==key{inputs[i].flags|=bit;}
+            i+=1;
+        }
+        let next=clone(value);next.inputs=inputs;_setFrame(next);
+    },null=>{}}
+}
+fn _recordInput(key:u64,label:&string,content:&string,x:float,y:float,width:float,height:float,caretX:float,caretY:float,caretHeight:float):bool{
+    if key==0||key>=9223372036854775808||width<=0.0||height<=0.0{return false;}
+    const frame=_frame();
+    match &frame{value:_Frame=>{
+        let inputs=clone(value.inputs);
+        inputs.push(new _InputPaint{key:key,label:clone(label),value:clone(content),x:x,y:y,width:width,height:height,
+            caretX:caretX,caretY:caretY,caretHeight:caretHeight,flags:0});
+        let next=clone(value);next.inputs=inputs;_setFrame(next);
+    },null=>{}}
+    return true;
+}
+fn _recordInputSelection(key:u64,content:&string,anchor:int,focus:int):bool{
+    const frame=_frame();
+    match &frame{value:_Frame=>{
+        let inputs=clone(value.inputs);let i=0;
+        while i<inputs.length{
+            if inputs[i].key==key{inputs[i].value=clone(content);}
+            i+=1;
+        }
+        let next=clone(value);next.inputs=inputs;_setFrame(next);
+    },null=>{}}
+    write(_fields,fields=>{
+        match fields.get(key){item:_InputField=>{
+            item.modelAnchor=anchor;item.modelFocus=focus;item.haveSelection=true;
+            if !item.composing&&!item.password{item.committed=clone(content);item.native=clone(content);}
+            fields.set(key,clone(item));
+        },null=>{}}
+    });
+    return true;
+}
+fn _containsKey(keys:&u64[],key:u64):bool{
+    let i=0;while i<keys.length{if keys[i]==key{return true;}i+=1;}return false;
+}
+fn _clearFields(){
+    const values=read(_fields,fields=>fields.values());
+    let i=0;
+    while i<values.length{
+        values[i].field.close();
+        i+=1;
+    }
+    write(_fields,fields=>fields.clear());
+    _focusedField=0;
+}
+fn _eventViewport():Result<IOSViewport,string>{
+    const host=match _state(){value:_Host=>value,null=>{return Err("UIKit UI host is closed");}};
+    if host.closed{return Err("UIKit UI host is closed");}
+    let width=host.width;let height=host.height;let scale=host.scale;
+    if width<=0.0||height<=0.0{
+        const surface=match clone(host.surface){value:IOSRenderSurface=>value,null=>{return Err("UIKit UI render surface is absent");}};
+        const bounds=surface.bounds()?;width=float(bounds.size.width);height=float(bounds.size.height);scale=1.0;
+    }
+    if width<=0.0||height<=0.0{return Err("UIKit UI viewport is empty");}
+    return _viewport(width,height,scale);
+}
+fn _send(kind:int,code:int,key:u64,text:string,anchor:int,focus:int,flags:int):Result<null,string>{
+    if text.length>65536{return Err("iOS UI text event exceeds 65536 UTF-16 units");}
+    const host=match _state(){value:_Host=>value,null=>{return Err("UIKit UI host is closed");}};
+    if host.closed{return Err("UIKit UI host is closed");}
+    const viewport=_eventViewport()?;
+    const renderer=match clone(host.renderer){value:UiRenderer=>value,null=>{return Err("UIKit UI renderer is absent");}};
+    const event=new Event{kind:kind,code:code,key:key,x:0.0,y:0.0,width:viewport.widthPoints,height:viewport.heightPoints,
+        scale:1.0,seconds:f64(monotonicNanos())/1000000000.0,text:text,flags:flags,selectionAnchor:anchor,selectionFocus:focus};
+    match renderer.dispatch(&event){Ok(_)=>{},Err(error)=>{return Err(error);}}
+    match clone(host.surface){value:IOSRenderSurface=>{match value.invalidate(){Ok(_)=>{},Err(error)=>{return Err(error);}}},null=>{}}
+    return Ok(null);
+}
+fn _sendSelection(key:u64,value:&string,password:bool,anchor:int,focus:int):Result<null,string>{
+    if password{
+        const mask=protectedText(value)?;
+        const start=mask.displayOffset(anchor)?;const end=mask.displayOffset(focus)?;
+        return _send(EventKind.SetSelection,0,key,clone(mask.visible),start,end,0);
+    }
+    const start=mobileTextOrdinal(value,anchor)?;const end=mobileTextOrdinal(value,focus)?;
+    return _send(EventKind.SetSelection,0,key,clone(value),start,end,0);
+}
+fn _fieldState(key:u64):_InputField|null=>read(_fields,fields=>clone(fields.get(key)));
+fn _fieldFocus(key:u64,focused:bool){
+    let changed=false;
+    if focused{
+        if _focusedField!=key{_focusedField=key;changed=true;}
+    }else if _focusedField==key{_focusedField=0;changed=true;}
+    write(_fields,fields=>{
+        match fields.get(key){item:_InputField=>{item.focused=focused;fields.set(key,clone(item));},null=>{}}
+    });
+    if !changed{return;}
+    if focused{
+        match _send(EventKind.Focus,1,key,"",0,0,0){Ok(_)=>{},Err(error)=>{_fieldFailure(error);}}
+    }else{
+        match _send(EventKind.Focus,0,key,"",0,0,0){Ok(_)=>{},Err(error)=>{_fieldFailure(error);}}
+    }
+    _redraw();
+}
+fn _fieldSubmit(key:u64){
+    const state=_fieldState(key);
+    match &state{value:_InputField=>{if value.disabled||value.readOnly{return;}},null=>{return;}}
+    match _send(EventKind.KeyDown,13,key,"",0,0,0){Ok(_)=>{},Err(error)=>{_fieldFailure(error);}}
+    match _send(EventKind.KeyUp,13,key,"",0,0,0){Ok(_)=>{},Err(error)=>{_fieldFailure(error);}}
+    _redraw();
+}
+fn _revertField(key:u64,state:&_InputField){
+    if state.password{return;}
+    if state.native==state.committed{return;}
+    write(_fields,fields=>{
+        match fields.get(key){item:_InputField=>{item.program=true;fields.set(key,clone(item));},null=>{}}
+    });
+    match state.field.setText(state.committed){Ok(_)=>{},Err(error)=>{_fieldFailure(error);}}
+    write(_fields,fields=>{
+        match fields.get(key){item:_InputField=>{item.program=false;fields.set(key,clone(item));},null=>{}}
+    });
+}
+fn _fieldChanged(key:u64,text:string,start:int,end:int,markedStart:int,markedEnd:int){
+    let state=match _fieldState(key){value:_InputField=>value,null=>{return;}};
+    if state.program{return;}
+    if state.disabled||state.readOnly{
+        _revertField(key,&state);
+        return;
+    }
+    if text.length>65536{_fieldFailure("native text exceeds 65536 UTF-16 units");return;}
+    if start<0||end<start||end>text.length{_fieldFailure("native selection is outside its text");return;}
+    if markedStart>=0||markedEnd>=0{
+        if markedStart<0||markedEnd<markedStart||markedEnd>text.length{_fieldFailure("native marked range is outside its text");return;}
+        let oldStart=markedStart;
+        let oldEnd=state.committed.length-(text.length-markedEnd);
+        if oldStart<0||oldEnd<oldStart||oldEnd>state.committed.length{
+            oldStart=0;oldEnd=state.committed.length;
+        }
+        if state.password{
+            if state.composing{match _send(EventKind.Preedit,0,key,"",0,0,0){Ok(_)=>{},Err(error)=>{_fieldFailure(error);}}}
+            state.composing=false;
+            state.native=clone(text);
+            write(_fields,fields=>{fields.set(key,clone(state));});
+            return;
+        }
+        if !state.composing||state.compositionStart!=oldStart||state.compositionEnd!=oldEnd{
+            if state.composing{match _send(EventKind.Preedit,0,key,"",0,0,0){Ok(_)=>{},Err(error)=>{_fieldFailure(error);}}}
+            match _sendSelection(key,state.committed,false,oldStart,oldEnd){Ok(_)=>{},Err(error)=>{_fieldFailure(error);return;}}
+        }
+        const marked=slice(text,markedStart,markedEnd);
+        let anchor=start-markedStart;let focus=end-markedStart;
+        if anchor<0{anchor=0;}if anchor>marked.length{anchor=marked.length;}
+        if focus<0{focus=0;}if focus>marked.length{focus=marked.length;}
+        state.composing=true;state.compositionStart=oldStart;state.compositionEnd=oldEnd;
+        match _send(EventKind.Preedit,0,key,marked,anchor,focus,Modifier.Composing){Ok(_)=>{},Err(error)=>{_fieldFailure(error);return;}}
+    }else{
+        const delta=match mobileTextDelta(state.committed,text){Ok(value)=>value,Err(error)=>{_fieldFailure(error);return;}};
+        if state.composing{
+            match _send(EventKind.Preedit,0,key,"",0,0,0){Ok(_)=>{},Err(error)=>{_fieldFailure(error);return;}}
+            state.composing=false;
+        }
+        if delta.start!=delta.end||delta.replacement.length!=0{
+            match _sendSelection(key,state.committed,state.password,delta.start,delta.end){Ok(_)=>{},Err(error)=>{_fieldFailure(error);return;}}
+            if delta.start==delta.end{
+                match _send(EventKind.Text,0,key,delta.replacement,0,0,0){Ok(_)=>{},Err(error)=>{_fieldFailure(error);return;}}
+            }else{
+                match _send(EventKind.ReplaceSelection,0,key,delta.replacement,0,0,0){Ok(_)=>{},Err(error)=>{_fieldFailure(error);return;}}
+            }
+        }
+        match _sendSelection(key,text,state.password,start,end){Ok(_)=>{},Err(error)=>{_fieldFailure(error);return;}}
+        state.committed=clone(text);
+    }
+    state.native=clone(text);
+    write(_fields,fields=>{fields.set(key,clone(state));});
+}
+fn _fieldEdited(key:u64,text:string,start:int,end:int){_fieldChanged(key,text,start,end,-1,-1);}
+fn _fieldMarked(key:u64,text:string,start:int,end:int,markedStart:int,markedEnd:int){_fieldChanged(key,text,start,end,markedStart,markedEnd);}
+fn _createField(paint:&_InputPaint):Result<_InputField,string>{
+    const host=match _state(){value:_Host=>value,null=>{return Err("UIKit UI host is closed");}};
+    const surface=match clone(host.surface){value:IOSRenderSurface=>value,null=>{return Err("UIKit UI render surface is absent");}};
+    const key=paint.key;
+    const created=surface.addTextField(rect(paint.x,paint.y,paint.width,paint.height),"",paint.label,
+        new IOSTextFieldCallbacks{
+            changed:(text:string,start:int,end:int):Result<null,string>=>{_fieldEdited(key,text,start,end);return Ok(null);},
+            marked:(text:string,start:int,end:int,markedStart:int,markedEnd:int):Result<null,string>=>{_fieldMarked(key,text,start,end,markedStart,markedEnd);return Ok(null);},
+            focus:(focused:bool)=>{_fieldFocus(key,focused);},
+            submit:():Result<null,string>=>{_fieldSubmit(key);return Ok(null);}
+        })?;
+    created.setClearAppearance()?;
+    created.setFrame(rect(paint.x,paint.y,paint.width,paint.height))?;
+    created.setHidden(true)?;
+    const state=new _InputField{key:key,field:clone(created),x:paint.x,y:paint.y,width:paint.width,height:paint.height,label:paint.label,hidden:true};
+    write(_fields,fields=>{fields.set(key,clone(state));});
+    return Ok(state);
+}
+fn _syncFields():Result<null,string>{
+    const host=match _state(){value:_Host=>value,null=>{return Err("UIKit UI host is closed");}};
+    const frame=match _frame(){value:_Frame=>value,null=>{return Ok(null);}};
+    let present:u64[]=[];
+    let i=0;
+    while i<frame.inputs.length{
+        const paint=&frame.inputs[i];
+        present.push(paint.key);
+        let state=match _fieldState(paint.key){value:_InputField=>value,null=>{
+            const created=_createField(paint)?;
+            created
+        }};
+        const field=clone(state.field);
+        if state.x!=paint.x||state.y!=paint.y||state.width!=paint.width||state.height!=paint.height{
+            field.setFrame(rect(paint.x,paint.y,paint.width,paint.height))?;
+            state.x=paint.x;state.y=paint.y;state.width=paint.width;state.height=paint.height;
+        }
+        if state.label!=paint.label{
+            field.setAccessibilityLabel(paint.label)?;
+            field.setPlaceholder("")?;
+            state.label=clone(paint.label);
+        }
+        if state.hidden{field.setHidden(false)?;state.hidden=false;}
+        const flags=paint.flags;
+        const disabled=(flags&_inputDisabled)!=0;
+        const readOnly=(flags&_inputReadOnly)!=0;
+        const multiline=(flags&_inputMultiline)!=0;
+        const password=(flags&_inputPassword)!=0;
+        if state.disabled!=disabled{field.setEnabled(!disabled)?;state.disabled=disabled;}
+        if state.readOnly!=readOnly{field.setInteractionEnabled(!disabled&&!readOnly)?;state.readOnly=readOnly;}
+        if state.multiline!=multiline{state.multiline=multiline;}
+        if state.password!=password{field.setSecure(password)?;state.password=password;}
+        if (disabled||readOnly)&&state.focused{
+            field.resignFocus()?;
+            state.focused=false;
+        }
+        if !password&&!state.composing&&state.native!=paint.value{
+            state.program=true;
+            field.setText(paint.value)?;
+            state.program=false;
+            state.native=clone(paint.value);
+            state.committed=clone(paint.value);
+        }
+        if state.focused&&!state.composing&&!password&&state.haveSelection{
+            const current=field.selection()?;
+            const start=state.modelAnchor;const end=state.modelFocus;
+            if current.start!=start||current.end!=end{
+                const length=state.native.length;
+                if start>=0&&start<=length&&end>=0&&end<=length{
+                    if start<end{field.setSelection(start,end)?;}else{field.setSelection(end,start)?;}
+                }
+            }
+        }
+        write(_fields,fields=>{fields.set(paint.key,clone(state));});
+        i+=1;
+    }
+    const values=read(_fields,fields=>fields.values());
+    i=0;
+    while i<values.length{
+        if !_containsKey(present,values[i].key)&&!values[i].hidden{
+            match values[i].field.setHidden(true){Ok(_)=>{},Err(error)=>{_fieldFailure(error);}}
+            write(_fields,fields=>{
+                match fields.get(values[i].key){item:_InputField=>{item.hidden=true;fields.set(values[i].key,clone(item));},null=>{}}
+            });
+        }
+        i+=1;
+    }
+    return Ok(null);
+}
+fn _blurField(){
+    if _focusedField==0{return;}
+    const state=_fieldState(_focusedField);
+    match &state{value:_InputField=>{match value.field.resignFocus(){Ok(_)=>{},Err(error)=>{_fieldFailure(error);}}},null=>{}}
 }
 
 // The attribute dictionary and CFString are scoped to one measured/drawn line.
@@ -258,10 +587,13 @@ fn _drawRect(context:u64,x:float,y:float,width:float,height:float,radius:float,c
     if radius<=0.0{unsafe _cgColor(context,color);unsafe _fillRect(fromAddress(context),_box(x,y,width,height));return true;}
     let corner=height;if width<height{corner=width;}
     let limit=corner/2.0;if radius>limit{limit=corner/2.0;}
+    const path=unsafe _roundedPath(_box(x,y,width,height),limit,limit,nullPointer());
+    if path.isNull(){unsafe _cgColor(context,color);unsafe _fillRect(fromAddress(context),_box(x,y,width,height));return true;}
     unsafe _beginPath(fromAddress(context));
-    unsafe _addRoundedPath(fromAddress(context),_box(x,y,width,height),limit,limit);
+    unsafe _addPath(fromAddress(context),clone(path));
     unsafe _cgColor(context,color);
     unsafe _fillPath(fromAddress(context));
+    unsafe _releasePath(clone(path));
     return true;
 }
 fn _recordControl(key:u64,label:&string,x:float,y:float,width:float,height:float):bool{
@@ -296,6 +628,39 @@ fn _hitFrame(frame:&_Frame,x:float,y:float):u64{
     for(let i=0;i<frame.controls.length;i+=1){const item=&frame.controls[i];if x>=item.x&&x<item.x+item.width&&y>=item.y&&y<item.y+item.height{key=item.key;}}
     return key;
 }
+unsafe fn _inputMetric(value:&string,length:int,size:float):_TextMetric{
+    let fallback=new _TextMetric{width:0.0,ascent:size,descent:size*0.25,leading:0.0};
+    if size<=0.0{return fallback;}
+    const made=_makeText(value,size,0,0);
+    const attributes=match made{Ok(found)=>found,Err(_)=>{return fallback;}};
+    let result=fallback;
+    let count=i64(length);if count<0{count=0;}if count>i64(value.length){count=i64(value.length);}
+    if count>0{
+        const line=_line(clone(attributes.typesetter),new _CFRange{location:0,length:count});
+        if !line.isNull(){result=_lineMetric(clone(line));_release(clone(line));}
+    }
+    _releaseText(&attributes);
+    return result;
+}
+unsafe fn _inputCaretAt(value:&string,width:float,size:float,color:u32,start:int,end:int,trailing:int):UiRect{
+    let result=new UiRect{x:0.0,y:0.0,width:1.0,height:0.0};
+    if width<=0.0||size<=0.0{return result;}
+    let position=start;if trailing!=0{position=end;}
+    if position<0{position=0;}if position>value.length{position=value.length;}
+    const metric=_inputMetric(value,position,size);
+    result.x=metric.width;
+    result.height=metric.ascent+metric.descent+metric.leading;
+    if result.height<=0.0{result.height=size*1.2;}
+    return result;
+}
+fn _inputSelectionAt(context:u64,value:&string,x:float,y:float,width:float,size:float,color:u32,selectionColor:u32,start:int,end:int):bool{
+    if width<=0.0||size<=0.0||start<0||end<=start||end>value.length{return false;}
+    const first=unsafe _inputMetric(value,start,size);
+    const last=unsafe _inputMetric(value,end,size);
+    let height=first.ascent+first.descent+first.leading;
+    if height<=0.0{height=size*1.2;}
+    return _drawRect(context,x+first.width,y,last.width-first.width,height,0.0,selectionColor);
+}
 fn _viewport(width:float,height:float,scale:float):Result<IOSViewport,string>=>iosViewport(width,height,scale,0.0,0.0,0.0,0.0);
 fn _draw(context:u64,width:float,height:float,scale:float):Result<null,string>{
     if !unsafe onMainThread(){return Err("UIKit UI drawing requires the main thread");}
@@ -310,8 +675,9 @@ fn _draw(context:u64,width:float,height:float,scale:float):Result<null,string>{
         _update(host=>{host.renderer=clone(created);});
         created
     }};
-    const frame=new _Frame{context:context,width:contentWidth,height:contentHeight,offsetX:left,offsetY:top,clipDepth:0,controls:[],semantics:[]};
+    const frame=new _Frame{context:context,width:contentWidth,height:contentHeight,offsetX:left,offsetY:top,clipDepth:0,controls:[],semantics:[],inputs:[]};
     _setFrame(clone(frame));
+    _update(host=>{host.width=contentWidth;host.height=contentHeight;host.scale=scale;});
     const backend=share(new UiRenderBackend{
         clear:color=>{unsafe _cgColor(context,color);unsafe _fillRect(fromAddress(context),_box(0.0,0.0,width,height));return true;},
         rect:(x,y,w,h,r,c)=>_drawRect(context,x+left,y+top,w,h,r,c),
@@ -319,7 +685,7 @@ fn _draw(context:u64,width:float,height:float,scale:float):Result<null,string>{
         measureText:(value,w,size,color)=>_measureText(value,w,size,0,0),
         semanticText:(key,value,x,y,w,h)=>_recordSemantic(key,value,x+left,y+top,w,h,IOSAccessibilityRole.StaticText),
         buttonRegion:(key,value,x,y,w,h)=>_recordControl(key,value,x+left,y+top,w,h),
-        buttonFocused:key=>false
+        buttonFocused:key=>_focusedField==key
     });
     const drawing=share(new UiRenderDrawing{
         styledText:(value,x,y,w,size,color,style,maxLines)=>_drawText(value,x+left,y+top,w,size,color,style,maxLines,context)>0.0,
@@ -327,11 +693,33 @@ fn _draw(context:u64,width:float,height:float,scale:float):Result<null,string>{
         pushClip:(x,y,w,h)=>{if w<0.0||h<0.0{return false;}unsafe _saveGState(fromAddress(context));unsafe _clipRect(fromAddress(context),_box(x+left,y+top,w,h));return true;},
         popClip:()=>{unsafe _restoreGState(fromAddress(context));return true;}
     });
-    const status=withUiRenderDrawing(backend,drawing,()=>renderer.dispatch(new Event{kind:EventKind.Draw,code:0,key:u64(0),x:0.0,y:0.0,width:contentWidth,height:contentHeight,scale:scale,seconds:0.0,text:"",flags:0,selectionAnchor:0,selectionFocus:0}));
+    const input=share(new UiRenderInput{
+        region:(key,label,value,x,y,w,h,caretX,caretY,caretHeight)=>_recordInput(key,label,value,x+left,y+top,w,h,caretX,caretY,caretHeight),
+        layout:(key,x,y,w,size,color)=>true,
+        caret:(value,w,size,color,start,end,trailing)=>unsafe _inputCaretAt(value,w,size,color,start,end,trailing),
+        selection:(value,x,y,w,size,color,selectionColor,start,end)=>_inputSelectionAt(context,value,x+left,y+top,w,size,color,selectionColor,start,end),
+        accessible:(key,value,bounds,anchor,focus)=>_recordInputSelection(key,value,anchor,focus)
+    });
+    const traits=new UiRenderInputTraits{
+        disable:(key:u64)=>{_markInput(key,_inputDisabled);return true;},
+        multiline:(key:u64)=>{_markInput(key,_inputMultiline);return true;},
+        readOnly:(key:u64)=>{_markInput(key,_inputReadOnly);return true;},
+        disableMultiline:(key:u64)=>{_markInput(key,_inputDisabled|_inputMultiline);return true;},
+        password:(key:u64,value:&string,anchor:int,focus:int)=>{_markInput(key,_inputPassword);return true;}
+    };
+    const status=withUiRenderReadOnlyPasswordInput(backend,drawing,input,traits,(key:u64)=>{_markInput(key,_inputReadOnly|_inputPassword);return true;},()=>renderer.dispatch(new Event{kind:EventKind.Draw,code:0,key:u64(0),x:0.0,y:0.0,width:contentWidth,height:contentHeight,scale:scale,seconds:0.0,text:"",flags:0,selectionAnchor:0,selectionFocus:0}));
+    match _syncFields(){Ok(_)=>{},Err(error)=>{_error(error);}}
     const current=match _frame(){value:_Frame=>value,null=>clone(frame)};
+    let nativeViews:u64[]=[];
+    let viewIndex=0;
+    while viewIndex<current.inputs.length{
+        const state=_fieldState(current.inputs[viewIndex].key);
+        match &state{value:_InputField=>{if value.field.address()!=0{nativeViews.push(value.field.address());}},null=>{}}
+        viewIndex+=1;
+    }
     match clone(host.surface){value:IOSRenderSurface=>{
         const elements=_accessibility(&current);
-        if elements.length>0{match value.setAccessibilityElements(&elements){Ok(_)=>{},Err(error)=>{_error(error);}}}
+        if elements.length>0||nativeViews.length>0{match value.setAccessibilityElementsWithViews(&elements,&nativeViews){Ok(_)=>{},Err(error)=>{_error(error);}}}
     },null=>{}}
     match status{Ok(_)=>{return Ok(null);},Err(error)=>{return Err(error);}}
 }
@@ -345,10 +733,12 @@ fn _pointer(phase:IOSPointerPhase,x:float,y:float,seconds:float):Result<null,str
     let left=insets.left;let top=insets.top;let contentWidth=float(bounds.size.width)-left-insets.right;let contentHeight=float(bounds.size.height)-top-insets.bottom;
     if contentWidth<=0.0||contentHeight<=0.0{left=0.0;top=0.0;contentWidth=float(bounds.size.width);contentHeight=float(bounds.size.height);}
     if x<left||y<top||x>=left+contentWidth||y>=top+contentHeight{return Ok(null);}
+    _update(host=>{host.width=contentWidth;host.height=contentHeight;host.scale=1.0;});
     const viewport=_viewport(contentWidth,contentHeight,f64(1.0))?;
     const active=match clone(host.renderer){value:UiRenderer=>true,null=>false};
     if !active{return Ok(null);}
     const localX=x-left;const localY=y-top;
+    if phase==IOSPointerPhase.Began{_blurField();}
     // Surface touches have no pointer identity; one primary touch is tracked.
     const update=iosPointerEvent(int(phase),0,null,localX,localY,seconds,&viewport)?;
     const renderer=match clone(host.renderer){value:UiRenderer=>value,null=>{return Ok(null);}};
@@ -356,7 +746,7 @@ fn _pointer(phase:IOSPointerPhase,x:float,y:float,seconds:float):Result<null,str
     match renderer.dispatch(&event){Ok(_)=>{},Err(error)=>{return Err(error);}}
     let invalidate=false;
     if event.kind==EventKind.PointerUp{
-        const frame=match _frame(){value:_Frame=>value,null=>new _Frame{context:0,width:0.0,height:0.0,offsetX:0.0,offsetY:0.0,clipDepth:0,controls:[],semantics:[]}};
+        const frame=match _frame(){value:_Frame=>value,null=>new _Frame{context:0,width:0.0,height:0.0,offsetX:0.0,offsetY:0.0,clipDepth:0,controls:[],semantics:[],inputs:[]}};
         const key=_hitFrame(&frame,x,y);
         if key!=0{
             match renderer.dispatch(new Event{kind:EventKind.Activate,code:0,key:key,x:localX,y:localY,width:viewport.widthPoints,height:viewport.heightPoints,scale:1.0,seconds:seconds,text:"",flags:0,selectionAnchor:0,selectionFocus:0}){Ok(_)=>{},Err(error)=>{return Err(error);}}
@@ -373,6 +763,7 @@ export fn IOSUiHost.close(self:&Self):bool{
     if !unsafe onMainThread(){return false;}
     const state=match read(_host,value=>clone(value)){value:_Host=>value,null=>{return false;}};
     _update(host=>{host.closed=true;});
+    _clearFields();
     match clone(state.renderer){value:UiRenderer=>{match value.close(){Ok(_)=>{},Err(error)=>{_error(error);}}},null=>{}}
     match clone(state.surface){value:IOSRenderSurface=>{value.close();},null=>{}}
     write(_host,current=>{current=null;});
@@ -382,6 +773,7 @@ export unsafe fn mountIOSUi(controller:&Pointer,view:&fn(&WindowSize):Node):Resu
     if !onMainThread(){return Err("UIKit UI host requires the main thread");}
     if controller.isNull(){return Err("UIKit UI host requires a root controller");}
     match read(_host,value=>clone(value)){host:_Host=>{return Err("UIKit UI host is already mounted");},null=>{}}
+    _clearFields();
     write(_host,current=>{current=new _Host{view:clone(view)};});
     const surface=mountIOSRenderSurface(controller,new IOSSurfaceCallbacks{draw:_draw,pointer:_pointer})?;
     _update(host=>{host.surface=clone(surface);});

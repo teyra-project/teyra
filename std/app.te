@@ -3348,25 +3348,52 @@ export fn App.dispatch(self: &Self, request: &HttpRequest): HttpResponse {
     const core: DispatchNext = (nextRequest: &HttpRequest, nextInfo: &Shared<DispatchInfo>): HttpResponse => _dispatchCore(self, nextRequest, nextInfo);
     return _runInterceptors(&interceptors, 0, request, &info, &core);
 }
-// ListenOptions controls the owned listener loop. The default accepts
-// connections until shutdown and allows 16 ordered keep-alive requests per
-// connection. A bounded batch is useful for tests and scripted servers.
+// ListenOptions controls the owned listener. Listening is concurrent: every
+// accepted connection runs in its own coroutine, so a stalled client cannot
+// block another client's readiness. `maxConnections` optionally bounds the
+// accepted batch (`null` serves until `App.shutdown`); `maxConcurrent` bounds
+// connections with an active request/keep-alive loop; read and write
+// deadlines bound slow or non-reading clients. There is no sequential
+// compatibility switch for the owned listener.
 export struct ListenOptions {
     maxConnections: int | null = null;
+    maxConcurrent: int = 64;
     maxRequestsPerConnection: int = 16;
+    readTimeoutMillis: int = 30000;
+    writeTimeoutMillis: int = 30000;
+    fullPolicy: ConcurrentFullPolicy = ConcurrentFullPolicy.Wait;
 }
 fn _validateListenOptions(options: &ListenOptions): Result<null, AppError> {
     match options.maxConnections {
         limit: int => {
-            if limit < 1 || limit > 65536 {
-                return Err(_appError("listen maxConnections must be null or in 1..65536"));
+            if limit < 1 || limit > 2147483647 {
+                return Err(_appError("listen maxConnections must be null or in 1..2147483647"));
             }
         }, null => {}
+    }
+    if options.maxConcurrent < 1 || options.maxConcurrent > 65536 {
+        return Err(_appError("listen maxConcurrent must be in 1..65536"));
     }
     if options.maxRequestsPerConnection < 1 || options.maxRequestsPerConnection > 16 {
         return Err(_appError("listen maxRequestsPerConnection must be in 1..16"));
     }
+    if options.readTimeoutMillis < 1 || options.readTimeoutMillis > 86400000 {
+        return Err(_appError("listen readTimeoutMillis must be in 1..86400000"));
+    }
+    if options.writeTimeoutMillis < 1 || options.writeTimeoutMillis > 86400000 {
+        return Err(_appError("listen writeTimeoutMillis must be in 1..86400000"));
+    }
     return Ok(null);
+}
+fn _concurrentOptions(options: &ListenOptions): ConcurrentHttpOptions {
+    return new ConcurrentHttpOptions {
+        maxConcurrent: options.maxConcurrent,
+        maxTotalConnections: options.maxConnections,
+        maxRequestsPerConnection: options.maxRequestsPerConnection,
+        readTimeoutMillis: options.readTimeoutMillis,
+        writeTimeoutMillis: options.writeTimeoutMillis,
+        fullPolicy: options.fullPolicy
+    };
 }
 struct _BoundAddress {
     host: string;
@@ -3408,30 +3435,6 @@ fn _parseAddress(address: &string): Result<_BoundAddress, string> {
     return Ok(new _BoundAddress {
         host: host, port: port
     });
-}
-fn _driveServe(loop: &IoLoop, future: &Future<Result<HttpServeStats, string>>): Result<HttpServeStats, string> {
-    let poll = future.poll();
-    while true {
-        match poll {
-            Poll.Ready(result) => {
-                return result;
-            }, Poll.Cancelled => {
-                return Err("HTTP listener was cancelled");
-            }, Poll.Pending => {}
-        }
-        match loop.drive(64) {
-            Ok(_) => {}, Err(error) => {
-                match error {
-                    IoLoopError.Stalled => {
-                        return Err("HTTP listener has pending work without readiness");
-                    }, _ => {
-                        return Err("HTTP listener I/O loop failed");
-                    }
-                }
-            }
-        }
-        poll = future.poll();
-    }
 }
 /// Shutdown hook invoked once when a graceful listener starts draining.
 export type ShutdownHook = fn(&DrainStatus): void;
@@ -3475,6 +3478,7 @@ struct _ShutdownStart {
 }
 struct _ServeOutcome {
     stats: HttpServeStats;
+    concurrentStats: ConcurrentHttpStats;
     report: ShutdownReport;
 }
 struct _ListenerHandler {
@@ -3623,7 +3627,12 @@ fn _reportFor(stats: HttpServeStats, status: DrainStatus, drained: bool, forced:
 fn _emptyStats(): HttpServeStats => new HttpServeStats {
     accepted: u64(0), completed: u64(0), failed: u64(0)
 };
-fn _driveServeShutdown(loop: &IoLoop, future: &Future<Result<HttpServeStats, string>>, app: &App) -> Result<ShutdownReport, AppError> {
+fn _httpStatsFromConcurrent(stats: &ConcurrentHttpStats) -> HttpServeStats {
+    return new HttpServeStats {
+        accepted: stats.accepted, completed: stats.completed, failed: stats.failed
+    };
+}
+fn _driveConcurrentShutdown(loop: &IoLoop, future: &Future<Result<ConcurrentHttpStats, string>>, app: &App) -> Result<ShutdownReport, AppError> {
     let timer: IoWaitHandle | null = null;
     let forced = false;
     let hookAttempted = false;
@@ -3637,7 +3646,7 @@ fn _driveServeShutdown(loop: &IoLoop, future: &Future<Result<HttpServeStats, str
             Poll.Ready(result) => {
                 return match result {
                     Ok(stats) => {
-                        return Ok(_reportFor(stats, _drainStatus(app), true, forced, true));
+                        return Ok(_reportFor(_httpStatsFromConcurrent(&stats), _drainStatus(app), true, forced, true));
                     }, Err(message) => {
                         return Err(_appError(message));
                     }
@@ -3674,7 +3683,7 @@ fn _driveServeShutdown(loop: &IoLoop, future: &Future<Result<HttpServeStats, str
                         Poll.Ready(result) => {
                             return match result {
                                 Ok(stats) => {
-                                    return Ok(_reportFor(stats, _drainStatus(app), true, forced, true));
+                                    return Ok(_reportFor(_httpStatsFromConcurrent(&stats), _drainStatus(app), true, forced, true));
                                 }, Err(message) => {
                                     return Err(_appError(message));
                                 }
@@ -3700,19 +3709,24 @@ fn _driveServeShutdown(loop: &IoLoop, future: &Future<Result<HttpServeStats, str
         }
     }
 }
-fn _runOwnedListener(self: &App, listener: &TcpListener, options: &ListenOptions, shutdown: ShutdownOptions | null): Result<_ServeOutcome, AppError> {
+fn _runOwnedConcurrent(self: &App, listener: &TcpListener, options: &ConcurrentHttpOptions, shutdown: ShutdownOptions | null): Result<_ServeOutcome, AppError> {
     const compiled = self.compile()?;
     _validatePlaygroundExposure(self)?;
+    let hook: ShutdownHook | null = null;
+    match &shutdown {
+        value: ShutdownOptions => {
+            hook = clone(&value.hook);
+        }, null => {}
+    }
     write(self._state, state => {
-        state.listener = clone(listener); state.listening = true; match &shutdown {
-            value: ShutdownOptions => {
-                state.lifecycle = new _Lifecycle {
-                    enabled: true, draining: false, startedNanos: u64(0), deadlineNanos: u64(0), inFlight: 0, peakInFlight: 0, requests: u64(0), hook: clone(&value.hook), hookCalled: false
-                };
-            }, null => {
-                state.lifecycle = null;
-            }
-        }
+        state.listener = clone(listener); state.listening = true;
+        // The lifecycle stays enabled for every owned listener so
+        // `drainStatus`/`inFlight` observe concurrent requests. A hook is only
+        // installed by the graceful entry points.
+        state.lifecycle = new _Lifecycle {
+            enabled: true, draining: false, startedNanos: u64(0), deadlineNanos: u64(0),
+            inFlight: 0, peakInFlight: 0, requests: u64(0), hook: clone(&hook), hookCalled: false
+        };
     });
     const loop = IoLoop.make();
     defer {
@@ -3724,28 +3738,36 @@ fn _runOwnedListener(self: &App, listener: &TcpListener, options: &ListenOptions
     const handler = new _ListenerHandler {
         app: clone(&compiled)
     };
-    const future = listener.serveConnectionsKeepAliveWith(&loop, options.maxConnections, options.maxRequestsPerConnection, request => Ok(handler.handle(request)));
+    const future = listener.serveConcurrentWith(&loop, clone(options), request => Ok(handler.handle(request)));
     match &shutdown {
         value: ShutdownOptions => {
-            const report = _driveServeShutdown(&loop, &future, self)?;
+            const report = _driveConcurrentShutdown(&loop, &future, self)?;
             return Ok(new _ServeOutcome {
                 stats: new HttpServeStats {
                     accepted: report.accepted, completed: report.completed, failed: report.failed
-                }, report: report
+                },
+                concurrentStats: new ConcurrentHttpStats {
+                    accepted: report.accepted, completed: report.completed, failed: report.failed,
+                    rejected: u64(0), timedOut: u64(0), peakActive: report.peakInFlight
+                },
+                report: report
             });
         }, null => {}
     }
-    return match _driveServe(&loop, &future) {
+    return match _driveConcurrent(&loop, &future) {
         Ok(stats) => {
-            const report = _reportFor(clone(&stats), _drainStatus(self), true, false, true);
+            const httpStats = _httpStatsFromConcurrent(&stats);
+            const report = _reportFor(clone(&httpStats), _drainStatus(self), true, false, true);
             return Ok(new _ServeOutcome {
-                stats: stats, report: report
+                stats: httpStats, concurrentStats: stats, report: report
             });
         }, Err(message) => Err(_appError(message))
     };
 }
 // listen() owns the IoLoop and serves until app.shutdown() or a bounded
-// maxConnections batch completes. The application never drives a Future.
+// maxConnections batch completes. Listening is concurrent by default; every
+// accepted connection runs in its own coroutine. The application never drives
+// a Future.
 export fn App.listen(self: &Self, address: &string): Result<HttpServeStats, AppError> => self.listenWith(address, new ListenOptions {});
 export fn App.listenWith(self: &Self, address: &string, options: ListenOptions): Result<HttpServeStats, AppError> {
     _validateListenOptions(&options)?;
@@ -3771,7 +3793,8 @@ export fn App.listenWith(self: &Self, address: &string, options: ListenOptions):
     defer {
         let ignored = listener.close();
     }
-    return match _runOwnedListener(self, &listener, &options, null) {
+    const concurrent = _concurrentOptions(&options);
+    return match _runOwnedConcurrent(self, &listener, &concurrent, null) {
         Ok(outcome) => Ok(clone(&outcome.stats)), Err(error) => Err(error)
     };
 }
@@ -3803,12 +3826,13 @@ export fn App.listenWithShutdown(self: &Self, address: &string, options: ListenO
     defer {
         let ignored = listener.close();
     }
-    return match _runOwnedListener(self, &listener, &options, shutdown) {
+    const concurrent = _concurrentOptions(&options);
+    return match _runOwnedConcurrent(self, &listener, &concurrent, shutdown) {
         Ok(outcome) => Ok(clone(&outcome.report)), Err(error) => Err(error)
     };
 }
 // listenOn() is the embedding/test form: the caller supplies a bound listener,
-// the application still owns the IoLoop, keep-alive loop and stats. An
+// the application still owns the IoLoop, concurrent listener and stats. An
 // externally supplied listener has no portable bound-address or peer data, so
 // the playground treats it as non-loopback and requires allowRemote plus a
 // token; use listen()/listenWith() for the loopback-only default.
@@ -3822,7 +3846,8 @@ export fn App.listenOn(self: &Self, listener: &TcpListener, options: ListenOptio
             state.listenHost = ""; state.listening = false;
         });
     }
-    return match _runOwnedListener(self, listener, &options, null) {
+    const concurrent = _concurrentOptions(&options);
+    return match _runOwnedConcurrent(self, listener, &concurrent, null) {
         Ok(outcome) => Ok(clone(&outcome.stats)), Err(error) => Err(error)
     };
 }
@@ -3837,7 +3862,8 @@ export fn App.listenOnWithShutdown(self: &Self, listener: &TcpListener, options:
             state.listenHost = ""; state.listening = false;
         });
     }
-    return match _runOwnedListener(self, listener, &options, shutdown) {
+    const concurrent = _concurrentOptions(&options);
+    return match _runOwnedConcurrent(self, listener, &concurrent, shutdown) {
         Ok(outcome) => Ok(clone(&outcome.report)), Err(error) => Err(error)
     };
 }
@@ -3856,13 +3882,11 @@ export fn App.shutdown(self: &Self): bool {
     });
 }
 // ---------------------------------------------------------------------------
-// Concurrent listener mode
+// Concurrent listener controls
 //
-// This is additive: listen()/listenWith()/listenOn()/serve() above keep the
-// sequential accept-and-serve contract and their existing tests. The
-// concurrent mode accepts one socket at a time but services every accepted
-// connection in its own coroutine, with an explicit active-connection bound,
-// slow-client read/write deadlines and a documented full-listener policy.
+// `listen`/`listenWith`/`listenOn` always use the concurrent listener described
+// here. These entry points expose the same options and stats for callers that
+// need the explicit `ConcurrentHttpOptions` surface.
 // ---------------------------------------------------------------------------
 fn _validateConcurrentListenOptions(options:&ConcurrentHttpOptions):Result<null,AppError>{
     if options.maxConcurrent<1||options.maxConcurrent>65536{return Err(_appError("concurrent maxConcurrent must be in 1..65536"));}
@@ -3892,28 +3916,6 @@ fn _driveConcurrent(loop:&IoLoop,future:&Future<Result<ConcurrentHttpStats,strin
         poll=future.poll();
     }
 }
-fn _runOwnedConcurrent(self:&App,listener:&TcpListener,options:&ConcurrentHttpOptions):Result<ConcurrentHttpStats,AppError>{
-    const compiled=self.compile()?;
-    _validatePlaygroundExposure(self)?;
-    write(self._state,state=>{
-        state.listener=clone(listener);state.listening=true;
-        state.lifecycle=new _Lifecycle{enabled:true,draining:false,startedNanos:u64(0),deadlineNanos:u64(0),
-            inFlight:0,peakInFlight:0,requests:u64(0),hook:null,hookCalled:false};
-    });
-    const loop=IoLoop.make();
-    defer{
-        write(self._state,state=>{
-            state.listener=null;state.listening=false;state.listenHost="";state.lifecycle=null;
-        });
-        loop.close();
-    }
-    const handler=new _ListenerHandler{app:clone(&compiled)};
-    const future=listener.serveConcurrentWith(&loop,clone(options),request=>Ok(handler.handle(request)));
-    return match _driveConcurrent(&loop,&future){
-        Ok(stats)=>Ok(stats),
-        Err(message)=>Err(_appError(message))
-    };
-}
 // Concurrent listen on an address this call binds. `maxTotalConnections`
 // bounds the accepted batch; null serves until app.shutdown().
 export fn App.listenConcurrent(self:&Self,address:&string,options:ConcurrentHttpOptions):Result<ConcurrentHttpStats,AppError>{
@@ -3924,14 +3926,20 @@ export fn App.listenConcurrent(self:&Self,address:&string,options:ConcurrentHttp
     defer{write(self._state,state=>{state.listenHost="";state.listening=false;});}
     const listener=match TcpListener.bindIpv4(&target.host,target.port){Ok(value)=>value,Err(message)=>{return Err(_appError(message));}};
     defer{let ignored=listener.close();}
-    return _runOwnedConcurrent(self,&listener,&options);
+    return match _runOwnedConcurrent(self,&listener,&options,null){
+        Ok(outcome)=>Ok(clone(&outcome.concurrentStats)),
+        Err(error)=>Err(error)
+    };
 }
 // Concurrent embedding form with an externally bound listener.
 export fn App.listenOnConcurrent(self:&Self,listener:&TcpListener,options:ConcurrentHttpOptions):Result<ConcurrentHttpStats,AppError>{
     _validateConcurrentListenOptions(&options)?;
     write(self._state,state=>{state.listenHost="";state.listening=true;});
     defer{write(self._state,state=>{state.listenHost="";state.listening=false;});}
-    return _runOwnedConcurrent(self,listener,&options);
+    return match _runOwnedConcurrent(self,listener,&options,null){
+        Ok(outcome)=>Ok(clone(&outcome.concurrentStats)),
+        Err(error)=>Err(error)
+    };
 }
 // Concurrent serve future for callers that own the IoLoop pump.
 export fn App.serveConcurrent(self:&Self,listener:&TcpListener,loop:&IoLoop,options:ConcurrentHttpOptions):Future<Result<ConcurrentHttpStats,string>>{
@@ -3940,8 +3948,19 @@ export fn App.serveConcurrent(self:&Self,listener:&TcpListener,loop:&IoLoop,opti
     const app=clone(self);
     return listener.serveConcurrentWith(loop,clone(&options),request=>Ok(app.dispatch(request)));
 }
+fn _defaultConcurrentOptions(): ConcurrentHttpOptions => new ConcurrentHttpOptions {
+    maxConcurrent: 64, maxTotalConnections: null, maxRequestsPerConnection: _DEFAULT_MAX_REQUESTS,
+    readTimeoutMillis: 30000, writeTimeoutMillis: 30000, fullPolicy: ConcurrentFullPolicy.Wait
+};
+fn _httpStatsResult(result: &Result<ConcurrentHttpStats, string>): Result<HttpServeStats, string> {
+    return match &result {
+        Ok(stats) => Ok(_httpStatsFromConcurrent(stats)),
+        Err(message) => Err(clone(message))
+    };
+}
 // serve() is the embedding form: the caller keeps the IoLoop and drives the
-// returned Future. Normal applications use listen().
+// returned Future. It uses the same concurrent HTTP/1 listener as listen();
+// normal applications use listen().
 export fn App.serve(self: &Self, listener: &TcpListener, loop: &IoLoop): Future<Result<HttpServeStats, string>> {
     match self.compile() {
         Ok(_) => {}, Err(error) => {
@@ -3961,7 +3980,7 @@ export fn App.serve(self: &Self, listener: &TcpListener, loop: &IoLoop): Future<
         }
     }
     const app = clone(self);
-    return listener.serveConnectionsKeepAliveWith(loop, null, _DEFAULT_MAX_REQUESTS, request => Ok(app.dispatch(request)));
+    return listener.serveConcurrentWith(loop, _defaultConcurrentOptions(), request => Ok(app.dispatch(request))).map(_httpStatsResult);
 }
 // ---------------------------------------------------------------------------
 // Typed client

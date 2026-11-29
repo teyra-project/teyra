@@ -295,6 +295,21 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
 
 ### Backend application framework
 
+- **Breaking:** ordinary `App.listen`, `App.listenWith`, `App.listenOn`,
+  `App.listenWithShutdown`, `App.listenOnWithShutdown` and `App.serve` now use
+  the concurrent HTTP/1 listener instead of the sequential keep-alive loop.
+  Every accepted connection runs in its own coroutine, so a stalled client no
+  longer blocks another client. `ListenOptions` gains `maxConcurrent`
+  (default 64), `readTimeoutMillis`/`writeTimeoutMillis` (default 30000) and
+  `fullPolicy`; `maxConnections` keeps its batch meaning and maps to the
+  concurrent `maxTotalConnections`. The owned listener has no `concurrent:
+  false` compatibility switch. Graceful shutdown drains in-flight concurrent
+  connections and force-closes remaining descriptors at the deadline.
+  `App.listenConcurrent`/`listenOnConcurrent`/`serveConcurrent` remain for
+  explicit `ConcurrentHttpOptions`/`ConcurrentHttpStats`, and the low-level
+  sequential `TcpListener.serve*` methods are still available. macOS runtime
+  tests pass; Linux and Windows are source-checked only. See
+  `docs/app-listen-concurrent-default.md`.
 - `std/app`: chainable application builder, groups, plugins, lifecycle hooks,
   `HttpError`, `dispatch` and `listen`; request handling no longer touches
   `IoLoop`, `Future` or `TcpListener`.

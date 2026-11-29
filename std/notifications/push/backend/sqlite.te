@@ -1,0 +1,1283 @@
+@cfg(os == "macos" || os == "ios" || os == "linux") {
+// Durable SQLite push backend: token registry, outbox, dedup ledger, outcomes
+// and bounded dead letters.
+//
+// Token rows keep the small revision history required by rotation. The outbox
+// row is removed only on a terminal outcome, so a retry survives a process
+// restart. A separate dedup table makes a repeated message ID idempotent even
+// after the outbox row is gone. Outcomes and dead letters contain no device
+// token, authorization value or message payload; the outbox payload is the only
+// row that carries push content and it is deleted when delivery terminates.
+//
+// Every mutating operation is one `BEGIN IMMEDIATE` transaction. Two services
+// may share the same database file; SQLite serializes the writers and the busy
+// timeout bounds contention.
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    SqlValue, SqlParameter
+}
+from "std/db/core";
+import {
+    SqliteConnection, SqliteRow, SqliteStep, open, close, prepare, bind, step, finalize, begin, commit, rollback, setSqliteBusyTimeout
+}
+from "std/db/sqlite";
+import {
+    fromUtf8, utf8
+}
+from "std/text";
+import {
+    Json, JsonEntry
+}
+from "std/json";
+import {
+    PushDeliveryStatus, PushEnqueueResult, PushEnvironment, PushErrorClass, PushMessage, PushProviderKind,
+    PushQueueEntry, PushRetryDecision, PushRetryPolicy, PushToken, PushTokenAction, PushTokenRegistration,
+    PushTokenState, expirePushToken, pushRetryDelay, registerPushToken, revokePushToken, validatePushToken,
+    MAX_PUSH_DEDUP_IDS, MAX_PUSH_QUEUE
+}
+from "std/notifications/push/core";
+import {
+    MAX_PUSH_REVISIONS_PER_BINDING, MAX_PUSH_TOKEN_RECORDS, PushTokenRecord
+}
+from "std/notifications/push/backend/tokens";
+import {
+    MAX_PUSH_OUTCOMES, PushBackendOptions, PushBackendProviders, PushBackendService, PushBackendTransport,
+    PushDeliveryOutcome, PushDeliveryOutbox, PushOutcomeLog, PushTokenRegistry,
+    pushBackendServiceWithStores
+}
+from "std/notifications/push/backend/service";
+import {
+    PUSH_SQLITE_SCHEMA_VERSION, PushSqliteMigration, pushSqliteMigrations
+}
+from "std/notifications/push/backend/sqlite_schema";
+
+export const MAX_PUSH_DEAD_LETTERS: int = 4096;
+export const PUSH_SQLITE_MAX_PATH_BYTES: int = 1024;
+
+export struct SqlitePushStoreOptions {
+    capacity: int = MAX_PUSH_TOKEN_RECORDS;
+    maxRevisions: int = 4;
+    queueCapacity: int = 1024;
+    dedupCapacity: int = 4096;
+    outcomeCapacity: int = 512;
+    deadLetterCapacity: int = 256;
+    busyTimeoutMillis: int = 5000;
+}
+export struct PushDeadLetter {
+    messageId: string;
+    installationId: string;
+    provider: PushProviderKind;
+    status: PushDeliveryStatus;
+    attempt: int;
+    atMillis: i64;
+}
+export fn PushDeadLetter.toJson(self:&Self): Json => Json.Object([
+    new JsonEntry {key: "message_id", value: Json.String(clone(self.messageId))},
+    new JsonEntry {key: "installation_id", value: Json.String(clone(self.installationId))},
+    new JsonEntry {key: "provider", value: Json.String(_providerName(self.provider))},
+    new JsonEntry {key: "status", value: Json.String(_statusName(self.status))},
+    new JsonEntry {key: "attempt", value: Json.Number(self.attempt.toString())},
+    new JsonEntry {key: "at_millis", value: Json.Number(self.atMillis.toString())}
+]);
+struct _SqlitePushState {
+    db: SqliteConnection;
+    options: SqlitePushStoreOptions;
+    closed: bool;
+}
+export struct SqlitePushStore {
+    private _state: Shared<_SqlitePushState>;
+}
+export struct SqlitePushTokenRegistry {
+    private _state: Shared<_SqlitePushState>;
+}
+export struct SqlitePushOutbox {
+    private _state: Shared<_SqlitePushState>;
+}
+export struct SqlitePushOutcomeLog {
+    private _state: Shared<_SqlitePushState>;
+}
+export struct SqlitePushBackend {
+    service: PushBackendService;
+    store: SqlitePushStore;
+}
+fn _providerName(value: PushProviderKind): string => match value {
+    PushProviderKind.Apns => "apns", PushProviderKind.Fcm => "fcm", PushProviderKind.WebPush => "webpush",
+};
+fn _statusName(value: PushDeliveryStatus): string => match value {
+    PushDeliveryStatus.Queued => "queued", PushDeliveryStatus.Retry => "retry", PushDeliveryStatus.Delivered => "delivered",
+    PushDeliveryStatus.Rejected => "rejected", PushDeliveryStatus.TokenInvalid => "token_invalid",
+    PushDeliveryStatus.Expired => "expired", PushDeliveryStatus.Duplicate => "duplicate",
+};
+fn _providerValue(value: PushProviderKind): int => match value {
+    PushProviderKind.Apns => 0, PushProviderKind.Fcm => 1, PushProviderKind.WebPush => 2,
+};
+fn _providerFromValue(value: int): Result<PushProviderKind, string> {
+    if value == 0 { return Ok(PushProviderKind.Apns); }
+    if value == 1 { return Ok(PushProviderKind.Fcm); }
+    if value == 2 { return Ok(PushProviderKind.WebPush); }
+    return Err("SQLite push provider value is unknown");
+}
+fn _environmentValue(value: PushEnvironment): int => match value {
+    PushEnvironment.Sandbox => 0, PushEnvironment.Production => 1,
+};
+fn _environmentFromValue(value: int): Result<PushEnvironment, string> {
+    if value == 0 { return Ok(PushEnvironment.Sandbox); }
+    if value == 1 { return Ok(PushEnvironment.Production); }
+    return Err("SQLite push environment value is unknown");
+}
+fn _tokenStateValue(value: PushTokenState): int => match value {
+    PushTokenState.Active => 0, PushTokenState.Rotated => 1, PushTokenState.Expired => 2,
+    PushTokenState.Revoked => 3, PushTokenState.Invalid => 4,
+};
+fn _tokenStateFromValue(value: int): Result<PushTokenState, string> {
+    if value == 0 { return Ok(PushTokenState.Active); }
+    if value == 1 { return Ok(PushTokenState.Rotated); }
+    if value == 2 { return Ok(PushTokenState.Expired); }
+    if value == 3 { return Ok(PushTokenState.Revoked); }
+    if value == 4 { return Ok(PushTokenState.Invalid); }
+    return Err("SQLite push token state value is unknown");
+}
+fn _deliveryStatusValue(value: PushDeliveryStatus): int => match value {
+    PushDeliveryStatus.Queued => 0, PushDeliveryStatus.Retry => 1, PushDeliveryStatus.Delivered => 2,
+    PushDeliveryStatus.Rejected => 3, PushDeliveryStatus.TokenInvalid => 4, PushDeliveryStatus.Expired => 5,
+    PushDeliveryStatus.Duplicate => 6,
+};
+fn _deliveryStatusFromValue(value: int): Result<PushDeliveryStatus, string> {
+    if value == 0 { return Ok(PushDeliveryStatus.Queued); }
+    if value == 1 { return Ok(PushDeliveryStatus.Retry); }
+    if value == 2 { return Ok(PushDeliveryStatus.Delivered); }
+    if value == 3 { return Ok(PushDeliveryStatus.Rejected); }
+    if value == 4 { return Ok(PushDeliveryStatus.TokenInvalid); }
+    if value == 5 { return Ok(PushDeliveryStatus.Expired); }
+    if value == 6 { return Ok(PushDeliveryStatus.Duplicate); }
+    return Err("SQLite push status value is unknown");
+}
+fn _errorClassValue(value: PushErrorClass): int => match value {
+    PushErrorClass.None => 0, PushErrorClass.Authentication => 1, PushErrorClass.Permanent => 2,
+    PushErrorClass.RateLimited => 3, PushErrorClass.Server => 4, PushErrorClass.Network => 5,
+    PushErrorClass.TokenInvalid => 6,
+};
+fn _errorClassFromValue(value: int): Result<PushErrorClass, string> {
+    if value == 0 { return Ok(PushErrorClass.None); }
+    if value == 1 { return Ok(PushErrorClass.Authentication); }
+    if value == 2 { return Ok(PushErrorClass.Permanent); }
+    if value == 3 { return Ok(PushErrorClass.RateLimited); }
+    if value == 4 { return Ok(PushErrorClass.Server); }
+    if value == 5 { return Ok(PushErrorClass.Network); }
+    if value == 6 { return Ok(PushErrorClass.TokenInvalid); }
+    return Err("SQLite push error-class value is unknown");
+}
+fn _identifier(value:&string, maximum: int): bool {
+    if value.length<1 || value.length>maximum {
+        return false;
+    }
+    let index = 0;
+    while index<value.length {
+        const unit = match value.codeUnitAt(index) {
+            Ok(current) => int(current), Err(_) => -1
+        };
+        const allowed = unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 || unit == 45 || unit == 46 || unit == 95 || unit == 58;
+        if !allowed {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _validOptions(options:&SqlitePushStoreOptions): bool => options.capacity >= 1 && options.capacity <= MAX_PUSH_TOKEN_RECORDS && options.maxRevisions >= 1 && options.maxRevisions <= MAX_PUSH_REVISIONS_PER_BINDING && options.queueCapacity >= 1 && options.queueCapacity <= MAX_PUSH_QUEUE && options.dedupCapacity >= 1 && options.dedupCapacity <= MAX_PUSH_DEDUP_IDS && options.outcomeCapacity >= 1 && options.outcomeCapacity <= MAX_PUSH_OUTCOMES && options.deadLetterCapacity >= 1 && options.deadLetterCapacity <= MAX_PUSH_DEAD_LETTERS && options.busyTimeoutMillis >= 0 && options.busyTimeoutMillis <= 60000;
+fn _param(position: int, value: SqlValue): SqlParameter => new SqlParameter {
+    position: position, name: null, value: value
+};
+fn _textParam(position: int, text:&string): SqlParameter => _param(position, SqlValue.Text(clone(text)));
+fn _i64Param(position: int, value: i64): SqlParameter => _param(position, SqlValue.I64(value));
+fn _u64Param(position: int, value: u64): SqlParameter => _param(position, SqlValue.I64(i64(value)));
+fn _exec(db:&SqliteConnection, sql:&string, parameters:&SqlParameter[]): Result<null, string>{
+    const statement = match prepare(db, sql) {
+        Ok(value) => value, Err(error) => {
+            return Err(error.message);
+        }
+    };
+    match bind(&statement, parameters) {
+        Ok(_) => {}, Err(error) => {
+            const ignored = finalize(&statement);
+            return Err(error.message);
+        }
+    };
+    match step(&statement) {
+        Ok(result) => {
+            const ignored = finalize(&statement);
+            match result {
+                SqliteStep.Done => {
+                    return Ok(null);
+                }, SqliteStep.Row(_) => {
+                    return Err("SQLite push write returned an unexpected row");
+                }
+            }
+        }, Err(error) => {
+            const ignored = finalize(&statement);
+            return Err(error.message);
+        }
+    }
+}
+fn _query(db:&SqliteConnection, sql:&string, parameters:&SqlParameter[]): Result<SqliteRow[], string>{
+    const statement = match prepare(db, sql) {
+        Ok(value) => value, Err(error) => {
+            return Err(error.message);
+        }
+    };
+    match bind(&statement, parameters) {
+        Ok(_) => {}, Err(error) => {
+            const ignored = finalize(&statement);
+            return Err(error.message);
+        }
+    };
+    let rows: SqliteRow[] = [];
+    while true {
+        match step(&statement) {
+            Ok(result) => {
+                match result {
+                    SqliteStep.Row(row) => {
+                        rows.push(row);
+                    }, SqliteStep.Done => {
+                        return Ok(rows);
+                    }
+                }
+            }, Err(error) => {
+                const ignored = finalize(&statement);
+                return Err(error.message);
+            }
+        }
+    }
+    return Err("unreachable SQLite push query state");
+}
+fn _queryOne(db:&SqliteConnection, sql:&string, parameters:&SqlParameter[]): Result<SqliteRow | null, string>{
+    const rows = _query(db, sql, parameters)?;
+    if rows.length == 0 {
+        return Ok(null);
+    }
+    return Ok(clone(rows[0]));
+}
+fn _intValue(value:&SqlValue): Result<i64, string>{
+    const result: Result<i64, string>=match &value {
+        SqlValue.I64(number) => Ok(clone(number)), SqlValue.U64(number) => {
+            if number>u64(9223372036854775807) {
+                return Err("SQLite push integer is outside the signed range");
+            }
+            Ok(i64(number))
+        }, SqlValue.Bool(flag) => Ok(match &flag {
+            true => i64(1), false => i64(0)
+        }), _ => Err("SQLite push value is not an integer")
+    };
+    return result;
+}
+fn _uintValue(value:&SqlValue): Result<u64, string>{
+    const number = _intValue(value)?;
+    if number<0 {
+        return Err("SQLite push integer is negative");
+    }
+    return Ok(u64(number));
+}
+fn _textValue(value:&SqlValue): Result<string, string>{
+    const result: Result<string, string>=match &value {
+        SqlValue.Text(text) => Ok(clone(text)), SqlValue.Bytes(bytes) => {
+            const decoded: Result<string, string>=match fromUtf8(bytes) {
+                Ok(text) => Ok(text), Err(_) => Err("SQLite push text is not valid UTF-8")
+            };
+            return decoded;
+        }, _ => Err("SQLite push value is not text")
+    };
+    return result;
+}
+fn _optionalText(value:&SqlValue): Result<string | null, string>{
+    const result: Result<string | null, string>=match &value {
+        SqlValue.Null => Ok(null), _ => {
+            const text = _textValue(value)?;
+            Ok(text)
+        }
+    };
+    return result;
+}
+fn _optionalI64(value:&SqlValue): Result<i64 | null, string>{
+    const result: Result<i64 | null, string>=match &value {
+        SqlValue.Null => Ok(null), _ => {
+            const number = _intValue(value)?;
+            Ok(number)
+        }
+    };
+    return result;
+}
+fn _changes(db:&SqliteConnection): Result<i64, string>{
+    const row = _queryOne(db, "SELECT changes()", [])?;
+    const result: Result<i64, string>=match &row {
+        value: SqliteRow => _intValue(&value.values[0]), null => Err("SQLite push change count is missing")
+    };
+    return result;
+}
+fn _closeWrite(state:&mut _SqlitePushState, commitWrite: bool): Result<null, string>{
+    if commitWrite {
+        return _commitState(state);
+    }
+    _rollbackState(state);
+    return Ok(null);
+}
+
+fn _beginState(state:&mut _SqlitePushState): Result<null, string>{
+    let connection = clone(state.db);
+    let connectionRef = &mut connection;
+    return match begin(connectionRef) {
+        Ok(_) => Ok(null), Err(error) => Err("SQLite push transaction failed: " + error.message)
+    };
+}
+fn _commitState(state:&mut _SqlitePushState): Result<null, string>{
+    let connection = clone(state.db);
+    let connectionRef = &mut connection;
+    return match commit(connectionRef) {
+        Ok(_) => Ok(null), Err(error) => Err("SQLite push commit failed: " + error.message)
+    };
+}
+fn _rollbackState(state:&mut _SqlitePushState) {
+    let connection = clone(state.db);
+    let connectionRef = &mut connection;
+    match rollback(connectionRef) {
+        Ok(_) => {}, Err(_) => {}
+    };
+}
+fn _applyMigrations(db:&SqliteConnection): Result<null, string>{
+    _exec(db, "CREATE TABLE IF NOT EXISTS push_schema (version INTEGER NOT NULL)", [])?;
+    const rows = _query(db, "SELECT version FROM push_schema LIMIT 1", [])?;
+    let current = 0;
+    if rows.length>0 {
+        current = int(_uintValue(&rows[0].values[0])?);
+    }
+    if current>PUSH_SQLITE_SCHEMA_VERSION {
+        return Err("SQLite push schema is newer than this build");
+    }
+    const migrations = pushSqliteMigrations();
+    let index = 0;
+    while index<migrations.length {
+        const migration: PushSqliteMigration = clone(migrations[index]);
+        if migration.version>current {
+            let statementIndex = 0;
+            while statementIndex<migration.statements.length {
+                _exec(db,&migration.statements[statementIndex], [])?;
+                statementIndex += 1;
+            }
+            if rows.length == 0 {
+                _exec(db, "INSERT INTO push_schema(version) VALUES(?)", [_i64Param(0, i64(migration.version))])?;
+            } else {
+                _exec(db, "UPDATE push_schema SET version=?", [_i64Param(0, i64(migration.version))])?;
+            }
+            current = migration.version;
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+export fn openSqlitePushStore(path:&string, options:&SqlitePushStoreOptions): Result<SqlitePushStore, string>{
+    if path.length<1 || path.length>PUSH_SQLITE_MAX_PATH_BYTES {
+        return Err("SQLite push path must be nonempty bounded text");
+    }
+    if !_validOptions(options) {
+        return Err("SQLite push store options are outside their bounds");
+    }
+    const db = match open(path) {
+        Ok(value) => value, Err(error) => {
+            return Err(error.message);
+        }
+    };
+    match setSqliteBusyTimeout(&db, options.busyTimeoutMillis) {
+        Ok(_) => {}, Err(error) => {
+            const ignored = close(&db);
+            return Err(error.message);
+        }
+    };
+    const ignored = _query(&db, "PRAGMA journal_mode=WAL", []);
+    match _applyMigrations(&db) {
+        Ok(_) => {}, Err(message) => {
+            const ignoredClose = close(&db);
+            return Err(message);
+        }
+    };
+    return Ok(new SqlitePushStore {
+        _state: share(new _SqlitePushState {
+            db: db, options: clone(options), closed: false
+        })
+    });
+}
+fn _tokenFromValues(values:&SqlValue[]): Result<PushToken, string>{
+    if values.length != 8 {
+        return Err("SQLite push token row has an unexpected column count");
+    }
+    const installationId = _textValue(&values[0])?;
+    const accountId = _textValue(&values[1])?;
+    const provider = _providerFromValue(int(_intValue(&values[2])?))?;
+    const environment = _environmentFromValue(int(_intValue(&values[3])?))?;
+    const tokenText = _textValue(&values[4])?;
+    const revision = _uintValue(&values[5])?;
+    const issuedAtMillis = _intValue(&values[6])?;
+    const expiresAtMillis = _optionalI64(&values[7])?;
+    return Ok(new PushToken {
+        installationId: installationId, accountId: accountId, provider: provider, environment: environment,
+        token: tokenText, revision: revision, issuedAtMillis: issuedAtMillis, expiresAtMillis: expiresAtMillis
+    });
+}
+fn _tokenFromRow(row:&SqliteRow): Result<PushToken, string> => _tokenFromValues(&row.values);
+fn _tokenRecord(row:&SqliteRow): Result<PushTokenRecord, string>{
+    if row.values.length != 10 {
+        return Err("SQLite push token record row has an unexpected column count");
+    }
+    const tokenValues = row.values.slice(0, 8);
+    const token = _tokenFromValues(&tokenValues)?;
+    const state = _tokenStateFromValue(int(_intValue(&row.values[8])?))?;
+    const updatedAtMillis = _intValue(&row.values[9])?;
+    return Ok(new PushTokenRecord {
+        token: token, state: state, updatedAtMillis: updatedAtMillis
+    });
+}
+fn _currentRow(db:&SqliteConnection, installationId:&string, accountId:&string, provider:PushProviderKind): Result<SqliteRow | null, string>{
+    return _queryOne(db, "SELECT installation_id,account_id,provider,environment,token,revision,issued_at_ms,expires_at_ms,state,updated_at_ms FROM push_tokens WHERE installation_id=? AND account_id=? AND provider=? AND state=? ORDER BY revision DESC LIMIT 1", [
+        _textParam(0, installationId), _textParam(1, accountId), _i64Param(2, i64(_providerValue(provider))), _i64Param(3, i64(_tokenStateValue(PushTokenState.Active)))
+    ]);
+}
+fn _revisionRow(db:&SqliteConnection, installationId:&string, accountId:&string, provider:PushProviderKind, revision:u64): Result<SqliteRow | null, string>{
+    return _queryOne(db, "SELECT installation_id,account_id,provider,environment,token,revision,issued_at_ms,expires_at_ms,state,updated_at_ms FROM push_tokens WHERE installation_id=? AND account_id=? AND provider=? AND revision=?", [
+        _textParam(0, installationId), _textParam(1, accountId), _i64Param(2, i64(_providerValue(provider))), _u64Param(3, revision)
+    ]);
+}
+fn _makeTokenRoom(state:&mut _SqlitePushState): Result<null, string>{
+    const row = _queryOne(&state.db, "SELECT count(*) FROM push_tokens", [])?;
+    let count = 0;
+    match &row {
+        value: SqliteRow => {
+            count = int(_uintValue(&value.values[0])?);
+        }, null => {}
+    }
+    if count<state.options.capacity {
+        return Ok(null);
+    }
+    const oldest = _queryOne(&state.db, "SELECT installation_id,account_id,provider,revision FROM push_tokens WHERE state<>? ORDER BY updated_at_ms ASC LIMIT 1", [_i64Param(0, i64(_tokenStateValue(PushTokenState.Active)))])?;
+    const result: Result<null, string>=match &oldest {
+        value: SqliteRow => {
+            const installationId = _textValue(&value.values[0])?;
+            const accountId = _textValue(&value.values[1])?;
+            const provider = _intValue(&value.values[2])?;
+            const revision = _intValue(&value.values[3])?;
+            _exec(&state.db, "DELETE FROM push_tokens WHERE installation_id=? AND account_id=? AND provider=? AND revision=?", [
+                _textParam(0,&installationId), _textParam(1,&accountId), _i64Param(2, provider), _i64Param(3, revision)
+            ])?;
+            return Ok(null);
+        }, null => Err("push token registry is full of active bindings")
+    };
+    return result;
+}
+fn _trimTokenRevisions(state:&mut _SqlitePushState, token:&PushToken): Result<null, string>{
+    while true {
+        const row = _queryOne(&state.db, "SELECT count(*) FROM push_tokens WHERE installation_id=? AND account_id=? AND provider=?", [
+            _textParam(0,&token.installationId), _textParam(1,&token.accountId), _i64Param(2, i64(_providerValue(token.provider)))
+        ])?;
+        let count = 0;
+        match &row {
+            value: SqliteRow => {
+                count = int(_uintValue(&value.values[0])?);
+            }, null => {}
+        }
+        if count<=state.options.maxRevisions {
+            return Ok(null);
+        }
+        const oldest = _queryOne(&state.db, "SELECT revision FROM push_tokens WHERE installation_id=? AND account_id=? AND provider=? AND state<>? ORDER BY updated_at_ms ASC LIMIT 1", [
+            _textParam(0,&token.installationId), _textParam(1,&token.accountId), _i64Param(2, i64(_providerValue(token.provider))),
+            _i64Param(3, i64(_tokenStateValue(PushTokenState.Active)))
+        ])?;
+        match &oldest {
+            value: SqliteRow => {
+                _exec(&state.db, "DELETE FROM push_tokens WHERE installation_id=? AND account_id=? AND provider=? AND revision=?", [
+                    _textParam(0,&token.installationId), _textParam(1,&token.accountId), _i64Param(2, i64(_providerValue(token.provider))),
+                    _i64Param(3, _intValue(&value.values[0])?)
+                ])?;
+            }, null => {
+                return Ok(null);
+            }
+        }
+    }
+    return Ok(null);
+}
+fn _insertToken(state:&mut _SqlitePushState, token:&PushToken, nowMillis:i64): Result<null, string>{
+    _exec(&state.db, "INSERT INTO push_tokens(installation_id,account_id,provider,environment,token,revision,issued_at_ms,expires_at_ms,state,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)", [
+        _textParam(0,&token.installationId), _textParam(1,&token.accountId), _i64Param(2, i64(_providerValue(token.provider))),
+        _i64Param(3, i64(_environmentValue(token.environment))), _textParam(4,&token.token), _u64Param(5, token.revision),
+        _i64Param(6, token.issuedAtMillis), match token.expiresAtMillis {
+            value: i64 => _i64Param(7, value), null => _param(7, SqlValue.Null)
+        }, _i64Param(8, i64(_tokenStateValue(PushTokenState.Active))), _i64Param(9, nowMillis)
+    ])?;
+    return Ok(null);
+}
+fn _registerInner(state:&mut _SqlitePushState, next:&PushToken, nowMillis:i64): Result<PushTokenRegistration, string>{
+    const conflict = _queryOne(&state.db, "SELECT count(*) FROM push_tokens WHERE installation_id=? AND provider=? AND state=? AND account_id<>?", [
+        _textParam(0,&next.installationId), _i64Param(1, i64(_providerValue(next.provider))),
+        _i64Param(2, i64(_tokenStateValue(PushTokenState.Active))), _textParam(3,&next.accountId)
+    ])?;
+    match &conflict {
+        value: SqliteRow => {
+            const conflicts = _uintValue(&value.values[0])?;
+            if conflicts>u64(0) {
+                return Err("push installation is already bound to another account");
+            }
+        }, null => {}
+    }
+    const current = _currentRow(&state.db,&next.installationId,&next.accountId,next.provider)?;
+    let previous: PushToken | null = null;
+    match &current {
+        value: SqliteRow => {
+            const tokenValues = value.values.slice(0, 8);
+            previous = _tokenFromValues(&tokenValues)?;
+        }, null => {}
+    }
+    const registration = registerPushToken(previous, next, nowMillis)?;
+    match registration.action {
+        PushTokenAction.Unchanged => {
+            _exec(&state.db, "UPDATE push_tokens SET updated_at_ms=? WHERE installation_id=? AND account_id=? AND provider=? AND revision=? AND state=?", [
+                _i64Param(0, nowMillis), _textParam(1,&next.installationId), _textParam(2,&next.accountId),
+                _i64Param(3, i64(_providerValue(next.provider))), _u64Param(4, next.revision),
+                _i64Param(5, i64(_tokenStateValue(PushTokenState.Active)))
+            ])?;
+            return Ok(registration);
+        }, PushTokenAction.Registered => {
+            _makeTokenRoom(state)?;
+            _insertToken(state, next, nowMillis)?;
+            _trimTokenRevisions(state, next)?;
+            return Ok(registration);
+        }, PushTokenAction.Rotated => {
+            _exec(&state.db, "UPDATE push_tokens SET state=?,updated_at_ms=? WHERE installation_id=? AND account_id=? AND provider=? AND state=?", [
+                _i64Param(0, i64(_tokenStateValue(PushTokenState.Rotated))), _i64Param(1, nowMillis),
+                _textParam(2,&next.installationId), _textParam(3,&next.accountId),
+                _i64Param(4, i64(_providerValue(next.provider))), _i64Param(5, i64(_tokenStateValue(PushTokenState.Active)))
+            ])?;
+            _makeTokenRoom(state)?;
+            _insertToken(state, next, nowMillis)?;
+            _trimTokenRevisions(state, next)?;
+            return Ok(registration);
+        }, PushTokenAction.Revoked => {
+            return Err("push token registration cannot revoke a binding");
+        }
+    }
+}
+export fn SqlitePushTokenRegistry.register(self:&Self, next:&PushToken, nowMillis:i64): Result<PushTokenRegistration, string>{
+    validatePushToken(next, nowMillis)?;
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite push store is closed");
+        }
+        _beginState(state)?;
+        const result = _registerInner(state, next, nowMillis);
+        match result {
+            Ok(value) => {
+                _closeWrite(state, true)?;
+                return Ok(value);
+            }, Err(message) => {
+                const ignored = _closeWrite(state, false);
+                return Err(message);
+            }
+        }
+    });
+}
+export fn SqlitePushTokenRegistry.count(self:&Self): int => read(self._state, state => {
+    if state.closed {
+        return 0;
+    }
+    const row = match _queryOne(&state.db, "SELECT count(*) FROM push_tokens", []) {
+        Ok(value) => value, Err(_) => {
+            return 0;
+        }
+    };
+    const result: int=match &row {
+        value: SqliteRow => {
+            return match _uintValue(&value.values[0]) {
+                Ok(number) => int(number), Err(_) => 0
+            };
+        }, null => 0
+    };
+    return result;
+});
+export fn SqlitePushTokenRegistry.records(self:&Self): PushTokenRecord[] => read(self._state, state => {
+    if state.closed {
+        return [];
+    }
+    const rows = match _query(&state.db, "SELECT installation_id,account_id,provider,environment,token,revision,issued_at_ms,expires_at_ms,state,updated_at_ms FROM push_tokens ORDER BY updated_at_ms ASC,revision ASC", []) {
+        Ok(value) => value, Err(_) => {
+            return [];
+        }
+    };
+    let records: PushTokenRecord[] = [];
+    let index = 0;
+    while index<rows.length {
+        match _tokenRecord(&rows[index]) {
+            Ok(record) => {
+                records.push(record);
+            }, Err(_) => {}
+        }
+        index += 1;
+    }
+    return records;
+});
+export fn SqlitePushTokenRegistry.current(self:&Self, installationId:&string, accountId:&string, provider:PushProviderKind): PushTokenRecord | null => read(self._state, state => {
+    if state.closed {
+        return null;
+    }
+    const row = match _currentRow(&state.db, installationId, accountId, provider) {
+        Ok(value) => value, Err(_) => {
+            return null;
+        }
+    };
+    match &row {
+        value: SqliteRow => {
+            const record = _tokenRecord(value);
+            return match record {
+                Ok(found) => found, Err(_) => null
+            };
+        }, null => {
+            return null;
+        }
+    }
+});
+export fn SqlitePushTokenRegistry.currentByInstallation(self:&Self, installationId:&string, provider:PushProviderKind): Result<PushTokenRecord | null, string> => read(self._state, state => {
+    if state.closed {
+        return Err("SQLite push store is closed");
+    }
+    const rows = _query(&state.db, "SELECT installation_id,account_id,provider,environment,token,revision,issued_at_ms,expires_at_ms,state,updated_at_ms FROM push_tokens WHERE installation_id=? AND provider=? AND state=? ORDER BY revision DESC", [
+        _textParam(0, installationId), _i64Param(1, i64(_providerValue(provider))), _i64Param(2, i64(_tokenStateValue(PushTokenState.Active)))
+    ])?;
+    if rows.length>1 {
+        return Err("push installation has more than one active provider binding");
+    }
+    if rows.length == 0 {
+        return Ok(null);
+    }
+    return Ok(_tokenRecord(&rows[0])?);
+});
+export fn SqlitePushTokenRegistry.find(self:&Self, installationId:&string, accountId:&string, provider:PushProviderKind, revision:u64): PushTokenRecord | null => read(self._state, state => {
+    if state.closed {
+        return null;
+    }
+    const row = match _revisionRow(&state.db, installationId, accountId, provider, revision) {
+        Ok(value) => value, Err(_) => {
+            return null;
+        }
+    };
+    match &row {
+        value: SqliteRow => {
+            const record = _tokenRecord(value);
+            return match record {
+                Ok(found) => found, Err(_) => null
+            };
+        }, null => {
+            return null;
+        }
+    }
+});
+fn _unregisterInner(state:&mut _SqlitePushState, installationId:&string, accountId:&string, provider:PushProviderKind, revision:u64, nowMillis:i64): Result<PushTokenRegistration, string>{
+    const row = _revisionRow(&state.db, installationId, accountId, provider, revision)?;
+    const current = match &row {
+        value: SqliteRow => clone(value), null => {
+            return Err("push token revision is not registered");
+        }
+    };
+    const tokenValues = current.values.slice(0, 8);
+    const token = _tokenFromValues(&tokenValues)?;
+    const stateValue = _tokenStateFromValue(int(_intValue(&current.values[8])?))?;
+    if stateValue == PushTokenState.Revoked {
+        return Ok(revokePushToken(&token));
+    }
+    _exec(&state.db, "UPDATE push_tokens SET state=?,updated_at_ms=? WHERE installation_id=? AND account_id=? AND provider=? AND revision=?", [
+        _i64Param(0, i64(_tokenStateValue(PushTokenState.Revoked))), _i64Param(1, nowMillis),
+        _textParam(2, installationId), _textParam(3, accountId), _i64Param(4, i64(_providerValue(provider))), _u64Param(5, revision)
+    ])?;
+    return Ok(revokePushToken(&token));
+}
+export fn SqlitePushTokenRegistry.unregister(self:&Self, installationId:&string, accountId:&string, provider:PushProviderKind, revision:u64, nowMillis:i64): Result<PushTokenRegistration, string>{
+    if !_identifier(installationId, 128) || !_identifier(accountId, 128) || revision == u64(0) || provider == PushProviderKind.WebPush {
+        return Err("push token identity is invalid");
+    }
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite push store is closed");
+        }
+        _beginState(state)?;
+        const result = _unregisterInner(state, installationId, accountId, provider, revision, nowMillis);
+        match result {
+            Ok(value) => {
+                _closeWrite(state, true)?;
+                return Ok(value);
+            }, Err(message) => {
+                const ignored = _closeWrite(state, false);
+                return Err(message);
+            }
+        }
+    });
+}
+export fn SqlitePushTokenRegistry.invalidate(self:&Self, binding:&PushToken, nowMillis:i64): bool => write(self._state, state => {
+    if state.closed {
+        return false;
+    }
+    match _beginState(state) {
+        Ok(_) => {}, Err(_) => {
+            return false;
+        }
+    };
+    const updated = _exec(&state.db, "UPDATE push_tokens SET state=?,updated_at_ms=? WHERE installation_id=? AND account_id=? AND provider=? AND revision=? AND state<>?", [
+        _i64Param(0, i64(_tokenStateValue(PushTokenState.Invalid))), _i64Param(1, nowMillis),
+        _textParam(2,&binding.installationId), _textParam(3,&binding.accountId),
+        _i64Param(4, i64(_providerValue(binding.provider))), _u64Param(5, binding.revision),
+        _i64Param(6, i64(_tokenStateValue(PushTokenState.Invalid)))
+    ]);
+    match updated {
+        Ok(_) => {}, Err(_) => {
+            _rollbackState(state);
+            return false;
+        }
+    };
+    const changed = match _changes(&state.db) {
+        Ok(value) => value>i64(0), Err(_) => false
+    };
+    const result: bool=match _commitState(state) {
+        Ok(_) => changed, Err(_) => {
+            _rollbackState(state);
+            false
+        }
+    };
+    return result;
+});
+export fn SqlitePushTokenRegistry.expire(self:&Self, installationId:&string, accountId:&string, provider:PushProviderKind, nowMillis:i64): int => write(self._state, state => {
+    if state.closed {
+        return 0;
+    }
+    match _beginState(state) {
+        Ok(_) => {}, Err(_) => {
+            return 0;
+        }
+    };
+    const updated = _exec(&state.db, "UPDATE push_tokens SET state=?,updated_at_ms=? WHERE installation_id=? AND account_id=? AND provider=? AND state=? AND expires_at_ms IS NOT NULL AND expires_at_ms<=?", [
+        _i64Param(0, i64(_tokenStateValue(PushTokenState.Expired))), _i64Param(1, nowMillis),
+        _textParam(2, installationId), _textParam(3, accountId), _i64Param(4, i64(_providerValue(provider))),
+        _i64Param(5, i64(_tokenStateValue(PushTokenState.Active))), _i64Param(6, nowMillis)
+    ]);
+    match updated {
+        Ok(_) => {}, Err(_) => {
+            _rollbackState(state);
+            return 0;
+        }
+    };
+    let changed = 0;
+    match _changes(&state.db) {
+        Ok(value) => {
+            if value>i64(0) && value<=i64(2147483647) {
+                changed = int(value);
+            }
+        }, Err(_) => {}
+    }
+    const result: int=match _commitState(state) {
+        Ok(_) => changed, Err(_) => {
+            _rollbackState(state);
+            0
+        }
+    };
+    return result;
+});
+fn _messageValid(message:&PushMessage, nowMillis:i64): bool {
+    if !_identifier(&message.messageId, 128) || !_identifier(&message.installationId, 128) {
+        return false;
+    }
+    if message.payload.length<1 || message.payload.length>4096 {
+        return false;
+    }
+    match message.collapseId {
+        value: string => {
+            if !_identifier(&value, 64) {
+                return false;
+            }
+        }, null => {}
+    }
+    match message.expiresAtMillis {
+        value: i64 => {
+            if value<=nowMillis {
+                return false;
+            }
+        }, null => {}
+    }
+    return true;
+}
+fn _outboxEntry(row:&SqliteRow): Result<PushQueueEntry, string>{
+    if row.values.length != 10 {
+        return Err("SQLite push outbox row has an unexpected column count");
+    }
+    const messageId = _textValue(&row.values[0])?;
+    const installationId = _textValue(&row.values[1])?;
+    const provider = _providerFromValue(int(_intValue(&row.values[2])?))?;
+    const payload = _textValue(&row.values[3])?;
+    const collapseId = _optionalText(&row.values[4])?;
+    const expiresAtMillis = _optionalI64(&row.values[5])?;
+    const attempt = _intValue(&row.values[6])?;
+    const nextAttemptMillis = _intValue(&row.values[7])?;
+    const status = _deliveryStatusFromValue(int(_intValue(&row.values[8])?))?;
+    if attempt<0 || attempt>2147483647 {
+        return Err("SQLite push outbox attempt is outside the supported range");
+    }
+    return Ok(new PushQueueEntry {
+        message: new PushMessage {
+            messageId: messageId, installationId: installationId, provider: provider, payload: payload,
+            collapseId: collapseId, expiresAtMillis: expiresAtMillis
+        }, attempt: int(attempt), nextAttemptMillis: nextAttemptMillis, status: status
+    });
+}
+fn _outboxCount(db:&SqliteConnection): Result<int, string>{
+    const row = _queryOne(db, "SELECT count(*) FROM push_outbox", [])?;
+    const result: Result<int, string>=match &row {
+        value: SqliteRow => {
+            const count = _uintValue(&value.values[0])?;
+            if count>u64(2147483647) {
+                return Err("SQLite push outbox count is outside the supported range");
+            }
+            return Ok(int(count));
+        }, null => Err("SQLite push outbox count is missing")
+    };
+    return result;
+}
+fn _enqueueInner(state:&mut _SqlitePushState, message:&PushMessage, nowMillis:i64): Result<PushEnqueueResult, string>{
+    const existing = _queryOne(&state.db, "SELECT 1 FROM push_dedup WHERE message_id=? AND installation_id=?", [_textParam(0,&message.messageId), _textParam(1,&message.installationId)])?;
+    if existing != null {
+        return Ok(new PushEnqueueResult {
+            status: PushDeliveryStatus.Duplicate, queued: false, pendingCount: _outboxCount(&state.db)?
+        });
+    }
+    const retained = _queryOne(&state.db, "SELECT 1 FROM push_outbox WHERE message_id=? AND installation_id=?", [_textParam(0,&message.messageId), _textParam(1,&message.installationId)])?;
+    if retained != null {
+        return Ok(new PushEnqueueResult {
+            status: PushDeliveryStatus.Duplicate, queued: false, pendingCount: _outboxCount(&state.db)?
+        });
+    }
+    const count = _outboxCount(&state.db)?;
+    if count>=state.options.queueCapacity {
+        return Err("push queue is full");
+    }
+    _exec(&state.db, "INSERT INTO push_outbox(message_id,installation_id,provider,payload,collapse_id,expires_at_ms,attempt,next_attempt_ms,status,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)", [
+        _textParam(0,&message.messageId), _textParam(1,&message.installationId), _i64Param(2, i64(_providerValue(message.provider))),
+        _textParam(3,&message.payload), match message.collapseId {
+            value: string => _textParam(4,&value), null => _param(4, SqlValue.Null)
+        }, match message.expiresAtMillis {
+            value: i64 => _i64Param(5, value), null => _param(5, SqlValue.Null)
+        }, _i64Param(6, i64(0)), _i64Param(7, nowMillis), _i64Param(8, i64(_deliveryStatusValue(PushDeliveryStatus.Queued))), _i64Param(9, nowMillis)
+    ])?;
+    _exec(&state.db, "INSERT INTO push_dedup(message_id,installation_id,created_at_ms) VALUES(?,?,?)", [
+        _textParam(0,&message.messageId), _textParam(1,&message.installationId), _i64Param(2, nowMillis)
+    ])?;
+    _exec(&state.db, "DELETE FROM push_dedup WHERE rowid NOT IN (SELECT rowid FROM push_dedup ORDER BY rowid DESC LIMIT ?)", [
+        _i64Param(0, i64(state.options.dedupCapacity))
+    ])?;
+    return Ok(new PushEnqueueResult {
+        status: PushDeliveryStatus.Queued, queued: true, pendingCount: count + 1
+    });
+}
+export fn SqlitePushOutbox.enqueue(self:&Self, message:&PushMessage, nowMillis:i64): Result<PushEnqueueResult, string>{
+    if !_messageValid(message, nowMillis) {
+        return Err("push message is invalid for the durable outbox");
+    }
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite push store is closed");
+        }
+        _beginState(state)?;
+        const result = _enqueueInner(state, message, nowMillis);
+        match result {
+            Ok(value) => {
+                _closeWrite(state, true)?;
+                return Ok(value);
+            }, Err(message) => {
+                const ignored = _closeWrite(state, false);
+                return Err(message);
+            }
+        }
+    });
+}
+fn _outboxRows(db:&SqliteConnection, sql:&string, parameters:&SqlParameter[]): Result<PushQueueEntry[], string>{
+    const rows = _query(db, sql, parameters)?;
+    let entries: PushQueueEntry[] = [];
+    let index = 0;
+    while index<rows.length {
+        entries.push(_outboxEntry(&rows[index])?);
+        index += 1;
+    }
+    return Ok(entries);
+}
+export fn SqlitePushOutbox.pending(self:&Self): PushQueueEntry[] => read(self._state, state => {
+    if state.closed {
+        return [];
+    }
+    return match _outboxRows(&state.db, "SELECT message_id,installation_id,provider,payload,collapse_id,expires_at_ms,attempt,next_attempt_ms,status,created_at_ms FROM push_outbox ORDER BY next_attempt_ms ASC,created_at_ms ASC", []) {
+        Ok(value) => value, Err(_) => []
+    };
+});
+export fn SqlitePushOutbox.pendingCount(self:&Self): int => read(self._state, state => {
+    if state.closed {
+        return 0;
+    }
+    return match _outboxCount(&state.db) {
+        Ok(value) => value, Err(_) => 0
+    };
+});
+export fn SqlitePushOutbox.due(self:&Self, nowMillis:i64): PushQueueEntry[] => read(self._state, state => {
+    if state.closed {
+        return [];
+    }
+    return match _outboxRows(&state.db, "SELECT message_id,installation_id,provider,payload,collapse_id,expires_at_ms,attempt,next_attempt_ms,status,created_at_ms FROM push_outbox WHERE status IN (?,?) AND next_attempt_ms<=? ORDER BY next_attempt_ms ASC,created_at_ms ASC", [
+        _i64Param(0, i64(_deliveryStatusValue(PushDeliveryStatus.Queued))), _i64Param(1, i64(_deliveryStatusValue(PushDeliveryStatus.Retry))), _i64Param(2, nowMillis)
+    ]) {
+        Ok(value) => value, Err(_) => []
+    };
+});
+fn _deliveredInner(state:&mut _SqlitePushState, messageId:&string, installationId:&string): Result<bool, string>{
+    _exec(&state.db, "DELETE FROM push_outbox WHERE message_id=? AND installation_id=?", [_textParam(0, messageId), _textParam(1, installationId)])?;
+    const changed = _changes(&state.db)?;
+    return Ok(changed>i64(0));
+}
+export fn SqlitePushOutbox.delivered(self:&Self, messageId:&string, installationId:&string): Result<bool, string>{
+    if !_identifier(messageId, 128) || !_identifier(installationId, 128) {
+        return Err("push message identity is invalid");
+    }
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite push store is closed");
+        }
+        _beginState(state)?;
+        const result = _deliveredInner(state, messageId, installationId);
+        match result {
+            Ok(value) => {
+                _closeWrite(state, true)?;
+                return Ok(value);
+            }, Err(message) => {
+                const ignored = _closeWrite(state, false);
+                return Err(message);
+            }
+        }
+    });
+}
+fn _deadLetterInner(state:&mut _SqlitePushState, message:&_OutboxIdentity, status:PushDeliveryStatus, attempt:int, nowMillis:i64): Result<null, string>{
+    _exec(&state.db, "INSERT INTO push_dead_letters(message_id,installation_id,provider,status,attempt,at_ms) VALUES(?,?,?,?,?,?)", [
+        _textParam(0,&message.messageId), _textParam(1,&message.installationId), _i64Param(2, i64(_providerValue(message.provider))),
+        _i64Param(3, i64(_deliveryStatusValue(status))), _i64Param(4, i64(attempt)), _i64Param(5, nowMillis)
+    ])?;
+    _exec(&state.db, "DELETE FROM push_dead_letters WHERE seq NOT IN (SELECT seq FROM push_dead_letters ORDER BY seq DESC LIMIT ?)", [
+        _i64Param(0, i64(state.options.deadLetterCapacity))
+    ])?;
+    return Ok(null);
+}
+struct _OutboxIdentity {
+    messageId: string;
+    installationId: string;
+    provider: PushProviderKind;
+}
+fn _failedInner(state:&mut _SqlitePushState, messageId:&string, installationId:&string, status:PushDeliveryStatus, policy:&PushRetryPolicy, nowMillis:i64): Result<PushRetryDecision, string>{
+    const row = _queryOne(&state.db, "SELECT provider,attempt FROM push_outbox WHERE message_id=? AND installation_id=?", [_textParam(0, messageId), _textParam(1, installationId)])?;
+    const current = match &row {
+        value: SqliteRow => clone(value), null => {
+            return Err("push message is not pending");
+        }
+    };
+    const provider = _providerFromValue(int(_intValue(&current.values[0])?))?;
+    const attempt = _intValue(&current.values[1])?;
+    if attempt<0 || attempt>2147483646 {
+        return Err("push outbox attempt is outside the supported range");
+    }
+    const nextAttempt = int(attempt) + 1;
+    if status != PushDeliveryStatus.Retry || nextAttempt>=policy.maxAttempts {
+        let terminal = status;
+        if status == PushDeliveryStatus.Retry {
+            terminal = PushDeliveryStatus.Rejected;
+        }
+        _exec(&state.db, "DELETE FROM push_outbox WHERE message_id=? AND installation_id=?", [_textParam(0, messageId), _textParam(1, installationId)])?;
+        const identity = new _OutboxIdentity {
+            messageId: clone(messageId), installationId: clone(installationId), provider: provider
+        };
+        _deadLetterInner(state,&identity, terminal, nextAttempt, nowMillis)?;
+        return Ok(new PushRetryDecision {
+            status: terminal, attempt: nextAttempt, delayMillis: u64(0)
+        });
+    }
+    const delay = pushRetryDelay(policy, nextAttempt)?;
+    if nowMillis>i64(9223372036854775807) - i64(delay) {
+        return Err("push retry deadline overflows");
+    }
+    _exec(&state.db, "UPDATE push_outbox SET attempt=?,status=?,next_attempt_ms=? WHERE message_id=? AND installation_id=?", [
+        _i64Param(0, i64(nextAttempt)), _i64Param(1, i64(_deliveryStatusValue(PushDeliveryStatus.Retry))),
+        _i64Param(2, nowMillis + i64(delay)), _textParam(3, messageId), _textParam(4, installationId)
+    ])?;
+    return Ok(new PushRetryDecision {
+        status: PushDeliveryStatus.Retry, attempt: nextAttempt, delayMillis: delay
+    });
+}
+export fn SqlitePushOutbox.failed(self:&Self, messageId:&string, installationId:&string, status:PushDeliveryStatus, policy:&PushRetryPolicy, nowMillis:i64): Result<PushRetryDecision, string>{
+    if !_identifier(messageId, 128) || !_identifier(installationId, 128) {
+        return Err("push message identity is invalid");
+    }
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite push store is closed");
+        }
+        _beginState(state)?;
+        const result = _failedInner(state, messageId, installationId, status, policy, nowMillis);
+        match result {
+            Ok(value) => {
+                _closeWrite(state, true)?;
+                return Ok(value);
+            }, Err(message) => {
+                const ignored = _closeWrite(state, false);
+                return Err(message);
+            }
+        }
+    });
+}
+export fn SqlitePushOutbox.discard(self:&Self, installationId:&string): Result<int, string>{
+    if !_identifier(installationId, 128) {
+        return Err("push installation ID is invalid");
+    }
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite push store is closed");
+        }
+        _beginState(state)?;
+        const result: Result<int, string>=match _exec(&state.db, "DELETE FROM push_outbox WHERE installation_id=?", [_textParam(0, installationId)]) {
+            Ok(_) => {
+                match _changes(&state.db) {
+                    Ok(changed) => {
+                        if changed<0 || changed>i64(2147483647) {
+                            return Err("SQLite push discard count is outside the supported range");
+                        }
+                        return Ok(int(changed));
+                    }, Err(message) => { return Err(message); }
+                }
+            }, Err(message) => Err(message)
+        };
+        match result {
+            Ok(value) => {
+                _closeWrite(state, true)?;
+                return Ok(value);
+            }, Err(message) => {
+                const ignored = _closeWrite(state, false);
+                return Err(message);
+            }
+        }
+    });
+}
+fn _recordOutcomeInner(state:&mut _SqlitePushState, outcome:&PushDeliveryOutcome): Result<null, string>{
+    _exec(&state.db, "INSERT INTO push_outcomes(message_id,installation_id,provider,status,error_class,http_status,attempt,at_ms) VALUES(?,?,?,?,?,?,?,?)", [
+        _textParam(0,&outcome.messageId), _textParam(1,&outcome.installationId), _i64Param(2, i64(_providerValue(outcome.provider))),
+        _i64Param(3, i64(_deliveryStatusValue(outcome.status))), _i64Param(4, i64(_errorClassValue(outcome.errorClass))),
+        _i64Param(5, i64(outcome.httpStatus)), _i64Param(6, i64(outcome.attempt)), _i64Param(7, outcome.atMillis)
+    ])?;
+    _exec(&state.db, "DELETE FROM push_outcomes WHERE seq NOT IN (SELECT seq FROM push_outcomes ORDER BY seq DESC LIMIT ?)", [
+        _i64Param(0, i64(state.options.outcomeCapacity))
+    ])?;
+    return Ok(null);
+}
+export fn SqlitePushOutcomeLog.record(self:&Self, outcome:&PushDeliveryOutcome): void {
+    write(self._state, state => {
+        if state.closed {
+            return;
+        }
+        let begun = true;
+        match _beginState(state) {
+            Ok(_) => {}, Err(_) => {
+                begun = false;
+            }
+        };
+        if !begun {
+            return;
+        }
+        const result = _recordOutcomeInner(state, outcome);
+        let committed = false;
+        match result {
+            Ok(_) => {
+                match _commitState(state) {
+                    Ok(_) => {
+                        committed = true;
+                    }, Err(_) => {}
+                }
+            }, Err(_) => {}
+        };
+        if !committed {
+            _rollbackState(state);
+        }
+    });
+}
+fn _outcomeFromRow(row:&SqliteRow): Result<PushDeliveryOutcome, string>{
+    if row.values.length != 8 {
+        return Err("SQLite push outcome row has an unexpected column count");
+    }
+    return Ok(new PushDeliveryOutcome {
+        messageId: _textValue(&row.values[0])?, installationId: _textValue(&row.values[1])?,
+        provider: _providerFromValue(int(_intValue(&row.values[2])?))?,
+        status: _deliveryStatusFromValue(int(_intValue(&row.values[3])?))?,
+        errorClass: _errorClassFromValue(int(_intValue(&row.values[4])?))?,
+        httpStatus: int(_intValue(&row.values[5])?), attempt: int(_intValue(&row.values[6])?), atMillis: _intValue(&row.values[7])?
+    });
+}
+export fn SqlitePushOutcomeLog.recent(self:&Self, limit:int): PushDeliveryOutcome[] => read(self._state, state => {
+    if state.closed || limit<1 {
+        return [];
+    }
+    let bounded = limit;
+    if bounded>state.options.outcomeCapacity {
+        bounded = state.options.outcomeCapacity;
+    }
+    const rows = match _query(&state.db, "SELECT message_id,installation_id,provider,status,error_class,http_status,attempt,at_ms FROM push_outcomes ORDER BY seq DESC LIMIT ?", [_i64Param(0, i64(bounded))]) {
+        Ok(value) => value, Err(_) => {
+            return [];
+        }
+    };
+    let output: PushDeliveryOutcome[] = [];
+    let index = rows.length;
+    while index>0 {
+        index -= 1;
+        match _outcomeFromRow(&rows[index]) {
+            Ok(value) => {
+                output.push(value);
+            }, Err(_) => {}
+        }
+    }
+    return output;
+});
+export fn SqlitePushOutcomeLog.count(self:&Self): int => read(self._state, state => {
+    if state.closed {
+        return 0;
+    }
+    const row = match _queryOne(&state.db, "SELECT count(*) FROM push_outcomes", []) {
+        Ok(value) => value, Err(_) => {
+            return 0;
+        }
+    };
+    const result: int=match &row {
+        value: SqliteRow => {
+            return match _uintValue(&value.values[0]) {
+                Ok(number) => int(number), Err(_) => 0
+            };
+        }, null => 0
+    };
+    return result;
+});
+export fn SqlitePushStore.tokens(self:&Self): dyn PushTokenRegistry => new SqlitePushTokenRegistry {
+    _state: clone(self._state)
+};
+export fn SqlitePushStore.outbox(self:&Self): dyn PushDeliveryOutbox => new SqlitePushOutbox {
+    _state: clone(self._state)
+};
+export fn SqlitePushStore.outcomes(self:&Self): dyn PushOutcomeLog => new SqlitePushOutcomeLog {
+    _state: clone(self._state)
+};
+export fn SqlitePushStore.schemaVersion(self:&Self): Result<int, string> => read(self._state, state => {
+    if state.closed {
+        return Err("SQLite push store is closed");
+    }
+    const row = _queryOne(&state.db, "SELECT version FROM push_schema LIMIT 1", [])?;
+    const result: Result<int, string>=match &row {
+        value: SqliteRow => {
+            const version = _uintValue(&value.values[0])?;
+            if version>u64(2147483647) {
+                return Err("SQLite push schema version is outside the supported range");
+            }
+            return Ok(int(version));
+        }, null => Err("SQLite push schema version is missing")
+    };
+    return result;
+});
+export fn SqlitePushStore.deadLetterCount(self:&Self): int => read(self._state, state => {
+    if state.closed {
+        return 0;
+    }
+    const row = match _queryOne(&state.db, "SELECT count(*) FROM push_dead_letters", []) {
+        Ok(value) => value, Err(_) => {
+            return 0;
+        }
+    };
+    const result: int=match &row {
+        value: SqliteRow => {
+            return match _uintValue(&value.values[0]) {
+                Ok(number) => int(number), Err(_) => 0
+            };
+        }, null => 0
+    };
+    return result;
+});
+fn _deadLetterFromRow(row:&SqliteRow): Result<PushDeadLetter, string>{
+    if row.values.length != 6 {
+        return Err("SQLite push dead-letter row has an unexpected column count");
+    }
+    const provider = _providerFromValue(int(_intValue(&row.values[2])?))?;
+    const status = _deliveryStatusFromValue(int(_intValue(&row.values[3])?))?;
+    const attempt = _intValue(&row.values[4])?;
+    if attempt<0 || attempt>2147483647 {
+        return Err("SQLite push dead-letter attempt is outside the supported range");
+    }
+    return Ok(new PushDeadLetter {
+        messageId: _textValue(&row.values[0])?, installationId: _textValue(&row.values[1])?,
+        provider: provider, status: status, attempt: int(attempt), atMillis: _intValue(&row.values[5])?
+    });
+}
+export fn SqlitePushStore.deadLetters(self:&Self, limit:int): PushDeadLetter[] => read(self._state, state => {
+    if state.closed || limit<1 {
+        return [];
+    }
+    let bounded = limit;
+    if bounded>MAX_PUSH_DEAD_LETTERS {
+        bounded = MAX_PUSH_DEAD_LETTERS;
+    }
+    const rows = match _query(&state.db, "SELECT message_id,installation_id,provider,status,attempt,at_ms FROM push_dead_letters ORDER BY seq DESC LIMIT ?", [_i64Param(0, i64(bounded))]) {
+        Ok(value) => value, Err(_) => {
+            return [];
+        }
+    };
+    let output: PushDeadLetter[] = [];
+    let index = rows.length;
+    while index>0 {
+        index -= 1;
+        match _deadLetterFromRow(&rows[index]) {
+            Ok(value) => {
+                output.push(value);
+            }, Err(_) => {}
+        }
+    }
+    return output;
+});
+export fn SqlitePushStore.pendingCount(self:&Self): int => self.outbox().pendingCount();
+export fn SqlitePushStore.close(self:&Self): Result<null, string> {
+    return write(self._state, state => {
+        if state.closed {
+            return Ok(null);
+        }
+        state.closed = true;
+        return match close(&state.db) {
+            Ok(_) => Ok(null), Err(error) => Err(error.message)
+        };
+    });
+}
+export fn openSqlitePushBackend(providers:&PushBackendProviders, transport:&PushBackendTransport, options:&PushBackendOptions, path:&string): Result<SqlitePushBackend, string>{
+    const storeOptions = new SqlitePushStoreOptions {
+        capacity: options.tokenCapacity, maxRevisions: options.revisionHistory, queueCapacity: options.queueCapacity,
+        dedupCapacity: options.dedupCapacity,
+        outcomeCapacity: options.outcomeCapacity, deadLetterCapacity: options.deadLetterCapacity, busyTimeoutMillis: 5000
+    };
+    const store = openSqlitePushStore(path,&storeOptions)?;
+    const service = pushBackendServiceWithStores(providers, transport, options, store.tokens(), store.outbox(), store.outcomes())?;
+    return Ok(new SqlitePushBackend {
+        service: service, store: store
+    });
+}
+export fn pushBackendServiceWithSqlite(providers:&PushBackendProviders, transport:&PushBackendTransport, options:&PushBackendOptions, path:&string): Result<PushBackendService, string> {
+    return match openSqlitePushBackend(providers, transport, options, path) {
+        Ok(value) => {
+            const service = clone(value.service);
+            Ok(service)
+        }, Err(message) => Err(message)
+    };
+}
+}

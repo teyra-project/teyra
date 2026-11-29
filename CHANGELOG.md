@@ -48,6 +48,17 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   operators as `??`; the historical double-`?` form is now written `? ?` so
   it is not parsed as nullish coalescing. A create-generator regression test
   parses every generated Android `.te` source.
+### Durable chat and push
+
+- `std/chat` adds a SQLite durable log with per-channel sequence, bounded
+  retention, replay, named consumer cursors, pending recovery, duplicate
+  suppression and exact dropped-range reporting. `ChatHub.pump` acknowledges
+  applied frames; the Redis Pub/Sub adapter remains the low-latency path.
+- `std/notifications/push/backend/sqlite` adds durable token revision history,
+  an idempotent outbox with restart-safe retries, bounded redacted outcomes and
+  dead letters, and explicit schema migrations. The existing routes and the
+  in-memory test/profile stores keep their API. See
+  `docs/durable-chat-push.md`.
 
 ## 0.106.0 — 2026-11-26
 

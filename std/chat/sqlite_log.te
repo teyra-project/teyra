@@ -1,0 +1,673 @@
+@cfg(os == "macos" || os == "ios" || os == "linux") {
+// SQLite durable chat log with named consumer cursors.
+//
+// Append is a single `BEGIN IMMEDIATE` transaction: it advances the channel
+// sequence, stores the frame and trims messages older than the retention
+// bound. Two processes may share the same database; SQLite serializes writers
+// and the busy timeout turns a short lock into a bounded wait instead of a
+// silent loss.
+//
+// A consumer row stores both the acknowledged and delivered sequence. Receiving
+// returns unacknowledged frames first, then new frames, so a process restart
+// recovers its pending range. Acknowledging is monotonic. If retention removes
+// frames the consumer has not acknowledged, `receive` reports the exact dropped
+// range and advances the cursor to the oldest retained frame; no gap is hidden.
+import {
+    clone, read, share, write
+}
+from "std/memory";
+import {
+    SqlValue, SqlParameter
+}
+from "std/db/core";
+import {
+    SqliteConnection, SqliteRow, SqliteStep, open, close, prepare, bind, step, finalize, begin, commit, rollback, setSqliteBusyTimeout
+}
+from "std/db/sqlite";
+import {
+    fromUtf8, utf8
+}
+from "std/text";
+import {
+    unixMillis
+}
+from "std/time";
+import {
+    ChatBrokerFrame
+}
+from "std/chat/broker";
+import {
+    ChatDurableConsumer, ChatDurableLog, ChatLogBatch, ChatLogPosition, ChatLogRetention,
+    emptyChatLogBatch, validateChatLogPublish, validateChatLogRead, validateChatLogRetention
+}
+from "std/chat/durable";
+import {
+    CHAT_SQLITE_SCHEMA_VERSION, chatSqliteMigrations
+}
+from "std/chat/sqlite_schema";
+
+export const CHAT_SQLITE_MAX_PATH_BYTES: int = 1024;
+export struct SqliteChatLogOptions {
+    path: string = "teyra-chat.sqlite";
+    channel: string = "default";
+    consumer: string = "default";
+    retention: int = 4096;
+    busyTimeoutMillis: int = 5000;
+}
+struct _SqliteChatState {
+    db: SqliteConnection;
+    channel: string;
+    consumer: string;
+    retention: int;
+    closed: bool;
+}
+export struct SqliteChatLog {
+    private _state: Shared<_SqliteChatState>;
+}
+fn _identifier(value:&string, maximum: int): bool {
+    if value.length<1 || value.length>maximum {
+        return false;
+    }
+    let index = 0;
+    while index<value.length {
+        const unit = match value.codeUnitAt(index) {
+            Ok(value) => int(value), Err(_) => -1
+        };
+        const allowed = unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 || unit == 45 || unit == 46 || unit == 95 || unit == 58;
+        if !allowed {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+fn _param(position: int, value: SqlValue): SqlParameter => new SqlParameter {
+    position: position, name: null, value: value
+};
+fn _textParam(position: int, text:&string): SqlParameter => _param(position, SqlValue.Text(clone(text)));
+fn _i64Param(position: int, value: i64): SqlParameter => _param(position, SqlValue.I64(value));
+fn _u64Param(position: int, value: u64): SqlParameter {
+    if value>u64(9223372036854775807) {
+        return _param(position, SqlValue.Null);
+    }
+    return _param(position, SqlValue.I64(i64(value)));
+}
+fn _exec(db:&SqliteConnection, sql:&string, parameters:&SqlParameter[]): Result<null, string>{
+    const statement = match prepare(db, sql) {
+        Ok(value) => value, Err(error) => {
+            return Err(error.message);
+        }
+    };
+    match bind(&statement, parameters) {
+        Ok(_) => {}, Err(error) => {
+            const ignored = finalize(&statement);
+            return Err(error.message);
+        }
+    };
+    match step(&statement) {
+        Ok(result) => {
+            const ignored = finalize(&statement);
+            match result {
+                SqliteStep.Done => {
+                    return Ok(null);
+                }, SqliteStep.Row(_) => {
+                    return Err("SQLite chat write returned an unexpected row");
+                }
+            }
+        }, Err(error) => {
+            const ignored = finalize(&statement);
+            return Err(error.message);
+        }
+    }
+}
+fn _query(db:&SqliteConnection, sql:&string, parameters:&SqlParameter[]): Result<SqliteRow[], string>{
+    const statement = match prepare(db, sql) {
+        Ok(value) => value, Err(error) => {
+            return Err(error.message);
+        }
+    };
+    match bind(&statement, parameters) {
+        Ok(_) => {}, Err(error) => {
+            const ignored = finalize(&statement);
+            return Err(error.message);
+        }
+    };
+    let rows: SqliteRow[] = [];
+    while true {
+        match step(&statement) {
+            Ok(result) => {
+                match result {
+                    SqliteStep.Row(row) => {
+                        rows.push(row);
+                    }, SqliteStep.Done => {
+                        return Ok(rows);
+                    }
+                }
+            }, Err(error) => {
+                const ignored = finalize(&statement);
+                return Err(error.message);
+            }
+        }
+    }
+    return Err("unreachable SQLite chat query state");
+}
+fn _queryOne(db:&SqliteConnection, sql:&string, parameters:&SqlParameter[]): Result<SqliteRow | null, string>{
+    const rows = _query(db, sql, parameters)?;
+    if rows.length == 0 {
+        return Ok(null);
+    }
+    return Ok(clone(rows[0]));
+}
+fn _intValue(value:&SqlValue): Result<i64, string>{
+    match &value {
+        SqlValue.I64(number) => {
+            return Ok(number);
+        }, SqlValue.U64(number) => {
+            if number>u64(9223372036854775807) {
+                return Err("SQLite chat integer is outside the signed range");
+            }
+            return Ok(i64(number));
+        }, SqlValue.Bool(flag) => {
+            return Ok(match &flag {
+                true => i64(1), false => i64(0)
+            });
+        }, _ => {
+            return Err("SQLite chat value is not an integer");
+        }
+    }
+}
+fn _uintValue(value:&SqlValue): Result<u64, string>{
+    const number = _intValue(value)?;
+    if number<0 {
+        return Err("SQLite chat integer is negative");
+    }
+    return Ok(u64(number));
+}
+fn _textValue(value:&SqlValue): Result<string, string>{
+    match &value {
+        SqlValue.Text(text) => {
+            return Ok(clone(text));
+        }, SqlValue.Bytes(bytes) => {
+            return match fromUtf8(bytes) {
+                Ok(text) => Ok(text), Err(_) => Err("SQLite chat text is not valid UTF-8")
+            };
+        }, _ => {
+            return Err("SQLite chat value is not text");
+        }
+    }
+}
+fn _beginState(state:&mut _SqliteChatState): Result<null, string>{
+    let connection = clone(state.db);
+    let connectionRef = &mut connection;
+    return match begin(connectionRef) {
+        Ok(_) => Ok(null), Err(error) => Err("SQLite chat transaction failed: " + error.message)
+    };
+}
+fn _commitState(state:&mut _SqliteChatState): Result<null, string>{
+    let connection = clone(state.db);
+    let connectionRef = &mut connection;
+    return match commit(connectionRef) {
+        Ok(_) => Ok(null), Err(error) => Err("SQLite chat commit failed: " + error.message)
+    };
+}
+fn _rollbackState(state:&mut _SqliteChatState) {
+    let connection = clone(state.db);
+    let connectionRef = &mut connection;
+    match rollback(connectionRef) {
+        Ok(_) => {}, Err(_) => {}
+    };
+}
+fn _applyMigrations(db:&SqliteConnection): Result<null, string>{
+    _exec(db, "CREATE TABLE IF NOT EXISTS chat_schema (version INTEGER NOT NULL)", [])?;
+    const rows = _query(db, "SELECT version FROM chat_schema LIMIT 1", [])?;
+    let current = 0;
+    if rows.length>0 {
+        current = int(_uintValue(&rows[0].values[0])?);
+    }
+    if current>CHAT_SQLITE_SCHEMA_VERSION {
+        return Err("SQLite chat schema is newer than this build");
+    }
+    const migrations = chatSqliteMigrations();
+    let index = 0;
+    while index<migrations.length {
+        const migration = clone(migrations[index]);
+        if migration.version>current {
+            let statementIndex = 0;
+            while statementIndex<migration.statements.length {
+                _exec(db,&migration.statements[statementIndex], [])?;
+                statementIndex += 1;
+            }
+            if rows.length == 0 {
+                _exec(db, "INSERT INTO chat_schema(version) VALUES(?)", [_i64Param(0, i64(migration.version))])?;
+            } else {
+                _exec(db, "UPDATE chat_schema SET version=?", [_i64Param(0, i64(migration.version))])?;
+            }
+            current = migration.version;
+        }
+        index += 1;
+    }
+    return Ok(null);
+}
+export fn openSqliteChatLog(options:&SqliteChatLogOptions): Result<SqliteChatLog, string>{
+    if options.path.length<1 || options.path.length>CHAT_SQLITE_MAX_PATH_BYTES {
+        return Err("SQLite chat path must be nonempty bounded text");
+    }
+    if !_identifier(&options.channel, 128) {
+        return Err("SQLite chat channel must be a bounded simple identifier");
+    }
+    if !_identifier(&options.consumer, 128) {
+        return Err("SQLite chat consumer must be a bounded simple identifier");
+    }
+    validateChatLogRetention(options.retention)?;
+    if options.busyTimeoutMillis<0 || options.busyTimeoutMillis>60000 {
+        return Err("SQLite chat busy timeout must be in 0..60000 milliseconds");
+    }
+    const db = match open(&options.path) {
+        Ok(value) => value, Err(error) => {
+            return Err(error.message);
+        }
+    };
+    match setSqliteBusyTimeout(&db, options.busyTimeoutMillis) {
+        Ok(_) => {}, Err(error) => {
+            const ignored = close(&db);
+            return Err(error.message);
+        }
+    };
+    const ignored = _query(&db, "PRAGMA journal_mode=WAL", []);
+    match _applyMigrations(&db) {
+        Ok(_) => {}, Err(message) => {
+            const ignoredClose = close(&db);
+            return Err(message);
+        }
+    };
+    return Ok(new SqliteChatLog {
+        _state: share(new _SqliteChatState {
+            db: db, channel: clone(&options.channel), consumer: clone(&options.consumer),
+            retention: options.retention, closed: false
+        })
+    });
+}
+fn _oldest(db:&SqliteConnection, channel:&string): Result<u64, string>{
+    const row = _queryOne(db, "SELECT min(seq) FROM chat_messages WHERE channel=?", [_textParam(0, channel)])?;
+    const result: Result<u64, string>=match &row {
+        value: SqliteRow => {
+            if value.values.length == 0 {
+                return Ok(u64(0));
+            }
+            const outcome: Result<u64, string>=match &value.values[0] {
+                SqlValue.Null => Ok(u64(0)), _ => _uintValue(&value.values[0])
+            };
+            return outcome;
+        }, null => Ok(u64(0))
+    };
+    return result;
+}
+fn _latest(db:&SqliteConnection, channel:&string): Result<u64, string>{
+    const row = _queryOne(db, "SELECT max(seq) FROM chat_messages WHERE channel=?", [_textParam(0, channel)])?;
+    const result: Result<u64, string>=match &row {
+        value: SqliteRow => {
+            if value.values.length == 0 {
+                return Ok(u64(0));
+            }
+            const outcome: Result<u64, string>=match &value.values[0] {
+                SqlValue.Null => Ok(u64(0)), _ => _uintValue(&value.values[0])
+            };
+            return outcome;
+        }, null => Ok(u64(0))
+    };
+    return result;
+}
+fn _frames(rows:&SqliteRow[]): Result<ChatBrokerFrame[], string>{
+    let frames: ChatBrokerFrame[] = [];
+    let index = 0;
+    while index<rows.length {
+        if rows[index].values.length != 3 {
+            return Err("SQLite chat row has an unexpected column count");
+        }
+        const seq = _uintValue(&rows[index].values[0])?;
+        const author = _textValue(&rows[index].values[1])?;
+        const body = _textValue(&rows[index].values[2])?;
+        frames.push(new ChatBrokerFrame {
+            seq: seq, author: author, body: body
+        });
+        index += 1;
+    }
+    return Ok(frames);
+}
+fn _appendInner(state:&mut _SqliteChatState, author:&string, body:&string): Result<u64, string>{
+    const row = _queryOne(&state.db, "SELECT next_seq FROM chat_sequences WHERE channel=?", [_textParam(0,&state.channel)])?;
+    let seq = u64(1);
+    match &row {
+        value: SqliteRow => {
+            if value.values.length != 1 {
+                return Err("SQLite chat sequence row has an unexpected shape");
+            }
+            const current = _uintValue(&value.values[0])?;
+            if current == u64(9223372036854775807) {
+                return Err("SQLite chat sequence is exhausted");
+            }
+            seq = current + u64(1);
+            _exec(&state.db, "UPDATE chat_sequences SET next_seq=? WHERE channel=?", [_u64Param(0, seq), _textParam(1,&state.channel)])?;
+        }, null => {
+            _exec(&state.db, "INSERT INTO chat_sequences(channel,next_seq) VALUES(?,?)", [_textParam(0,&state.channel), _u64Param(1, seq)])?;
+        }
+    }
+    _exec(&state.db, "INSERT INTO chat_messages(channel,seq,author,body,created_at_ms) VALUES(?,?,?,?,?)", [
+        _textParam(0,&state.channel), _u64Param(1, seq), _textParam(2, author), _textParam(3, body), _i64Param(4, unixMillis())
+    ])?;
+    if seq>u64(state.retention) {
+        const cutoff = seq - u64(state.retention);
+        _exec(&state.db, "DELETE FROM chat_messages WHERE channel=? AND seq<=?", [_textParam(0,&state.channel), _u64Param(1, cutoff)])?;
+    }
+    return Ok(seq);
+}
+fn _closeWrite(state:&mut _SqliteChatState, commitWrite: bool): Result<null, string>{
+    if commitWrite {
+        return _commitState(state);
+    }
+    _rollbackState(state);
+    return Ok(null);
+}
+
+export fn SqliteChatLog.append(self:&mut Self, author:&string, body:&string): Result<u64, string>{
+    validateChatLogPublish(author, body)?;
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite chat log is closed");
+        }
+        _beginState(state)?;
+        const result = _appendInner(state, author, body);
+        match result {
+            Ok(value) => {
+                _closeWrite(state, true)?;
+                return Ok(value);
+            }, Err(message) => {
+                const ignored = _closeWrite(state, false);
+                return Err(message);
+            }
+        }
+    });
+}
+export fn SqliteChatLog.readAfter(self:&mut Self, after:u64, limit: int): Result<ChatLogBatch, string>{
+    validateChatLogRead(limit)?;
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite chat log is closed");
+        }
+        const rows = _query(&state.db, "SELECT seq,author,body FROM chat_messages WHERE channel=? AND seq>? ORDER BY seq LIMIT ?", [
+            _textParam(0,&state.channel), _u64Param(1, after), _i64Param(2, i64(limit))
+        ])?;
+        const frames = _frames(&rows)?;
+        const oldest = _oldest(&state.db,&state.channel)?;
+        const latest = _latest(&state.db,&state.channel)?;
+        let dropped = u64(0);
+        let droppedFrom = u64(0);
+        let droppedTo = u64(0);
+        if after>u64(0) && oldest>u64(0) && after + u64(1)<oldest {
+            dropped = oldest - after - u64(1);
+            droppedFrom = after + u64(1);
+            droppedTo = oldest - u64(1);
+        }
+        return Ok(new ChatLogBatch {
+            frames: frames, dropped: dropped, droppedFrom: droppedFrom, droppedTo: droppedTo, oldest: oldest, latest: latest
+        });
+    });
+}
+export fn SqliteChatLog.oldest(self:&mut Self): Result<u64, string> => write(self._state, state => {
+    if state.closed {
+        return Err("SQLite chat log is closed");
+    }
+    return _oldest(&state.db,&state.channel);
+});
+export fn SqliteChatLog.latest(self:&mut Self): Result<u64, string> => write(self._state, state => {
+    if state.closed {
+        return Err("SQLite chat log is closed");
+    }
+    return _latest(&state.db,&state.channel);
+});
+fn _trimOperation(state:&mut _SqliteChatState, oldestSequence:u64): Result<ChatLogRetention, string>{
+    let removed = 0;
+    const before = _queryOne(&state.db, "SELECT count(*) FROM chat_messages WHERE channel=? AND seq<=?", [_textParam(0,&state.channel), _u64Param(1, oldestSequence)])?;
+    match &before {
+        value: SqliteRow => {
+            removed = int(_uintValue(&value.values[0])?);
+        }, null => {}
+    }
+    _exec(&state.db, "DELETE FROM chat_messages WHERE channel=? AND seq<=?", [_textParam(0,&state.channel), _u64Param(1, oldestSequence)])?;
+    return Ok(new ChatLogRetention {
+        removed: removed, oldest: _oldest(&state.db,&state.channel)?, latest: _latest(&state.db,&state.channel)?
+    });
+}
+export fn SqliteChatLog.trimTo(self:&mut Self, oldestSequence:u64): Result<ChatLogRetention, string>{
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite chat log is closed");
+        }
+        _beginState(state)?;
+        const result = _trimOperation(state, oldestSequence);
+        match result {
+            Ok(value) => {
+                _closeWrite(state, true)?;
+                return Ok(value);
+            }, Err(message) => {
+                const ignored = _closeWrite(state, false);
+                return Err(message);
+            }
+        }
+    });
+}
+struct _Cursor { acked:u64; delivered:u64; }
+fn _readCursor(db:&SqliteConnection, channel:&string, consumer:&string): Result<_Cursor | null, string>{
+    const row = _queryOne(db, "SELECT acked_seq,delivered_seq FROM chat_consumers WHERE channel=? AND consumer=?", [_textParam(0, channel), _textParam(1, consumer)])?;
+    const result: Result<_Cursor | null, string>=match &row {
+        value: SqliteRow => {
+            if value.values.length != 2 {
+                return Err("SQLite chat consumer row has an unexpected shape");
+            }
+            return Ok(new _Cursor {
+                acked: _uintValue(&value.values[0])?, delivered: _uintValue(&value.values[1])?
+            });
+        }, null => Ok(null)
+    };
+    return result;
+}
+fn _writeCursor(db:&SqliteConnection, channel:&string, consumer:&string, cursor:&_Cursor) -> Result<null, string>{
+    const existing = _queryOne(db, "SELECT 1 FROM chat_consumers WHERE channel=? AND consumer=?", [_textParam(0, channel), _textParam(1, consumer)])?;
+    match &existing {
+        value: SqliteRow => {
+            return _exec(db, "UPDATE chat_consumers SET acked_seq=?,delivered_seq=?,updated_at_ms=? WHERE channel=? AND consumer=?", [
+                _u64Param(0, cursor.acked), _u64Param(1, cursor.delivered), _i64Param(2, unixMillis()),
+                _textParam(3, channel), _textParam(4, consumer)
+            ]);
+        }, null => {
+            return _exec(db, "INSERT INTO chat_consumers(channel,consumer,acked_seq,delivered_seq,updated_at_ms) VALUES(?,?,?,?,?)", [
+                _textParam(0, channel), _textParam(1, consumer), _u64Param(2, cursor.acked),
+                _u64Param(3, cursor.delivered), _i64Param(4, unixMillis())
+            ]);
+        }
+    }
+}
+fn _receiveOperation(state:&mut _SqliteChatState, maxFrames:int): Result<ChatLogBatch, string>{
+    const oldest = _oldest(&state.db,&state.channel)?;
+    const latest = _latest(&state.db,&state.channel)?;
+    let row = _readCursor(&state.db,&state.channel,&state.consumer)?;
+    if row == null {
+        let initial = u64(0);
+        if oldest>u64(0) {
+            initial = oldest - u64(1);
+        }
+        row = new _Cursor {
+            acked: initial, delivered: initial
+        };
+    }
+    let cursor = match row {
+        value: _Cursor => value, null => new _Cursor {
+            acked: u64(0), delivered: u64(0)
+        }
+    };
+    let dropped = u64(0);
+    let droppedFrom = u64(0);
+    let droppedTo = u64(0);
+    if oldest>u64(0) && cursor.acked + u64(1)<oldest {
+        dropped = oldest - cursor.acked - u64(1);
+        droppedFrom = cursor.acked + u64(1);
+        droppedTo = oldest - u64(1);
+        cursor.acked = oldest - u64(1);
+        if cursor.delivered<cursor.acked {
+            cursor.delivered = cursor.acked;
+        }
+    }
+    const pendingRows = _query(&state.db, "SELECT seq,author,body FROM chat_messages WHERE channel=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?", [
+        _textParam(0,&state.channel), _u64Param(1, cursor.acked), _u64Param(2, cursor.delivered), _i64Param(3, i64(maxFrames))
+    ])?;
+    let frames = _frames(&pendingRows)?;
+    if frames.length<maxFrames {
+        const remaining = maxFrames - frames.length;
+        const newRows = _query(&state.db, "SELECT seq,author,body FROM chat_messages WHERE channel=? AND seq>? ORDER BY seq LIMIT ?", [
+            _textParam(0,&state.channel), _u64Param(1, cursor.delivered), _i64Param(2, i64(remaining))
+        ])?;
+        const newFrames = _frames(&newRows)?;
+        frames.pushAll(newFrames);
+    }
+    if frames.length>0 {
+        cursor.delivered = frames[frames.length - 1].seq;
+    }
+    _writeCursor(&state.db,&state.channel,&state.consumer,&cursor)?;
+    return Ok(new ChatLogBatch {
+        frames: frames, dropped: dropped, droppedFrom: droppedFrom, droppedTo: droppedTo, oldest: oldest, latest: latest
+    });
+}
+export fn SqliteChatLog.receive(self:&mut Self, maxFrames: int): Result<ChatLogBatch, string>{
+    validateChatLogRead(maxFrames)?;
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite chat log is closed");
+        }
+        _beginState(state)?;
+        const result = _receiveOperation(state, maxFrames);
+        match result {
+            Ok(value) => {
+                _closeWrite(state, true)?;
+                return Ok(value);
+            }, Err(message) => {
+                const ignored = _closeWrite(state, false);
+                return Err(message);
+            }
+        }
+    });
+}
+fn _ackOperation(state:&mut _SqliteChatState, seq:u64): Result<null, string>{
+    const oldest = _oldest(&state.db,&state.channel)?;
+    let row = _readCursor(&state.db,&state.channel,&state.consumer)?;
+    if row == null {
+        let initial = u64(0);
+        if oldest>u64(0) {
+            initial = oldest - u64(1);
+        }
+        row = new _Cursor {
+            acked: initial, delivered: initial
+        };
+    }
+    let cursor = match row {
+        value: _Cursor => value, null => new _Cursor {
+            acked: u64(0), delivered: u64(0)
+        }
+    };
+    if seq>cursor.delivered {
+        return Err("chat ack is ahead of the delivered sequence");
+    }
+    if seq>cursor.acked {
+        cursor.acked = seq;
+        _writeCursor(&state.db,&state.channel,&state.consumer,&cursor)?;
+    }
+    return Ok(null);
+}
+export fn SqliteChatLog.ack(self:&mut Self, seq:u64): Result<null, string>{
+    if seq == u64(0) {
+        return Err("chat ack sequence must be nonzero");
+    }
+    return write(self._state, state => {
+        if state.closed {
+            return Err("SQLite chat log is closed");
+        }
+        _beginState(state)?;
+        const result = _ackOperation(state, seq);
+        match result {
+            Ok(value) => {
+                _closeWrite(state, true)?;
+                return Ok(value);
+            }, Err(message) => {
+                const ignored = _closeWrite(state, false);
+                return Err(message);
+            }
+        }
+    });
+}
+export fn SqliteChatLog.pendingCount(self:&mut Self): Result<int, string> => write(self._state, state => {
+    if state.closed {
+        return Err("SQLite chat log is closed");
+    }
+    const row = _readCursor(&state.db,&state.channel,&state.consumer)?;
+    const cursor: _Cursor=match &row {
+        value: _Cursor => clone(value), null => {
+            return Ok(0);
+        }
+    };
+    const found = _queryOne(&state.db, "SELECT count(*) FROM chat_messages WHERE channel=? AND seq>? AND seq<=?", [
+        _textParam(0,&state.channel), _u64Param(1, cursor.acked), _u64Param(2, cursor.delivered)
+    ])?;
+    const result: Result<int, string>=match &found {
+        value: SqliteRow => {
+            return Ok(int(_uintValue(&value.values[0])?));
+        }, null => Ok(0)
+    };
+    return result;
+});
+export fn SqliteChatLog.position(self:&mut Self): Result<ChatLogPosition, string> => write(self._state, state => {
+    if state.closed {
+        return Err("SQLite chat log is closed");
+    }
+    const oldest = _oldest(&state.db,&state.channel)?;
+    const latest = _latest(&state.db,&state.channel)?;
+    let cursor = new _Cursor {
+        acked: u64(0), delivered: u64(0)
+    };
+    const row = _readCursor(&state.db,&state.channel,&state.consumer)?;
+    match &row {
+        value: _Cursor => {
+            cursor = clone(value);
+        }, null => {
+            if oldest>u64(0) {
+                cursor.acked = oldest - u64(1);
+                cursor.delivered = cursor.acked;
+            }
+        }
+    }
+    let pending = 0;
+    if cursor.delivered>cursor.acked {
+        const found = _queryOne(&state.db, "SELECT count(*) FROM chat_messages WHERE channel=? AND seq>? AND seq<=?", [
+            _textParam(0,&state.channel), _u64Param(1, cursor.acked), _u64Param(2, cursor.delivered)
+        ])?;
+        match &found {
+            value: SqliteRow => {
+                pending = int(_uintValue(&value.values[0])?);
+            }, null => {}
+        }
+    }
+    return Ok(new ChatLogPosition {
+        acked: cursor.acked, delivered: cursor.delivered, oldest: oldest, latest: latest, pending: pending
+    });
+});
+export fn SqliteChatLog.replayAfter(self:&mut Self, after:u64, limit: int): Result<ChatLogBatch, string> => self.readAfter(after, limit);
+export fn SqliteChatLog.close(self:&mut Self): void {
+    write(self._state, state => {
+        if state.closed {
+            return;
+        }
+        state.closed = true;
+        const ignored = close(&state.db);
+    });
+}
+export fn SqliteChatLog.log(self:&mut Self): dyn ChatDurableLog => clone(self);
+export fn SqliteChatLog.consumer(self:&mut Self): dyn ChatDurableConsumer => clone(self);
+}

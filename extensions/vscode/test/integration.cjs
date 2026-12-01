@@ -44,6 +44,21 @@ exports.run = async function () {
   const hovers = await until(() => vscode.commands.executeCommand('vscode.executeHoverProvider', uri, hoverPosition), values => hoverText(values).includes('int'), 'inferred hover type');
   assert.ok(hoverText(hovers).includes('int'));
   report.push('compiler-inferred hover type');
+
+  await fs.writeFile(path.join(root, 'broken_navigation.te'), 'import {missing} from "./missing_navigation_value";\nexport fn unavailable():int=>missing();\n');
+  await replace(document, 'import {unavailable} from "./broken_navigation";\n' + original);
+  const availableDefinitions = await definitions();
+  const availableDefinition = availableDefinitions?.find(value => (value.uri || value.targetUri).fsPath.endsWith('value.macos.te'));
+  assert.ok(availableDefinition, 'definition survives a missing import in another module');
+  const availableRange = availableDefinition.targetSelectionRange || availableDefinition.range;
+  assert.ok(availableRange.isEqual(new vscode.Range(0, 10, 0, 15)), 'definition selects the exported function name');
+  await until(() => Promise.resolve(vscode.languages.getDiagnostics(uri)), values => values.some(value => value.message.includes('missing_navigation_value')), 'missing transitive import diagnostic');
+  const availableCall = document.positionAt(document.getText().indexOf('value();') + 2);
+  const availableHover = hoverText(await vscode.commands.executeCommand('vscode.executeHoverProvider', uri, availableCall));
+  assert.match(availableHover, /\bfn value\(\):\s*int\b/, 'hover retains the imported signature after diagnostics report the broken module');
+  report.push('navigation survives a missing transitive import');
+  await replace(document, original);
+
   await configuration.update('target', 'windows', vscode.ConfigurationTarget.Workspace);
   await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.windows.te')), 'Windows definition');
   report.push('target change invalidates platform resolution');

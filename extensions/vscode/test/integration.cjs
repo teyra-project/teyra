@@ -145,7 +145,13 @@ exports.run = async function () {
   const partialKeyword = 'fn main(){ret';
   await replace(document, partialKeyword);
   assert.ok((await complete(partialKeyword.length)).items.some(item => completionLabel(item) === 'return'));
-  report.push('unsaved typing completes syntax, standard and platform paths, and named imports');
+  await configuration.update('target', 'auto', vscode.ConfigurationTarget.Workspace);
+  const partialSdkPath = 'import {JavaVM} from "native/android/J';
+  await replace(document, partialSdkPath);
+  await until(() => complete(partialSdkPath.length, '/'), result => result?.items?.some(item => completionLabel(item) === 'native/android/JNI'), 'Android JNI path in Auto');
+  await configuration.update('target', 'windows', vscode.ConfigurationTarget.Workspace);
+  await until(() => complete(partialSdkPath.length, '/'), result => result && !result.items.some(item => completionLabel(item) === 'native/android/JNI'), 'explicit Windows target filters Android completions');
+  report.push('unsaved typing completes syntax, standard and platform paths, SDK paths, and named imports');
   await replace(document, '/* 😀 */ import {trim} from "std/text";fn main():int{const text=trim(" hi ");return 0;}');
   const stdPath = vscode.Uri.parse('teyra-stdlib:/std/text.te');
   await assertImportNavigation(document, 'std/text', stdPath);

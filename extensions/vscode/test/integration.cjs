@@ -66,11 +66,11 @@ exports.run = async function () {
   const dependency = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, 'value.windows.te')));
   const dependencyDisk = await fs.readFile(dependency.uri.fsPath, 'utf8');
   await replace(dependency, 'export fn value():int=>"wrong";');
-  await until(async () => { await definitions(); return vscode.languages.getDiagnostics(uri); }, values => values.length > 0, 'unsaved dependent error');
+  await until(() => vscode.languages.getDiagnostics(uri), values => values.length > 0, 'unsaved dependent error');
   assert.equal(await fs.readFile(dependency.uri.fsPath, 'utf8'), dependencyDisk);
   report.push('unsaved dependency diagnostics without disk writes');
   await replace(dependency, 'export fn value():int=>9;');
-  await until(async () => { await definitions(); return vscode.languages.getDiagnostics(uri); }, values => values.length === 0, 'diagnostics clear after fix');
+  await until(() => vscode.languages.getDiagnostics(uri), values => values.length === 0, 'diagnostics clear after fix');
   const unicode = 'fn main():int{const emoji="😀";return "bad";}\r\n';
   await replace(document, unicode);
   const diagnostics = await until(() => Promise.resolve(vscode.languages.getDiagnostics(uri)), values => values.some(value => !value.message.includes('value.windows')), 'Unicode error');

@@ -16,6 +16,7 @@ async function until(action, predicate, description, timeout = 90000) {
   throw new Error(`Timeout: ${description}; last=${JSON.stringify(last)}`);
 }
 function hoverText(hovers) { return (hovers || []).flatMap(hover => hover.contents.map(content => typeof content === 'string' ? content : content.value || '')).join('\n'); }
+function completionLabel(item) { return typeof item.label === 'string' ? item.label : item.label.label; }
 function importRange(document, specifier) {
   const quote = document.getText().indexOf(`"${specifier}"`);
   assert.ok(quote >= 0, `fixture contains import ${specifier}`);
@@ -118,6 +119,33 @@ exports.run = async function () {
   const completion = await until(() => vscode.commands.executeCommand('vscode.executeCompletionItemProvider', uri, document.positionAt(incomplete.indexOf('text.') + 5), '.'), value => value?.items?.some(item => (typeof item.label === 'string' ? item.label : item.label.label) === 'length'), 'incomplete member completion');
   assert.ok(completion.items.length > 0);
   report.push('completion in an unfinished statement');
+  const typingEditor = await vscode.window.showTextDocument(document);
+  const importPrefix = '/* 🌿 */ import {trim} from "std/';
+  await replace(document, importPrefix);
+  const importCursor = document.positionAt(importPrefix.length);
+  typingEditor.selection = new vscode.Selection(importCursor, importCursor);
+  await vscode.commands.executeCommand('default:type', {text: 'te'});
+  assert.equal(document.getText(), `${importPrefix}te`);
+  const complete = (offset, trigger) => vscode.commands.executeCommand('vscode.executeCompletionItemProvider', uri, document.positionAt(offset), trigger);
+  const stdCompletions = await complete(document.getText().length, '/');
+  const textModule = stdCompletions.items.find(item => completionLabel(item) === 'std/text');
+  assert.ok(textModule, 'standard module completion works before closing the quote');
+  const textModuleRange = textModule.range?.replacing || textModule.range;
+  assert.ok(textModuleRange.isEqual(new vscode.Range(document.positionAt(importPrefix.indexOf('std/')), document.positionAt(document.getText().length))));
+  const localPath = 'import {value} from "./va";';
+  await replace(document, localPath);
+  assert.ok((await complete(localPath.indexOf('./va') + 4, '/')).items.some(item => completionLabel(item) === './value'));
+  await replace(dependency, 'export fn overlayAnswer():int=>9; fn onlyLocal():int=>7; export fn value():int=>9;');
+  const localNames = 'import {value, } from "./value";';
+  await replace(document, localNames);
+  const nameCompletions = (await complete(localNames.indexOf(' }') + 1, ',')).items.map(completionLabel);
+  assert.ok(nameCompletions.includes('overlayAnswer'));
+  assert.ok(!nameCompletions.includes('value') && !nameCompletions.includes('onlyLocal'));
+  await replace(dependency, 'export fn value():int=>9;');
+  const partialKeyword = 'fn main(){ret';
+  await replace(document, partialKeyword);
+  assert.ok((await complete(partialKeyword.length)).items.some(item => completionLabel(item) === 'return'));
+  report.push('unsaved typing completes syntax, standard and platform paths, and named imports');
   await replace(document, '/* 😀 */ import {trim} from "std/text";fn main():int{const text=trim(" hi ");return 0;}');
   const stdPath = vscode.Uri.parse('teyra-stdlib:/std/text.te');
   await assertImportNavigation(document, 'std/text', stdPath);
@@ -177,18 +205,26 @@ exports.run = async function () {
   assert.ok(edits.length > 0);
   assert.equal(await fs.readFile(uri.fsPath, 'utf8'), original);
   report.push('document symbols and token-preserving formatting without saving');
-  const editorFeatures = 'struct Widget{label:string;} fn consume(widget:Widget,count:int):int=>count; fn main(){const item=new Widget{label:"x"};const result=consume(item,2);return result;}';
+  const editorFeatures = 'struct Widget{label:string;} fn consume(widget:Widget,count:int):int=>count; fn size(token:string)=>token.length; fn main():int{const written:int=0;const item=new Widget{label:"x"};const result=consume(item,2);return result+written;}';
   await replace(document, editorFeatures);
   const signaturePosition = document.positionAt(editorFeatures.indexOf('consume(item,') + 'consume(item,'.length);
   const signatures = await vscode.commands.executeCommand('vscode.executeSignatureHelpProvider', uri, signaturePosition, ',');
   assert.ok(signatures?.signatures?.some(value => value.label.includes('fn consume')));
   assert.equal(signatures.activeParameter, 1);
   report.push('checked signature help and active parameter through VS Code');
-  const hints = await vscode.commands.executeCommand('vscode.executeInlayHintProvider', uri, new vscode.Range(document.positionAt(0), document.positionAt(editorFeatures.length)));
-  const hintLabels = (hints || []).map(hint => typeof hint.label === 'string' ? hint.label : hint.label.map(part => part.value).join(''));
+  const hintRange = new vscode.Range(document.positionAt(0), document.positionAt(editorFeatures.length));
+  const hintLabel = hint => typeof hint.label === 'string' ? hint.label : hint.label.map(part => part.value).join('');
+  const hints = await until(() => vscode.commands.executeCommand('vscode.executeInlayHintProvider', uri, hintRange), values => values?.some(hint => hintLabel(hint) === ': Widget'), 'checked inlay refresh');
+  const hintLabels = hints.map(hintLabel);
   assert.ok(hintLabels.includes(': Widget'));
   assert.ok(hintLabels.includes(': int'));
-  report.push('checked inferred-type inlay hints through VS Code');
+  const sizeReturn = document.positionAt(editorFeatures.indexOf('string)=>') + 'string)'.length);
+  assert.ok(hints.some(hint => hint.position.isEqual(sizeReturn) && hintLabel(hint) === ': int'));
+  for (const annotated of ['widget:', 'count:', 'token:', 'written:', 'main():']) {
+    const end = document.positionAt(editorFeatures.indexOf(annotated) + annotated.length - 1);
+    assert.ok(!hints.some(hint => hint.position.isEqual(end)), `no duplicate inlay for ${annotated}`);
+  }
+  report.push('checked inlay types only appear at unwritten annotations');
   const itemUse = document.positionAt(editorFeatures.indexOf('consume(item,') + 'consume('.length);
   const highlights = await vscode.commands.executeCommand('vscode.executeDocumentHighlights', uri, itemUse);
   assert.ok(highlights.length >= 2);

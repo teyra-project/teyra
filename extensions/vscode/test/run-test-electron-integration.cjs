@@ -3,9 +3,20 @@ const fs = require('node:fs/promises');
 const fsNative = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const {spawn} = require('node:child_process');
 const {createHash} = require('node:crypto');
-const {runTests} = require('@vscode/test-electron');
-const {canonicalCodeExecutable} = require('./electronPreflight.cjs');
+const {once} = require('node:events');
+
+const timeoutMs = 600000;
+
+async function executable(name) {
+  const file = process.env[name] || '';
+  if (!path.isAbsolute(file)) throw new Error(`${name} must be an absolute path to an executable.`);
+  const resolved = await fs.realpath(file);
+  if (!(await fs.stat(resolved)).isFile()) throw new Error(`${name} is not a regular file: ${resolved}`);
+  await fs.access(resolved, fsNative.constants.X_OK);
+  return resolved;
+}
 
 async function fileSha256(file) {
   const hash = createHash('sha256');
@@ -13,137 +24,101 @@ async function fileSha256(file) {
   return hash.digest('hex');
 }
 
+async function launch(executablePath, args, env, stdoutPath, stderrPath) {
+  const stdout = await fs.open(stdoutPath, 'w');
+  try {
+    const stderr = await fs.open(stderrPath, 'w');
+    try {
+      const host = spawn(executablePath, args, {env, stdio: ['ignore', stdout.fd, stderr.fd]});
+      let timedOut = false;
+      let forceStop;
+      const stop = () => {
+        if (forceStop) return;
+        host.kill('SIGTERM');
+        forceStop = setTimeout(() => host.kill('SIGKILL'), 5000);
+      };
+      const timeout = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+      try {
+        const [exitCode, signal] = await once(host, 'close');
+        return {exitCode, signal, timedOut};
+      } finally {
+        clearTimeout(timeout);
+        clearTimeout(forceStop);
+        process.removeListener('SIGINT', stop);
+        process.removeListener('SIGTERM', stop);
+      }
+    } finally {
+      await stderr.close();
+    }
+  } finally {
+    await stdout.close();
+  }
+}
+
 async function main() {
   const extensionRoot = path.resolve(__dirname, '..');
-  const taskRoot = path.resolve(extensionRoot, '..', '..');
-  const logs = path.join(taskRoot, 'logs');
-  const server = process.env.TEYRA_LSP_SERVER || '';
-  const vscodeExecutable = canonicalCodeExecutable(process.env.VSCODE_TEST_EXECUTABLE || '');
-  if (!path.isAbsolute(server) || !path.isAbsolute(vscodeExecutable)) {
-    throw new Error('TEYRA_LSP_SERVER and VSCODE_TEST_EXECUTABLE must be explicit absolute paths.');
-  }
-  await fs.access(server, fsNative.constants.X_OK);
-  await fs.access(vscodeExecutable, fsNative.constants.X_OK);
-  const clientPackage = JSON.parse(await fs.readFile(path.join(extensionRoot, 'node_modules', 'vscode-languageclient', 'package.json'), 'utf8'));
-  if (clientPackage.version !== '11.0.0') throw new Error(`Expected local vscode-languageclient 11.0.0, found ${clientPackage.version}.`);
-  await fs.mkdir(logs, {recursive:true});
-  const artifacts = await fs.mkdtemp(path.join(logs, 'ontype-vscode-host-'));
-  // Keep Electron's Unix socket paths short. Preserve the workspace and all
-  // logs/report metadata outside the short-lived OS-owned profile directories.
-  const isolation = await fs.mkdtemp(path.join(os.tmpdir(), 'vsc-'));
+  const logs = path.resolve(extensionRoot, '..', '..', 'logs');
+  const server = await executable('TEYRA_LSP_SERVER');
+  const vscodeExecutable = await executable('VSCODE_TEST_EXECUTABLE');
+  const extensionTestsPath = path.join(__dirname, 'integration.cjs');
+  await fs.mkdir(logs, {recursive: true});
+  const artifacts = await fs.mkdtemp(path.join(logs, 'vscode-host-'));
+  // The default macOS TMPDIR can be longer than Electron allows for sockets.
+  const tempRoot = process.platform === 'darwin' ? '/tmp' : os.tmpdir();
+  const isolation = await fs.realpath(await fs.mkdtemp(path.join(tempRoot, 'vsc-')));
   const workspace = path.join(isolation, 'workspace');
   const profile = path.join(isolation, 'profile');
   const extensions = path.join(isolation, 'extensions');
-  if (profile.length > 48) throw new Error('The isolated VS Code profile path is too long for macOS IPC sockets.');
+  const profileUser = path.join(profile, 'User');
+  const profileSettings = path.join(profileUser, 'settings.json');
   const reportPath = path.join(artifacts, 'report.json');
   const stdoutPath = path.join(artifacts, 'stdout.log');
   const stderrPath = path.join(artifacts, 'stderr.log');
-  const metadataPath = path.join(artifacts, 'run.json');
-  await fs.mkdir(workspace, {recursive:true});
-  await fs.mkdir(profile, {recursive:true});
-  await fs.mkdir(extensions, {recursive:true});
-  const profileUser = path.join(profile, 'User');
-  const profileSettings = path.join(profileUser, 'settings.json');
-  await fs.mkdir(profileUser, {recursive:true});
-  await fs.writeFile(profileSettings, JSON.stringify({'teyra.serverPath':server}, null, 2) + '\n');
-  await fs.writeFile(path.join(workspace, 'main.te'), 'fn main():int=>0;\n');
-  const stdout = fsNative.createWriteStream(stdoutPath);
-  const stderr = fsNative.createWriteStream(stderrPath);
-  const changedEnvironment = ['PATH','VSCODE_IPC_HOOK_CLI','VSCODE_PID','ELECTRON_RUN_AS_NODE'];
-  const previousEnvironment = new Map(changedEnvironment.map(key => [key, process.env[key]]));
-  process.env.PATH = `${path.dirname(server)}${path.delimiter}${process.env.PATH || ''}`;
-  for (const key of changedEnvironment.slice(1)) delete process.env[key];
-  let exitCode = null;
-  let runError = null;
-  let shutdownRequested = false;
-  let timedOut = false;
-  let timeoutEscalation = null;
-  const requestShutdown = () => {
-    if (shutdownRequested) return;
-    shutdownRequested = true;
-    process.stderr.write('Requesting graceful shutdown of isolated VS Code test process.\n');
-    process.kill(process.pid, 'SIGINT');
-    timeoutEscalation = setTimeout(() => {
-      process.stderr.write('Escalating shutdown of the isolated VS Code test process.\n');
-      process.kill(process.pid, 'SIGINT');
-    }, 15000);
-    timeoutEscalation.unref();
+  await fs.mkdir(workspace, {recursive: true});
+  await fs.mkdir(profileUser, {recursive: true});
+  await fs.mkdir(extensions, {recursive: true});
+  await fs.writeFile(profileSettings, JSON.stringify({
+    'teyra.serverPath': server,
+    'security.workspace.trust.enabled': false,
+    'workbench.startupEditor': 'none',
+    'update.mode': 'none',
+    'telemetry.telemetryLevel': 'off'
+  }, null, 2) + '\n');
+  await fs.writeFile(path.join(workspace, 'main.te'), 'import {value} from "./value";\nfn main():int{const saved=value();return saved;}\n');
+  await fs.writeFile(path.join(workspace, 'value.macos.te'), 'export fn value():int=>7;\n');
+  await fs.writeFile(path.join(workspace, 'value.windows.te'), 'export fn value():int=>9;\n');
+
+  const env = {
+    ...process.env,
+    PATH: `${path.dirname(server)}${path.delimiter}${process.env.PATH || ''}`,
+    TEYRA_LSP_SERVER: server,
+    TEYRA_VSCODE_TEST_ROOT: workspace,
+    TEYRA_VSCODE_TEST_REPORT: reportPath
   };
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    process.stderr.write('VS Code test-electron exceeded the 10 minute limit.\n');
-    requestShutdown();
-  }, 600000);
-  const reportMonitor = setInterval(async () => {
-    try {
-      const report = JSON.parse(await fs.readFile(reportPath, 'utf8'));
-      if (report.passed === false) requestShutdown();
-    } catch { /* The host report is written only after the assertions finish. */ }
-  }, 250);
-  try {
-    exitCode = await runTests({
-      vscodeExecutablePath: vscodeExecutable,
-      extensionDevelopmentPath: extensionRoot,
-      extensionTestsPath: path.join(extensionRoot, 'test', 'integration.cjs'),
-      launchArgs: [workspace, '--disable-extensions', `--user-data-dir=${profile}`, `--extensions-dir=${extensions}`],
-      extensionTestsEnv: {
-        TEYRA_LSP_SERVER: server,
-        TEYRA_VSCODE_TEST_ROOT: workspace,
-        TEYRA_VSCODE_TEST_REPORT: reportPath
-      },
-      reuseMachineInstall: false,
-      stdout,
-      stderr
-    });
-  } catch (error) {
-    runError = String(error?.stack || error);
-  } finally {
-    clearTimeout(timeout);
-    clearInterval(reportMonitor);
-    if (timeoutEscalation) clearTimeout(timeoutEscalation);
-    for (const [key,value] of previousEnvironment) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-    await Promise.all([
-      new Promise((resolve, reject) => stdout.end(error => error ? reject(error) : resolve())),
-      new Promise((resolve, reject) => stderr.end(error => error ? reject(error) : resolve()))
-    ]);
-  }
-  let report = null;
-  let reportError = null;
-  try { report = JSON.parse(await fs.readFile(reportPath, 'utf8')); }
-  catch (error) { reportError = String(error); }
+  for (const name of ['VSCODE_IPC_HOOK_CLI', 'VSCODE_PID', 'ELECTRON_RUN_AS_NODE']) delete env[name];
+  const args = [workspace, '--disable-extensions', '--disable-updates', '--skip-welcome', '--skip-release-notes',
+    `--user-data-dir=${profile}`, `--extensions-dir=${extensions}`,
+    `--extensionDevelopmentPath=${extensionRoot}`, `--extensionTestsPath=${extensionTestsPath}`];
+  process.stdout.write(`VS Code host test artifacts: ${artifacts}\n`);
+  const {exitCode, signal, timedOut} = await launch(vscodeExecutable, args, env, stdoutPath, stderrPath);
+  const report = await fs.readFile(reportPath, 'utf8').then(JSON.parse).catch(() => null);
   const metadata = {
-    launchMechanism: '@vscode/test-electron.runTests',
     vscodeExecutable,
     vscodeExecutableSha256: await fileSha256(vscodeExecutable),
     extensionDevelopmentPath: extensionRoot,
-    extensionTestsPath: path.join(extensionRoot, 'test', 'integration.cjs'),
+    extensionTestsPath,
     server,
     serverSha256: await fileSha256(server),
-    workspace,
-    profile,
-    extensions,
-    profileSettings,
-    profileSettingsSha256: await fileSha256(profileSettings),
-    isolation,
-    reportPath,
-    stdoutPath,
-    stderrPath,
-    exitCode,
-    runError,
-    reportError,
-    timedOut,
-    timeoutMs: 600000,
-    report
+    workspace, profile, extensions, profileSettings, reportPath, stdoutPath, stderrPath,
+    exitCode, signal, timedOut, timeoutMs, report
   };
-  await fs.writeFile(metadataPath, JSON.stringify(metadata, null, 2) + '\n');
-  process.stdout.write(`VS Code test-electron artifacts retained at ${artifacts}\n`);
-  if (runError) throw new Error(`VS Code test-electron failed: ${runError}`);
-  if (timedOut) throw new Error('VS Code test-electron timed out.');
-  if (exitCode !== 0) throw new Error(`VS Code test-electron exited with ${exitCode}.`);
-  if (!report?.passed || !Array.isArray(report.tests)) throw new Error(`VS Code host test failed: ${reportError || reportPath}`);
+  await fs.writeFile(path.join(artifacts, 'run.json'), JSON.stringify(metadata, null, 2) + '\n');
+  if (timedOut) throw new Error('VS Code host test timed out.');
+  if (report?.error) throw new Error(report.error);
+  if (exitCode !== 0) throw new Error(`VS Code host exited with ${signal || exitCode}. See ${stderrPath}.`);
+  if (!report?.passed || !Array.isArray(report.tests)) throw new Error(`Missing successful VS Code host test report: ${reportPath}`);
   process.stdout.write(`Passed ${report.tests.length} VS Code host checks.\n`);
 }
 

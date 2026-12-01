@@ -1,6 +1,6 @@
 # Teyra for VS Code
 
-The local VSIX is version 0.4.0. It provides native language support for `.te`, `.windows.te`, `.linux.te`, `.macos.te`, `.ios.te`, `.android.te`, `.desktop.te`, and `.mobile.te` files, including JSX directly in ordinary `.te` files without a `jsx!` wrapper, macro file, import, or filename suffix.
+The local VSIX provides native language support for `.te`, `.windows.te`, `.linux.te`, `.macos.te`, `.ios.te`, `.android.te`, `.desktop.te`, and `.mobile.te` files, including JSX directly in ordinary `.te` files without a `jsx!` wrapper, macro file, import, or filename suffix.
 
 Features include:
 
@@ -36,3 +36,11 @@ Formatting uses the compiler's token-preserving formatter; unsupported or incomp
 Useful commands: **Teyra: Restart Language Server** and **Teyra: Show Language Server Output**. To trace communication, select **Trace** as the Teyra output log level, then set `teyra.trace.server` to `messages` or `verbose`.
 
 This is a local experimental package and has not been published to the Marketplace.
+
+Run the editor integration suite from the repository root with the built server and a local VS Code executable. The suite opens a separate VS Code profile and writes its report under `logs/`.
+
+```sh
+TEYRA_LSP_SERVER="$PWD/bin/teyra-lsp" \
+VSCODE_TEST_EXECUTABLE="/Applications/Visual Studio Code.app/Contents/MacOS/Code" \
+npm --prefix extensions/vscode run test:host
+```

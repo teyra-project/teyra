@@ -1,10 +1,11 @@
 // Bounded synchronous and readiness-driven PostgreSQL client over official libpq.
 import {Pointer, nullPointer, fromAddress, utf8 as cString, readBytes, readUtf8, bytes as packedBytes} from "std/ffi";
-import {allocate as allocateRaw, release as releaseRaw, offset, storeU64, fill} from "std/raw";
+import {allocate as allocateRaw, release as releaseRaw, offset, storeU64, loadU64, loadI32, fill} from "std/raw";
 import {utf8 as encodeUtf8, toString, TextBuilder, slice, codeUnitAt} from "std/text";
 import {clone, share, read, write} from "std/memory";
 import {IoLoop, IoWaitHandle, IoEvents, IoStatus, IoLoopError} from "std/io_loop";
-import {Future,sleep} from "std/tasks";
+import {Deferred,Future,deferred,ownFuture,sleep} from "std/tasks";
+import {SelectResult,select2} from "std/channel";
 import {monotonicNanos} from "std/time";
 
 import {SqlValue, SqlParameter, DbError, DbErrorKind, DbOperation, DbOutcome, validateParameters} from "std/db/core";
@@ -20,6 +21,7 @@ import native fn _sendQueryParams(connection:Pointer,command:Pointer,count:int,t
 import native fn _socket(connection:Pointer):int from "libpq.dylib" as "PQsocket";
 import native fn _flush(connection:Pointer):int from "libpq.dylib" as "PQflush";
 import native fn _consumeInput(connection:Pointer):int from "libpq.dylib" as "PQconsumeInput";
+import native fn _notifies(connection:Pointer):Pointer from "libpq.dylib" as "PQnotifies";
 import native fn _isBusy(connection:Pointer):int from "libpq.dylib" as "PQisBusy";
 import native fn _getResult(connection:Pointer):Pointer from "libpq.dylib" as "PQgetResult";
 import native fn _resultStatus(result:Pointer):int from "libpq.dylib" as "PQresultStatus";
@@ -51,6 +53,7 @@ import native fn _sendQueryParams(connection:Pointer,command:Pointer,count:int,t
 import native fn _socket(connection:Pointer):int from "libpq.so.5" as "PQsocket";
 import native fn _flush(connection:Pointer):int from "libpq.so.5" as "PQflush";
 import native fn _consumeInput(connection:Pointer):int from "libpq.so.5" as "PQconsumeInput";
+import native fn _notifies(connection:Pointer):Pointer from "libpq.so.5" as "PQnotifies";
 import native fn _isBusy(connection:Pointer):int from "libpq.so.5" as "PQisBusy";
 import native fn _getResult(connection:Pointer):Pointer from "libpq.so.5" as "PQgetResult";
 import native fn _resultStatus(result:Pointer):int from "libpq.so.5" as "PQresultStatus";
@@ -82,6 +85,7 @@ import native fn _sendQueryParams(connection:Pointer,command:Pointer,count:int,t
 import native fn _socket(connection:Pointer):int from "libpq.dll" as "PQsocket";
 import native fn _flush(connection:Pointer):int from "libpq.dll" as "PQflush";
 import native fn _consumeInput(connection:Pointer):int from "libpq.dll" as "PQconsumeInput";
+import native fn _notifies(connection:Pointer):Pointer from "libpq.dll" as "PQnotifies";
 import native fn _isBusy(connection:Pointer):int from "libpq.dll" as "PQisBusy";
 import native fn _getResult(connection:Pointer):Pointer from "libpq.dll" as "PQgetResult";
 import native fn _resultStatus(result:Pointer):int from "libpq.dll" as "PQresultStatus";
@@ -120,6 +124,12 @@ export struct PgCell {isNull:bool;bytes:u8[];}
 export struct PgRow {cells:PgCell[];}
 export struct PgResult {columns:PgColumn[];rows:PgRow[];commandTag:string;}
 export struct PgConnection {private _state:Shared<_PgState>;}
+export struct PgNotification {channel:string; payload:string; backendPid:int;}
+struct _PgNotificationControl {closed:bool=false; wake:Deferred<null>|null=null;}
+export struct PgNotificationReceiver {
+    private _connection:PgConnection;
+    private _control:Shared<_PgNotificationControl>;
+}
 struct _PgState {connection:Pointer;transactionOpen:bool;transactionUnknown:bool;limits:PgLimits;asyncQueryActive:bool;closeRequested:bool;}
 struct _Params {buffers:u64[];values:Pointer;lengths:Pointer;formats:Pointer;count:int;}
 const _PQTRANS_IDLE:int=0;
@@ -343,6 +353,130 @@ fn _validatePgSocketEvents(events:&IoEvents,both:bool,deadline:&u64|null):Result
     if !both&&!events.readable{return Err(_error(DbErrorKind.Disconnected,DbOperation.Execute,DbOutcome.Unknown,null,"PostgreSQL socket readiness had no read event"));}
     return Ok(null);
 }
+
+fn _validNotificationChannel(channel:&string):bool {
+    if channel.length<1 || channel.length>63 {return false;}
+    for (let i=0; i<channel.length; i+=1) {
+        const unit=match codeUnitAt(channel,i) {Ok(value)=>value,Err(_)=>-1};
+        if unit==95 || (unit>=97 && unit<=122) || (i>0 && unit>=48 && unit<=57) {continue;}
+        return false;
+    }
+    return true;
+}
+
+@cfg((os=="macos"||os=="linux")&&(arch=="aarch64"||arch=="x86_64")) {fn _notificationPlatformSupported():bool=>true;}
+else {fn _notificationPlatformSupported():bool=>false;}
+
+// Owns a dedicated pg session. LISTEN takes effect before this returns. Read the
+// authoritative state after subscribing, since notifications only cover live commits.
+export fn openPostgresNotifications(conninfo:&string,channel:&string):Result<PgNotificationReceiver,DbError> {
+    if !_notificationPlatformSupported() {
+        return Err(_error(DbErrorKind.UnsupportedValue,DbOperation.Open,DbOutcome.NotSubmitted,null,"PostgreSQL notifications require a macOS/Linux 64-bit IoLoop"));
+    }
+    if !_validNotificationChannel(channel) {
+        return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Open,DbOutcome.NotSubmitted,null,"PostgreSQL notification channel must be a lowercase ASCII identifier of at most 63 bytes"));
+    }
+    let connection=connect(conninfo)?;
+    match query(connection,"SET client_encoding = 'UTF8'",[]) {
+        Ok(_)=>{}, Err(error)=>{close(connection);return Err(error);},
+    }
+    match query(connection,"LISTEN \""+channel+"\"",[]) {
+        Ok(_)=>{}, Err(error)=>{close(connection);return Err(error);},
+    }
+    return Ok(new PgNotificationReceiver{_connection:connection,_control:share(new _PgNotificationControl{})});
+}
+
+fn _notificationReadError(message:&string):DbError =>
+    _error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.KnownFailure,null,message);
+
+unsafe fn _takePgNotification(connection:u64):Result<PgNotification|null,DbError> {
+    const notification=_notifies(fromAddress(connection));
+    if notification.isNull() {return Ok(null);}
+    const address=notification.address();
+    defer {_freeCopy(fromAddress(address));}
+    // libpq PGnotify on the supported 64-bit ABI: pointer, int, padding, pointer.
+    const channelPointer=fromAddress(loadU64(notification));
+    const backendPid=loadI32(offset(notification,i64(8)));
+    const payloadPointer=fromAddress(loadU64(offset(notification,i64(16))));
+    const channel=match readUtf8(channelPointer,64) {
+        Ok(value)=>value, Err(_)=>{return Err(_notificationReadError("Invalid PostgreSQL notification channel"));},
+    };
+    const payload=match readUtf8(payloadPointer,8000) {
+        Ok(value)=>value, Err(_)=>{return Err(_notificationReadError("PostgreSQL notification payload exceeds 7,999 bytes or is not UTF-8"));},
+    };
+    return Ok(new PgNotification{channel:channel,payload:payload,backendPid:backendPid});
+}
+
+fn _notificationStateError(message:&string):DbError =>
+    _error(DbErrorKind.InvalidResourceState,DbOperation.Execute,DbOutcome.NotSubmitted,null,message);
+
+async fn _nextPgNotification(loop:IoLoop,receiver:PgNotificationReceiver,millis:int):Result<PgNotification|null,DbError> {
+    if millis<0 || millis>60000 {
+        return Err(_error(DbErrorKind.InvalidParameter,DbOperation.Execute,DbOutcome.NotSubmitted,null,"PostgreSQL notification wait must be 0..60000 milliseconds"));
+    }
+    const control=clone(receiver._control);
+    if read(control,value=>value.closed) {return Err(_notificationStateError("PostgreSQL notification receiver is closed"));}
+    const lease=_reserveAsync(clone(receiver._connection._state))?;
+    defer {_endAsync(&lease.state,false);}
+    const native=unsafe fromAddress(lease.connection);
+    if (unsafe _setNonblocking(_duplicate(native),1))!=0 {
+        _endAsync(&lease.state,true);
+        return Err(_notificationStateError("libpq could not set notification receiver to nonblocking mode"));
+    }
+    const fd=unsafe _socket(_duplicate(native));
+    if fd<0 {
+        _endAsync(&lease.state,true);
+        return Err(_notificationStateError("libpq returned an invalid notification socket"));
+    }
+    const deadline=monotonicNanos()+u64(millis)*u64(1000000);
+    while true {
+        // Drain notifications already parsed before waiting for more socket data.
+        if (unsafe _consumeInput(_duplicate(native)))!=1 {
+            _endAsync(&lease.state,true);
+            return Err(_error(DbErrorKind.Disconnected,DbOperation.Execute,DbOutcome.KnownFailure,null,"libpq failed while receiving notifications"));
+        }
+        const notification=unsafe _takePgNotification(lease.connection)?;
+        match notification {
+            value:PgNotification=>{return Ok(value);}, null=>{},
+        }
+        if monotonicNanos()>=deadline {return Ok(null);}
+        const wait=match _registerPgSocket(clone(loop),fd,false,deadline) {
+            Ok(value)=>value, Err(message)=>{return Err(_notificationStateError(&message));},
+        };
+        const wake=deferred<null>();
+        write(control,value=>{value.wake=clone(wake);});
+        defer {
+            wait.cancel();
+            write(control,value=>{value.wake=null;});
+        }
+        const selected=await ownFuture(select2(wait.future(),wake.future()));
+        const events=match selected {
+            SelectResult.First(value)=>value,
+            _=>{return Err(_notificationStateError("PostgreSQL notification receiver is closed"));},
+        };
+        if events.status==IoStatus.TimedOut {return Ok(null);}
+        if events.status!=IoStatus.Ready || events.error || events.hangup || events.invalid || !events.readable {
+            _endAsync(&lease.state,true);
+            return Err(_error(DbErrorKind.Disconnected,DbOperation.Execute,DbOutcome.KnownFailure,null,"PostgreSQL notification socket stopped"));
+        }
+    }
+}
+
+// Null means the receiver stayed idle for the requested interval. Cancelling
+// the returned future leaves the subscription open. Only one next may run.
+export fn PgNotificationReceiver.next(self:&Self,loop:&IoLoop,millis:int):Future<Result<PgNotification|null,DbError>> =>
+    _nextPgNotification(clone(loop),clone(self),millis);
+
+export fn PgNotificationReceiver.close(self:&Self) {
+    const waiting=write(self._control,value=>{
+        value.closed=true;
+        return clone(value.wake);
+    });
+    match waiting {value:Deferred<null>=>{value.resolve(null);},null=>{}}
+    let connection=clone(self._connection);
+    close(connection);
+}
+
 fn _copyAsyncResult(limits:&PgLimits,address:u64):Result<PgResult,DbError>{
     const rowCount=unsafe _rows(unsafe fromAddress(address));const columnCount=unsafe _columns(unsafe fromAddress(address));
     if rowCount<0||rowCount>limits.maxRows||columnCount<0||columnCount>limits.maxColumns||rowCount*columnCount>limits.maxCells{return Err(_error(DbErrorKind.Conversion,DbOperation.Execute,DbOutcome.Unknown,null,"PostgreSQL result exceeds row or column limit"));}

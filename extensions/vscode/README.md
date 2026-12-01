@@ -8,6 +8,7 @@ Features include:
 - Native JSX tag, component, and property definitions, plus lexical completion inside unfinished JSX.
 - Compiler diagnostics for syntax, types, ownership, macros, and imports, including unsaved buffers.
 - Hover, completion, go to definition, references, document highlights, prepare rename, and identity-checked rename edits.
+- Cmd/Ctrl+Click opens an import path at the module selected for the current target.
 - Signature help for checked callable identities and record constructors, with UTF-16 argument positions.
 - Inlay hints for checked inferred types and semantic tokens with full, delta, and range requests.
 - Document symbols and bounded workspace-symbol search across registered workspace roots.

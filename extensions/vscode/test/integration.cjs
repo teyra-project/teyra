@@ -123,8 +123,9 @@ exports.run = async function () {
   const importPrefix = '/* 🌿 */ import {trim} from "std/';
   await replace(document, importPrefix);
   const importCursor = document.positionAt(importPrefix.length);
-  typingEditor.selection = new vscode.Selection(importCursor, importCursor);
-  await vscode.commands.executeCommand('default:type', {text: 'te'});
+  // The editor's incremental edit reaches didChange even when this isolated
+  // window has no OS keyboard focus.
+  assert.equal(await typingEditor.edit(edit => edit.insert(importCursor, 'te')), true);
   assert.equal(document.getText(), `${importPrefix}te`);
   const complete = (offset, trigger) => vscode.commands.executeCommand('vscode.executeCompletionItemProvider', uri, document.positionAt(offset), trigger);
   const stdCompletions = await complete(document.getText().length, '/');

@@ -28,7 +28,7 @@ The server is written in Teyra; JavaScript is only the VS Code client adapter. L
 
 `@/` follows the compiler entry directory: the nearest ancestor containing `main.te`, `lib.te`, or a platform main file; otherwise it uses the open file's directory. Set `teyra.projectRoot` to the entry directory for custom entry names (absolute or relative to the workspace folder).
 
-`teyra.target` selects one OS for `@cfg` and extensionless imports. Explicit `.te` imports remain exact. All supported OS targets can be selected for analysis, but the packaged executable runs only on its host architecture. Mobile app hosts and native mobile UI adapters are separate work.
+With `teyra.target` set to `auto`, Teyra uses a document’s platform suffix or directory, or an unambiguous active native SDK import. Other documents use the host as fallback. The legacy `host` setting also selects automatic detection. Select an OS to use a fixed target for `@cfg`, module resolution, completion and diagnostics. A target declared by a project profile still applies. Explicit `.te` imports continue to select the exact file.
 
 Diagnostics use the compiler, with UTF-16 editor positions and UTF-8 compiler spans. They run after a configurable 350 ms delay and yield to editor requests between analysis phases. Hover and go to definition use the current declaration index while the checked index is being built, including when an unrelated import is broken. Inferred types and overload resolution use checked analysis. Generic bodies follow compiler specialization rules. Broken files retain parser-recovered declarations for lexical completion. Compiler intrinsics without a Teyra declaration have no source definition. Debug Adapter Protocol (DAP) support is not implemented.
 

@@ -8,10 +8,11 @@ let client;
 let output;
 let status;
 let lifecycle = Promise.resolve();
-const labels = {host: 'Host', macos: 'macOS', windows: 'Windows', linux: 'Linux', ios: 'iOS', android: 'Android'};
+const labels = {auto: 'Auto', macos: 'macOS', windows: 'Windows', linux: 'Linux', ios: 'iOS', android: 'Android'};
 function options() {
   const configuration = vscode.workspace.getConfiguration('teyra');
-  return {projectRoot: configuration.get('projectRoot', ''), target: configuration.get('target', 'host'), diagnostics: configuration.get('diagnostics', true), debounceMs: configuration.get('debounceMs', 350)};
+  const target = configuration.get('target', 'auto');
+  return {projectRoot: configuration.get('projectRoot', ''), target: target === 'host' ? 'auto' : target, diagnostics: configuration.get('diagnostics', true), debounceMs: configuration.get('debounceMs', 350)};
 }
 function configuredExecutable() {
   const configuration = vscode.workspace.getConfiguration('teyra');
@@ -21,7 +22,7 @@ function configuredExecutable() {
 function updateStatus() {
   const target = options().target;
   status.text = `Teyra · ${labels[target] || target}`;
-  status.tooltip = 'Select the target OS used for Teyra diagnostics and platform-specific imports';
+  status.tooltip = 'Choose automatic target detection or a fixed platform for Teyra';
   if (vscode.window.activeTextEditor?.document.languageId === 'teyra') status.show();
   else status.hide();
 }
@@ -64,7 +65,7 @@ async function activate(context) {
     vscode.commands.registerCommand('teyra.selectTarget', async () => {
       const current = options().target;
       const choices = Object.entries(labels).map(([value, label]) => ({label, description: value === current ? 'Current target' : undefined, value}));
-      const selected = await vscode.window.showQuickPick(choices, {title: 'Teyra target platform', placeHolder: 'Choose the OS for module resolution and diagnostics'});
+      const selected = await vscode.window.showQuickPick(choices, {title: 'Teyra target platform', placeHolder: 'Detect each document’s platform or choose a fixed target'});
       if (selected) await vscode.workspace.getConfiguration('teyra').update('target', selected.value, vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
     }),
     ...['teyra-stdlib', 'teyra-sdk'].map(scheme => vscode.workspace.registerTextDocumentContentProvider(scheme, {

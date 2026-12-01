@@ -121,8 +121,17 @@ exports.run = async function () {
   await replace(document, '/* 😀 */ import {trim} from "std/text";fn main():int{const text=trim(" hi ");return 0;}');
   const stdPath = vscode.Uri.parse('teyra-stdlib:/std/text.te');
   await assertImportNavigation(document, 'std/text', stdPath);
-  const standard = await vscode.workspace.openTextDocument(stdPath);
+  const sourceEditor = await vscode.window.showTextDocument(document);
+  const insideStdImport = importRange(document, 'std/text').start.translate(0, 2);
+  sourceEditor.selection = new vscode.Selection(insideStdImport, insideStdImport);
+  const standard = await until(async () => {
+    const active = vscode.window.activeTextEditor?.document;
+    if (active?.uri.toString() === stdPath.toString()) return active;
+    await vscode.commands.executeCommand('editor.action.openLink');
+    return vscode.window.activeTextEditor?.document;
+  }, active => active?.uri.toString() === stdPath.toString(), 'Open Link on the standard library import', 10000);
   assert.ok(standard.getText().includes('fn trim'));
+  await vscode.window.showTextDocument(document);
   report.push('standard import links open source and use UTF-16 ranges');
   const stdDefinitions = await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(document.getText().lastIndexOf('trim'))), values => values?.some(value => (value.uri || value.targetUri).scheme === 'teyra-stdlib'), 'standard definition');
   const stdUri = stdDefinitions.map(value => value.uri || value.targetUri).find(value => value.scheme === 'teyra-stdlib');

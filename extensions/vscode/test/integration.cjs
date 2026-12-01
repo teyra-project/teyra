@@ -16,6 +16,23 @@ async function until(action, predicate, description, timeout = 90000) {
   throw new Error(`Timeout: ${description}; last=${JSON.stringify(last)}`);
 }
 function hoverText(hovers) { return (hovers || []).flatMap(hover => hover.contents.map(content => typeof content === 'string' ? content : content.value || '')).join('\n'); }
+function importRange(document, specifier) {
+  const quote = document.getText().indexOf(`"${specifier}"`);
+  assert.ok(quote >= 0, `fixture contains import ${specifier}`);
+  return new vscode.Range(document.positionAt(quote + 1), document.positionAt(quote + 1 + specifier.length));
+}
+async function assertImportNavigation(document, specifier, target) {
+  const range = importRange(document, specifier);
+  const links = await vscode.commands.executeCommand('vscode.executeLinkProvider', document.uri, 10);
+  const link = links?.find(value => value.target?.toString() === target.toString());
+  assert.ok(link, `import ${specifier} has a link to ${target.toString()}`);
+  assert.ok(link.range.isEqual(range), `link covers the path content of ${specifier}`);
+  const definitions = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', document.uri, range.start);
+  const definition = definitions?.find(value => (value.targetUri || value.uri).toString() === target.toString());
+  assert.ok(definition, `go to definition resolves import ${specifier}`);
+  const selection = definition.targetSelectionRange || definition.range;
+  assert.ok(selection.isEqual(new vscode.Range(0, 0, 0, 0)), 'the import opens the beginning of the module');
+}
 async function replace(document, contents) {
   const edit = new vscode.WorkspaceEdit();
   edit.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), contents);
@@ -40,6 +57,8 @@ exports.run = async function () {
   await configuration.update('target', 'macos', vscode.ConfigurationTarget.Workspace);
   await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.macos.te')), 'macOS definition');
   report.push('VS Code definition selects .macos.te');
+  await assertImportNavigation(document, './value', vscode.Uri.file(path.join(root, 'value.macos.te')));
+  report.push('import path link and definition select the macOS module');
   const hoverPosition = document.positionAt(document.getText().lastIndexOf('saved'));
   const hovers = await until(() => vscode.commands.executeCommand('vscode.executeHoverProvider', uri, hoverPosition), values => hoverText(values).includes('int'), 'inferred hover type');
   assert.ok(hoverText(hovers).includes('int'));
@@ -63,6 +82,22 @@ exports.run = async function () {
   await configuration.update('target', 'windows', vscode.ConfigurationTarget.Workspace);
   await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.windows.te')), 'Windows definition');
   report.push('target change invalidates platform resolution');
+  const missingImport = './missing_navigation_value';
+  await replace(document, `import {missing} from "${missingImport}";\n${original}fn pathAsText():string=>"./value";\n`);
+  await assertImportNavigation(document, './value', vscode.Uri.file(path.join(root, 'value.windows.te')));
+  const missingPosition = importRange(document, missingImport).start;
+  const plainPosition = document.positionAt(document.getText().lastIndexOf('"./value"') + 1);
+  const importLinks = await vscode.commands.executeCommand('vscode.executeLinkProvider', uri, 10);
+  assert.ok(!importLinks.some(link => link.range.contains(missingPosition)), 'unresolved imports have no link');
+  assert.ok(!importLinks.some(link => link.range.contains(plainPosition)), 'ordinary string literals have no import link');
+  const missingDefinitions = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, missingPosition);
+  assert.equal(missingDefinitions?.length || 0, 0, 'unresolved imports have no definition');
+  const plainDefinitions = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, plainPosition);
+  assert.equal(plainDefinitions?.length || 0, 0, 'ordinary string literals have no import definition');
+  report.push('import paths follow target switches and unresolved paths stay plain text');
+  await until(() => vscode.languages.getDiagnostics(uri), values => values.some(value => value.message.includes(missingImport)), 'unresolved import still reports diagnostics');
+  await replace(document, original);
+  await until(() => vscode.languages.getDiagnostics(uri), values => values.length === 0, 'unresolved path diagnostic clears');
   const dependency = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, 'value.windows.te')));
   const dependencyDisk = await fs.readFile(dependency.uri.fsPath, 'utf8');
   await replace(dependency, 'export fn value():int=>"wrong";');
@@ -83,11 +118,15 @@ exports.run = async function () {
   const completion = await until(() => vscode.commands.executeCommand('vscode.executeCompletionItemProvider', uri, document.positionAt(incomplete.indexOf('text.') + 5), '.'), value => value?.items?.some(item => (typeof item.label === 'string' ? item.label : item.label.label) === 'length'), 'incomplete member completion');
   assert.ok(completion.items.length > 0);
   report.push('completion in an unfinished statement');
-  await replace(document, 'import {trim} from "std/text";fn main():int{const text=trim(" hi ");return 0;}');
+  await replace(document, '/* 😀 */ import {trim} from "std/text";fn main():int{const text=trim(" hi ");return 0;}');
+  const stdPath = vscode.Uri.parse('teyra-stdlib:/std/text.te');
+  await assertImportNavigation(document, 'std/text', stdPath);
+  const standard = await vscode.workspace.openTextDocument(stdPath);
+  assert.ok(standard.getText().includes('fn trim'));
+  report.push('standard import links open source and use UTF-16 ranges');
   const stdDefinitions = await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(document.getText().lastIndexOf('trim'))), values => values?.some(value => (value.uri || value.targetUri).scheme === 'teyra-stdlib'), 'standard definition');
   const stdUri = stdDefinitions.map(value => value.uri || value.targetUri).find(value => value.scheme === 'teyra-stdlib');
-  const standard = await vscode.workspace.openTextDocument(stdUri);
-  assert.ok(standard.getText().includes('fn trim'));
+  assert.equal(stdUri.toString(), stdPath.toString());
   report.push('read-only standard source provider');
   await replace(document, 'struct Box{value:int;}fn Box.render(self:&Self):int=>self.value;fn main():int=><Box value={1}/>;');
   await until(async () => { await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', uri); return vscode.languages.getDiagnostics(uri); }, values => values.length === 0, 'JSX check');
@@ -102,10 +141,14 @@ exports.run = async function () {
   await configuration.update('target', 'macos', vscode.ConfigurationTarget.Workspace);
   const sdk = 'import {NSProcessInfo} from "native/macos/Foundation";fn probe():Result<string,string>{const info=NSProcessInfo.processInfo()?;return info.processName();}fn main():int=>0;';
   await replace(document, sdk);
+  const sdkPath = vscode.Uri.parse('teyra-sdk:/native/macos/Foundation.te');
+  await assertImportNavigation(document, 'native/macos/Foundation', sdkPath);
+  const sdkDocument = await vscode.workspace.openTextDocument(sdkPath);
+  assert.ok(sdkDocument.getText().includes('fn NSProcessInfo.processName'));
+  report.push('native SDK import links open bundled declarations');
   const sdkDefinitions = await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', uri, document.positionAt(sdk.lastIndexOf('processName'))), values => values?.some(value => (value.uri || value.targetUri).scheme === 'teyra-sdk'), 'native SDK definition');
   const sdkUri = sdkDefinitions.map(value => value.uri || value.targetUri).find(value => value.scheme === 'teyra-sdk');
-  const sdkDocument = await vscode.workspace.openTextDocument(sdkUri);
-  assert.ok(sdkDocument.getText().includes('fn NSProcessInfo.processName'));
+  assert.equal(sdkUri.toString(), sdkPath.toString());
   report.push('native SDK definitions open the bundled read-only declaration');
   const sdkCompletion = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider', uri, document.positionAt(sdk.lastIndexOf('info.') + 5), '.');
   assert.ok(sdkCompletion.items.some(item => (typeof item.label === 'string' ? item.label : item.label.label) === 'processorCount'));
@@ -163,6 +206,7 @@ exports.run = async function () {
   await fs.writeFile(path.join(root, 'src', 'model', 'value.te'), 'export fn value():int=>7;');
   const nested = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, 'src', 'main.te')));
   await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', nested.uri, nested.positionAt(nested.getText().lastIndexOf('value'))), values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith(path.join('src','model','value.te'))), 'nested entry alias root');
+  await assertImportNavigation(nested, '@/model/value', vscode.Uri.file(path.join(root, 'src', 'model', 'value.te')));
   report.push('nested src/main.te defines the same @/ root as the compiler');
   const restartText = 'fn main():int{const resumed="still open";return resumed.length;}';
   await replace(document, restartText);

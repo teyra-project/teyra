@@ -58,6 +58,7 @@ exports.run = async function () {
   assert.match(availableHover, /\bfn value\(\):\s*int\b/, 'hover retains the imported signature after diagnostics report the broken module');
   report.push('navigation survives a missing transitive import');
   await replace(document, original);
+  await until(() => Promise.resolve(vscode.languages.getDiagnostics(uri)), values => values.length === 0, 'missing import diagnostic clears');
 
   await configuration.update('target', 'windows', vscode.ConfigurationTarget.Workspace);
   await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.windows.te')), 'Windows definition');

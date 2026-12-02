@@ -34,7 +34,7 @@ TC_API void teyra_dc_close(TcCall *call);
 
 #ifdef TEYRA_CALL_MEDIA_TEST
 TC_API TcCall *teyra_dc_test_create(int caller);
-TC_API unsigned teyra_dc_test_audio_buffers(TcCall *call);
+TC_API unsigned teyra_dc_test_audio_buffers(TcCall *call, int quiet);
 TC_API int teyra_dc_test_wait_closed(void);
 #endif
 #endif

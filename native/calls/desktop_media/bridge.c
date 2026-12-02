@@ -64,11 +64,13 @@ struct TcCall {
     GstElement *peer;
     GstElement *audio_source;
     GstElement *audio_mute;
+    GstElement *audio_playback_volume;
     GstElement *audio_sink;
     GstElement *camera_source;
     GstAppSink *frames;
 #ifdef TEYRA_CALL_MEDIA_TEST
-    gint audio_buffers;
+    gint audio_tone_buffers;
+    gint audio_quiet_buffers;
 #endif
 };
 
@@ -257,8 +259,8 @@ TcCall *teyra_dc_create(int caller) { return create_call(caller != 0, FALSE); }
 
 #ifdef TEYRA_CALL_MEDIA_TEST
 TcCall *teyra_dc_test_create(int caller) { return create_call(caller != 0, TRUE); }
-unsigned teyra_dc_test_audio_buffers(TcCall *call) {
-    return (unsigned)g_atomic_int_get(&call->audio_buffers);
+unsigned teyra_dc_test_audio_buffers(TcCall *call, int quiet) {
+    return (unsigned)g_atomic_int_get(quiet ? &call->audio_quiet_buffers : &call->audio_tone_buffers);
 }
 
 int teyra_dc_test_wait_closed(void) {
@@ -646,9 +648,22 @@ static void incoming_pad(GstElement *peer, GstPad *pad, TcCall *call) {
 #ifdef TEYRA_CALL_MEDIA_TEST
 static void test_audio(GstElement *sink, GstBuffer *buffer, GstPad *pad, TcCall *call) {
     (void)sink;
-    (void)buffer;
     (void)pad;
-    g_atomic_int_add(&call->audio_buffers, 1);
+    GstMapInfo map = GST_MAP_INFO_INIT;
+    if (!gst_buffer_map(buffer, &map, GST_MAP_READ)) return;
+    gboolean tone = FALSE;
+    for (gsize offset = 0; offset + 1 < map.size; offset += 2) {
+        gint16 sample = (gint16)GST_READ_UINT16_LE(map.data + offset);
+        if (sample > 200 || sample < -200) {
+            tone = TRUE;
+            break;
+        }
+    }
+    if (map.size >= 2) {
+        if (tone) g_atomic_int_inc(&call->audio_tone_buffers);
+        else g_atomic_int_inc(&call->audio_quiet_buffers);
+    }
+    gst_buffer_unmap(buffer, &map);
 }
 #endif
 
@@ -676,9 +691,11 @@ static gboolean receive_media(TcCall *call, GstPad *pad) {
         return linked && gst_element_sync_state_with_parent(discard);
     }
 
-    const char *audio_graph =
-        "queue max-size-buffers=16 leaky=downstream ! rtpopusdepay ! opusdec ! audioconvert ! "
-        "audioresample";
+    const char *audio_graph = call->testing
+        ? "queue max-size-buffers=16 leaky=downstream ! rtpopusdepay ! opusdec ! audioconvert ! "
+          "audioresample ! audio/x-raw,format=S16LE ! volume name=playback_volume"
+        : "queue max-size-buffers=16 leaky=downstream ! rtpopusdepay ! opusdec ! audioconvert ! "
+          "audioresample ! volume name=playback_volume";
     const char *video_graph =
         "queue max-size-buffers=6 leaky=downstream ! rtpvp8depay ! vp8dec ! videoconvert ! videoscale ! "
         "video/x-raw,format=RGBA,width=640,height=360 ! "
@@ -697,6 +714,9 @@ static gboolean receive_media(TcCall *call, GstPad *pad) {
         gst_bin_add(GST_BIN(call->pipeline), sink);
         if (!gst_element_link(chain, sink)) return FALSE;
         call->audio_sink = sink;
+        call->audio_playback_volume = gst_bin_get_by_name(GST_BIN(chain), "playback_volume");
+        if (!call->audio_playback_volume) return FALSE;
+        g_object_set(call->audio_playback_volume, "mute", call->held, NULL);
 #ifdef TEYRA_CALL_MEDIA_TEST
         if (call->testing) {
             g_object_set(sink, "signal-handoffs", TRUE, "sync", FALSE, "async", FALSE, NULL);
@@ -779,6 +799,7 @@ static void worker_control(TcCall *call, const Packet *value) {
         gboolean quiet = call->muted || call->held;
         g_mutex_unlock(&call->lock);
         if (call->audio_mute) g_object_set(call->audio_mute, "mute", quiet, NULL);
+        if (call->audio_playback_volume) g_object_set(call->audio_playback_volume, "mute", call->held, NULL);
         return;
     }
     if (value->mline == TC_SELECT_OUTPUT) {
@@ -934,12 +955,22 @@ static gpointer worker(gpointer raw) {
     GstBus *monitor_bus = call->monitor ? gst_device_monitor_get_bus(call->monitor) : NULL;
     const gint64 deadline = g_get_monotonic_time() + 45 * G_TIME_SPAN_SECOND;
     gboolean connected = FALSE;
+    gint64 disconnected_at = 0;
     for (;;) {
         if (bus) drain_bus(call, bus);
         watch_devices(call, monitor_bus);
         g_mutex_lock(&call->lock);
-        if (call->ready) connected = TRUE;
-        if (!connected && g_get_monotonic_time() >= deadline) failed_locked(call, TC_ERR_TRANSPORT);
+        const gint64 now = g_get_monotonic_time();
+        if (call->ready) {
+            connected = TRUE;
+            disconnected_at = 0;
+        } else if (connected && disconnected_at == 0) {
+            disconnected_at = now;
+        }
+        if ((!connected && now >= deadline)
+            || (disconnected_at != 0 && now - disconnected_at >= 15 * G_TIME_SPAN_SECOND)) {
+            failed_locked(call, TC_ERR_TRANSPORT);
+        }
         gboolean stop = call->closing || call->error;
         Packet *value = stop ? NULL : g_queue_pop_head(&call->work);
         if (!stop && !value)
@@ -967,6 +998,7 @@ static gpointer worker(gpointer raw) {
     if (call->pipeline) gst_element_set_state(call->pipeline, GST_STATE_NULL);
     gst_clear_object(&frames);
     gst_clear_object(&call->audio_mute);
+    gst_clear_object(&call->audio_playback_volume);
     gst_clear_object(&call->pipeline);
     if (call->monitor) gst_device_monitor_stop(call->monitor);
     gst_clear_object(&monitor_bus);

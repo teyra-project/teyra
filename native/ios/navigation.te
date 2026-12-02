@@ -1,0 +1,505 @@
+// UIKit owns transitions and the Back gesture. Router history owns which
+// pages are committed. Only the top page owns the live Teyra render surface.
+import {Pointer,fromAddress} from "std/ffi";
+import {FileKind,createDirectory,kind,removeFile} from "std/fs";
+import {AtomicWriteMode,writeTextAtomic} from "std/fs/atomic";
+import {eprint} from "std/io";
+import {Map} from "std/maps";
+import {clone,read,share,write} from "std/memory";
+import {Scope} from "std/reactivity";
+import {History,HistoryCommit,NavigationOrigin} from "std/router";
+import {Future,Poll,ownFuture} from "std/tasks";
+import {UIApplicationNavigation} from "std/ui/application";
+import {Rect,cocoaClass,discardClass,onMainThread,publishClass,readString,rectValue,selector,send,subclass} from "../ui/appkit/cocoa";
+import {IOSUiHost} from "../ui/ios/ui_host";
+import {installIOSMethod,iosClass,iosObject,iosRelease,iosSet,iosString} from "./host";
+import {readIOSSceneHistoryFile} from "./scene_history_file";
+import {IOSSceneHistory,IOS_SCENE_SNAPSHOT_BYTES,decodeIOSSceneHistory,encodeIOSSceneHistory,iosSceneHistoryFilename} from "./scene_navigation_state";
+
+import native fn _home():Pointer from "/System/Library/Frameworks/Foundation.framework/Foundation" as "NSHomeDirectory";
+import native fn _objectFlag(target:Pointer,command:Pointer,value:bool):Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn _objectAnimated(target:Pointer,command:Pointer,value:Pointer,animated:bool):Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn _animated(target:Pointer,command:Pointer,value:Pointer,animated:bool):void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn _flag(target:Pointer,command:Pointer,value:bool):void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn _number(target:Pointer,command:Pointer,value:u64):void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+import native fn _frame(target:Pointer,command:Pointer,value:Rect):void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+
+struct _Page { controller:u64; url:string|null; snapshot:u64=0; }
+struct _Stack {
+    controller:u64;
+    navigation:UIApplicationNavigation;
+    title:string;
+    sessionId:string;
+    pages:_Page[];
+    ui:IOSUiHost|null=null;
+    unsubscribe:(fn():void)|null=null;
+    active:bool=false;
+    applying:bool=false;
+    transitioning:bool=false;
+    dirty:bool=true;
+    rebuild:bool=true;
+    suppressAnimation:bool=false;
+    nativeBackIndex:int=-1;
+    back:Future<Result<null,string>>|null=null;
+    restore:Future<Result<bool,string>>|null=null;
+    restoreStarted:bool=false;
+    save:bool=false;
+}
+
+const _stacks: Shared<Map<u64,Shared<_Stack>>> = share(Map<u64,Shared<_Stack>>.make());
+export struct IOSNavigationStack { controller:u64; }
+
+fn _session(controller:u64):Shared<_Stack>|null => read(_stacks, stacks => clone(stacks.get(controller)));
+
+fn _scopeAlive(navigation:&UIApplicationNavigation):bool {
+    return match &navigation.scope {scope:Scope=>!scope.disposed(),null=>true};
+}
+
+fn _report(message:&string) {eprint("iOS navigation: "+message);}
+
+unsafe fn _removeSnapshot(snapshot:u64) {
+    if snapshot!=0 {send(snapshot,"removeFromSuperview");}
+}
+
+unsafe fn _releasePage(page:&_Page) {
+    _removeSnapshot(page.snapshot);
+    iosRelease(fromAddress(page.controller));
+}
+
+unsafe fn _purgeSnapshots(session:&Shared<_Stack>) {
+    const snapshots=write(session,state=>{
+        let values:u64[]=[];
+        if !state.rebuild || state.applying {return values;}
+        for (let index=0;index<state.pages.length;index+=1) {
+            const address=state.pages[index].snapshot;
+            if address!=0 {
+                values.push(address);
+                state.pages[index].snapshot=0;
+            }
+        }
+        return values;
+    });
+    for (let index=0;index<snapshots.length;index+=1) {_removeSnapshot(snapshots[index]);}
+}
+
+unsafe fn _page(title:&string,url:&(string|null)):Result<_Page,string> {
+    const controller=iosObject(iosClass("UIViewController"),"new");
+    if controller.isNull() {return Err("cannot create a UIKit navigation page");}
+    if title.length>0 {
+        match iosString(title) {
+            Ok(value)=>{iosSet(controller,"setTitle:",value);iosRelease(value);},
+            Err(message)=>{iosRelease(controller);return Err(message);}
+        }
+    }
+    return Ok(new _Page{controller:controller.address(),url:clone(url)});
+}
+
+unsafe fn _showStack(controller:u64,pages:&_Page[],animated:bool) {
+    const array=iosObject(iosClass("NSMutableArray"),"array");
+    for (let index=0;index<pages.length;index+=1) {
+        iosSet(array,"addObject:",fromAddress(pages[index].controller));
+    }
+    _animated(fromAddress(controller),selector("setViewControllers:animated:"),array,animated);
+}
+
+unsafe fn _snapshot(page:&_Page):u64 {
+    const view=iosObject(fromAddress(page.controller),"view");
+    if iosObject(view,"window").isNull() {return 0;}
+    const snapshot=_objectFlag(clone(view),selector("snapshotViewAfterScreenUpdates:"),false);
+    if snapshot.isNull() {return 0;}
+    _frame(clone(snapshot),selector("setFrame:"),rectValue(view.address(),"bounds"));
+    _number(clone(snapshot),selector("setAutoresizingMask:"),u64(18));
+    _flag(clone(snapshot),selector("setUserInteractionEnabled:"),false);
+    _flag(clone(snapshot),selector("setAccessibilityElementsHidden:"),true);
+    iosSet(view,"addSubview:",snapshot);
+    return snapshot.address();
+}
+
+fn _pageCount(history:&History):int {
+    if history.index<0 {return 1;}
+    return history.index+1;
+}
+
+fn _url(history:&History,index:int):string|null {
+    if history.index<0 {return null;}
+    return history.entries[index];
+}
+
+fn _sharedPrefix(pages:&_Page[],history:&History):int {
+    if history.index<0 {return pages.length>0 && pages[0].url==null ? 1 : 0;}
+    let count=0;
+    while count<pages.length && count<=history.index {
+        match &pages[count].url {
+            url:string=>{if url!=history.entries[count] {return count;}},
+            null=>{return count;},
+        }
+        count+=1;
+    }
+    return count;
+}
+
+fn _history(navigation:&UIApplicationNavigation):History => navigation.inScope(()=>navigation.router.history.get());
+
+unsafe fn _allowBack(controller:u64,enabled:bool) {
+    const navigation=fromAddress(controller);
+    const gesture=iosObject(navigation,"interactivePopGestureRecognizer");
+    _flag(gesture,selector("setEnabled:"),enabled);
+    _flag(iosObject(navigation,"navigationBar"),selector("setUserInteractionEnabled:"),enabled);
+}
+
+unsafe fn _syncStack(session:&Shared<_Stack>):Result<null,string> {
+    const requested=write(session,(state:&mut _Stack):_Stack|null=>{
+        if !state.active || !state.dirty || state.applying || state.transitioning
+            || state.nativeBackIndex>=0 || state.back!=null {return null;}
+        const previous=clone(state);
+        state.applying=true;
+        state.dirty=false;
+        state.rebuild=false;
+        state.suppressAnimation=false;
+        return previous;
+    });
+    const state=match requested {value:_Stack=>value,null=>{return Ok(null);}};
+    defer {write(session,state=>{state.applying=false;});}
+    if !_scopeAlive(state.navigation) {return Ok(null);}
+    const history=_history(state.navigation);
+    const count=_pageCount(history);
+    const shared=_sharedPrefix(state.pages,history);
+    const prefix=state.rebuild ? 0 : shared;
+    const oldTop=state.pages.length-1;
+    const native=fromAddress(state.controller);
+    const before=iosObject(native,"topViewController").address();
+    if prefix==count && prefix==state.pages.length {
+        if before!=state.pages[oldTop].controller {_showStack(state.controller,state.pages,false);}
+        return Ok(null);
+    }
+    const pushing=prefix==state.pages.length && count==state.pages.length+1;
+    const popping=prefix==count && count<state.pages.length;
+    const replacing=!state.rebuild && count==state.pages.length && prefix==count-1
+        && state.pages[oldTop].url!=null && history.index>=0;
+    const animate=state.ui!=null && before==state.pages[oldTop].controller && !state.suppressAnimation;
+    let pages:_Page[]=[];
+    for (let index=0;index<prefix;index+=1) {pages.push(clone(state.pages[index]));}
+    let published=false;
+    defer {
+        if !published {
+            for (let index=prefix;index<pages.length;index+=1) {_releasePage(pages[index]);}
+        }
+    }
+    for (let index=prefix;index<count;index+=1) {
+        const title=index==0 ? state.title : "";
+        pages.push(_page(title,_url(history,index))?);
+    }
+    match &state.ui {
+        ui:IOSUiHost=>{
+            // UIKit retains the outgoing page and its temporary snapshot for
+            // a programmatic pop. A pushed page keeps its snapshot for Back.
+            let outgoing:u64=0;
+            if pushing || ((popping || replacing) && animate) {outgoing=_snapshot(state.pages[oldTop]);}
+            const top=fromAddress(pages[count-1].controller);
+            match ui.moveTo(top) {
+                Ok(_)=>{},
+                Err(message)=>{_removeSnapshot(outgoing);return Err(message);}
+            }
+            _removeSnapshot(pages[count-1].snapshot);
+            pages[count-1].snapshot=0;
+            if pushing {pages[oldTop].snapshot=outgoing;}
+        },
+        null=>{},
+    }
+    // Keep snapshots of the nearest pages only. A non-prefix reset discards
+    // earlier snapshots, including ones from authenticated screens.
+    for (let index=0;index<prefix;index+=1) {
+        if (!pushing && !popping && !replacing) || index+5<count {
+            _removeSnapshot(pages[index].snapshot);
+            pages[index].snapshot=0;
+        }
+    }
+    write(session,current=>{current.pages=clone(pages);});
+    published=true;
+    if pushing && animate {
+        _animated(clone(native),selector("pushViewController:animated:"),fromAddress(pages[count-1].controller),true);
+    } else if popping && animate {
+        _objectAnimated(clone(native),selector("popToViewController:animated:"),fromAddress(pages[count-1].controller),true);
+    } else {
+        _showStack(state.controller,pages,replacing && animate);
+    }
+    for (let index=prefix;index<state.pages.length;index+=1) {_releasePage(state.pages[index]);}
+    return Ok(null);
+}
+
+fn _observe(controller:u64,commit:&(HistoryCommit|null)) {
+    const session=match _session(controller){value:Shared<_Stack>=>value,null=>{return;}};
+    write(session,state=>{
+        state.dirty=true;
+        state.save=true;
+        if commit==null {state.rebuild=true;}
+    });
+    if unsafe onMainThread() {
+        unsafe _purgeSnapshots(session);
+        match unsafe _syncStack(session){Ok(_)=>{},Err(message)=>{_report(message);}}
+    }
+}
+
+async fn _requestBack(navigation:UIApplicationNavigation,before:History,target:int):Result<null,string> {
+    let expected=before.index;
+    while expected>target && _scopeAlive(navigation) {
+        const previous=_history(navigation);
+        if previous.index!=expected || previous.entries[expected]!=before.entries[expected] {return Ok(null);}
+        if !((await ownFuture(navigation.goBack()))?) {return Ok(null);}
+        expected-=1;
+    }
+    return Ok(null);
+}
+
+unsafe fn _startBack(session:&Shared<_Stack>) {
+    const state=read(session,value=>clone(value));
+    if state.nativeBackIndex<0 || state.back!=null || state.restore!=null || !state.active {return;}
+    write(session,current=>{current.nativeBackIndex=-1;current.applying=true;});
+    defer {write(session,current=>{current.applying=false;});}
+    if !_scopeAlive(state.navigation) {return;}
+    const history=_history(state.navigation);
+    if _pageCount(history)!=state.pages.length || _sharedPrefix(state.pages,history)!=state.pages.length {
+        write(session,current=>{current.dirty=true;current.rebuild=true;});
+        return;
+    }
+    // A ready guard can complete in this tick without showing the source
+    // page again after UIKit has already finished the user's gesture.
+    _allowBack(state.controller,false);
+    const operation=_requestBack(clone(state.navigation),history,state.nativeBackIndex);
+    write(session,current=>{current.back=clone(operation);});
+}
+
+unsafe fn _holdBackSource(session:&Shared<_Stack>,state:&_Stack) {
+    const source=state.pages[state.pages.length-1].controller;
+    if iosObject(fromAddress(state.controller),"topViewController").address()==source {return;}
+    write(session,current=>{current.applying=true;});
+    defer {write(session,current=>{current.applying=false;});}
+    // A pending app guard can now draw and accept confirmation on its own
+    // route while native Back controls are temporarily disabled.
+    _showStack(state.controller,state.pages,false);
+}
+
+export native fn mobile_ios_navigation_will_show(owner:Pointer,method:Pointer,navigation:Pointer,page:Pointer,animated:bool) {
+    if owner.address()!=navigation.address() || !unsafe onMainThread() {return;}
+    match _session(owner.address()) {
+        value:Shared<_Stack>=>{write(value,state=>{state.transitioning=animated;});},
+        null=>{},
+    }
+}
+
+export native fn mobile_ios_navigation_did_show(owner:Pointer,method:Pointer,navigation:Pointer,page:Pointer,animated:bool) {
+    if owner.address()!=navigation.address() || !unsafe onMainThread() {return;}
+    if unsafe iosObject(navigation,"topViewController").address()!=page.address() {return;}
+    match _session(owner.address()) {
+        value:Shared<_Stack>=>{write(value,state=>{
+            state.transitioning=false;
+            if state.applying || !state.active || state.back!=null {return;}
+            const top=state.pages.length-1;
+            for (let index=0;index<top;index+=1) {
+                if state.pages[index].controller==page.address() {state.nativeBackIndex=index;return;}
+            }
+        });},
+        null=>{},
+    }
+}
+
+unsafe fn _class():Result<Pointer,string> {
+    const name="TeyraApplicationNavigationController";
+    const existing=iosClass(name);
+    if !existing.isNull() {return Ok(existing);}
+    const parent=cocoaClass("UINavigationController");
+    if parent==0 {return Err("UIKit navigation controller is unavailable");}
+    const cls=subclass(parent,name);
+    if cls==0 {return Err("cannot register the UIKit navigation controller");}
+    const methods=():Result<null,string>=>{
+        unsafe installIOSMethod(cls,"navigationController:willShowViewController:animated:","mobile_ios_navigation_will_show","v@:@@B")?;
+        unsafe installIOSMethod(cls,"navigationController:didShowViewController:animated:","mobile_ios_navigation_did_show","v@:@@B")?;
+        return Ok(null);
+    };
+    match methods(){
+        Ok(_)=>{publishClass(cls);return Ok(fromAddress(cls));},
+        Err(message)=>{discardClass(cls);return Err(message);}
+    }
+}
+
+export unsafe fn makeIOSNavigationStack(navigation:&UIApplicationNavigation,title:&string,sessionId:&string):Result<IOSNavigationStack,string> {
+    if !onMainThread() || !_scopeAlive(navigation) {return Err("UIKit navigation needs a live main-thread scope");}
+    const cls=_class()?;
+    const controller=iosObject(cls,"new");
+    if controller.isNull() {return Err("cannot create the UIKit navigation controller");}
+    const first=match _page(title,null){Ok(value)=>value,Err(message)=>{iosRelease(controller);return Err(message);}};
+    const address=controller.address();
+    const pages=[first];
+    _showStack(address,pages,false);
+    _flag(clone(controller),selector("setNavigationBarHidden:"),!navigation.headerShown);
+    const session=share(new _Stack{
+        controller:address,navigation:clone(navigation),title:title,sessionId:sessionId,pages:pages
+    });
+    write(_stacks,stacks=>{stacks.set(address,clone(session));});
+    iosSet(controller,"setDelegate:",controller);
+    return Ok(new IOSNavigationStack{controller:address});
+}
+
+fn _ensureDirectory(path:&string):Result<null,string> {
+    match kind(path)? {
+        FileKind.Directory=>{},
+        null=>{if !createDirectory(path)? {return Err("cannot create the navigation state directory");}},
+        _=>{return Err("navigation state path is not a directory");}
+    }
+    return Ok(null);
+}
+
+fn _historyPath(sessionId:&string,create:bool):Result<string,string> {
+    const home=unsafe readString(_home().address())?;
+    const support=home+"/Library/Application Support";
+    const directory=support+"/TeyraNavigation";
+    if create {_ensureDirectory(support)?;_ensureDirectory(directory)?;}
+    return Ok(directory+"/"+iosSceneHistoryFilename(sessionId)?);
+}
+
+fn _restore(session:&Shared<_Stack>,state:&_Stack):Result<null,string> {
+    if !state.navigation.restoreState {return Ok(null);}
+    const path=_historyPath(state.sessionId,false)?;
+    match kind(path)? {
+        null=>{return Ok(null);},
+        FileKind.File=>{},
+        _=>{return Err("navigation state path is not a file");},
+    }
+    const text=unsafe readIOSSceneHistoryFile(path,IOS_SCENE_SNAPSHOT_BYTES)?;
+    const saved=decodeIOSSceneHistory(state.sessionId,text)?;
+    const history=_history(state.navigation);
+    const origin=state.navigation.inScope(()=>state.navigation.router.origin().get());
+    if origin==NavigationOrigin.External || history.index>0
+        || (history.index==0 && history.entries[0]!=saved.rootUrl) {return Ok(null);}
+    const pending=state.navigation.inScope(()=>state.navigation.router.restore(saved.snapshot));
+    write(session,current=>{current.restore=clone(pending);});
+    return Ok(null);
+}
+
+fn _save(state:&_Stack):Result<null,string> {
+    if !state.navigation.restoreState || !_scopeAlive(state.navigation) {return Ok(null);}
+    const snapshot=state.navigation.inScope(()=>state.navigation.router.snapshot())?;
+    if snapshot.history.index<0 {
+        const path=_historyPath(state.sessionId,false)?;
+        match kind(path)? {FileKind.File=>{removeFile(path)?;},_=>{}}
+        return Ok(null);
+    }
+    const saved=new IOSSceneHistory{
+        sessionId:state.sessionId,rootUrl:snapshot.history.entries[0],snapshot:snapshot
+    };
+    writeTextAtomic(_historyPath(state.sessionId,true)?,encodeIOSSceneHistory(saved)?,AtomicWriteMode.Replace)?;
+    return Ok(null);
+}
+
+export fn IOSNavigationStack.activate(self:&Self):Result<Pointer,string> {
+    if !unsafe onMainThread() {return Err("UIKit navigation must activate on the main thread");}
+    const session=match _session(self.controller){value:Shared<_Stack>=>value,null=>{return Err("UIKit navigation is closed");}};
+    const state=read(session,value=>clone(value));
+    if !_scopeAlive(state.navigation) {return Err("UIKit navigation scope is disposed");}
+    if state.unsubscribe==null {
+        const address=self.controller;
+        const remove=state.navigation.inScope(()=>state.navigation.router.historyCommit().subscribeResult(
+            (commit:&(HistoryCommit|null),_scope:&Scope):Result<null,string>=>{_observe(address,commit);return Ok(null);}
+        ))?;
+        write(session,current=>{current.unsubscribe=clone(remove);});
+    }
+    write(session,current=>{
+        current.active=true;
+        current.dirty=true;
+        if !current.restoreStarted {current.save=current.navigation.restoreState;}
+        current.restoreStarted=true;
+    });
+    if !state.restoreStarted {
+        match _restore(session,state){Ok(_)=>{},Err(message)=>{_report(message);}}
+    }
+    unsafe _syncStack(session)?;
+    return Ok(unsafe iosObject(unsafe fromAddress(self.controller),"topViewController"));
+}
+
+export fn IOSNavigationStack.attach(self:&Self,ui:&IOSUiHost) {
+    match _session(self.controller) {
+        value:Shared<_Stack>=>{write(value,state=>{state.ui=clone(ui);});},
+        null=>{},
+    }
+}
+
+export fn IOSNavigationStack.deactivate(self:&Self) {
+    if !unsafe onMainThread() {return;}
+    const session=match _session(self.controller){value:Shared<_Stack>=>value,null=>{return;}};
+    const state=read(session,value=>clone(value));
+    write(session,current=>{
+        current.active=false;
+        current.transitioning=false;
+        current.nativeBackIndex=-1;
+        current.back=null;
+    });
+    match &state.back {pending:Future<Result<null,string>>=>{pending.cancel();},null=>{}}
+    unsafe _allowBack(self.controller,true);
+    if state.restore==null && state.save {
+        match _save(state){Ok(_)=>{},Err(message)=>{_report(message);}}
+        write(session,current=>{current.save=false;});
+    }
+}
+
+export fn IOSNavigationStack.close(self:&Self) {
+    if !unsafe onMainThread() {return;}
+    self.deactivate();
+    const removed=write(_stacks,stacks=>stacks.remove(self.controller));
+    match removed {
+        value:Shared<_Stack>=>{
+            const state=read(value,current=>clone(current));
+            match &state.unsubscribe {cancel:fn():void=>{cancel();},null=>{}}
+            match &state.restore {pending:Future<Result<bool,string>>=>{pending.cancel();},null=>{}}
+            unsafe iosSet(fromAddress(self.controller),"setDelegate:",fromAddress(0));
+            for (let index=0;index<state.pages.length;index+=1) {unsafe _releasePage(state.pages[index]);}
+        },
+        null=>{},
+    }
+}
+
+unsafe fn _tick(session:&Shared<_Stack>) {
+    const work=read(session,state=>state.active && (state.dirty || state.save || state.nativeBackIndex>=0 || state.back!=null || state.restore!=null));
+    if !work {return;}
+    const state=read(session,value=>clone(value));
+    if !_scopeAlive(state.navigation) {
+        new IOSNavigationStack{controller:state.controller}.deactivate();
+        return;
+    }
+    _purgeSnapshots(session);
+    _startBack(session);
+    match &state.back {
+        pending:Future<Result<null,string>>=>{
+            match pending.poll(){
+                Poll.Pending=>{
+                    if !state.rebuild {_holdBackSource(session,state);return;}
+                    pending.cancel();
+                },
+                Poll.Ready(result)=>{match result {Err(message)=>{_report(message);},Ok(_)=>{}}},
+                Poll.Cancelled=>{},
+            }
+            write(session,current=>{current.back=null;current.dirty=true;current.suppressAnimation=true;});
+            _allowBack(state.controller,true);
+        },
+        null=>{},
+    }
+    match &state.restore {
+        pending:Future<Result<bool,string>>=>{
+            match pending.poll(){
+                Poll.Pending=>{return;},
+                Poll.Ready(result)=>{match result {Err(message)=>{_report(message);},Ok(_)=>{}}},
+                Poll.Cancelled=>{},
+            }
+            write(session,current=>{current.restore=null;});
+        },
+        null=>{},
+    }
+    match _syncStack(session){Ok(_)=>{},Err(message)=>{_report(message);}}
+    const save=write(session,current=>{const ready=current.save;current.save=false;return ready;});
+    if save {match _save(state){Ok(_)=>{},Err(message)=>{_report(message);}}}
+}
+
+export fn tickIOSNavigation() {
+    if !unsafe onMainThread() {return;}
+    const sessions=read(_stacks,stacks=>stacks.values());
+    for (let index=0;index<sessions.length;index+=1) {unsafe _tick(sessions[index]);}
+}

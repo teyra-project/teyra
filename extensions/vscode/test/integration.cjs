@@ -146,6 +146,47 @@ exports.run = async function () {
   const partialKeyword = 'fn main(){ret';
   await replace(document, partialKeyword);
   assert.ok((await complete(partialKeyword.length)).items.some(item => completionLabel(item) === 'return'));
+  const localCode = 'import {value as availableValue} from "./value";\nfn main():int {const selected = 1; return sele;}';
+  await replace(document, localCode);
+  const localSuggestions = (await complete(localCode.lastIndexOf('sele') + 4)).items.map(completionLabel);
+  assert.ok(localSuggestions.includes('selected') && localSuggestions.includes('availableValue'));
+
+  const pendingImport = 'import { ThemePro';
+  await replace(document, pendingImport);
+  const namesBeforeSource = (await complete(pendingImport.length)).items;
+  assert.ok(namesBeforeSource.some(item => completionLabel(item) === 'ThemeProvider' && item.detail === 'std/ui'));
+
+  const moduleDeclaration = 'fn main():int {const editorLocal = 0; return editorLocal;}\ne';
+  await replace(document, moduleDeclaration);
+  const declarationItems = (await complete(moduleDeclaration.length)).items;
+  assert.ok(declarationItems.some(item => completionLabel(item) === 'export fn' && item.insertText instanceof vscode.SnippetString));
+  assert.ok(!declarationItems.some(item => completionLabel(item) === 'editorLocal'));
+
+  await replace(dependency, 'export fn value():int=>9; export const editorChoice="new";');
+  const openImport = 'import {value} from "./value";\nimport {e';
+  await replace(document, openImport);
+  const oneLetterNames = (await complete(openImport.length)).items;
+  assert.ok(oneLetterNames.some(item => completionLabel(item) === 'editorChoice' && item.detail === './value'));
+  assert.ok(oneLetterNames.some(item => completionLabel(item) === 'effect' && item.detail === 'std/reactivity'));
+
+  const openExpression = 'import {value} from "./value";\nfn main():int {const editorLocal = 0; if true {} e; return 0;}';
+  await replace(document, openExpression);
+  const expressionItems = (await complete(openExpression.indexOf(' e;') + 2)).items;
+  assert.ok(expressionItems.some(item => completionLabel(item) === 'editorLocal'));
+  assert.ok(!expressionItems.some(item => completionLabel(item) === 'export fn'));
+  const localAutoImport = expressionItems.find(item => completionLabel(item) === 'editorChoice');
+  assert.deepEqual(localAutoImport?.additionalTextEdits?.map(edit => edit.newText), ['import { editorChoice } from "./value";\n']);
+  await replace(dependency, 'export fn value():int=>9;');
+  report.push('one-letter declaration, lexical, and import suggestions');
+
+  const pendingTag = 'import {Node} from "std/ui";\nfn view():Node => <ThemePro />;';
+  await replace(document, pendingTag);
+  const autoImportItems = (await complete(pendingTag.indexOf('<ThemePro') + '<ThemePro'.length, '<')).items;
+  const autoImport = autoImportItems.find(item => completionLabel(item) === 'ThemeProvider');
+  assert.ok(autoImport, 'a standard component is offered before importing it');
+  assert.deepEqual(autoImport.additionalTextEdits?.map(edit => edit.newText), ['import { ThemeProvider } from "std/ui";\n']);
+  report.push('local names, named imports before from, and JSX auto imports');
+
   await configuration.update('target', 'auto', vscode.ConfigurationTarget.Workspace);
   const partialSdkPath = 'import {JavaVM} from "native/android/J';
   await replace(document, partialSdkPath);
@@ -260,6 +301,21 @@ exports.run = async function () {
   await until(() => vscode.commands.executeCommand('vscode.executeDefinitionProvider', nested.uri, nested.positionAt(nested.getText().lastIndexOf('value'))), values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith(path.join('src','model','value.te'))), 'nested entry alias root');
   await assertImportNavigation(nested, '@/model/value', vscode.Uri.file(path.join(root, 'src', 'model', 'value.te')));
   report.push('nested src/main.te defines the same @/ root as the compiler');
+  const configPath = path.join(root, 'project.json');
+  const writeProject = defaultTarget => fs.writeFile(configPath, JSON.stringify({
+    type: 'app', entry: 'src/main.te', defaultTarget,
+    targets: {mac: 'aarch64-apple-macosx13.0', win: 'x86_64-pc-windows-msvc'}
+  }));
+  await configuration.update('target', 'windows', vscode.ConfigurationTarget.Workspace);
+  await replace(document, original);
+  await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.windows.te')), 'editor target before project.json');
+  await writeProject('mac');
+  await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.macos.te')), 'project.json default target');
+  await writeProject('win');
+  await until(definitions, values => values?.some(value => (value.uri || value.targetUri).fsPath.endsWith('value.windows.te')), 'edited project.json target');
+  await assertImportNavigation(nested, '@/model/value', vscode.Uri.file(path.join(root, 'src', 'model', 'value.te')));
+  await fs.unlink(configPath);
+  report.push('project.json target changes and declared entry aliases are recognized');
   const restartText = 'fn main():int{const resumed="still open";return resumed.length;}';
   await replace(document, restartText);
   const restartHover = document.positionAt(restartText.lastIndexOf('resumed') + 2);

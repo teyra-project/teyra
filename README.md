@@ -10,7 +10,7 @@
 
 [LSP и VS Code](docs/lsp.md): нативный сервер на Teyra, диагностика несохранённых файлов, hover/completion/definitions, JSX и выбор целевой ОС.
 
-[Создание проекта](docs/create-project.md): `teyra create project-name` — интерактивный выбор CLI, библиотеки или UI; для UI выбираются целевые ОС и создаются платформенные файлы.
+Команда `teyra create project-name` создаёт приложение, сервер, низкоуровневую программу или библиотеку. Созданный `project.json` задаёт точку входа и именованные цели сборки. [Создание проекта](docs/create-project.md) · [Манифест проекта](docs/project-json.md)
 
 [Платформенные файлы](docs/platform-modules.md): `.windows.te`/`.linux.te`/`.macos.te`/`.ios.te`/`.android.te`, общий fallback, compiler index и проверка пяти ОС. [Ошибки](docs/errors-result.md): Result/return Err/?, без дублирующего throw; trySort/tryToSorted для callbacks с ошибкой.
 

@@ -1,7 +1,7 @@
 'use strict';
 
 const sourcePattern = '**/*.te';
-const metadataPatterns = ['**/teyra.json', '**/teyra.lock'];
+const metadataPatterns = ['**/project.json', '**/teyra.json', '**/teyra.lock'];
 
 function createWatchers(workspace, RelativePattern) {
   const watchers = [];

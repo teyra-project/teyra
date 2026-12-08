@@ -48,7 +48,7 @@ test('workspace metadata create/change/delete events are watched for every works
   // all flow through workspace/didChangeWatchedFiles.
   for (const watcher of watchers.slice(1)) {
     assert.equal(typeof watcher.dispose, 'function');
-    assert.equal(watcher.glob.pattern === '**/teyra.json' || watcher.glob.pattern === '**/teyra.lock', true);
+    assert.ok(['**/project.json', '**/teyra.json', '**/teyra.lock'].includes(watcher.glob.pattern));
   }
   disposeWatchers(watchers);
   assert.ok(created.every(watcher => watcher.disposed));

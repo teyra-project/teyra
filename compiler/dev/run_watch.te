@@ -1,0 +1,152 @@
+import { canonicalize } from "std/fs";
+import { join, parent } from "std/path";
+import { Child, closeInput, poll, startWithOptions, stop } from "std/process";
+import { clone } from "std/memory";
+import { toString } from "std/text";
+import { buildProject, lookupDevBuild, releaseBuild } from "../build/manager";
+import { BuildProgress, hostedDevTarget, watchMessage } from "../build/progress";
+import { Invocation } from "../cli_args";
+import { waitMillis, writeStderrBytes, writeStdoutBytes } from "../host/platform/io";
+import { LexExtension } from "../lexer_extension";
+import { ModuleFileSelection, ModuleParseCache } from "../modules";
+import { ProjectCompileOptions, ProjectMacroExtension, TestEntry, compileProjectCached } from "../project/driver";
+import { FunctionCalleeFacts } from "../project/frontend";
+import { ProjectManifestFile, legacyManifestName, projectManifestName } from "../project/manifest";
+import { ProfileKind, ProjectProfile } from "../project/profile";
+import { invocationWithProfileTarget, resolveInvocationProfile } from "../project/profile_command";
+import { ProjectSourceSnapshot } from "../project/source_snapshot";
+import { changedPaths, snapshot, snapshotPaths } from "./watch";
+
+struct Revision {
+    program: string;
+    dependencies: string[];
+    sources: ProjectSourceSnapshot[];
+    selections: ModuleFileSelection[];
+}
+
+fn revision<Hook: LexExtension, Extension: ProjectMacroExtension>(invocation: &Invocation, entry: &string,
+    hook: Hook, extension: &mut Extension, cache: &mut ModuleParseCache): Result<Revision, string> {
+    const profile = resolveInvocationProfile(invocation, entry)?;
+    if profile.kind == ProfileKind.Library || !hostedDevTarget(profile.target) {
+        return Err("--watch requires a hosted native executable");
+    }
+    const effective = invocationWithProfileTarget(invocation, profile);
+    const progress = BuildProgress.start(entry);
+    progress.phase("check build cache");
+    let config = "";
+    match lookupDevBuild(effective, entry, profile) {
+        Ok(found) => {
+            config = found.config;
+            match &found.program {
+                program: string => {
+                    progress.ready(true);
+                    return Ok(new Revision { program: program, dependencies: clone(found.dependencies),
+                        sources: clone(found.sources), selections: clone(found.selections) });
+                },
+                null => {},
+            }
+        },
+        Err(_) => {},
+    }
+    const options = new ProjectCompileOptions { entry: entry, sourceRoot: clone(&invocation.sourceRoot),
+        replayableLexer: invocation.replayableLexer, target: clone(profile.target), library: false, dev: false,
+        emit: true, tests: TestEntry.None, profile: profile, splitDev: true, progress: clone(progress) };
+    let facts: FunctionCalleeFacts[] = [];
+    const compiled = compileProjectCached(options, hook, extension, facts, cache)?;
+    const built = buildProject(compiled, effective, entry, false, progress, config)?;
+    progress.ready(built.cached);
+    const program = clone(built.path);
+    releaseBuild(built)?;
+    let dependencies: string[] = [];
+    for (let i = 0; i < compiled.sources.length; i += 1) { dependencies.push(compiled.sources[i].path); }
+    for (let i = 0; i < compiled.selections.length; i += 1) { dependencies.push(compiled.selections[i].path); }
+    return Ok(new Revision { program: program, dependencies: dependencies, sources: clone(compiled.sources),
+        selections: clone(compiled.selections) });
+}
+
+fn launch(program: &string, args: &string[]): Result<Child, string> {
+    // Share the terminal's process group so Ctrl+C reaches both processes.
+    const child = startWithOptions(program, args, ".", [], false, false)?;
+    match closeInput(child) {
+        Ok(_) => { return Ok(child); },
+        Err(message) => { stop(child); return Err(message); },
+    }
+}
+
+fn drain(child: &Child): Result<bool, string> {
+    const data = poll(child)?;
+    writeStdoutBytes(data.output)?;
+    writeStderrBytes(data.error)?;
+    if data.closed {
+        match data.exitStatus {
+            status: int => { if status != 0 { watchMessage("process exited with status " + toString(status), true); } },
+            null => {},
+        }
+    }
+    return Ok(data.closed);
+}
+
+export fn runWatched<Hook: LexExtension, Extension: ProjectMacroExtension>(invocation: &Invocation, path: &string,
+    initial: &ProjectProfile, hook: Hook, extension: &mut Extension): Result<int, string> {
+    const entry = canonicalize(path)?;
+    let root = match parent(entry)? {
+        directory: string => directory,
+        null => { return Err("watched entry has no parent directory"); },
+    };
+    match &initial.manifest { manifest: ProjectManifestFile => { root = manifest.root; }, null => {} }
+    const always = [entry, join(root, projectManifestName)?, join(root, legacyManifestName)?];
+    let dependencies = clone(always);
+    let baseline = snapshot(root, dependencies)?;
+    let cache = ModuleParseCache.make();
+    let child: Child | null = null;
+    defer { match &child { running: Child => { stop(running); }, null => {} } }
+    let rebuild = true;
+    let watchAll = true;
+    watchMessage("watching for changes · Ctrl+C to stop", false);
+    while true {
+        if rebuild {
+            match revision(invocation, entry, clone(hook), extension, cache) {
+                Ok(output) => {
+                    dependencies = clone(always);
+                    dependencies.pushAll(output.dependencies);
+                    baseline = snapshotPaths(dependencies)?;
+                    baseline.noteCompiled(output.sources)?;
+                    baseline.noteSelections(output.selections);
+                    watchAll = false;
+                    match &child { running: Child => { stop(running); }, null => {} }
+                    child = launch(output.program, invocation.programArgs)?;
+                    watchMessage("started " + output.program, false);
+                },
+                Err(message) => {
+                    watchMessage("build failed\n" + message, true);
+                    if !watchAll {
+                        let expanded = snapshot(root, dependencies)?;
+                        expanded.keepTrackedFrom(baseline);
+                        baseline = expanded;
+                        watchAll = true;
+                    }
+                },
+            }
+        }
+        // Keep forwarding the running program's logs while debouncing saves.
+        for (let step = 0; step < 5; step += 1) {
+            let closed = false;
+            match &child {
+                running: Child => { closed = drain(running)?; if closed { stop(running); } },
+                null => {},
+            }
+            if closed { child = null; }
+            waitMillis(30)?;
+        }
+        let current = snapshotPaths(dependencies)?;
+        if watchAll { current = snapshot(root, dependencies)?; }
+        const changes = changedPaths(baseline, current);
+        rebuild = changes.length > 0;
+        if rebuild {
+            let details = changes[0];
+            if changes.length > 1 { details += " (+" + toString(changes.length - 1) + " more)"; }
+            watchMessage("changed " + details, false);
+        }
+        baseline = current;
+    }
+}

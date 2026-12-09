@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 
@@ -67,6 +68,18 @@ def test_workers(compiler, root, environment):
         line for line in parallel.splitlines() if line.startswith('error:')]
 
 
+def test_incremental_cache_miss(compiler, root, environment):
+    if sys.platform not in ('darwin', 'linux'):
+        return
+    cache = root / 'empty-sdk'
+    cache.mkdir()
+    gate = Path(__file__).with_name('dev_function_incremental_gate.py')
+    result = subprocess.run([sys.executable, '-B', str(gate), str(compiler)],
+                            env={**environment, 'TEYRA_SDK_CACHE': str(cache), 'TEYRA_BUILD_PROGRESS': 'plain'},
+                            capture_output=True, text=True, timeout=240)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('compiler', type=Path)
@@ -80,6 +93,7 @@ def main():
         root = Path(directory)
         test_package(arguments.compiler.resolve(), root, environment)
         test_workers(arguments.compiler.resolve(), root, environment)
+        test_incremental_cache_miss(arguments.compiler.resolve(), root, environment)
     print('checked SDK gate passed')
 
 

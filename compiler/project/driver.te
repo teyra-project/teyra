@@ -6,6 +6,14 @@ import { clone } from "std/memory";
 import { canonicalize } from "std/fs";
 import { parent } from "std/path";
 import { Span } from "../source";
+import { ExprKind, ModuleItemKind } from "../ast";
+import { Map } from "std/maps";
+import { DevFunction, devFunctionBodyIsLocal, devFunctionItem, devFunctionSignature } from "./dev_functions";
+import { ProjectChecker } from "../semantic/project_checker";
+import { NominalFrontend } from "../semantic/nominal_world";
+import { CheckedSignatures } from "../semantic/signatures";
+import { ProjectQueryScheduler } from "./query_scheduler";
+import { CheckedNativeOptions, emitDevFunction } from "../llvm/project";
 import { Target, targetIsWasm, targetIsWasi } from "../target";
 import { ModuleError, ModuleFileSelection, ModuleGraph, ModuleParseCache, VirtualModuleProvider, loadFreestandingModuleGraphCachedWithSources, loadFullModuleGraphCachedWithSources, loadFullTestModuleGraphCachedWithSources } from "../modules";
 import { TestFunction, collectTests, testEntryName } from "../test/entry";
@@ -17,7 +25,7 @@ import { PlainSyntaxHost, noSyntaxExtensions } from "../plain_syntax_host";
 import { ConstBinding, ModuleTokenStreams } from "../const_eval";
 import { TypeStore, SemanticType } from "../semantic/types";
 import { DeclarationError } from "../semantic/declarations";
-import { FunctionCalleeFacts, ProjectKindPreparation, prepareProjectKindsWithTokens } from "./frontend";
+import { FunctionCalleeFacts, ProjectKindPreparation, prepareProjectKindsWithTokens, finalizeProjectFrontend } from "./frontend";
 import { CheckedProject, checkPreparedProjectBorrowed, checkPreparedProjectWithProfile, projectTypeStore } from "./check";
 import { EntryContract, legacyEntryContract } from "./seed";
 export { EntryContract } from "./seed";
@@ -64,6 +72,7 @@ export struct ProjectCompileOptions {
     replayableLexer: bool = false;
     splitDev: bool = false;
     directSplit: bool = false;
+    incremental: bool = false;
     progress: BuildProgress = new BuildProgress {};
     componentExports: WasmComponentExports = new WasmComponentExports {};
     profile: ProjectProfile | null = null;
@@ -526,7 +535,7 @@ export fn compileProjectCached<Hook: LexExtension, Extension: ProjectMacroExtens
                         match &profile { value: ProjectProfile => { entryKind = value.entryKind(); allocatorKind = value.allocatorKind(); }, null => {} }
                         match emitCheckedProfileReporting(store, value.frontend.catalog.world, projectGraph, value.checker, value.roots, plans.dynamic, plans.asynchronous, descriptors,
                             clone(plans.devEntry),entry, options.library, options.dev, targetIsWasm(&options.target), targetIsWasi(&options.target),
-                            failure,clone(options.target),options.componentExports,entryKind,allocatorKind,options.coverage,options.splitDev,options.directSplit,options.progress) {
+                            failure,clone(options.target),options.componentExports,entryKind,allocatorKind,options.coverage,options.splitDev,options.directSplit,options.progress,options.incremental) {
                             Ok(output) => { native = output; },
                             Err(message) => { match clone(failure.issue) { value: ReferenceDiagnostic => { issue = value; }, null => { return Err( message); } } },
                         }
@@ -567,4 +576,170 @@ export fn compileProjectCached<Hook: LexExtension, Extension: ProjectMacroExtens
             }, null => { return Err( "project kind preparation is missing"); } }
         }, null => { return Err( "project macro expansion is missing"); } }
     }, null => { return Err( "project graph is missing"); } }
+}
+
+fn sameBytes(left: &u8[], right: &u8[]): bool {
+    if left.length != right.length { return false; }
+    for (let i = 0; i < left.length; i += 1) {
+        if left[i] != right[i] { return false; }
+    }
+    return true;
+}
+
+// Compare the actual loader inputs, not a second read of the paths that may
+// have changed while parsing was in progress.
+fn graphMatches(graph: &ModuleGraph, expected: &ProjectSourceSnapshot[]): bool {
+    let paths = Map<string, int>.make();
+    for (let i = 0; i < expected.length; i += 1) { paths.set(expected[i].path, i); }
+    for (let i = 0; i < graph.modules.length; i += 1) {
+        const module = &graph.modules[i];
+        if startsWith(module.path, "@") { continue; }
+        const position = paths.get(module.path) ?? -1;
+        if position < 0 || expected[position].absent || !sameBytes(module.source.fileBytes(), expected[position].bytes) {
+            return false;
+        }
+    }
+    for (let i = 0; i < graph.inputs.length; i += 1) {
+        const input = &graph.inputs[i];
+        const position = paths.get(input.path) ?? -1;
+        if position < 0 || expected[position].absent != input.absent || !sameBytes(input.bytes, expected[position].bytes) {
+            return false;
+        }
+    }
+    for (let i = 0; i < graph.absentSources.length; i += 1) {
+        const position = paths.get(graph.absentSources[i]) ?? -1;
+        if position < 0 || !expected[position].absent { return false; }
+    }
+    return true;
+}
+
+fn findDevFunction(graph: &ModuleGraph, module: int, candidate: &DevFunction): int {
+    for (let i = 0; i < graph.modules[module].syntax.items.length; i += 1) {
+        const item = &graph.modules[module].syntax.items[i];
+        if item.span.end != candidate.bodyEnd { continue; }
+        match &item.kind {
+            ModuleItemKind.Function(function) => {
+                if function.name.start == candidate.nameStart && function.bodyStart == candidate.bodyStart &&
+                    devFunctionItem(graph, module, i) { return i; }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+// Retained JSX patch keys contain source byte offsets. A full build is
+// needed when a body edit shifts later JSX in the same file or introduces
+// syntax expansion inside the function being replaced.
+fn retainsSyntaxOffsets(graph: &ModuleGraph, module: int, candidate: &DevFunction, offsetsChanged: bool): bool {
+    const expressions = &graph.modules[module].syntax.expressions;
+    for (let i = 0; i < expressions.length; i += 1) {
+        const node = &expressions[i];
+        if node.span.start < candidate.bodyStart { continue; }
+        const inside = node.span.start < candidate.bodyEnd;
+        match &node.kind {
+            ExprKind.ExtensionFragment(_) => { if inside || offsetsChanged { return false; } },
+            ExprKind.MacroCall(_) => { if inside { return false; } },
+            _ => {},
+        }
+    }
+    return true;
+}
+
+export fn compileDevFunction<Hook: LexExtension, Extension: ProjectMacroExtension>(options: &ProjectCompileOptions,
+    profile: &ProjectProfile, hook: Hook, extension: &mut Extension, cache: &mut ModuleParseCache,
+    candidate: &DevFunction, expected: &ProjectSourceSnapshot[], offsetsChanged: bool): Result<string | null, string> {
+    const entry = canonicalize(options.entry)?;
+    const root = match &options.sourceRoot {
+        value: string => canonicalize(value)?,
+        null => match parent(entry)? {
+            folder: string => folder,
+            null => { return Err("entry source has no parent directory"); },
+        },
+    };
+    options.progress.phase("load incremental sources");
+    cache.captureSelections(true);
+    let graph = match loadFullModuleGraphCachedWithSources(root, entry, options.target, hook, extension, cache) {
+        Ok(loaded) => loaded,
+        Err(error) => { return Err(moduleError(error)); },
+    };
+    if !graphMatches(graph, expected) { return Ok(null); }
+    let owner = -1;
+    for (let i = 0; i < graph.modules.length; i += 1) {
+        if graph.modules[i].path == candidate.path { owner = i; break; }
+    }
+    if owner < 0 || findDevFunction(graph, owner, candidate) < 0 || !retainsSyntaxOffsets(graph, owner, candidate, offsetsChanged) {
+        return Ok(null);
+    }
+
+    options.progress.phase("prepare incremental declarations");
+    const expanded = match extension.expandProject(graph, options.target) {
+        Ok(value) => value,
+        Err(error) => { return Err(macroError(error)); },
+    };
+    const item = findDevFunction(graph, owner, candidate);
+    if item < 0 || !devFunctionBodyIsLocal(graph, owner, item) { return Ok(null); }
+    const layerRoot = profileRoot(profile, root);
+    match checkProfileBuiltinLayers(profile, graph, layerRoot) {
+        Ok(_) => {}, Err(problem) => { return Err(profileFailure(graph, problem)); },
+    }
+    match checkPlatformFeatureRequired(profile, graph, layerRoot) {
+        Ok(_) => {}, Err(problem) => { return Err(profileFailure(graph, problem)); },
+    }
+    match checkPlatformMmioAccess(profile, graph, layerRoot) {
+        Ok(_) => {}, Err(problem) => { return Err(profileFailure(graph, problem)); },
+    }
+
+    let store = projectTypeStore(options.target);
+    let tokens = ModuleTokenStreams.make();
+    if options.replayableLexer || cache.hasReplayableLexer() { tokens = ModuleTokenStreams.makeWithReplayableLexer(); }
+    const input = match prepareProjectKindsWithTokens(store, graph, expanded, hook, [], tokens) {
+        Ok(value) => value,
+        Err(error) => { return Err(declarationError(graph, error, expanded)); },
+    };
+    let frontend = match finalizeProjectFrontend(store, graph, input) {
+        Ok(value) => value,
+        Err(error) => { return Err(declarationError(graph, error, expanded)); },
+    };
+    let declaration = -1;
+    let offset = 0;
+    for (let i = 0; i < owner; i += 1) { offset += frontend.declarations.modules[i].functions.length; }
+    const drafts = &frontend.declarations.modules[owner].functions;
+    for (let i = 0; i < drafts.length; i += 1) {
+        if drafts[i].item == item { declaration = offset + i; break; }
+    }
+    if declaration < 0 { return Ok(null); }
+
+    options.progress.phase("check edited function");
+    const scopes = expanded.scopeCatalog();
+    let checker = match ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>.makeBorrowed(store, graph, expanded, scopes,
+        frontend.declarations, [], hook, clone(input.tokens)) {
+        Ok(value) => value,
+        Err(error) => { return Err(error.message); },
+    };
+    match checker.installDefaultKinds(frontend.defaults) {
+        Ok(_) => {}, Err(error) => { return Err(error.message); },
+    }
+    let scheduler = ProjectQueryScheduler.make();
+    const span = &graph.modules[owner].syntax.items[item].span;
+    let instance = -1;
+    match scheduler.seedConcrete(checker, store, frontend.catalog.world, declaration, true, span) {
+        Ok(found) => { instance = found ?? -1; },
+        Err(error) => { return Err(error.message); },
+    }
+    if instance < 0 { return Ok(null); }
+    match scheduler.complete(checker, store, frontend.catalog.world, instance, span) {
+        Ok(_) => {}, Err(error) => { return Err(error.message); },
+    }
+
+    const checked = checker.checkedView();
+    if checked.length != 1 || checked[0].module != owner || checked[0].item != item ||
+        checker.checkedLambdasView().length > 0 || checker.checkedDefaultsView().length > 0 ||
+        (devFunctionSignature(store, checked[0])? ?? "") != candidate.signature {
+        return Ok(null);
+    }
+    options.progress.phase("check references and emit edited function");
+    const native = new CheckedNativeOptions { source: entry, entry: null, library: false, dev: false, wasm: false, wasi: false,
+        target: clone(options.target) };
+    return emitDevFunction(store, frontend.catalog.world, graph, checked, candidate, native);
 }

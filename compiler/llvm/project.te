@@ -19,7 +19,7 @@ import { WasmComponentExports, selectsComponentExport } from "../wasm/component_
 import { DeclarationError } from "../semantic/declarations";
 import { checkedTypeRoots } from "../semantic/reference_presence";
 import { ReferenceProjectResult, ReferenceDiagnostic } from "../reference/project";
-import { prepareReferenceProject } from "../reference/project_prepare";
+import { prepareReferenceDevFunction, prepareReferenceProject } from "../reference/project_prepare";
 import { NativeTypeCatalog, canonicalNativeDescriptor, llvmFunctionSymbol, llvmType, llvmWords, maximumNativeModuleTypes } from "./types";
 import { LinkManifest, LinkSymbol, LinkInterface, LinkDependency } from "../link_manifest";
 import { objectFunctionSymbol, objectNativeTypeSymbol } from "../native/symbol_abi";
@@ -40,7 +40,7 @@ import { NativeDescriptors } from "./dynamic";
 import { NativeExpressionBodyIndex, NativeExpressionRuntimeHost, syntheticNativeRoots } from "./expression_host";
 import { NativeBodyOutput, emitNativeFunction, lowerNativeValueMatchBlock } from "./statements";
 import { emitNativeDefault, emitNativeLambda } from "./synthetic_bodies";
-import { LlvmFunctionPlan, LlvmExternalFunction, LlvmModulePlan, emitLlvmModule } from "./module";
+import { LlvmFunctionPlan, LlvmExternalFunction, LlvmModulePlan, declareLlvmFunction, emitLlvmModule } from "./module";
 import { NativeIrSections } from "../native/ir_split";
 import { HardwareDispatchEntry, HardwareDispatchPlan, hardwareDispatchPlan, hardwareDispatchArch } from "./hardware_dispatch";
 import { FfiPlan, validateFfiPlan } from "../semantic/ffi";
@@ -61,6 +61,7 @@ import {ProfileAllocatorKind, ProfileEntryKind} from "../profile/entry";
 
 import { NativeExpressionIndex } from "./expression_index";
 import { BuildProgress } from "../build/progress";
+import { DevFunction, collectDevFunctions } from "../project/dev_functions";
 import { HostedRuntimeUse } from "../runtime/sources";
 
 export struct CheckedNativeOptions {
@@ -74,6 +75,7 @@ export struct CheckedNativeOptions {
     coverage: bool = false;
     splitDev: bool = false;
     directSplit: bool = false;
+    incremental: bool = false;
     progress: BuildProgress = new BuildProgress {};
 }
 export struct CheckedNativeOutput {
@@ -96,6 +98,7 @@ export struct CheckedNativeOutput {
     entrySymbol: string = "";
     hostedRuntimeUse: HostedRuntimeUse | null = null;
     irSections: NativeIrSections | null = null;
+    devFunctions: DevFunction[] = [];
 }
 struct Roots { values: int[]; seen: Map<int, int>; }
 fn fallback(): Span => new Span { start: 0, end: 0, line: 1, column: 1 };
@@ -903,12 +906,16 @@ fn lowerCheckedNativeProjectValidated<External: SemanticWorldExtension>(store: &
         object.verify()?;
         nativeObject = object.serialize()?;
     }
+    let devFunctions: DevFunction[] = [];
+    if options.incremental {
+        devFunctions = collectDevFunctions(store, graph, bodies, referenceResult)?;
+    }
     let hostedRuntimeUse: HostedRuntimeUse | null = null;
     if options.splitDev { hostedRuntimeUse = runtimeUse; }
     return Ok(new CheckedNativeOutput { ir: ir, ffi: cSource, ffiNeedsHeaders: needsHeaders, header: header, records: records,
         references: clone(referenceResult), linkManifest: linkManifest, interfaces: interfaceText,
         checkedFacts: factsText, nativeObject: nativeObject, splitDev: options.splitDev, functionSymbols: functionSymbols, entrySymbol: entrySymbol,
-        hostedRuntimeUse: hostedRuntimeUse, irSections: clone(emission.sections) });
+        hostedRuntimeUse: hostedRuntimeUse, irSections: clone(emission.sections), devFunctions: devFunctions });
 }
 
 // Full-project checking is complete before this point. Reachable dynamic
@@ -1013,4 +1020,87 @@ export fn lowerCheckedWholeProject<External: SemanticWorldExtension>(store: &mut
     const native = lowerCheckedNativeProjectValidated(store, world, graph, reachable.functions, reachable.lambdas, reachable.defaults,
         selected.dynamic, selected.asynchronous, descriptorRoots, boundaries, options, references)?;
     return Ok(new CheckedWholeProjectOutput { native: native, boundaries: boundaries });
+}
+
+fn devCalleeDeclarations(store: &TypeStore, body: &CheckedFunctionBody, candidate: &DevFunction): Result<LlvmExternalFunction[] | null, string> {
+    let retained = Map<string, int>.make();
+    for (let i = 0; i < candidate.callees.length; i += 1) { retained.set(candidate.callees[i].name, i); }
+    let seen = Map<string, bool>.make();
+    let externals: LlvmExternalFunction[] = [];
+    const calls = body.state.checked.callsView();
+    for (let i = 0; i < calls.length; i += 1) {
+        const call = &calls[i];
+        if call.dispatch == CallDispatch.Intrinsic { continue; }
+        if call.dispatch != CallDispatch.Direct || call.defaults.length > 0 { return Ok(null); }
+        const index = retained.get(call.function) ?? -1;
+        if index < 0 { return Ok(null); }
+        const target = &candidate.callees[index];
+        if target.path != call.functionModule || target.signature != store.typeIdentity(call.signature)? { return Ok(null); }
+        if !seen.has(call.function) {
+            externals.push(new LlvmExternalFunction { name: clone(call.function), signature: call.signature });
+            seen.set(call.function, true);
+        }
+    }
+    return Ok(externals);
+}
+
+// Use the same owner/lifetime proof and code generator as a whole build. The
+// resulting translation unit owns its literal data and has only one public
+// definition, with the exact name used by the cached caller objects.
+export fn emitDevFunction<External: SemanticWorldExtension>(store: &mut TypeStore, world: &mut SemanticWorld<External>,
+    graph: &ModuleGraph, bodies: &CheckedFunctionBody[], previous: &DevFunction, options: &CheckedNativeOptions): Result<string | null, string> {
+    if bodies.length != 1 { return Ok(null); }
+    const body = &bodies[0];
+    const module = &graph.modules[body.module];
+    if module.path != previous.path { return Ok(null); }
+    const span = &module.syntax.items[body.item].span;
+    let runtime = new HostedRuntimeUse {};
+    collectHostedRuntimeUse(body.state, runtime);
+    if runtime.ui || runtime.process || runtime.memoryChecks || body.state.checked.contexts().length > 0 ||
+        usesWasiStdio(body.state) || usesRuntimeSymbol(body.state, "__teyra_wasi_read_stdin") {
+        return Ok(null);
+    }
+
+    const callees = match devCalleeDeclarations(store, body, previous)? {
+        values: LlvmExternalFunction[] => values,
+        null => { return Ok(null); },
+    };
+    let leafNames: string[] = [];
+    let declarations: string[] = [];
+    for (let i = 0; i < callees.length; i += 1) {
+        leafNames.push(callees[i].name);
+        declarations.push(declareLlvmFunction(store, callees[i])?);
+    }
+    let dynamic = NativeDynamicPlan.make();
+    dynamic.seal()?;
+    const references = prepareReferenceDevFunction(store, world, graph, bodies, dynamic, leafNames)?;
+    if !references.hasEmptyEffects(body.name) { return Ok(null); }
+    let descriptors = new Roots { values: [], seen: Map<int, int>.make() };
+    queryDescriptors(store, body.state, descriptors)?;
+    if descriptors.values.length > 0 { return Ok(null); }
+    let roots = new Roots { values: [], seen: Map<int, int>.make() };
+    bodyRoots(store, bodies, roots, false)?;
+    const records = prepareNativeTypes(store, world, roots.values, span)?;
+    const codegen = nativeCodegenTarget(options);
+    let globals = LlvmGlobals.make();
+    globals.setPointerBits(codegen.pointerBits)?;
+    globals.setArrayBits(codegen.pointerBits)?;
+    const defaults: CheckedFieldDefault[] = [];
+    const lambdas: CheckedLambda[] = [];
+    const expressionIndex = NativeExpressionBodyIndex.make(defaults, lambdas);
+    const asynchronous = NativeAsyncPlan.make();
+    let host = NativeExpressionRuntimeHost<External>.make(defaults, lambdas, expressionIndex, dynamic, asynchronous, lowerNativeValueMatchBlock);
+    const nodes = NativeExpressionIndex.make(module.syntax)?;
+    const output = emitNativeFunction(host, globals, store, world, records, body, module.source, module.syntax, nodes, span, references, false, false)?;
+    if output.adapters.length > 0 || output.support.length > 0 ||
+        output.function.body.includes("@__teyra_process_arg") { return Ok(null); }
+    let fragment = clone(output.function);
+    fragment.name = clone(previous.name);
+    const plan = new LlvmModulePlan { source: options.source, functions: [fragment], externals: [], adapters: [],
+        entry: null, library: true, dev: false, wasm: false, wasi: false, nativeExports: false, asyncEntry: null,
+        externalFunctions: [clone(previous.name)], extraRoots: [], supportGlobals: [], supportBodies: declarations,
+        targetHeader: codegen.header, pointerBits: codegen.pointerBits, debugInfo: false };
+    let nativeDescriptors = NativeDescriptors.make();
+    const emission = emitLlvmModule(store, records, dynamic, nativeDescriptors, globals, plan, false)?;
+    return Ok(clone(emission.ir));
 }

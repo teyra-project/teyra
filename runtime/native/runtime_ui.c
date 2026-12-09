@@ -232,20 +232,35 @@ static int ui_load(void) {
     void *capture_symbol=ui_symbol(library,"vr_ui_capture_tab");memcpy(&ui_capture_tab,&capture_symbol,sizeof(void *));
     ui_library=library;ui_runtime_cleanup=ui_close;return 1;
 }
+#ifdef TEYRA_DESKTOP_HMR
+static int vr_hot_enabled(void);
+static void vr_hot_start(void);
+static void vr_hot_poll(void);
+#endif
 typedef struct {void *body;VUiAdapter adapter;VTask *owner;int invalid_text,scheduler_error;} VUiCall;
 static int64_t ui_next_wakeup(void *opaque) {
     VUiCall *call=opaque;
     if(call->owner && call->owner->cancelled)return -2;
     if(task_current!=call->owner)vr_fail(15);
     timer_ready();if(task_head)return 0;
-    if(!task_timer_len)return -1;
+#ifdef TEYRA_DESKTOP_HMR
+    const int64_t idle=vr_hot_enabled()?75:-1;
+#else
+    const int64_t idle=-1;
+#endif
+    if(!task_timer_len)return idle;
     uint64_t now=vr_time_monotonic(),deadline=task_timers[0]->deadline;
     if(deadline<=now)return 0;
-    uint64_t delay=deadline-now;return delay>(uint64_t)INT64_MAX?INT64_MAX:(int64_t)delay;
+    uint64_t delay=deadline-now;
+    if(idle>0 && delay>(uint64_t)idle)return idle;
+    return delay>(uint64_t)INT64_MAX?INT64_MAX:(int64_t)delay;
 }
 static int32_t ui_callback(void *opaque,const VUiEvent *event) {
     VUiCall *call=opaque;if(!event||event->text_len>16u*1024u*1024u||(!event->text&&event->text_len)){call->invalid_text=1;return -1;}
     if(task_current!=call->owner){call->scheduler_error=1;return -1;}
+#ifdef TEYRA_DESKTOP_HMR
+    if(event->kind==12)vr_hot_poll();
+#endif
     if(event->kind==12 && (task_head||task_timer_len) && ui_task_pump(64)<0){call->scheduler_error=1;return -1;}
     if(call->owner && call->owner->cancelled)return 0;
     VStr *text=decode_utf8(event->text,event->text_len);if(!text){call->invalid_text=1;return -1;}
@@ -259,6 +274,9 @@ static int32_t ui_callback(void *opaque,const VUiEvent *event) {
 void vr_ui_runtime_run(VResult *out,const VStr *title,int32_t width,int32_t height,void *body,VUiAdapter adapter) {
     if(!ui_load()){result_error(out,ui_incompatible?"native UI service ABI is incompatible with this program":"native UI service is unavailable; place it beside the executable or set TEYRA_UI_LIBRARY");return;}
     size_t length=0;unsigned char *bytes=ui_encode_text(title,&length);if(!bytes){result_error(out,"window title conversion failed");return;}
+#ifdef TEYRA_DESKTOP_HMR
+    vr_hot_start();
+#endif
     VUiCall call={body,adapter,task_current,0,0};int32_t status=ui_run(ui_callback,&call,bytes,length,width,height,ui_next_wakeup);free(bytes);
     if(call.invalid_text){result_error(out,"native UI event contains invalid UTF-8");return;}
     if(call.scheduler_error){result_error(out,"native UI cannot poll tasks in the current synchronous context");return;}

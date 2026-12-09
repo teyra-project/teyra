@@ -1,0 +1,190 @@
+import { kind, FileKind, readFileTextBounded, removeFile } from "std/fs";
+import { AtomicWriteMode, writeTextAtomic } from "std/fs/atomic";
+import { Map } from "std/maps";
+import { clone } from "std/memory";
+import { join } from "std/path";
+import { fromUtf8, toString } from "std/text";
+import { monotonicNanos } from "std/time";
+import { snapshotUnchanged } from "../build/manager";
+import { BuildProgress, watchMessage } from "../build/progress";
+import { Invocation } from "../cli_args";
+import { environment, waitMillis } from "../host/platform/io";
+import { LexExtension } from "../lexer_extension";
+import { ModuleFileSelection, ModuleParseCache, verifyModuleSelections } from "../modules";
+import { HotCatalog, hotBodyStamp } from "../native/hot_catalog";
+import { HotIrPatch, NativeIrSections, desktopHotPatch, focusedHotPatch } from "../native/ir_split";
+import { linkDesktopHotPatch } from "../native/toolchain";
+import { llvmFunctionSymbol } from "../llvm/types";
+import { DevFunction, devBodyChange } from "../project/dev_functions";
+import { ProjectCompileOptions, ProjectMacroExtension, compileDevFunction, compileProjectCached } from "../project/driver";
+import { NativeProjectOutput } from "../project/native";
+import { ProjectProfile } from "../project/profile";
+import { ProjectSourceSnapshot } from "../project/source_snapshot";
+import { sameBytes } from "../project/source_snapshot";
+import { setJsxDevelopment } from "./jsx_config";
+import { setNativeDevelopment } from "./native_config";
+
+export struct NativeWatch {
+    catalog: HotCatalog;
+    focused: DevFunction[];
+    selections: ModuleFileSelection[];
+    revision: int = 0;
+    bodies: Map<string, string> = Map<string, string>.make();
+}
+export fn NativeWatch.make(catalog: &HotCatalog, selections: &ModuleFileSelection[]): Self =>
+    new Self { catalog: clone(catalog), focused: clone(catalog.focused), selections: clone(selections) };
+
+fn editedCandidate(candidates: &DevFunction[], before: &ProjectSourceSnapshot,
+    after: &ProjectSourceSnapshot): int {
+    const change = devBodyChange(before.bytes, after.bytes);
+    let selected = -1;
+    for (let i = 0; i < candidates.length; i += 1) {
+        const fnNote = &candidates[i];
+        if fnNote.path != after.path || fnNote.bodyStart > change.start || fnNote.bodyEnd < change.end { continue; }
+        if selected >= 0 { return -1; }
+        selected = i;
+    }
+    return selected;
+}
+
+fn updateFocused(candidates: &mut DevFunction[], candidate: &DevFunction, slot: int, shift: int) {
+    candidates[slot].bodyEnd = candidate.bodyEnd;
+    if shift == 0 { return; }
+    for (let i = 0; i < candidates.length; i += 1) {
+        const current = &mut candidates[i];
+        if i == slot || current.path != candidate.path || current.bodyStart <= candidate.bodyStart { continue; }
+        current.nameStart += shift;
+        current.bodyStart += shift;
+        current.bodyEnd += shift;
+    }
+}
+
+fn requireSameInputs(before: &ProjectSourceSnapshot[], after: &ProjectSourceSnapshot[]): Result<null, string> {
+    if before.length != after.length { return Err("source inventory changed · restart required"); }
+    let indices = Map<string, int>.make();
+    for (let i = 0; i < before.length; i += 1) { indices.set(before[i].path, i); }
+    for (let i = 0; i < after.length; i += 1) {
+        const input = &after[i];
+        const index = indices.get(input.path) ?? -1;
+        if index < 0 || before[index].absent != input.absent || before[index].standardBundle != input.standardBundle ||
+            !sameBytes(before[index].bytes, input.bytes) {
+            return Err(input.path + ": input changed while checking native patch");
+        }
+    }
+    return Ok(null);
+}
+
+fn installPatch(watch: &mut NativeWatch, invocation: &Invocation, options: &ProjectCompileOptions,
+    patch: &HotIrPatch, directory: &string, inputs: &ProjectSourceSnapshot[],
+    remaining: &fn(): Result<int | null, string>): Result<null, string> {
+    if patch.functions == 0 { return Ok(null); }
+    watch.revision += 1;
+    const revision = toString(watch.revision);
+    const image = join(directory, "image-" + revision)?;
+    const input = join(directory, "patch.ll")?;
+    defer { const removedInput = removeFile(input); }
+    defer { const removedImage = removeFile(image); }
+    const clang = environment("TEYRA_CLANG")? ?? "clang";
+    options.progress.phase("link native patch");
+    linkDesktopHotPatch(clang, options.target, invocation.target, patch.ir, input, image)?;
+    snapshotUnchanged(inputs)?;
+    verifyModuleSelections(watch.selections)?;
+    options.progress.phase("activate native patch");
+    const receipt = join(directory, "receipt-" + revision)?;
+    writeTextAtomic(join(directory, "request")?, revision + "\n", AtomicWriteMode.Replace)?;
+    // The application acknowledges the commit on its UI thread. Stay on
+    // this transaction until the host responds or its process exits.
+    while true {
+        if remaining()? != null { return Err("application exited before acknowledging the native patch"); }
+        match kind(receipt)? {
+            FileKind.File => {
+                const status = readFileTextBounded(receipt, 4096)?;
+                removeFile(receipt)?;
+                if status == "ok\n" { return Ok(null); }
+                return Err(status);
+            },
+            _ => {},
+        }
+        waitMillis(20)?;
+    }
+}
+
+export fn compileNativeRevision<Hook: LexExtension, Extension: ProjectMacroExtension>(watch: &mut NativeWatch,
+    invocation: &Invocation, project: &ProjectCompileOptions, profile: &ProjectProfile, hook: Hook, extension: &mut Extension,
+    cache: &mut ModuleParseCache, previous: &ProjectSourceSnapshot[], next: &ProjectSourceSnapshot[], changed: &int[],
+    directory: &string, remaining: &fn(): Result<int | null, string>): Result<null, string> {
+    const started = monotonicNanos();
+    let options = clone(project);
+    options.progress = BuildProgress.start(options.entry);
+    const oldJsx = setJsxDevelopment(true);
+    const oldHot = setNativeDevelopment(true);
+    defer { setJsxDevelopment(oldJsx); setNativeDevelopment(oldHot); }
+    if changed.length == 1 {
+        const index = changed[0];
+        const slot = editedCandidate(watch.focused, previous[index], next[index]);
+        if slot >= 0 {
+            let candidate = clone(watch.focused[slot]);
+            const shift = next[index].bytes.length - previous[index].bytes.length;
+            candidate.bodyEnd += shift;
+            match compileDevFunction(options, profile, clone(hook), extension, cache, candidate, next, shift != 0)? {
+                ir: string => {
+                    const name = llvmFunctionSymbol(candidate.name)?;
+                    match focusedHotPatch(ir, watch.catalog, name)? {
+                        patch: HotIrPatch => {
+                            let body: u8[] = [];
+                            for (let i = candidate.bodyStart; i < candidate.bodyEnd; i += 1) { body.push(next[index].bytes[i]); }
+                            const stamp = hotBodyStamp(fromUtf8(body)?, candidate.bodyStart)?;
+                            installPatch(watch, invocation, options, patch, directory, next, remaining)?;
+                            updateFocused(watch.focused, candidate, slot, shift);
+                            watch.bodies.set(name, stamp);
+                            reportPatch(options.progress, 1, started);
+                            return Ok(null);
+                        },
+                        null => {},
+                    }
+                },
+                null => {},
+            }
+        }
+    }
+    const compilation = compileProjectCached(options, hook, extension, [], cache)?;
+    requireSameInputs(next, compilation.sources)?;
+    match &compilation.native {
+        native: NativeProjectOutput => {
+            match &native.native.hotCatalog {
+                catalog: HotCatalog => {
+                    let paths: string[] = [];
+                    for (let i = 0; i < changed.length; i += 1) { paths.push(next[changed[i]].path); }
+                    const patch = match &native.native.irSections {
+                        sections: NativeIrSections => desktopHotPatch(sections, watch.catalog, catalog, paths, watch.bodies)?,
+                        null => { return Err("checked build has no native patch sections"); },
+                    };
+                    verifyModuleSelections(compilation.selections)?;
+                    installPatch(watch, invocation, options, patch, directory, next, remaining)?;
+                    watch.bodies.clear();
+                    for (let i = 0; i < catalog.symbols.length; i += 1) {
+                        const symbol = &catalog.symbols[i];
+                        if symbol.slot >= 0 { watch.bodies.set(symbol.name, symbol.body); }
+                    }
+                    watch.focused = clone(catalog.focused);
+                    watch.selections = clone(compilation.selections);
+                    reportPatch(options.progress, patch.functions, started);
+                    return Ok(null);
+                },
+                null => { return Err("native UI host changed · restart required"); },
+            }
+        },
+        null => { return Err("checked build has no native patch output"); },
+    }
+}
+
+fn reportPatch(progress: &BuildProgress, functions: int, started: u64) {
+    progress.ready(false);
+    if functions == 0 {
+        watchMessage("native HMR · no native changes", false);
+        return;
+    }
+    watchMessage("native HMR · applied " + toString(functions) +
+        (functions == 1 ? " function" : " functions") + " · " +
+        toString((monotonicNanos() - started) / u64(1000000)) + " ms", false);
+}

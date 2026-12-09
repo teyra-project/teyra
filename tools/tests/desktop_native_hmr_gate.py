@@ -113,6 +113,14 @@ class Session:
     def expect(self, text, timeout=120):
         return self.until(lambda line: text in line, timeout)
 
+    def resident_patch(self):
+        start = len(self.history)
+        self.expect("native HMR · applied 1 function")
+        phases = "".join(self.history[start:])
+        assert "parse edited source" in phases, phases
+        assert "load incremental sources" not in phases, phases
+        assert "prepare incremental declarations" not in phases, phases
+
     def state(self, value, pid=None, timeout=120):
         line = self.until(lambda line: line.startswith("probe|") and line.strip().endswith(f"|{value}|37|retained"), timeout)
         actual = re.fullmatch(r"probe\|(\d+)\|.*", line)
@@ -139,15 +147,17 @@ def fixture(compiler, root, log):
     model.write_text(MODEL, encoding="utf-8")
     session = Session([str(compiler), "run", "--dev"], root, log)
     try:
+        session.expect("native HMR and JSX · watching", timeout=240)
         pid = session.state(3, timeout=240)
+        assert not any("preparing checked declarations" in line for line in session.history)
         executable = root / "dist/main"
         inode = executable.stat().st_ino
-        edit(model, "value + 1", "value + 8")
-        session.expect("native HMR · applied 1 function")
+        edit(model, "=> value + 1;", "{\n    if value > 0 {\n        return value + 8;\n    }\n    return 0;\n}")
+        session.resident_patch()
         session.state(10, pid)
 
         edit(model, "threshold: int = 2", "threshold: int = 25")
-        session.expect("native HMR · applied 1 function")
+        session.resident_patch()
         session.state(33, pid)
 
         edit(model, "value + 8", '"invalid result"')
@@ -155,7 +165,7 @@ def fixture(compiler, root, log):
         session.state(33, pid)
 
         edit(model, '"invalid result"', "value + 6")
-        session.expect("native HMR · applied 1 function")
+        session.resident_patch()
         session.state(31, pid)
 
         # This batch requires the checked project path and one activation.
@@ -169,13 +179,18 @@ def fixture(compiler, root, log):
         session.expect("native HMR · applied")
         session.state(36, pid)
 
+        # The preceding patch replaced the declaration snapshot and its spans.
+        edit(model, "value + 10", "value + 11")
+        session.resident_patch()
+        session.state(37, pid)
+
         edit(source, 'value="Native HMR"', 'value="JSX updated"')
         session.expect("JSX reload · sent revision")
-        session.state(36, pid)
+        session.state(37, pid)
 
         edit(model, "struct PatchLayout { value: int; }", "struct PatchLayout { value: i64; }")
         session.expect("restart required")
-        session.state(36, pid)
+        session.state(37, pid)
         assert executable.stat().st_ino == inode, "HMR replaced the running executable"
         assert sum("probe-started" in line for line in session.history) == 1
     finally:
@@ -186,9 +201,11 @@ def fixture(compiler, root, log):
     cached = Session([str(compiler), "run", "--dev"], root, log.with_stem(log.stem + "-cached"))
     try:
         cached.expect("ready from cache")
+        cached.expect("preparing checked declarations")
+        cached.expect("native HMR and JSX · watching")
         pid = cached.state(3)
         edit(model, "value + 1", "value + 9")
-        cached.expect("native HMR · applied 1 function")
+        cached.resident_patch()
         cached.state(11, pid)
     finally:
         cached.stop()

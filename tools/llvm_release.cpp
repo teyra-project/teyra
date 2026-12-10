@@ -114,8 +114,8 @@ static void balanceFunctions(llvm::Module &module, std::size_t partitions) {
         order.splice(order.end(), order, entry.function->getIterator());
 }
 
-static bool writePartition(llvm::Module &module, llvm::StringRef path, bool thin) {
-    if (thin && module.getModuleInlineAsm().empty()) {
+static bool writePartition(llvm::Module &module, llvm::StringRef path, bool thin, bool compact) {
+    if (compact && module.getModuleInlineAsm().empty()) {
         // SplitModule copies declarations into every partition. Keep only the
         // declarations ThinLTO can resolve against an actual use in this part.
         llvm::ModuleAnalysisManager analyses;
@@ -152,13 +152,16 @@ int main(int argc, char **argv) {
     if (argc == 2 && llvm::StringRef(argv[1]) == "--version") {
         unsigned major, minor, patch;
         LLVMGetVersion(&major, &minor, &patch);
-        llvm::outs() << "teyra-llvm-release/v1 " << major << '.' << minor << '.' << patch << '\n';
+        llvm::outs() << "teyra-llvm-release/v2 " << major << '.' << minor << '.' << patch << '\n';
         return 0;
     }
-    const bool thin = argc == 6 && llvm::StringRef(argv[1]) == "thin";
-    const bool weighted = argc == 5 && llvm::StringRef(argv[1]) == "weighted";
+    const llvm::StringRef mode(argc > 1 ? argv[1] : "");
+    const bool compact = argc == 6 && mode == "thin-compact";
+    const bool thin = (argc == 6 && mode == "thin") || compact;
+    const bool weighted = argc == 5 && mode == "weighted";
     if (!thin && !weighted) {
         llvm::errs() << "usage: teyra-llvm-release thin <ir> <prefix> <parts> <target.bc>\n"
+                     << "       teyra-llvm-release thin-compact <ir> <prefix> <parts> <target.bc>\n"
                      << "       teyra-llvm-release weighted <ir> <prefix> <parts>\n";
         return 2;
     }
@@ -181,7 +184,7 @@ int main(int argc, char **argv) {
     llvm::SplitModule(*module, partitions, [&](std::unique_ptr<llvm::Module> part) {
         if (success) {
             const auto path = prefix.str() + std::to_string(number++) + (thin ? ".o" : "");
-            success = writePartition(*part, path, thin);
+            success = writePartition(*part, path, thin, compact);
         }
     }, false, true);
     return success && number == partitions ? 0 : 1;

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 
@@ -69,6 +70,40 @@ def check(compiler, root):
     assert "✓ ready in".encode() not in failure, failure
 
 
+def check_release_cache(compiler, root):
+    root.mkdir()
+    source = root / "main.te"
+    source.write_text('import { print } from "std/io";\nfn main(): int { print("release"); return 0; }\n', encoding="utf-8")
+    command = [str(compiler), "build", "main.te", "--prod"]
+    environment = {**os.environ, "TEYRA_BUILD_PROGRESS": "plain", "NO_COLOR": "1"}
+
+    status, cold = terminal_build(command, root, environment)
+    assert status == 0 and b"check types" in cold, cold
+    status, warm = terminal_build(command, root, environment)
+    assert status == 0 and b"ready from cache" in warm and b"check types" not in warm, warm
+
+    executed = subprocess.run([str(compiler), "run", "main.te", "--prod"], cwd=root, env=environment,
+                              capture_output=True, timeout=120, check=True)
+    assert executed.stdout.strip() == b"release" and b"cached " in executed.stderr, executed.stderr
+
+    if sys.platform == "darwin":
+        plist = root / "dist/main.dSYM/Contents/Info.plist"
+        original = plist.read_bytes()
+        plist.write_bytes(original + b"changed")
+        status, repaired = terminal_build(command, root, environment)
+        assert status == 0 and b"check types" in repaired, repaired
+        assert plist.read_bytes() == original
+
+    status, development = terminal_build([*command[:-1], "--dev"], root, environment)
+    assert status == 0 and b"check types" in development, development
+    status, release = terminal_build(command, root, environment)
+    assert status == 0 and b"check types" in release, release
+
+    source.write_text('fn main(): int => "invalid";\n', encoding="utf-8")
+    status, error = terminal_build(command, root, environment)
+    assert status != 0 and b"error:" in error, error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -77,7 +112,10 @@ def main():
         print("build progress gate requires a POSIX terminal")
         return
     with TemporaryDirectory(prefix="teyra-progress-test-") as directory:
-        check(args.compiler.resolve(), Path(directory))
+        root = Path(directory)
+        check(args.compiler.resolve(), root)
+        if sys.platform in ("darwin", "linux"):
+            check_release_cache(args.compiler.resolve(), root / "release")
     print("build progress gate passed")
 
 

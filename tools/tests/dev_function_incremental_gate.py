@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise focused development builds through the public CLI."""
 
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -58,6 +59,34 @@ def exercise(compiler, root):
     first = run(compiler, root, *cmd)
     assert first.stdout.splitlines() == ["7", "yes"], first.stdout
     assert "ready from cache" in run(compiler, root, *cmd).stderr
+
+    # Rebuilding a missing executable must validate cached object contents,
+    # including changes that leave the recorded size unchanged.
+    objects = root / ".teyra" / "build" / "objects"
+    cached = sorted(objects.glob("*.o"))
+    assert len(cached) > 1
+    damaged = cached[0]
+    original = damaged.read_bytes()
+    tag, key, size, digest = damaged.with_suffix(".meta").read_text().split()
+    assert (tag, key, int(size), digest) == ("teyra-object-v2", damaged.stem, len(original), sha256(original).hexdigest())
+    damaged.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    # Pruning a full cache must keep the objects already chosen for this link.
+    stale = []
+    for number in range(520):
+        path = objects / f"{number:032x}.o"
+        assert not path.exists()
+        path.write_bytes(b"unused")
+        path.with_suffix(".meta").write_text("unused")
+        stale.append(path)
+    (root / "dist" / "main").unlink()
+    repaired = run(compiler, root, *cmd)
+    assert repaired.stdout.splitlines() == ["7", "yes"], repaired.stdout
+    assert f"LLVM 1 to compile, {len(cached) - 1} reused" in repaired.stderr, repaired.stderr
+    assert damaged.read_bytes() == original
+    assert all(path.is_file() for path in cached)
+    assert sum(path.exists() for path in stale) < 512
+    assert all(path.exists() == path.with_suffix(".meta").exists() for path in stale)
+
     saved, = (root / ".teyra" / "build").glob("functions-*/plan.json")
     old_plan = json.loads(saved.read_text())
     assert "fixtureNative" in old_plan["exports"]

@@ -21,6 +21,7 @@
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/Transforms/IPO/StripDeadPrototypes.h"
 #include "llvm/Transforms/Utils/AssignGUID.h"
 #include "llvm/Transforms/Utils/SplitModule.h"
 
@@ -114,6 +115,12 @@ static void balanceFunctions(llvm::Module &module, std::size_t partitions) {
 }
 
 static bool writePartition(llvm::Module &module, llvm::StringRef path, bool thin) {
+    if (thin && module.getModuleInlineAsm().empty()) {
+        // SplitModule copies declarations into every partition. Keep only the
+        // declarations ThinLTO can resolve against an actual use in this part.
+        llvm::ModuleAnalysisManager analyses;
+        llvm::StripDeadPrototypesPass().run(module, analyses);
+    }
     if (llvm::verifyModule(module, &llvm::errs()))
         return false;
     std::error_code error;

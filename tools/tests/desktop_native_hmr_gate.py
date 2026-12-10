@@ -46,8 +46,10 @@ fn main(): int {
 '''
 
 MODEL = '''import { store } from "std/reactivity";
+import { clone } from "std/memory";
 
 struct PatchLayout { value: int; }
+struct PatchOwned { label: string; }
 
 const threshold: int = 2;
 let live: int = 0;
@@ -188,9 +190,25 @@ def fixture(compiler, root, log):
         session.expect("JSX reload · sent revision")
         session.state(37, pid)
 
+        # Introduce clone/drop operations for a type that the live executable
+        # never instantiated. The patch must bring its own helper definitions.
+        contents = model.read_text(encoding="utf-8")
+        changed = contents.replace(
+            '    const state = retained.get();',
+            '    const state = retained.get();\n'
+            '    const owned = new PatchOwned { label: "q" };\n'
+            '    const copied = clone(owned);',
+        ).replace(
+            "${calculate(threshold) + 1}",
+            "${calculate(threshold) + 1 + copied.label.length}",
+        )
+        edit(model, contents, changed)
+        session.expect("native HMR")
+        session.state(38, pid)
+
         edit(model, "struct PatchLayout { value: int; }", "struct PatchLayout { value: i64; }")
         session.expect("restart required")
-        session.state(37, pid)
+        session.state(38, pid)
         assert executable.stat().st_ino == inode, "HMR replaced the running executable"
         assert sum("probe-started" in line for line in session.history) == 1
     finally:

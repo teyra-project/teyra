@@ -9,6 +9,10 @@ import { fileURLToPath } from 'node:url';
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(scripts, '../..');
 const platforms = ['macos-arm64', 'macos-x64', 'linux-arm64', 'linux-x64', 'windows-x64'];
+const appleTargets = {
+  'macos-arm64': 'aarch64-apple-macosx14.0',
+  'macos-x64': 'x86_64-apple-macosx14.0',
+};
 const nameOf = platform => `teyra-${platform}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`;
 
 function run(program, args, cwd, env = process.env) {
@@ -41,19 +45,16 @@ async function stageStandard(source, destination) {
   await copyFile(path.join(source, manifestName), path.join(destination, manifestName));
 }
 
-function buildCompanions(compiler, bin, platform) {
+function buildCompanions(compiler, bin, platform, targetArgs) {
   const windows = platform.startsWith('windows-');
   const apple = platform.startsWith('macos-');
   const lsp = path.join(bin, windows ? 'teyra-lsp.exe' : 'teyra-lsp');
-  run(compiler, ['build', 'extensions/jsx/lsp.te', '--dev', '-o', lsp], root);
+  run(compiler, ['build', 'extensions/jsx/lsp.te', '--dev', '-o', lsp, ...targetArgs], root);
 
   const serviceName = apple ? 'libteyra_ui_native.dylib' : windows ? 'teyra_ui_native.dll' : 'libteyra_ui_native.so';
   const service = path.join(bin, serviceName);
   const serviceSource = `native/ui/${apple ? 'appkit' : 'desktop'}/service.te`;
-  const target = platform === 'macos-arm64' ? 'aarch64-apple-macosx14.0' : 'x86_64-apple-macosx14.0';
-  const uiArgs = ['build', serviceSource, '--lib', '--dev', '-o', service];
-  if (apple) uiArgs.push('--target', target);
-  run(compiler, uiArgs, root);
+  run(compiler, ['build', serviceSource, '--lib', '--dev', '-o', service, ...targetArgs], root);
 }
 
 function smokeLanguageServer(compiler, cwd) {
@@ -77,6 +78,7 @@ function smokeLanguageServer(compiler, cwd) {
 async function packageCompiler(platform, inputs, standard, output) {
   if (!platforms.includes(platform)) throw new Error(`Unsupported release target ${platform}`);
   const windows = platform.startsWith('windows-');
+  const targetArgs = appleTargets[platform] ? ['--target', appleTargets[platform]] : [];
   const plan = JSON.parse(await readFile(path.join(inputs, 'build-plan.json'), 'utf8'));
   for (const step of plan) {
     if (!['clang', 'dsymutil'].includes(step.program) || !step.arguments.every(arg => typeof arg === 'string')) {
@@ -96,17 +98,17 @@ async function packageCompiler(platform, inputs, standard, output) {
     const compiler = path.join(bin, executable);
     await copyFile(path.join(inputs, executable), compiler);
     await stageStandard(standard, path.join(bin, 'std'));
-    buildCompanions(compiler, bin, platform);
+    buildCompanions(compiler, bin, platform, targetArgs);
     const installer = windows ? 'install.ps1' : 'install.sh';
     await copyFile(path.join(scripts, installer), path.join(bin, windows ? 'teyra-update.ps1' : 'teyra-update.sh'));
 
     run(compiler, ['--version'], staging);
     await writeFile(path.join(staging, 'hello.te'), 'import { print } from "std/io";\nimport { toString } from "std/text";\n\nfn main() {\n    print("Teyra Release Preview: " + toString(42));\n}\n');
-    run(compiler, ['check', 'hello.te'], staging, { ...process.env, TEYRA_STD_BUNDLE: path.join(bin, 'std') });
+    run(compiler, ['check', 'hello.te', ...targetArgs], staging, { ...process.env, TEYRA_STD_BUNDLE: path.join(bin, 'std') });
     run(compiler, ['fmt', 'hello.te'], staging);
     run(compiler, ['lint', 'hello.te'], staging);
     smokeLanguageServer(compiler, staging);
-    run(compiler, ['run', 'hello.te', '--prod'], staging);
+    run(compiler, ['run', 'hello.te', '--prod', ...targetArgs], staging);
     await mkdir(output, { recursive: true });
     const archive = path.resolve(output, nameOf(platform));
     if (windows) {

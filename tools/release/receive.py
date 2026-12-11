@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Receive the Teyra release payload through the deploy-only SSH account."""
 
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -9,6 +11,9 @@ from shutil import copyfileobj
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener
 
 ROOT = Path("/teyra-language/publish")
 PLATFORMS = ("macos-arm64", "macos-x64", "linux-arm64", "linux-x64", "windows-x64")
@@ -16,7 +21,11 @@ ARCHIVES = {
     name: f"teyra-{name}.{'zip' if name.startswith('windows-') else 'tar.gz'}"
     for name in PLATFORMS
 }
-FILES = set(ARCHIVES.values()) | {"install.sh", "install.ps1", "preview.txt", "SHA256SUMS"}
+METADATA = {"install.sh", "install.ps1", "preview.txt", "SHA256SUMS"}
+FILES = set(ARCHIVES.values()) | METADATA
+DOWNLOADS = "release-downloads.json"
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_METADATA_BYTES = 131072
 
 
 def release_version(value):
@@ -30,16 +39,55 @@ def read_payload(destination):
     received = set()
     with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as archive:
         for member in archive:
-            if member.name not in FILES or member.name in received or not member.isreg():
+            if (member.name not in FILES and member.name != DOWNLOADS) or member.name in received or not member.isreg():
                 raise ValueError("unexpected release file")
-            limit = 512 * 1024 * 1024 if member.name in ARCHIVES.values() else 131072
+            limit = MAX_ARCHIVE_BYTES if member.name in ARCHIVES.values() else MAX_METADATA_BYTES
             if not 0 < member.size <= limit:
                 raise ValueError("invalid release file size")
             with archive.extractfile(member) as source, (destination / member.name).open("xb") as out:
                 copyfileobj(source, out)
             received.add(member.name)
-    if received != FILES:
+    if received == FILES:
+        return
+    if received != METADATA | {DOWNLOADS}:
         raise ValueError("incomplete release payload")
+    download_archives(destination)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *arguments):
+        return None
+
+
+def download_archive(destination, name, url):
+    try:
+        with build_opener(NoRedirect()).open(url, timeout=45) as source, (destination / name).open("xb") as output:
+            total = 0
+            while block := source.read(1024 * 1024):
+                total += len(block)
+                if total > MAX_ARCHIVE_BYTES:
+                    raise ValueError("release archive exceeds the size limit")
+                output.write(block)
+    except (OSError, URLError):
+        raise ValueError(f"could not download {name} from GitHub") from None
+
+
+def download_archives(destination):
+    manifest = destination / DOWNLOADS
+    links = json.loads(manifest.read_text(encoding="ascii"))
+    manifest.unlink()
+    if not isinstance(links, dict) or links.keys() != set(ARCHIVES.values()):
+        raise ValueError("GitHub download list does not match the release archives")
+    for url in links.values():
+        if not isinstance(url, str) or len(url) > 8192:
+            raise ValueError("invalid GitHub archive URL")
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.netloc != "release-assets.githubusercontent.com":
+            raise ValueError("release archives must come from GitHub's HTTPS asset service")
+    with ThreadPoolExecutor(max_workers=len(links)) as workers:
+        downloads = [workers.submit(download_archive, destination, name, url) for name, url in links.items()]
+        for download in downloads:
+            download.result()
 
 
 def digest_file(path):

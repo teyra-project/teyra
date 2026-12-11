@@ -1647,6 +1647,33 @@ void vr_print_string(const VStr *s) { print_string(stdout,s); }
 void vr_eprint_string(const VStr *s) { print_string(stderr,s); }
 void vr_print_array(const VArr *a) { putchar('['); for(size_t i=0;i<a->len;i++) printf(i ? ", %d" : "%d",*(const int32_t *)(a->data+i*a->width)); puts("]"); fflush(stdout); }
 _Noreturn void vr_panic(const VStr *s) { fputs("Teyra panic: ",stderr); print_string(stderr,s); exit(70); }
+
+/* The checked TextBuilder stores UTF-16 units in eight-byte u16[] cells. */
+#if !defined(_WIN32)
+__attribute__((visibility("hidden")))
+#endif
+void vr_text_builder_append_range(VArr *units, const VStr *text, int32_t start, int32_t end) {
+    if (start < 0 || end < start || end > vr_str_len(text)) {
+        uint16_t message[] = u"text range out of bounds";
+        const VStr error = {sizeof(message) / sizeof(*message) - 1, message};
+        vr_panic(&error);
+    }
+    if (start == end) return;
+
+    size_t count = (size_t)(end - start);
+    if (units->len > INT32_MAX - count) vr_fail(1);
+    size_t length = units->len + count;
+    array_reserve(units, length);
+    const uint16_t *source = text->data + start;
+    unsigned char *destination = units->data + units->len * sizeof(uint64_t);
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t cell = 0;
+        memcpy(&cell, source + i, sizeof(*source));
+        memcpy(destination + i * sizeof(cell), &cell, sizeof(cell));
+    }
+    units->len = length;
+}
+
 int32_t vr_float_to_int(double d) { if(!isfinite(d) || d < -2147483648.0 || d >= 2147483648.0) vr_fail(5); return (int32_t)d; }
 typedef struct State { VStr *key; int32_t value; struct State *next; } State;
 static State *states;

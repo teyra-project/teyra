@@ -30,7 +30,7 @@ function Write-AtomicText([string]$Path, [string]$Text) {
     try {
         [IO.File]::WriteAllText($temporary, $Text, [Text.Encoding]::ASCII)
         if ([IO.File]::Exists($Path)) {
-            [IO.File]::Replace($temporary, $Path, $null)
+            [IO.File]::Replace($temporary, $Path, [NullString]::Value)
         } else {
             [IO.File]::Move($temporary, $Path)
         }
@@ -136,10 +136,13 @@ exit /b %errorlevel%
     Write-AtomicText (Join-Path $bin 'teyra-active') "$version`r`n"
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $expanded = @($userPath -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') })
-    if ($expanded -notcontains $bin) {
-        [Environment]::SetEnvironmentVariable('Path', "$bin;$userPath", 'User')
+    if ($expanded[0] -ne $bin) {
+        $remaining = @($userPath -split ';' | Where-Object {
+            $_ -and [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ne $bin
+        })
+        [Environment]::SetEnvironmentVariable('Path', ((@($bin) + $remaining) -join ';'), 'User')
     }
-    if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$bin;$env:Path" }
+    if (($env:Path -split ';')[0] -ne $bin) { $env:Path = "$bin;$env:Path" }
     Write-Host "Installed Teyra Release Preview $version. Open a new terminal if teyra is not on your PATH yet."
     Write-Host 'Run teyra self-update to update it.'
 } finally {

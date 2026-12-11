@@ -11,8 +11,8 @@ const root = path.resolve(scripts, '../..');
 const platforms = ['macos-arm64', 'macos-x64', 'linux-arm64', 'linux-x64', 'windows-x64'];
 const nameOf = platform => `teyra-${platform}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`;
 
-function run(program, args, cwd) {
-  const result = spawnSync(program, args, { cwd, stdio: 'inherit' });
+function run(program, args, cwd, env = process.env) {
+  const result = spawnSync(program, args, { cwd, env, stdio: 'inherit' });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${program} exited with status ${result.status}`);
 }
@@ -98,7 +98,7 @@ async function packageCompiler(platform, inputs, standard, output) {
 
     run(compiler, ['--version'], staging);
     await writeFile(path.join(staging, 'hello.te'), 'import { print } from "std/io";\nimport { toString } from "std/text";\n\nfn main() {\n    print("Teyra Release Preview: " + toString(42));\n}\n');
-    run(compiler, ['check', 'hello.te'], staging);
+    run(compiler, ['check', 'hello.te'], staging, { ...process.env, TEYRA_STD_BUNDLE: path.join(bin, 'std') });
     run(compiler, ['fmt', 'hello.te'], staging);
     run(compiler, ['lint', 'hello.te'], staging);
     smokeLanguageServer(compiler, staging);

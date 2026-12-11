@@ -16,11 +16,15 @@ irm https://movpushmov.dev/teyra-language/install.ps1 | iex
 В новом терминале проверьте `teyra --version`. Для обновления используйте
 `teyra self-update`, а для проверки канала — `teyra self-update --check`.
 Пакет включает стандартную библиотеку, LSP, форматтер и линтер. Для сборки
-программ установите Clang и системный SDK.
+программ установите Clang и системный SDK. Компилятор Linux собран для
+glibc 2.39 или новее. Графический сервис на Linux и Windows использует системные
+SDL3 и Cairo, на macOS — AppKit.
 
 GitHub Actions собирает Release Preview по тегу вида
 `v<версия-компилятора>-preview.<номер>` и после проверок публикует пакеты на
 movpushmov.dev. Preview-архивы проверяются по SHA-256, полученному по HTTPS.
+Сборка стартует с Linux x86-64 seed из закрытого технического релиза. Его
+контрольная сумма задана переменной `TEYRA_BOOTSTRAP_SHA256` в Actions.
 Сведения о выпуске с подписью издателя приведены в [чек-листе релиза](docs/release-checklist.md).
 
 [Факты потока](docs/flow-facts.md): длина и диапазоны индексов, `key in map/set/json`, сужение `get`/`at` без изменения native layout и с явной инвалидацией при мутации.

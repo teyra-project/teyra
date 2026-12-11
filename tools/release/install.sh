@@ -40,7 +40,7 @@ if [ "$system" = macos ] && [ "$architecture" = x64 ] &&
 fi
 platform=$system-$architecture
 
-home=${HOME:?Teyra requires a user home directory}
+user_home=${HOME:?Teyra requires a user home directory}
 installed_version=
 if [ "$update" = true ]; then
     installed_bin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -49,8 +49,8 @@ if [ "$update" = true ]; then
     IFS= read -r bin_dir < "$root/bin-dir"
     installed_version=$(basename -- "$(dirname -- "$installed_bin")")
 else
-    root=${TEYRA_INSTALL_DIR:-${XDG_DATA_HOME:-$home/.local/share}/teyra}
-    bin_dir=${TEYRA_BIN_DIR:-$home/.local/bin}
+    root=${TEYRA_INSTALL_DIR:-${XDG_DATA_HOME:-$user_home/.local/share}/teyra}
+    bin_dir=${TEYRA_BIN_DIR:-$user_home/.local/bin}
 fi
 case $root in /*) ;; *) fail 'the installation directory must be absolute' ;; esac
 case $bin_dir in /*) ;; *) fail 'the executable directory must be absolute' ;; esac
@@ -141,39 +141,36 @@ append_profile() {
     path=$1
     marker='# Teyra Release Preview'
     if [ -f "$path" ] && grep -Fxq "$marker" "$path"; then return; fi
-    printf '\n%s\ncase ":$PATH:" in *":%s:"*) ;; *) export PATH=%s:"$PATH" ;; esac\n' \
+    printf '\n%s\nif [ "$(command -v teyra || true)" != %s/teyra ]; then\n    export PATH=%s:"$PATH"\nfi\n' \
         "$marker" "$escaped" "$escaped" >> "$path"
 }
 
-case :${PATH:-}: in
-    *":$bin_dir:"*) ;;
-    *)
-        # Quote the path for future shell sessions, including spaces.
-        escaped=$(printf "'%s'" "$(printf '%s' "$bin_dir" | sed "s/'/'\\\\''/g")")
-        case ${SHELL:-} in
-            *zsh)
-                zsh_config=${ZDOTDIR:-$home}
-                append_profile "$zsh_config/.zprofile"; append_profile "$zsh_config/.zshrc"
-                ;;
-            *bash)
-                if [ -f "$home/.bash_profile" ]; then
-                    append_profile "$home/.bash_profile"
-                elif [ -f "$home/.bash_login" ]; then
-                    append_profile "$home/.bash_login"
-                else
-                    append_profile "$home/.profile"
-                fi
-                append_profile "$home/.bashrc"
-                ;;
-            *fish)
-                fish_config=${XDG_CONFIG_HOME:-$home/.config}/fish/conf.d
-                mkdir -p "$fish_config"
-                fish_path=$(printf '%s' "$bin_dir" | sed "s/[\\\\']/\\\\&/g")
-                printf "fish_add_path -- '%s'\n" "$fish_path" > "$fish_config/teyra.fish"
-                ;;
-            *) append_profile "$home/.profile" ;;
-        esac
-        printf '%s\n' 'Open a new terminal to use teyra from your PATH.'
-        ;;
-esac
+if [ "$(command -v teyra || true)" != "$link" ]; then
+    # Quote the path for future shell sessions, including spaces.
+    escaped=$(printf "'%s'" "$(printf '%s' "$bin_dir" | sed "s/'/'\\\\''/g")")
+    case ${SHELL:-} in
+        *zsh)
+            zsh_config=${ZDOTDIR:-$user_home}
+            append_profile "$zsh_config/.zprofile"; append_profile "$zsh_config/.zshrc"
+            ;;
+        *bash)
+            if [ -f "$user_home/.bash_profile" ]; then
+                append_profile "$user_home/.bash_profile"
+            elif [ -f "$user_home/.bash_login" ]; then
+                append_profile "$user_home/.bash_login"
+            else
+                append_profile "$user_home/.profile"
+            fi
+            append_profile "$user_home/.bashrc"
+            ;;
+        *fish)
+            fish_config=${XDG_CONFIG_HOME:-$user_home/.config}/fish/conf.d
+            mkdir -p "$fish_config"
+            fish_path=$(printf '%s' "$bin_dir" | sed "s/[\\\\']/\\\\&/g")
+            printf "fish_add_path --move -- '%s'\n" "$fish_path" > "$fish_config/teyra.fish"
+            ;;
+        *) append_profile "$user_home/.profile" ;;
+    esac
+    printf '%s\n' 'Open a new terminal to use teyra from your PATH.'
+fi
 printf 'Installed Teyra Release Preview %s. Run teyra self-update to update it.\n' "$version"

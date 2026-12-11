@@ -15,6 +15,7 @@
 
 #include "llvm-c/Core.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ModuleSummaryAnalysis.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -39,6 +40,7 @@
 #include "llvm/Transforms/Utils/AssignGUID.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/SplitModule.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 
 static std::unique_ptr<llvm::Module> readModule(llvm::StringRef path, llvm::LLVMContext &context) {
     llvm::SMDiagnostic diagnostic;
@@ -329,10 +331,10 @@ static void *stopWithParent(void *descriptor) {
     _exit(1);
 }
 
-static bool writePartitionLanes(unsigned workers, llvm::function_ref<bool(unsigned, unsigned)> writeLane) {
+static bool writePartitionLanes(unsigned workers, llvm::function_ref<bool(unsigned, unsigned, bool)> writeLane) {
     int watch[2];
     if (pipe(watch) != 0)
-        return writeLane(0, 1);
+        return writeLane(0, 1, false);
 
     std::vector<pid_t> children;
     std::vector<unsigned> localLanes{0};
@@ -347,7 +349,7 @@ static bool writePartitionLanes(unsigned workers, llvm::function_ref<bool(unsign
             pthread_t watcher;
             if (pthread_create(&watcher, nullptr, stopWithParent, &watch[0]) != 0)
                 _exit(1);
-            const bool success = writeLane(lane, workers);
+            const bool success = writeLane(lane, workers, true);
             llvm::errs().flush();
             _exit(success ? 0 : 1);
         }
@@ -360,7 +362,7 @@ static bool writePartitionLanes(unsigned workers, llvm::function_ref<bool(unsign
 
     bool success = true;
     for (const unsigned lane : localLanes)
-        success = writeLane(lane, workers) && success;
+        success = writeLane(lane, workers, false) && success;
     for (const auto child : children) {
         int status;
         pid_t reaped;
@@ -374,19 +376,148 @@ static bool writePartitionLanes(unsigned workers, llvm::function_ref<bool(unsign
     return success;
 }
 
+static llvm::Function *makePartitionFunction(const llvm::Function &source, llvm::Module &partition) {
+    auto *function = llvm::Function::Create(source.getFunctionType(), source.getLinkage(),
+                                            source.getAddressSpace(), source.getName(), &partition);
+    function->copyAttributesFrom(&source);
+    return function;
+}
+
+static void copyMetadata(const llvm::GlobalObject &source, llvm::GlobalObject &destination,
+                         llvm::ValueMapper &mapper) {
+    llvm::SmallVector<std::pair<unsigned, llvm::MDNode *>, 2> attachments;
+    source.getAllMetadata(attachments);
+    for (auto [kind, node] : attachments)
+        destination.addMetadata(kind, *mapper.mapMDNode(*node));
+}
+
+// Compact ThinLTO uses an explicit export set. Materialize outside function
+// declarations only when the partition's definitions or metadata refer to them.
+class PartitionDeclarations final : public llvm::ValueMaterializer {
+public:
+    explicit PartitionDeclarations(llvm::Module &partition) : partition(partition) {}
+
+    llvm::Value *materialize(llvm::Value *source) override {
+        const auto *original = llvm::dyn_cast<llvm::Function>(source);
+        if (!original)
+            return nullptr;
+        auto *declaration = makePartitionFunction(*original, partition);
+        if (!original->isDeclaration()) {
+            declaration->setLinkage(llvm::GlobalValue::ExternalLinkage);
+            declaration->setPersonalityFn(nullptr);
+        }
+        pending.emplace_back(original, declaration);
+        return declaration;
+    }
+
+    void addMetadata(llvm::ValueMapper &mapper) {
+        // Mapping an attachment may discover another declaration.
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+            const auto [original, declaration] = pending[i];
+            if (original->isDeclaration()) {
+                copyMetadata(*original, *declaration, mapper);
+            } else if (auto *guid = original->getMetadata("guid")) {
+                declaration->setMetadata("guid", mapper.mapMDNode(*guid));
+            }
+        }
+    }
+
+private:
+    llvm::Module &partition;
+    std::vector<std::pair<const llvm::Function *, llvm::Function *>> pending;
+};
+
+static std::unique_ptr<llvm::Module>
+cloneCompactPartition(const llvm::Module &source, llvm::ValueToValueMapTy &values,
+                      const PartitionPlan &owners, unsigned number) {
+    auto partition = std::make_unique<llvm::Module>(source.getModuleIdentifier(), source.getContext());
+    partition->setSourceFileName(source.getSourceFileName());
+    partition->setDataLayout(source.getDataLayout());
+    partition->setTargetTriple(source.getTargetTriple());
+
+    for (const auto &original : source.globals()) {
+        auto *variable = new llvm::GlobalVariable(*partition, original.getValueType(), original.isConstant(),
+            original.getLinkage(), nullptr, original.getName(), nullptr, original.getThreadLocalMode(),
+            original.getAddressSpace());
+        variable->copyAttributesFrom(&original);
+        values[&original] = variable;
+    }
+
+    llvm::SmallVector<const llvm::Function *, 128> definitions;
+    for (const auto &function : source) {
+        const auto owner = owners.find(&function);
+        if (owner == owners.end() || owner->second != number)
+            continue;
+        values[&function] = makePartitionFunction(function, *partition);
+        definitions.push_back(&function);
+    }
+
+    PartitionDeclarations declarations(*partition);
+    llvm::ValueMapper mapper(values, llvm::RF_None, nullptr, &declarations);
+    for (const auto *original : definitions) {
+        auto *function = llvm::cast<llvm::Function>(values.lookup(original));
+        auto argument = function->arg_begin();
+        for (const auto &parameter : original->args()) {
+            argument->setName(parameter.getName());
+            values[&parameter] = &*argument++;
+        }
+        llvm::SmallVector<llvm::ReturnInst *, 8> returns;
+        llvm::CloneFunctionInto(function, original, values, llvm::CloneFunctionChangeType::ClonedModule,
+                                returns, "", nullptr, nullptr, &declarations);
+        if (original->hasPersonalityFn())
+            function->setPersonalityFn(mapper.mapConstant(*original->getPersonalityFn()));
+    }
+
+    for (const auto &original : source.named_metadata()) {
+        auto *named = partition->getOrInsertNamedMetadata(original.getName());
+        for (auto *operand : original.operands())
+            named->addOperand(mapper.mapMDNode(*operand));
+    }
+
+    for (const auto &original : source.globals()) {
+        auto *variable = llvm::cast<llvm::GlobalVariable>(values.lookup(&original));
+        copyMetadata(original, *variable, mapper);
+        if (!original.isDeclaration()) {
+            const auto owner = owners.find(&original);
+            if (owner != owners.end() && owner->second == number)
+                variable->setInitializer(mapper.mapConstant(*original.getInitializer()));
+            else
+                variable->setLinkage(llvm::GlobalValue::ExternalLinkage);
+        }
+    }
+
+    declarations.addMetadata(mapper);
+    // Preserve the source order of functions for reproducible bitcode.
+    auto &order = partition->getFunctionList();
+    for (const auto &original : source)
+        if (auto *function = llvm::cast_if_present<llvm::Function>(values.lookup(&original)))
+            order.splice(order.end(), order, function->getIterator());
+    return partition;
+}
+
 static bool writeIndependentPartitions(llvm::Module &module, const PartitionPlan &owners,
                                        llvm::StringRef prefix, unsigned partitions,
                                        bool thin, bool compact, unsigned workers) {
-    return writePartitionLanes(workers, [&](unsigned first, unsigned step) {
+    const bool materialize = compact && llvm::all_of(module, [](const llvm::Function &function) {
+        return !function.hasPrefixData() && !function.hasPrologueData();
+    });
+    return writePartitionLanes(workers, [&](unsigned first, unsigned step, bool child) {
         for (unsigned number = first; number < partitions; number += step) {
             llvm::ValueToValueMapTy values;
-            auto slice = llvm::CloneModule(module, values, [&](const llvm::GlobalValue *symbol) {
+            auto owns = [&](const llvm::GlobalValue *symbol) {
                 const auto owner = owners.find(symbol);
                 return owner != owners.end() && owner->second == number;
-            });
+            };
+            auto slice = materialize ? cloneCompactPartition(module, values, owners, number)
+                                     : llvm::CloneModule(module, values, owns);
             const auto path = prefix.str() + std::to_string(number) + (thin ? ".o" : "");
             if (!writePartition(*slice, path, thin, compact))
                 return false;
+            // The output is closed and the worker has no further shards.
+            if (child && number + step >= partitions) {
+                llvm::errs().flush();
+                _exit(0);
+            }
         }
         return true;
     });
@@ -443,6 +574,10 @@ int main(int argc, char **argv) {
         // Compact mode has an explicit linker export list. Keep the original
         // partition layout when the linker discovers exports implicitly.
         const auto owners = compact ? planCompactBySource(*module, partitions) : planPartitions(*module, partitions);
+        // ThinLTO needs global symbol names and DWARF metadata. Cloned SSA
+        // values can use numeric slots, keeping temporary names out of bitcode.
+        if (thin)
+            context.setDiscardValueNames(true);
         if (!writeIndependentPartitions(*module, owners, prefix, partitions, thin, compact, workers))
             return 1;
         // Every partition has been verified and closed. Release the large

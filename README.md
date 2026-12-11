@@ -1,5 +1,28 @@
 # Teyra
 
+## Release Preview
+
+Скомпилированные пакеты доступны для macOS (Apple Silicon и Intel), Linux
+(x86-64 и ARM64) и Windows (x86-64). [Установка и примеры](https://movpushmov.dev/teyra-language/#install)
+
+```sh
+curl -fsSL https://movpushmov.dev/teyra-language/install.sh | sh
+```
+
+```powershell
+irm https://movpushmov.dev/teyra-language/install.ps1 | iex
+```
+
+В новом терминале проверьте `teyra --version`. Для обновления используйте
+`teyra self-update`, а для проверки канала — `teyra self-update --check`.
+Пакет включает стандартную библиотеку, LSP, форматтер и линтер. Для сборки
+программ установите Clang и системный SDK.
+
+GitHub Actions собирает Release Preview по тегу вида
+`v<версия-компилятора>-preview.<номер>` и после проверок публикует пакеты на
+movpushmov.dev. Preview-архивы проверяются по SHA-256, полученному по HTTPS.
+Сведения о выпуске с подписью издателя приведены в [чек-листе релиза](docs/release-checklist.md).
+
 [Факты потока](docs/flow-facts.md): длина и диапазоны индексов, `key in map/set/json`, сужение `get`/`at` без изменения native layout и с явной инвалидацией при мутации.
 
 [Optional chaining и nullish coalescing](docs/optional-chaining.md): `?.`, `??` и `??=` только для явных `T | null`, с однократным вычислением, сужением и нативным codegen.

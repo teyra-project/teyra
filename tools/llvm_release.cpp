@@ -1,14 +1,25 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <queue>
 #include <string>
 #include <vector>
 
+#ifdef __APPLE__
+#include <cerrno>
+#include <pthread.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "llvm-c/Core.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/ModuleSummaryAnalysis.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ModuleSummaryIndex.h"
 #include "llvm/IR/Verifier.h"
@@ -16,6 +27,8 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MD5.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/ToolOutputFile.h"
@@ -23,6 +36,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/IPO/StripDeadPrototypes.h"
 #include "llvm/Transforms/Utils/AssignGUID.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/SplitModule.h"
 
 static std::unique_ptr<llvm::Module> readModule(llvm::StringRef path, llvm::LLVMContext &context) {
@@ -148,6 +162,163 @@ static bool writePartition(llvm::Module &module, llvm::StringRef path, bool thin
     return true;
 }
 
+#ifdef __APPLE__
+using PartitionPlan = llvm::DenseMap<const llvm::GlobalValue *, unsigned>;
+
+// Aliases, COMDAT and block addresses can tie definitions together. Use
+// LLVM's general splitter for any input that can contain such a cluster.
+static bool canPlanPartitions(const llvm::Module &module) {
+    if (!module.alias_empty() || !module.ifunc_empty() || !module.getComdatSymbolTable().empty() ||
+        !module.getModuleInlineAsm().empty())
+        return false;
+    for (const auto &function : module) {
+        if (!function.hasName())
+            return false;
+        for (const auto &block : function)
+            if (block.hasAddressTaken())
+                return false;
+    }
+    return llvm::all_of(module.globals(), [](const auto &global) { return global.hasName(); });
+}
+
+static void exposeLocal(llvm::GlobalValue &symbol) {
+    if (symbol.hasLocalLinkage()) {
+        symbol.setLinkage(llvm::GlobalValue::ExternalLinkage);
+        symbol.setVisibility(llvm::GlobalValue::HiddenVisibility);
+    }
+}
+
+static unsigned namePartition(llvm::StringRef name, unsigned count) {
+    // Match the name-based placement used by llvm::SplitModule.
+    llvm::MD5 hash;
+    hash.update(name);
+    return (hash.final().low() & 0xffff) % count;
+}
+
+static PartitionPlan planPartitions(llvm::Module &module, unsigned count) {
+    // Match LLVM's round-robin order for external functions. Other
+    // definitions use the same stable symbol hash in every partition.
+    using Load = std::pair<unsigned, unsigned>;
+    auto heavier = [](const Load &left, const Load &right) {
+        if (left.second || right.second)
+            return left.second > right.second;
+        return left.first > right.first;
+    };
+    std::priority_queue<Load, std::vector<Load>, decltype(heavier)> available(heavier);
+    for (unsigned part = 0; part < count; ++part)
+        available.emplace(part, 0);
+    PartitionPlan owners;
+    for (auto &function : module) {
+        exposeLocal(function);
+        if (function.isDeclaration())
+            continue;
+        if (function.hasExternalLinkage()) {
+            const auto [part, load] = available.top();
+            available.pop();
+            available.emplace(part, load + 1);
+            owners.insert({&function, part});
+        } else {
+            owners.insert({&function, namePartition(function.getName(), count)});
+        }
+    }
+    for (auto &global : module.globals()) {
+        exposeLocal(global);
+        if (!global.isDeclaration())
+            owners.insert({&global, namePartition(global.getName(), count)});
+    }
+    return owners;
+}
+
+static unsigned partitionWorkers(unsigned partitions, std::size_t functions) {
+    if (functions < partitions * 16 || pthread_is_threaded_np())
+        return 1;
+    struct rusage usage;
+    const long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (cores < 2 || pages <= 0 || pageSize <= 0 || getrusage(RUSAGE_SELF, &usage) != 0)
+        return 1;
+
+    // Cloning can dirty pages in the inherited LLVM context. Budget extra
+    // workers against the full resident input, keeping RAM for the compiler
+    // and the rest of the system.
+    const auto workerBytes = std::max<std::uint64_t>(usage.ru_maxrss, 256 * 1024 * 1024);
+    const auto extraBytes = static_cast<std::uint64_t>(pages) * pageSize / 4;
+    return std::min<std::uint64_t>({partitions, 12, static_cast<std::uint64_t>(cores),
+                                    1 + extraBytes / workerBytes});
+}
+
+static void *stopWithParent(void *descriptor) {
+    const int pipe = *static_cast<int *>(descriptor);
+    char byte;
+    while (read(pipe, &byte, 1) < 0 && errno == EINTR) {}
+    _exit(1);
+}
+
+static bool writePartitionLanes(unsigned workers, llvm::function_ref<bool(unsigned, unsigned)> writeLane) {
+    int watch[2];
+    if (pipe(watch) != 0)
+        return writeLane(0, 1);
+
+    std::vector<pid_t> children;
+    std::vector<unsigned> localLanes{0};
+    children.reserve(workers - 1);
+    localLanes.reserve(workers);
+    for (unsigned lane = 1; lane < workers; ++lane) {
+        const auto child = fork();
+        if (child == 0) {
+            // The compiler owns this helper as a single job. Losing the
+            // parent's pipe also stops workers when the helper is killed.
+            close(watch[1]);
+            pthread_t watcher;
+            if (pthread_create(&watcher, nullptr, stopWithParent, &watch[0]) != 0)
+                _exit(1);
+            const bool success = writeLane(lane, workers);
+            llvm::errs().flush();
+            _exit(success ? 0 : 1);
+        }
+        if (child < 0)
+            localLanes.push_back(lane);
+        else
+            children.push_back(child);
+    }
+    close(watch[0]);
+
+    bool success = true;
+    for (const unsigned lane : localLanes)
+        success = writeLane(lane, workers) && success;
+    for (const auto child : children) {
+        int status;
+        pid_t reaped;
+        do {
+            reaped = waitpid(child, &status, 0);
+        } while (reaped < 0 && errno == EINTR);
+        if (reaped != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            success = false;
+    }
+    close(watch[1]);
+    return success;
+}
+
+static bool writeIndependentPartitions(llvm::Module &module, const PartitionPlan &owners,
+                                       llvm::StringRef prefix, unsigned partitions,
+                                       bool thin, bool compact, unsigned workers) {
+    return writePartitionLanes(workers, [&](unsigned first, unsigned step) {
+        for (unsigned number = first; number < partitions; number += step) {
+            llvm::ValueToValueMapTy values;
+            auto slice = llvm::CloneModule(module, values, [&](const llvm::GlobalValue *symbol) {
+                const auto owner = owners.find(symbol);
+                return owner != owners.end() && owner->second == number;
+            });
+            const auto path = prefix.str() + std::to_string(number) + (thin ? ".o" : "");
+            if (!writePartition(*slice, path, thin, compact))
+                return false;
+        }
+        return true;
+    });
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc == 2 && llvm::StringRef(argv[1]) == "--version") {
         unsigned major, minor, patch;
@@ -178,9 +349,21 @@ int main(int argc, char **argv) {
     if (weighted)
         balanceFunctions(*module, partitions);
 
+    const llvm::StringRef prefix(argv[3]);
+#ifdef __APPLE__
+    const auto workers = partitionWorkers(partitions, module->size());
+    if (workers > 1 && canPlanPartitions(*module)) {
+        const auto owners = planPartitions(*module, partitions);
+        if (!writeIndependentPartitions(*module, owners, prefix, partitions, thin, compact, workers))
+            return 1;
+        // Every partition has been verified and closed. Release the large
+        // shared LLVM input with the process after all workers have exited.
+        llvm::sys::Process::Exit(0, true);
+    }
+#endif
+
     bool success = true;
     unsigned number = 0;
-    const llvm::StringRef prefix(argv[3]);
     llvm::SplitModule(*module, partitions, [&](std::unique_ptr<llvm::Module> part) {
         if (success) {
             const auto path = prefix.str() + std::to_string(number++) + (thin ? ".o" : "");

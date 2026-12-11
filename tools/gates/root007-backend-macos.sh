@@ -56,15 +56,15 @@ run_logged check-http1-framing "$TEYRA_BIN" check tests/fixtures/server/http1_re
 run_logged check-http1-lifecycle "$TEYRA_BIN" check tests/fixtures/server/tcp_server_macos_loopback.te
 run_logged check-crud-loopback "$TEYRA_BIN" check tests/fixtures/server/notes_crud_loopback.te
 run_logged check-h2-session "$TEYRA_BIN" check tests/http2_session_test.te
-run_logged check-h2-hpack "$TEYRA_BIN" check std/http2_hpack_test.te
-run_logged check-protobuf-codec "$TEYRA_BIN" check std/protobuf_codec_test.te
-run_logged check-protobuf-message "$TEYRA_BIN" check std/protobuf_message_test.te
-run_logged check-protobuf-schema "$TEYRA_BIN" check std/protobuf_schema_test.te
-run_logged check-protobuf-wire "$TEYRA_BIN" check std/protobuf_wire_test.te
-run_logged check-grpc-envelope "$TEYRA_BIN" check std/grpc_message_envelope_test.te
-run_logged check-grpc-unary-mapping "$TEYRA_BIN" check std/grpc_unary_mapping_test.te
-run_logged check-grpc-h2-unary "$TEYRA_BIN" check std/grpc_h2_unary_test.te
-run_logged check-grpc-finite "$TEYRA_BIN" check std/grpc_h2_server_stream_test.te
+run_logged check-h2-hpack "$TEYRA_BIN" check std/http2/tests/http2_hpack_test.te
+run_logged check-protobuf-codec "$TEYRA_BIN" check std/protobuf/tests/protobuf_codec_test.te
+run_logged check-protobuf-message "$TEYRA_BIN" check std/protobuf/tests/protobuf_message_test.te
+run_logged check-protobuf-schema "$TEYRA_BIN" check std/protobuf/tests/protobuf_schema_test.te
+run_logged check-protobuf-wire "$TEYRA_BIN" check std/protobuf/tests/protobuf_wire_test.te
+run_logged check-grpc-envelope "$TEYRA_BIN" check std/grpc/tests/grpc_message_envelope_test.te
+run_logged check-grpc-unary-mapping "$TEYRA_BIN" check std/grpc/tests/grpc_unary_mapping_test.te
+run_logged check-grpc-h2-unary "$TEYRA_BIN" check std/grpc/tests/grpc_h2_unary_test.te
+run_logged check-grpc-finite "$TEYRA_BIN" check std/grpc/tests/grpc_h2_server_stream_test.te
 run_logged check-protobuf-generated "$TEYRA_BIN" check tests/fixtures/protobuf/service-descriptors-v1.generated_test.te
 run_logged check-grpc-live-server "$TEYRA_BIN" check tests/fixtures/grpcurl/live-server.te
 run_logged check-grpc-live-runner "$TEYRA_BIN" check tests/fixtures/grpcurl/live-runner.te
@@ -86,15 +86,15 @@ printf '0\n' > "$ARTIFACT_DIR/run-http1-framing-marker.exit"
 run_logged test-http1-lifecycle "$TEYRA_BIN" test tests/fixtures/server/tcp_server_macos_loopback.te --jobs 1 --memory-check --timeout 180
 run_logged test-crud-pagination "$TEYRA_BIN" test tests/fixtures/server/notes_crud_loopback.te --jobs 1 --memory-check --timeout 180
 run_logged test-h2-session "$TEYRA_BIN" test tests/http2_session_test.te --jobs 1 --memory-check --timeout 180
-run_logged test-h2-hpack "$TEYRA_BIN" test std/http2_hpack_test.te --jobs 1 --memory-check --timeout 180
-run_logged test-protobuf-codec "$TEYRA_BIN" test std/protobuf_codec_test.te --jobs 1 --memory-check --timeout 180
-run_logged test-protobuf-message "$TEYRA_BIN" test std/protobuf_message_test.te --jobs 1 --memory-check --timeout 180
-run_logged test-protobuf-schema "$TEYRA_BIN" test std/protobuf_schema_test.te --jobs 1 --memory-check --timeout 180
-run_logged test-protobuf-wire "$TEYRA_BIN" test std/protobuf_wire_test.te --jobs 1 --memory-check --timeout 180
-run_logged test-grpc-envelope "$TEYRA_BIN" test std/grpc_message_envelope_test.te --jobs 1 --memory-check --timeout 120
-run_logged test-grpc-unary-mapping "$TEYRA_BIN" test std/grpc_unary_mapping_test.te --jobs 1 --memory-check --timeout 120
-run_logged test-grpc-h2-unary "$TEYRA_BIN" test std/grpc_h2_unary_test.te --jobs 1 --memory-check --timeout 180
-run_logged test-grpc-finite "$TEYRA_BIN" test std/grpc_h2_server_stream_test.te --jobs 1 --memory-check --timeout 120
+run_logged test-h2-hpack "$TEYRA_BIN" test std/http2/tests/http2_hpack_test.te --jobs 1 --memory-check --timeout 180
+run_logged test-protobuf-codec "$TEYRA_BIN" test std/protobuf/tests/protobuf_codec_test.te --jobs 1 --memory-check --timeout 180
+run_logged test-protobuf-message "$TEYRA_BIN" test std/protobuf/tests/protobuf_message_test.te --jobs 1 --memory-check --timeout 180
+run_logged test-protobuf-schema "$TEYRA_BIN" test std/protobuf/tests/protobuf_schema_test.te --jobs 1 --memory-check --timeout 180
+run_logged test-protobuf-wire "$TEYRA_BIN" test std/protobuf/tests/protobuf_wire_test.te --jobs 1 --memory-check --timeout 180
+run_logged test-grpc-envelope "$TEYRA_BIN" test std/grpc/tests/grpc_message_envelope_test.te --jobs 1 --memory-check --timeout 120
+run_logged test-grpc-unary-mapping "$TEYRA_BIN" test std/grpc/tests/grpc_unary_mapping_test.te --jobs 1 --memory-check --timeout 120
+run_logged test-grpc-h2-unary "$TEYRA_BIN" test std/grpc/tests/grpc_h2_unary_test.te --jobs 1 --memory-check --timeout 180
+run_logged test-grpc-finite "$TEYRA_BIN" test std/grpc/tests/grpc_h2_server_stream_test.te --jobs 1 --memory-check --timeout 120
 run_logged test-protobuf-generated "$TEYRA_BIN" test tests/fixtures/protobuf/service-descriptors-v1.generated_test.te --jobs 1 --memory-check --timeout 180
 
 run_logged build-grpc-server-stream "$TEYRA_BIN" build tests/fixtures/grpcurl/live-server.te --release --memory-check -o "$ARTIFACT_DIR/grpc-live-server"

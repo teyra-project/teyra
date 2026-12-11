@@ -37,6 +37,8 @@ teyra build compiler/main.te --prod -o build/teyra
 
 The implementation lives in `compiler/`, the standard library in `std/`, platform runtime code in `native/` and `runtime/`, and automated tests in `tests/` and `compiler/tests/`.
 
+Standard packages keep their entry point in a package directory. For example, `std/text` loads `std/text/index.te`. Package tests and probes live beside their implementation. Developer manifests in `std/overlays/` set `sourceRoot` to `..` to select the library tree.
+
 ~~~sh
 TEYRA="$PWD/build/teyra" tools/conformance_all.sh
 ~~~

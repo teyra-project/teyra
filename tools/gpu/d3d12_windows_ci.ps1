@@ -86,7 +86,7 @@ if (-not (Test-Path $dll)) {
 }
 
 $sourceGate = Join-Path $root "tests/gpu/d3d12_availability_test.te"
-$coreFacade = Join-Path $root "std/gpu.te"
+$coreFacade = Join-Path $root "std/gpu/index.te"
 if (-not $SkipSourceCheck -and (Test-Path $sourceGate) -and (Test-Path $coreFacade)) {
     if (-not $Teyra) {
         $Teyra = $env:TEYRA_COMPILER

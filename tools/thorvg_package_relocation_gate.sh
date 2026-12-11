@@ -88,8 +88,8 @@ fi
 # Production source and shared catalogs are untouched.
 /bin/cp "$task_root/std/media/svg.te" "$out_root/package/tests/media_svg.te"
 /bin/cp "$task_root/std/media/lottie.te" "$out_root/package/tests/media_lottie.te"
-/bin/cp "$task_root/std/media_svg_test.te" "$out_root/package/tests/svg_test.te"
-/bin/cp "$task_root/std/media_lottie_test.te" "$out_root/package/tests/lottie_test.te"
+/bin/cp "$task_root/std/media/tests/media_svg_test.te" "$out_root/package/tests/svg_test.te"
+/bin/cp "$task_root/std/media/tests/media_lottie_test.te" "$out_root/package/tests/lottie_test.te"
 /usr/bin/perl -pi -e 's/from "thorvg"/from "\.\.\/lib\/libthorvg-1.1.dylib"/g' "$out_root/package/tests/media_svg.te" "$out_root/package/tests/media_lottie.te"
 /usr/bin/perl -pi -e 's/from "std\/media\/svg"/from "\.\/media_svg"/g' "$out_root/package/tests/svg_test.te"
 /usr/bin/perl -pi -e 's/from "std\/media\/lottie"/from "\.\/media_lottie"/g' "$out_root/package/tests/lottie_test.te"

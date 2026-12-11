@@ -51,7 +51,8 @@ fi
 mkdir -p "$work/probe" || exit 2
 
 manifest="$root/std/.teyra-standard-bundle.json"
-probe_source="$root/std/benchmark_probe.te"
+probe_package="$root/std/benchmark_probe"
+probe_source="$probe_package/index.te"
 probe_entry="$work/probe/main.te"
 exports_manifest="$root/tools/standard_exports.json"
 manifest_backup="$work/manifest.backup"
@@ -67,8 +68,13 @@ if ! mkdir "$lock" 2>/dev/null; then
     echo "std-bundle-benchmark: another benchmark holds $lock" >&2
     exit 2
 fi
+if ! mkdir "$probe_package"; then
+    rmdir "$lock"
+    exit 2
+fi
 restore() {
     rm -f "$probe_source"
+    rmdir "$probe_package" 2>/dev/null || true
     cp "$exports_backup" "$exports_manifest"
     if [ "$had_manifest" -eq 1 ]; then
         cp "$manifest_backup" "$manifest"
@@ -124,7 +130,7 @@ hash_file() {
 }
 
 generator="$root/tools/dist/generate_std_bundle"
-if [ ! -x "$generator" ]; then
+if [ ! -x "$generator" ] || [ "$root/compiler/standard/source_names.te" -nt "$generator" ]; then
     mkdir -p "$root/tools/dist"
     if ! "$bootstrap" build "$root/tools/generate_std_bundle.te" -o "$generator" >"$work/generator_build.out" 2>&1; then
         echo "std-bundle-benchmark: cannot build the bundle generator" >&2

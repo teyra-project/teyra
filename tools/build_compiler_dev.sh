@@ -75,7 +75,7 @@ refresh_bundle() {
     generator="$root/tools/dist/generate_std_bundle"
     stale=0
     [ -x "$generator" ] || stale=1
-    for source in "$root/tools/generate_std_bundle.te" "$root/tools/generate_sources.te" "$root/tools/generate_catalog.te"; do
+    for source in "$root/tools/generate_std_bundle.te" "$root/tools/generate_sources.te" "$root/tools/generate_catalog.te" "$root/compiler/standard/source_names.te" "$root/compiler/standard/source_lookup.te"; do
         [ -f "$source" ] || continue
         [ "$source" -nt "$generator" ] && stale=1
     done

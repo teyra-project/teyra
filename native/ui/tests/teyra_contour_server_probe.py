@@ -1,4 +1,4 @@
-"""Drive the examples/contour server screens in a real AppKit window.
+"""Drive the tests/fixtures/native_ui/contour server screens in a real AppKit window.
 
 A local stand-in for the «Контур» server serves one project, its map and
 memory, and an event stream. The window shows the map, adds a memory entry,
@@ -133,7 +133,7 @@ url = f'http://127.0.0.1:{server.server_address[1]}'
 with tempfile.TemporaryDirectory(prefix='teyra-ui-contour-server-') as directory:
     folder = Path(directory)
     app = folder/'app'
-    shutil.copytree(root/'examples/contour', app, ignore=shutil.ignore_patterns('dist', '.teyra', '*.dSYM'))
+    shutil.copytree(root/'tests/fixtures/native_ui/contour', app, ignore=shutil.ignore_patterns('dist', '.teyra', '*.dSYM'))
     project = folder/'project'
     project.mkdir()
     (project/'README.md').write_text('# Проект\n', encoding='utf-8')

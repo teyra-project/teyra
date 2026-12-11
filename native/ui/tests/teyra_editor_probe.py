@@ -1,4 +1,4 @@
-"""Exercise the examples/contour code editor in a real AppKit window with a private pasteboard."""
+"""Exercise the tests/fixtures/native_ui/contour code editor in a real AppKit window with a private pasteboard."""
 from pathlib import Path
 import os
 import shutil
@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix='teyra-ui-editor-') as directory:
     folder = Path(directory)
     source, inject, program = folder/'main.te', folder/'inject.dylib', folder/'program'
     shutil.copy2(root/'native/ui/tests/teyra_editor_probe.te', source)
-    shutil.copytree(root/'examples/contour/editor', folder/'editor')
+    shutil.copytree(root/'tests/fixtures/native_ui/contour/editor', folder/'editor')
     subprocess.run(['clang', '-fobjc-arc', '-fblocks', '-dynamiclib', '-Wall', '-Wextra', '-Werror', '-framework', 'Cocoa', str(root/'native/ui/tests/appkit_inject_editor.m'), '-o', str(inject)], check=True, timeout=60)
     env = os.environ.copy()
     env['TEYRA_UI_LIBRARY'] = str(library)

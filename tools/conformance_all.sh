@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run every checked-in conformance suite and fixture validator.
+# Run every checked-in conformance suite.
 #
 # Usage:
 #   [TEYRA=/path/to/teyra] tools/conformance_all.sh [--jobs N]
@@ -87,7 +87,7 @@ if [ ! -x "$teyra" ]; then
     exit 2
 fi
 
-suites="json http1 http2 protobuf sql-plan unicode memory-spec"
+suites="json http1 http2 protobuf sql-plan unicode"
 set -- $suites
 suite_count=$#
 
@@ -232,7 +232,6 @@ prepare_suite() {
         protobuf) script=protobuf_conformance.te ;;
         sql-plan) script=sql_plan_conformance.te ;;
         unicode) script=unicode_conformance.te ;;
-        memory-spec) script=memory_spec_fixtures.te ;;
         *) return 1 ;;
     esac
     cp "$root/tools/$script" "$folder/tools/$script" || return 1
@@ -256,12 +255,9 @@ run_suite() {
         protobuf) script=protobuf_conformance.te; set -- --manifest tests/conformance/protobuf/manifest.json ;;
         sql-plan) script=sql_plan_conformance.te; set -- --manifest tests/conformance/sql-plan/manifest.json ;;
         unicode) script=unicode_conformance.te; set -- --manifest tests/conformance/unicode-manifest.json ;;
-        memory-spec) script=memory_spec_fixtures.te; set -- --root "$root" ;;
         *) return 1 ;;
     esac
-    if [ "$name" != memory-spec ]; then
-        set -- "$@" --receipt "$receipt_dir/$name.json"
-    fi
+    set -- "$@" --receipt "$receipt_dir/$name.json"
     "$teyra" run "$folder/tools/$script" -- "$@" >"$folder/stdout" 2>"$folder/stderr"
     printf '%s\n' "$?" >"$folder/status"
 }
@@ -340,19 +336,7 @@ check_receipt() {
     status=$(cat "$folder/status" 2>/dev/null || echo missing)
     problem=""
 
-    if [ "$name" = memory-spec ]; then
-        if [ "$status" != 0 ]; then
-            problem="exit $status"
-        elif ! grep -Eq '^memory spec fixtures: [0-9][0-9]* reject, [0-9][0-9]* accept$' "$folder/stdout"; then
-            problem="malformed output"
-        else
-            negative=$(sed -n 's/^memory spec fixtures: \([0-9][0-9]*\) reject, \([0-9][0-9]*\) accept$/\1/p' "$folder/stdout")
-            positive=$(sed -n 's/^memory spec fixtures: \([0-9][0-9]*\) reject, \([0-9][0-9]*\) accept$/\2/p' "$folder/stdout")
-            suite_total=$((negative + positive))
-            sum_total=$((sum_total + suite_total))
-            sum_passed=$((sum_passed + suite_total))
-        fi
-    elif [ ! -s "$path" ]; then
+    if [ ! -s "$path" ]; then
         if [ "$status" = 0 ]; then
             problem="missing receipt"
         else

@@ -1,7 +1,6 @@
 # Changelog
 
-All notable changes to Teyra are recorded here. Teyra is experimental before
-1.0; minor versions may break source compatibility.
+All notable changes to Teyra are recorded here. Release Preview versions may change source compatibility.
 
 ## Unreleased
 
@@ -14,7 +13,7 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   `atOrNull` compatibility shim. Update callers to `?`, `Ok`/`Err`, or an
   explicit nullable form such as `items[i]` where a runtime trap is intended.
   A flow-proven in-bounds call still has expression type `T`; unproven calls
-  stay `Result` and must be propagated or matched. See `docs/flow-facts.md`.
+  stay `Result` and must be propagated or matched.
 - Total dynamic-array destructuring `let [a, b]? = values` now binds each slot
   as `Result<T, BoundsError>` instead of `Result<T, string>`. The error carries
   the slot index, receiver length and `BoundsErrorKind.PastEnd`; this uses the
@@ -40,7 +39,7 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   visibility, stay chainable as ordinary arrays and emit no code when unused.
   Entries are a union of exact `{key, value}` pairs. Maps keep `K[]`, `V[]`,
   `MapEntry<K,V>[]`; `Json`, `Set`, arrays and `dyn` stay outside record
-  iteration. See `docs/record-keys.md`.
+  iteration.
 - Local destructuring declarations: tuple/fixed-array patterns (including
   nested and skipped positions) and record patterns with exact field/type
   checks, renames, subsets and duplicate diagnostics. Resource aggregates are
@@ -61,7 +60,7 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   per call. Supplied arguments keep source evaluation order; omitted defaults
   run in parameter order. Overloads prefer candidates that need no default.
   Reference/default modes, duplicate/mixed/unknown names and missing required
-  arguments have stable diagnostics. See `docs/function-defaults.md`.
+  arguments have stable diagnostics.
 - Compile-time asset imports: `import data from "./test.json" with { type: "json" };`
   plus `text` and `bytes`, with content-addressed embedding, bounded sizes,
   project-root confinement and no runtime path lookup. Freestanding profiles,
@@ -107,7 +106,7 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   exact `text/event-stream` content type are enforced, and cancellation closes
   the task or `HttpsURLConnection`. Neither platform falls back to plaintext or
   disables certificate validation. Cross-target compile evidence only; no
-  simulator/device run. See `docs/net/mobile-https.md`.
+  simulator/device run.
 ### Backend application framework
 
 - `std/app` plain and schema-first routes accept general `{name}` path
@@ -127,7 +126,7 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   `getPath`, `postPath`, `putPath`, `patchPath` and `deletePath` (plus `With`
   option variants), while path+query/full variants keep the same named-param
   decoding. OpenAPI emits string, integer and `format: uuid` path parameters.
-  See `docs/typed-path-params.md`.
+
 
 ### Durable chat and push
 
@@ -199,7 +198,7 @@ All notable changes to Teyra are recorded here. Teyra is experimental before
   parsing, constant-time verification and a provider-unavailable failure path.
   Bounds are m 8..262144 KiB, t 1..16, p 1..16, m >= 8p and m*t <= 1,048,576
   KiB-passes. Argon2id is opt-in; `defaultPolicy()` remains scrypt. Scrypt and
-  PBKDF2 behavior is unchanged. See `docs/crypto-openssl-provider.md`.
+  PBKDF2 behavior is unchanged.
 - Backend API reference and playground (`std/app_docs`, `std/app_docs_assets`,
   `std/app_playground`, `App.docs`/`App.playground`): a self-contained,
   OpenAPI 3.1 `/docs` page with search, deep links, schema trees and cURL

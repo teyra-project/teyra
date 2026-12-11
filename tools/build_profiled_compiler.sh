@@ -100,8 +100,8 @@ run_profile_case() {
 TEYRA_SDK_PRECOMPUTE=1 run_profile_case declarations check compiler/main.te
 run_profile_case self build compiler/main.te --prod -o "$profile_work/trained-self"
 run_profile_case jsx emit-ir tests/fixtures/native_jsx/main.te -o "$profile_work/jsx.ll"
-run_profile_case ui emit-ir examples/platform-ui/main.te -o "$profile_work/ui.ll"
-run_profile_case dev build examples/modules/main.te --dev -o "$profile_work/modules"
+run_profile_case ui emit-ir tests/fixtures/compiler_profile/platform-ui/main.te -o "$profile_work/ui.ll"
+run_profile_case dev build tests/fixtures/compiler_profile/modules/main.te --dev -o "$profile_work/modules"
 run_profile_case references check compiler/tests/global_field_writeback_reference_selftest.te
 run_profile_case predicate emit-ir \
     tests/fixtures/predicate_types/imported_guards_and_explicit_generic_contracts_keep_parameter_indices_project/main.te \

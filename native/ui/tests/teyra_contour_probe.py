@@ -1,4 +1,4 @@
-"""Drive the examples/contour shell in a real AppKit window on a temporary project."""
+"""Drive the tests/fixtures/native_ui/contour shell in a real AppKit window on a temporary project."""
 from pathlib import Path
 import os
 import shutil
@@ -16,7 +16,7 @@ if not compiler.is_file() or not library.is_file():
 with tempfile.TemporaryDirectory(prefix='teyra-ui-contour-') as directory:
     folder = Path(directory)
     app = folder/'app'
-    shutil.copytree(root/'examples/contour', app, ignore=shutil.ignore_patterns('dist', '.teyra', '*.dSYM'))
+    shutil.copytree(root/'tests/fixtures/native_ui/contour', app, ignore=shutil.ignore_patterns('dist', '.teyra', '*.dSYM'))
     project = folder/'project'
     (project/'src').mkdir(parents=True)
     (project/'node_modules').mkdir()

@@ -1,0 +1,329 @@
+import {Router,CrudResource,CrudOps,CrudAction,CrudConditionalWrites,CrudConditionalResult,
+    CrudCreateAttempt,CrudIdempotentCreate,CrudIdempotentCreateResult,
+    CrudListPolicy,CrudListQuery,CrudListOrder,CrudSortDirection,HttpQueryField,
+    OpenApiModel,OpenApiField,OpenApiScalar} from "std/server";
+import {SqliteConnection,SqliteRow,SqliteStep,open,close,prepare,bind,step,finalize,
+    setSqliteBusyTimeout} from "std/db/sqlite";
+import {DbError,SqlParameter,SqlValue} from "std/db/core";
+import {HttpRequest} from "std/http1_request";
+import {TcpListener,HttpServeStats} from "std/tcp_server";
+import {IoLoop,IoLoopError} from "std/io_loop";
+import {Poll} from "std/tasks";
+import {Json,JsonEntry,integer as jsonInteger} from "std/json";
+import {parse as parseSchema} from "std/schema";
+import {clone} from "std/memory";
+import {toLowerCase,toString} from "std/text";
+import {args} from "std/process";
+import {print,eprint} from "std/io";
+
+struct NoteInput {
+    title: string;
+}
+struct Note {
+    id: int;
+    title: string;
+    revision: u64;
+}
+fn _db<T>(result:Result<T,DbError>):Result<T,string> {
+    return match result {
+        Ok(value)=>Ok(value),
+        Err(error)=>Err(error.message),
+    };
+}
+fn _parameter(position:int,value:SqlValue):SqlParameter {
+    return new SqlParameter{position:position,name:null,value:value};
+}
+fn _rows(db:&SqliteConnection,sql:&string,parameters:&SqlParameter[],maximum:int):Result<SqliteRow[],string> {
+    const statement=_db(prepare(db,sql))?;
+    defer {const released=finalize(&statement);}
+    _db(bind(&statement,parameters))?;
+    let rows:SqliteRow[]=[];
+    let done=false;
+    while !done {
+        match _db(step(&statement))? {
+            SqliteStep.Row(row)=>{
+                if rows.length>=maximum {return Err("SQLite result exceeds the expected row count");}
+                rows.push(row);
+            },
+            SqliteStep.Done=>{done=true;},
+        }
+    }
+    return Ok(rows);
+}
+fn _execute(db:&SqliteConnection,sql:&string,parameters:&SqlParameter[]):Result<null,string> {
+    _rows(db,sql,parameters,0)?;
+    return Ok(null);
+}
+fn _transaction<T>(db:&SqliteConnection,work:fn():Result<T,string>):Result<T,string> {
+    _execute(db,"BEGIN IMMEDIATE",[])?;
+    const value=match work() {
+        Ok(value)=>value,
+        Err(error)=>{
+            _execute(db,"ROLLBACK",[])?;
+            return Err(error);
+        },
+    };
+    match _execute(db,"COMMIT",[]) {
+        Ok(_)=>{return Ok(value);},
+        Err(error)=>{
+            const cleanup=_execute(db,"ROLLBACK",[]);
+            return Err(error);
+        },
+    }
+}
+fn _initialize(db:&SqliteConnection):Result<null,string> {
+    _db(setSqliteBusyTimeout(db,50))?;
+    return _transaction<null>(db,()=>{
+        _execute(db,"CREATE TABLE IF NOT EXISTS demo_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT NOT NULL, title TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision > 0))",[])?;
+        _execute(db,"CREATE TABLE IF NOT EXISTS demo_note_creates (tenant TEXT NOT NULL, request_key TEXT NOT NULL, fingerprint TEXT NOT NULL, note_id INTEGER NOT NULL, title TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY (tenant, request_key))",[])?;
+        _execute(db,"CREATE TABLE IF NOT EXISTS demo_note_writes (tenant TEXT NOT NULL, note_id INTEGER NOT NULL, operation TEXT NOT NULL)",[])?;
+        return Ok(null);
+    });
+}
+export fn openNotesRepository(path:&string):Result<SqliteConnection,string> {
+    const db=_db(open(path))?;
+    match _initialize(&db) {
+        Ok(_)=>{return Ok(db);},
+        Err(error)=>{
+            const cleanup=close(&db);
+            return Err(error);
+        },
+    }
+}
+fn _note(row:&SqliteRow,start:int):Result<Note,string> {
+    if row.values.length!=start+3 {return Err("invalid SQLite note row");}
+    const id=match &row.values[start] {
+        SqlValue.I64(value)=>{
+            if value<1 || value>2147483647 {return Err("SQLite note ID exceeds the API range");}
+            int(value)
+        },
+        _=>{return Err("invalid SQLite note ID");},
+    };
+    const title=match &row.values[start+1] {
+        SqlValue.Text(value)=>clone<string>(&value),
+        _=>{return Err("invalid SQLite note title");},
+    };
+    const revision=match &row.values[start+2] {
+        SqlValue.I64(value)=>{
+            if value<1 {return Err("invalid SQLite note revision");}
+            u64(value)
+        },
+        _=>{return Err("invalid SQLite note revision");},
+    };
+    return Ok(new Note{id:id,title:title,revision:revision});
+}
+fn _audit(db:&SqliteConnection,tenant:&string,id:int,operation:&string):Result<null,string> {
+    return _execute(db,"INSERT INTO demo_note_writes (tenant,note_id,operation) VALUES (?,?,?)",[
+        _parameter(0,SqlValue.Text(clone<string>(tenant))),
+        _parameter(1,SqlValue.I64(i64(id))),
+        _parameter(2,SqlValue.Text(clone<string>(operation))),
+    ]);
+}
+fn _create(db:&SqliteConnection,tenant:&string,attempt:&CrudCreateAttempt,input:NoteInput):Result<CrudIdempotentCreateResult<Note>,string> {
+    const connection=clone<SqliteConnection>(db);
+    const scope=clone<string>(tenant);
+    const key=clone<string>(&attempt.key);
+    const fingerprint=clone<string>(&attempt.bodySha256);
+    return _transaction<CrudIdempotentCreateResult<Note>>(db,()=>{
+        const saved=_rows(&connection,
+            "SELECT fingerprint,note_id,title,revision FROM demo_note_creates WHERE tenant=? AND request_key=?",[
+                _parameter(0,SqlValue.Text(scope)),_parameter(1,SqlValue.Text(key)),
+            ],1)?;
+        if saved.length!=0 {
+            if saved[0].values.length!=4 {return Err("invalid SQLite create record");}
+            match &saved[0].values[0] {
+                SqlValue.Text(stored)=>{
+                    if stored!=fingerprint {return Ok(CrudIdempotentCreateResult.Conflict);}
+                },
+                _=>{return Err("invalid SQLite create digest");},
+            }
+            return Ok(CrudIdempotentCreateResult.Replayed(_note(&saved[0],1)?));
+        }
+        const inserted=_rows(&connection,
+            "INSERT INTO demo_notes (tenant,title,revision) VALUES (?,?,1) RETURNING id,title,revision",[
+                _parameter(0,SqlValue.Text(scope)),_parameter(1,SqlValue.Text(input.title)),
+            ],1)?;
+        if inserted.length!=1 {return Err("SQLite did not return a created note");}
+        const note=_note(&inserted[0],0)?;
+        _execute(&connection,
+            "INSERT INTO demo_note_creates (tenant,request_key,fingerprint,note_id,title,revision) VALUES (?,?,?,?,?,?)",[
+                _parameter(0,SqlValue.Text(scope)),_parameter(1,SqlValue.Text(key)),
+                _parameter(2,SqlValue.Text(fingerprint)),_parameter(3,SqlValue.I64(i64(note.id))),
+                _parameter(4,SqlValue.Text(note.title)),_parameter(5,SqlValue.I64(i64(note.revision))),
+            ])?;
+        _audit(&connection,&scope,note.id,"create")?;
+        return Ok(CrudIdempotentCreateResult.Created(note));
+    });
+}
+fn _update(db:&SqliteConnection,tenant:&string,id:int,revision:u64,input:NoteInput):Result<CrudConditionalResult<Note>,string> {
+    if revision>u64(9223372036854775806) {return Ok(CrudConditionalResult.PreconditionFailed);}
+    const connection=clone<SqliteConnection>(db);
+    const scope=clone<string>(tenant);
+    return _transaction<CrudConditionalResult<Note>>(db,()=>{
+        const rows=_rows(&connection,
+            "UPDATE demo_notes SET title=?,revision=revision+1 WHERE tenant=? AND id=? AND revision=? RETURNING id,title,revision",[
+                _parameter(0,SqlValue.Text(input.title)),_parameter(1,SqlValue.Text(scope)),
+                _parameter(2,SqlValue.I64(i64(id))),_parameter(3,SqlValue.I64(i64(revision))),
+            ],1)?;
+        if rows.length==0 {return Ok(CrudConditionalResult.PreconditionFailed);}
+        const note=_note(&rows[0],0)?;
+        _audit(&connection,&scope,id,"update")?;
+        return Ok(CrudConditionalResult.Applied(note));
+    });
+}
+fn _delete(db:&SqliteConnection,tenant:&string,id:int,revision:u64):Result<CrudConditionalResult<null>,string> {
+    if revision>u64(9223372036854775807) {return Ok(CrudConditionalResult.PreconditionFailed);}
+    const connection=clone<SqliteConnection>(db);
+    const scope=clone<string>(tenant);
+    return _transaction<CrudConditionalResult<null>>(db,()=>{
+        const rows=_rows(&connection,
+            "DELETE FROM demo_notes WHERE tenant=? AND id=? AND revision=? RETURNING id",[
+                _parameter(0,SqlValue.Text(scope)),_parameter(1,SqlValue.I64(i64(id))),
+                _parameter(2,SqlValue.I64(i64(revision))),
+            ],1)?;
+        if rows.length==0 {return Ok(CrudConditionalResult.PreconditionFailed);}
+        _audit(&connection,&scope,id,"delete")?;
+        return Ok(CrudConditionalResult.Applied(null));
+    });
+}
+fn _read(db:&SqliteConnection,tenant:&string,id:int):Result<Note|null,string> {
+    const rows=_rows(db,"SELECT id,title,revision FROM demo_notes WHERE tenant=? AND id=?",[
+        _parameter(0,SqlValue.Text(clone<string>(tenant))),_parameter(1,SqlValue.I64(i64(id))),
+    ],1)?;
+    if rows.length==0 {return Ok(null);}
+    return Ok(_note(&rows[0],0)?);
+}
+fn _list(db:&SqliteConnection,tenant:&string,limit:int,offset:int,title:string|null,descending:bool):Result<Note[],string> {
+    let sql="SELECT id,title,revision FROM demo_notes WHERE tenant=?";
+    let parameters=[_parameter(0,SqlValue.Text(clone<string>(tenant)))];
+    match title {
+        text:string=>{
+            sql+=" AND title=?";
+            parameters.push(_parameter(1,SqlValue.Text(text)));
+        },
+        null=>{},
+    }
+    if descending {sql+=" ORDER BY id DESC";} else {sql+=" ORDER BY id";}
+    sql+=" LIMIT ? OFFSET ?";
+    parameters.push(_parameter(parameters.length,SqlValue.I64(i64(limit))));
+    parameters.push(_parameter(parameters.length,SqlValue.I64(i64(offset))));
+    const rows=_rows(db,&sql,&parameters,limit)?;
+    let result:Note[]=[];
+    for (let i=0;i<rows.length;i+=1) {
+        result.push(_note(&rows[i],0)?);
+    }
+    return Ok(result);
+}
+fn _filtered(db:&SqliteConnection,tenant:&string,query:&CrudListQuery):Result<Note[],string> {
+    let title:string|null=null;
+    if query.filters.length>0 {
+        match &query.filters[0].value {
+            Json.String(text)=>{title=clone<string>(&text);},
+            _=>{return Err("invalid notes filter");},
+        }
+    }
+    const descending=match &query.order {
+        order:CrudListOrder=>order.direction==CrudSortDirection.Descending,
+        null=>false,
+    };
+    return _list(db,tenant,query.page.limit,query.page.offset,title,descending);
+}
+fn _encoded(note:&Note):Result<Json,string> {
+    return Ok(Json.Object([
+        new JsonEntry{key:"id",value:jsonInteger(note.id)},
+        new JsonEntry{key:"title",value:Json.String(note.title)},
+    ]));
+}
+fn _ops(db:SqliteConnection,tenant:string):CrudOps<Note,NoteInput> {
+    const create:CrudIdempotentCreate<Note,NoteInput>=(attempt,input)=>_create(&db,&tenant,attempt,input);
+    const versioned=new CrudConditionalWrites<Note,NoteInput>{
+        revision:note=>note.revision,
+        update:(id,revision,input)=>_update(&db,&tenant,id,revision,input),
+        delete:(id,revision)=>_delete(&db,&tenant,id,revision),
+    };
+    return new CrudOps<Note,NoteInput>{
+        decode:body=>parseSchema<NoteInput>(body),
+        list:(limit,offset)=>_list(&db,&tenant,limit,offset,null,false),
+        read:id=>_read(&db,&tenant,id),
+        create:input=>Err("the notes repository requires a create key"),
+        update:(id,input)=>Err("the notes repository requires an update revision"),
+        delete:id=>Err("the notes repository requires a delete revision"),
+        encode:_encoded,
+        conditionalWrites:versioned,
+        idempotentCreate:create,
+    };
+}
+fn _tenant(request:&HttpRequest):Result<string|null,string> {
+    let tenant:string|null=null;
+    for (let i=0;i<request.headers.length;i+=1) {
+        const header=&request.headers[i];
+        if toLowerCase(&header.name)!="x-demo-tenant" {continue;}
+        if tenant!=null || (header.value!="alpha" && header.value!="beta") {return Ok(null);}
+        tenant=clone<string>(&header.value);
+    }
+    return Ok(tenant);
+}
+export fn sqliteNotesRouter(db:&SqliteConnection):Result<Router,string> {
+    let router=Router.make();
+    const connection=clone<SqliteConnection>(db);
+    const input=new OpenApiModel{
+        name:"NoteInput",fields:[new OpenApiField{name:"title",kind:OpenApiScalar.String}],
+    };
+    const output=new OpenApiModel{name:"Note",fields:[
+        new OpenApiField{name:"id",kind:OpenApiScalar.Integer},
+        new OpenApiField{name:"title",kind:OpenApiScalar.String},
+    ]};
+    const template=CrudResource<Note,NoteInput>.make("/notes",8192,input,output,_ops(clone(connection),"alpha"))?;
+    const policy=CrudListPolicy.make([new HttpQueryField{name:"title",kind:OpenApiScalar.String}],["id"])?;
+    router.mountScopedCrudWithList<Note,NoteInput,string>(template,_tenant,
+        tenant=>_ops(clone(connection),clone<string>(tenant)),policy,
+        (tenant,query)=>_filtered(&connection,tenant,query))?;
+    return Ok(router);
+}
+fn _serveNotes():Result<null,string> {
+    const arguments=args()?;
+    if arguments.length<1 || arguments.length>2 {
+        return Err("usage: notes_sqlite_crud DATABASE [PORT]");
+    }
+    let port=8080;
+    if arguments.length == 2 {
+        port = match Json.Number(arguments[1]).asInt() {
+            Ok(value) => value,
+            Err(error) => { return Err(error.message); },
+        };
+    }
+    if port<0 || port>65535 {return Err("port must be between 0 and 65535");}
+    const db=openNotesRepository(&arguments[0])?;
+    defer {const ignored=close(&db);}
+    const router=sqliteNotesRouter(&db)?;
+    const loop=IoLoop.make();
+    defer {loop.close();}
+    const listener=TcpListener.bindIpv4("127.0.0.1",port)?;
+    defer {listener.close();}
+    const server=router.serve(&listener,&loop);
+    defer {server.cancel();}
+    print("PORT "+toString(listener.localPort()));
+    while true {
+        match loop.driveFuture<Result<HttpServeStats,string>>(&server,30000,65536) {
+            Ok(polled)=>{match polled {
+                Poll.Ready(result)=>{
+                    result?;
+                    return Ok(null);
+                },
+                Poll.Cancelled=>{return Ok(null);},
+                _=>{},
+            }},
+            Err(error)=>{match error {
+                IoLoopError.TimedOut=>{},
+                _=>{return Err("the notes server loop failed");},
+            }},
+        }
+    }
+    return Ok(null);
+}
+fn main():int {
+    match _serveNotes() {
+        Ok(_)=>{return 0;},
+        Err(error)=>{eprint(error);return 1;},
+    }
+}

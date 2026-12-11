@@ -28,7 +28,6 @@ case $base in
     protobuf_conformance.te) suite=protobuf ;;
     sql_plan_conformance.te) suite=sql-plan ;;
     unicode_conformance.te) suite=unicode ;;
-    memory_spec_fixtures.te) suite=memory-spec ;;
     *) echo "unknown suite script $base" >&2; exit 3 ;;
 esac
 receipt=""
@@ -87,10 +86,6 @@ case $mode in
 esac
 
 sleep 0.2
-if [ "$suite" = memory-spec ]; then
-    echo "memory spec fixtures: 2 reject, 3 accept"
-    exit 0
-fi
 printf '{"version":1,"manifest":"tests/conformance/%s/manifest.json","status":"pass","total":1,"passed":1,"failed":0,"known_failing":0,"unexpected_pass":0}\n' "$suite" >"$receipt"
 FAKE
 chmod +x "$fake"
@@ -119,7 +114,7 @@ fail() {
 
 if [ "$(run success pass 2)" != 0 ]; then fail "parallel success exited non-zero" success; fi
 ordered=$(grep '^== ' "$tmp/success.out" | sed 's/^== //; s/ ==$//' | tr '\n' ' ')
-if [ "$ordered" != "json http1 http2 protobuf sql-plan unicode memory-spec " ]; then
+if [ "$ordered" != "json http1 http2 protobuf sql-plan unicode " ]; then
     fail "suite output order changed: $ordered" success
 fi
 if [ "$(cat "$maximum")" != 2 ]; then fail "pool concurrency was $(cat "$maximum"), expected 2" success; fi

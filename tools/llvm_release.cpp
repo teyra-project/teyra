@@ -229,21 +229,28 @@ static PartitionPlan planPartitions(llvm::Module &module, unsigned count) {
     return owners;
 }
 
+static std::uint64_t physicalMemoryBytes() {
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || pageSize <= 0)
+        return 0;
+    return static_cast<std::uint64_t>(pages) * pageSize;
+}
+
 static unsigned partitionWorkers(unsigned partitions, std::size_t functions) {
     if (functions < partitions * 16 || pthread_is_threaded_np())
         return 1;
     struct rusage usage;
     const long cores = sysconf(_SC_NPROCESSORS_ONLN);
-    const long pages = sysconf(_SC_PHYS_PAGES);
-    const long pageSize = sysconf(_SC_PAGESIZE);
-    if (cores < 2 || pages <= 0 || pageSize <= 0 || getrusage(RUSAGE_SELF, &usage) != 0)
+    const auto memory = physicalMemoryBytes();
+    if (cores < 2 || memory == 0 || getrusage(RUSAGE_SELF, &usage) != 0)
         return 1;
 
     // Cloning can dirty pages in the inherited LLVM context. Budget extra
     // workers against the full resident input, keeping RAM for the compiler
     // and the rest of the system.
     const auto workerBytes = std::max<std::uint64_t>(usage.ru_maxrss, 256 * 1024 * 1024);
-    const auto extraBytes = static_cast<std::uint64_t>(pages) * pageSize / 4;
+    const auto extraBytes = memory / 4;
     return std::min<std::uint64_t>({partitions, 12, static_cast<std::uint64_t>(cores),
                                     1 + extraBytes / workerBytes});
 }
@@ -319,11 +326,24 @@ static bool writeIndependentPartitions(llvm::Module &module, const PartitionPlan
 }
 #endif
 
+static unsigned compactWorkerLimit() {
+#ifdef __APPLE__
+    // A wide compact link can keep more LLVM contexts and imports resident.
+    if (physicalMemoryBytes() >= 64ULL * 1024 * 1024 * 1024)
+        return 18;
+#endif
+    return 12;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && llvm::StringRef(argv[1]) == "--compact-workers") {
+        llvm::outs() << compactWorkerLimit() << '\n';
+        return 0;
+    }
     if (argc == 2 && llvm::StringRef(argv[1]) == "--version") {
         unsigned major, minor, patch;
         LLVMGetVersion(&major, &minor, &patch);
-        llvm::outs() << "teyra-llvm-release/v2 " << major << '.' << minor << '.' << patch << '\n';
+        llvm::outs() << "teyra-llvm-release/v3 " << major << '.' << minor << '.' << patch << '\n';
         return 0;
     }
     const llvm::StringRef mode(argc > 1 ? argv[1] : "");
@@ -353,6 +373,9 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
     const auto workers = partitionWorkers(partitions, module->size());
     if (workers > 1 && canPlanPartitions(*module)) {
+        // Keep implicit exports stable by retaining their partition layout.
+        if (compact)
+            balanceFunctions(*module, partitions);
         const auto owners = planPartitions(*module, partitions);
         if (!writeIndependentPartitions(*module, owners, prefix, partitions, thin, compact, workers))
             return 1;

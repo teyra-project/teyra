@@ -822,6 +822,37 @@ VStr *vr_text_concat_parts(const VStr *const *parts, uint64_t count) {
     }
     return result;
 }
+/* The checked join borrows an array of owned string pointers and a separator.
+   Size the result before copying any payload. */
+__attribute__((visibility("hidden")))
+VStr *vr_text_join(const VArr *items, const VStr *separator) {
+    if (!items || items->width != sizeof(VStr *) || items->len > INT32_MAX || !separator) vr_fail(1);
+    const VStr *const *parts = (const VStr *const *)items->data;
+    const size_t count = items->len;
+    if (!separator->len || count < 2) return vr_text_concat_parts(parts, count);
+    if (separator->len > INT32_MAX / (count - 1)) vr_fail(4);
+    size_t total = separator->len * (count - 1);
+    for (size_t i = 0; i < count; i++) {
+        if (!parts[i]) vr_fail(1);
+        if (parts[i]->len > INT32_MAX - total) vr_fail(4);
+        total += parts[i]->len;
+    }
+    VStr *result = str_new_with_length(total);
+    uint16_t *out = result->data;
+    const size_t separator_bytes = separator->len * sizeof(uint16_t);
+    for (size_t i = 0; i < count; i++) {
+        const VStr *part = parts[i];
+        if (i) {
+            memcpy(out, separator->data, separator_bytes);
+            out += separator->len;
+        }
+        if (part->len) {
+            memcpy(out, part->data, part->len * sizeof(uint16_t));
+            out += part->len;
+        }
+    }
+    return result;
+}
 int32_t vr_str_len(const VStr *s) { if (s->len > INT32_MAX) vr_fail(1); return (int32_t)s->len; }
 /* Shared payloads are equal without comparing units. */
 int32_t vr_str_eq(const VStr *a, const VStr *b) {

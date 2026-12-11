@@ -876,7 +876,7 @@ _Static_assert(offsetof(VBox,data)%_Alignof(max_align_t)==0,"Teyra box payload a
 enum { WORK_ARRAY, WORK_BOX };
 typedef struct { int kind; const void *source; void *target; } OwnershipJob;
 typedef struct { union { OwnershipJob *items; uintptr_t drop_head; }; size_t len, cap; } ArrayWork;
-_Static_assert(sizeof(ArrayWork)==24, "Teyra ownership work context ABI");
+_Static_assert(sizeof(ArrayWork)==24 && offsetof(ArrayWork,cap)==16, "Teyra ownership work context ABI");
 static void ownership_job(ArrayWork *work,int kind,const void *source,void *target) {
     if(work->cap==SIZE_MAX)vr_fail(8);
     if(work->len==work->cap) {
@@ -927,22 +927,31 @@ void vr_box_forget(void *data) {if(data)free(box_header(data));}
 VArr *vr_arr_clone_in(const VArr *a,void *context) {
     if(!a) return NULL;
     VArr *b=vr_arr_new(NULL,a->len,a->width,a->clone,a->drop);
-    if(!a->clone){if(a->len)memcpy(b->data,a->data,a->len*a->width);return b;}
+    if(!a->len)return b;
+    if(!a->clone){memcpy(b->data,a->data,a->len*a->width);return b;}
     ownership_job(context,WORK_ARRAY,a,b);return b;
 }
-void vr_clone_finish(void *context) {
+__attribute__((noinline)) static void drain_clone_work(void *context) {
     ArrayWork *work=context;if(work->cap==SIZE_MAX)vr_fail(8);
     while(work->len) {
         OwnershipJob job=work->items[--work->len];
         if(job.kind==WORK_ARRAY) {
             const VArr *source=job.source;VArr *target=job.target;
             if(!source->clone){if(source->len)memcpy(target->data,source->data,source->len*source->width);continue;}
-            for(size_t i=0;i<source->len;i++)source->clone(target->data+i*source->width,source->data+i*source->width,context);
+            VClone clone=source->clone;
+            const size_t width=source->width;
+            const unsigned char *input=source->data;
+            unsigned char *output=target->data;
+            for(size_t left=source->len;left>0;left--,input+=width,output+=width)clone(output,input,context);
         } else {
             VBox *box=box_header(job.target);box->type->clone(box->data,job.source,context);
         }
     }
     free(work->items);*work=(ArrayWork){0};
+}
+void vr_clone_finish(void *context) {
+    ArrayWork *work=context;
+    if(work->cap)drain_clone_work(context);
 }
 VArr *vr_arr_clone(const VArr *a) {
     ArrayWork work={0};VArr *b=vr_arr_clone_in(a,&work);vr_clone_finish(&work);return b;
@@ -955,9 +964,23 @@ void *vr_box_clone_self(const void *data) {
 }
 void vr_arr_drop_in(VArr *a,void *context) {
     if(!a)return;
-    ArrayWork *work=drop_work(context);a->drop_next=work->drop_head;work->drop_head=(uintptr_t)a;
+    ArrayWork *work=context;
+    if(work->cap!=0 && work->cap!=SIZE_MAX)vr_fail(8);
+    if(!a->drop || !a->len){array_release(a);return;}
+    work->cap=SIZE_MAX;
+    a->drop_next=work->drop_head;
+    work->drop_head=(uintptr_t)a;
 }
-void vr_drop_finish(void *context) {
+/* A structural callback can queue children but cannot mutate
+   the header whose array owns the elements. */
+static void drop_array_elements(const VArr *array,void *context) {
+    VDrop drop=array->drop;
+    if(!drop)return;
+    const size_t width=array->width;
+    unsigned char *element=array->data;
+    for(size_t left=array->len;left>0;left--,element+=width)drop(element,context);
+}
+__attribute__((noinline)) static void drain_drop_work(void *context) {
     ArrayWork *work=context;
     if(work->cap!=0 && work->cap!=SIZE_MAX)vr_fail(8);
     while(work->drop_head) {
@@ -972,11 +995,15 @@ void vr_drop_finish(void *context) {
             vr_fail(8);
         } else {
             VArr *a=(VArr *)current;work->drop_head=a->drop_next;
-            if(a->drop)for(size_t i=0;i<a->len;i++)a->drop(a->data+i*a->width,context);
+            drop_array_elements(a,context);
             array_release(a);
         }
     }
     *work=(ArrayWork){0};
+}
+void vr_drop_finish(void *context) {
+    ArrayWork *work=context;
+    if(work->cap)drain_drop_work(context);
 }
 void vr_arr_drop(VArr *a) {ArrayWork work={0};vr_arr_drop_in(a,&work);vr_drop_finish(&work);}
 void vr_box_drop(void *data) {ArrayWork work={0};vr_box_drop_in(data,&work);vr_drop_finish(&work);}
@@ -1518,7 +1545,7 @@ void vr_arr_push(VArr *a,const void *value) {
 }
 void vr_arr_clear(VArr *a) {
     ArrayWork work={0};
-    if(a->drop)for(size_t i=0;i<a->len;i++) a->drop(a->data+i*a->width,&work);
+    drop_array_elements(a,&work);
     vr_drop_finish(&work);a->len=0;
 }
 void vr_arr_swap(VArr *a,int32_t first,int32_t second) {

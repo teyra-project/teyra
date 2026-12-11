@@ -18,6 +18,7 @@
 #include "llvm/Analysis/ModuleSummaryAnalysis.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Module.h"
@@ -229,6 +230,72 @@ static PartitionPlan planPartitions(llvm::Module &module, unsigned count) {
     return owners;
 }
 
+static PartitionPlan planCompactBySource(llvm::Module &module, unsigned count) {
+    auto owners = planPartitions(module, count);
+    struct Group {
+        std::vector<WeightedFunction> functions;
+        std::uint64_t weight = 0;
+    };
+    llvm::DenseMap<const llvm::DIFile *, unsigned> sourceGroups;
+    std::vector<Group> groups;
+    std::vector<std::uint64_t> weights(count, 0);
+    std::uint64_t total = 0;
+    for (auto &function : module) {
+        if (function.isDeclaration())
+            continue;
+        const auto cost = static_cast<std::uint64_t>(function.getInstructionCount()) +
+                          static_cast<std::uint64_t>(function.size()) * 8;
+        total += cost;
+        if (!function.hasExternalLinkage()) {
+            weights[owners.lookup(&function)] += cost;
+            continue;
+        }
+        const auto *subprogram = function.getSubprogram();
+        const auto *file = subprogram ? subprogram->getFile() : nullptr;
+        if (!file) {
+            groups.push_back(Group{{WeightedFunction{&function, cost}}, cost});
+            continue;
+        }
+        const auto group = sourceGroups.try_emplace(file, groups.size());
+        if (group.second)
+            groups.emplace_back();
+        auto &entry = groups[group.first->second];
+        entry.functions.push_back({&function, cost});
+        entry.weight += cost;
+    }
+    // Keep functions from the same source together when their combined work
+    // fits a shard. Large sources must still use several workers.
+    const auto cap = std::max<std::uint64_t>(1, total * 2 / count / 3);
+    std::vector<Group> chunks;
+    for (auto &group : groups) {
+        if (group.weight <= cap || group.functions.size() == 1) {
+            chunks.push_back(std::move(group));
+            continue;
+        }
+        Group chunk;
+        for (const auto &function : group.functions) {
+            if (!chunk.functions.empty() && chunk.weight + function.cost > cap) {
+                chunks.push_back(std::move(chunk));
+                chunk = Group{};
+            }
+            chunk.functions.push_back(function);
+            chunk.weight += function.cost;
+        }
+        if (!chunk.functions.empty())
+            chunks.push_back(std::move(chunk));
+    }
+    std::stable_sort(chunks.begin(), chunks.end(), [](const auto &left, const auto &right) {
+        return left.weight > right.weight;
+    });
+    for (const auto &group : chunks) {
+        const auto part = std::min_element(weights.begin(), weights.end()) - weights.begin();
+        for (const auto &function : group.functions)
+            owners[function.function] = static_cast<unsigned>(part);
+        weights[part] += group.weight;
+    }
+    return owners;
+}
+
 static std::uint64_t physicalMemoryBytes() {
     const long pages = sysconf(_SC_PHYS_PAGES);
     const long pageSize = sysconf(_SC_PAGESIZE);
@@ -373,10 +440,9 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
     const auto workers = partitionWorkers(partitions, module->size());
     if (workers > 1 && canPlanPartitions(*module)) {
-        // Keep implicit exports stable by retaining their partition layout.
-        if (compact)
-            balanceFunctions(*module, partitions);
-        const auto owners = planPartitions(*module, partitions);
+        // Compact mode has an explicit linker export list. Keep the original
+        // partition layout when the linker discovers exports implicitly.
+        const auto owners = compact ? planCompactBySource(*module, partitions) : planPartitions(*module, partitions);
         if (!writeIndependentPartitions(*module, owners, prefix, partitions, thin, compact, workers))
             return 1;
         // Every partition has been verified and closed. Release the large

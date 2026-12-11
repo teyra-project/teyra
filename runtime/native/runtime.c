@@ -1728,22 +1728,31 @@ VStr *vr_float_string(double value) {char text[64];snprintf(text,sizeof(text),"%
 VStr *vr_bool_string(int32_t value) {return ascii_string(value?"true":"false");}
 
 /* Strict conversion for files: malformed UTF-8 or unpaired UTF-16 is an error. */
-static VStr *decode_utf8(const unsigned char *bytes,size_t len) {
+static VStr *decode_utf8_strided(const unsigned char *bytes, size_t len, size_t stride) {
     uint16_t *units=allocate(len,sizeof(uint16_t));size_t n=0;
     for(size_t i=0;i<len;) {
-        uint32_t cp=bytes[i++],minimum=0;size_t extra=0;
+        uint32_t cp=bytes[i*stride],minimum=0;size_t extra=0;
+        i++;
         if(cp<0x80) {}
         else if(cp>=0xC2 && cp<=0xDF) {cp&=31;extra=1;minimum=0x80;}
         else if(cp>=0xE0 && cp<=0xEF) {cp&=15;extra=2;minimum=0x800;}
         else if(cp>=0xF0 && cp<=0xF4) {cp&=7;extra=3;minimum=0x10000;}
         else {free(units);return NULL;}
         if(extra>len-i) {free(units);return NULL;}
-        for(size_t j=0;j<extra;j++){uint32_t next=bytes[i++];if((next&0xC0)!=0x80){free(units);return NULL;}cp=(cp<<6)|(next&63);}
+        for(size_t j=0;j<extra;j++) {
+            uint32_t next=bytes[i*stride];
+            i++;
+            if((next&0xC0)!=0x80){free(units);return NULL;}
+            cp=(cp<<6)|(next&63);
+        }
         if(cp<minimum || cp>0x10FFFF || (cp>=0xD800 && cp<=0xDFFF)) {free(units);return NULL;}
         if(cp<0x10000) units[n++]=(uint16_t)cp;
         else {cp-=0x10000;units[n++]=(uint16_t)(0xD800+(cp>>10));units[n++]=(uint16_t)(0xDC00+(cp&1023));}
     }
     VStr *s=vr_str_new(units,n);free(units);return s;
+}
+static VStr *decode_utf8(const unsigned char *bytes, size_t len) {
+    return decode_utf8_strided(bytes, len, 1);
 }
 static unsigned char *encode_utf8(const VStr *s,size_t *len) {
     if(s->len>(SIZE_MAX-1)/3) vr_fail(4);
@@ -1758,6 +1767,33 @@ static unsigned char *encode_utf8(const VStr *s,size_t *len) {
         else {bytes[n++]=(unsigned char)(0xF0|(cp>>18));bytes[n++]=(unsigned char)(0x80|((cp>>12)&63));bytes[n++]=(unsigned char)(0x80|((cp>>6)&63));bytes[n++]=(unsigned char)(0x80|(cp&63));}
     }
     bytes[n]=0;*len=n;return bytes;
+}
+
+/* Encode a checked text value into ordinary array cells. */
+void vr_text_utf8(VResult *out, const VStr *text) {
+    size_t length;
+    unsigned char *encoded = encode_utf8(text, &length);
+    if (!encoded) {
+        result_error(out, "unpaired UTF-16 surrogate");
+        return;
+    }
+    VArr *bytes = vr_arr_new(NULL, length, sizeof(uint64_t), NULL, NULL);
+    for (size_t index = 0; index < length; ++index) {
+        uint64_t cell = 0;
+        memcpy(&cell, encoded + index, 1);
+        memcpy(bytes->data + index * sizeof(cell), &cell, sizeof(cell));
+    }
+    free(encoded);
+    *out = (VResult){.tag = 1, .payload.items = bytes};
+}
+
+void vr_text_from_utf8(VResult *out, const VArr *bytes) {
+    VStr *text = decode_utf8_strided(bytes->data, bytes->len, bytes->width);
+    if (!text) {
+        result_error(out, "invalid UTF-8 byte sequence");
+        return;
+    }
+    *out = (VResult){.tag = 1, .payload.text = text};
 }
 
 static void file_byte_copy(void *dst,const void *src,void *context) {

@@ -72,8 +72,47 @@ static int array_is_inline(const VArr *a) {
 static void array_release_data(VArr *a) {
     if(!array_is_inline(a))free(a->data);
 }
+
+/* Hosted entrypoints enable this cache on threads whose teardown drains it.
+   Dev modules use direct allocation so their images can unload. */
+#if !defined(TEYRA_DEV_MODULE)
+enum { EMPTY_ARRAY_CACHE_LIMIT = 64 };
+typedef struct {
+    VArr *slots[EMPTY_ARRAY_CACHE_LIMIT];
+    unsigned count;
+    unsigned limit;
+} EmptyArrayCache;
+static _Thread_local EmptyArrayCache empty_arrays;
+void vr_array_cache_enter(void) {
+    empty_arrays.limit = EMPTY_ARRAY_CACHE_LIMIT;
+}
+
+static VArr *take_empty_array(void) {
+    EmptyArrayCache *cache = &empty_arrays;
+    if(!cache->count)return NULL;
+    return cache->slots[--cache->count];
+}
+static int keep_empty_array(VArr *a) {
+    EmptyArrayCache *cache = &empty_arrays;
+    if(cache->count == cache->limit)return 0;
+    cache->slots[cache->count++] = a;
+    return 1;
+}
+static void finish_empty_arrays(void) {
+    empty_arrays.limit = 0;
+    while(empty_arrays.count)free(empty_arrays.slots[--empty_arrays.count]);
+}
+#else
+void vr_array_cache_enter(void) {}
+static VArr *take_empty_array(void) { return NULL; }
+static int keep_empty_array(VArr *a) { (void)a; return 0; }
+static void finish_empty_arrays(void) {}
+#endif
+
 static void array_release(VArr *a) {
     if(!a)return;
+    /* Empty arrays that never held a buffer have the same allocation size. */
+    if(a->len==0 && a->cap==0 && keep_empty_array(a))return;
     array_release_data(a);
     free(a);
 }
@@ -496,20 +535,27 @@ static void str_ensure_unique(VStr *value) {
 #define VR_STRING_LOCAL _Thread_local
 #endif
 #define STRING_HEADER_CACHE 64
-static VR_STRING_LOCAL VStr *string_header_free;
-static VR_STRING_LOCAL unsigned string_header_count;
+typedef struct {
+    VStr *slots[STRING_HEADER_CACHE];
+    unsigned count;
+} StringHeaderCache;
+static VR_STRING_LOCAL StringHeaderCache string_headers;
 static VStr *string_header_new(void) {
-    VStr *header=string_header_free;
-    if(header){string_header_free=(VStr *)(void *)header->data;string_header_count--;return header;}
+    StringHeaderCache *cache = &string_headers;
+    if(cache->count)return cache->slots[--cache->count];
     return allocate(1,sizeof(VStr));
 }
 static void string_header_release(VStr *header) {
-    if(string_header_count<STRING_HEADER_CACHE){header->len=0;header->data=(uint16_t *)(void *)string_header_free;string_header_free=header;string_header_count++;return;}
+    StringHeaderCache *cache = &string_headers;
+    if(cache->count < STRING_HEADER_CACHE) {
+        cache->slots[cache->count++] = header;
+        return;
+    }
     free(header);
 }
 static void string_header_finish(void) {
-    while(string_header_free){VStr *header=string_header_free;string_header_free=(VStr *)(void *)header->data;free(header);}
-    string_header_count=0;
+    StringHeaderCache *cache = &string_headers;
+    while(cache->count)free(cache->slots[--cache->count]);
 }
 static VStr *str_new_with_length(size_t length) {
     VStr *value=string_header_new();
@@ -831,7 +877,8 @@ VArr *vr_arr_new(const void *data, size_t len, size_t width, VClone clone, VDrop
     int inline_data=bytes<=VR_INLINE_ARRAY_LIMIT;
     size_t tail=inline_data?(bytes?bytes:1):1;
     if(offset>SIZE_MAX-tail)vr_fail(4);
-    VArr *a=allocate(1,offset+tail);
+    VArr *a=len==0 ? take_empty_array() : NULL;
+    if(!a)a=allocate(1,offset+tail);
     a->len=a->cap=len;a->width=width;a->clone=clone;a->drop=drop;
     a->data=inline_data?array_inline_data(a):allocate(len,width);
     if(len && data)memcpy(a->data,data,bytes);
@@ -1626,8 +1673,9 @@ VArr *vr_string_array_restore(uint64_t word) {return (VArr *)(uintptr_t)word;}
 void vr_managed_thread_exit(void) {
     if(context_head || task_current || task_running || dispatch_running || dispatch_head || task_all)vr_fail(15);
     string_header_finish();
+    finish_empty_arrays();
 }
-void vr_runtime_end(void) { if(ui_runtime_cleanup){ui_runtime_cleanup();ui_runtime_cleanup=NULL;} task_finish(); if(dispatch_running || dispatch_head || dispatch_tail)vr_fail(19);context_finish(); while(states) {State *s=states;states=s->next;vr_str_drop(s->key);free(s);} string_header_finish(); }
+void vr_runtime_end(void) { if(ui_runtime_cleanup){ui_runtime_cleanup();ui_runtime_cleanup=NULL;} task_finish(); if(dispatch_running || dispatch_head || dispatch_tail)vr_fail(19);context_finish(); while(states) {State *s=states;states=s->next;vr_str_drop(s->key);free(s);} string_header_finish(); finish_empty_arrays(); }
 
 /* Stable out-pointer ABI: all present Result payloads occupy one 8-byte word. */
 typedef struct { uint64_t tag; union { VStr *text; VArr *items; int32_t integer; uint8_t boolean; double floating; } payload; } VResult;

@@ -82,7 +82,11 @@ async function packageCompiler(platform, inputs, standard, output) {
     if (!['clang', 'dsymutil'].includes(step.program) || !step.arguments.every(arg => typeof arg === 'string')) {
       throw new Error('Invalid release build command');
     }
-    run(step.program, step.arguments, inputs);
+    const args = step.arguments;
+    if (windows && step.program === 'clang' && !args.includes('-c')) {
+      args.push('-Xlinker', '/STACK:67108864');
+    }
+    run(step.program, args, inputs);
   }
   const staging = await mkdtemp(path.join(tmpdir(), 'teyra-package-'));
   try {

@@ -1736,7 +1736,7 @@ void vr_managed_thread_exit(void) {
 void vr_runtime_end(void) { if(ui_runtime_cleanup){ui_runtime_cleanup();ui_runtime_cleanup=NULL;} task_finish(); if(dispatch_running || dispatch_head || dispatch_tail)vr_fail(19);context_finish(); while(states) {State *s=states;states=s->next;vr_str_drop(s->key);free(s);} string_header_finish(); finish_empty_arrays(); }
 
 /* Stable out-pointer ABI: all present Result payloads occupy one 8-byte word. */
-typedef struct { uint64_t tag; union { VStr *text; VArr *items; int32_t integer; uint8_t boolean; double floating; } payload; } VResult;
+typedef struct { uint64_t tag; union { VStr *text; VArr *items; uint64_t address; int32_t integer; uint8_t boolean; double floating; } payload; } VResult;
 _Static_assert(sizeof(VResult)==16,"Teyra Result ABI requires 64-bit pointers");
 static VStr *ascii_string(const char *text) {
     size_t len=strlen(text);uint16_t small[64];
@@ -1918,6 +1918,28 @@ void vr_text_utf8(VResult *out, const VStr *text) {
     }
     free(encoded);
     *out = (VResult){.tag = 1, .payload.items = bytes};
+}
+
+/* C strings own packed UTF-8 storage. They can use the encoder's allocation
+   directly, with the same validation as std/ffi.utf8. */
+__attribute__((visibility("hidden")))
+void vr_text_c_utf8(VResult *out, const VStr *text) {
+    size_t length;
+    unsigned char *encoded = encode_utf8(text, &length);
+    if (!encoded) {
+        result_error(out, "unpaired UTF-16 surrogate");
+        return;
+    }
+    if (length > INT32_MAX) {
+        free(encoded);
+        vr_fail(4);
+    }
+    if (memchr(encoded, 0, length)) {
+        free(encoded);
+        result_error(out, "C strings cannot contain NUL");
+        return;
+    }
+    *out = (VResult){.tag = 1, .payload.address = (uint64_t)(uintptr_t)encoded};
 }
 
 void vr_text_from_utf8(VResult *out, const VArr *bytes) {

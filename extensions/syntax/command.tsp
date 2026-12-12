@@ -16,3 +16,15 @@ int defaultValue
 string help
 short short
 bool required
+target Argument
+string help defaultValue
+bool required repeatable
+target Command
+string help
+target Prompt
+required string label
+string help defaultValue
+bool required secret
+target Confirm
+required string label
+bool defaultValue

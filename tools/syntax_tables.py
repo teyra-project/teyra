@@ -11,6 +11,7 @@ PLUGINS = {
     "motion": "std/ui/motion",
     "command": "std/console/commands",
     "server": "std/net/server",
+    "routes": "std/net/routes",
     "model": "std/ml/models",
     "packet": "std/net/packets",
 }

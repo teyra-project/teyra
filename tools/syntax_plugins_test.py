@@ -215,6 +215,17 @@ def test_compiler(root):
         ('import { server } from "std/net/server";server x { port: 70000; }', "port must be between"),
         ('import { model } from "std/ml/models";model x { h: Linear { input: 2; } }', "missing required"),
     ]
+    cases.extend([
+        ('import { routes } from "std/net/routes"; routes api(spec) { save: Post { path: "/a/{id}/{id}"; } }',
+         "duplicate route parameter"),
+        ('import { routes } from "std/net/routes"; routes r(spec) { load: Get { path: "relative"; } }',
+         "absolute HTTP route"),
+        ('import { packet } from "std/net/packets"; packet p(spec) { x: Bits { width: 65; } }', "bit width"),
+        ('import { packet } from "std/net/packets"; packet p(spec) { x: Align { bytes: 3; } }', "power of two"),
+        ('import { packet } from "std/net/packets"; packet p(spec) { spec: U8 {} }', "duplicate descriptor"),
+        ('import { model } from "std/ml/models"; model m(spec) { first: Linear { input: 2; output: 3; }'
+         ' activation: ReLU {} last: Linear { input: 2; output: 8; } }', "previous output dimension 3"),
+    ])
     for source, error in cases:
         extra.write_text(source + "\nfn main() {}\n")
         command("check", extra, failure=error)

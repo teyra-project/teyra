@@ -292,6 +292,61 @@ def test_editor(root, formatted):
         editor.close()
 
 
+def test_selectors(root):
+    source = ANIM + """export style palette {
+        action: Button {
+            variants { danger { radius: 5; } other {} }
+            sizes { compact { radius: 3; } }
+            defaultVariants { variant: danger; sizeVariant: compact; }
+            compoundVariants { danger compact { radius: 14; } }
+            media (maxWidth: 500, minHeight: 200) { radius: 8; }
+        }
+        highlight: Button { background: 0x80112233; }
+    }
+    // 0xff000000
+    const ignored = "0xffffffff";
+    """
+    sheet = root / "palette.te"
+    sheet.write_text(source)
+    formatted = command("fmt", sheet, "--stdout")
+    sheet.write_text(formatted)
+    assert command("fmt", sheet, "--stdout") == formatted
+    for before, after, reason in (
+        ("variant: danger", "variant: fake", "unknown variant"),
+        ("danger compact", "danger giant", "unknown sizeVariant"),
+        ("minHeight: 200", "minWidth: 900", "empty viewport range"),
+        ("maxWidth: 500", "maxDepth: 8", "unknown viewport dimension"),
+    ):
+        sheet.write_text(source.replace(before, after))
+        command("check", sheet, failure=reason)
+    sheet.write_text(formatted)
+    page = root / "cards.te"
+    view = """import { palette as s } from "./palette";
+import { Button, Node } from "std/ui";
+fn card(): Node {
+    return <Button key={3} sizeVariant="compact" style={[s.action, s.highlight]} value="OK" variant="danger" />;
+}
+"""
+    view += "fn main() {}\n"
+    page.write_text(view)
+    command("check", page)
+    editor = Editor(LSP, root)
+    try:
+        editor.open(page.name, view)
+        for marker, expected in [('variant="da', 'danger'), ('sizeVariant="co', 'compact')]:
+            reply = items(editor.query(page.name, "completion", view, marker))
+            assert [v["label"] for v in reply] == [expected], reply
+        editor.open(sheet.name, formatted)
+        document = {"textDocument": {"uri": sheet.as_uri()}}
+        colors = editor.request("textDocument/documentColor", document)
+        assert len(colors) == 1, colors
+        assert abs(colors[0]["color"]["alpha"] - 128 / 255) < 0.00001, colors
+        result = editor.request("textDocument/colorPresentation", {**document, **colors[0]})
+        assert result[0]["textEdit"]["newText"] == "0x80112233", result
+    finally:
+        editor.close()
+
+
 def test_animation_imports(root):
     motion = root / "motion.te"
     motion.write_text('import { animation } from "std/ui/styles";\n'
@@ -404,6 +459,42 @@ def test_external(root):
     command("--teyra-syntax-worker-v1", "run", "545350010001782aff", failure="operand length")
 
 
+def test_custom_parts(root):
+    if sys.platform != "darwin":
+        return
+    plugin = root / "badges.tsp"
+    plugin.write_text("groups badges\nprofile selectors\ntarget Badge\ncolor tint\nsize inset\n"
+                      "part label color tint\npart surface padding inset\nstates pressed\nanimate tint\n")
+    code = command("plugins", "prepare", plugin).strip()
+    digest = hashlib.sha256(bytes.fromhex(code)).hexdigest()
+    env = {**os.environ, "TEYRA_SYNTAX_PLUGIN": code}
+    app = root / "badge.te"
+    app.write_text(f'import {{ badges }} from "syntax/{digest}";\n' + """import { Node, Text, ComponentStyle, StyleState } from "std/ui";
+import { print } from "std/io";
+struct Badge {
+    style: ComponentStyle;
+}
+fn Badge.render(self: &move Self): Node {
+    const values = self.style.resolve("", "", new StyleState { pressed: true });
+    return <Text color={values.color("tint")} size={values.number("inset")} value="badge" />;
+}
+badges sheet {
+    red: Badge {
+        label { color: 0xff000000; }
+        surface { padding: 16; }
+        &:pressed { label { color: 0xff112233; } }
+    }
+}
+fn main() {
+    const node = <Badge style={sheet.red} />;
+    match &node { Node.Text(v) => { print(v.color); print(v.size); }, _ => {} }
+}
+""")
+    assert command("run", app, env=env).strip().endswith("4279312947\n16")
+    app.write_text(app.read_text().replace("label { color:", "label { padding:"))
+    command("check", app, env=env, failure="unsupported Badge property")
+
+
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="teyra-syntax-") as directory:
         project = Path(directory).resolve()
@@ -411,7 +502,9 @@ if __name__ == "__main__":
         print("Compiler, JSX, formatter, lint and SDK syntax passed", flush=True)
         test_editor(project, source)
         print("LSP navigation, completion and recovery passed", flush=True)
+        test_selectors(project)
         test_animation_imports(project)
         print("Animation imports, re-exports and navigation passed", flush=True)
         test_external(project)
+        test_custom_parts(project)
         print("External plugin authorization and isolation checks passed")

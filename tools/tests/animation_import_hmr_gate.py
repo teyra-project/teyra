@@ -215,6 +215,24 @@ def exercise(command, args, root, cached=False):
         save(animation, "dim: 0x11000000;", "x: 28;", "28|28|20")
         save(style, "radius: 20;", "radius: 12;", "28|28|12")
         save(animation, "x: 28;", "x: 5;", "5|5|12")
+        # Add an export, switch through an alias, then unlink and remove it.
+        # Every read is from the live renderer and includes PID and store.
+        extra = ("\nexport animation jump { duration: 340ms; 0% { x: 0; } "
+                 "50% { x: 31; } 100% { x: 0; } }\n")
+        animation.write_text(animation.read_text() + extra)
+        session.expect("sent revision", timeout=30)
+        save(style, "import { wave }", "import { jump as wave }", "31|5|12")
+        save(style, "radius: 12;", "radius: 18;", "31|5|18")
+        save(style, "animation: wave;", "animation: none;", "-1|5|18")
+        save(style, "animation: none;", "animation: wave;", "31|5|18")
+        save(style, "import { jump as wave }", "import { wave }", "5|5|18")
+        animation.write_text(animation.read_text().replace(extra, ""))
+        session.expect("sent revision", timeout=30)
+        save(style, "    action: Button {\n        radius: 18;",
+             "    extra: Text { size: 12; }\n    action: Button {\n        radius: 22;", "5|5|22")
+        save(style, "radius: 22;", "radius: 12;", "5|5|12")
+        style.write_text(FILES["first.te"])
+        session.expect("sent revision", timeout=30)
         print(f"{args.target} PID {pid} retained its store and both styles", flush=True)
     finally:
         session.stop()

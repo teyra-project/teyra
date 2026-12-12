@@ -1,4 +1,5 @@
 record animation
+profile keyframes
 float x y
 size scale radius focusWidth borderWidth
 opacity opacity

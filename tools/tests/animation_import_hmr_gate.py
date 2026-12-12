@@ -82,7 +82,8 @@ import { store } from "std/reactivity";
 import { Button, Column, Node, Row, Text } from "std/ui";
 import { devJsxText } from "std/dev/jsx_patch";
 import { style } from "std/ui/styles";
-import { writeText } from "std/fs";
+import { canonicalize, readFileRange, readFileTextBounded, writeText } from "std/fs";
+import { fromUtf8 } from "std/text";
 import { environment } from "std/platform";
 import { join } from "std/path";
 import { eprint } from "std/io";
@@ -147,10 +148,28 @@ fn sample(node: &Node): int {
     return -1;
 }
 
-fn record(value: &string): Result<null, string> {
+fn checkReads(path: &string): Result<null, string> {
+    const file = canonicalize(path)?;
+    if readFileTextBounded(file, 6)? != "motion" { return Err("bounded read failed"); }
+    if fromUtf8(readFileRange(file, 1, 3)?)? != "oti" { return Err("range read failed"); }
+    return Ok(null);
+}
+
+fn record(value: &string, first: bool): Result<null, string> {
     if environment("TEYRA_DEV_JSX_FILE")? == null { return Ok(null); }
     const directory = environment("TMPDIR")? ?? "/tmp";
-    writeText(join(directory, "teyra-motion-state.txt")?, value)?;
+    const path = join(directory, "teyra-motion-state.txt")?;
+    if first {
+        writeText(path, "motion")?;
+        match checkReads(path) {
+            Ok(_) => {},
+            Err(message) => {
+                writeText(path, "read-error|" + message)?;
+                return Err(message);
+            },
+        }
+    }
+    writeText(path, value)?;
     return Ok(null);
 }
 
@@ -176,9 +195,10 @@ export fn appView(): Node {
     const status = diagnostic == "" ? "ok" : misplaced ? "bad-location" : "error";
     const state = `motion|${pid}|${starts}|${draft.get()}|${direct}|${indirect}|${radius}|${probe(tree)}|${status}`;
     if previous != state {
+        const initial = previous == "";
         previous = state;
         eprint(state);
-        match record(state) { Ok(_) => {}, Err(message) => { eprint(message); } }
+        match record(state, initial) { Ok(_) => {}, Err(message) => { eprint(message); } }
     }
 
     return (
@@ -235,6 +255,8 @@ def exercise(command, args, root, cached=False):
             while time.monotonic() < deadline:
                 try:
                     last = read()
+                    if last.startswith("read-error|"):
+                        raise AssertionError("App container read failed: " + last.split("|", 1)[1])
                     if last.endswith(expected):
                         return last
                 except (FileNotFoundError, subprocess.CalledProcessError):
@@ -339,6 +361,8 @@ def fixture(args, temp):
         info.write_bytes(plistlib.dumps(options, sort_keys=False))
         command += ["--target", args.target, "--device", args.device]
         if args.target == "ios-device":
+            if options.get("CFBundleIdentifier") != "$(PRODUCT_BUNDLE_IDENTIFIER)":
+                raise RuntimeError("Generated iOS project ignores --bundle-id, refusing to install")
             apps = json.loads(run("xcrun", "devicectl", "device", "info", "apps", "--device", args.device,
                                   "--bundle-id", args.bundle_id, "--quiet", "--json-output", "-"))
             if apps["result"]["apps"]:

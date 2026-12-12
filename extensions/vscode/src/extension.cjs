@@ -31,7 +31,11 @@ async function start(context) {
   const command = await resolveServer({extensionPath: context.extensionPath, configured: configuredExecutable()});
   output.appendLine(`Starting native Teyra language server: ${command}`);
   const watchers = createWatchers(vscode.workspace, vscode.RelativePattern);
-  const next = new LanguageClient('teyra', 'Teyra', {command, transport: TransportKind.stdio}, {
+  // Workspace settings cannot authorize a syntax artifact. Restricted mode
+  // also strips the inherited opt-in from the editor's environment.
+  const env = {...process.env};
+  if (!vscode.workspace.isTrusted) env.TEYRA_SYNTAX_PLUGIN = '';
+  const next = new LanguageClient('teyra', 'Teyra', {command, transport: TransportKind.stdio, options: {env}}, {
     documentSelector: [{scheme: 'file', language: 'teyra'}],
     initializationOptions: options(),
     synchronize: {configurationSection: 'teyra', fileEvents: watchers},

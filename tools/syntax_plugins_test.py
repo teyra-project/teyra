@@ -1,0 +1,287 @@
+"""End-to-end tests against the built CLI and the native stdio language server."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "bin" / "teyra"
+LSP = ROOT / "bin" / "teyra-lsp"
+
+
+class Editor:
+    def __init__(self, server, root, env=None):
+        self.root = root
+        self.messages = queue.Queue()
+        self.notifications = []
+        self.sequence = 0
+        self.process = subprocess.Popen([server, "--stdio"], cwd=root, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, env=env)
+        threading.Thread(target=self.read, daemon=True).start()
+        self.request("initialize", {"processId": None, "rootUri": root.as_uri(), "capabilities": {}})
+        self.send("initialized", {})
+
+    def read(self):
+        stream = self.process.stdout
+        while True:
+            line = stream.readline()
+            if not line:
+                self.messages.put(None)
+                return
+            if line.lower().startswith(b"content-length:"):
+                size = int(line.split(b":")[1])
+                while stream.readline().strip():
+                    pass
+                self.messages.put(json.loads(stream.read(size)))
+
+    def send(self, method, params, number=None):
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        if number is not None:
+            message["id"] = number
+        data = json.dumps(message, ensure_ascii=False).encode("utf-8")
+        self.process.stdin.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+        self.process.stdin.flush()
+
+    def request(self, method, params):
+        self.sequence += 1
+        self.send(method, params, self.sequence)
+        while True:
+            message = self.messages.get(timeout=10)
+            assert message, self.process.poll()
+            if message.get("id") == self.sequence:
+                assert "error" not in message, message
+                return message["result"]
+            self.notifications.append(message)
+
+    def open(self, name, text):
+        self.send("textDocument/didOpen", {"textDocument": {"uri": (self.root / name).as_uri(),
+                  "languageId": "teyra", "text": text, "version": 1}})
+
+    def edit(self, name, text, version):
+        self.send("textDocument/didChange", {"textDocument": {"uri": (self.root / name).as_uri(),
+                  "version": version}, "contentChanges": [{"text": text}]})
+
+    def query(self, name, method, text, marker):
+        prefix = text[:text.rindex(marker) + len(marker)]
+        pos = {"line": prefix.count("\n"), "character": len(prefix.split("\n")[-1].encode("utf-16-le")) // 2}
+        return self.request("textDocument/" + method, {
+            "textDocument": {"uri": (self.root / name).as_uri()}, "position": pos})
+
+    def close(self):
+        self.request("shutdown", None)
+        self.send("exit", None)
+        self.process.stdin.close()
+        self.process.wait(timeout=5)
+        assert self.process.returncode == 0
+
+
+def items(reply):
+    return reply.get("items", []) if isinstance(reply, dict) else reply
+
+
+STYLE = 'import { style } from "std/ui/styles";\n'
+SHEET = STYLE + """export style sheet{action:Button{radius:12;padding:8;color:0xff112233;}
+title:Text{bold:true;size:18;}}
+"""
+MAIN = """import { sheet } from "./styles";
+import { print } from "std/io";
+fn main() {
+    print(sheet.action.radius);
+    print(sheet.action.color);
+    print(sheet.title.bold);
+}
+"""
+VIEW = """import { Button, Column, Text, Node } from "std/ui";
+import { sheet as theme } from "./styles";
+fn view(): Node {
+    return (
+        <Column>
+            <Button key={1} value="Accept" style={theme.action} padding={6.0} />
+            <Text style={theme.title} value="Done" />
+        </Column>
+    );
+}
+fn main() {}
+"""
+DOMAINS = """import { server } from "std/net/server";
+import { model } from "std/ml/models";
+import { packet } from "std/net/packets";
+import { motion } from "std/ui/motion";
+import { command as cli } from "std/console/commands";
+import { print } from "std/io";
+export cli options { verbose: Flag { short: "v"; help: "Details"; defaultValue: false; } }
+export server api { port: 8080; host: "localhost"; }
+export model network { hidden: Linear { input: 4; output: 16; } activation: ReLU {} }
+export packet header { payload: Bytes { length: 42; } }
+export motion slide { enter: Slide { duration: 0.3; x: -4.0; } }
+fn main() {
+    print(api.port);
+    print(network.hidden.output);
+    print(header.payload.length);
+    print(options.verbose.short);
+    print(slide.enter.x);
+}
+"""
+
+
+def command(*args, failure=None, env=None):
+    result = subprocess.run([CLI, *args], capture_output=True, text=True, timeout=60, env=env)
+    both = result.stdout + result.stderr
+    if failure:
+        assert result.returncode and failure in both, (args, both)
+    else:
+        assert result.returncode == 0, (args, both)
+    return result.stdout
+
+
+def test_compiler(root):
+    main, styles, view = [root / name for name in ("main.te", "styles.te", "view.te")]
+    main.write_text(MAIN)
+    styles.write_text(SHEET)
+    view.write_text(VIEW)
+    formatted = command("fmt", styles, "--stdout")
+    assert "    action: Button {\n        radius: 12;\n" in formatted
+    assert "    }\n\n    title: Text {" in formatted
+    styles.write_text(formatted)
+    assert command("fmt", styles, "--stdout") == formatted
+    command("lint", styles)
+    assert command("run", main).strip().endswith("12\n4279312947\ntrue")
+    command("check", view)
+    view.write_text(VIEW.replace("theme.action", "theme.title"))
+    command("check", view, failure="style targets Text, expected Button")
+    view.write_text(VIEW)
+    extra = root / "extra.te"
+    extra.write_text(DOMAINS)
+    assert command("run", extra).strip().endswith("8080\n16\n42\nv\n-4")
+    extra.write_text(STYLE + "export style sheet {}\nfn main() {}\n")
+    command("check", extra)
+    command("lint", extra, failure="empty-syntax-declaration")
+    cases = [
+        ("export style sheet {}", "import its syntax plugin"),
+        (STYLE + STYLE + "export style sheet {}", "duplicate syntax binding"),
+        (STYLE + "style x { name: Missing {} }", "unknown style target"),
+        ('import { model } from "std/ml/models";model x { a: Linear { input: 2; output: 8; } b: ReLU {} '
+         'c: Linear { output: 6; input: 4; } }', "expected previous output dimension 8"),
+        ('import { command } from "std/console/commands";command cli { a: Flag { short: "a"; } '
+         'b: Option { short: "a"; } }', "duplicate short option"),
+        (STYLE + "style x { item: Button { size: 2; size: 3; } }", "duplicate syntax field"),
+        (STYLE + "style x { item: Button { radius: 1 + 2; } }", "expected"),
+        (STYLE + "style x { item: Button { radius: false; } }", "expected size literal"),
+        (STYLE + "style x { item: Button { typo: 1; } }", "unknown Button field"),
+        (STYLE + "style x { item: Pressable { opacity: 1.5; } }", "opacity must be between"),
+        ('import { server } from "std/net/server";server x { port: 70000; }', "port must be between"),
+        ('import { model } from "std/ml/models";model x { h: Linear { input: 2; } }', "missing required"),
+    ]
+    for source, error in cases:
+        extra.write_text(source + "\nfn main() {}\n")
+        command("check", extra, failure=error)
+        command("lint", extra, failure=error)
+    extra.unlink()
+    return formatted
+
+
+def test_editor(root, formatted):
+    editor = Editor(LSP, root)
+    try:
+        editor.open("main.te", MAIN)
+        editor.open("styles.te", formatted)
+        hover = editor.query("main.te", "hover", MAIN, "radi")
+        assert "radius: float" in hover["contents"]["value"], hover
+        target = editor.query("main.te", "definition", MAIN, "radi")
+        assert target["uri"] == (root / "styles.te").as_uri(), target
+        assert target["range"]["start"] == {"line": 4, "character": 8}, target
+        link = editor.query("styles.te", "definition", formatted, "std/ui/sty")
+        assert link["uri"] == "teyra-stdlib:/std/ui/styles.tsp", link
+        rules = editor.request("teyra/virtualDocument", {"uri": link["uri"]})
+        assert "target Button" in rules and "size radius" in rules
+        for marker, expected in [("sheet.", "title"), ("sheet.action.", "radius")]:
+            offered = items(editor.query("main.te", "completion", MAIN, marker))
+            assert expected in [x["label"] for x in offered], (marker, offered[:5])
+        result = editor.request("textDocument/formatting", {
+            "textDocument": {"uri": (root / "styles.te").as_uri()},
+            "options": {"insertSpaces": True, "tabSize": 4}})
+        assert not result or result[0]["newText"] == formatted, result
+        probes = [
+            (STYLE + "export style sheet { card: Pressable { rad", "rad", "radius"),
+            (STYLE + "export style sheet { card: Pre", "Pre", "Pressable"),
+            ('import { sty } from "std/ui/styles";', "{ sty", "style"),
+            ('import { style } from "std/ui/sty', "sty", "std/ui/styles"),
+            ("export sty", "sty", "style"),
+            ('import { style as css } from "std/ui/styles";\ncss styles { button: Button { pad', "pad", "padding"),
+        ]
+        for version, (source, marker, expected) in enumerate(probes, 2):
+            editor.edit("styles.te", source, version)
+            hints = items(editor.query("styles.te", "completion", source, marker))
+            match = next((x for x in hints if x["label"] == expected), None)
+            assert match, (marker, hints[:5])
+            if source == "export sty":
+                assert match["additionalTextEdits"][0]["newText"] == STYLE
+        broken = STYLE + "export style sheet { button: Button { bogus: 1;\nfn after(): int => 4;\nfn next(): int => after();"
+        editor.edit("styles.te", broken, 9)
+        result = editor.query("styles.te", "definition", broken, "aft")
+        assert result and result["range"]["start"]["line"] == 2, result
+        editor.edit("styles.te", formatted, 10)
+        assert editor.query("main.te", "definition", MAIN, "radi") == target
+    finally:
+        editor.close()
+
+
+def test_external(root):
+    plugin = root / "prefs.tsp"
+    plugin.write_text("record config\nrequired port port\nbool tls\n")
+    if sys.platform != "darwin":
+        command("plugins", "prepare", plugin, failure="supported sandbox")
+        return
+    probe = root / "worker-probe"
+    command("build", ROOT / "compiler/tests/syntax_worker_probe.te", "--dev", "-o", probe)
+    checked = subprocess.check_output([probe, plugin], timeout=8)
+    assert checked.startswith(b"54535001")
+    code = command("plugins", "prepare", plugin).strip()
+    digest = hashlib.sha256(bytes.fromhex(code)).hexdigest()
+    source = f'import {{ config }} from "syntax/{digest}";\n'
+    app = root / "external.te"
+    app.write_text(source + "export config web { port: 4443; tls: true; }\nfn main() {}\n")
+    env = os.environ.copy()
+    env.pop("TEYRA_SYNTAX_PLUGIN", None)
+    command("check", app, failure="not authorized", env=env)
+    env["TEYRA_SYNTAX_PLUGIN"] = code + "01"
+    command("check", app, failure="hash does not match", env=env)
+    env["TEYRA_SYNTAX_PLUGIN"] = code
+    command("check", app, env=env)
+    revoked = env.copy()
+    del revoked["TEYRA_SYNTAX_PLUGIN"]
+    for action in (("check", "--cache"), ("build", "--dev")):
+        command(*action, app, env=env)
+        command(*action, app, failure="not authorized", env=revoked)
+    command("lint", app, "--max-line-length", "0", env=env)
+    command("fmt", app, "--stdout", env=env)
+    editor = Editor(LSP, root, env)
+    try:
+        partial = source + "export config web { po"
+        editor.open("external.te", partial)
+        result = items(editor.query("external.te", "completion", partial, "po"))
+        assert any(x["label"] == "port" for x in result), result[:5]
+    finally:
+        editor.close()
+    for line in ("import native secret", "while true", "unsafe foo", "run /bin/sh"):
+        plugin.write_text("record config\n" + line)
+        command("plugins", "prepare", plugin, failure="forbidden")
+    plugin.write_text("groups g\ntarget A\ninclude A")
+    command("plugins", "prepare", plugin, failure="previous target")
+    command("--teyra-syntax-worker-v1", "run", "545350010001782aff", failure="operand length")
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="teyra-syntax-") as directory:
+        project = Path(directory).resolve()
+        source = test_compiler(project)
+        print("Compiler, JSX, formatter, lint and SDK syntax passed", flush=True)
+        test_editor(project, source)
+        print("LSP navigation, completion and recovery passed", flush=True)
+        test_external(project)
+        print("External plugin authorization and isolation checks passed")

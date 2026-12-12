@@ -85,13 +85,17 @@ def items(reply):
 
 
 STYLE = 'import { style } from "std/ui/styles";\n'
-SHEET = STYLE + """export style sheet{action:Button{radius:12;padding:8;color:0xff112233;}
+ANIM = 'import { animation, style } from "std/ui/styles";\n'
+SHEET = ANIM + """export style sheet{action:Button{radius:12;padding:8;color:0xff112233;}
 title:Text{bold:true;size:18;}
 interactive:Button{background:theme.accent;color:theme.actionText;radius:theme.shape.radius;
 &:hover{background:theme.accent.lighten(0.1);}&:pressed{scale:0.96;}
 transition{background:150ms ease;scale:spring(300,24);}}
 danger: Button extends interactive { background:theme.danger; &:hover{background:theme.danger.darken(0.2);} }
-copy: Button extends action {radius:24;}}
+copy: Button extends action {radius:24;}
+animated:Button{variants{danger{label{color:theme.danger;}&:pressed{animation:nudge;}}}
+sizes{compact{label{size:12;}}}}}
+export animation nudge{duration:150ms;easing:easeOut;0%{x:0;}50%{x:-8;}100%{x:0;}}
 """
 MAIN = """import { sheet } from "./styles";
 import { print } from "std/io";
@@ -111,6 +115,7 @@ fn view(): Node {
             <Button key={1} value="Accept" style={theme.action} padding={6.0} />
             <Button key={3} value="Delete" style={theme.danger} />
             <Button key={2} value="Next" style={theme.interactive} />
+            <Button key={4} value="Drop" style={theme.animated} variant="danger" sizeVariant="compact" />
             <Text style={theme.title} value="Done" />
         </Column>
     );
@@ -158,11 +163,14 @@ def test_compiler(root):
     assert "    }\n\n    title: Text {" in formatted
     assert "&:pressed {\n            scale: 0.96;" in formatted
     assert "transition {\n            background: 150ms ease;\n            scale: spring(300, 24);" in formatted
+    assert "50% {\n        x: -8;" in formatted and "variants {\n            danger {" in formatted
     styles.write_text(formatted)
     assert command("fmt", styles, "--stdout") == formatted
     command("lint", styles)
     assert command("run", main).strip().endswith("12\n4279312947\ntrue\n24\n8")
     command("check", view)
+    view.write_text(VIEW.replace('variant="danger"', 'variant="denger"'))
+    command("check", view, failure="unknown variant 'denger'")
     view.write_text(VIEW.replace("theme.action", "theme.title"))
     command("check", view, failure="style targets Text, expected Button")
     view.write_text(VIEW)
@@ -173,6 +181,13 @@ def test_compiler(root):
     command("check", extra)
     command("lint", extra, failure="empty-syntax-declaration")
     cases = [
+        (ANIM + "animation clip { duration: 20ms; 0% { x: 0; } 0% { x: 1; } }", "must increase"),
+        (ANIM + "animation clip { 0% { x: 0; } 100% { x: 8; } }", "positive duration"),
+        (ANIM + "animation clip { duration: 10ms; 0% { x: 0; } 80% { x: 1; } }", "end at 100%"),
+        (ANIM + "style s { a: Button { animation: typo; } }", "unknown animation"),
+        (ANIM + "animation a { duration: 10ms; 0% { x: 0; } 100% { x: 8; } }"
+                " style s { a: Text { animation: a; } }", "is not supported on Text"),
+        (STYLE + "style s { a: Button { lable { color: theme.text; } } }", "unknown Button part"),
         ("export style sheet {}", "import its syntax plugin"),
         (STYLE + STYLE + "export style sheet {}", "duplicate syntax binding"),
         (STYLE + "style x { name: Missing {} }", "unknown style target"),
@@ -224,6 +239,8 @@ def test_editor(root, formatted):
         assert "padding: 8;" in formatted.splitlines()[inherited["range"]["start"]["line"]], inherited
         link = editor.query("styles.te", "definition", formatted, "std/ui/sty")
         assert link["uri"] == "teyra-stdlib:/std/ui/styles.tsp", link
+        clip = editor.query("styles.te", "definition", formatted, "animation: nud")
+        assert clip and "animation nudge" in formatted.splitlines()[clip["range"]["start"]["line"]], clip
         rules = editor.request("teyra/virtualDocument", {"uri": link["uri"]})
         assert "target Button" in rules and "size radius" in rules
         for marker, expected in [("sheet.", "title"), ("sheet.action.", "radius")]:
@@ -236,6 +253,13 @@ def test_editor(root, formatted):
         assert "states pressed" in rules and "animate scale" in rules
         button = STYLE + "export style sheet { card: Button { "
         probes = [
+            (button + "la", "la", "label"),
+            (button + "variants { danger { label { co", "{ co", "color"),
+            (button + "focus { wi", "{ wi", "width"),
+            (ANIM + "animation bounce { du", "{ du", "duration"),
+            (ANIM + "animation bounce { 0% { sc", "{ sc", "scale"),
+            (ANIM + "animation wave { duration: 50ms; 0% { x: 0; } 100% { x: 1; } }"
+             " style s { b: Button { animation: wa", ": wa", "wave"),
             (button + "background: theme.ac", "theme.ac", "accent"),
             (button + "padding: theme.spacing.pa", "spacing.pa", "padding"),
             (button + "&:pre", "&:pre", "pressed"),

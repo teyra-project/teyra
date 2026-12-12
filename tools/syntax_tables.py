@@ -7,12 +7,21 @@ import textwrap
 ROOT = Path(__file__).resolve().parents[1]
 PLUGINS = {
     "style": "std/ui/styles",
+    "animation": "std/ui/styles/animation",
     "motion": "std/ui/motion",
     "command": "std/console/commands",
     "server": "std/net/server",
     "model": "std/ml/models",
     "packet": "std/net/packets",
 }
+
+
+def table_expression(chunks):
+    # Bound expression depth when a syntax package grows beyond 64 chunks.
+    if len(chunks) == 1:
+        return f'"{chunks[0]}"'
+    mid = len(chunks) // 2
+    return "(" + table_expression(chunks[:mid]) + " +\n            " + table_expression(chunks[mid:]) + ")"
 
 
 def generate(compiler):
@@ -29,7 +38,7 @@ def generate(compiler):
         assert bytes.fromhex(table).startswith(b"TST\x01")
         lines.append(f'    if path == "{path}" {{')
         chunks = textwrap.wrap(table, width=96)
-        lines.append("        return " + " +\n            ".join(f'"{x}"' for x in chunks) + ";")
+        lines.append("        return " + table_expression(chunks) + ";")
         lines.append("    }")
     lines += ['    return "";', "}", ""]
     return "\n".join(lines)

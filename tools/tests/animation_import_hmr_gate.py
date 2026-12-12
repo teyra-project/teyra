@@ -80,7 +80,7 @@ export fn application(): UIApplication {
 import { second } from "./second";
 import { store } from "std/reactivity";
 import { Button, Column, Node, Row, Text } from "std/ui";
-import { devJsxValue } from "std/dev/jsx_patch";
+import { devJsxText } from "std/dev/jsx_patch";
 import { style } from "std/ui/styles";
 import { writeText } from "std/fs";
 import { environment } from "std/platform";
@@ -170,7 +170,10 @@ export fn appView(): Node {
             <Button key={703} onClick={increment} style={local.base} value="Probe" />
         </Column>
     );
-    const status = devJsxValue("@diagnostic") == null ? "ok" : "error";
+    const diagnostic = devJsxText("@diagnostic", "");
+    const misplaced = diagnostic.includes("keyframe percentage") &&
+        (!diagnostic.startsWith("motion.te:") || !diagnostic.includes("\\n"));
+    const status = diagnostic == "" ? "ok" : misplaced ? "bad-location" : "error";
     const state = `motion|${pid}|${starts}|${draft.get()}|${direct}|${indirect}|${radius}|${probe(tree)}|${status}`;
     if previous != state {
         previous = state;
@@ -283,6 +286,28 @@ def exercise(command, args, root, cached=False):
         save(style, "radius: 22;", "radius: 12;", "5|5|12")
         style.write_text(FILES["first.te"])
         session.expect("sent revision", timeout=30)
+        # Import a file created after launch, then remove and restore it.
+        # Failed reads or non-data edits must leave the last good frame live.
+        late = app / "late.te"
+        fresh = FILES["motion.te"].replace("x: 5;", "x: 44;")
+        late.write_text(fresh)
+        save(style, 'from "./motion";', 'from "./late";', "44|5|12")
+        save(late, "x: 44;", "x: 52;", "52|5|12")
+        valid = late.read_text()
+        checkpoint = len(session.history)
+        late.unlink()
+        assert observe("|52|5|12|8|error") == f"motion|{pid}|1|37|52|5|12|8|error"
+        late.write_text(valid)
+        assert observe("|52|5|12|8|ok") == f"motion|{pid}|1|37|52|5|12|8|ok"
+        late.write_text(fresh + "\nfn unrelated(): int => 4;\n")
+        assert observe("|52|5|12|8|error") == f"motion|{pid}|1|37|52|5|12|8|error"
+        save(late, late.read_text(), fresh, "44|5|12")
+        if read is None:
+            assert not any("load sources" in line or "parse edited source" in line
+                           for line in session.history[checkpoint:]), session.history[checkpoint:]
+        save(style, 'from "./late";', 'from "./motion";', "5|5|12")
+        late.unlink()
+
         page = app / "app.te"
         original = page.read_text()
         button = '<Button key={703} onClick={increment} style={local.base} value="Probe" />'

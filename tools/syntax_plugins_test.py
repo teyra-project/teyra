@@ -429,7 +429,7 @@ fn main() {
 
 def test_external(root):
     plugin = root / "prefs.tsp"
-    plugin.write_text("record config\nrequired port port\nbool tls\n")
+    plugin.write_text("record config\nrequired port port\nbool tls\nstring mode\nchoices mode safe fast\n")
     if sys.platform != "darwin":
         command("plugins", "prepare", plugin, failure="supported sandbox")
         return
@@ -441,7 +441,8 @@ def test_external(root):
     digest = hashlib.sha256(bytes.fromhex(code)).hexdigest()
     source = f'import {{ config }} from "syntax/{digest}";\n'
     app = root / "external.te"
-    app.write_text(source + "export config web { port: 4443; tls: true; }\nfn main() {}\n")
+    good = source + 'import { print } from "std/io";\nexport config web { port: 4443; tls: true; mode: fast; }\nfn main() { print(web.mode); }\n'
+    app.write_text(good)
     env = os.environ.copy()
     env.pop("TEYRA_SYNTAX_PLUGIN", None)
     command("check", app, failure="not authorized", env=env)
@@ -449,6 +450,13 @@ def test_external(root):
     command("check", app, failure="hash does not match", env=env)
     env["TEYRA_SYNTAX_PLUGIN"] = code
     command("check", app, env=env)
+    assert command("run", app, env=env).strip().endswith("fast")
+    app.write_text(good.replace("mode: fast", 'mode: "safe"'))
+    command("check", app, env=env)
+    app.write_text(good.replace("mode: fast", "mode: fsta"))
+    for action in ("check", "lint"):
+        command(action, app, env=env, failure="unknown choice 'fsta' for mode")
+    app.write_text(good)
     revoked = env.copy()
     del revoked["TEYRA_SYNTAX_PLUGIN"]
     for action in (("check", "--cache"), ("build", "--dev")):
@@ -462,6 +470,10 @@ def test_external(root):
         editor.open("external.te", partial)
         result = items(editor.query("external.te", "completion", partial, "po"))
         assert any(x["label"] == "port" for x in result), result[:5]
+        enum = source + "config runtime { port: 8080; mode: "
+        editor.open("enum.te", enum)
+        values = items(editor.query("enum.te", "completion", enum, "mode: "))
+        assert {"safe", "fast"}.issubset({x["label"] for x in values}), values[:5]
     finally:
         editor.close()
     for line in ("import native secret", "while true", "unsafe foo", "run /bin/sh"):

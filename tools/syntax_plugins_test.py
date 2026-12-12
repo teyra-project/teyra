@@ -86,7 +86,12 @@ def items(reply):
 
 STYLE = 'import { style } from "std/ui/styles";\n'
 SHEET = STYLE + """export style sheet{action:Button{radius:12;padding:8;color:0xff112233;}
-title:Text{bold:true;size:18;}}
+title:Text{bold:true;size:18;}
+interactive:Button{background:theme.accent;color:theme.actionText;radius:theme.shape.radius;
+&:hover{background:theme.accent.lighten(0.1);}&:pressed{scale:0.96;}
+transition{background:150ms ease;scale:spring(300,24);}}
+danger: Button extends interactive { background:theme.danger; &:hover{background:theme.danger.darken(0.2);} }
+copy: Button extends action {radius:24;}}
 """
 MAIN = """import { sheet } from "./styles";
 import { print } from "std/io";
@@ -94,6 +99,8 @@ fn main() {
     print(sheet.action.radius);
     print(sheet.action.color);
     print(sheet.title.bold);
+    print(sheet.copy.radius);
+    print(sheet.copy.padding);
 }
 """
 VIEW = """import { Button, Column, Text, Node } from "std/ui";
@@ -102,6 +109,8 @@ fn view(): Node {
     return (
         <Column>
             <Button key={1} value="Accept" style={theme.action} padding={6.0} />
+            <Button key={3} value="Delete" style={theme.danger} />
+            <Button key={2} value="Next" style={theme.interactive} />
             <Text style={theme.title} value="Done" />
         </Column>
     );
@@ -147,10 +156,12 @@ def test_compiler(root):
     formatted = command("fmt", styles, "--stdout")
     assert "    action: Button {\n        radius: 12;\n" in formatted
     assert "    }\n\n    title: Text {" in formatted
+    assert "&:pressed {\n            scale: 0.96;" in formatted
+    assert "transition {\n            background: 150ms ease;\n            scale: spring(300, 24);" in formatted
     styles.write_text(formatted)
     assert command("fmt", styles, "--stdout") == formatted
     command("lint", styles)
-    assert command("run", main).strip().endswith("12\n4279312947\ntrue")
+    assert command("run", main).strip().endswith("12\n4279312947\ntrue\n24\n8")
     command("check", view)
     view.write_text(VIEW.replace("theme.action", "theme.title"))
     command("check", view, failure="style targets Text, expected Button")
@@ -172,6 +183,18 @@ def test_compiler(root):
         (STYLE + "style x { item: Button { size: 2; size: 3; } }", "duplicate syntax field"),
         (STYLE + "style x { item: Button { radius: 1 + 2; } }", "expected"),
         (STYLE + "style x { item: Button { radius: false; } }", "expected size literal"),
+        (STYLE + "style x { item: Button extends item {} }", "previous style group"),
+        (STYLE + "style x { a: Text {} item: Button extends a {} }", "expected a Button style"),
+        (STYLE + "style x { item: Button { padding: theme.accent; } }", "expected size theme token"),
+        (STYLE + "style x { item: Button { color: theme.foo; } }", "expected color theme token"),
+        (STYLE + "style x { item: Button { color: theme.text.alpha(1.1); } }", "color amount"),
+        (STYLE + "style x { item: Button { &:pressed { scale: -1; } } }", "expected size literal"),
+        (STYLE + "style x { item: Button { &:hover {} &:hover {} } }", "duplicate style block"),
+        (STYLE + "style x { item: TextInput { &:loading {} } }", "unknown TextInput state"),
+        (STYLE + "style x { item: Button { transition { padding: 10ms; } } }", "unsupported Button property"),
+        (STYLE + "style x { item: Button { transition { opacity: 10ms slow; } } }", "unknown timing curve"),
+        (STYLE + "style x { item: Button { transition { scale: spring(0, 5); } } }", "spring stiffness"),
+        (STYLE + "style x { item: Button { transition { scale: 30; } } }", "ms"),
         (STYLE + "style x { item: Button { typo: 1; } }", "unknown Button field"),
         (STYLE + "style x { item: Pressable { opacity: 1.5; } }", "opacity must be between"),
         ('import { server } from "std/net/server";server x { port: 70000; }', "port must be between"),
@@ -190,11 +213,15 @@ def test_editor(root, formatted):
     try:
         editor.open("main.te", MAIN)
         editor.open("styles.te", formatted)
-        hover = editor.query("main.te", "hover", MAIN, "radi")
+        hover = editor.query("main.te", "hover", MAIN, "sheet.action.radi")
         assert "radius: float" in hover["contents"]["value"], hover
-        target = editor.query("main.te", "definition", MAIN, "radi")
+        target = editor.query("main.te", "definition", MAIN, "sheet.action.radi")
         assert target["uri"] == (root / "styles.te").as_uri(), target
         assert target["range"]["start"] == {"line": 4, "character": 8}, target
+        override = editor.query("main.te", "definition", MAIN, "sheet.copy.radi")
+        assert "radius: 24;" in formatted.splitlines()[override["range"]["start"]["line"]], override
+        inherited = editor.query("main.te", "definition", MAIN, "sheet.copy.padd")
+        assert "padding: 8;" in formatted.splitlines()[inherited["range"]["start"]["line"]], inherited
         link = editor.query("styles.te", "definition", formatted, "std/ui/sty")
         assert link["uri"] == "teyra-stdlib:/std/ui/styles.tsp", link
         rules = editor.request("teyra/virtualDocument", {"uri": link["uri"]})
@@ -206,7 +233,17 @@ def test_editor(root, formatted):
             "textDocument": {"uri": (root / "styles.te").as_uri()},
             "options": {"insertSpaces": True, "tabSize": 4}})
         assert not result or result[0]["newText"] == formatted, result
+        assert "states pressed" in rules and "animate scale" in rules
+        button = STYLE + "export style sheet { card: Button { "
         probes = [
+            (button + "background: theme.ac", "theme.ac", "accent"),
+            (button + "padding: theme.spacing.pa", "spacing.pa", "padding"),
+            (button + "&:pre", "&:pre", "pressed"),
+            (button + "background: theme.text; &:hover { bac", "{ bac", "background"),
+            (button + "transition { sc", "{ sc", "scale"),
+            (button + "transition { scale: sp", ": sp", "spring"),
+            (button + "transition { background: 150ms ea", "ms ea", "ease"),
+            (button + "&:hover { background: theme.accent.li", "accent.li", "lighten"),
             (STYLE + "export style sheet { card: Pressable { rad", "rad", "radius"),
             (STYLE + "export style sheet { card: Pre", "Pre", "Pressable"),
             ('import { sty } from "std/ui/styles";', "{ sty", "style"),
@@ -222,11 +259,11 @@ def test_editor(root, formatted):
             if source == "export sty":
                 assert match["additionalTextEdits"][0]["newText"] == STYLE
         broken = STYLE + "export style sheet { button: Button { bogus: 1;\nfn after(): int => 4;\nfn next(): int => after();"
-        editor.edit("styles.te", broken, 9)
+        editor.edit("styles.te", broken, len(probes) + 2)
         result = editor.query("styles.te", "definition", broken, "aft")
         assert result and result["range"]["start"]["line"] == 2, result
-        editor.edit("styles.te", formatted, 10)
-        assert editor.query("main.te", "definition", MAIN, "radi") == target
+        editor.edit("styles.te", formatted, len(probes) + 3)
+        assert editor.query("main.te", "definition", MAIN, "sheet.action.radi") == target
     finally:
         editor.close()
 

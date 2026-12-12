@@ -5,6 +5,7 @@ Requires macOS, Xcode and an available iOS simulator. Run with the CLI path.
 
 import os
 from pathlib import Path
+import plistlib
 import pty
 import re
 import select
@@ -19,12 +20,20 @@ def check(cli, root):
     subprocess.run([cli, "create", "progress", "--type", "ui", "--platforms", "ios"],
                    cwd=root, check=True, stdout=subprocess.DEVNULL)
     app = root / "progress"
+    # Simulate an older generated project. Only the plist sent to Xcode
+    # should gain the display setting, leaving the user's file untouched.
+    source = app / "ios/TeyraMobile/Info.plist"
+    settings = plistlib.loads(source.read_bytes())
+    assert settings.pop("CADisableMinimumFrameDurationOnPhone") is True
+    original = plistlib.dumps(settings)
+    source.write_bytes(original)
     script = app / "ios/build_dylib.sh"
     # Xcode holds shell output until the whole phase exits. Keep it open after
     # compilation, then force a known failure so simctl cannot install anything.
     with script.open("a") as output:
         output.write(r"""
 test -s "$TEYRA_DEV_JSX_REPORT"
+test "$(plutil -extract CADisableMinimumFrameDurationOnPhone raw -o - "$INFOPLIST_FILE")" = true
 test -s "$BUILT_PRODUCTS_DIR/$FRAMEWORKS_FOLDER_PATH/libteyraapp.dylib"
 test -s "$BUILT_PRODUCTS_DIR/$FRAMEWORKS_FOLDER_PATH/libteyraapp.h"
 printf '%s' "$TEYRA_XCODE_PROGRESS" > "$SRCROOT/progress-path"
@@ -54,6 +63,7 @@ exit 1
             raise AssertionError("iOS development build timed out")
         text = output.decode(errors="replace")
         assert process.returncode != 0 and marker.is_file(), text[-1600:]
+        assert source.read_bytes() == original
         assert during, "Teyra phases only appeared after Xcode finished"
         assert re.search(r"check types[^\r\n]+[1-9][0-9]* ms|check types[^\r\n]+\d+\.\ds", text)
         assert "IDERunDestination: Supported platforms for the buildables" not in text

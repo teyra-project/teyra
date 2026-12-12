@@ -292,6 +292,73 @@ def test_editor(root, formatted):
         editor.close()
 
 
+def test_animation_imports(root):
+    motion = root / "motion.te"
+    motion.write_text('import { animation } from "std/ui/styles";\n'
+                      'export animation wave { duration: 600ms; 0% { color: theme.text; }'
+                      ' 100% { color: theme.accent; } }\n'
+                      'animation hidden { duration: 80ms; 0% { x: 0; } 100% { x: 2; } }\n'
+                      'export const fake = 1;\n')
+    barrel = root / "library"
+    barrel.mkdir()
+    (barrel / "index.te").write_text('export { wave } from "../motion";\n')
+    direct = root / "direct.te"
+    direct.write_text(STYLE + 'import { wave } from "./motion";\n'
+                      'export style first { base: Button { label { animation: wave; } }'
+                      ' child: Button extends base { padding: 9; } }\n')
+    alias = root / "alias.te"
+    alias.write_text(STYLE + 'import { wave as tint } from "./library/index";\n'
+                     'export style second { field: TextInput { placeholder { animation: tint; } } }\n')
+    app = root / "use.te"
+    app.write_text("""import { first } from "./direct";
+import { second } from "./alias";
+import { Button, TextInput, Node } from "std/ui";
+import { print } from "std/io";
+
+fn main() {
+    const button = <Button key={1} value="shared" style={first.child} />;
+    match &button {
+        Node.Button(value) => {
+            print(value.styleRules[1].property);
+            print(value.styleRules[1].animation);
+            print(value.styleRules[1].duration);
+        },
+        _ => {},
+    }
+}
+""")
+    for path in (motion, direct, alias):
+        formatted = command("fmt", path, "--stdout")
+        path.write_text(formatted)
+        assert command("fmt", path, "--stdout") == formatted
+        command("lint", path)
+    assert command("run", app).strip().endswith("color\nwave\n600")
+    editor = Editor(LSP, root)
+    try:
+        for path, marker, local in ((direct, "animation: wa", "wave"), (alias, "animation: ti", "tint")):
+            source = path.read_text()
+            editor.open(path.name, source)
+            target = editor.query(path.name, "definition", source, marker)
+            assert target and target["uri"] == motion.as_uri(), target
+            assert "animation wave" in motion.read_text().splitlines()[target["range"]["start"]["line"]]
+            hover = editor.query(path.name, "hover", source, marker)
+            assert "animation wave" in hover["contents"]["value"], hover
+            partial = source[:source.index(marker) + len(marker)]
+            editor.edit(path.name, partial, 2)
+            entries = items(editor.query(path.name, "completion", partial, marker))
+            assert local in [x["label"] for x in entries], entries
+    finally:
+        editor.close()
+    broken = root / "bad.te"
+    for name, error in [("fake", "unknown animation"), ("hidden", "is private")]:
+        broken.write_text(STYLE + 'import { ' + name + ' as bad } from "./motion";\n'
+                          'style x { item: Text { animation: bad; } }\nfn main() {}\n')
+        command("check", broken, failure=error)
+    broken.write_text(STYLE + 'import { wave } from "./motion";\n'
+                      'style s { item: Dialog { animation: wave; } }\nfn main() {}\n')
+    command("check", broken, failure="is not supported on Dialog")
+
+
 def test_external(root):
     plugin = root / "prefs.tsp"
     plugin.write_text("record config\nrequired port port\nbool tls\n")
@@ -344,5 +411,7 @@ if __name__ == "__main__":
         print("Compiler, JSX, formatter, lint and SDK syntax passed", flush=True)
         test_editor(project, source)
         print("LSP navigation, completion and recovery passed", flush=True)
+        test_animation_imports(project)
+        print("Animation imports, re-exports and navigation passed", flush=True)
         test_external(project)
         print("External plugin authorization and isolation checks passed")

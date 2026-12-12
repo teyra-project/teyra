@@ -175,6 +175,8 @@ def test_compiler(root):
     command("check", view, failure="style targets Text, expected Button")
     view.write_text(VIEW)
     extra = root / "extra.te"
+    extra.write_text("fn main() { const items = [1, 2]; const flat: int[] = [items]; }")
+    command("check", extra, failure="array element has an incompatible type")
     extra.write_text(DOMAINS)
     assert command("run", extra).strip().endswith("8080\n16\n42\nv\n-4")
     extra.write_text(STYLE + "export style sheet {}\nfn main() {}\n")

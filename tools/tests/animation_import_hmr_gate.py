@@ -6,6 +6,7 @@ Success is read from the app's mounted view, not from the copy command.
 
 import argparse
 import json
+import plistlib
 from pathlib import Path
 import subprocess
 import tempfile
@@ -78,13 +79,51 @@ export fn application(): UIApplication {
     "app.te": '''import { first } from "./first";
 import { second } from "./second";
 import { store } from "std/reactivity";
-import { Button, Column, Node, Text } from "std/ui";
+import { Button, Column, Node, Row, Text } from "std/ui";
+import { devJsxValue } from "std/dev/jsx_patch";
+import { style } from "std/ui/styles";
 import { writeText } from "std/fs";
 import { environment } from "std/platform";
 import { join } from "std/path";
 import { eprint } from "std/io";
 
 import native fn processId(): int from "c" as "getpid";
+
+style local {
+    base: Button { radius: 8; }
+}
+
+let calls: int = 0;
+
+fn increment() {
+    calls += 1;
+}
+
+fn probe(node: &Node): int {
+    match &node {
+        Node.Column(column) => {
+            if column.children.length == 3 {
+                return match &column.children[2] { Node.Button(button) => int(button.radius), _ => -2 };
+            }
+            if column.children.length != 1 { return -3; }
+            match &column.children[0] {
+                Node.Row(row) => {
+                    if row.children.length != 3 { return -4; }
+                    match &row.children[0] {
+                        Node.Button(button) => {
+                            if calls == 0 { button.onClick(); }
+                            return 100 * calls + int(button.radius);
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
 
 const draft = store(0);
 let starts: int = 0;
@@ -120,7 +159,19 @@ export fn appView(): Node {
     const b = <Button key={702} style={second.action} value="Re-export" variant="danger" />;
     const radius = match &a { Node.Button(button) => int(button.radius), _ => -1 };
     const pid = unsafe processId();
-    const state = `motion|${pid}|${starts}|${draft.get()}|${sample(a)}|${sample(b)}|${radius}`;
+    const direct = sample(a);
+    const indirect = sample(b);
+    const note: Node | null = null;
+    const items = [a, b];
+    const tree = (
+        <Column gap={8.0}>
+            {items}
+            {note}
+            <Button key={703} onClick={increment} style={local.base} value="Probe" />
+        </Column>
+    );
+    const status = devJsxValue("@diagnostic") == null ? "ok" : "error";
+    const state = `motion|${pid}|${starts}|${draft.get()}|${direct}|${indirect}|${radius}|${probe(tree)}|${status}`;
     if previous != state {
         previous = state;
         eprint(state);
@@ -131,8 +182,7 @@ export fn appView(): Node {
         <Column gap={18.0} padding={36.0}>
             <Text size={22.0} value="Teyra Motion" />
             <Text value={state} />
-            {a}
-            {b}
+            {tree}
         </Column>
     );
 }
@@ -189,11 +239,12 @@ def exercise(command, args, root, cached=False):
                 time.sleep(0.15 if args.target == "ios-device" else 0.01)
             raise AssertionError((expected, last))
 
-        first = observe("|1|37|5|5|12")
+        first = observe("|1|37|5|5|12|8|ok")
         pid = first.split("|")[1]
 
         def save(path, old, new, values):
             start = edit(path, old, new)
+            values += "|ok" if values.count("|") == 3 else "|8|ok"
             line = observe("|1|37|" + values)
             assert line == f"motion|{pid}|1|37|{values}", line
             print(f"{path.name} {values} {(time.monotonic() - start) * 1000:.0f} ms", flush=True)
@@ -203,15 +254,14 @@ def exercise(command, args, root, cached=False):
         edit(animation, "50%", "110%")
         line = session.expect("keyframe percentage", timeout=90)
         assert "motion.te" in line, line
-        if read:
-            assert read() == f"motion|{pid}|1|37|19|19|20"
+        assert observe("|19|19|20|8|error") == f"motion|{pid}|1|37|19|19|20|8|error"
         edit(animation, "110%", "50%")
         session.expect("sent revision", timeout=30)
+        assert observe("|19|19|20|8|ok") == f"motion|{pid}|1|37|19|19|20|8|ok"
         edit(animation, "x: 19;", "dim: 0x11000000;")
         line = session.expect("is not supported on Button", timeout=90)
         assert "first.te" in line or "second.te" in line, line
-        if read:
-            assert read() == f"motion|{pid}|1|37|19|19|20"
+        assert observe("|19|19|20|8|error") == f"motion|{pid}|1|37|19|19|20|8|error"
         save(animation, "dim: 0x11000000;", "x: 28;", "28|28|20")
         save(style, "radius: 20;", "radius: 12;", "28|28|12")
         save(animation, "x: 28;", "x: 5;", "5|5|12")
@@ -233,7 +283,16 @@ def exercise(command, args, root, cached=False):
         save(style, "radius: 22;", "radius: 12;", "5|5|12")
         style.write_text(FILES["first.te"])
         session.expect("sent revision", timeout=30)
-        print(f"{args.target} PID {pid} retained its store and both styles", flush=True)
+        page = app / "app.te"
+        original = page.read_text()
+        button = '<Button key={703} onClick={increment} style={local.base} value="Probe" />'
+        before = "{items}\n            {note}\n            " + button
+        wrapped = "<Row>" + button + "{note}{items}</Row>"
+        save(page, before, wrapped, "5|5|12|108")
+        switched = page.read_text().replace("style local {", "style local { big: Button { radius: 23; }")
+        save(page, page.read_text(), switched.replace("local.base", "local.big"), "5|5|12|123")
+        save(page, page.read_text(), original, "5|5|12|8")
+        print(f"{args.target} PID {pid} retained its store, handler and both styles", flush=True)
     finally:
         session.stop()
 
@@ -247,6 +306,12 @@ def fixture(args, temp):
     else:
         subprocess.run([args.compiler, "create", root.name, "--type", "ui", "--platforms", "ios"],
                        cwd=temp, check=True)
+        # The fixture exercises rendering only. A first-launch notification
+        # prompt would prevent the application from reaching its first frame.
+        info = root / "ios" / "TeyraMobile" / "Info.plist"
+        options = plistlib.loads(info.read_bytes())
+        options.update(TeyraAlertPushPermission="manual", TeyraVoipPush="disabled")
+        info.write_bytes(plistlib.dumps(options, sort_keys=False))
         command += ["--target", args.target, "--device", args.device]
         if args.target == "ios-device":
             apps = json.loads(run("xcrun", "devicectl", "device", "info", "apps", "--device", args.device,

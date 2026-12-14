@@ -1,0 +1,517 @@
+// Private one-request Unix streams. No command line, paths, environment
+// entries, source, IR or executable bytes are accepted from the wire. Both
+// ends verify the OS peer before exchanging a fixed-size build key.
+import {
+    Pointer,
+    nullPointer,
+    fromAddress,
+    bytes,
+    utf8,
+    readUtf8,
+    readBytes,
+    free
+} from "std/ffi";
+import {
+    allocate,
+    release,
+    offset,
+    loadU32,
+    loadU64,
+    loadU8,
+    storeI32
+} from "std/raw";
+import { clone, replace } from "std/memory";
+import {
+    readDirectory,
+    removeFile,
+    removeDirectory,
+    kind,
+    canonicalize,
+    FileKind
+} from "std/fs";
+import { toString, utf8 as encode } from "std/text";
+import { writeStderrBytes } from "./platform/io";
+
+import native fn openSocket(domain: int, socketType: int, protocol: int): int from "c" as "socket";
+
+import native fn bindSocket(fd: int, name: Pointer, size: u32): int from "c" as "bind";
+
+import native fn listen(fd: int, backlog: int): int from "c" as "listen";
+
+import native fn connect(fd: int, name: Pointer, size: u32): int from "c" as "connect";
+
+import native fn accept(fd: int, name: Pointer, size: Pointer): int from "c" as "accept";
+
+import native fn receive(fd: int, data: Pointer, size: u64, flags: int): i64 from "c" as "recv";
+
+import native fn send(fd: int, data: Pointer, size: u64, flags: int): i64 from "c" as "send";
+
+import native fn close(fd: int): int from "c" as "close";
+
+import native fn duplicate(fd: int, target: int): int from "c" as "dup2";
+
+import native fn setFlags(fd: int, command: int, ...flags: int): int from "c" as "fcntl";
+
+import native fn mkdtemp(template: Pointer): Pointer from "c" as "mkdtemp";
+
+import native fn getuid(): u32 from "c" as "getuid";
+
+import native fn geteuid(): u32 from "c" as "geteuid";
+
+import native fn poll(entries: Pointer, count: u64, timeout: int): int from "c" as "poll";
+
+import native fn flush(stream: Pointer): int from "c" as "fflush";
+
+@cfg(os == "macos") {
+    import native fn peer(fd: int, uid: &mut u32, gid: &mut u32): int from "c" as "getpeereid";
+
+    // lint-ignore-next-line max-line-length -- Darwin setsockopt ABI
+    import native fn option(fd: int, level: int, key: int, value: &int, size: u32): int from "c" as "setsockopt";
+
+    // lint-ignore-next-line max-line-length -- Darwin heap pressure ABI
+    import native fn releasePages(zone: Pointer, bytes: u64): u64 from "c" as "malloc_zone_pressure_relief";
+
+    fn trimWorker() {
+        unsafe releasePages(nullPointer(), 0);
+    }
+
+    import native fn queryPressure(
+        name: Pointer,
+        output: &mut int,
+        size: &mut u64,
+        input: Pointer,
+        length: u64
+    ): int from "c" as "sysctlbyname";
+
+    // A missing kernel signal never earns a longer lease. Stop retaining
+    // the graph on either warning or critical pressure.
+    fn idleBudget(): int {
+        const name = match utf8("kern.memorystatus_vm_pressure_level") {
+            Ok(value) => value,
+            Err(_) => {
+                return 120000;
+            }
+        };
+
+        defer {
+            unsafe free(clone(name));
+        }
+
+        let level = 0;
+        let size: u64 = 4;
+        if unsafe queryPressure(clone(name), level, size, nullPointer(), 0) != 0 || size != 4 {
+            return 120000;
+        }
+
+        return level == 1 ? 600000 : 0;
+    }
+
+    import native fn environmentAddress(): Pointer from "c" as "_NSGetEnviron";
+
+    fn environmentVector(): u64 => unsafe loadU64(unsafe environmentAddress());
+
+    fn prefix(size: int): u8[] => [u8(size), 1];
+
+    const sendFlags = 0;
+
+    fn authorized(fd: int): bool {
+        let uid: u32 = 0;
+        let gid: u32 = 0;
+        const yes = 1;
+        return unsafe peer(fd, uid, gid) == 0 && uid == unsafe geteuid()
+            && unsafe option(fd, 65535, 4130, yes, 4) == 0;
+    }
+} else {
+    // lint-ignore-next-line max-line-length -- Linux getsockopt ABI
+    import native fn peer(fd: int, level: int, key: int, value: Pointer, size: &mut u32): int from "c" as "getsockopt";
+
+    fn trimWorker() {}
+
+    fn idleBudget(): int => 120000;
+
+    import native fn symbol(handle: Pointer, name: Pointer): Pointer from "c" as "dlsym";
+
+    fn environmentVector(): u64 {
+        const name = match utf8("environ") {
+            Ok(value) => value,
+            Err(_) => {
+                return 0;
+            }
+        };
+
+        defer {
+            unsafe free(clone(name));
+        }
+
+        const location = unsafe symbol(nullPointer(), clone(name));
+        return location.isNull() ? u64(0) : unsafe loadU64(location);
+    }
+
+    fn prefix(size: int): u8[] => [1, 0];
+
+    const sendFlags = 16384;
+
+    fn authorized(fd: int): bool {
+        const info = unsafe allocate(12);
+        if info.isNull() {
+            return false;
+        }
+
+        defer {
+            unsafe release(clone(info));
+        }
+
+        let size: u32 = 12;
+        return unsafe peer(fd, 1, 17, clone(info), size) == 0 && size == 12
+            && unsafe loadU32(unsafe offset(info, 4)) == unsafe geteuid();
+    }
+}
+
+// Bound the inherited environment, including arbitrary toolchain variables.
+// The values stay in memory and are never included in an endpoint or log.
+export fn buildEnvironment(): Result<string[], string> {
+    if unsafe geteuid() == 0 || unsafe geteuid() != unsafe getuid() {
+        return Err("privileged build");
+    }
+
+    const vector = environmentVector();
+    if vector == 0 {
+        return Err("environment unavailable");
+    }
+
+    let result: string[] = [];
+    let left = 2097152;
+    for (let i = 0; i < 8192; i += 1) {
+        const address = unsafe loadU64(unsafe fromAddress(vector + u64(i * 8)));
+        if address == 0 {
+            return Ok(result);
+        }
+
+        const value = unsafe readUtf8(unsafe fromAddress(address), left)?;
+        left -= value.length + 1;
+        if left <= 0 {
+            return Err("build environment too large");
+        }
+
+        result.push(value);
+    }
+
+    return Err("too many environment variables");
+}
+
+fn ready(fd: int, timeout: int): bool {
+    const entry = unsafe allocate(8);
+    if entry.isNull() {
+        return false;
+    }
+
+    defer {
+        unsafe release(clone(entry));
+    }
+
+    unsafe storeI32(entry, fd);
+    unsafe storeI32(unsafe offset(entry, 4), 1);
+    return unsafe poll(clone(entry), 1, timeout) > 0;
+}
+
+fn localSocket(): int {
+    const fd = unsafe openSocket(1, 1, 0);
+    if fd < 0 {
+        return -1;
+    }
+
+    if fd < 3 || unsafe setFlags(fd, 2, 1) != 0 {
+        unsafe close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+fn endpoint(fd: int, directory: &string, server: bool): bool {
+    const raw = match encode(directory + "/s") {
+        Ok(value) => value,
+        Err(_) => {
+            return false;
+        }
+    };
+
+    if raw.length > 103 {
+        return false;
+    }
+
+    let packed = prefix(raw.length + 3);
+    packed.pushAll(raw);
+    packed.push(0);
+    const addr = bytes(packed);
+    if addr.isNull() {
+        return false;
+    }
+
+    defer {
+        unsafe free(clone(addr));
+    }
+
+    if server {
+        return unsafe bindSocket(fd, clone(addr), u32(packed.length)) == 0;
+    }
+
+    return unsafe connect(fd, clone(addr), u32(packed.length)) == 0;
+}
+
+export struct BuildListener {
+    private fd: int;
+    private directory: string;
+}
+
+export fn openListener(key: &string): Result<BuildListener, string> {
+    const pattern = utf8("/tmp/teyra-b-" + key + "-XXXXXX")?;
+    defer {
+        unsafe free(clone(pattern));
+    }
+
+    if unsafe mkdtemp(clone(pattern)).isNull() {
+        return Err("cannot create private build directory");
+    }
+
+    const dir = unsafe readUtf8(pattern, 104)?;
+    const fd = localSocket();
+    if fd < 0 || !endpoint(fd, dir, true) || unsafe listen(fd, 2) != 0 {
+        if fd >= 0 {
+            unsafe close(fd);
+        }
+
+        const unlink = removeFile(dir + "/s");
+        const removed = removeDirectory(dir);
+        return Err("cannot open local build channel");
+    }
+
+    return Ok(new BuildListener {
+        fd: fd,
+        directory: dir
+    });
+}
+
+export fn BuildListener.closeListener(self: &Self) {
+    unsafe close(self.fd);
+    const unlink = removeFile(self.directory + "/s");
+    const removed = removeDirectory(self.directory);
+}
+
+fn transmit(fd: int, data: &u8[]): bool {
+    const input = bytes(data);
+    if input.isNull() {
+        return false;
+    }
+
+    defer {
+        unsafe free(clone(input));
+    }
+
+    return unsafe send(fd, clone(input), u64(data.length), sendFlags) == i64(data.length);
+}
+
+fn expects(fd: int, data: &u8[]): bool {
+    const buffer = unsafe allocate(u64(data.length));
+    if buffer.isNull() {
+        return false;
+    }
+
+    defer {
+        unsafe release(clone(buffer));
+    }
+
+    let received = 0;
+    while received < data.length {
+        if !ready(fd, 1500) {
+            return false;
+        }
+
+        const count = unsafe receive(
+            fd,
+            unsafe offset(buffer, i64(received)),
+            u64(data.length - received),
+            0
+        );
+        if count <= 0 {
+            return false;
+        }
+
+        received += int(count);
+    }
+
+    for (let i = 0; i < data.length; i += 1) {
+        if unsafe loadU8(unsafe offset(buffer, i64(i))) != data[i] {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+fn sameDirectory(cwd: &string): bool {
+    match canonicalize(".") {
+        Ok(current) => {
+            return current == cwd;
+        },
+        Err(_) => {
+            return false;
+        },
+    }
+}
+
+fn waitForBuild(fd: int, cwd: &string, idle: int): bool {
+    if idle == 0 {
+        return ready(fd, 3000);
+    }
+
+    if idle <= 750 {
+        return ready(fd, idle);
+    }
+
+    if ready(fd, 750) {
+        return true;
+    }
+
+    // Return unused pages only between requests. When the project is
+    // quiet, recheck memory pressure and the directory without busy waiting.
+    trimWorker();
+    let elapsed = 750;
+    while elapsed < idle && sameDirectory(cwd) {
+        const budget = idleBudget();
+        const remaining = (budget < idle ? budget : idle) - elapsed;
+        if remaining <= 0 {
+            break;
+        }
+
+        const delay = remaining > 10000 ? 10000 : remaining;
+        if ready(fd, delay) {
+            return true;
+        }
+
+        elapsed += delay;
+    }
+
+    return false;
+}
+
+export fn BuildListener.request(self: &Self, auth: &u8[], cwd: &string, idle: int): int {
+    if !waitForBuild(self.fd, cwd, idle) || !sameDirectory(cwd) {
+        return -1;
+    }
+
+    const fd = unsafe accept(self.fd, nullPointer(), nullPointer());
+    if fd < 0 {
+        return -1;
+    }
+
+    if fd < 3 || unsafe setFlags(fd, 2, 1) != 0 || !authorized(fd) || !transmit(fd, [65])
+        || !expects(fd, auth) || !transmit(fd, [66]) || !expects(fd, [67]) {
+        unsafe close(fd);
+        return -2;
+    }
+
+    return fd;
+}
+
+export fn routeBuildOutput(fd: int): bool => unsafe duplicate(fd, 1) == 1
+    && unsafe duplicate(fd, 2) == 2;
+
+export fn finishBuildOutput(fd: int, success: bool): bool {
+    unsafe flush(nullPointer());
+    const restored = routeBuildOutput(0);
+    const sent = transmit(fd, [u8(0), 84, 69, 89, success ? u8(0) : u8(1)]);
+    unsafe close(fd);
+    return restored && sent;
+}
+
+// Forward complete progress lines immediately. Only a possible binary
+// trailer can carry over between reads. EOF alone never denotes success.
+fn relay(fd: int): Result<int, string> {
+    const buffer = unsafe allocate(32768);
+    if buffer.isNull() {
+        return Err("cannot allocate build relay");
+    }
+
+    defer {
+        unsafe release(clone(buffer));
+    }
+
+    let tail: u8[] = [];
+    while true {
+        const count = unsafe receive(fd, clone(buffer), 32768, 0);
+        if count < 0 {
+            return Err("build relay interrupted");
+        }
+
+        if count == 0 {
+            break;
+        }
+
+        let chunk = replace(tail, []);
+        chunk.pushAll(unsafe readBytes(buffer, int(count))?);
+        for (let i = chunk.length > 5 ? chunk.length - 5 : 0; i < chunk.length; i += 1) {
+            if chunk[i] == 0 {
+                for (let n = i; n < chunk.length; n += 1) {
+                    tail.push(chunk[n]);
+                }
+
+                while chunk.length > i {
+                    chunk.pop();
+                }
+
+                break;
+            }
+        }
+
+        if chunk.length > 0 {
+            writeStderrBytes(chunk)?;
+        }
+    }
+
+    if tail.length == 5 && tail[0] == 0 && tail[1] == 84 && tail[2] == 69 && tail[3] == 89
+        && tail[4] <= 1 {
+        return Ok(int(tail[4]));
+    }
+
+    return Err("build worker closed unexpectedly");
+}
+
+export fn contactBuild(key: &string, auth: &u8[]): Result<int | null, string> {
+    const names = readDirectory("/tmp")?;
+    const stem = "teyra-b-" + key + "-";
+    for (let i = 0; i < names.length; i += 1) {
+        const name = &names[i];
+        if name.length != stem.length + 6 || !name.startsWith(stem) {
+            continue;
+        }
+
+        const dir = "/tmp/" + name;
+        match kind(dir)? {
+            FileKind.Directory => {},
+            _ => {
+                continue;
+            }
+        }
+
+        const fd = localSocket();
+        if fd < 0 {
+            continue;
+        }
+
+        if !endpoint(fd, dir, false) || !authorized(fd) || !expects(fd, [65]) || !transmit(fd, auth)
+            || !expects(fd, [66]) || !transmit(fd, [67]) {
+            unsafe close(fd);
+            continue;
+        }
+
+        defer {
+            unsafe close(fd);
+        }
+
+        const rc = relay(fd)?;
+        return Ok(rc);
+    }
+
+    return Ok(null);
+}

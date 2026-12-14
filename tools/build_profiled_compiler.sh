@@ -28,14 +28,9 @@ for profile_tool in "$profile_seed" "$profile_helper" "$profile_clang" "$profile
 done
 
 mkdir "$profile_output"
-profile_jobs=()
 profile_work=
 profile_published=0
 cleanup_profile_build() {
-    if [[ ${#profile_jobs[@]} -gt 0 ]]; then
-        kill "${profile_jobs[@]}" 2>/dev/null || true
-        wait "${profile_jobs[@]}" 2>/dev/null || true
-    fi
     if [[ -n $profile_work ]]; then
         rm -rf -- "$profile_work"
     fi
@@ -54,34 +49,29 @@ profile_sdk_cache=$profile_work/sdk
 profile_raw=$profile_work/profiles
 mkdir "$profile_source" "$profile_training" "$profile_sdk_cache" "$profile_raw"
 
-# Snapshot compiler inputs and training fixtures, including local changes to
-# tracked sources. The seed and its companion bundle are reused in place.
-git -C "$profile_root" ls-files -z -- compiler extensions std native runtime tools examples tests |
-    tar -C "$profile_root" --null -T - -cf "$profile_work/sources.tar"
+# Snapshot tracked and new non-ignored inputs. Deleted files are absent
+# from the checkout and must not be resurrected from the git index.
+git -C "$profile_root" ls-files --cached --others --exclude-standard -z -- compiler extensions std native runtime tools tests |
+    while IFS= read -r -d '' path; do
+        if [[ -f "$profile_root/$path" || -L "$profile_root/$path" ]]; then printf '%s\0' "$path"; fi
+    done | tar -C "$profile_root" --null -T - -cf "$profile_work/sources.tar"
 tar -xf "$profile_work/sources.tar" -C "$profile_source"
 rm -- "$profile_work/sources.tar"
-
+ln -s "$profile_companions" "$profile_work/companions"
+for phase in clang-gen clang-use; do
+    install -m 755 "$profile_source/tools/profile_compiler_clang.sh" "$profile_work/$phase"
+done
 cd "$profile_source"
-unset LLVM_PROFILE_FILE TEYRA_SDK_PRECOMPUTE
-printf '%s\n' 'Capturing the compiler LLVM inputs'
-TEYRA_CACHE=1 "$profile_seed" build compiler/main.te --prod -o "$profile_work/bootstrap"
-
-profile_native=(compiler/.teyra/build/.entry-*/native)
-if [[ ${#profile_native[@]} -ne 1 || ! -f ${profile_native[0]}/program.ll ]]; then
-    printf '%s\n' 'the bootstrap build did not preserve one compiler LLVM module' >&2
-    exit 1
-fi
-profile_ir=${profile_native[0]}/program.ll
-profile_runtime=("${profile_native[0]}/ffi.o" "${profile_native[0]}/runtime.o")
-profile_macos_sdk=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}
-profile_flags=(-isysroot "$profile_macos_sdk")
-"$profile_llvm/opt" -passes=mem2reg "$profile_ir" -o "$profile_work/compiler.bc"
-
+unset LLVM_PROFILE_FILE TEYRA_SDK_PRECOMPUTE TEYRA_CLANG
+build_profile_stage() {
+    local driver=$1
+    local destination=$2
+    TEYRA_CACHE=0 TEYRA_SDK_CACHE=off TEYRA_CLANG="$profile_work/$driver" \
+        "$profile_seed" build compiler/main.te --prod -o "$destination"
+    [[ -s "$profile_work/$driver.parts/count" ]]
+}
 printf '%s\n' 'Building the instrumented compiler'
-"$profile_clang" "${profile_flags[@]}" -x ir -O3 -g -c -fprofile-generate -fprofile-update=atomic \
-    "$profile_work/compiler.bc" -o "$profile_training/compiler.o"
-"$profile_clang" "${profile_flags[@]}" -fprofile-generate -Wl,-dead_strip \
-    "$profile_training/compiler.o" "${profile_runtime[@]}" -lm -o "$profile_training/teyra"
+build_profile_stage clang-gen "$profile_training/teyra"
 for profile_companion in std llvm ld64.lld libteyra_ui_native.dylib teyra-llvm-release; do
     if [[ -e "$profile_companions/$profile_companion" ]]; then
         ln -s "$profile_companions/$profile_companion" "$profile_training/$profile_companion"
@@ -102,6 +92,27 @@ run_profile_case self build compiler/main.te --prod -o "$profile_work/trained-se
 run_profile_case jsx emit-ir tests/fixtures/native_jsx/main.te -o "$profile_work/jsx.ll"
 run_profile_case ui emit-ir tests/fixtures/compiler_profile/platform-ui/main.te -o "$profile_work/ui.ll"
 run_profile_case dev build tests/fixtures/compiler_profile/modules/main.te --dev -o "$profile_work/modules"
+# Exercise the CLI's second-process path, including a checked dependency
+# through a closure and an argument supplied by the declaration.
+mkdir "$profile_work/revision"
+profile_revision=$profile_work/revision/main.te
+cat > "$profile_revision" <<'EOF'
+import { print } from "std/io";
+
+fn calculate(value: int, extra: int = 1): int => value * 2 + extra;
+
+fn apply(transform: fn(int): int): int => transform(20);
+
+fn main(): int {
+    print(apply((value: int): int => calculate(value)));
+    return 0;
+}
+EOF
+run_profile_case dev-base build "$profile_revision" --dev -o "$profile_work/revision/probe"
+sed 's/extra: int = 1/extra: int = 2/' "$profile_revision" > "$profile_revision.next"
+mv "$profile_revision.next" "$profile_revision"
+run_profile_case dev-edit build "$profile_revision" --dev -o "$profile_work/revision/probe"
+[[ "$("$profile_work/revision/probe")" == 42 ]]
 run_profile_case references check compiler/tests/global_field_writeback_reference_selftest.te
 run_profile_case predicate emit-ir \
     tests/fixtures/predicate_types/imported_guards_and_explicit_generic_contracts_keep_parameter_indices_project/main.te \
@@ -109,45 +120,9 @@ run_profile_case predicate emit-ir \
 "$profile_llvm/llvm-profdata" merge "$profile_raw/"*.profraw -o "$profile_work/compiler.profdata"
 
 printf '%s\n' 'Building the profiled compiler'
-"$profile_clang" "${profile_flags[@]}" -x ir -O3 -g -c -emit-llvm \
-    "-fprofile-use=$profile_work/compiler.profdata" -Werror=profile-instr-out-of-date \
-    "$profile_work/compiler.bc" -o "$profile_work/optimized.bc"
-profile_partitions=$(getconf _NPROCESSORS_ONLN || printf '%s\n' 12)
-if [[ $profile_partitions -gt 18 ]]; then
-    profile_partitions=18
-fi
-"$profile_helper" weighted "$profile_work/optimized.bc" "$profile_work/unit-" "$profile_partitions"
-
-wait_for_profile_jobs() {
-    if [[ ${#profile_jobs[@]} -eq 0 ]]; then
-        return 0
-    fi
-    local profile_status=0
-    local profile_pid
-    for profile_pid in "${profile_jobs[@]}"; do
-        wait "$profile_pid" || profile_status=$?
-    done
-    profile_jobs=()
-    return "$profile_status"
-}
-profile_objects=()
-for ((profile_unit = 0; profile_unit < profile_partitions; profile_unit++)); do
-    profile_object=$profile_work/unit-$profile_unit.o
-    "$profile_clang" "${profile_flags[@]}" -x ir -O3 -g -c -Xclang -disable-llvm-passes \
-        "$profile_work/unit-$profile_unit" -o "$profile_object" &
-    profile_jobs+=("$!")
-    profile_objects+=("$profile_object")
-    if [[ ${#profile_jobs[@]} -eq 12 ]]; then
-        wait_for_profile_jobs
-    fi
-done
-wait_for_profile_jobs
-
 profile_release=$profile_work/release
 mkdir "$profile_release"
-"$profile_clang" "${profile_flags[@]}" -Wl,-dead_strip \
-    "${profile_objects[@]}" "${profile_runtime[@]}" -lm -o "$profile_release/teyra"
-dsymutil "$profile_release/teyra" -o "$profile_release/teyra.dSYM"
+build_profile_stage clang-use "$profile_release/teyra"
 codesign --verify --strict "$profile_release/teyra"
 "$profile_release/teyra" --version
 
@@ -156,7 +131,7 @@ profile_sha256() {
 }
 profile_binary_digest=$(profile_sha256 "$profile_release/teyra")
 profile_seed_digest=$(profile_sha256 "$profile_seed")
-profile_llvm_digest=$(profile_sha256 "$profile_ir")
+profile_llvm_digest=$(cat "$profile_work/clang-use.parts/ir.sha256")
 profile_data_digest=$(profile_sha256 "$profile_work/compiler.profdata")
 printf '{\n  "compiler_sha256": "%s",\n  "seed_sha256": "%s",\n  "llvm_sha256": "%s",\n  "profile_sha256": "%s"\n}\n' \
     "$profile_binary_digest" "$profile_seed_digest" "$profile_llvm_digest" "$profile_data_digest" \

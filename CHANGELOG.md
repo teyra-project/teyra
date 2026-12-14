@@ -6,6 +6,13 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
 
 ### Breaking changes
 
+- A statement that drops a `Result` or a `std/tasks.Future` is a compile error.
+  Propagate a failure with `?`, handle the result with `match`, or await or
+  return the future. Write `const _ = expression;` only for an intentional
+  discard. Discarding a future does not schedule its work.
+- The compiler rejects provable integer overflow, division or remainder by
+  zero, invalid shift counts and out-of-bounds array access. This includes
+  constant arithmetic in a lazy global. Dynamic operands retain runtime checks.
 - Dynamic-array `at` is now `Result<T, BoundsError>` instead of `T | null`.
   Negative indices still address from the end; misses report
   `BoundsErrorKind.NegativeIndex`/`PastEnd` with the original index and receiver
@@ -22,6 +29,42 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
 
 ### Language and compiler
 
+- On macOS and Linux, repeated `teyra build --dev` invocations for the
+  same project can reuse the last successfully published module graph,
+  declarations and type identities. A worker keeps at most one published
+  project for up to 96 requests or two idle minutes. On macOS, a normal
+  memory pressure signal extends this to ten idle minutes. A warning
+  retires the idle worker. Set `TEYRA_BUILD_WORKER_IDLE_MS` to shorten
+  the limit or `TEYRA_BUILD_WORKER=off` for in-process builds.
+  CI uses in-process builds unless explicitly enabled.
+- Compatible edits recheck affected functions, closures, callers and
+  initializers. Changes outside the verified dependency graph trigger a
+  full check. The compiler verifies cached inputs while compiling the changed
+  functions and prepares the next index while the linker runs. A failed link
+  preserves the previous executable and its development cache.
+- Development builds verify the physical components of shared import
+  paths once per pass. Changes to spelling, directory traversal or
+  symlink targets still invalidate an obsolete resolution. Development
+  indexes store long ASCII names in one byte per code unit. The checked
+  SDK format stays compatible.
+- Native cleanup reads large records, arrays and tagged values directly from
+  their storage. This avoids passing the entire aggregate by value at every
+  return or error exit while preserving field order and the object ABI.
+- On Apple Silicon Macs, native development builds with more than 4,096
+  functions and at least eight partitions can use a matching local LLVM
+  toolchain for faster IR lowering. Stack checks still run on the generated
+  machine code. Set `TEYRA_DEV_LLVM=off` to use the usual driver.
+- Native builds check stack frames and call paths before publishing artifacts.
+  Recursive groups are charged once per member. Known callbacks contribute to
+  the estimate. Additional recursion and dynamic calls rely on stack guards
+  at runtime. The limits depend on the target and entry profile.
+- On macOS and Linux, ordinary test programs with at least 16 KiB of retained
+  local storage in a function use the split development backend to reduce
+  machine spills. Release, memory-check and coverage profiles are unchanged.
+- Hosted functions move temporary slots of 64 KiB or more to the heap and
+  release them on return or coroutine cleanup. Targets without that allocator
+  reject these slots. Generated code and register spills can still exceed the
+  machine frame limit.
 - Refutable structural patterns for dynamic and fixed arrays and declared
   records in `match` and `if let`: prefix array semantics, `...rest` bindings
   as fresh `T[]`, exact-empty `[]` plus prefix coverage, nested array/record
@@ -69,6 +112,47 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
   `?.[index]`, `??` and `??=` over explicit `T | null` unions, with
   single-evaluation codegen and narrowing. No `undefined` exists; optional
   callable calls and assignment through `?.` remain cut.
+
+### Development and UI
+
+- `teyra run --dev` rebuilds and restarts on incompatible or oversized
+  edits and on targets without live replacement. A restart resets process
+  state. Compatible patches preserve state, and invalid edits keep the last
+  working program running. Desktop patches are limited to 32 files, 256
+  functions and 16 MiB of IR. A restart can still reuse verified objects
+  for larger edits within the 128-file and 512-object relink limits.
+- The UI renderer reuses immutable mounted views between frames. Nested
+  scroll regions hand wheel events to their parent at a boundary. Scroll
+  offsets follow the current router history entry, including distinct
+  visits to the same URL. Back and Forward restore the corresponding offset.
+  Reopening a screen keeps its position recent even without a scroll gesture.
+  At 2,048 remembered positions the window evicts an offscreen control first.
+- Shared transitions and layout animations ignore late frame timestamps.
+- On iOS, active touches keep the display clock at the interactive rate.
+  Redrawing a screen no longer restarts unchanged Core Animation transitions.
+  Virtual lists and grids update their scroll offset without rebuilding the
+  window while its mounted rows still cover the viewport.
+- In vertical scrolls with `cullRows`, fixed-height rows lay out their
+  contents on first display. Mixed layouts retain the right row boundaries
+  below flexible siblings. iOS and Android reuse repeated measurements of
+  short labels within a single draw.
+- Motion, shared elements, transition boundaries, blur and gradient wrappers
+  take ownership of their children without copying the wrapped screen.
+- Router links retain their router and scope across repeated activations.
+  The file picker clears its busy state on failure.
+
+### Standard library
+
+- On Apple Silicon, host builds resolve pinned macOS archives against
+  the SDK deployment target after checking the compiler's effective
+  minimum OS. Explicit targets still require an exact match. The Lottie
+  module exports `prepareLottieWithAssets`. Rendering requires the verified
+  ThorVG archive in the native dependency cache.
+- Updated JSON access in GraphQL, coverage reports, Lottie and training
+  utilities. WebSocket control messages preserve the distinction between
+  an absent payload and an explicit JSON null.
+- Split Vulkan dispatch-table initialization into smaller calls so it fits
+  the native stack budget. The loader still rejects missing functions.
 
 ### Security
 

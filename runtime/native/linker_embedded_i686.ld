@@ -13,7 +13,7 @@ SECTIONS
   .data : { *(.data*) }
   .bss : { __bss_start = .; *(COMMON) *(.bss*) __bss_end = .; }
   . = ALIGN(16);
-  .stack (NOLOAD) : { . += 16K; __stack_top = .; }
+  .stack (NOLOAD) : { __stack_bottom = .; . += 16K; __stack_top = .; }
   .arena (NOLOAD) : { __static_arena_start = .; . += 64K; __static_arena_end = .; }
   /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }

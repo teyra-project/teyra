@@ -1,3 +1,5 @@
+import { clone, read, share, writeWith } from "std/memory";
+import { Context } from "std/context";
 import { Json, parse, stringify } from "std/json";
 import { canonicalize, kind, FileKind, readFileTextBounded } from "std/fs";
 import { AtomicWriteMode, writeTextAtomic } from "std/fs/atomic";
@@ -7,7 +9,7 @@ import { toString } from "std/text";
 import { Invocation } from "../cli_args";
 import { compilerBuildIdentity } from "../compiler_identity";
 import { environment } from "../host/platform/io";
-import { ModuleFileSelection, verifyModuleSelections } from "../modules";
+import { ModuleFileSelection, ModuleSelectionPlan, verifyModuleSelections } from "../modules";
 import { selectMmkvBundle } from "../mmkv_bundle";
 import { devConfigDigest } from "../project/cache";
 import { ProjectManifestFile } from "../project/manifest";
@@ -19,9 +21,9 @@ import { verifiedFileDigest } from "../source/digest";
 import { refreshStandardBundle } from "../standard/bundle";
 import { publishedDebugBundleDigest } from "./debug_symbols";
 import { Target } from "../target";
-import { ReleaseCodegenTools, releaseCodegenTools } from "../native/release_tools";
+import { ReleaseCodegenTools, releaseCodegenTools, devCodegenIdentity } from "../native/release_tools";
 import { selectUiBundle, UiBundle } from "../ui_bundle";
-import { buildSourceTargetKey, BuildSourceLimits, BuildSourceReport, makeBuildSourceReport, materializeBuildSourceInputs, parseBuildSourceReport, verifyBuildSourceInputs } from "./source_report";
+import { buildSourceTargetKey, BuildSourceLimits, BuildSourceReport, collectBuildInputs, encodeBuildSourceReport, materializeBuildSourceInputs, parseBuildSourceReport, verifyBuildSourceInputs } from "./source_report";
 
 const devSourceLimits = new BuildSourceLimits { file: 67108864, total: 268435456 };
 
@@ -33,8 +35,19 @@ export fn devBuildConfig(invocation: &Invocation, profile: &ProjectProfile, entr
         return Ok("");
     }
     refreshStandardBundle(profile.target)?;
-    const tool = outputLimited(clang, ["--version"], ".", 5000, 65536)?;
+    let tool = outputLimited(clang, ["--version"], ".", 5000, 65536)?;
     if tool.status != 0 || tool.timedOut { return Ok(""); }
+    // The first xcrun in a fresh temporary directory can print a one-off
+    // Xcode diagnostic. Confirm the same version before using a clean
+    // response. Keep persistent stderr and stderr-only version strings.
+    if invocation.devProfile && tool.stderr != "" && tool.stdout != "" {
+        const confirmed = outputLimited(clang, ["--version"], ".", 5000, 65536)?;
+        if confirmed.status != 0 || confirmed.timedOut || confirmed.stdout != tool.stdout {
+            return Ok("");
+        }
+        if confirmed.stderr != "" && confirmed.stderr != tool.stderr { return Ok(""); }
+        tool = confirmed;
+    }
     let triple = "";
     match &invocation.target { value: string => { triple = value; }, null => {} }
     let sourceRoot = "";
@@ -42,6 +55,7 @@ export fn devBuildConfig(invocation: &Invocation, profile: &ProjectProfile, entr
     let manifestPath = "";
     match &profile.manifest { file: ProjectManifestFile => { manifestPath = file.path; }, null => {} }
     let releaseTools = "";
+    if invocation.devProfile { releaseTools = devCodegenIdentity(profile.target, clang); }
     if invocation.release {
         match releaseCodegenTools(profile.target, clang) {
             value: ReleaseCodegenTools => { releaseTools = value.identity(); },
@@ -134,13 +148,57 @@ fn parseSelections(encoded: &string): Result<ModuleFileSelection[], string> {
 }
 
 export struct DevBuildReport {
+    // Keep the exact receipt until the optimistic build has reacquired the
+    // publication lock. It is cheaper and stronger to compare these bytes
+    // than to parse two copies of the graph and compare a short hash.
+    encoded: string = "";
+    runtime: string = "";
     animationLinks: string = "";
+    private selectionText: string = "";
     identity: string;
     report: BuildSourceReport;
     selections: ModuleFileSelection[];
     sources: ProjectSourceSnapshot[] = [];
     desktopUi: bool;
     mmkv: bool;
+}
+
+// Only the short-lived project worker retains a parsed receipt. Comparing the
+// full atomic file still detects replacement, including another invocation
+// building the same output. External inputs are verified on every request.
+const lastPublished = Context<Shared<DevBuildReport | null>>.typed();
+
+const sessionPaths = Context<Shared<ModuleSelectionPlan>>.typed();
+
+export fn beginReceiptSession() {
+    lastPublished.initDefault(share<DevBuildReport | null>(null), () => {});
+    sessionPaths.initDefault(share(new ModuleSelectionPlan {}), () => {});
+}
+
+export fn verifyDevSelections(selections: &ModuleFileSelection[]): Result<null, string> {
+    match sessionPaths.get() {
+        saved: Shared<ModuleSelectionPlan> => {
+            return writeWith(saved, selections, (plan, paths): Result<null, string> => plan.verify(paths));
+        },
+        null => { return verifyModuleSelections(selections); },
+    }
+}
+
+fn knownReceipt(encoded: &string): DevBuildReport | null {
+    match lastPublished.get() {
+        saved: Shared<DevBuildReport | null> => {
+            return read(saved, value => {
+                match &value {
+                    previous: DevBuildReport => {
+                        if previous.encoded == encoded { return clone(previous); }
+                    },
+                    null => {},
+                }
+                return null;
+            });
+        },
+        null => { return null; },
+    }
 }
 
 // Receipts are read and atomically published under the native build lock.
@@ -157,6 +215,18 @@ export fn readDevBuild(cache: &string, config: &string, entry: &string, program:
     if !receipt.startsWith(prefix) || receipt.length <= flagsEnd || receipt.slice(flagsEnd, flagsEnd + 1) != "\n" {
         return Ok(null);
     }
+    match knownReceipt(receipt) {
+        saved: DevBuildReport => {
+            if saved.report.entry != entry || saved.report.program != program ||
+                saved.report.targetKey != buildSourceTargetKey(target) ||
+                runtimeDigest(program, target, cross, simulator, saved.desktopUi, saved.mmkv, publishesSymbols, header)? != saved.runtime {
+                return Ok(null);
+            }
+            verifyDevSelections(saved.selections)?;
+            return Ok(saved);
+        },
+        null => {},
+    }
     const flags = receipt.slice(prefix.length, flagsEnd);
     if flags != "00" && flags != "10" && flags != "01" && flags != "11" { return Ok(null); }
     const runtimeStart = flagsEnd + 1;
@@ -164,8 +234,9 @@ export fn readDevBuild(cache: &string, config: &string, entry: &string, program:
     if runtimeEnd < 0 { return Ok(null); }
     const selectionsEnd = receipt.indexOf("\n", runtimeEnd + 1);
     if selectionsEnd < 0 { return Ok(null); }
-    const selections = parseSelections(receipt.slice(runtimeEnd + 1, selectionsEnd))?;
-    verifyModuleSelections(selections)?;
+    const selectionText = receipt.slice(runtimeEnd + 1, selectionsEnd);
+    const selections = parseSelections(selectionText)?;
+    verifyDevSelections(selections)?;
     const linksEnd = receipt.indexOf("\n", selectionsEnd + 1);
     if linksEnd < 0 || linksEnd + 1 >= receipt.length { return Ok(null); }
     const links = receipt.slice(selectionsEnd + 1, linksEnd);
@@ -173,7 +244,23 @@ export fn readDevBuild(cache: &string, config: &string, entry: &string, program:
         buildSourceTargetKey(target), devSourceLimits)?;
     const runtime = runtimeDigest(program, target, cross, simulator, flags.startsWith("1"), flags.endsWith("1"), publishesSymbols, header)?;
     if runtime != receipt.slice(runtimeStart, runtimeEnd) { return Ok(null); }
-    return Ok(new DevBuildReport { animationLinks: links, identity: summaryDigest(receipt)?, report: report, selections: selections, desktopUi: flags.startsWith("1"), mmkv: flags.endsWith("1") });
+    const identity = summaryDigest(receipt)?;
+    return Ok(new DevBuildReport { encoded: receipt, runtime: runtime, animationLinks: links, selectionText: selectionText, identity: identity,
+        report: report, selections: selections, desktopUi: flags.startsWith("1"), mmkv: flags.endsWith("1") });
+}
+
+// Focused executable builds never carry a signed header or a symbol bundle.
+// Revalidate external resources, including symlinks, under the build lock.
+export fn confirmDevBuild(cache: &string, previous: &DevBuildReport, target: &Target,
+    cross: bool, simulator: bool): Result<null, string> {
+    const report = &previous.report;
+    const path = receiptPath(cache, report.entry, report.program)?;
+    match kind(path)? { FileKind.File => {}, _ => { return Err("development build baseline is missing"); } }
+    if previous.encoded.length == 0 || readFileTextBounded(path, 8388608)? != previous.encoded ||
+        runtimeDigest(report.program, target, cross, simulator, previous.desktopUi, previous.mmkv, false, "")? != previous.runtime {
+        return Err("development build baseline changed");
+    }
+    return verifyDevSelections(previous.selections);
 }
 
 export fn verifyDevBuild(receipt: &mut DevBuildReport, watch: bool): Result<null, string> {
@@ -185,17 +272,55 @@ export fn verifyDevBuild(receipt: &mut DevBuildReport, watch: bool): Result<null
     return Ok(null);
 }
 
+// The lookup paths can be hundreds of kilobytes of escaped JSON. Compare
+// all three fields after filesystem verification before reusing the encoding.
+fn selectionsForReceipt(selections: &ModuleFileSelection[]): Result<string, string> {
+    match lastPublished.get() {
+        saved: Shared<DevBuildReport | null> => {
+            const known = read(saved, value => {
+                match &value {
+                    previous: DevBuildReport => {
+                        if previous.selections.length != selections.length { return ""; }
+                        for (let i = 0; i < selections.length; i += 1) {
+                            const a = &previous.selections[i];
+                            const b = &selections[i];
+                            if a.path != b.path || a.resolved != b.resolved || a.directory != b.directory { return ""; }
+                        }
+                        return clone(previous.selectionText);
+                    },
+                    null => { return ""; },
+                }
+            });
+            if known.length > 0 { return Ok(known); }
+        },
+        null => {},
+    }
+    return encodeSelections(selections);
+}
+
 export fn storeDevBuild(cache: &string, config: &string, entry: &string, program: &string,
     target: &Target, cross: bool, simulator: bool, usesUi: bool, usesMmkv: bool, publishesSymbols: bool,
     sources: &ProjectSourceSnapshot[], selections: &ModuleFileSelection[], header: string = ""): Result<string, string> {
-    verifyModuleSelections(selections)?;
-    const report = makeBuildSourceReport(entry, program, buildSourceTargetKey(target), sources, devSourceLimits)?;
+    verifyDevSelections(selections)?;
+    const inputs = collectBuildInputs(entry, program, buildSourceTargetKey(target), sources, devSourceLimits)?;
+    const report = encodeBuildSourceReport(inputs, devSourceLimits)?;
     const runtime = runtimeDigest(program, target, cross, simulator, usesUi, usesMmkv, publishesSymbols, header)?;
     let ui = "0"; if usesUi { ui = "1"; }
     let mmkv = "0"; if usesMmkv { mmkv = "1"; }
-    const receipt = config + "\n" + ui + mmkv + "\n" + runtime + "\n" + encodeSelections(selections)? + "\n" + encodeAnimationLinks(sources)? + "\n" + report;
+    const links = encodeAnimationLinks(sources)?;
+    const selectionText = selectionsForReceipt(selections)?;
+    const receipt = config + "\n" + ui + mmkv + "\n" + runtime + "\n" + selectionText + "\n" + links + "\n" + report;
     if !writeTextAtomic(receiptPath(cache, entry, program)?, receipt, AtomicWriteMode.Replace)? {
         return Err("cannot publish development build receipt");
     }
-    return summaryDigest(receipt);
+    const identity = summaryDigest(receipt)?;
+    match lastPublished.get() {
+        session: Shared<DevBuildReport | null> => {
+            const value = new DevBuildReport { encoded: receipt, runtime: runtime, animationLinks: links, selectionText: selectionText,
+                identity: clone(identity), report: inputs, selections: clone(selections), desktopUi: usesUi, mmkv: usesMmkv };
+            writeWith(session, value, (saved, published) => { saved = clone(published); });
+        },
+        null => {},
+    }
+    return Ok(identity);
 }

@@ -21,7 +21,7 @@ SECTIONS
     __bss_end = .;
   }
   . = ALIGN(16);
-  .stack (NOLOAD) : { . += 64K; __stack_top = .; }
+  .stack (NOLOAD) : { __stack_bottom = .; . += 64K; __stack_top = .; }
   __kernel_end = .;
   /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.rel.*) }
 }

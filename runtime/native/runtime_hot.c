@@ -54,9 +54,12 @@ static void vr_hot_start(void) {
         hot_dir = directory;
 }
 
-static const char *hot_install(const char *path) {
-    if (hot_count >= HOT_MAX_IMAGES)
-        return "loaded image limit reached; restart the development session";
+static const char *hot_install(const char *path, int *rebuild) {
+    *rebuild = 0;
+    if (hot_count >= HOT_MAX_IMAGES) {
+        *rebuild = 1;
+        return "loaded image limit reached";
+    }
     const int32_t slots = __teyra_hot_slots;
     if (slots <= 0 || slots > HOT_MAX_SLOTS) return "invalid native host table";
     int flags = RTLD_LOCAL | RTLD_NOW;
@@ -65,6 +68,7 @@ static const char *hot_install(const char *path) {
 #endif
     void *image = dlopen(path, flags);
     if (!image) {
+        *rebuild = 1;
         const char *problem = dlerror();
         return problem ? problem : "could not load native patch";
     }
@@ -129,8 +133,9 @@ static void vr_hot_poll(void) {
     if (complete != 1 || !revision || revision <= hot_seen) return;
     unlink(path);
     if (!hot_path(path, sizeof path, "image", revision)) return;
-    const char *problem = hot_install(path);
-    if (problem) snprintf(hot_status, sizeof hot_status, "error\n%.2048s\n", problem);
+    int rebuild;
+    const char *problem = hot_install(path, &rebuild);
+    if (problem) snprintf(hot_status, sizeof hot_status, "%s\n%.2048s\n", rebuild ? "rebuild" : "error", problem);
     else memcpy(hot_status, "ok\n", 4);
     hot_seen = hot_pending = revision;
     hot_acknowledge();

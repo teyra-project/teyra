@@ -230,6 +230,25 @@ _Noreturn void vr_fail(i32 code) { (void)code; __builtin_trap(); }
 _Noreturn void vr_panic(const VStr *message) { (void)message; __builtin_trap(); }
 #endif
 
+/* Only the freestanding startup installs the linker-defined stack.
+ * A hosted allocator test runs on the host stack, even in profile mode. */
+void vr_stack_check(void) {
+    unsigned char here;
+#if defined(TEYRA_FREESTANDING_PROFILE) && !defined(TEYRA_RUNTIME_HOST_TEST)
+    extern unsigned char __stack_bottom[], __stack_top[];
+    /* Leave room for one more maximum-sized frame plus the failure path.
+       Embedded profiles provide a 16 KiB stack, kernels provide 64 KiB. */
+    const usize low = (usize)__stack_bottom;
+    const usize reserve = (usize)__stack_top - low <= 16384u ? 6144u : 18432u;
+    if ((usize)&here < low + reserve) vr_fail(21);
+#else
+    static usize top;
+    if (!top) top = (usize)&here;
+    if ((usize)&here + 49152u < top) vr_fail(21);
+#endif
+}
+
+
 /* Freestanding 64-bit division helpers. libgcc/compiler-rt are not linked;
  * these use only 32-bit-safe shifts and comparisons so they cannot recurse
  * through the very helpers they define. */

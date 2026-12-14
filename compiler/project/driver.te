@@ -1,7 +1,7 @@
 // End-to-end project orchestration. Optional syntax extensions provide the
 // lexical hook and macro expander; the compiler core contains no JSX grammar.
 import { fromUtf8, toString, startsWith } from "std/text";
-import { clone, read, replace, share } from "std/memory";
+import { clone, read, replace, share, write } from "std/memory";
 import { canonicalize } from "std/fs";
 import { parent } from "std/path";
 import { eprint } from "std/io";
@@ -11,6 +11,16 @@ import { ExprKind, ModuleItemKind, ModuleTree } from "../ast";
 import { parseDevBody, parseModuleWithExtension } from "../parser";
 import { GlobalLiteralKind, globalLiteralKind } from "../global_lowering";
 import { Map } from "std/maps";
+import { DevIndex, DevArchive, DevHeader, DevNode } from "./dev_data";
+import { DefaultEdit, ResidentLiteral, replaceDefault, shiftDefault } from "./dev_literals";
+import { checkRevision, liveSignatureChanged } from "./dev_revision";
+import { collectDevIndex, revisionChanges, singleDevChange, parameterChange } from "./dev_index";
+import { llvmFunctionSymbol } from "../llvm/types";
+import { HotCatalog, HotFile, hotBodyStamp } from "../native/hot_catalog";
+import { revisionHotFiles } from "./hot_functions";
+import { prepareRestart } from "./dev_restart";
+import { StackPatch } from "../native/stack_usage";
+import { NativeIrSections } from "../native/ir_split";
 import { DevFunction, devFunctionBodyIsLocal, devFunctionItem, devFunctionSignature } from "./dev_functions";
 import { ProjectChecker } from "../semantic/project_checker";
 import { NominalFrontend } from "../semantic/nominal_world";
@@ -23,14 +33,15 @@ import { TestFunction, collectTests, testEntryName } from "../test/entry";
 import { LexExtension } from "../lexer_extension";
 import { MacroProject } from "../macro/project";
 import { macroDiagnosticLocation, macroDiagnosticNotes } from "../macro/diagnostics";
-import { ExtensionFailure } from "../extension/expansion";
+import { ExtensionFailure, ModuleMacroState } from "../extension/expansion";
 import { PlainSyntaxHost, noSyntaxExtensions } from "../plain_syntax_host";
 import { ConstBinding, ModuleTokenStreams } from "../const_eval";
-import { TypeStore, SemanticType } from "../semantic/types";
+import { collectFunctionTypeUses } from "../semantic/body_type_uses";
+import { TypeStore, SemanticType, CopyEnumSeed } from "../semantic/types";
 import { DeclarationError } from "../semantic/declarations";
 import { SdkDeclarationState } from "../semantic/project_declarations";
 import { SdkCache, SdkPackageData, selectSdkCache, publishSdkPackage, sdkPrecomputeRequested } from "./sdk_cache";
-import { FunctionCalleeFacts, ProjectFrontend, ProjectKindPreparation, prepareProjectKindsWithTokens, finalizeProjectFrontend } from "./frontend";
+import { FunctionCalleeFacts, ProjectFrontend, ProjectKindPreparation, prepareProjectKindsWithTokens, finalizeProjectFrontend, finalizeRevisionFrontend } from "./frontend";
 import { CheckedProject, checkFinalizedProjectWithProfile, checkPreparedProjectBorrowed, checkPreparedProjectWithProfile, projectTypeStore } from "./check";
 import { EntryContract, legacyEntryContract } from "./seed";
 export { EntryContract } from "./seed";
@@ -40,7 +51,7 @@ import { ProjectManifestFile } from "./manifest";
 import { COMPILER_VERSION } from "../version";
 import { ProfileError, checkProfileImports, checkProfileBuiltinLayers, checkPlatformFeatureRequired, checkPlatformMmioAccess } from "../profile/checker";
 import { prepareCheckedNativePlans } from "./plans";
-import { prepareReferenceProject } from "../reference/project_prepare";
+import { prepareReferenceProject, referenceDeclaration } from "../reference/project_prepare";
 import { ReferenceDiagnostic } from "../reference/project";
 import { ReferenceExecution } from "../reference/workers";
 import { planProjectBoundaries, validateProjectBoundaries, validateWasmProjectBoundaries, validateWasiProjectBoundaries, wasiPreflightBoundaries } from "./ffi";
@@ -58,11 +69,19 @@ import { compilerBuildIdentity } from "../compiler_identity";
 import { refreshStandardBundle } from "../standard/bundle";
 import { ParsedProjectSnapshot, findParsedProject, parsedCacheAvailable, storeParsedProject } from "../parsed_cache";
 import { BuildProgress } from "../build/progress";
+import { BuildWorld, retainBuildWorld, stageBuildInputs, stageBuildWorld, recoverBuildWorld } from "./dev_session";
+import { LoadedModule, prepareSyntax } from "../modules";
+import { writeDevHeader } from "./sdk_wire";
+import { WireWriter } from "../checked/wire";
+import { hex, sha256 } from "../../std/crypto/sha256_stream";
 
 export interface ProjectMacroExtension extends VirtualModuleProvider {
+    reindexFragments(self: &Self, graph: &mut ModuleGraph, macros: &mut MacroProject, module: int): bool;
     expandProject(self: &mut Self, graph: &mut ModuleGraph, target: &Target): Result<MacroProject, ExtensionFailure>;
 }
 export struct CoreMacroExtension {}
+export fn CoreMacroExtension.reindexFragments(self: &Self, graph: &mut ModuleGraph,
+    macros: &mut MacroProject, module: int): bool => false;
 export fn CoreMacroExtension.virtualSource(self: &Self, name: &string): string | null => null;
 export fn CoreMacroExtension.expandProject(self: &mut Self, graph: &mut ModuleGraph, target: &Target): Result<MacroProject, ExtensionFailure> {
     let project = MacroProject.prepare(graph, target)?; const registry = noSyntaxExtensions(); let host = new PlainSyntaxHost {};
@@ -101,15 +120,35 @@ struct ResidentDevState {
     graph: ModuleGraph;
     macros: MacroProject;
     declarations: Shared<DevDeclarations>;
+    revision: Shared<DevDeclarations> | null = null;
+    headers: DevHeader[] = [];
+    literals: ResidentLiteral[] = [];
 }
 export struct ResidentDevProject { private state: Shared<ResidentDevState>; }
 
 fn residentDevProject(entry: &string, graph: ModuleGraph, macros: MacroProject,
-    declarations: Shared<DevDeclarations>): ResidentDevProject =>
-    new ResidentDevProject { state: share(new ResidentDevState { entry: entry, graph: graph, macros: macros, declarations: declarations }) };
+    declarations: Shared<DevDeclarations>, headers: DevHeader[] = []): ResidentDevProject =>
+    new ResidentDevProject { state: share(new ResidentDevState { entry: entry, graph: graph, macros: macros,
+        declarations: declarations, headers: headers }) };
+
+export fn ResidentDevProject.headers(self: &Self): DevHeader[] => read(self.state, state => clone(state.headers));
+
+export struct LiveRevision {
+    retained: Shared<BuildWorld | null> | null = null;
+    stack: StackPatch = new StackPatch {};
+    enabled: bool = false;
+    keepAnchors: bool = false;
+    restart: HotCatalog | null = null;
+    refresh: Map<string, bool> = Map<string, bool>.make();
+    names: string[] = [];
+    stamps: string[] = [];
+    files: HotFile[] = [];
+    resident: ResidentDevProject | null = null;
+    selections: ModuleFileSelection[] = [];
+}
 
 // `tests` lists the entry module's @test functions of a test build, in order.
-export struct ProjectCompilation { selections: ModuleFileSelection[] = []; store: TypeStore; native: NativeProjectOutput | null; sources: ProjectSourceSnapshot[]; tests: TestFunction[]; profile: ProjectProfile | null; ownership: OwnershipGraph | null = null; cache: ProjectCacheReport | null = null; resident: ResidentDevProject | null = null; }
+export struct ProjectCompilation { devIndex: Shared<DevArchive> | null = null; selections: ModuleFileSelection[] = []; store: TypeStore; native: NativeProjectOutput | null; sources: ProjectSourceSnapshot[]; tests: TestFunction[]; profile: ProjectProfile | null; ownership: OwnershipGraph | null = null; cache: ProjectCacheReport | null = null; resident: ResidentDevProject | null = null; }
 fn prefix(bytes: &u8[], length: int): u8[] {
     let result: u8[] = []; result.reserve(length); let index = 0;
     while index < length { result.push(bytes[index]); index += 1; } return result;
@@ -359,19 +398,20 @@ fn compileProjectInto<Hook: LexExtension, Extension: ProjectMacroExtension>(opti
     let lexer = hook; let graph: ModuleGraph | null = null; let fileLength = -1;
     let freestanding = false;
     match &profile { value: ProjectProfile => { freestanding = freestandingProfile(&value); }, null => {} }
+    const assetRoot = projectAssetRoot(options);
     if freestanding && options.tests != TestEntry.None {
         return Err("profile.test-unsupported: freestanding profiles do not support hosted test builds");
     }
     if freestanding {
-        match loadFreestandingModuleGraphCachedWithSources(root, entry, options.target, lexer, extension, cache) {
+        match loadFreestandingModuleGraphCachedWithSources(root, entry, options.target, lexer, extension, cache, assetRoot) {
             Ok(value) => { graph = value; }, Err(error) => { return Err( moduleError(error)); },
         }
     } else if options.tests != TestEntry.None {
-        match loadFullTestModuleGraphCachedWithSources(root, entry, options.target, lexer, extension, cache, options.tests == TestEntry.Always, fileLength) {
+        match loadFullTestModuleGraphCachedWithSources(root, entry, options.target, lexer, extension, cache, options.tests == TestEntry.Always, fileLength, assetRoot) {
             Ok(value) => { graph = value; }, Err(error) => { return Err( moduleError(error)); },
         }
     } else {
-        match loadFullModuleGraphCachedWithSources(root, entry, options.target, lexer, extension, cache) {
+        match loadFullModuleGraphCachedWithSources(root, entry, options.target, lexer, extension, cache, assetRoot) {
             Ok(value) => { graph = value; }, Err(error) => { return Err( moduleError(error)); },
         }
     }
@@ -512,7 +552,7 @@ fn compileExpandedProject<Hook: LexExtension>(options: &ProjectCompileOptions, e
     let checkReceipt = receipt;
     options.progress.phase("check types");
     options.progress.detail("declarations and signatures");
-    const scopes = expanded.scopeCatalog();
+    const scopes = expanded.scopeCatalogView();
     let store = projectTypeStore(options.target);
     let sdk = new SdkDeclarationState {};
     const reportSdk = match environment("TEYRA_SDK_CACHE_REPORT") { Ok(value) => (value ?? "") == "1", Err(_) => false };
@@ -520,6 +560,9 @@ fn compileExpandedProject<Hook: LexExtension>(options: &ProjectCompileOptions, e
         Ok(cache) => { sdk.cache = cache; },
         Err(message) => { if reportSdk { eprint("SDK cache: " + message); } },
     }
+    let record = options.incremental && options.directSplit && !sdkPrecomputeRequested();
+    if record { match store.beginTypeSeed() { Ok(_) => {}, Err(_) => { record = false; } } }
+    sdk.captureHeaders = record;
     let referenceExecution = new ReferenceExecution { parallel: options.referenceWorkers, report: reportSdk };
     match &sdk.cache { selected: SdkCache => {
         referenceExecution.cache = selected.path + ".references";
@@ -536,19 +579,22 @@ fn compileExpandedProject<Hook: LexExtension>(options: &ProjectCompileOptions, e
 
     const constants: ConstBinding[] = [];
     let declarations: Shared<DevDeclarations> | null = null;
+    let buildFrontend: Shared<ProjectFrontend> | null = null;
+    const retain = record && !options.desktopHot && retainBuildWorld();
     const freestanding = match &profile {
         value: ProjectProfile => freestandingProfile(value),
         null => false,
     };
     const result = match &profile {
-        value: ProjectProfile => match options.desktopHot && value.kind == ProfileKind.App {
+        value: ProjectProfile => match retain || (options.desktopHot && value.kind == ProfileKind.App) {
             true => {
                 const frontend = match finalizeProjectFrontend(store, projectGraph, input) {
                     Ok(frontend) => frontend,
                     Err(error) => { return Err(declarationError(projectGraph, error, expanded)); },
                 };
                 // Capture the declarations before body specialization mutates the store or world.
-                declarations = share(new DevDeclarations { store: clone(store), frontend: clone(frontend) });
+                if retain { buildFrontend = share(clone(frontend)); }
+                else { declarations = share(new DevDeclarations { store: clone(store), frontend: clone(frontend) }); }
                 checkFinalizedProjectWithProfile(store, projectGraph, expanded, scopes, constants, lexer,
                     frontend, input.tokens, contract, options.progress, clone(input.sdkBodies))
             },
@@ -575,6 +621,28 @@ fn compileExpandedProject<Hook: LexExtension>(options: &ProjectCompileOptions, e
     }
     let compiled = completeCheckedProject(options, entry, root, profile, projectGraph, expanded,
         store, checked, referenceExecution)?;
+    let devIndex: Shared<DevArchive> | null = null;
+    if record {
+        match &mut compiled.native {
+            native: NativeProjectOutput => {
+                if native.native.irSections != null {
+                    match archiveRevision(projectGraph, store, checked, native) {
+                        Ok(data) => {
+                            match &mut native.native.hotCatalog {
+                                hot: HotCatalog => {
+                                    hot.proof = share(clone(data));
+                                    devIndex = share(new DevArchive { index: data, headers: clone(sdk.headers) });
+                                },
+                                null => { devIndex = share(new DevArchive { index: data, headers: replace(sdk.headers, []) }); },
+                            }
+                        },
+                        Err(message) => { if reportSdk { eprint("development index: " + message); } },
+                    }
+                }
+            },
+            null => {},
+        }
+    }
     if reportSdk {
         const functions = checked.checker.checkedView();
         let hits = 0;
@@ -617,14 +685,55 @@ fn compileExpandedProject<Hook: LexExtension>(options: &ProjectCompileOptions, e
         null => {},
     }
     const selections = clone(projectGraph.selections);
-    const resident: ResidentDevProject | null = match declarations {
-        prepared: Shared<DevDeclarations> => residentDevProject(entry, projectGraph, expanded, prepared),
-        null => null,
-    };
-    output.value = new ProjectCompilation { store: store, native: replace(compiled.native, null), selections: selections,
+    let resident: ResidentDevProject | null = null;
+    match declarations {
+        prepared: Shared<DevDeclarations> => {
+            resident = residentDevProject(entry, projectGraph, expanded, prepared, replace(sdk.headers, []));
+        },
+        null => {
+            if retain && devIndex != null {
+                stageBuildInputs(projectGraph, expanded, store, buildFrontend);
+            }
+        },
+    }
+    output.value = new ProjectCompilation { devIndex: devIndex, store: store, native: replace(compiled.native, null), selections: selections,
         sources: sources, tests: tests, profile: clone(profile), ownership: replace(compiled.ownership, null),
         cache: replace(checkReceipt.report, null), resident: resident };
     return Ok(null);
+}
+
+fn archiveRevision<Hook: LexExtension>(graph: &ModuleGraph, store: &mut TypeStore, checked: &CheckedProject<Hook>,
+    output: &mut NativeProjectOutput): Result<DevIndex, string> {
+    let data = collectDevIndex(graph, checked.checker.checkedView(), checked.checker.checkedDefaultsView(),
+        checked.checker.checkedLambdasView(), output.native.references, output.native.functionSymbols, checked.checker.syntheticCount())?;
+    data.nominals = checked.frontend.catalog.world.nominalProvider().nominalSeed(store)?;
+    data.schemas = checked.frontend.catalog.world.schemaSeed();
+    data.types = store.finishTypeSeed(retainBuildWorld())?;
+    match &output.native.hotCatalog {
+        catalog: HotCatalog => { data.hotItems = clone(catalog.masked); },
+        null => {},
+    }
+    let isolated = Map<string, bool>.make();
+    // Desktop dispatch slots are grouped into ordinary partitions. A
+    // restart can replace any checked editable node, including a focused
+    // one, without splitting the initial link into a thousand tiny units.
+    if output.native.hotCatalog == null {
+        for (let i = 0; i < output.native.devFunctions.length; i += 1) { isolated.set(output.native.devFunctions[i].name, true); }
+    }
+    let weak = Map<string, bool>.make();
+    for (let i = 0; i < data.nodes.length; i += 1) {
+        const node = &data.nodes[i];
+        if node.editable && node.linked && !isolated.has(node.name) { weak.set(llvmFunctionSymbol(node.name)?, true); }
+    }
+    match &mut output.native.irSections {
+        sections: NativeIrSections => {
+            for (let i = 0; i < sections.definitions.length; i += 1) {
+                if weak.has(sections.definitions[i].symbol) { sections.definitions[i].replaceable = true; }
+            }
+        },
+        null => {},
+    }
+    return Ok(data);
 }
 
 fn completeCheckedProject<Hook: LexExtension>(options: &ProjectCompileOptions, entry: &string, root: &string,
@@ -713,12 +822,10 @@ fn completeCheckedProject<Hook: LexExtension>(options: &ProjectCompileOptions, e
         }
     }
     match issue { value: ReferenceDiagnostic => {
-        let issueModule = -1; let index = 0;
-        while index < functions.length { if functions[index].name == value.function { issueModule = functions[index].module; break; } index += 1; }
-        if issueModule < 0 { index = 0; while index < lambdas.length { if lambdas[index].name == value.function { issueModule = lambdas[index].module; break; } index += 1; } }
-        if issueModule < 0 { index = 0; while index < defaults.length { if defaults[index].name == value.function { issueModule = defaults[index].module; break; } index += 1; } }
-        if issueModule < 0 { return Err( located(value.function, value.span, value.message)); }
-        return Err( declarationError(projectGraph, new DeclarationError { module: issueModule, span: clone(value.span), message: value.message }, expanded));
+        match referenceDeclaration(value, functions, lambdas, defaults) {
+            error: DeclarationError => { return Err(declarationError(projectGraph, error, expanded)); },
+            null => { return Err(located(value.function, value.span, value.message)); },
+        }
     }, null => {} }
     return Ok(new CheckedProjectOutput { native: native, ownership: ownership });
 }
@@ -766,7 +873,7 @@ fn findDevFunction(graph: &ModuleGraph, module: int, candidate: &DevFunction): i
             ModuleItemKind.Function(function) => {
                 const nameStart = function.devDirectGlobal ? item.span.start : function.name.start;
                 if nameStart == candidate.nameStart && function.devDirectGlobal == candidate.directGlobal && function.bodyStart == candidate.bodyStart &&
-                    devFunctionItem(graph, module, i) { return i; }
+                    (candidate.revisionNode >= 0 || devFunctionItem(graph, module, i)) { return i; }
             },
             _ => {},
         }
@@ -792,6 +899,15 @@ fn retainsSyntaxOffsets(syntax: &ModuleTree, candidate: &DevFunction, offsetsCha
     return true;
 }
 
+fn projectAssetRoot(options: &ProjectCompileOptions): string {
+    // A generated host can provide an explicit, narrower source tree.
+    if options.sourceRoot != null { return ""; }
+    return match &options.profile {
+        profile: ProjectProfile => profile.assetRoot(),
+        null => ""
+    };
+}
+
 fn developmentRoot(options: &ProjectCompileOptions, entry: &string): Result<string, string> {
     match &options.sourceRoot {
         value: string => { return canonicalize(value); },
@@ -810,12 +926,13 @@ fn devProjectTokens(options: &ProjectCompileOptions, cache: &ModuleParseCache): 
 }
 
 fn prepareDevProjectKinds<Hook: LexExtension>(options: &ProjectCompileOptions, store: &mut TypeStore,
-    graph: &ModuleGraph, macros: &MacroProject, hook: &mut Hook, cache: &ModuleParseCache): Result<ProjectKindPreparation, string> {
+    graph: &ModuleGraph, macros: &MacroProject, hook: &mut Hook, cache: &ModuleParseCache, retain: bool,
+    headers: &mut DevHeader[]): Result<ProjectKindPreparation, string> {
     // Match the full build's declaration order even when the SDK cache misses.
-    let sdk = new SdkDeclarationState {};
+    let sdk = new SdkDeclarationState { captureHeaders: retain };
     match selectSdkCache(graph, macros, options.target) { Ok(selected) => { sdk.cache = selected; }, Err(_) => {} }
     match prepareProjectKindsWithTokens(store, graph, macros, hook, [], devProjectTokens(options, cache), sdk) {
-        Ok(value) => { return Ok(value); },
+        Ok(value) => { headers = replace(sdk.headers, []); return Ok(value); },
         Err(error) => { return Err(declarationError(graph, error, macros)); },
     }
 }
@@ -824,10 +941,10 @@ fn prepareDevProjectKinds<Hook: LexExtension>(options: &ProjectCompileOptions, s
 // its declaration snapshot once, using exactly the inputs of that executable.
 export fn prepareResidentDevProject<Hook: LexExtension, Extension: ProjectMacroExtension>(options: &ProjectCompileOptions,
     hook: Hook, extension: &mut Extension, cache: &mut ModuleParseCache,
-    expected: &ProjectSourceSnapshot[]): Result<ResidentDevProject | null, string> {
+    expected: &ProjectSourceSnapshot[], proof: &Shared<DevIndex> | null): Result<ResidentDevProject | null, string> {
     const entry = canonicalize(options.entry)?;
     const root = developmentRoot(options, entry)?;
-    let graph = match loadFullModuleGraphCachedWithSources(root, entry, options.target, hook, extension, cache) {
+    let graph = match loadFullModuleGraphCachedWithSources(root, entry, options.target, hook, extension, cache, projectAssetRoot(options)) {
         Ok(value) => value,
         Err(error) => { return Err(moduleError(error)); },
     };
@@ -837,12 +954,21 @@ export fn prepareResidentDevProject<Hook: LexExtension, Extension: ProjectMacroE
         Err(error) => { return Err(macroError(error)); },
     };
     let store = projectTypeStore(options.target);
-    const input = prepareDevProjectKinds(options, store, graph, macros, hook, cache)?;
+    let headers: DevHeader[] = [];
+    match &proof {
+        saved: Shared<DevIndex> => {
+            const types = read(saved, index => clone(index.types));
+            store.beginTypeSeed()?;
+            store.loadTypeSeed(types)?;
+        },
+        null => {},
+    }
+    const input = prepareDevProjectKinds(options, store, graph, macros, hook, cache, true, headers)?;
     const frontend = match finalizeProjectFrontend(store, graph, input) {
         Ok(value) => value,
         Err(error) => { return Err(declarationError(graph, error, macros)); },
     };
-    return Ok(residentDevProject(entry, graph, macros, share(new DevDeclarations { store: store, frontend: frontend })));
+    return Ok(residentDevProject(entry, graph, macros, share(new DevDeclarations { store: store, frontend: frontend }), headers));
 }
 
 // The watcher's byte diff has already proved that the header and the rest of
@@ -881,17 +1007,51 @@ fn hasEditedDevBody(syntax: &ModuleTree, candidate: &DevFunction, retained: &Mod
     return false;
 }
 
+export struct FocusedRevision { ir: string; dependencies: int[] = []; }
+
 export fn compileResidentDevFunction<Hook: LexExtension>(resident: &ResidentDevProject, options: &ProjectCompileOptions,
     hook: Hook, anchor: &DevFunction, candidate: &DevFunction, bytes: &u8[], offsetsChanged: bool): Result<string | null, string> {
-    return read(resident.state, state => compileResidentDevBody(state, options, clone(hook), anchor, candidate, bytes, offsetsChanged));
+    const checked = write(resident.state, state => compileResidentDevBody(state, options, clone(hook), anchor, candidate, bytes, offsetsChanged, null))?;
+    match checked { result: FocusedRevision => { return Ok(result.ir); }, null => { return Ok(null); } }
 }
 
-fn compileResidentDevBody<Hook: LexExtension>(resident: &ResidentDevState, options: &ProjectCompileOptions,
-    hook: Hook, anchor: &DevFunction, candidate: &DevFunction, bytes: &u8[], offsetsChanged: bool): Result<string | null, string> {
+export fn compileResidentRevision<Hook: LexExtension>(resident: &ResidentDevProject, options: &ProjectCompileOptions,
+    hook: Hook, anchor: &DevFunction, candidate: &DevFunction, bytes: &u8[], offsetsChanged: bool,
+    proof: &Shared<DevIndex> | null): Result<FocusedRevision | null, string> {
+    if proof == null || anchor.revisionNode < 0 { return Ok(null); }
+    return write(resident.state, state => compileResidentDevBody(state, options, clone(hook), anchor, candidate, bytes, offsetsChanged, proof));
+}
+
+// Reuse the resident generic-kind inputs only when the edited function
+// still contributes exactly the same type syntax, including explicit type
+// arguments and their callees. Other edits go through declaration lowering.
+fn sameTypeInputs(before: &ModuleTree, after: &ModuleTree, source: &Source, item: int): bool {
+    const old = match collectFunctionTypeUses(before, item) { Ok(uses) => uses, Err(_) => { return false; } };
+    const current = match collectFunctionTypeUses(after, item) { Ok(uses) => uses, Err(_) => { return false; } };
+    if old.length != current.length { return false; }
+    for (let i = 0; i < old.length; i += 1) {
+        const a = &old[i];
+        const b = &current[i];
+        if a.kind != b.kind || a.roots.length != b.roots.length || a.callee != null || b.callee != null { return false; }
+        for (let j = 0; j < a.roots.length; j += 1) {
+            const left = &before.types[a.roots[j]].span;
+            const right = &after.types[b.roots[j]].span;
+            if left.end - left.start != right.end - right.start { return false; }
+            for (let k = 0; k < left.end - left.start; k += 1) {
+                if source.byteAt(left.start + k) != source.byteAt(right.start + k) { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+fn compileResidentDevBody<Hook: LexExtension>(resident: &mut ResidentDevState, options: &ProjectCompileOptions,
+    hook: Hook, anchor: &DevFunction, candidate: &DevFunction, bytes: &u8[], offsetsChanged: bool,
+    proof: &Shared<DevIndex> | null): Result<FocusedRevision | null, string> {
     const owner = devModule(resident.graph, anchor.path);
     if owner < 0 { return Ok(null); }
     const item = findDevFunction(resident.graph, owner, anchor);
-    if item < 0 || !devFunctionBodyIsLocal(resident.graph, owner, item) { return Ok(null); }
+    if item < 0 || proof == null && !devFunctionBodyIsLocal(resident.graph, owner, item) { return Ok(null); }
 
     options.progress.phase("parse edited source");
     let lexer = clone(hook);
@@ -910,25 +1070,577 @@ fn compileResidentDevBody<Hook: LexExtension>(resident: &ResidentDevState, optio
     if fromUtf8(previous)?.includes("__teyra_global_") || fromUtf8(body)?.includes("__teyra_global_") { return Ok(null); }
 
     const offset = original.length() + 1;
-    let source = clone(original);
-    match source.appendGenerated(body) { Ok(_) => {}, Err(_) => { return Ok(null); } }
-    let graph = clone(resident.graph);
-    match parseDevBody(source, graph.modules[owner].syntax, item, offset, lexer) {
+    let edited = clone(resident.graph.modules[owner]);
+    match edited.source.appendGenerated(body) { Ok(_) => {}, Err(_) => { return Ok(null); } }
+    match parseDevBody(edited.source, edited.syntax, item, offset, lexer) {
         Ok(_) => {}, Err(_) => { return Ok(null); },
     }
-    graph.modules[owner].source = source;
-    if !devFunctionBodyIsLocal(graph, owner, item) { return Ok(null); }
+
+    // Hold the exclusive borrow only for this attempt. The body-only walk
+    // uses an empty extension registry and updates just the edited syntax.
+    // Restore the anchor before propagating success, fallback or a diagnostic.
+    if proof != null && !sameTypeInputs(resident.graph.modules[owner].syntax, edited.syntax, edited.source, item) { return Ok(null); }
+    const saved = replace(resident.graph.modules[owner], edited);
+    const result = match &proof {
+        snapshot: Shared<DevIndex> => checkResidentRevision(resident, options, hook, owner, item, candidate, snapshot),
+        null => wrapResidentEdit(checkResidentEdit(resident, options, hook, owner, item, candidate)),
+    };
+    resident.graph.modules[owner] = saved;
+    return result;
+}
+
+fn wrapResidentEdit(value: Result<string | null, string>): Result<FocusedRevision | null, string> {
+    const fragment = value?;
+    match fragment {
+        ir: string => { return Ok(new FocusedRevision { ir: ir }); },
+        null => { return Ok(null); },
+    }
+}
+
+fn forkDeclarations(resident: &mut ResidentDevState, options: &ProjectCompileOptions, index: &DevIndex): Result<DevDeclarations, string> {
+    if resident.revision == null {
+        let frontend = read(resident.declarations, declarations => clone(declarations.frontend));
+        let store = projectTypeStore(options.target);
+        const enums = read(resident.declarations, declarations => declarations.store.copyEnumSeed());
+        store.loadTypeSeed(index.types, enums)?;
+        frontend.catalog.world.restoreTypeCatalogs(store, index.nominals, index.schemas)?;
+        resident.revision = share(new DevDeclarations { store: store, frontend: frontend });
+    }
+    // Each speculative edit forks the same immutable checked prefix. Failed
+    // attempts cannot mutate later candidates or the running host's types.
+    match &resident.revision {
+        cached: Shared<DevDeclarations> => { return Ok(read(cached, declarations => clone(declarations))); },
+        null => { return Err("missing resident declarations"); },
+    }
+}
+
+fn checkResidentRevision<Hook: LexExtension>(resident: &mut ResidentDevState, options: &ProjectCompileOptions,
+    hook: Hook, owner: int, item: int, candidate: &DevFunction, proof: &Shared<DevIndex>): Result<FocusedRevision | null, string> {
+    let index = read(proof, value => clone(value));
+    const id = candidate.revisionNode;
+    if id < 0 || id >= index.nodes.length || index.nodes[id].module != owner || index.nodes[id].item != item ||
+        index.nodes[id].name != candidate.name || !index.nodes[id].editable || !index.nodes[id].linked { return Ok(null); }
     let macros = clone(resident.macros);
-    if !macros.indexDevBody(graph, owner, item) { return Ok(null); }
+    if !macros.indexDevBody(resident.graph, owner, item) { return Ok(null); }
+    let revision = forkDeclarations(resident, options, index)?;
+    const native = new CheckedNativeOptions { source: resident.entry, entry: null, library: false, dev: false,
+        wasm: false, wasi: false, target: clone(options.target), progress: clone(options.progress) };
+    options.progress.phase("check edited function");
+    let issue: DeclarationError | null = null;
+    let changes = singleDevChange(id);
+    let stack: StackPatch = new StackPatch {};
+    const units = checkRevision(resident.graph, macros, hook, revision.store, revision.frontend, ModuleTokenStreams.make(), index,
+        changes, native, issue, stack)?;
+    if units.length != 1 { return Ok(null); }
+    return Ok(new FocusedRevision { ir: units[0], dependencies: clone(index.nodes[id].dependencies) });
+}
+
+// A previous scalar/closure patch can have changed the caller since the last
+// declaration pass. Reapply its current body in the speculative graph so a
+// default change can never roll back a previously installed implementation.
+fn currentBody<Hook: LexExtension>(graph: &mut ModuleGraph, macros: &mut MacroProject, hook: &mut Hook,
+    node: &DevNode, source: &u8[]): Result<string, string> {
+    if node.declaration < 0 || !node.linked || node.directGlobal || node.body < 0 || node.end > source.length {
+        return Err("initializer has a non-live consumer");
+    }
+    const module = &graph.modules[node.module];
+    const item = &module.syntax.items[node.item];
+    const start = match &item.kind {
+        ModuleItemKind.Function(value) => value.bodyStart,
+        _ => { return Err("parameter consumer is not a function"); },
+    };
+    let changed = item.span.end - start != node.end - node.body;
+    let body: u8[] = [];
+    for (let i = node.body; i < node.end; i += 1) {
+        body.push(source[i]);
+        if module.source.byteAt(start + i - node.body) != int(source[i]) { changed = true; }
+    }
+    const stamp = hotBodyStamp(fromUtf8(body)?, node.body)?;
+    if !changed { return Ok(stamp); }
+    let edited = clone(module);
+    const offset = edited.source.length() + 1;
+    let fragment = [u8(10)];
+    fragment.pushAll(body);
+    match edited.source.appendGenerated(fragment) { Ok(_) => {}, Err(_) => { return Err("invalid edited body"); } }
+    match parseDevBody(edited.source, edited.syntax, node.item, offset, hook) {
+        Ok(_) => {}, Err(_) => { return Err("cannot replay an edited body"); },
+    }
+    if !sameTypeInputs(module.syntax, edited.syntax, edited.source, node.item) { return Err("body types changed"); }
+    graph.modules[node.module] = edited;
+    if !macros.indexDevBody(graph, node.module, node.item) { return Err("replay requires expansion"); }
+    return Ok(stamp);
+}
+
+export fn compileResidentDefault<Hook: LexExtension>(project: &ResidentDevProject, options: &ProjectCompileOptions,
+    hook: Hook, edit: &DefaultEdit, previous: &u8[], current: &u8[], sources: &ProjectSourceSnapshot[],
+    index: &mut DevIndex, live: &mut LiveRevision): Result<string[], string> {
+    options.progress.phase("check edited default");
+    let state = read(project.state, resident => clone(resident));
+    const source = match Source.fromBytes(clone(current)) {
+        Ok(value) => value, Err(_) => { return Err("invalid edited source"); },
+    };
+    const fresh = match parseModuleWithExtension(source, hook) {
+        Ok(value) => value, Err(_) => { return Err("cannot parse edited default"); },
+    };
+    replaceDefault(state.graph, index.nodes[edit.owner], state.literals, edit, fresh, previous, current)?;
+    shiftDefault(index, edit);
+    let changes = parameterChange(index, edit.owner, edit.field)?;
+    let revision = forkDeclarations(state, options, index)?;
+    let graph = clone(state.graph);
+    let macros = clone(state.macros);
+    for (let i = 0; i < changes.affected.length; i += 1) {
+        const node = &index.nodes[changes.affected[i]];
+        const path = index.modules[node.module];
+        let slot = -1;
+        for (let j = 0; j < sources.length; j += 1) {
+            if sources[j].path == path { slot = j; break; }
+        }
+        if slot < 0 { return Err("missing caller source"); }
+        live.names.push(llvmFunctionSymbol(node.name)?);
+        live.stamps.push(currentBody(graph, macros, hook, node, sources[slot].bytes)?);
+    }
+    const native = new CheckedNativeOptions { source: state.entry, entry: null, library: false, dev: false, wasm: false,
+        wasi: false, target: clone(options.target), progress: clone(options.progress), desktopHot: true };
+    let issue: DeclarationError | null = null;
+    const result = checkRevision(graph, macros, hook, revision.store, revision.frontend, ModuleTokenStreams.make(),
+        index, changes, native, issue, live.stack)?;
+    if changes.affected.length != live.names.length { return Err("new caller dependency"); }
+    const hot = revisionHotFiles(state.graph, index.hotItems, state.literals, index.nodes[edit.owner].module)?;
+    live.files = clone(hot.files);
+    live.selections = clone(state.graph.selections);
+    live.resident = new ResidentDevProject { state: share(state) };
+    live.keepAnchors = true;
+    return Ok(result);
+}
+
+fn checkResidentEdit<Hook: LexExtension>(resident: &mut ResidentDevState, options: &ProjectCompileOptions,
+    hook: Hook, owner: int, item: int, candidate: &DevFunction): Result<string | null, string> {
+    if !devFunctionBodyIsLocal(resident.graph, owner, item) { return Ok(null); }
+    let macros = clone(resident.macros);
+    if !macros.indexDevBody(resident.graph, owner, item) { return Ok(null); }
     let store = read(resident.declarations, declarations => clone(declarations.store));
     let frontend = read(resident.declarations, declarations => clone(declarations.frontend));
-    return checkEditedDevFunction(options, resident.entry, hook, graph, macros, store, frontend,
+    return checkEditedDevFunction(options, resident.entry, hook, resident.graph, macros, store, frontend,
         ModuleTokenStreams.make(), owner, item, candidate);
 }
 
 fn devModule(graph: &ModuleGraph, path: &string): int {
     for (let i = 0; i < graph.modules.length; i += 1) { if graph.modules[i].path == path { return i; } }
     return -1;
+}
+
+// Use the same target selection, dev imports and global lowering as a full
+// load. The caller additionally checks *all* source gaps between editable
+// spans before accepting the old import and export tables.
+fn ordinaryModule(tree: &ModuleTree, fragments: &mut bool): bool {
+    if tree.syntaxImports.length != 0 || tree.syntaxDeclarations.length != 0 ||
+        tree.macroTemplates.length != 0 || tree.animationImports.length != 0 { return false; }
+    for (let i = 0; i < tree.items.length; i += 1) {
+        match &tree.items[i].kind {
+            ModuleItemKind.MacroCall(_) => { return false; },
+            ModuleItemKind.MacroDefinition(_) => { return false; },
+            ModuleItemKind.Expanded => { return false; },
+            _ => {},
+        }
+    }
+    for (let i = 0; i < tree.expressions.length; i += 1) {
+        match &tree.expressions[i].kind {
+            ExprKind.MacroCall(_) => { return false; },
+            ExprKind.ExtensionFragment(_) => { fragments = true; },
+            _ => {},
+        }
+    }
+    return true;
+}
+
+struct BuildUndo {
+    enums: CopyEnumSeed | null = null;
+    slots: int[] = [];
+    modules: LoadedModule[] = [];
+    states: ModuleMacroState[] = [];
+    frontend: Shared<ProjectFrontend> | null = null;
+}
+
+fn restoreModules(world: &mut BuildWorld, undo: &BuildUndo): bool {
+    for (let i = 0; i < undo.slots.length; i += 1) {
+        const module = undo.slots[i];
+        world.graph.modules[module] = clone(undo.modules[i]);
+        if !world.macros.restoreModule(module, undo.states[i]) { return false; }
+    }
+    world.frontend = clone(undo.frontend);
+    return true;
+}
+
+fn refreshBuildModules<Hook: LexExtension, Extension: ProjectMacroExtension>(
+    world: &mut BuildWorld, options: &ProjectCompileOptions, hook: Hook, extension: &Extension, expected: &ProjectSourceSnapshot[], before: &ProjectSourceSnapshot[], undo: &mut BuildUndo): bool {
+    undo.frontend = clone(world.frontend);
+    let lexer = hook;
+    let cache = ModuleParseCache.disabled();
+    if options.replayableLexer { cache.enableReplayableLexer(); }
+    for (let i = 0; i < before.length; i += 1) {
+        const path = &before[i].path;
+        const module = devModule(world.graph, path);
+        if module < 0 || path.startsWith("@") { return false; }
+        let pos = -1;
+        for (let j = 0; j < expected.length; j += 1) {
+            if expected[j].path == path { pos = j; break; }
+        }
+        if pos < 0 || expected[pos].standardBundle || expected[pos].absent { return false; }
+        const old = &world.graph.modules[module];
+        let fragments = false;
+        if old.developerOverlay || !sameBytes(old.source.fileBytes(), before[i].bytes)
+            || !ordinaryModule(old.syntax, fragments) {
+            return false;
+        }
+        let source = match Source.fromBytes(clone(expected[pos].bytes)) {
+            Ok(value) => value, Err(_) => { return false; },
+        };
+        const syntax = match prepareSyntax(path, source, options.target, lexer, cache) {
+            Ok(value) => value, Err(_) => { return false; },
+        };
+        if !ordinaryModule(syntax, fragments) || syntax.items.length != old.syntax.items.length { return false; }
+        undo.slots.push(module);
+        undo.states.push(world.macros.saveModule(module));
+        undo.modules.push(clone(old));
+        world.graph.modules[module].source = source;
+        world.graph.modules[module].syntax = syntax;
+        if fragments {
+            if !extension.reindexFragments(world.graph, world.macros, module) { return false; }
+        } else if !world.macros.reindexOrdinary(world.graph, module) {
+            return false;
+        }
+    }
+    return graphMatches(world.graph, expected);
+}
+
+fn revisionWorld<Hook: LexExtension, Extension: ProjectMacroExtension>(options: &ProjectCompileOptions,
+    root: &string, entry: &string, hook: &mut Hook, extension: &mut Extension, cache: &mut ModuleParseCache,
+    expected: &ProjectSourceSnapshot[], before: &ProjectSourceSnapshot[], index: &DevIndex,
+    diagnostic: &mut string | null, live: &LiveRevision, trace: bool, undo: &mut BuildUndo): Result<BuildWorld, string> {
+    match &live.retained {
+        slot: Shared<BuildWorld | null> => {
+            match write(slot, value => replace(value, null)) {
+                saved: BuildWorld => {
+                    let world = saved;
+                    if refreshBuildModules(world, options, clone(hook), extension, expected, before, undo) {
+                        undo.enums = world.store.copyEnumSeed();
+                        if trace { eprint("reused project graph and types · " + toString(before.length) + " modules reparsed"); }
+                        options.progress.phase("prepare incremental declarations");
+                        return Ok(world);
+                    }
+                    if restoreModules(world, undo) { recoverBuildWorld(world); }
+                },
+                null => {},
+            }
+        },
+        null => {},
+    }
+    // Loading and expansion use the ordinary hosted pipeline, before any
+    // declaration is reused. Repeating these failures could even diagnose
+    // a later save instead of the revision rejected by the watcher.
+    let graph = match loadFullModuleGraphCachedWithSources(root, entry, options.target, hook, extension, cache, projectAssetRoot(options)) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            const message = moduleError(error);
+            diagnostic = clone(message);
+            return Err(message);
+        },
+    };
+    if !graphMatches(graph, expected) { return Err("development graph changed"); }
+    options.progress.phase("prepare incremental declarations");
+    const expanded = match extension.expandProject(graph, options.target) {
+        Ok(value) => value,
+        Err(error) => {
+            const message = macroError(error);
+            diagnostic = clone(message);
+            return Err(message);
+        },
+    };
+    let store = projectTypeStore(options.target);
+    if trace { options.progress.phase("restore type identities"); }
+    store.beginTypeSeed()?;
+    store.loadTypeSeed(index.types)?;
+    return Ok(new BuildWorld { graph: graph, macros: expanded, store: store });
+}
+
+fn identicalHeader(header: &DevHeader, key: &string): bool {
+    let wire = new WireWriter {};
+    writeDevHeader(wire, header);
+    return hex(sha256(wire.bytes)) == key;
+}
+
+// A longer function body moves the declarations below it. For free functions
+// with explicit signatures, the checked catalog stores identities and types.
+// The source ranges live in the module drafts. Ignore only those ranges and
+// diagnostic locations of identical body observations in the comparison.
+fn relocatedFunctions(next: &DevHeader, prior: &DevHeader, key: &string): bool {
+    const drafts = &next.drafts;
+    if drafts.aliases.length != 0 || drafts.interfaces.length != 0 || drafts.entities.length != 0 ||
+        drafts.natives.length != 0 || next.defaults.length != 0 ||
+        drafts.functions.length != prior.drafts.functions.length || next.uses.length != prior.uses.length {
+        return false;
+    }
+    let comparable = clone(next);
+    for (let i = 0; i < drafts.functions.length; i += 1) {
+        const draft = &drafts.functions[i];
+        if draft.owner != null || draft.globalAccess != 0 || !draft.hasDeclaredResult ||
+            draft.generics.parameters.length != 0 || draft.ownerGenerics.parameters.length != 0 {
+            return false;
+        }
+        for (let j = 0; j < draft.parameterDefaults.length; j += 1) {
+            if draft.parameterDefaults[j] != null { return false; }
+        }
+        comparable.drafts.functions[i].span = clone(prior.drafts.functions[i].span);
+    }
+    for (let i = 0; i < next.uses.length; i += 1) {
+        const old = &prior.uses[i].observations;
+        if old.length != next.uses[i].observations.length { return false; }
+        for (let j = 0; j < old.length; j += 1) {
+            comparable.uses[i].observations[j].span = clone(old[j].span);
+        }
+    }
+    return identicalHeader(comparable, key);
+}
+
+// A live dispatch slot has a fixed calling convention. Detect an obvious
+// mismatch on the edited files before restoring the entire type seed. This
+// only selects the restart path. The build from the disk baseline still has
+// to validate every edit, including earlier successful patches.
+fn liveArityChanged<Hook: LexExtension>(options: &ProjectCompileOptions, hook: Hook,
+    expected: &ProjectSourceSnapshot[], before: &ProjectSourceSnapshot[], index: &DevIndex): bool {
+    let lexer = hook;
+    let cache = ModuleParseCache.disabled();
+    if options.replayableLexer { cache.enableReplayableLexer(); }
+    for (let i = 0; i < before.length; i += 1) {
+        const path = &before[i].path;
+        let pos = -1;
+        for (let j = 0; j < expected.length; j += 1) {
+            if expected[j].path == path { pos = j; break; }
+        }
+        if pos < 0 || expected[pos].absent || expected[pos].standardBundle || path.startsWith("@") { continue; }
+        let old = match Source.fromBytes(clone(before[i].bytes)) { Ok(s) => s, Err(_) => { continue; } };
+        let next = match Source.fromBytes(clone(expected[pos].bytes)) { Ok(s) => s, Err(_) => { continue; } };
+        const prior = match prepareSyntax(path, old, options.target, lexer, cache) { Ok(tree) => tree, Err(_) => { continue; } };
+        const edited = match prepareSyntax(path, next, options.target, lexer, cache) { Ok(tree) => tree, Err(_) => { continue; } };
+        let fragments = false;
+        if prior.items.length != edited.items.length || !ordinaryModule(prior, fragments) || !ordinaryModule(edited, fragments) { continue; }
+        for (let j = 0; j < index.nodes.length; j += 1) {
+            const node = &index.nodes[j];
+            if !node.linked || !node.editable || node.declaration < 0 || node.directGlobal || node.module < 0 ||
+                node.module >= index.modules.length || index.modules[node.module] != path ||
+                node.item < 0 || node.item >= prior.items.length { continue; }
+            const count = match &prior.items[node.item].kind {
+                ModuleItemKind.Function(a) => a.parameters.length,
+                _ => { continue; },
+            };
+            match &edited.items[node.item].kind {
+                ModuleItemKind.Function(b) => { if count != b.parameters.length { return true; } },
+                _ => {},
+            }
+        }
+    }
+    return false;
+}
+
+export fn compileDevRevision<Hook: LexExtension, Extension: ProjectMacroExtension>(options: &ProjectCompileOptions,
+    profile: &ProjectProfile, hook: Hook, extension: &mut Extension, cache: &mut ModuleParseCache,
+    expected: &ProjectSourceSnapshot[], before: &ProjectSourceSnapshot[], index: &mut DevIndex,
+    headers: &mut DevHeader[], affected: &mut int[], diagnostic: &mut string | null, live: &mut LiveRevision): Result<string[], string> {
+    const entry = canonicalize(options.entry)?;
+    const root = developmentRoot(options, entry)?;
+    options.progress.phase("load incremental sources");
+    cache.captureSelections(true);
+    const trace = (environment("TEYRA_DEV_TRACE")? ?? "") == "1";
+    if live.enabled && liveArityChanged(options, clone(hook), expected, before, index) {
+        return Err(liveSignatureChanged);
+    }
+    let undo = new BuildUndo {};
+    let world = revisionWorld(options, root, entry, hook, extension, cache, expected, before, index, diagnostic, live, trace, undo)?;
+    match checkBuildWorld(world, options, profile, entry, root, hook, cache, before, index, headers, affected, diagnostic, live, trace) {
+        Ok(ir) => {
+            if !live.enabled && retainBuildWorld() { stageBuildWorld(world); }
+            return Ok(ir);
+        },
+        Err(message) => {
+            match replace(undo.enums, null) {
+                enums: CopyEnumSeed => {
+                    if restoreModules(world, undo) {
+                        // Restore only metadata from before the speculative edit.
+                        world.store = projectTypeStore(options.target);
+                        world.store.beginTypeSeed()?;
+                        match world.store.loadTypeSeed(index.types, enums) {
+                            Ok(_) => { recoverBuildWorld(world); },
+                            Err(_) => {},
+                        }
+                    }
+                },
+                null => {},
+            }
+            return Err(message);
+        },
+    }
+}
+
+fn checkBuildWorld<Hook: LexExtension>(world: &mut BuildWorld, options: &ProjectCompileOptions, profile: &ProjectProfile,
+    entry: &string, root: &string, hook: &mut Hook, cache: &mut ModuleParseCache, before: &ProjectSourceSnapshot[],
+    index: &mut DevIndex, headers: &mut DevHeader[], affected: &mut int[], diagnostic: &mut string | null,
+    live: &mut LiveRevision, trace: bool): Result<string[], string> {
+    let graph = &mut world.graph;
+    let expanded = &mut world.macros;
+    let store = &mut world.store;
+    let changes = revisionChanges(graph, index, before, !live.enabled)?;
+    const layerRoot = profileRoot(profile, root);
+    match checkProfileBuiltinLayers(profile, graph, layerRoot) {
+        Ok(_) => {}, Err(problem) => { return Err(profileFailure(graph, problem)); },
+    }
+    match checkPlatformFeatureRequired(profile, graph, layerRoot) {
+        Ok(_) => {}, Err(problem) => { return Err(profileFailure(graph, problem)); },
+    }
+    match checkPlatformMmioAccess(profile, graph, layerRoot) {
+        Ok(_) => {}, Err(problem) => { return Err(profileFailure(graph, problem)); },
+    }
+
+    if trace { options.progress.phase("prepare declaration kinds"); }
+    let sdk = new SdkDeclarationState { captureHeaders: true, headers: replace(headers, []) };
+    if live.enabled {
+        for (let i = 0; i < index.modules.length; i += 1) {
+            if live.refresh.has(index.modules[i]) { sdk.changed.set(i, true); }
+        }
+    }
+    for (let i = 0; i < changes.affected.length; i += 1) {
+        const module = index.nodes[changes.affected[i]].module;
+        sdk.changed.set(module, true);
+
+    }
+    if trace {
+        const count = sdk.headers.length == graph.modules.length ? sdk.changed.size() : graph.modules.length;
+        eprint("lower " + toString(count) + " of " + toString(graph.modules.length) + " modules");
+    }
+    let reuse = world.frontend != null && changes.headers.size() == 0;
+    let priorHeaders: DevHeader[] = [];
+    if reuse && !live.enabled { priorHeaders = clone(sdk.headers); }
+    const input = match prepareProjectKindsWithTokens(store, graph, expanded, hook, [], devProjectTokens(options, cache), sdk) {
+        Ok(value) => value, Err(error) => { return Err(declarationError(graph, error, expanded)); },
+    };
+    headers = replace(sdk.headers, []);
+    let relocated: int[] = [];
+    if !live.enabled {
+        if index.headerKeys.length != headers.length { return Err("development module count changed"); }
+        for (let i = 0; reuse && i < changes.affected.length; i += 1) {
+            const node = &index.nodes[changes.affected[i]];
+            if node.directGlobal || node.field >= 0 { reuse = false; break; }
+            match &graph.modules[node.module].syntax.items[node.item].kind {
+                ModuleItemKind.Function(fnDecl) => { if fnDecl.result == null { reuse = false; } },
+                _ => { reuse = false; },
+            }
+        }
+        for (let module = 0; module < headers.length; module += 1) {
+            if !sdk.changed.has(module) { continue; }
+            if reuse && !identicalHeader(headers[module], index.headerKeys[module]) {
+                if priorHeaders.length == headers.length &&
+                    relocatedFunctions(headers[module], priorHeaders[module], index.headerKeys[module]) {
+                    relocated.push(module);
+                } else {
+                    reuse = false;
+                }
+            }
+            index.headerKeys[module] = "";
+        }
+    }
+    if trace { options.progress.phase(reuse ? "reuse declarations" : "finalize declarations"); }
+    let refreshed = false;
+    let frontend = match &world.frontend {
+        saved: Shared<ProjectFrontend> => {
+            const previous = read(saved, value => clone(value));
+            (match reuse {
+                true => previous,
+                false => match finalizeRevisionFrontend(store, graph, input, previous, sdk.changed, refreshed) {
+                    Ok(value) => value,
+                    Err(error) => { return Err(declarationError(graph, error, expanded)); },
+                },
+            })
+        },
+        null => match finalizeProjectFrontend(store, graph, input) {
+            Ok(value) => value, Err(error) => { return Err(declarationError(graph, error, expanded)); },
+        },
+    };
+    if reuse && relocated.length > 0 {
+        if frontend.declarations.modules.length != headers.length { return Err("checked module count changed"); }
+        for (let i = 0; i < relocated.length; i += 1) {
+            const module = relocated[i];
+            const fresh = &headers[module].drafts.functions;
+            let checked = &mut frontend.declarations.modules[module].functions;
+            if checked.length != fresh.length { return Err("checked declaration count changed"); }
+            for (let j = 0; j < fresh.length; j += 1) {
+                if checked[j].item != fresh[j].item { return Err("checked declaration order changed"); }
+                checked[j].span = clone(fresh[j].span);
+            }
+        }
+        if trace { eprint("updated declaration spans · " + toString(relocated.length) + " modules"); }
+    }
+    if trace && refreshed { eprint("reuse checked declaration kinds · " + toString(sdk.changed.size()) + " modules checked"); }
+    const retain = !live.enabled && retainBuildWorld();
+    if retain && (!reuse || relocated.length > 0) { world.frontend = share(clone(frontend)); }
+    if trace { options.progress.phase("restore type catalogs"); }
+    let declarations: Shared<DevDeclarations> | null = null;
+    if live.enabled || live.restart != null {
+        declarations = share(new DevDeclarations { store: clone(store), frontend: clone(frontend) });
+    }
+    frontend.catalog.world.restoreTypeCatalogs(store, index.nominals, index.schemas)?;
+    options.progress.phase(changes.affected.length == 1 ? "check edited function" : "check affected declarations");
+    const native = new CheckedNativeOptions { source: entry, entry: null, library: false, dev: false, wasm: false, wasi: false,
+        target: clone(options.target), progress: clone(options.progress), desktopHot: live.enabled };
+    let issue: DeclarationError | null = null;
+    let previousNames: string[] = [];
+    if live.restart != null {
+        for (let i = 0; i < index.nodes.length; i += 1) { previousNames.push(index.nodes[i].name); }
+    }
+    let ir = match checkRevision(graph, expanded, clone(hook), store, frontend, clone(input.tokens), index, changes, native, issue, live.stack) {
+        Ok(units) => units,
+        Err(message) => {
+            match &issue {
+                value: DeclarationError => { diagnostic = declarationError(graph, value, expanded); },
+                null => {},
+            }
+            return Err(message);
+        },
+    };
+    affected = clone(changes.affected);
+    index.nominals = frontend.catalog.world.nominalProvider().nominalSeed(store)?;
+    index.schemas = frontend.catalog.world.schemaSeed();
+    if retain { store.extendTypeSeed(index.types)?; }
+    else { index.types = store.finishTypeSeed()?; }
+    match &mut live.restart {
+        catalog: HotCatalog => { prepareRestart(catalog, graph, store, previousNames, index, affected, ir)?; },
+        null => {},
+    }
+    match declarations {
+        prepared: Shared<DevDeclarations> => {
+            if live.restart != null {
+                // Preserve the exact type ordering used by the new checked
+                // index. Rebuilding a declaration snapshot from source here
+                // can reorder the identities of generic parameters.
+                live.resident = residentDevProject(entry, replace(world.graph, new ModuleGraph { modules: [], edges: [] }),
+                    clone(world.macros), prepared, clone(headers));
+                return Ok(ir);
+            }
+            if index.hotItems.length == 0 { return Err("no retained native slots"); }
+            const hot = revisionHotFiles(graph, index.hotItems)?;
+            for (let i = 0; i < affected.length; i += 1) {
+                const node = &index.nodes[affected[i]];
+                const stamp = hot.stamp(node.module, node.item);
+                if node.declaration < 0 || stamp.length == 0 { return Err("changed definition is not live"); }
+                live.names.push(llvmFunctionSymbol(node.name)?);
+                live.stamps.push(stamp);
+            }
+            live.files = clone(hot.files);
+            live.selections = clone(graph.selections);
+            live.resident = residentDevProject(entry, replace(world.graph, new ModuleGraph { modules: [], edges: [] }),
+                clone(world.macros), prepared, replace(headers, []));
+        },
+        null => {},
+    }
+    return Ok(ir);
 }
 
 export fn compileDevFunction<Hook: LexExtension, Extension: ProjectMacroExtension>(options: &ProjectCompileOptions,
@@ -946,7 +1658,7 @@ export fn compileDevFunction<Hook: LexExtension, Extension: ProjectMacroExtensio
     const root = developmentRoot(options, entry)?;
     options.progress.phase("load incremental sources");
     cache.captureSelections(true);
-    let graph = match loadFullModuleGraphCachedWithSources(root, entry, options.target, hook, extension, cache) {
+    let graph = match loadFullModuleGraphCachedWithSources(root, entry, options.target, hook, extension, cache, projectAssetRoot(options)) {
         Ok(loaded) => loaded,
         Err(error) => { return Err(moduleError(error)); },
     };
@@ -976,7 +1688,8 @@ export fn compileDevFunction<Hook: LexExtension, Extension: ProjectMacroExtensio
     }
 
     let store = projectTypeStore(options.target);
-    const input = prepareDevProjectKinds(options, store, graph, expanded, hook, cache)?;
+    let headers: DevHeader[] = [];
+    const input = prepareDevProjectKinds(options, store, graph, expanded, hook, cache, retain, headers)?;
     let frontend = match finalizeProjectFrontend(store, graph, input) {
         Ok(value) => value,
         Err(error) => { return Err(declarationError(graph, error, expanded)); },
@@ -988,7 +1701,7 @@ export fn compileDevFunction<Hook: LexExtension, Extension: ProjectMacroExtensio
     if ir != null {
         match snapshot {
             declarations: Shared<DevDeclarations> => {
-                nextResident = residentDevProject(entry, graph, expanded, declarations);
+                nextResident = residentDevProject(entry, graph, expanded, declarations, headers);
             },
             null => {},
         }
@@ -1009,7 +1722,7 @@ fn checkEditedDevFunction<Hook: LexExtension>(options: &ProjectCompileOptions, e
     if declaration < 0 { return Ok(null); }
 
     options.progress.phase("check edited function");
-    const scopes = expanded.scopeCatalog();
+    const scopes = expanded.scopeCatalogView();
     let checker = match ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>.makeBorrowed(store, graph, expanded, scopes,
         frontend.declarations, [], hook, tokens) {
         Ok(value) => value,

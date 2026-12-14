@@ -3,7 +3,7 @@
  * The 32-bit freestanding runtime is included with TEYRA_RUNTIME_HOST_TEST so
  * its fixed-width allocator state can be exercised on the build host. Only the
  * allocator, Box, Arena and trap paths are used; no VStr/VArr layout is
- * assumed. vr_fail longjmps to the trap point instead of halting.
+ * assumed. Trapping children exit with the runtime failure code.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -60,6 +60,7 @@ static void boot_info(u64 *boot, u64 start, u64 length) {
 }
 
 int main(void) {
+    vr_stack_check();
     static _Alignas(4096) unsigned char heap[0x00020000]; /* 32 pages */
     u64 boot[TEYRA_ALLOC_BOOT_CELLS];
     boot_info(boot, (u64)(uptr)heap, (u64)sizeof(heap));

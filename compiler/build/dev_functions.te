@@ -5,44 +5,54 @@ import { Json, JsonEntry, integer, parse, stringify } from "std/json";
 import { createDirectory, kind, FileKind, readDirectory, readFileTextBounded, removeFile } from "std/fs";
 import { copyFileAtomic, writeBytesAtomic, AtomicWriteMode, writeTextAtomic } from "std/fs/atomic";
 import { join } from "std/path";
-import { clone } from "std/memory";
+import { clone, read, replace } from "std/memory";
 import { endsWith } from "std/text";
 import { Map } from "std/maps";
 import { summaryDigest } from "../interface_summary";
-import { DevFunction, maxDevFunctions, maxDevFunctionSource, devFunctionJson, parseDevFunction, devBodyChange } from "../project/dev_functions";
+import { DevFunction, maxDevFunctionSource } from "../project/dev_functions";
+import { WireWriter, WireReader } from "../checked/wire";
+import { readFileBounded } from "../checked/files";
+import { EncodedDevIndex, encodeDevIndex, loadDevIndex, maxIndexBytes } from "../project/dev_store";
+import { readDevHeader, writeDevHeader } from "../project/sdk_wire";
+import { DevIndex, DevHeader, DevArchive, maxDevObjects } from "../project/dev_data";
+import { BuildBaseline, BuildWorld, buildBaseline, publishBuildWorld, retainBuildWorld } from "../project/dev_session";
+import { StackSnapshot } from "../native/stack_usage";
+import { llvmFunctionSymbol } from "../llvm/types";
 import { ProjectSourceSnapshot } from "../project/source_snapshot";
 import { readSourceFile, sourceFileInfo } from "../source/file";
 import { verifiedFileDigest } from "../source/digest";
-import { hex, sha256 } from "../../std/crypto/sha256_stream";
+import { bufferSha256 } from "../sha256_native";
 import { DevLinkObjects } from "../native/toolchain";
 import { validCIdentifier } from "../native/dependencies";
 import { restoreAnimationLinks } from "../dev/animation_links";
+import { HotCatalog } from "../native/hot_catalog";
 import { DevBuildReport } from "./dev_cache";
 
 const maxDevObject = 134217728;
-const maxDevObjects = 192;
+const maxDevHeaders = 67108864;
+// A multi-file save can exceed the host patch budget while all its
+// changes still belong to verified, independently replaceable objects.
+const maxRelinkFiles = 128;
 const maxDevExports = 4096;
 const maxSourceTotal = 268435456;
-
-struct FunctionSlot {
-    function: DevFunction;
-    slot: int;
-}
 
 export struct DevFunctionPlan {
     private receipt: string;
     private objects: string[];
     private exports: string[];
-    private functions: FunctionSlot[];
+    private digest: string;
 }
 
 export struct PendingDevFunction {
-    candidate: DevFunction;
-    offsetsChanged: bool;
     sources: ProjectSourceSnapshot[];
+    before: ProjectSourceSnapshot[];
     previous: DevBuildReport;
-    private currentSource: int;
-    private slot: int;
+    restart: HotCatalog | null = null;
+    retained: Shared<BuildWorld | null> | null = null;
+    index: DevIndex;
+    headers: DevHeader[];
+    private slots: int[] = [];
+    private added: int = 0;
     private plan: DevFunctionPlan;
 }
 
@@ -73,17 +83,11 @@ fn planText(plan: &DevFunctionPlan, config: &string): Result<string, string> {
     for (let i = 0; i < plan.objects.length; i += 1) { objects.push(Json.String(plan.objects[i])); }
     let exports: Json[] = [];
     for (let i = 0; i < plan.exports.length; i += 1) { exports.push(Json.String(plan.exports[i])); }
-    let functions: Json[] = [];
-    for (let i = 0; i < plan.functions.length; i += 1) {
-        const row = &plan.functions[i];
-        const value = &row.function;
-        functions.push(devFunctionJson(value, row.slot));
-    }
     return stringify(Json.Object([
-        member("schema", integer(2)), member("config", Json.String(config)),
+        member("schema", integer(3)), member("config", Json.String(config)),
         member("receipt", Json.String(plan.receipt)), member("objects", Json.Array(objects)),
         member("exports", Json.Array(exports)),
-        member("functions", Json.Array(functions)),
+        member("index", Json.String(plan.digest)),
     ]));
 }
 
@@ -100,7 +104,7 @@ fn array(value: &Json, key: &string, limit: int, allowEmpty: bool = false): Resu
 fn readPlan(directory: &string, config: &string, receipt: &string): Result<DevFunctionPlan, string> {
     const file = join(directory, "plan.json")?;
     const json = parse(readFileTextBounded(file, 2097152)?)?;
-    if json.intOr("schema", 0) != 2 || json.textOr("config", "") != config || json.textOr("receipt", "") != receipt {
+    if json.intOr("schema", 0) != 3 || json.textOr("config", "") != config || json.textOr("receipt", "") != receipt {
         return Err("development function cache belongs to another build");
     }
     const digests = array(json, "objects", maxDevObjects)?;
@@ -125,20 +129,64 @@ fn readPlan(directory: &string, config: &string, receipt: &string): Result<DevFu
             _ => { return Err("invalid cached native export"); },
         }
     }
-    const notes = array(json, "functions", maxDevFunctions)?;
-    let occupied = Map<int, bool>.make();
-    let functions: FunctionSlot[] = [];
-    for (let i = 0; i < notes.length; i += 1) {
-        const row = &notes[i];
-        const slot = row.intOr("slot", -1);
-        const value = parseDevFunction(row)?;
-        if slot < 0 || slot >= objects.length || occupied.has(slot) {
-            return Err("invalid development function cache slot");
-        }
-        occupied.set(slot, true);
-        functions.push(new FunctionSlot { function: value, slot: slot });
+    const digest = json.textOr("index", "");
+    if !validDigest(digest) { return Err("invalid development index digest"); }
+    return Ok(new DevFunctionPlan { receipt: clone(receipt), objects: objects, exports: exports, digest: digest });
+}
+
+// Headers are immutable and separately addressed. A new revision only
+// rewrites the modules that were re-lowered, publishing the manifest last.
+struct EncodedHeader { key: string; bytes: u8[]; }
+export struct PreparedDevIndex {
+    private headers: EncodedHeader[];
+    private index: EncodedDevIndex;
+}
+
+export fn prepareDevIndex(headers: &DevHeader[], index: &mut DevIndex): Result<PreparedDevIndex, string> {
+    let encoded: EncodedHeader[] = [];
+    let remaining = maxDevHeaders;
+    let keys = &mut index.headerKeys;
+    if keys.length == 0 {
+        for (let i = 0; i < headers.length; i += 1) { keys.push(""); }
     }
-    return Ok(new DevFunctionPlan { receipt: clone(receipt), objects: objects, exports: exports, functions: functions });
+    if keys.length != headers.length { return Err("development module count changed"); }
+    for (let i = 0; i < headers.length; i += 1) {
+        if keys[i].length > 0 { continue; }
+        let output = new WireWriter {};
+        writeDevHeader(output, headers[i]);
+        if output.bytes.length > maxIndexBytes || output.bytes.length > remaining {
+            return Err("development header exceeds its budget");
+        }
+        remaining -= output.bytes.length;
+        const key = bufferSha256(output.bytes);
+        encoded.push(new EncodedHeader { key: clone(key), bytes: replace(output.bytes, []) });
+        keys[i] = key;
+    }
+    return Ok(new PreparedDevIndex { headers: encoded, index: encodeDevIndex(index)? });
+}
+
+fn PreparedDevIndex.publish(self: &Self, directory: &string): Result<string, string> {
+    for (let i = 0; i < self.headers.length; i += 1) {
+        const header = &self.headers[i];
+        writeBytesAtomic(join(directory, header.key + ".hdr")?, header.bytes, AtomicWriteMode.Replace)?;
+    }
+    return self.index.publish(directory, "");
+}
+
+fn loadHeaders(directory: &string, keys: &string[]): Result<DevHeader[], string> {
+    let headers: DevHeader[] = [];
+    let remaining = maxDevHeaders;
+    for (let i = 0; i < keys.length; i += 1) {
+        if !validDigest(keys[i]) { return Err("invalid development header key"); }
+        const limit = remaining < maxIndexBytes ? remaining : maxIndexBytes;
+        const bytes = readFileBounded(join(directory, keys[i] + ".hdr")?, limit)?;
+        if bufferSha256(bytes) != keys[i] { return Err("development header checksum mismatch"); }
+        remaining -= bytes.length;
+        let input = new WireReader { bytes: bytes };
+        headers.pushMove(readDevHeader(input)?);
+        if !input.finished() { return Err("trailing development header data"); }
+    }
+    return Ok(headers);
 }
 
 fn keepObject(directory: &string, source: &string): Result<string, string> {
@@ -156,7 +204,7 @@ fn keepObject(directory: &string, source: &string): Result<string, string> {
 }
 
 fn keepSource(directory: &string, bytes: &u8[]): Result<string, string> {
-    const digest = hex(sha256(bytes));
+    const digest = bufferSha256(bytes);
     const path = join(directory, digest + ".te")?;
     match verifiedFileDigest(path, u64(maxDevFunctionSource)) {
         Ok(found) => { if found == digest { return Ok(digest); } },
@@ -166,15 +214,18 @@ fn keepSource(directory: &string, bytes: &u8[]): Result<string, string> {
     return Ok(digest);
 }
 
-fn writePlan(directory: &string, config: &string, plan: &DevFunctionPlan, sources: &string[]): Result<null, string> {
+fn writePlan(directory: &string, config: &string, plan: &DevFunctionPlan, sources: &string[], headers: &string[]): Result<null, string> {
     writeTextAtomic(join(directory, "plan.json")?, planText(plan, config)?, AtomicWriteMode.Replace)?;
     let keep = Map<string, bool>.make();
+    keep.set(plan.digest + ".idx", true);
+    for (let i = 0; i < headers.length; i += 1) { keep.set(headers[i] + ".hdr", true); }
     for (let i = 0; i < plan.objects.length; i += 1) { keep.set(plan.objects[i] + ".o", true); }
     for (let i = 0; i < sources.length; i += 1) { keep.set(sources[i] + ".te", true); }
     const entries = readDirectory(directory)?;
     for (let i = 0; i < entries.length; i += 1) {
         const name = &entries[i];
-        if name.length != 66 && name.length != 67 || keep.has(name) || !endsWith(name, ".o") && !endsWith(name, ".te") ||
+        if name.length < 66 || name.length > 68 || keep.has(name) ||
+            name.slice(64, name.length) != ".o" && name.slice(64, name.length) != ".te" && name.slice(64, name.length) != ".idx" && name.slice(64, name.length) != ".hdr" ||
             !validDigest(name.slice(0, 64)) { continue; }
         const file = join(directory, name)?;
         match kind(file)? {
@@ -185,51 +236,54 @@ fn writePlan(directory: &string, config: &string, plan: &DevFunctionPlan, source
     return Ok(null);
 }
 
-export fn storeDevFunctions(cache: &string, config: &string, entry: &string, program: &string,
-    functions: &DevFunction[], link: &DevLinkObjects, sources: &ProjectSourceSnapshot[], receipt: &string): Result<null, string> {
-    if functions.length != link.functionSlots.length || link.paths.length > maxDevObjects ||
-        link.exports.length > maxDevExports { return Ok(null); }
-    let byPath = Map<string, int>.make();
-    for (let i = 0; i < sources.length; i += 1) { byPath.set(sources[i].path, i); }
-    let rows: FunctionSlot[] = [];
-    for (let i = 0; i < functions.length; i += 1) {
-        const slot = link.functionSlots[i];
-        const source = byPath.get(functions[i].path) ?? -1;
-        if slot < 0 || source < 0 || sources[source].absent || sources[source].standardBundle ||
-            sources[source].bytes.length > maxDevFunctionSource || functions[i].bodyEnd > sources[source].bytes.length { continue; }
-        rows.push(new FunctionSlot { function: clone(functions[i]), slot: slot });
+fn editableModules(index: &DevIndex): Map<string, bool> {
+    let paths = Map<string, bool>.make();
+    for (let i = 0; i < index.nodes.length; i += 1) {
+        const node = &index.nodes[i];
+        if node.editable { paths.set(index.modules[node.module], true); }
     }
-    if rows.length == 0 { return Ok(null); }
-    const directory = planDirectory(cache, entry, program)?;
-    makeDirectory(directory)?;
-    let objects: string[] = [];
-    for (let i = 0; i < link.paths.length; i += 1) { objects.push(keepObject(directory, link.paths[i])?); }
-    let known: string[] = [];
-    let saved = Map<string, bool>.make();
-    for (let i = 0; i < rows.length; i += 1) {
-        const path = &rows[i].function.path;
-        if saved.has(path) { continue; }
-        const source = byPath.get(path) ?? -1;
-        if source < 0 { return Err("development function source is missing"); }
-        known.push(keepSource(directory, sources[source].bytes)?);
-        saved.set(clone(path), true);
-    }
-    return writePlan(directory, config, new DevFunctionPlan { receipt: clone(receipt), objects: objects, exports: clone(link.exports), functions: rows }, known);
+    return paths;
 }
 
-struct BodyChange { item: int; nextEnd: int; }
-
-fn changedBody(functions: &FunctionSlot[], path: &string, before: &u8[], after: &u8[]): BodyChange | null {
-    const change = devBodyChange(before, after);
-    let result: BodyChange | null = null;
-    for (let i = 0; i < functions.length; i += 1) {
-        const function = &functions[i].function;
-        if function.path == path && function.bodyStart <= change.start && function.bodyEnd >= change.end {
-            if result != null { return null; }
-            result = new BodyChange { item: i, nextEnd: function.bodyEnd + change.delta };
+export fn storeDevFunctions(cache: &string, config: &string, entry: &string, program: &string,
+    archive: &Shared<DevArchive> | null, functions: &DevFunction[], link: &DevLinkObjects, sources: &ProjectSourceSnapshot[],
+    receipt: &string, stack: &mut StackSnapshot): Result<null, string> {
+    if stack.frames.length == 0 { return Err("missing development stack measurements"); }
+    if functions.length != link.functionSlots.length || link.paths.length > maxDevObjects ||
+        link.exports.length > maxDevExports { return Ok(null); }
+    let draft = match &archive {
+        data: Shared<DevArchive> => read(data, value => clone(value)),
+        null => { return Ok(null); },
+    };
+    let index = &mut draft.index;
+    index.stack = replace(stack.frames, []);
+    let slots = Map<string, int>.make();
+    for (let i = 0; i < functions.length; i += 1) { slots.set(functions[i].name, link.functionSlots[i]); }
+    for (let i = 0; i < index.nodes.length; i += 1) {
+        const slot = slots.get(index.nodes[i].name) ?? -1;
+        index.nodes[i].slot = slot;
+        if index.nodes[i].linked {
+            index.nodes[i].stackSlot = stack.slots.get(llvmFunctionSymbol(index.nodes[i].name)?) ?? -1;
         }
     }
-    return result;
+    const directory = planDirectory(cache, entry, program)?;
+    makeDirectory(directory)?;
+    const prepared = prepareDevIndex(draft.headers, index)?;
+    const digest = prepared.publish(directory)?;
+    let objects: string[] = [];
+    for (let i = 0; i < link.paths.length; i += 1) { objects.push(keepObject(directory, link.paths[i])?); }
+    const paths = editableModules(index);
+    let known: string[] = [];
+    for (let i = 0; i < sources.length; i += 1) {
+        const source = &sources[i];
+        if !source.absent && !source.standardBundle && paths.has(source.path) && source.bytes.length <= maxDevFunctionSource {
+            known.push(keepSource(directory, source.bytes)?);
+        }
+    }
+    const plan = new DevFunctionPlan { receipt: clone(receipt), objects: objects, exports: clone(link.exports), digest: clone(digest) };
+    writePlan(directory, config, plan, known, index.headerKeys)?;
+    if retainBuildWorld() { publishBuildWorld(receipt, digest, draft); }
+    return Ok(null);
 }
 
 export fn pendingDevFunction(cache: &string, config: &string, previous: &DevBuildReport): Result<PendingDevFunction | null, string> {
@@ -237,12 +291,26 @@ export fn pendingDevFunction(cache: &string, config: &string, previous: &DevBuil
     const directory = planDirectory(cache, report.entry, report.program)?;
     const plan = readPlan(directory, config, previous.identity)?;
     if verifiedFileDigest(report.program, u64(536870912))? != report.programSha256 { return Ok(null); }
-    let candidates = Map<string, bool>.make();
-    for (let i = 0; i < plan.functions.length; i += 1) { candidates.set(plan.functions[i].function.path, true); }
-
+    const base = buildBaseline(previous.identity, plan.digest);
+    const file = join(directory, plan.digest + ".idx")?;
+    let retained: Shared<BuildWorld | null> | null = null;
+    let headers: DevHeader[] = [];
+    match &base {
+        saved: BuildBaseline => {
+            // A cached decoded archive must not conceal damaged disk state.
+            if verifiedFileDigest(file, u64(maxIndexBytes))? != plan.digest { return Ok(null); }
+            retained = clone(saved.world);
+            headers = read(saved.archive, archive => clone(archive.headers));
+        },
+        null => {},
+    }
+    const index = match &base {
+        saved: BuildBaseline => read(saved.archive, archive => clone(archive.index)),
+        null => loadDevIndex(file, plan.digest, plan.objects.length)?,
+    };
+    const candidates = editableModules(index);
     let sources: ProjectSourceSnapshot[] = [];
-    let changed = -1;
-    let change: BodyChange | null = null;
+    let before: ProjectSourceSnapshot[] = [];
     let total = 0;
     for (let i = 0; i < report.inputs.length; i += 1) {
         const input = &report.inputs[i];
@@ -254,34 +322,41 @@ export fn pendingDevFunction(cache: &string, config: &string, previous: &DevBuil
         let limit = input.byteLength;
         const eligible = !input.standardBundle && candidates.has(input.path);
         if eligible { limit = maxDevFunctionSource; }
-        const file = readSourceFile(input.path, limit, "development source changed")?;
+        let file = readSourceFile(input.path, limit, "development source changed")?;
         if file.bytes.length > maxSourceTotal - total { return Ok(null); }
         total += file.bytes.length;
-        if file.bytes.length != input.byteLength || hex(sha256(file.bytes)) != input.sha256 {
-            if !eligible || changed >= 0 { return Ok(null); }
-            const saved = readSourceFile(join(directory, input.sha256 + ".te")?, maxDevFunctionSource, "original function source exceeds its cache budget")?;
-            if saved.bytes.length != input.byteLength || hex(sha256(saved.bytes)) != input.sha256 { return Ok(null); }
-            change = changedBody(plan.functions, input.path, saved.bytes, file.bytes);
-            if change == null { return Ok(null); }
-            changed = i;
+        if file.bytes.length != input.byteLength || bufferSha256(file.bytes) != input.sha256 {
+            if !eligible || before.length >= maxRelinkFiles { return Ok(null); }
+            let saved = readSourceFile(join(directory, input.sha256 + ".te")?, maxDevFunctionSource, "original function source exceeds its cache budget")?;
+            if saved.bytes.length != input.byteLength || bufferSha256(saved.bytes) != input.sha256 { return Ok(null); }
+            before.push(new ProjectSourceSnapshot { path: clone(input.path), bytes: replace(saved.bytes, []) });
         }
-        sources.push(new ProjectSourceSnapshot { path: clone(input.path), bytes: clone(file.bytes), standardBundle: input.standardBundle });
+        sources.push(new ProjectSourceSnapshot { path: clone(input.path), bytes: replace(file.bytes, []), standardBundle: input.standardBundle });
     }
-    match change {
-        value: BodyChange => {
-            restoreAnimationLinks(sources, previous.animationLinks)?;
-            let candidate = clone(plan.functions[value.item].function);
-            const offsetsChanged = candidate.bodyEnd != value.nextEnd;
-            candidate.bodyEnd = value.nextEnd;
-            return Ok(new PendingDevFunction { candidate: candidate, offsetsChanged: offsetsChanged, sources: sources, previous: clone(previous),
-                currentSource: changed, slot: value.item, plan: plan });
-        },
-        null => { return Ok(null); },
-    }
+    if before.length == 0 { return Ok(null); }
+    restoreAnimationLinks(sources, previous.animationLinks)?;
+    if retained == null { headers = loadHeaders(directory, index.headerKeys)?; }
+    return Ok(new PendingDevFunction { sources: sources, before: before, previous: clone(previous), plan: plan, index: index, headers: headers, retained: retained });
 }
 
-export fn PendingDevFunction.objectSlot(self: &Self): int => self.plan.functions[self.slot].slot;
+export fn PendingDevFunction.select(self: &mut Self, affected: &int[]): Result<null, string> {
+    let used = Map<int, bool>.make();
+    for (let i = 0; i < affected.length; i += 1) {
+        let slot = self.index.nodes[affected[i]].slot;
+        if slot < 0 {
+            slot = self.plan.objects.length + self.added;
+            if slot >= maxDevObjects { return Err("development object limit reached"); }
+            self.added += 1;
+            self.index.nodes[affected[i]].slot = slot;
+        }
+        if !used.insert(slot, true) { return Err("duplicate development object"); }
+        self.slots.push(slot);
+    }
+    return Ok(null);
+}
 
+export fn PendingDevFunction.objectSlots(self: &Self): &int[] => self.slots;
+export fn PendingDevFunction.reused(self: &Self): int => self.plan.objects.length + self.added - self.slots.length;
 export fn PendingDevFunction.exports(self: &Self): &string[] => self.plan.exports;
 
 export fn PendingDevFunction.objectPaths(self: &Self, cache: &string, config: &string): Result<string[], string> {
@@ -289,13 +364,13 @@ export fn PendingDevFunction.objectPaths(self: &Self, cache: &string, config: &s
     const directory = planDirectory(cache, report.entry, report.program)?;
     const current = readPlan(directory, config, self.previous.identity)?;
     if verifiedFileDigest(report.program, u64(536870912))? != report.programSha256 ||
-        current.objects.length != self.plan.objects.length { return Err("development function baseline changed"); }
+        current.digest != self.plan.digest || current.objects.length != self.plan.objects.length { return Err("development function baseline changed"); }
     let paths: string[] = [];
     for (let i = 0; i < self.plan.objects.length; i += 1) {
         const digest = &self.plan.objects[i];
         if current.objects[i] != digest { return Err("development function baseline changed"); }
         const path = join(directory, digest + ".o")?;
-        if i != self.objectSlot() && verifiedFileDigest(path, u64(maxDevObject))? != digest {
+        if verifiedFileDigest(path, u64(maxDevObject))? != digest {
             return Err("cached development object changed: " + path);
         }
         paths.push(path);
@@ -303,31 +378,39 @@ export fn PendingDevFunction.objectPaths(self: &Self, cache: &string, config: &s
     return Ok(paths);
 }
 
-export fn PendingDevFunction.remember(self: &Self, cache: &string, config: &string, object: &string, receipt: &string): Result<null, string> {
+export fn PendingDevFunction.remember(self: &mut Self, cache: &string, config: &string, replacements: &string[],
+    receipt: &string, prepared: Result<PreparedDevIndex, string>): Result<null, string> {
     const report = &self.previous.report;
     const directory = planDirectory(cache, report.entry, report.program)?;
-    const edited = &self.sources[self.currentSource];
-    const digest = keepSource(directory, edited.bytes)?;
-    let plan = clone(self.plan);
-    plan.objects[self.objectSlot()] = keepObject(directory, object)?;
-    const oldEnd = plan.functions[self.slot].function.bodyEnd;
-    const delta = self.candidate.bodyEnd - oldEnd;
-    plan.functions[self.slot].function.bodyEnd = self.candidate.bodyEnd;
-    let untouched = Map<string, string>.make();
-    for (let i = 0; i < report.inputs.length; i += 1) { untouched.set(report.inputs[i].path, report.inputs[i].sha256); }
-    let known = [digest];
-    for (let i = 0; i < plan.functions.length; i += 1) {
-        const path = &plan.functions[i].function.path;
-        if path == self.candidate.path {
-            if plan.functions[i].function.nameStart >= oldEnd {
-                plan.functions[i].function.nameStart += delta;
-                plan.functions[i].function.bodyStart += delta;
-                plan.functions[i].function.bodyEnd += delta;
-            }
-        } else {
-            match untouched.get(path) { value: string => { known.push(value); }, null => {} }
-        }
+    let index = &mut self.index;
+    const ready = prepared?;
+    const digest = ready.publish(directory)?;
+    let objects = clone(self.plan.objects);
+    if replacements.length != self.slots.length { return Err("development object count changed"); }
+    for (let i = 0; i < self.slots.length; i += 1) {
+        const replacement = keepObject(directory, replacements[i])?;
+        if self.slots[i] == objects.length { objects.push(replacement); }
+        else { objects[self.slots[i]] = replacement; }
     }
-    plan.receipt = clone(receipt);
-    return writePlan(directory, config, plan, known);
+    let changed = Map<string, bool>.make();
+    for (let i = 0; i < self.before.length; i += 1) { changed.set(self.before[i].path, true); }
+    let known: string[] = [];
+    for (let i = 0; i < report.inputs.length; i += 1) {
+        const input = &report.inputs[i];
+        if !changed.has(input.path) { known.push(input.sha256); }
+    }
+    for (let i = 0; i < self.sources.length; i += 1) {
+        if changed.has(self.sources[i].path) { known.push(keepSource(directory, self.sources[i].bytes)?); }
+    }
+    const plan = new DevFunctionPlan { receipt: clone(receipt), objects: objects, exports: clone(self.plan.exports), digest: digest };
+    writePlan(directory, config, plan, known, index.headerKeys)?;
+    if retainBuildWorld() {
+        // The last fallible operation is complete. Transfer the candidate
+        // into the next session instead of cloning every checked definition.
+        const empty = new DevIndex { modules: [], counts: [], types: [], nodes: [], nextSynthetic: 0 };
+        publishBuildWorld(receipt, plan.digest, new DevArchive {
+            index: replace(self.index, empty), headers: replace(self.headers, [])
+        });
+    }
+    return Ok(null);
 }

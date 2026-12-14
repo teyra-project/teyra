@@ -1,0 +1,245 @@
+// A project dev build can keep exactly one checked graph in a short-lived
+// compiler process. The child is the same executable, launched by the CLI,
+// with a fixed command and an inherited environment. Never run arbitrary
+// requests, programs, package scripts or development watchers in this loop.
+import {
+    Command,
+    Invocation,
+    parseArguments,
+    boundedNumber
+} from "../cli_args";
+import { environment, standardErrorIsTerminal, waitMillis } from "../host/platform/io";
+import { beginBuildSession, clearBuildCandidate, hasBuildBaseline } from "../project/dev_session";
+import { hostExecutable } from "../host/executable";
+import { compilerBuildIdentity } from "../compiler_identity";
+import { eprint } from "std/io";
+import { clone } from "std/memory";
+import { toString, utf8 } from "std/text";
+import { FileKind, canonicalize, kind } from "std/fs";
+import { join } from "std/path";
+import {
+    startWithOptions,
+    closeInput,
+    poll,
+    stopGroup
+} from "std/process";
+import { hex, sha256 } from "../../std/crypto/sha256_stream";
+import { beginReceiptSession } from "../build/dev_cache";
+import { setBuildTerminal } from "../build/progress";
+import {
+    buildEnvironment,
+    openListener,
+    contactBuild,
+    routeBuildOutput,
+    finishBuildOutput
+} from "../host/build_channel";
+
+export const buildWorkerCommand = "__teyra_dev_build_worker";
+
+fn supported(command: &Invocation): Result<bool, string> {
+    if command.command != Command.Build || !command.devProfile || command.library || command.release
+        || command.coverage || command.memoryCheck || command.generatedAppLibrary || command.watch
+        || command.target != null || command.targetToolchain != null
+        || command.buildSourceReport != null {
+        return Ok(false);
+    }
+
+    const mode = environment("TEYRA_BUILD_WORKER")? ?? "";
+    if mode == "off" || mode == "0" {
+        return Ok(false);
+    }
+
+    if mode == "on" || mode == "1" {
+        return Ok(true);
+    }
+
+    if environment("CI")? != null {
+        return Ok(false);
+    }
+
+    const root = command.source ?? ".";
+    match kind(root)? {
+        FileKind.Directory => {},
+        _ => {
+            return Ok(false);
+        }
+    }
+
+    match kind(join(root, "project.json")?)? {
+        FileKind.File => {
+            return Ok(true);
+        },
+        _ => {
+            return Ok(false);
+        }
+    }
+}
+
+struct Identity {
+    key: string;
+    auth: u8[];
+    cwd: string;
+    executable: string;
+}
+
+fn identity(arguments: &string[], tty: bool): Result<Identity, string> {
+    const cwd = canonicalize(".")?;
+    const executable = hostExecutable()?;
+    let values = ["teyra-local-build-1", executable, compilerBuildIdentity()?, cwd, toString(tty)];
+    values.pushAll(arguments);
+    let data: u8[] = [];
+    for (let i = 0; i < values.length; i += 1) {
+        data.pushAll(utf8(values[i])?);
+        data.push(0);
+    }
+
+    const key = hex(sha256(data));
+    const variables = buildEnvironment()?;
+    for (let i = 0; i < variables.length; i += 1) {
+        data.pushAll(utf8(variables[i])?);
+        data.push(0);
+    }
+
+    return Ok(new Identity {
+        key: key,
+        auth: sha256(data),
+        cwd: cwd,
+        executable: executable
+    });
+}
+
+fn trace(): bool {
+    match environment("TEYRA_DEV_TRACE") {
+        Ok(value) => {
+            return (value ?? "") == "1";
+        },
+        Err(_) => {
+            return false;
+        }
+    }
+}
+
+// The caller always has the ordinary in-process compiler as a fallback,
+// including hosts where sandbox policy disallows Unix sockets.
+export fn tryBuildWorker(arguments: &string[]): Result<int | null, string> {
+    if arguments.length < 2 || arguments[0] != "build" || !supported(parseArguments(arguments)?)? {
+        return Ok(null);
+    }
+
+    const tty = standardErrorIsTerminal();
+    const id = identity(arguments, tty)?;
+    match contactBuild(id.key, id.auth)? {
+        status: int => {
+            return Ok(status);
+        },
+        null => {},
+    }
+
+    let childArgs = [buildWorkerCommand, tty ? "tty" : "plain"];
+    childArgs.pushAll(arguments);
+    const child = startWithOptions(id.executable, childArgs, id.cwd, [], false, true)?;
+    closeInput(child)?;
+    for (let i = 0; i < 80; i += 1) {
+        const chunk = poll(child)?;
+        if chunk.closed {
+            if trace() {
+                eprint("local build worker unavailable · compiling in process");
+            }
+
+            return Ok(null);
+        }
+
+        match contactBuild(id.key, id.auth)? {
+            status: int => {
+                return Ok(status);
+            },
+            null => {},
+        }
+
+        waitMillis(10)?;
+    }
+
+    const stopped = stopGroup(child);
+    return Ok(null);
+}
+
+fn idleLimit(): int {
+    const key = "TEYRA_BUILD_WORKER_IDLE_MS";
+    const setting = match environment(key) {
+        Ok(value) => value ?? "",
+        Err(_) => "",
+    };
+
+    return match boundedNumber(setting, key, u64(600000)) {
+        Ok(ms) => ms,
+        Err(_) => 600000,
+    };
+}
+
+export fn serveBuilds(
+    raw: &string[],
+    execute: fn(&string[]): Result<int, string>
+): Result<int, string> {
+    if raw.length < 4 || (raw[1] != "tty" && raw[1] != "plain") {
+        return Err("invalid build worker");
+    }
+
+    let arguments: string[] = [];
+    for (let i = 2; i < raw.length; i += 1) {
+        arguments.push(raw[i]);
+    }
+
+    if arguments[0] != "build" || !supported(parseArguments(arguments)?)? {
+        return Err("unsupported build worker job");
+    }
+
+    const tty = raw[1] == "tty";
+    const id = identity(arguments, tty)?;
+    const listener = openListener(id.key)?;
+    defer {
+        listener.closeListener();
+    }
+
+    setBuildTerminal(tty);
+    beginBuildSession();
+    beginReceiptSession();
+    // Bound stale workers even when a project keeps changing indefinitely.
+    const limit = idleLimit();
+    let idle = 0;
+    for (let i = 0; i < 96; i += 1) {
+        const client = listener.request(id.auth, id.cwd, idle);
+        // An environment change must retire the old graph instead of
+        // extending the lifetime of several multi-gigabyte compiler jobs.
+        if client < 0 {
+            break;
+        }
+
+        if !routeBuildOutput(client) {
+            return Err("cannot open compiler output");
+        }
+
+        if trace() {
+            eprint("local build worker · request " + toString(i + 1));
+        }
+
+        clearBuildCandidate();
+        let success = false;
+        match execute(arguments) {
+            Ok(code) => {
+                success = code == 0;
+            },
+            Err(message) => {
+                eprint("error: " + message);
+            },
+        }
+
+        clearBuildCandidate();
+        if !finishBuildOutput(client, success) {
+            break;
+        }
+
+        idle = limit > 120000 && !hasBuildBaseline() ? 120000 : limit;
+    }
+
+    return Ok(0);
+}

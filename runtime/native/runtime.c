@@ -24,6 +24,7 @@ _Static_assert(sizeof(float)==4 && sizeof(double)==8 && FLT_RADIX==2 && FLT_MANT
 #include <shellapi.h>
 #include <bcrypt.h>
 #else
+#include <pthread.h>
 #include <dirent.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -52,6 +53,9 @@ typedef struct { size_t len; uint16_t *data; } VStr;
    String hashing and equality are Teyra code in std/hash; the runtime keeps
    no cached fingerprint or second key state. */
 typedef struct { _Atomic size_t references; } VStrPayload;
+/* compiler/llvm/data.te emits this exact count for program-lifetime
+   literals. Sharing immutable literals must not dirty the payload page. */
+#define VR_LITERAL_REFERENCES (UINT64_C(1) << 62)
 typedef void (*VClone)(void *, const void *, void *);
 typedef void (*VDrop)(void *, void *);
 /* Null clone and drop callbacks mark elements copied bitwise without cleanup. */
@@ -76,45 +80,51 @@ static void array_release_data(VArr *a) {
 /* Hosted entrypoints enable this cache on threads whose teardown drains it.
    Dev modules use direct allocation so their images can unload. */
 #if !defined(TEYRA_DEV_MODULE)
-enum { EMPTY_ARRAY_CACHE_LIMIT = 64 };
+/* Reuse exact cell sizes. drop_next shares storage with cap while a tree
+   is drained, so only the length of still-present inline data is a safe
+   lower bound on the allocation. Never retain an external element buffer. */
+enum { ARRAY_CACHE_LIMIT = 64, ARRAY_CACHE_BINS = 5 };
 typedef struct {
-    VArr *slots[EMPTY_ARRAY_CACHE_LIMIT];
-    unsigned count;
+    VArr *slots[ARRAY_CACHE_BINS][ARRAY_CACHE_LIMIT];
+    unsigned count[ARRAY_CACHE_BINS];
     unsigned limit;
-} EmptyArrayCache;
-static _Thread_local EmptyArrayCache empty_arrays;
+} ArrayCache;
+static _Thread_local ArrayCache arrays;
 void vr_array_cache_enter(void) {
-    empty_arrays.limit = EMPTY_ARRAY_CACHE_LIMIT;
+    arrays.limit = ARRAY_CACHE_LIMIT;
 }
-
-static VArr *take_empty_array(void) {
-    EmptyArrayCache *cache = &empty_arrays;
-    if(!cache->count)return NULL;
-    return cache->slots[--cache->count];
+static VArr *take_array(size_t bytes) {
+    if(bytes>32 || bytes%8)return NULL;
+    const size_t bin=bytes/8;
+    ArrayCache *cache=&arrays;
+    if(!cache->count[bin])return NULL;
+    return cache->slots[bin][--cache->count[bin]];
 }
-static int keep_empty_array(VArr *a) {
-    EmptyArrayCache *cache = &empty_arrays;
-    if(cache->count == cache->limit)return 0;
-    cache->slots[cache->count++] = a;
+static int keep_array(VArr *a,size_t bytes) {
+    if(bytes>32 || bytes%8)return 0;
+    const size_t bin=bytes/8;
+    ArrayCache *cache=&arrays;
+    if(cache->count[bin]==cache->limit)return 0;
+    cache->slots[bin][cache->count[bin]++]=a;
     return 1;
 }
-static void finish_empty_arrays(void) {
-    empty_arrays.limit = 0;
-    while(empty_arrays.count)free(empty_arrays.slots[--empty_arrays.count]);
+static void finish_array_cache(void) {
+    arrays.limit=0;
+    for(size_t bin=0;bin<ARRAY_CACHE_BINS;bin++)
+        while(arrays.count[bin])free(arrays.slots[bin][--arrays.count[bin]]);
 }
 #else
 void vr_array_cache_enter(void) {}
-static VArr *take_empty_array(void) { return NULL; }
-static int keep_empty_array(VArr *a) { (void)a; return 0; }
-static void finish_empty_arrays(void) {}
+static VArr *take_array(size_t bytes) { (void)bytes; return NULL; }
+static int keep_array(VArr *a,size_t bytes) { (void)a; (void)bytes; return 0; }
+static void finish_array_cache(void) {}
 #endif
 
 static void array_release(VArr *a) {
     if(!a)return;
-    /* Empty arrays that never held a buffer have the same allocation size. */
-    if(a->len==0 && a->cap==0 && keep_empty_array(a))return;
+    const size_t bytes=array_is_inline(a)?a->len*a->width:0;
     array_release_data(a);
-    free(a);
+    if(!keep_array(a,bytes))free(a);
 }
 typedef struct {
     int32_t (*get)(const uint16_t *, size_t, int32_t);
@@ -331,11 +341,94 @@ _Noreturn void vr_fail(int32_t code) {
         case 18: message = "cannot restore execution context inside synchronous context"; break;
         case 19: message = "invalid native dispatch state"; break;
         case 20: message = "invalid atomic order or width"; break;
+        case 21: message = "thread stack limit reached"; break;
     }
     fprintf(stderr, "Teyra runtime error: %s\n", message);
     fflush(NULL);
     exit(70);
 }
+/* Check the actual thread on every entry that can extend the call chain.
+   Stack discovery can allocate on glibc, so keep it out of the hot path.
+   Re-discover on a switch to an unrelated stack on the same thread. */
+typedef struct { uintptr_t low, high, stop; } VrStackBounds;
+static _Thread_local VrStackBounds vr_stack_bounds;
+
+#if defined(__APPLE__)
+/* Darwin resolves a thread-local address via a function call. Only the
+   process-lifetime main stack can be cached by address alone: a worker's
+   mapping may be reused with different bounds after pthread_exit. */
+static _Atomic(uintptr_t) vr_main_stack_stop = UINTPTR_MAX;
+static _Atomic(uintptr_t) vr_main_stack_high;
+#endif
+
+static __attribute__((noinline)) void vr_stack_discover(uintptr_t sp) {
+    uintptr_t low = 0, high = 0;
+#if defined(__APPLE__)
+    pthread_t thread = pthread_self();
+    high = (uintptr_t)pthread_get_stackaddr_np(thread);
+    size_t size = pthread_get_stacksize_np(thread);
+    if (high >= size) low = high - size;
+#elif defined(_WIN32)
+    MEMORY_BASIC_INFORMATION region;
+    if (VirtualQuery((void *)sp, &region, sizeof(region))) {
+        low = (uintptr_t)region.AllocationBase;
+        high = (uintptr_t)region.BaseAddress + region.RegionSize;
+    }
+#elif defined(__linux__) || defined(__ANDROID__)
+    pthread_attr_t attr;
+    if (!pthread_getattr_np(pthread_self(), &attr)) {
+        void *base = NULL;
+        size_t bytes = 0;
+        if (!pthread_attr_getstack(&attr, &base, &bytes)) {
+            low = (uintptr_t)base;
+            high = low + bytes;
+        }
+        pthread_attr_destroy(&attr);
+    }
+#endif
+    const int known = low && sp >= low && sp < high;
+    if (!known) {
+        /* No OS bounds available. Limit additional descent from this entry. */
+        high = sp + 4096;
+        low = sp > 512 * 1024 ? sp - 512 * 1024 : 0;
+    }
+    uintptr_t reserve = 272 * 1024;
+    if (reserve > (high - low) * 3 / 4) reserve = (high - low) * 3 / 4;
+    vr_stack_bounds = (VrStackBounds){low, high, low + reserve};
+#if defined(__APPLE__)
+    if (known && pthread_main_np()) {
+        /* Either initial value makes the fast check fail closed. Workers
+           and alternate stacks always use their own thread-local bounds. */
+        atomic_store_explicit(&vr_main_stack_stop, low + reserve, memory_order_relaxed);
+        atomic_store_explicit(&vr_main_stack_high, high, memory_order_relaxed);
+    }
+#endif
+}
+
+#if defined(__APPLE__)
+__attribute__((noinline))
+#endif
+static void vr_stack_check_thread(uintptr_t sp) {
+    if (sp < vr_stack_bounds.low || sp >= vr_stack_bounds.high) vr_stack_discover(sp);
+    if (sp < vr_stack_bounds.stop) vr_fail(21);
+}
+
+void vr_stack_check(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    uintptr_t sp;
+    __asm__ volatile ("mov %0, sp" : "=r"(sp));
+#else
+    unsigned char marker;
+    const uintptr_t sp = (uintptr_t)&marker;
+#endif
+#if defined(__APPLE__)
+    const uintptr_t stop = atomic_load_explicit(&vr_main_stack_stop, memory_order_relaxed);
+    const uintptr_t high = atomic_load_explicit(&vr_main_stack_high, memory_order_relaxed);
+    if (sp >= stop && sp < high) return;
+#endif
+    vr_stack_check_thread(sp);
+}
+
 /* Hosted atomics use the C11 builtins with a dynamic order argument. The
    Teyra surface validates the order enum first; these checks keep a corrupted
    or forged code from reaching an undefined C11 memory order. */
@@ -507,13 +600,15 @@ static int str_payload_try_retain(const uint16_t *data) {
     size_t references=atomic_load_explicit(&payload->references,memory_order_relaxed);
     for(;;) {
         if(!references)vr_fail(12);
-        if(references==SIZE_MAX)return 0;
+        if(references==VR_LITERAL_REFERENCES)return 1;
+        if(references==VR_LITERAL_REFERENCES-1 || references==SIZE_MAX)return 0;
         if(atomic_compare_exchange_weak_explicit(&payload->references,&references,references+1,
                 memory_order_relaxed,memory_order_relaxed))return 1;
     }
 }
 static void str_payload_release(const uint16_t *data) {
     VStrPayload *payload=str_payload(data);
+    if(atomic_load_explicit(&payload->references,memory_order_relaxed)==VR_LITERAL_REFERENCES)return;
     size_t references=atomic_fetch_sub_explicit(&payload->references,1,memory_order_acq_rel);
     if(!references)vr_fail(12);
     if(references==1)free(payload);
@@ -562,6 +657,11 @@ static VStr *str_new_with_length(size_t length) {
     value->len=length;value->data=str_payload_new(length);
     return value;
 }
+void *vr_temp_alloc(uint64_t bytes) {
+    if (bytes > SIZE_MAX) vr_fail(4);
+    return allocate(1, (size_t)bytes);
+}
+void vr_temp_free(void *data) { free(data); }
 void *vr_coro_alloc(size_t size){return allocate(1,size);}
 void vr_coro_free(void *data){free(data);}
 /* Exact scaled clocks without target-specific C __int128. */
@@ -908,7 +1008,7 @@ VArr *vr_arr_new(const void *data, size_t len, size_t width, VClone clone, VDrop
     int inline_data=bytes<=VR_INLINE_ARRAY_LIMIT;
     size_t tail=inline_data?(bytes?bytes:1):1;
     if(offset>SIZE_MAX-tail)vr_fail(4);
-    VArr *a=len==0 ? take_empty_array() : NULL;
+    VArr *a=take_array(inline_data?bytes:0);
     if(!a)a=allocate(1,offset+tail);
     a->len=a->cap=len;a->width=width;a->clone=clone;a->drop=drop;
     a->data=inline_data?array_inline_data(a):allocate(len,width);
@@ -953,13 +1053,37 @@ void vr_weak_drop_in(VShared *s,void *context) {(void)context;vr_weak_drop(s);}
 _Static_assert(offsetof(VBox,data)%_Alignof(max_align_t)==0,"Teyra box payload alignment");
 enum { WORK_ARRAY, WORK_BOX };
 typedef struct { int kind; const void *source; void *target; } OwnershipJob;
-typedef struct { union { OwnershipJob *items; uintptr_t drop_head; }; size_t len, cap; } ArrayWork;
+/* A single pending array or box copy fits in the existing three-word
+   context. Spill to an iterative work list only when a second job arrives.
+   Generated code tests the last word for zero, including across FFI calls. */
+enum { ONE_ARRAY = 1, ONE_BOX = 2, FIRST_WORK_CAPACITY = 16 };
+typedef struct {
+    union {
+        struct { OwnershipJob *items; size_t len; };
+        struct { const void *source; void *target; };
+        uintptr_t drop_head;
+    };
+    size_t cap;
+} ArrayWork;
 _Static_assert(sizeof(ArrayWork)==24 && offsetof(ArrayWork,cap)==16, "Teyra ownership work context ABI");
+static OwnershipJob single_job(const ArrayWork *work) {
+    return (OwnershipJob){work->cap==ONE_ARRAY ? WORK_ARRAY : WORK_BOX,work->source,work->target};
+}
 static void ownership_job(ArrayWork *work,int kind,const void *source,void *target) {
     if(work->cap==SIZE_MAX)vr_fail(8);
+    if(!work->cap) {
+        work->source=source;work->target=target;
+        work->cap=kind==WORK_ARRAY ? ONE_ARRAY : ONE_BOX;
+        return;
+    }
+    if(work->cap==ONE_ARRAY || work->cap==ONE_BOX) {
+        OwnershipJob first=single_job(work);
+        work->items=allocate(FIRST_WORK_CAPACITY,sizeof(OwnershipJob));
+        work->items[0]=first;work->len=1;work->cap=FIRST_WORK_CAPACITY;
+    }
     if(work->len==work->cap) {
         if(work->cap>SIZE_MAX/2/sizeof(OwnershipJob)) vr_fail(4);
-        size_t cap=work->cap?work->cap*2:16;
+        size_t cap=work->cap*2;
         OwnershipJob *items=realloc(work->items,cap*sizeof(OwnershipJob));if(!items) vr_fail(4);
         work->items=items;work->cap=cap;
     }
@@ -1011,8 +1135,17 @@ VArr *vr_arr_clone_in(const VArr *a,void *context) {
 }
 __attribute__((noinline)) static void drain_clone_work(void *context) {
     ArrayWork *work=context;if(work->cap==SIZE_MAX)vr_fail(8);
-    while(work->len) {
-        OwnershipJob job=work->items[--work->len];
+    while(work->cap) {
+        OwnershipJob job;
+        if(work->cap==ONE_ARRAY || work->cap==ONE_BOX) {
+            job=single_job(work);
+            *work=(ArrayWork){0};
+        } else {
+            if(!work->len) {
+                free(work->items);*work=(ArrayWork){0};break;
+            }
+            job=work->items[--work->len];
+        }
         if(job.kind==WORK_ARRAY) {
             const VArr *source=job.source;VArr *target=job.target;
             if(!source->clone){if(source->len)memcpy(target->data,source->data,source->len*source->width);continue;}
@@ -1025,7 +1158,6 @@ __attribute__((noinline)) static void drain_clone_work(void *context) {
             VBox *box=box_header(job.target);box->type->clone(box->data,job.source,context);
         }
     }
-    free(work->items);*work=(ArrayWork){0};
 }
 void vr_clone_finish(void *context) {
     ArrayWork *work=context;
@@ -1602,6 +1734,17 @@ static void array_reserve(VArr *a,size_t capacity) {
 void vr_arr_append_all(VArr *a,VArr *insert) {
     if(a==insert || a->width!=insert->width || insert->len>INT32_MAX-a->len) vr_fail(4);
     size_t length=a->len+insert->len;
+    /* The input is consumed. Move its buffer if the destination would
+       otherwise have to allocate and copy all those same elements. */
+    if(!a->len && insert->len>a->cap && !array_is_inline(insert)) {
+        array_release_data(a);
+        a->data=insert->data;
+        a->len=insert->len;
+        a->cap=insert->cap;
+        insert->data=NULL;
+        array_release(insert);
+        return;
+    }
     array_reserve(a,length);
     if(insert->len) memcpy(a->data+a->len*a->width,insert->data,insert->len*a->width);
     a->len=length;
@@ -1731,9 +1874,9 @@ VArr *vr_string_array_restore(uint64_t word) {return (VArr *)(uintptr_t)word;}
 void vr_managed_thread_exit(void) {
     if(context_head || task_current || task_running || dispatch_running || dispatch_head || task_all)vr_fail(15);
     string_header_finish();
-    finish_empty_arrays();
+    finish_array_cache();
 }
-void vr_runtime_end(void) { if(ui_runtime_cleanup){ui_runtime_cleanup();ui_runtime_cleanup=NULL;} task_finish(); if(dispatch_running || dispatch_head || dispatch_tail)vr_fail(19);context_finish(); while(states) {State *s=states;states=s->next;vr_str_drop(s->key);free(s);} string_header_finish(); finish_empty_arrays(); }
+void vr_runtime_end(void) { if(ui_runtime_cleanup){ui_runtime_cleanup();ui_runtime_cleanup=NULL;} task_finish(); if(dispatch_running || dispatch_head || dispatch_tail)vr_fail(19);context_finish(); while(states) {State *s=states;states=s->next;vr_str_drop(s->key);free(s);} string_header_finish(); finish_array_cache(); }
 
 /* Stable out-pointer ABI: all present Result payloads occupy one 8-byte word. */
 typedef struct { uint64_t tag; union { VStr *text; VArr *items; uint64_t address; int32_t integer; uint8_t boolean; double floating; } payload; } VResult;
@@ -1940,6 +2083,32 @@ void vr_text_c_utf8(VResult *out, const VStr *text) {
         return;
     }
     *out = (VResult){.tag = 1, .payload.address = (uint64_t)(uintptr_t)encoded};
+}
+
+/* Hosted u8 arrays have one native cell per element. A foreign byte
+   buffer is packed. Conversion never aliases the input or adopts its owner. */
+__attribute__((visibility("hidden")))
+void vr_ffi_read_bytes(VResult *out, uint64_t address, int32_t length) {
+    if (length < 0) { result_error(out, "negative byte count"); return; }
+    if (!address && length) { result_error(out, "null pointer"); return; }
+    const uint8_t *source = (const uint8_t *)(uintptr_t)address;
+    VArr *values = vr_arr_new(NULL, (size_t)length, sizeof(uint64_t), NULL, NULL);
+    for (int32_t i = 0; i < length; ++i) {
+        uint64_t cell = 0;
+        memcpy(&cell, source + i, 1);
+        memcpy(values->data + (size_t)i * sizeof(cell), &cell, sizeof(cell));
+    }
+    *out = (VResult){.tag = 1, .payload.items = values};
+}
+
+__attribute__((visibility("hidden")))
+void vr_ffi_pack_bytes(uint64_t *out, const VArr *values) {
+    if (values->width != sizeof(uint64_t) || values->len > INT32_MAX) vr_fail(4);
+    uint8_t *packed = allocate(values->len + 1, 1);
+    for (size_t i = 0; i < values->len; ++i)
+        packed[i] = values->data[i * sizeof(uint64_t)];
+    packed[values->len] = 0;
+    *out = (uint64_t)(uintptr_t)packed;
 }
 
 void vr_text_from_utf8(VResult *out, const VArr *bytes) {

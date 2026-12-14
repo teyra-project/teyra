@@ -15,17 +15,21 @@
 
 #include "llvm-c/Core.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ModuleSummaryAnalysis.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ModuleSummaryIndex.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
+#include "llvm/LTO/LTO.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
@@ -524,6 +528,115 @@ static bool writeIndependentPartitions(llvm::Module &module, const PartitionPlan
 }
 #endif
 
+// Write a distributed ThinLTO index for each part of this one verified module.
+// The final backend runs in Clang, where -fstack-usage measures each generated
+// machine frame. The in-linker ThinLTO backend cannot emit separate reports.
+static llvm::Error indexPartitions(llvm::StringRef prefix, unsigned parts) {
+    llvm::lto::Config config;
+    config.OptLevel = 3;
+    config.DiagHandler = [](const llvm::DiagnosticInfo &info) {
+        llvm::DiagnosticPrinterRawOStream printer(llvm::errs());
+        info.print(printer);
+        llvm::errs() << '\n';
+    };
+    std::vector<std::unique_ptr<llvm::MemoryBuffer>> buffers;
+    llvm::StringSet<> definitions;
+    auto backend = llvm::lto::createWriteIndexesThinBackend(
+        llvm::hardware_concurrency(parts), "", "", "", false, nullptr, nullptr);
+    llvm::lto::LTO link(std::move(config), std::move(backend));
+    for (unsigned part = 0; part < parts; ++part) {
+        auto path = prefix.str() + std::to_string(part) + ".o";
+        auto buffer = llvm::MemoryBuffer::getFile(path);
+        if (!buffer)
+            return llvm::errorCodeToError(buffer.getError());
+        buffers.push_back(std::move(*buffer));
+        auto input = llvm::lto::InputFile::create(buffers.back()->getMemBufferRef());
+        if (!input)
+            return input.takeError();
+        std::vector<llvm::lto::SymbolResolution> resolutions;
+        resolutions.reserve((*input)->symbols().size());
+        for (const auto &symbol : (*input)->symbols()) {
+            auto &resolution = resolutions.emplace_back();
+            if (symbol.isUndefined())
+                continue;
+            // Only locals exposed by the splitter are private to this link.
+            // Preserve the complete external ABI for the runtime and FFI.
+            resolution.VisibleToRegularObj = symbol.getVisibility() != llvm::GlobalValue::HiddenVisibility;
+            resolution.Prevailing = definitions.insert(symbol.getName()).second;
+            if (!resolution.Prevailing && !symbol.isWeak())
+                return llvm::createStringError("duplicate definition in ThinLTO partitions");
+            resolution.FinalDefinitionInLinkageUnit = resolution.Prevailing && !symbol.isWeak();
+        }
+        if (auto err = link.add(std::move(*input), resolutions))
+            return err;
+    }
+    link.getMaxTasks();
+    return link.run(nullptr);
+}
+
+static int finishPartitions(llvm::StringRef prefix, unsigned parts, bool checked) {
+    if (checked) {
+        if (auto err = indexPartitions(prefix, parts)) {
+            llvm::logAllUnhandledErrors(std::move(err), llvm::errs(), "ThinLTO index: ");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// After inlining, several source-level entry checks can test one and the
+// same machine frame. Keep the dominating check and every function entry.
+// Only the final, measured, fixed-frame Apple Silicon codegen path is eligible.
+static void coalesceFrameChecks(llvm::Module &module) {
+    auto *guard = module.getFunction("vr_stack_check");
+    if (!guard || !guard->isDeclaration() || !guard->getReturnType()->isVoidTy() ||
+        guard->arg_size() != 0 || guard->isVarArg() || !module.getTargetTriple().isMacOSX() ||
+        module.getTargetTriple().getArch() != llvm::Triple::aarch64)
+        return;
+
+    for (auto &function : module) {
+        if (function.isDeclaration() || function.hasPersonalityFn() ||
+            function.hasFnAttribute(llvm::Attribute::Naked))
+            continue;
+        llvm::CallInst *entry = nullptr;
+        for (auto &inst : function.getEntryBlock()) {
+            auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+            if (call && call->getCalledFunction() == guard && !call->hasOperandBundles()) {
+                entry = call;
+                break;
+            }
+        }
+        if (!entry)
+            continue;
+
+        llvm::SmallVector<llvm::CallInst *, 8> redundant;
+        bool fixed = true;
+        for (auto &block : function) {
+            for (auto &inst : block) {
+                if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
+                    if (!alloca->isStaticAlloca() || alloca->isUsedWithInAlloca() || alloca->isSwiftError())
+                        fixed = false;
+                }
+                auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+                if (!call)
+                    continue;
+                auto *callee = call->getCalledFunction();
+                if (call->isInlineAsm() || call->hasFnAttr(llvm::Attribute::ReturnsTwice) ||
+                    !llvm::isa<llvm::CallInst>(call) ||
+                    (callee && (callee->getName().starts_with("llvm.stack") ||
+                                callee->getName().starts_with("llvm.coro."))))
+                    fixed = false;
+                if (callee == guard && call != entry && !call->hasOperandBundles() &&
+                    llvm::isa<llvm::CallInst>(call))
+                    redundant.push_back(llvm::cast<llvm::CallInst>(call));
+            }
+        }
+        if (fixed)
+            for (auto *check : redundant)
+                check->eraseFromParent();
+    }
+}
+
 static unsigned compactWorkerLimit() {
 #ifdef __APPLE__
     // A wide compact link can keep more LLVM contexts and imports resident.
@@ -541,17 +654,20 @@ int main(int argc, char **argv) {
     if (argc == 2 && llvm::StringRef(argv[1]) == "--version") {
         unsigned major, minor, patch;
         LLVMGetVersion(&major, &minor, &patch);
-        llvm::outs() << "teyra-llvm-release/v3 " << major << '.' << minor << '.' << patch << '\n';
+        llvm::outs() << "teyra-llvm-release/v4 " << major << '.' << minor << '.' << patch << '\n';
         return 0;
     }
     const llvm::StringRef mode(argc > 1 ? argv[1] : "");
-    const bool compact = argc == 6 && mode == "thin-compact";
-    const bool thin = (argc == 6 && mode == "thin") || compact;
-    const bool weighted = argc == 5 && mode == "weighted";
+    const bool checked = argc == 6 && (mode == "thin-checked" || mode == "thin-checked-compact");
+    const bool compact = argc == 6 && (mode == "thin-compact" || mode == "thin-checked-compact");
+    const bool thin = (argc == 6 && mode == "thin") || checked || compact;
+    const bool measured = argc == 5 && mode == "weighted-checked";
+    const bool weighted = measured || (argc == 5 && mode == "weighted");
     if (!thin && !weighted) {
         llvm::errs() << "usage: teyra-llvm-release thin <ir> <prefix> <parts> <target.bc>\n"
                      << "       teyra-llvm-release thin-compact <ir> <prefix> <parts> <target.bc>\n"
-                     << "       teyra-llvm-release weighted <ir> <prefix> <parts>\n";
+                     << "       teyra-llvm-release thin-checked[-compact] <ir> <prefix> <parts> <target.bc>\n"
+                     << "       teyra-llvm-release weighted[-checked] <ir> <prefix> <parts>\n";
         return 2;
     }
     unsigned partitions = 0;
@@ -564,6 +680,8 @@ int main(int argc, char **argv) {
     auto module = readModule(argv[2], context);
     if (!module || (thin && !lowerCoroutines(*module, argv[5])))
         return 1;
+    if (measured)
+        coalesceFrameChecks(*module);
     if (weighted)
         balanceFunctions(*module, partitions);
 
@@ -582,7 +700,7 @@ int main(int argc, char **argv) {
             return 1;
         // Every partition has been verified and closed. Release the large
         // shared LLVM input with the process after all workers have exited.
-        llvm::sys::Process::Exit(0, true);
+        llvm::sys::Process::Exit(finishPartitions(prefix, partitions, checked), true);
     }
 #endif
 
@@ -594,5 +712,5 @@ int main(int argc, char **argv) {
             success = writePartition(*part, path, thin, compact);
         }
     }, false, true);
-    return success && number == partitions ? 0 : 1;
+    return success && number == partitions ? finishPartitions(prefix, partitions, checked) : 1;
 }

@@ -16,7 +16,7 @@ def run(compiler, root, *args, success=True):
         cwd=root,
         text=True,
         capture_output=True,
-        env={**os.environ, "NO_COLOR": "1"},
+        env={**os.environ, "NO_COLOR": "1", "TEYRA_BUILD_PROGRESS": "plain"},
         timeout=120,
     )
     if (proc.returncode == 0) != success:
@@ -67,7 +67,9 @@ def exercise(compiler, root):
     assert len(cached) > 1
     damaged = cached[0]
     original = damaged.read_bytes()
-    tag, key, size, digest = damaged.with_suffix(".meta").read_text().split()
+    tag, key, size, digest, usage_size, usage_digest = damaged.with_suffix(".meta").read_text().split()
+    usage = damaged.with_suffix(".su").read_bytes()
+    assert (int(usage_size), usage_digest) == (len(usage), sha256(usage).hexdigest())
     assert (tag, key, int(size), digest) == ("teyra-object-v2", damaged.stem, len(original), sha256(original).hexdigest())
     damaged.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
     # Pruning a full cache must keep the objects already chosen for this link.
@@ -86,6 +88,17 @@ def exercise(compiler, root):
     assert all(path.is_file() for path in cached)
     assert sum(path.exists() for path in stale) < 512
     assert all(path.exists() == path.with_suffix(".meta").exists() for path in stale)
+
+    # The report is part of the object receipt. An intact object alone cannot
+    # authorize reuse if the reported frame sizes have changed.
+    report = next(p.with_suffix(".su") for p in cached if p.with_suffix(".su").stat().st_size)
+    original_report = report.read_bytes()
+    report.write_bytes(bytes([original_report[0] ^ 1]) + original_report[1:])
+    (root / "dist" / "main").unlink()
+    remeasured = run(compiler, root, *cmd)
+    assert remeasured.stdout.splitlines() == ["7", "yes"], remeasured.stdout
+    assert f"LLVM 1 to compile, {len(cached) - 1} reused" in remeasured.stderr, remeasured.stderr
+    assert report.read_bytes() == original_report
 
     saved, = (root / ".teyra" / "build").glob("functions-*/plan.json")
     old_plan = json.loads(saved.read_text())
@@ -117,6 +130,7 @@ def exercise(compiler, root):
     logic.write_text(updated.replace("return 0;", 'return "invalid";'))
     invalid = run(compiler, root, *cmd, success=False)
     assert "return value has an incompatible type" in invalid.stderr, invalid.stderr
+    assert "logic.te:" in invalid.stderr and "› check types" not in invalid.stderr, invalid.stderr
     retained = subprocess.check_output([root / "dist" / "main"], text=True)
     assert retained.splitlines() == ["10", "changed"], retained
 
@@ -130,7 +144,8 @@ def exercise(compiler, root):
     # A changed signature can introduce new caller diagnostics.
     logic.write_text(updated.replace("fn amount(value: int): int", "fn amount(value: int): string"))
     signature = run(compiler, root, *cmd, success=False)
-    assert "› check types" in signature.stderr and "error:" in signature.stderr, signature.stderr
+    assert "› check types" not in signature.stderr and "error:" in signature.stderr, signature.stderr
+    assert "check affected declarations" in signature.stderr and "logic.te:" in signature.stderr, signature.stderr
 
     # Missing/corrupt previous objects cannot authorize a focused link.
     logic.write_text(updated)

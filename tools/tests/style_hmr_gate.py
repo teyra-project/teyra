@@ -19,7 +19,7 @@ let starts: int = 0;
 
 fn started() {
     starts += 1;
-    draft.set("retained");
+    const _ = draft.set("retained");
 }
 
 fn view(): Node {
@@ -106,8 +106,11 @@ def fixture(compiler, root, log):
         session.expect(f"style|{pid}|1|retained|6|16|9|0", timeout=30)
         edit(main, 'variant="calm"', 'variant="danger"')
         session.expect(f"style|{pid}|1|retained|14|24|9|12", timeout=30)
+        start = len(session.history)
         edit(styles, "50%", "110%")
         session.expect("keyframe percentage", timeout=90)
+        phases = "".join(session.history[start:])
+        assert "kept previous version" in phases and "› check types" not in phases, phases
         save("110%", "50%", "14|24|9|12")
         save("padding: 4", "padding: 40; radius: 30", "14|24|9|12")
         styles.write_text(STYLES)

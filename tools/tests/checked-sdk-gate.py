@@ -55,15 +55,27 @@ def test_workers(compiler, root, environment):
                        '    const view = &owner;\n    let sum = 0;\n'
                        + '    sum += view;\n' * 440 + '    return sum;\n}\n')
     entry.write_text(''.join(helpers) + 'fn main(): int => 0;\n', encoding='utf-8')
-    environment = {**environment, 'TEYRA_SDK_CACHE': 'off'}
+    temp = root / 'reference-packets'
+    temp.mkdir()
+    marker = temp / 'unrelated'
+    marker.write_text('keep', encoding='utf-8')
+    environment = {**environment, 'TEYRA_SDK_CACHE': 'off', 'TMPDIR': str(temp), 'TEMP': str(temp), 'TMP': str(temp)}
+
+    def assert_clean():
+        leftovers = list(temp.glob('teyra-reference-*'))
+        assert not leftovers, leftovers
+        assert marker.read_text(encoding='utf-8') == 'keep'
+
     serial = checked(compiler, entry, {**environment, 'TEYRA_REFERENCE_JOBS': '1'})
     parallel = checked(compiler, entry, environment)
     assert '0 leaves checked by workers' in serial, serial
     assert re.search(r'[1-9]\d* leaves checked by workers', parallel), parallel
+    assert_clean()
     bad = helpers[0].replace('const view = &owner;', 'let local = 1;\n    const view = &local;\n    local = 2;')
     entry.write_text(bad + ''.join(helpers[1:]) + 'fn main(): int => 0;\n', encoding='utf-8')
     serial = checked(compiler, entry, {**environment, 'TEYRA_REFERENCE_JOBS': '1'}, success=False)
     parallel = checked(compiler, entry, environment, success=False)
+    assert_clean()
     assert [line for line in serial.splitlines() if line.startswith('error:')] == [
         line for line in parallel.splitlines() if line.startswith('error:')]
 

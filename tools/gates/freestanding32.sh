@@ -51,6 +51,17 @@ if [ -z "$linker" ]; then
 fi
 
 runner=${TEYRA_FREESTANDING_RUNNER:-}
+# The startup calls main. Exercise the same guard used at generated entries
+# and require the linker to resolve it without a hosted runtime.
+cat > "$out/stack-entry.c" <<'EOF'
+void vr_stack_check(void);
+int main(int argc, void *argv) {
+    (void)argc;
+    (void)argv;
+    vr_stack_check();
+    return 0;
+}
+EOF
 for triple in i686-unknown-none armv7-unknown-none riscv32-unknown-none; do
     runtime="$out/runtime-$triple.o"
     startup="$out/startup-$triple.o"
@@ -62,7 +73,10 @@ for triple in i686-unknown-none armv7-unknown-none riscv32-unknown-none; do
         *) script="$root/runtime/native/linker_riscv32.ld" ;;
     esac
     artifact="$out/app-$triple"
-    if ! "$linker" -nostdlib -static -T "$script" "$startup" "$runtime" -o "$artifact" 2> "$out/$triple-link.err"; then
+    entry="$out/stack-entry-$triple.o"
+    "$clang" --target="$triple" -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
+        -c "$out/stack-entry.c" -o "$entry"
+    if ! "$linker" -nostdlib -static -T "$script" "$startup" "$entry" "$runtime" -o "$artifact" 2> "$out/$triple-link.err"; then
         printf '%s\tLINK FAILED: %s\n' "$triple" "$(head -1 "$out/$triple-link.err")" >> "$summary"
         status=1
         continue

@@ -20,12 +20,22 @@ def interactive(command, root, env, keys):
     try:
         deadline = time.monotonic() + 35
         sent = False
+        watching = False
         while time.monotonic() < deadline:
             if select.select([master], [], [], .1)[0]:
                 output.extend(os.read(master, 65536))
                 if not sent and b"Enter select" in output:
                     os.write(master, keys)
                     sent = True
+                # A PTY can split the following UTF-8 separator between reads.
+                # Decode only through the complete watcher announcement.
+                marker = output.find(b"watching", output.find(b"mobile rebuild"))
+                end = output.find(b"\n", marker) if marker >= 0 else -1
+                if end >= 0:
+                    assert "--dev" in command and process.poll() is None
+                    del output[end + 1:]
+                    watching = True
+                    break
             elif process.poll() is not None:
                 break
         else:
@@ -36,6 +46,10 @@ def interactive(command, root, env, keys):
             attrs[3] &= ~getattr(termios, "PENDIN", 0)
         assert after == before, "terminal settings were not restored"
         assert sent, output
+        if watching:
+            process.terminate()
+            process.wait(timeout=3)
+            return 0, output.decode()
         return process.wait(timeout=3), output.decode()
     finally:
         if process.poll() is None:
@@ -72,7 +86,12 @@ echo "$@" >> "$CALLS"
     output = project / "app/build/outputs/apk/debug"
     output.mkdir(parents=True)
     (project / "app/build.gradle").touch()
-    (project / "gradlew").write_text('echo build >> "$CALLS"\n')
+    # Simulate the checked source report emitted by the Teyra Gradle step.
+    (project / "gradlew").write_text("""echo build >> "$CALLS"
+if [ -n "$TEYRA_DEV_JSX_REPORT" ]; then
+    python3 -c 'import json, pathlib, os; f=pathlib.Path("main.te").resolve(); s=f.read_text(); assert "reject" not in s; pathlib.Path(os.environ["TEYRA_DEV_JSX_REPORT"]).write_text(json.dumps({str(f):s}))'
+fi
+""")
     (output / "output-metadata.json").write_text(json.dumps({
         "applicationId": "test.picker", "elements": [{"outputFile": "app-debug.apk"}],
     }))
@@ -102,6 +121,34 @@ echo "$@" >> "$CALLS"
                             cwd=root, env=env, capture_output=True, input=b"", timeout=10)
     assert direct.returncode == 0 and b"Select device" not in direct.stdout, direct
     assert "-s pixel-2 install" in calls.read_text()
+    calls.unlink()
+    watcher = subprocess.Popen(
+        [cli, "run", "--dev", "--target", "android", "--device", "pixel-2"],
+        cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    def expect(message):
+        deadline = time.monotonic() + 15
+        output = bytearray()
+        while message not in output and time.monotonic() < deadline:
+            if select.select([watcher.stderr], [], [], .1)[0]:
+                block = os.read(watcher.stderr.fileno(), 16384)
+                assert block, output
+                output.extend(block)
+        assert message in output, output
+    try:
+        expect(b"watching")
+        (root / "main.te").write_text("reject")
+        expect(b"kept previous version")
+        assert calls.read_text().count("install -r") == 1
+        (root / "main.te").write_text("fn main(): int => 1;\n")
+        expect(b"restarted application")
+        records = calls.read_text()
+        assert records.count("-s pixel-2 install -r") == 2, records
+        assert records.count("-s pixel-2 shell am start") == 2, records
+        assert records.splitlines().count("build") == 3, records
+    finally:
+        watcher.terminate()
+        watcher.wait(timeout=5)
 
 
 if __name__ == "__main__":

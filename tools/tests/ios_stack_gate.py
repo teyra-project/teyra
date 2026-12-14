@@ -45,13 +45,43 @@ def nested(width, depth):
     return source
 
 
-def compile_case(cli, root, name, source, flags=(), fail=None):
+def rows(width, count):
+    # Each individual array stays below the heap promotion threshold. Keep
+    # all rows live together so the frame gate still sees accumulated spills.
+    children = "\n".join(f'        <Text value="item {i}" />' for i in range(width))
+    body = ""
+    for i in range(count):
+        body += f"    const row{i} = <Column>\n{children}\n    </Column>;\n"
+    body += "    let n = choice;\n"
+    for i in range(count):
+        body += f"    n += match &row{i} {{ Node.Column(v) => i32(v.children.length), _ => i32(0) }};\n"
+    return IMPORT + "export native fn layer0(choice: i32): i32 {\n" + body + "    return n;\n}\n"
+
+
+def paths():
+    # A and B are mutually recursive, but C(1) needs just C -> B -> A.
+    # Permuting the declarations must not affect the safety decision.
+    chain = nested(100, 3)
+    cycle = chain.replace("const result = choice;", "const result = choice > 0 ? layer1(choice - 1) : choice;")
+    cycle = cycle.replace("const result = layer0(choice);", "const result = choice > 0 ? layer0(choice - 1) : choice;")
+    parts = re.findall(r"^(?:export native )?fn layer.*?^}\n", cycle, re.M | re.S)
+    assert len(parts) == 3
+    yield "abc", cycle
+    yield "cba", IMPORT + "".join(reversed(parts))
+    yield "direct", chain
+    callback = chain.replace("fn layer1(choice: i32)", "fn layer1(choice: i32, view: fn(i32): i32)")
+    callback = callback.replace("layer1(choice);", "layer1(choice, layer0);")
+    yield "callback", callback.replace("layer0(choice);", "view(choice);")
+
+
+def compile_case(cli, root, name, source, flags=(), fail=None, *, android=False):
     folder = root / name
     folder.mkdir()
     (folder / "probe.te").write_text(source)
-    dest = folder / "probe.dylib"
+    dest = folder / ("probe.so" if android else "probe.dylib")
+    target = "aarch64-linux-android33" if android else "aarch64-apple-ios15.0"
     result = subprocess.run(
-        [cli, "build", "probe.te", "--lib", *flags, "--target", "aarch64-apple-ios15.0", "-o", dest],
+        [cli, "build", "probe.te", "--lib", *flags, "--target", target, "-o", dest],
         cwd=folder, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180,
     )
     if fail:
@@ -67,10 +97,13 @@ def compile_case(cli, root, name, source, flags=(), fail=None):
     # The module also includes foreign entry stubs and callback adapters.
     # Check every Teyra body from the fixture and every outlined return.
     definitions = re.findall(r"^define .*?@vf_([0-9a-f]+)([^\n]+)", ir, re.M)
+    if android:
+        assert "__chkstk_darwin" not in ir, "Darwin-only stack probe on Android"
     checked = 0
     for encoded, suffix in definitions:
         if b"probe.te:" in bytes.fromhex(encoded) or suffix.startswith(".return."):
-            assert '"probe-stack"="__chkstk_darwin"' in suffix, suffix
+            if not android:
+                assert '"probe-stack"="__chkstk_darwin"' in suffix, suffix
             checked += 1
     assert checked >= 7 + 8 + 32, checked
     sizes = {}
@@ -114,6 +147,12 @@ if __name__ == "__main__":
                 # Account for changes in Node's layout. The estimated local
                 # storage fits, but backend spills should exceed 256 KiB.
                 width = 40 * 280000 // row_size
-                compile_case(compiler, directory, "frame", nested(width, 1), fail="after code generation")
-            compile_case(compiler, directory, "wide-" + profile, nested(300, 1), args, "local storage before LLVM")
+                compile_case(compiler, directory, "frame", rows(width // 2, 2), fail="after code generation")
+            compile_case(compiler, directory, "wide-" + profile, rows(100, 3), args, "local storage before LLVM")
+        # Heap promotion removes the row buffer, but the remaining backend
+        # spills in the original 300-child example still exceed the limit.
+        compile_case(compiler, directory, "wide-spills", nested(300, 1), fail="after code generation")
+        for name, source in paths():
+            for mode, flags in [("default", ()), ("dev", ("--dev",))]:
+                compile_case(compiler, directory, name + "-" + mode, source, flags, "call path")
         compile_case(compiler, directory, "chain", nested(48, 9), fail="iOS direct call path")

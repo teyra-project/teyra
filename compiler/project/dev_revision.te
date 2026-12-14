@@ -1,0 +1,502 @@
+// Sparse semantic pass for a source- and object-verified development revision.
+import { eprint } from "std/io";
+import { environment } from "../host/platform/io";
+import { Map } from "std/maps";
+import { clone } from "std/memory";
+import { toString, startsWith } from "std/text";
+import { DeclarationError } from "../semantic/declarations";
+import { Diagnostic } from "../diagnostics";
+import { TypeKind } from "../ast";
+import { ModuleGraph } from "../modules";
+import { MacroProject } from "../macro/project";
+import { LexExtension } from "../lexer_extension";
+import { ModuleTokenStreams } from "../const_eval";
+import { NominalFrontend } from "../semantic/nominal_world";
+import { CheckedSignatures } from "../semantic/signatures";
+import { ProjectChecker, CheckedLambda, CheckedFieldDefault } from "../semantic/project_checker";
+import { CheckedFunctionBody } from "../semantic/function_body";
+import { TypeStore, SemanticType } from "../semantic/types";
+import { CheckedNativeOptions, emitDevRevision } from "../llvm/project";
+import { StackPatch } from "../native/stack_usage";
+import { ProjectFrontend } from "./frontend";
+import { ProjectQueryScheduler } from "./query_scheduler";
+import { DevIndex, DevNode } from "./dev_data";
+import {
+    devNames,
+    devDependencies,
+    devClosures,
+    DevChanges,
+    retainedSignatures,
+    expandConsumers
+} from "./dev_index";
+
+export const liveSignatureChanged = "live function signature changed · restart required";
+
+// Only diagnostics produced by the ordinary semantic checker are final.
+// Cache/identity conflicts and incomplete lowering still request a full pass.
+fn rejected<Hook: LexExtension>(
+    checker: &ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>,
+    node: &DevNode,
+    error: &Diagnostic,
+    issue: &mut DeclarationError | null
+): string {
+    if !checker.retainedConflict() {
+        issue = new DeclarationError {
+            module: checker.errorModule(node.module),
+            span: clone(error.span),
+            message: error.message,
+            related: clone(error.related)
+        };
+    }
+
+    return error.message;
+}
+
+fn checkField<Hook: LexExtension>(
+    checker: &mut ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>,
+    scheduler: &mut ProjectQueryScheduler,
+    store: &mut TypeStore,
+    frontend: &mut ProjectFrontend,
+    node: &DevNode,
+    issue: &mut DeclarationError | null
+): Result<null, string> {
+    const natives = &frontend.declarations.natives;
+    for (let i = 0; i < natives.length; i += 1) {
+        const native = &natives[i];
+        if native.module != node.module || native.item != node.item
+            || native.definition.parameters.length != 0 {
+            continue;
+        }
+
+        const root = store.internType(SemanticType.Named(native.definition.name))?;
+        match scheduler.checkConcreteDefault(
+            checker,
+            store,
+            frontend.catalog.world,
+            native,
+            node.field,
+            root,
+            native.span
+        ) {
+            Ok(_) => {
+                return Ok(null);
+            },
+            Err(error) => {
+                return Err(rejected(checker, node, error, issue));
+            },
+        }
+    }
+
+    return Err("development field owner changed");
+}
+
+fn checkFunction<Hook: LexExtension>(
+    checker: &mut ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>,
+    scheduler: &mut ProjectQueryScheduler,
+    store: &mut TypeStore,
+    frontend: &mut ProjectFrontend,
+    node: &DevNode,
+    header: bool,
+    issue: &mut DeclarationError | null
+): Result<null, string> {
+    let offset = 0;
+    for (let m = 0; m < node.module; m += 1) {
+        offset += frontend.declarations.modules[m].functions.length;
+    }
+
+    const functions = &frontend.declarations.modules[node.module].functions;
+    const position = node.declaration - offset;
+    if position < 0 || position >= functions.length || functions[position].item != node.item {
+        return Err("development declaration identity changed");
+    }
+
+    const draft = &functions[position];
+    if header && (draft.overloadCount != 1 || draft.methodName == "main" || draft.owner != null) {
+        return Err("changed overload or entry point");
+    }
+
+    if header {
+        match checker.checkDeclarationDefaults(
+            store,
+            frontend.catalog.world,
+            node.declaration,
+            node.module,
+            draft.span
+        ) {
+            Ok(_) => {},
+            Err(error) => {
+                return Err(rejected(checker, node, error, issue));
+            },
+        }
+    }
+
+    const span = clone(draft.span);
+    let instance = -1;
+    match scheduler.seedConcrete(
+        checker,
+        store,
+        frontend.catalog.world,
+        node.declaration,
+        false,
+        span
+    ) {
+        Ok(found) => {
+            instance = found ?? -1;
+        },
+        Err(error) => {
+            return Err(rejected(checker, node, error, issue));
+        },
+    }
+
+    if instance < 0 {
+        return Err("development specialization is not concrete");
+    }
+
+    match scheduler.complete(checker, store, frontend.catalog.world, instance, span) {
+        Ok(_) => {},
+        Err(error) => {
+            return Err(rejected(checker, node, error, issue));
+        },
+    }
+
+    return Ok(null);
+}
+
+fn bindAffected(
+    index: &mut DevIndex,
+    changes: &DevChanges,
+    bodies: &CheckedFunctionBody[],
+    defaults: &CheckedFieldDefault[],
+    live: bool
+): Result<null, string> {
+    for (let i = 0; i < changes.affected.length; i += 1) {
+        const id = changes.affected[i];
+        let node = &mut index.nodes[id];
+        let found = false;
+        if node.declaration >= 0 {
+            for (let j = 0; j < bodies.length; j += 1) {
+                const body = &bodies[j];
+                if body.declaration != node.declaration {
+                    continue;
+                }
+
+                if found || body.item != node.item || body.module != node.module || body.foreign
+                    || body.scopedBorrow || body.predicate != null
+                    || body.state.checked.dynamicRequestsView().length > 0 {
+                    return Err("development function requires complete checking");
+                }
+
+                if body.signature != node.signature || body.logicalResult != node.logical
+                    || body.name != node.name {
+                    if live {
+                        return Err(liveSignatureChanged);
+                    }
+
+                    if !changes.headers.has(id) {
+                        return Err("inferred contract changed: " + node.name);
+                    }
+                }
+
+                found = true;
+                node.name = clone(body.name);
+                node.signature = body.signature;
+                node.logical = body.logicalResult;
+            }
+        } else {
+            for (let j = 0; j < defaults.length; j += 1) {
+                const value = &defaults[j];
+                if value.name == node.name && value.signature == node.signature
+                    && value.result == node.logical && value.field == node.field
+                    && value.module == node.module && value.item == node.item {
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        if !found {
+            return Err("affected declaration was not checked: " + node.name);
+        }
+    }
+
+    return Ok(null);
+}
+
+fn addImports(deps: &int[], imports: &mut int[], seen: &mut Map<int, bool>) {
+    for (let i = 0; i < deps.length; i += 1) {
+        if seen.insert(deps[i], true) {
+            imports.push(deps[i]);
+        }
+    }
+}
+
+fn checkedImports(
+    index: &mut DevIndex,
+    changes: &DevChanges,
+    bodies: &CheckedFunctionBody[],
+    defaults: &CheckedFieldDefault[],
+    lambdas: &CheckedLambda[]
+): Result<int[], string> {
+    let names = devNames(index);
+    const closures = devClosures(lambdas);
+    let seen = Map<int, bool>.make();
+    let imports: int[] = [];
+    for (let i = 0; i < changes.affected.length; i += 1) {
+        seen.set(changes.affected[i], true);
+    }
+    // Give new parameter initializers their own durable edges. A subsequent
+    // body edit of their owner must not erase the initializer's dependencies.
+    for (let i = 0; i < defaults.length; i += 1) {
+        const value = &defaults[i];
+        if names.has(value.name) || !startsWith(value.name, "@default:param:") {
+            continue;
+        }
+
+        names.set(value.name, index.nodes.length);
+        index.nodes.push(
+            new DevNode {
+                name: value.name,
+                module: value.module,
+                item: value.item,
+                field: value.field,
+                signature: value.signature,
+                logical: value.result
+            }
+        );
+    }
+
+    for (let i = 0; i < bodies.length; i += 1) {
+        const body = &bodies[i];
+        const id = names.get(body.name) ?? -1;
+        if id < 0 || !changes.contains(id) {
+            return Err("additional checked body: " + body.name);
+        }
+
+        const deps = devDependencies(body.state.checked, names, lambdas, closures)?;
+        addImports(deps, imports, seen);
+        index.nodes[id].dependencies = clone(deps);
+    }
+
+    for (let i = 0; i < defaults.length; i += 1) {
+        const value = &defaults[i];
+        const id = names.get(value.name) ?? -1;
+        if id < 0 {
+            return Err("uncached field initializer " + value.name);
+        }
+
+        const deps = devDependencies(value.state.checked, names, lambdas, closures)?;
+        if startsWith(value.name, "@default:param:") || changes.contains(id) {
+            index.nodes[id].dependencies = clone(deps);
+            addImports(deps, imports, seen);
+        } else {
+            return Err("additional checked initializer: " + value.name);
+        }
+    }
+
+    for (let i = 0; i < lambdas.length; i += 1) {
+        addImports(
+            devDependencies(lambdas[i].state.checked, names, lambdas, closures)?,
+            imports,
+            seen
+        );
+    }
+
+    for (let i = 0; i < imports.length; i += 1) {
+        const node = &index.nodes[imports[i]];
+        if startsWith(node.name, "@default:param:") {
+            let current = false;
+            for (let j = 0; j < defaults.length; j += 1) {
+                if defaults[j].name == node.name {
+                    current = true;
+                    break;
+                }
+            }
+
+            if !current {
+                return Err("unchecked parameter initializer");
+            }
+        } else if !node.verified || !node.linked && !node.foreign {
+            return Err("new native dependency: " + node.name);
+        }
+    }
+
+    return Ok(imports);
+}
+
+fn checkTypeQueries(graph: &ModuleGraph): Result<null, string> {
+        // Type queries can observe a declaration without calling a function.
+        // Keep the full pass when this graph has such a dependency.
+    for (let m = 0; m < graph.modules.length; m += 1) {
+        if startsWith(graph.modules[m].path, "@") {
+            continue;
+        }
+
+        const types = &graph.modules[m].syntax.types;
+        for (let i = 0; i < types.length; i += 1) {
+            match &types[i].kind {
+                TypeKind.TypeOf(_) => {
+                    return Err("type query requires a complete graph");
+                },
+                _ => {}
+            }
+        }
+    }
+
+    return Ok(null);
+}
+
+// A body with an inferred result may change its callers' own result types.
+// Grow the queue one contract at a time. Never reuse an already observed
+// inferred result across an invalidation cycle.
+fn followResult<Hook: LexExtension>(
+    checker: &mut ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>,
+    graph: &ModuleGraph,
+    index: &DevIndex,
+    changes: &mut DevChanges,
+    id: int
+): Result<null, string> {
+    if changes.contracts.has(id) {
+        return Ok(null);
+    }
+
+    const node = &index.nodes[id];
+    const bodies = checker.checkedView();
+    let changed = false;
+    for (let i = 0; i < bodies.length; i += 1) {
+        const body = &bodies[i];
+        if body.declaration == node.declaration
+            && (body.signature != node.signature || body.logicalResult != node.logical) {
+            changed = true;
+            break;
+        }
+    }
+
+    if !changed {
+        return Ok(null);
+    }
+
+    if changes.headers.size() == 0 {
+        checkTypeQueries(graph)?;
+    }
+
+    if index.headerKeys.length == 0 {
+        return Err(liveSignatureChanged);
+    }
+
+    changes.headers.set(id, true);
+    changes.contracts.set(id, true);
+    const previous = changes.affected.length;
+    expandConsumers(index, changes)?;
+    if previous == changes.affected.length {
+        return Ok(null);
+    }
+
+    for (let i = previous; i < changes.affected.length; i += 1) {
+        if checker.readRetained(index.nodes[changes.affected[i]].name) {
+            return Err("cyclic inferred result dependency");
+        }
+    }
+
+    const next = checker.syntheticCount();
+    checker.retainSignatures(retainedSignatures(index, changes), next);
+    return Ok(null);
+}
+
+export fn checkRevision<Hook: LexExtension>(
+    graph: &ModuleGraph,
+    expanded: &MacroProject,
+    hook: Hook,
+    store: &mut TypeStore,
+    frontend: &mut ProjectFrontend,
+    tokens: ModuleTokenStreams,
+    index: &mut DevIndex,
+    changes: &mut DevChanges,
+    native: &CheckedNativeOptions,
+    issue: &mut DeclarationError | null,
+    stack: &mut StackPatch
+): Result<string[], string> {
+    if changes.headers.size() > 0 {
+        checkTypeQueries(graph)?;
+    }
+
+    let checker = match ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>.makeBorrowed(
+        store,
+        graph,
+        expanded,
+        expanded.scopeCatalogView(),
+        frontend.declarations,
+        [],
+        hook,
+        tokens
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(error.message);
+        },
+    };
+
+    match checker.installDefaultKinds(frontend.defaults) {
+        Ok(_) => {},
+        Err(error) => {
+            return Err(error.message);
+        },
+    }
+
+    checker.retainSignatures(retainedSignatures(index, changes), index.nextSynthetic);
+    let scheduler = ProjectQueryScheduler.make();
+    for (let i = 0; i < changes.affected.length; i += 1) {
+        const id = changes.affected[i];
+        const node = &index.nodes[id];
+        if node.declaration < 0 {
+            checkField(checker, scheduler, store, frontend, node, issue)?;
+        } else {
+            checkFunction(
+                checker,
+                scheduler,
+                store,
+                frontend,
+                node,
+                changes.headers.has(id),
+                issue
+            )?;
+            followResult(checker, graph, index, changes, id)?;
+        }
+    }
+
+    index.nextSynthetic = checker.syntheticCount();
+    const bodies = checker.checkedView();
+    const defaults = checker.checkedDefaultsView();
+    const lambdas = checker.checkedLambdasView();
+    if (environment("TEYRA_DEV_TRACE")? ?? "") == "1" {
+        eprint(
+            "checked " + toString(bodies.length) + " functions, " + toString(lambdas.length)
+                + " closures, " + toString(defaults.length) + " initializers, "
+                + toString(index.nodes.length) + " cached definitions"
+        );
+        for (let i = 0; i < bodies.length && i < 16; i += 1) {
+            eprint("  " + bodies[i].name);
+        }
+    }
+
+    native.progress.detail(
+        toString(changes.affected.length) + " affected of " + toString(index.nodes.length)
+            + " checked definitions"
+    );
+    bindAffected(index, changes, bodies, defaults, native.desktopHot)?;
+    const imports = checkedImports(index, changes, bodies, defaults, lambdas)?;
+    native.progress.phase("check references and emit affected code");
+    return emitDevRevision(
+        store,
+        frontend.catalog.world,
+        graph,
+        bodies,
+        lambdas,
+        defaults,
+        index.nodes,
+        changes.affected,
+        imports,
+        native,
+        stack,
+        issue
+    );
+}

@@ -1,0 +1,631 @@
+import { Map } from "std/maps";
+import { clone } from "std/memory";
+import { startsWith, toString, fromUtf8 } from "std/text";
+import { ModuleGraph } from "../modules";
+import { ProjectSourceSnapshot } from "./source_snapshot";
+import { ModuleItemKind, ExprKind } from "../ast";
+import { CheckedFunctionBody } from "../semantic/function_body";
+import { CheckedFieldDefault, CheckedLambda, RetainedSignature } from "../semantic/project_checker";
+import { CheckedBodyFacts } from "../semantic/expression_facts";
+import { ReferenceProjectResult } from "../reference/project";
+import { llvmFunctionSymbol } from "../llvm/types";
+import {
+    DevIndex,
+    DevNode,
+    DevEffects,
+    DevParameterDefault,
+    maxDevObjects,
+    maxLiveFunctions
+} from "./dev_data";
+import { checkedBodyDependencies } from "./reachability";
+
+fn sourceKey(module: int, item: int, field: int): string => toString(module) + ":" + toString(item)
+    + ":" + toString(field);
+
+fn key(node: &DevNode): string => sourceKey(node.module, node.item, node.field);
+
+// The span excludes the name, attributes and modifiers. For a field only
+// its initializer may change. Changing its type invalidates native layouts.
+fn locate(graph: &ModuleGraph, node: &mut DevNode): bool {
+    const module = &graph.modules[node.module];
+    const item = &module.syntax.items[node.item];
+    if item.span.end > module.source.fileLength() || startsWith(module.path, "@") {
+        return false;
+    }
+
+    match &item.kind {
+        ModuleItemKind.Function(value) => {
+            // A concrete method can consume a changed declaration. Its own
+            // receiver, signature and dispatch table must remain stable.
+            if node.declaration < 0 || value.asynchronous || value.ownerGenerics.length > 0
+                || (value.owner != null && value.result == null) || value.generics.length > 0
+                || value.operator != null || value.typeSignature || value.unsafeBody
+                || value.foreign != null || value.nativeExport || value.test != null
+                || value.target != null || value.dispatch != null || value.predicate != null
+                || value.borrowResult != null || value.globalAccess != 0 {
+                return false;
+            }
+
+            node.directGlobal = value.devDirectGlobal;
+            node.nameStart = value.devDirectGlobal ? item.span.start : value.name.start;
+            node.body = value.bodyStart;
+            node.start = node.directGlobal || value.owner != null ? node.body : value.name.end;
+            node.end = item.span.end;
+            node.parameters = [];
+            for (let i = 0; i < value.parameters.length; i += 1) {
+                const parameter = &value.parameters[i];
+                if parameter.defaultValue == null {
+                    continue;
+                }
+
+                const root = parameter.defaultValue ?? -1;
+                if root < 0 || root >= module.syntax.expressions.length {
+                    return false;
+                }
+
+                const span = &module.syntax.expressions[root].span;
+                if span.start < node.start || span.end > node.body {
+                    return false;
+                }
+
+                const offset = node.start;
+                node.parameters.push(
+                    new DevParameterDefault {
+                        field: i,
+                        start: span.start - offset,
+                        end: span.end - offset
+                    }
+                );
+            }
+        },
+        ModuleItemKind.Structure(value) => {
+            if value.generics.length > 0 || node.field < 0 || node.field >= value.fields.length {
+                return false;
+            }
+
+            const root = value.fields[node.field].defaultValue ?? -1;
+            if root < 0 || root >= module.syntax.expressions.length {
+                return false;
+            }
+
+            const span = &module.syntax.expressions[root].span;
+            node.start = span.start;
+            node.body = span.start;
+            node.end = span.end;
+        },
+        _ => {
+            return false;
+        },
+    }
+
+    return node.start >= item.span.start && node.start <= node.body && node.body < node.end
+        && node.end <= item.span.end;
+}
+
+export fn devNames(index: &DevIndex): Map<string, int> {
+    let names = Map<string, int>.make();
+    names.reserve(index.nodes.length);
+    for (let i = 0; i < index.nodes.length; i += 1) {
+        names.set(index.nodes[i].name, i);
+    }
+
+    return names;
+}
+
+// Lambdas have no stable identity outside their enclosing definition.
+// Collapse their checked edges, including deferred calls, into the owner.
+export fn devDependencies(
+    facts: &CheckedBodyFacts,
+    names: &Map<string, int>,
+    lambdas: &CheckedLambda[],
+    closures: &Map<string, int>
+): Result<int[], string> {
+    let pending = checkedBodyDependencies(facts)?;
+    let deps: int[] = [];
+    let seen = Map<string, bool>.make();
+    for (let i = 0; i < pending.length; i += 1) {
+        const name = clone(pending[i]);
+        if !seen.insert(name, true) {
+            continue;
+        }
+
+        const target = names.get(name) ?? -1;
+        if target >= 0 {
+            deps.push(target);
+            continue;
+        }
+
+        const lambda = closures.get(name) ?? -1;
+        if lambda < 0 {
+            return Err("unknown checked dependency " + name);
+        }
+
+        const more = checkedBodyDependencies(lambdas[lambda].state.checked)?;
+        for (let n = 0; n < more.length; n += 1) {
+            pending.push(more[n]);
+        }
+    }
+
+    return Ok(deps);
+}
+
+export fn devClosures(lambdas: &CheckedLambda[]): Map<string, int> {
+    let closures = Map<string, int>.make();
+    closures.reserve(lambdas.length);
+    for (let i = 0; i < lambdas.length; i += 1) {
+        closures.set(lambdas[i].name, i);
+    }
+
+    return closures;
+}
+
+fn captureEffects(
+    nodes: &mut DevNode[],
+    names: &Map<string, int>,
+    references: &ReferenceProjectResult
+): Result<null, string> {
+    if !references.validated {
+        return Err("development references were not checked");
+    }
+
+    for (let i = 0; i < references.summaries.length; i += 1) {
+        const proof = &references.summaries[i];
+        const id = names.get(proof.name) ?? -1;
+        if id < 0 {
+            continue;
+        }
+
+        if !proof.validated {
+            return Err("unvalidated development dependency");
+        }
+
+        if !references.hasEmptyEffects(proof.name) {
+            nodes[id].effects = new DevEffects {
+                returns: clone(proof.returns),
+                writes: clone(proof.writes),
+                escapes: clone(proof.escapes)
+            };
+        }
+    }
+
+    return Ok(null);
+}
+
+export fn collectDevIndex(
+    graph: &ModuleGraph,
+    bodies: &CheckedFunctionBody[],
+    defaults: &CheckedFieldDefault[],
+    lambdas: &CheckedLambda[],
+    references: &ReferenceProjectResult,
+    symbols: &string[],
+    nextSynthetic: int
+): Result<DevIndex, string> {
+    let index = new DevIndex {
+        modules: [],
+        counts: [],
+        nodes: [],
+        types: [],
+        nextSynthetic: nextSynthetic
+    };
+
+    index.modules.reserve(graph.modules.length);
+    index.counts.reserve(graph.modules.length);
+    index.nodes.reserve(bodies.length + defaults.length);
+    for (let i = 0; i < graph.modules.length; i += 1) {
+        index.modules.push(graph.modules[i].path);
+        index.counts.push(graph.modules[i].syntax.items.length);
+    }
+
+    let linked = Map<string, bool>.make();
+    linked.reserve(symbols.length);
+    for (let i = 0; i < symbols.length; i += 1) {
+        linked.set(symbols[i], true);
+    }
+
+    for (let i = 0; i < bodies.length; i += 1) {
+        const body = &bodies[i];
+        index.nodes.push(
+            new DevNode {
+                name: body.name,
+                module: body.module,
+                item: body.item,
+                declaration: body.declaration,
+                signature: body.signature,
+                logical: body.logicalResult,
+                foreign: body.foreign,
+                editable: !body.foreign && !body.scopedBorrow && body.predicate == null
+                    && body.state.checked.dynamicRequestsView().length == 0
+            }
+        );
+    }
+
+    for (let i = 0; i < defaults.length; i += 1) {
+        const value = &defaults[i];
+        index.nodes.push(
+            new DevNode {
+                name: value.name,
+                module: value.module,
+                item: value.item,
+                field: value.field,
+                signature: value.signature,
+                logical: value.result,
+                editable: !startsWith(value.name, "@default:param:")
+            }
+        );
+    }
+
+    let seen = Map<string, int>.make();
+    let counts = Map<string, int>.make();
+    for (let i = 0; i < index.nodes.length; i += 1) {
+        const node = &index.nodes[i];
+        if !seen.insert(node.name, i) {
+            return Err("duplicate specialization in development dependency graph");
+        }
+
+        const id = key(node);
+        const count = counts.get(id) ?? 0;
+        counts.set(id, count + 1);
+    }
+
+    captureEffects(index.nodes, seen, references)?;
+    const closures = devClosures(lambdas);
+    for (let i = 0; i < index.nodes.length; i += 1) {
+        let node = &mut index.nodes[i];
+        node.verified = references.approves(node.name);
+        node.linked = linked.has(llvmFunctionSymbol(node.name)?);
+        node.editable = node.editable && node.verified
+            && (counts.get(key(node)) ?? 0) == 1 && locate(graph, node);
+        if i < bodies.length {
+            node.dependencies = devDependencies(bodies[i].state.checked, seen, lambdas, closures)?;
+        } else {
+            node.dependencies = devDependencies(
+                defaults[i - bodies.length].state.checked,
+                seen,
+                lambdas,
+                closures
+            )?;
+        }
+    }
+
+    return Ok(index);
+}
+
+export const liveRevisionTooLarge = "development revision exceeds the live update budget";
+
+export struct DevChanges {
+    private relink: bool = false;
+    affected: int[] = [];
+    headers: Map<int, bool> = Map<int, bool>.make();
+    contracts: Map<int, bool> = Map<int, bool>.make();
+    private defaultInputs: Map<string, bool> = Map<string, bool>.make();
+    private selected: Map<int, bool> = Map<int, bool>.make();
+}
+
+export fn DevChanges.contains(self: &Self, id: int): bool => self.selected.has(id);
+
+export fn singleDevChange(id: int): DevChanges {
+    let changes = new DevChanges {};
+
+    selectNode(changes, id);
+    return changes;
+}
+
+export fn parameterChange(index: &DevIndex, id: int, field: int): Result<DevChanges, string> {
+    let changes = singleDevChange(id);
+    changes.headers.set(id, true);
+    const owner = &index.nodes[id];
+    for (let i = 0; i < index.nodes.length; i += 1) {
+        const node = &index.nodes[i];
+        if node.module == owner.module && node.item == owner.item && node.field == field
+            && startsWith(node.name, "@default:param:") {
+            changes.contracts.set(i, true);
+        }
+    }
+
+    if changes.contracts.size() != 1 {
+        return Err("ambiguous parameter initializer");
+    }
+
+    expandConsumers(index, changes)?;
+    return Ok(changes);
+}
+
+fn sameRange(old: &u8[], a: int, end: int, current: &u8[], b: int, limit: int): bool {
+    if a < 0 || b < 0 || end < a || end > old.length || limit < b || limit > current.length
+        || end - a != limit - b {
+        return false;
+    }
+
+    for (let i = 0; i < end - a; i += 1) {
+        if old[a + i] != current[b + i] {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+fn selectNode(changes: &mut DevChanges, id: int) {
+    if changes.selected.insert(id, true) {
+        changes.affected.push(id);
+    }
+}
+
+// Only omitted arguments depend on their initializer. Prove that the
+// remaining signature text is byte-identical before using the narrower edge.
+fn changedDefaults(
+    before: &u8[],
+    start: int,
+    body: int,
+    old: &DevParameterDefault[],
+    after: &u8[],
+    node: &DevNode
+): int[] {
+    if old.length == 0 || old.length != node.parameters.length {
+        return [];
+    }
+
+    let left = start;
+    let right = node.start;
+    let fields: int[] = [];
+    for (let i = 0; i < old.length; i += 1) {
+        const a = &old[i];
+        const b = &node.parameters[i];
+        if a.field != b.field
+            || !sameRange(before, left, start + a.start, after, right, node.start + b.start) {
+            return [];
+        }
+
+        left = start + a.end;
+        right = node.start + b.end;
+        if !sameRange(before, start + a.start, left, after, node.start + b.start, right) {
+            fields.push(a.field);
+        }
+    }
+
+    if !sameRange(before, left, body, after, right, node.body) {
+        return [];
+    }
+
+    return fields;
+}
+
+fn changedModule(
+    graph: &ModuleGraph,
+    module: int,
+    index: &mut DevIndex,
+    before: &u8[],
+    changes: &mut DevChanges
+): Result<null, string> {
+    const source = &graph.modules[module];
+    const after = source.source.fileBytes();
+    // The lowerer picks a private global prefix by scanning raw source.
+    // Changing a collision can rename generated code outside the edit.
+    if fromUtf8(before)?.includes("__teyra_global_")
+        || fromUtf8(after)?.includes("__teyra_global_") {
+        return Err("generated global names may have changed");
+    }
+    // Checked order is demand driven. Reconstruct lexical order, then check
+    // every intervening byte as well as the leading and trailing source.
+    let order: int[] = [];
+    for (let i = 0; i < index.nodes.length; i += 1) {
+        const node = &index.nodes[i];
+        if !node.editable || node.module != module {
+            continue;
+        }
+
+        let at = order.length;
+        order.push(i);
+        while at > 0 && index.nodes[order[at - 1]].start > node.start {
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+
+        order[at] = i;
+    }
+
+    let prior = 0;
+    let current = 0;
+    for (let i = 0; i < order.length; i += 1) {
+        const id = order[i];
+        let node = &mut index.nodes[id];
+        const oldStart = node.start;
+        const oldBody = node.body;
+        const oldEnd = node.end;
+        const parameters = clone(node.parameters);
+        const global = node.directGlobal;
+        if !locate(graph, node) || global != node.directGlobal
+            || !sameRange(before, prior, oldStart, after, current, node.start) {
+            return Err("declaration identity or untracked syntax changed");
+        }
+
+        if !sameRange(before, oldStart, oldEnd, after, node.start, node.end) {
+            selectNode(changes, id);
+            if !sameRange(before, oldStart, oldBody, after, node.start, node.body) {
+                changes.headers.set(id, true);
+                const fields = changedDefaults(before, oldStart, oldBody, parameters, after, node);
+                if fields.length == 0 {
+                    changes.contracts.set(id, true);
+                }
+
+                for (let n = 0; n < fields.length; n += 1) {
+                    changes.defaultInputs.set(sourceKey(module, node.item, fields[n]), true);
+                }
+            }
+
+            const expressions = &source.syntax.expressions;
+            for (let n = 0; n < expressions.length; n += 1) {
+                const expr = &expressions[n];
+                if expr.span.start < node.start {
+                    continue;
+                }
+
+                match &expr.kind {
+                    ExprKind.ExtensionFragment(_) => {
+                        if expr.span.start < node.end || oldEnd != node.end {
+                            return Err("syntax extension input changed");
+                        }
+                    },
+                    ExprKind.MacroCall(_) => {
+                        if expr.span.start < node.end {
+                            return Err("macro input changed");
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        prior = oldEnd;
+        current = node.end;
+    }
+
+    if !sameRange(before, prior, before.length, after, current, after.length) {
+        return Err("untracked declaration changed");
+    }
+
+    return Ok(null);
+}
+
+export fn revisionChanges(
+    graph: &ModuleGraph,
+    index: &mut DevIndex,
+    before: &ProjectSourceSnapshot[],
+    relink: bool
+): Result<DevChanges, string> {
+    if graph.modules.length != index.modules.length {
+        return Err("module graph changed");
+    }
+
+    let changes = new DevChanges { relink: relink };
+
+    let count = 0;
+    for (let i = 0; i < graph.modules.length; i += 1) {
+        const module = &graph.modules[i];
+        if module.path != index.modules[i] || module.syntax.items.length != index.counts[i] {
+            return Err("module order or declaration count changed");
+        }
+
+        for (let n = 0; n < before.length; n += 1) {
+            if module.path == before[n].path {
+                changedModule(graph, i, index, before[n].bytes, changes)?;
+                count += 1;
+            }
+        }
+    }
+
+    if count != before.length || changes.affected.length == 0 {
+        return Err("no editable declarations");
+    }
+
+    if changes.defaultInputs.size() > 0 {
+        let resolved = Map<string, bool>.make();
+        for (let i = 0; i < index.nodes.length; i += 1) {
+            const node = &index.nodes[i];
+            if !startsWith(node.name, "@default:param:") {
+                continue;
+            }
+
+            const source = key(node);
+            if changes.defaultInputs.has(source) {
+                resolved.set(source, true);
+                changes.contracts.set(i, true);
+            }
+        }
+
+        if resolved.size() != changes.defaultInputs.size() {
+            return Err("missing checked parameter default");
+        }
+    }
+
+    expandConsumers(index, changes)?;
+    return Ok(changes);
+}
+
+// Follow actual resolved calls, function values and initializers. A parameter
+// initializer is emitted privately into each of its users. Its owner checks it
+// even when nobody omits that argument at the moment.
+fn invalidateDefault(
+    index: &DevIndex,
+    changes: &mut DevChanges,
+    node: &DevNode
+): Result<null, string> {
+    for (let i = 0; i < index.nodes.length; i += 1) {
+        const owner = &index.nodes[i];
+        if owner.module == node.module && owner.item == node.item && owner.declaration >= 0
+            && owner.editable {
+            changes.headers.set(i, true);
+            selectNode(changes, i);
+            return Ok(null);
+        }
+    }
+
+    return Err("parameter initializer requires a complete check");
+}
+
+export fn expandConsumers(index: &DevIndex, changes: &mut DevChanges): Result<null, string> {
+    let previous = 0;
+    while previous != changes.contracts.size() {
+        previous = changes.contracts.size();
+        for (let i = 0; i < index.nodes.length; i += 1) {
+            const node = &index.nodes[i];
+            if changes.selected.has(i) {
+                continue;
+            }
+
+            for (let j = 0; j < node.dependencies.length; j += 1) {
+                if !changes.contracts.has(node.dependencies[j]) {
+                    continue;
+                }
+
+                if startsWith(node.name, "@default:param:") {
+                    changes.contracts.set(i, true);
+                    invalidateDefault(index, changes, node)?;
+                } else {
+                    selectNode(changes, i);
+                }
+
+                break;
+            }
+        }
+    }
+
+    if !changes.relink && changes.affected.length > maxLiveFunctions {
+        return Err(liveRevisionTooLarge);
+    }
+
+    if changes.affected.length > maxDevObjects {
+        return Err("development revision exceeds the object cache budget");
+    }
+
+    for (let i = 0; i < changes.affected.length; i += 1) {
+        const node = &index.nodes[changes.affected[i]];
+        if !node.editable {
+            return Err("dependent needs whole-program checking: " + node.name);
+        }
+    }
+
+    return Ok(null);
+}
+
+export fn retainedSignatures(
+    index: &DevIndex,
+    changes: &DevChanges
+): Map<string, RetainedSignature> {
+    let entries = Map<string, RetainedSignature>.make();
+    for (let i = 0; i < index.nodes.length; i += 1) {
+        const node = &index.nodes[i];
+        if !changes.selected.has(i)
+            && (node.declaration >= 0 || !startsWith(node.name, "@default:param:")) {
+            entries.set(
+                node.name,
+                new RetainedSignature {
+                    signature: node.signature,
+                    logical: node.logical
+                }
+            );
+        }
+    }
+
+    return entries;
+}

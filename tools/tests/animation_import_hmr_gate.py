@@ -132,7 +132,7 @@ let previous: string = "";
 
 export fn started() {
     starts += 1;
-    draft.set(37);
+    const _ = draft.set(37);
 }
 
 fn sample(node: &Node): int {
@@ -340,6 +340,21 @@ def exercise(command, args, root, cached=False):
         save(page, page.read_text(), switched.replace("local.base", "local.big"), "5|5|12|123")
         save(page, page.read_text(), original, "5|5|12|8")
         print(f"{args.target} PID {pid} retained its store, handler and both styles", flush=True)
+        if args.target == "ios-simulator":
+            # Incompatible logic must rebuild only after a successful check.
+            edit(page, "draft.set(37)", 'draft.set("invalid")')
+            session.expect("mobile dev · rebuilding application", timeout=60)
+            session.expect("mobile dev · kept previous version", timeout=300)
+            assert observe("|1|37|5|5|12|8|error") == f"motion|{pid}|1|37|5|5|12|8|error"
+            edit(page, 'draft.set("invalid")', "draft.set(41)")
+            session.expect("mobile dev · restarted application", timeout=300)
+            read = mobile_read(args, root)
+            restarted = observe("|1|41|5|5|12|8|ok").split("|")[1]
+            assert restarted != pid, restarted
+            edit(animation, "x: 5;", "x: 26;")
+            observed = observe("|1|41|26|26|12|8|ok")
+            assert observed == f"motion|{restarted}|1|41|26|26|12|8|ok", observed
+            print("iOS restart and subsequent patch passed", flush=True)
     finally:
         session.stop()
 

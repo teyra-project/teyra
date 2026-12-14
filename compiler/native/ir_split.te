@@ -1,6 +1,6 @@
 // Partition a single native LLVM module into one shared unit and bounded
-// function units. The shared unit keeps every global definition, declaration
-// and helper body; function units contain only checked user functions. Every
+// function units. Large development builds also split generated object
+// helpers by type, keeping globals and their initializers together. Every
 // user function receives external linkage in this mode so the shared helper
 // bodies and the other function units can reference it. The split is used only
 // for optimized development executables without debug metadata; the ordinary
@@ -11,10 +11,22 @@ import { llvmLocalTypePrefix } from "../llvm/types";
 import { Map } from "std/maps";
 import { BuildProgress } from "../build/progress";
 import { clone } from "std/memory";
-import { HotCatalog, HotSymbol, compatibleHotFiles } from "./hot_catalog";
+import { HotCatalog, HotFile, HotSymbol, compatibleHotFiles } from "./hot_catalog";
 
 export const maximumSplitUnits: int = 64;
 export const maximumSplitInput: int = 536870912;
+export const defaultSplitJobs: int = 16;
+
+// Large development programs can leave most workers idle while a bucket
+// containing several expensive functions finishes. Give each worker two
+// smaller units without increasing the number of concurrent Clang processes.
+export fn devSplitUnits(requested: int, functions: int): int {
+    if requested != 0 {
+        return requested;
+    }
+
+    return functions > 1024 * defaultSplitJobs ? 2 * defaultSplitJobs : defaultSplitJobs;
+}
 
 export struct NativeIrUnit {
     name: string;
@@ -35,6 +47,7 @@ export struct NativeIrDefinition {
     abi: string = "";
     hotFile: string = "";
     hotBody: string = "";
+    replaceable: bool = false;
 }
 export struct NativeIrSections {
     prefix: string;
@@ -58,7 +71,13 @@ fn appendLine(output: &mut IrTextBuffer, line: &string): Result<bool, string> {
     output.append(line + "\n"); return Ok(true);
 }
 fn appendDefinition(output: &mut IrTextBuffer, definition: &NativeIrDefinition): Result<bool, string> {
-    const text = externalize(definition);
+    let text = externalize(definition);
+    if definition.replaceable {
+        if !startsWith(text, "define ") { return Err("invalid replaceable definition"); }
+        // A later development object can override this definition, including
+        // calls from the same partition. weak_odr would permit inlining it.
+        text = "define weak " + slice(text, 7, text.length);
+    }
     if text.length > maximumSplitInput - output.length() { return Err("split native IR exceeds its output budget"); }
     output.append(text);
     return Ok(true);
@@ -383,7 +402,7 @@ export fn splitNativeIr(sections: &NativeIrSections, userSymbols: &string[], ent
 }
 
 export fn splitNativeIr(sections: &NativeIrSections, userSymbols: &string[], entrySymbol: &string, units: int,
-    isolated: &string[], hot: &HotCatalog | null, progress: &BuildProgress): Result<NativeIrSplit, string> {
+    isolated: &string[], hot: &HotCatalog | null, progress: &BuildProgress, helperUnits: int = 0): Result<NativeIrSplit, string> {
     let total = sections.prefix.length + sections.localTypes.length + sections.afterGlobals.length + sections.suffix.length;
     if total > maximumSplitInput { return Err("invalid or oversized native IR split input"); }
     for (let i = 0; i < sections.globalLines.length; i += 1) {
@@ -406,11 +425,26 @@ export fn splitNativeIr(sections: &NativeIrSections, userSymbols: &string[], ent
     parsed.head.pushAll(suffix.head);
     parsed.globals.pushAll(suffix.globals);
     parsed.blocks.pushAll(suffix.blocks);
-    return partition(parsed, userSymbols, entrySymbol, units, isolated, progress);
+    return partition(parsed, userSymbols, entrySymbol, units, isolated, progress, helperUnits);
+}
+
+fn appendUsed(output: &mut IrTextBuffer, roots: &string[]): Result<null, string> {
+    if roots.length == 0 { return Ok(null); }
+    let used = new IrTextBuffer {};
+    used.append("@llvm.used = appending global [" + toString(roots.length) + " x ptr] [");
+    for (let i = 0; i < roots.length; i += 1) {
+        if i > 0 { used.append(", "); }
+        used.append("ptr @");
+        used.append(roots[i]);
+    }
+    used.append("], section \"llvm.metadata\"");
+    appendLine(output, used.text())?;
+    return Ok(null);
 }
 
 fn partition(parsed: &IrText, userSymbols: &string[], entrySymbol: &string, units: int,
-    isolated: &string[], progress: &BuildProgress): Result<NativeIrSplit, string> {
+    isolated: &string[], progress: &BuildProgress, helperUnits: int = 0): Result<NativeIrSplit, string> {
+    if helperUnits < 0 || helperUnits > 8 { return Err("invalid object helper partition count"); }
     if units < 1 || units > maximumSplitUnits { return Err("native IR split unit count must be in 1..64"); }
     if parsed.blocks.length == 0 { return Err("native IR has no function definitions to split"); }
     let users = Map<string, int>.make(); let index = 0;
@@ -418,7 +452,8 @@ fn partition(parsed: &IrText, userSymbols: &string[], entrySymbol: &string, unit
     if entrySymbol.length > 0 { users.set(entrySymbol, 1); }
     let dedicated = Map<string, int>.make();
     for (let i = 0; i < isolated.length; i += 1) { dedicated.set(isolated[i], units + i); }
-    const unitCount = units + isolated.length;
+    const helperStart = units + isolated.length;
+    const unitCount = helperStart + helperUnits;
     let names = Map<string, int>.make();
     let globalSymbols: string[] = [];
     const globalCount = parsed.globals.length;
@@ -439,6 +474,15 @@ fn partition(parsed: &IrText, userSymbols: &string[], entrySymbol: &string, unit
             found: int => { bucket = found; },
             null => { if isUserFunction(block.symbol, users) { bucket = stableFunctionHash(block.symbol)? % units; } },
         }
+        if bucket < 0 && helperUnits > 0 && startsWith(block.symbol, "vobj_") &&
+            startsWith(block.text, "define linkonce_odr ") {
+            // Keep element, clone, drop and recursive (_in) helpers for the
+            // same type in one unit so LLVM can still inline their calls.
+            let end = endsWith(block.symbol, "_in") ? block.symbol.length - 3 : block.symbol.length;
+            if endsWith(block.symbol, "_slot_in") || endsWith(block.symbol, "_slot") { end -= 5; }
+            const start = end > 32 ? end - 32 : 0;
+            bucket = helperStart + stableFunctionHash(slice(block.symbol, start, end))? % helperUnits;
+        }
         bucketFor.push(bucket);
     }
     let sharedUsed: bool[] = [];
@@ -449,8 +493,49 @@ fn partition(parsed: &IrText, userSymbols: &string[], entrySymbol: &string, unit
         sharedUsed.push(false);
         seenInBucket.push(0);
     }
-    // The shared unit carries every global and helper definition. It declares
-    // every user function so linkonce/COMDAT helper bodies can reference them.
+    // Gather cross-unit references before emitting any unit. A linkonce_odr
+    // definition referenced only by another object needs an explicit root
+    // in its defining object. Keep independent replacement slots untouched.
+    let buckets: int[][] = [];
+    let references: int[][] = [];
+    for (let i = 0; i < unitCount; i += 1) {
+        buckets.push([]);
+        references.push([]);
+    }
+    let fromShared: int[] = [];
+    for (let i = 0; i < parsed.blocks.length; i += 1) {
+        const destination = bucketFor[i];
+        if destination >= 0 { buckets[destination].push(i); }
+        else if helperUnits > 0 {
+            collectReferencedSymbols(parsed.blocks[i].text, names, -1, seenInBucket, fromShared)?;
+        }
+    }
+    if helperUnits > 0 {
+        for (let i = 0; i < parsed.globals.length; i += 1) {
+            collectReferencedSymbols(parsed.globals[i], names, -1, seenInBucket, fromShared)?;
+        }
+        for (let i = 0; i < fromShared.length; i += 1) {
+            const id = fromShared[i];
+            if id >= globalCount && bucketFor[id - globalCount] >= helperStart { sharedUsed[id] = true; }
+        }
+    }
+    for (let b = 0; b < unitCount; b += 1) {
+        const definitions = &buckets[b];
+        let refs: int[] = [];
+        for (let i = 0; i < definitions.length; i += 1) {
+            collectReferencedSymbols(parsed.blocks[definitions[i]].text, names, b + 1, seenInBucket, refs)?;
+        }
+        refs.sort((a, z) => a - z);
+        for (let i = 0; i < refs.length; i += 1) {
+            const id = refs[i];
+            if id < globalCount { sharedUsed[id] = true; }
+            else {
+                const owner = bucketFor[id - globalCount];
+                if owner < 0 || owner >= helperStart && owner != b { sharedUsed[id] = true; }
+            }
+        }
+        references[b] = refs;
+    }
     const headerText = buildHeader(parsed, true)?;
     let leanHeader = "";
     let canUseLeanHeader = false;
@@ -460,13 +545,16 @@ fn partition(parsed: &IrText, userSymbols: &string[], entrySymbol: &string, unit
     }
     let shared = new IrTextBuffer {};
     shared.append(headerText);
-    // Only checked user functions need forward declarations in the shared
-    // unit. Helper functions are defined there, and a plain declaration before
-    // a linkonce_odr definition would be an invalid redefinition.
-    index = 0;
-    while index < parsed.blocks.length {
-        if bucketFor[index] >= 0 { appendLine(shared, declarations[index])?; }
-        index += 1;
+    if helperUnits > 0 {
+        fromShared.sort((a, z) => a - z);
+        for (let i = 0; i < fromShared.length; i += 1) {
+            const function = fromShared[i] - globalCount;
+            if function >= 0 && bucketFor[function] >= 0 { appendLine(shared, declarations[function])?; }
+        }
+    } else {
+        for (let i = 0; i < parsed.blocks.length; i += 1) {
+            if bucketFor[i] >= 0 { appendLine(shared, declarations[i])?; }
+        }
     }
     index = 0;
     while index < parsed.globals.length { appendLine(shared, globalDefinition(parsed.globals[index])?)?; index += 1; }
@@ -478,26 +566,14 @@ fn partition(parsed: &IrText, userSymbols: &string[], entrySymbol: &string, unit
     // Function units keep only definitions; their declarations are generated
     // from the referenced sets so an unrelated global or function does not
     // invalidate an otherwise unchanged unit.
-    let buckets: int[][] = []; index = 0;
-    while index < unitCount { buckets.push([]); index += 1; }
-    index = 0;
-    while index < parsed.blocks.length {
-        const destination = bucketFor[index];
-        if destination >= 0 { buckets[destination].push(index); }
-        index += 1;
-    }
     let globalDeclarations = Map<int, string>.make();
-    let parts: NativeIrUnit[] = []; let bucket = 0;
+    let parts: NativeIrUnit[] = [];
     progress.items(0, unitCount, "buckets");
-    while bucket < unitCount {
+    for (let slot = 0; slot < unitCount; slot += 1) {
+        const bucket = slot < helperUnits ? helperStart + slot : slot - helperUnits;
         if buckets[bucket].length > 0 {
             const definitions = &buckets[bucket];
-            let referenced: int[] = [];
-            for (let i = 0; i < definitions.length; i += 1) {
-                collectReferencedSymbols(parsed.blocks[definitions[i]].text, names, bucket + 1, seenInBucket, referenced)?;
-            }
-            // Object-cache keys depend on deterministic declaration order.
-            referenced.sort((first, second) => first - second);
+            const referenced = &references[bucket];
             let omitTypes = canUseLeanHeader && canOmitTypes(parsed, definitions);
             let declarationLines: string[] = [];
             for (let reference = 0; reference < referenced.length; reference += 1) {
@@ -512,11 +588,9 @@ fn partition(parsed: &IrText, userSymbols: &string[], entrySymbol: &string, unit
                             created
                         },
                     };
-                    sharedUsed[id] = true;
                 } else {
                     const function = id - globalCount;
                     if bucketFor[function] != bucket { line = declarations[function]; }
-                    if bucketFor[function] < 0 { sharedUsed[id] = true; }
                 }
                 if line.length > 0 {
                     if omitTypes && usesLocalTypes(line) { omitTypes = false; }
@@ -530,37 +604,38 @@ fn partition(parsed: &IrText, userSymbols: &string[], entrySymbol: &string, unit
             for (let i = 0; i < definitions.length; i += 1) {
                 const definition = &parsed.blocks[definitions[i]];
                 appendDefinition(output, definition)?;
-                symbols.push(definition.symbol);
+                if bucket < helperStart { symbols.push(definition.symbol); }
             }
-            parts.push(new NativeIrUnit { name: "part-" + toString(bucket), text: output.text(), functionSymbols: symbols });
+            let partName = "part-" + toString(bucket);
+            if bucket >= helperStart {
+                partName = "helpers-" + toString(bucket - helperStart);
+                let roots: string[] = [];
+                for (let i = 0; i < definitions.length; i += 1) {
+                    const id = globalCount + definitions[i];
+                    if sharedUsed[id] {
+                        roots.push(parsed.blocks[definitions[i]].symbol);
+                        sharedUsed[id] = false;
+                    }
+                }
+                appendUsed(output, roots)?;
+            }
+            parts.push(new NativeIrUnit { name: partName, text: output.text(), functionSymbols: symbols });
         }
-        bucket += 1;
-        progress.items(bucket, unitCount, "buckets");
+        progress.items(slot + 1, unitCount, "buckets");
     }
     if parts.length == 0 { return Err("native IR split produced no function units"); }
     // Clang may omit an unreferenced linkonce_odr helper from the shared
     // object even though another unit references it. llvm.used keeps exactly
     // the shared symbols referenced by function units, without retaining the
     // whole helper family.
-    let used = new IrTextBuffer {};
-    let usedCount = 0;
-    for (let i = 0; i < sharedUsed.length; i += 1) { if sharedUsed[i] { usedCount += 1; } }
-    if usedCount > 0 {
-        used.append("@llvm.used = appending global ["); used.append(toString(usedCount)); used.append(" x ptr] [");
-        let position = 0; index = 0;
-        while index < parsed.blocks.length {
-            const symbol = parsed.blocks[index].symbol;
-            if sharedUsed[globalCount + index] { if position > 0 { used.append(", "); } used.append("ptr @"); used.append(symbol); position += 1; }
-            index += 1;
-        }
-        index = 0;
-        while index < parsed.globals.length {
-            const name = globalSymbols[index];
-            if sharedUsed[index] { if position > 0 { used.append(", "); } used.append("ptr @"); used.append(name); position += 1; }
-            index += 1;
-        }
-        used.append("], section \"llvm.metadata\"\n"); shared.append(used.text());
+    let roots: string[] = [];
+    for (let i = 0; i < parsed.blocks.length; i += 1) {
+        if sharedUsed[globalCount + i] { roots.push(parsed.blocks[i].symbol); }
     }
+    for (let i = 0; i < globalCount; i += 1) {
+        if sharedUsed[i] { roots.push(globalSymbols[i]); }
+    }
+    appendUsed(shared, roots)?;
     const sharedUnit = new NativeIrUnit { name: "shared", text: shared.text(), functionSymbols: [] };
     return Ok(new NativeIrSplit { shared: sharedUnit, functions: parts });
 }
@@ -584,6 +659,54 @@ fn localFunction(block: &NativeIrDefinition, name: &string): Result<string, stri
 fn buildIdentity(name: &string, tag: &string, linkage: &string): string =>
     "@" + name + " = " + linkage + "constant [33 x i8] c\"" + tag + "\\00\"";
 
+fn hotTrampoline(block: &NativeIrDefinition, slot: int): Result<string, string> {
+    const header = hotHeader(block)?;
+    const original = block.symbol + "_hot_initial";
+    let trampoline = "define " + header.result + " @" + block.symbol + "(" + header.arguments + ") noinline {\nentry:\n" +
+        "  %hot_target = call ptr @vr_hot_target(i32 " + toString(slot) + ", ptr @" + original + ")\n";
+    if header.result == "void" {
+        trampoline += "  tail call void %hot_target(" + header.arguments + ")\n  ret void\n}\n";
+    } else {
+        trampoline += "  %hot_return = tail call " + header.result + " %hot_target(" + header.arguments + ")\n" +
+            "  ret " + header.result + " %hot_return\n}\n";
+    }
+    return Ok(trampoline + localFunction(block, original)?);
+}
+
+// A relink keeps all stable dispatch slots and replaces the implementation
+// of a changed slot with a strong definition. Its calls still go through
+// dispatch, including recursive calls and edits after the restart.
+export fn instrumentRestartUnit(ir: &string, name: &string, slot: int): Result<string, string> {
+    if slot < 0 { return Err("missing native restart slot"); }
+    const unit = parse(ir, true)?;
+    let start = -1;
+    let size = 0;
+    let wrapper = "";
+    for (let i = 0; i < unit.blocks.length; i += 1) {
+        const block = &unit.blocks[i];
+        if block.symbol != name { continue; }
+        if start >= 0 { return Err("duplicate native restart symbol"); }
+        start = indexOf(ir, block.text, 0);
+        if start < 0 { return Err("inexact native restart definition"); }
+        size = block.text.length;
+        wrapper = hotTrampoline(block, slot)?;
+    }
+    if start < 0 { return Err("missing native restart definition"); }
+    return Ok(slice(ir, 0, start) + "declare ptr @vr_hot_target(i32, ptr)\n" + wrapper +
+        slice(ir, start + size, ir.length));
+}
+
+// The base object contains a weak identity. Each incremental link also
+// gets one transient strong identity for this exact checked catalog. Never
+// retain that object in the next link plan.
+export fn restartIdentity(tag: &string): Result<string, string> {
+    if tag.length != 32 { return Err("invalid restart identity"); }
+    for (let i = 0; i < tag.length; i += 1) {
+        if !"0123456789abcdef".includes(slice(tag, i, i + 1)) { return Err("invalid restart identity"); }
+    }
+    return Ok(buildIdentity("__teyra_hot_build", tag, "") + "\n");
+}
+
 fn instrumentHot(parsed: &mut IrText, catalog: &HotCatalog): Result<null, string> {
     let slots = Map<string, int>.make();
     for (let i = 0; i < catalog.symbols.length; i += 1) {
@@ -591,23 +714,13 @@ fn instrumentHot(parsed: &mut IrText, catalog: &HotCatalog): Result<null, string
         if symbol.slot >= 0 { slots.set(symbol.name, symbol.slot); }
     }
     parsed.globals.push("@__teyra_hot_slots = constant i32 " + toString(slots.size()));
-    parsed.globals.push(buildIdentity("__teyra_hot_build", catalog.tag, ""));
+    parsed.globals.push(buildIdentity("__teyra_hot_build", catalog.tag, "weak "));
     parsed.head.push("declare ptr @vr_hot_target(i32, ptr)");
     for (let i = 0; i < parsed.blocks.length; i += 1) {
         const block = &mut parsed.blocks[i];
         const slot = slots.get(block.symbol) ?? -1;
         if slot < 0 { continue; }
-        const header = hotHeader(block)?;
-        const original = "__teyra_hot_initial_" + toString(slot);
-        let trampoline = "define " + header.result + " @" + block.symbol + "(" + header.arguments + ") noinline {\nentry:\n" +
-            "  %hot_target = call ptr @vr_hot_target(i32 " + toString(slot) + ", ptr @" + original + ")\n";
-        if header.result == "void" {
-            trampoline += "  tail call void %hot_target(" + header.arguments + ")\n  ret void\n}\n";
-        } else {
-            trampoline += "  %hot_return = tail call " + header.result + " %hot_target(" + header.arguments + ")\n" +
-                "  ret " + header.result + " %hot_return\n}\n";
-        }
-        block.text = trampoline + localFunction(block, original)?;
+        block.text = hotTrampoline(block, slot)?;
     }
     return Ok(null);
 }
@@ -657,12 +770,29 @@ fn appendReferences(text: &string, from: int, names: &Map<string, int>, seen: &m
     return Ok(null);
 }
 
-fn patchDefinitions(parsed: &IrText, base: &HotCatalog, edits: &HotEdit[]): Result<string, string> {
-    let hostFunctions = Map<string, string>.make();
-    let hostDescriptors = Map<string, bool>.make();
-    for (let i = 0; i < base.symbols.length; i += 1) { hostFunctions.set(base.symbols[i].name, base.symbols[i].abi); }
-    for (let i = 0; i < base.descriptors.length; i += 1) { hostDescriptors.set(base.descriptors[i], true); }
+// The live executable keeps its original slots, ABIs and descriptors for
+// the whole watch session. Only checked source stamps advance on commit.
+export struct HotPatchHost {
+    private catalog: HotCatalog;
+    private functions: Map<string, int>;
+    private descriptors: Map<string, bool>;
+}
 
+export fn HotPatchHost.catalogView(self: &Self): &HotCatalog => self.catalog;
+
+export fn HotPatchHost.commitSources(self: &mut Self, files: HotFile[]) { self.catalog.files = files; }
+
+export fn HotPatchHost.make(base: &HotCatalog): Self {
+    let functions = Map<string, int>.make();
+    let descriptors = Map<string, bool>.make();
+    functions.reserve(base.symbols.length);
+    descriptors.reserve(base.descriptors.length);
+    for (let i = 0; i < base.symbols.length; i += 1) { functions.set(base.symbols[i].name, i); }
+    for (let i = 0; i < base.descriptors.length; i += 1) { descriptors.set(base.descriptors[i], true); }
+    return new Self { catalog: clone(base), functions: functions, descriptors: descriptors };
+}
+
+fn patchDefinitions(parsed: &IrText, host: &HotPatchHost, edits: &HotEdit[]): Result<string, string> {
     let names = Map<string, int>.make();
     for (let i = 0; i < parsed.blocks.length; i += 1) { names.set(parsed.blocks[i].symbol, i); }
     const globalsStart = parsed.blocks.length;
@@ -688,7 +818,7 @@ fn patchDefinitions(parsed: &IrText, base: &HotCatalog, edits: &HotEdit[]): Resu
         if position >= globalsStart {
             const line = &parsed.globals[position - globalsStart];
             if startsWith(name, "vobj_descriptor_") {
-                if !hostDescriptors.has(name) { return Err("native patch requires a new live type descriptor · restart required"); }
+                if !host.descriptors.has(name) { return Err("native patch requires a new live type descriptor · restart required"); }
                 appendLine(header, globalDeclaration(line)?)?;
             } else if name == "__teyra_process_argc" || name == "__teyra_process_argv" {
                 appendLine(header, globalDeclaration(line)?)?;
@@ -705,9 +835,17 @@ fn patchDefinitions(parsed: &IrText, base: &HotCatalog, edits: &HotEdit[]): Resu
             }
         } else {
             const block = &parsed.blocks[position];
-            const abi = hostFunctions.get(name) ?? "";
-            if abi.length > 0 && block.abi.length > 0 {
-                if abi != block.abi { return Err("native patch changes a live call signature · restart required"); }
+            const index = host.functions.get(name) ?? -1;
+            // A joint patch calls other patched items via the host. A private
+            // copy would stop observing later edits to the same callee.
+            let edited = false;
+            for (let j = 0; j < edits.length; j += 1) {
+                if edits[j].original == name { edited = true; break; }
+            }
+            if edited && index >= 0 && block.abi.length == 0 {
+                appendLine(header, functionDeclaration(block)?)?;
+            } else if index >= 0 && host.catalog.symbols[index].abi.length > 0 && block.abi.length > 0 {
+                if host.catalog.symbols[index].abi != block.abi { return Err("native patch changes a live call signature · restart required"); }
                 appendLine(header, functionDeclaration(block)?)?;
             } else {
                 body.append(localFunction(block, name)?);
@@ -716,13 +854,14 @@ fn patchDefinitions(parsed: &IrText, base: &HotCatalog, edits: &HotEdit[]): Resu
         }
         i += 1;
     }
-    return Ok(patchText(header.text(), body.text(), base.tag, edits));
+    return Ok(patchText(header.text(), body.text(), host.catalog.tag, edits));
 }
 
 export struct HotIrPatch { ir: string; functions: int; }
 
-export fn desktopHotPatch(sections: &NativeIrSections, base: &HotCatalog, candidate: &HotCatalog,
+export fn desktopHotPatch(sections: &NativeIrSections, host: &HotPatchHost, candidate: &HotCatalog,
     changed: &string[], installed: &Map<string, string>): Result<HotIrPatch, string> {
+    const base = &host.catalog;
     compatibleHotFiles(base, candidate)?;
     let changedFiles = Map<string, bool>.make();
     for (let i = 0; i < changed.length; i += 1) { changedFiles.set(changed[i], true); }
@@ -742,16 +881,23 @@ export fn desktopHotPatch(sections: &NativeIrSections, base: &HotCatalog, candid
     if edits.length == 0 { return Ok(new HotIrPatch { ir: "", functions: 0 }); }
     let parsed = parseSectionPrefix(sections)?;
     parsed.blocks.pushAll(clone(sections.definitions));
-    return Ok(new HotIrPatch { ir: patchDefinitions(parsed, base, edits)?, functions: edits.length });
+    return Ok(new HotIrPatch { ir: patchDefinitions(parsed, host, edits)?, functions: edits.length });
 }
 
-export fn focusedHotPatch(ir: &string, base: &HotCatalog, name: &string): Result<HotIrPatch | null, string> {
-    for (let i = 0; i < base.symbols.length; i += 1) {
-        const symbol = &base.symbols[i];
-        if symbol.slot < 0 || symbol.name != name { continue; }
-        const parsed = parse(ir, true)?;
-        const edit = new HotEdit { original: name, replacement: "__teyra_hot_body_" + toString(symbol.slot), slot: symbol.slot };
-        return Ok(new HotIrPatch { ir: patchDefinitions(parsed, base, [edit])?, functions: 1 });
+export fn focusedHotPatch(ir: &string, host: &HotPatchHost, name: &string): Result<HotIrPatch | null, string> {
+    return focusedHotPatch(ir, host, [name]);
+}
+
+export fn focusedHotPatch(ir: &string, host: &HotPatchHost, names: &string[]): Result<HotIrPatch | null, string> {
+    let edits: HotEdit[] = [];
+    for (let i = 0; i < names.length; i += 1) {
+        const index = host.functions.get(names[i]) ?? -1;
+        if index < 0 { return Ok(null); }
+        const symbol = &host.catalog.symbols[index];
+        if symbol.slot < 0 { return Ok(null); }
+        edits.push(new HotEdit { original: names[i], replacement: "__teyra_hot_body_" + toString(symbol.slot), slot: symbol.slot });
     }
-    return Ok(null);
+    if edits.length == 0 { return Ok(null); }
+    const parsed = parse(ir, true)?;
+    return Ok(new HotIrPatch { ir: patchDefinitions(parsed, host, edits)?, functions: edits.length });
 }

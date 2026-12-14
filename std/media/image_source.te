@@ -1,0 +1,380 @@
+// A source is a description. Constructing a list of sources starts no I/O.
+// Acquiring a source joins an existing load; only the final waiter cancels it.
+import {
+    clone,
+    read,
+    write,
+    share,
+    replace
+} from "std/memory";
+import { Json, integer } from "std/json";
+import { readFileRange, writeBytes, canonicalize } from "std/fs";
+import { join } from "std/path";
+import { Future, ownFuture, sleep } from "std/tasks";
+import { mediaWorkspace } from "std/system/documents/media";
+import {
+    MediaBridge,
+    MediaError,
+    MediaFailure,
+    mediaError,
+    mediaField,
+    mediaRequest,
+    ignoreMediaProgress
+} from "std/system/internal/media_bridge";
+
+export enum ImageFit {
+    Cover,
+    Contain
+}
+
+export struct ImagePixels {
+    width: int;
+    height: int;
+    rgba: Shared<u8[]>;
+}
+
+export type ImageLoad = Future<Result<ImagePixels, MediaError>>;
+
+export struct ImageSource {
+    key: string;
+    width: int;
+    height: int;
+    load: fn(): ImageLoad;
+    valid: fn(): bool = _always;
+}
+
+fn _always(): bool => true;
+
+struct _Slot {
+    key: string;
+    bytes: int;
+    waiters: int;
+    touched: u64;
+    task: ImageLoad;
+    pixels: ImagePixels | null = null;
+}
+
+struct _Cache {
+    slots: _Slot[] = [];
+    budget: int;
+    parallel: int;
+    active: int = 0;
+    used: int = 0;
+    generation: int = 0;
+    tick: u64 = 0;
+}
+
+export struct ImageCache {
+    private state: Shared<_Cache>;
+}
+
+export fn imageCache(): ImageCache => imageCache(33554432, 4);
+
+export fn imageCache(bytes: int, parallel: int): ImageCache {
+    const size = bytes < 1 ? 1 : bytes;
+    const upper = parallel > 16 ? 16 : parallel;
+    const limit = upper < 1 ? 1 : upper;
+    return new ImageCache {
+        state: share(new _Cache {
+            budget: size,
+            parallel: limit
+        })
+    };
+}
+
+export fn ImageCache.bytes(self: &Self): int => read(self.state, state => state.used);
+
+export fn ImageCache.count(self: &Self): int => read(self.state, state => state.slots.length);
+
+fn _erase(state: &mut _Cache, index: int) {
+    if state.slots[index].pixels != null {
+        state.used -= state.slots[index].bytes;
+    }
+
+    const last = state.slots.length - 1;
+    if index != last {
+        state.slots.swap(index, last);
+    }
+
+    state.slots = state.slots.slice(0, last);
+}
+
+fn _trim(state: &mut _Cache) {
+    while state.used > state.budget || state.slots.length > 256 {
+        let oldest = -1;
+        for (let i = 0; i < state.slots.length; i += 1) {
+            if state.slots[i].waiters == 0 && state.slots[i].pixels != null
+                && (oldest < 0 || state.slots[i].touched < state.slots[oldest].touched) {
+                oldest = i;
+            }
+        }
+
+        if oldest < 0 {
+            return;
+        }
+
+        _erase(state, oldest);
+    }
+}
+
+export fn ImageCache.clear(self: &Self) {
+    const previous = write(
+        self.state,
+        state => {
+            state.generation += 1;
+            state.used = 0;
+            return replace(state.slots, []);
+        }
+    );
+    for (let i = 0; i < previous.length; i += 1) {
+        if previous[i].pixels == null {
+            previous[i].task.cancel();
+        }
+    }
+}
+
+async fn _load(
+    state: Shared<_Cache>,
+    source: ImageSource,
+    generation: int
+): Result<ImagePixels, MediaError> {
+    while !write(
+        state,
+        cache => {
+            if cache.active >= cache.parallel {
+                return false;
+            }
+
+            cache.active += 1;
+            return true;
+        }
+    ) {
+        await ownFuture(sleep(8));
+    }
+
+    defer {
+        write(state, cache => {
+            cache.active -= 1;
+        });
+    }
+
+    if !source.valid() || read(state, cache => cache.generation) != generation {
+        return Err(mediaError(MediaFailure.Stale, "image source expired"));
+    }
+
+    const result = (await ownFuture(source.load()))?;
+    if !source.valid() || read(state, cache => cache.generation) != generation {
+        return Err(mediaError(MediaFailure.Stale, "image source changed during load"));
+    }
+
+    if result.width != source.width || result.height != source.height
+        || read(result.rgba, pixels => pixels.length) != source.width * source.height * 4 {
+        return Err(mediaError(MediaFailure.InvalidResponse, "unexpected image dimensions"));
+    }
+
+    return Ok(result);
+}
+
+fn _find(cache: &_Cache, key: &string): int {
+    for (let i = 0; i < cache.slots.length; i += 1) {
+        if cache.slots[i].key == key {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+fn _release(cell: &Shared<_Cache>, key: &string, generation: int) {
+    const detached = write(
+        cell,
+        (cache: &mut _Cache): ImageLoad | null => {
+            if cache.generation != generation {
+                return null;
+            }
+
+            const index = _find(cache, key);
+            if index < 0 {
+                return null;
+            }
+
+            cache.slots[index].waiters -= 1;
+            if cache.slots[index].waiters == 0 && cache.slots[index].pixels == null {
+                const task = clone(cache.slots[index].task);
+                _erase(cache, index);
+                return task;
+            }
+
+            _trim(cache);
+            return null;
+        }
+    );
+    match detached {
+        task: ImageLoad => {
+            task.cancel();
+        },
+        null => {}
+    }
+}
+
+export fn ImageCache.load(self: &Self, source: ImageSource): ImageLoad => _acquire(
+    clone(self.state),
+    source
+);
+
+async fn _acquire(cell: Shared<_Cache>, source: ImageSource): Result<ImagePixels, MediaError> {
+    if source.key.length == 0 || source.key.length > 8192 || source.width < 1 || source.height < 1
+        || source.width > 2048 || source.height > 2048 {
+        return Err(mediaError(MediaFailure.InvalidRequest, "invalid image source or dimensions"));
+    }
+
+    if !source.valid() {
+        return Err(mediaError(MediaFailure.Stale, "image source expired"));
+    }
+
+    const key = clone(source.key);
+    const generation = read(cell, cache => cache.generation);
+    const joined = write(
+        cell,
+        (cache: &mut _Cache): ImageLoad | null => {
+            const index = _find(cache, &key);
+            cache.tick += 1;
+            if index >= 0 {
+                cache.slots[index].waiters += 1;
+                cache.slots[index].touched = cache.tick;
+                return clone(cache.slots[index].task);
+            }
+
+            if cache.slots.length >= 512 {
+                return null;
+            }
+
+            const task = _load(clone(cell), clone(source), generation);
+            const touched = cache.tick;
+            cache.slots.push(
+                new _Slot {
+                    key: clone(key),
+                    bytes: source.width * source.height * 4,
+                    waiters: 1,
+                    task: clone(task),
+                    touched: touched
+                }
+            );
+            return task;
+        }
+    );
+    const task = match joined {
+        value: ImageLoad => value,
+        null => {
+            return Err(mediaError(MediaFailure.Busy, "image request queue full"));
+        }
+    };
+
+    defer {
+        _release(&cell, &key, generation);
+    }
+
+    const result = (await task)?;
+    if !source.valid() || read(cell, state => state.generation) != generation {
+        return Err(mediaError(MediaFailure.Stale, "image request invalidated"));
+    }
+
+    write(
+        cell,
+        cache => {
+            const index = _find(cache, &key);
+            if index >= 0 && cache.slots[index].pixels == null {
+                cache.slots[index].pixels = clone(result);
+                cache.used += cache.slots[index].bytes;
+            }
+        }
+    );
+    return Ok(result);
+}
+
+export async fn nativeImage(
+    bridge: MediaBridge,
+    id: string,
+    data: u8[],
+    width: int,
+    height: int,
+    fit: ImageFit
+): Result<ImagePixels, MediaError> {
+    if width < 1 || height < 1 || width > 2048 || height > 2048 || data.length > 16777216 {
+        return Err(mediaError(MediaFailure.TooLarge, "invalid image request"));
+    }
+
+    const temporary = match mediaWorkspace() {
+        Ok(value) => value,
+        Err(why) => {
+            return Err(mediaError(MediaFailure.Failed, why));
+        }
+    };
+
+    defer {
+        const _ = temporary.cleanup();
+    }
+
+    const dir = match canonicalize(temporary.path()) {
+        Ok(path) => path,
+        Err(why) => {
+            return Err(mediaError(MediaFailure.Failed, why));
+        }
+    };
+
+    if id == "" {
+        const input = match join(&dir, "source.img") {
+            Ok(value) => value,
+            Err(why) => {
+                return Err(mediaError(MediaFailure.Failed, why));
+            }
+        };
+
+        match writeBytes(&input, &data) {
+            Ok(_) => {},
+            Err(why) => {
+                return Err(mediaError(MediaFailure.Failed, why));
+            }
+        }
+    }
+
+    const operation = id == "" ? "decodeImage" : "thumbnail";
+    const _ = (await ownFuture(
+        mediaRequest(
+            bridge,
+            operation,
+            [
+                mediaField("directory", Json.String(clone(dir))),
+                mediaField("id", Json.String(id)),
+                mediaField("width", integer(width)),
+                mediaField("height", integer(height)),
+                mediaField("fit", Json.String(fit == ImageFit.Cover ? "cover" : "contain")),
+                mediaField("rgba", Json.Boolean(true))
+            ],
+            ignoreMediaProgress
+        )
+    ))?;
+    const file = match join(&dir, "image.rgba") {
+        Ok(value) => value,
+        Err(why) => {
+            return Err(mediaError(MediaFailure.Failed, why));
+        }
+    };
+
+    const pixels = match readFileRange(&file, 0, width * height * 4) {
+        Ok(value) => value,
+        Err(why) => {
+            return Err(mediaError(MediaFailure.Failed, why));
+        }
+    };
+
+    if pixels.length != width * height * 4 {
+        return Err(mediaError(MediaFailure.InvalidResponse, "truncated RGBA data"));
+    }
+
+    return Ok(new ImagePixels {
+        width: width,
+        height: height,
+        rgba: share(pixels)
+    });
+}

@@ -19,5 +19,5 @@ stage=$(mktemp -d "${output}.build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 "$bin/clang++" -std=c++17 -O2 -isystem "$include" "$root/llvm_release.cpp" \
     "$library" -Xlinker -rpath -Xlinker "$libdir" -o "$stage/teyra-llvm-release"
-test "$("$stage/teyra-llvm-release" --version)" = "teyra-llvm-release/v3 $version"
+test "$("$stage/teyra-llvm-release" --version)" = "teyra-llvm-release/v4 $version"
 mv -f -- "$stage/teyra-llvm-release" "$output"

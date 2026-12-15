@@ -1,0 +1,406 @@
+import { canonicalize } from "std/fs";
+import { clone, share, write, read, replace } from "std/memory";
+import { Store, Signal, store } from "std/reactivity";
+import { Future, Task, Deferred, deferred, ownFuture, sleep } from "std/tasks";
+import { monotonicNanos } from "std/time";
+import { Canvas, UiInstance, drawVideoWindow } from "std/ui";
+import { ImageView } from "std/ui/image";
+import { VideoDriver, VideoSample } from "std/media/video/driver";
+import { inspectMp4VideoFile, MAX_VIDEO_FILE_BYTES } from "std/media/video/mp4";
+import { VideoSource } from "std/media/video/ranges";
+
+export enum VideoPhase { Loading, Playing, Paused, Ended, Failed, Closed }
+
+export struct VideoStatus {
+    phase: VideoPhase = VideoPhase.Loading;
+    firstFrameReady: bool = false;
+    positionMillis: int = 0;
+    durationMillis: int = 0;
+    error: string | null = null;
+}
+
+struct _Session {
+    identity: u64;
+    status: VideoStatus;
+    changes: Store<VideoStatus>;
+    path: string;
+    source: VideoSource | null;
+    playing: bool;
+    seek: int = -1;
+    revision: u64 = 0;
+    attached: bool = false;
+    disposed: bool = false;
+    prepared: bool = false;
+    window: int = 0;
+    driver: VideoDriver | null = null;
+    image: ImageView | null = null;
+    job: Future<null> | null = null;
+    resume: Deferred<null> | null = null;
+    redraw: (fn(): bool) | null = null;
+}
+
+export struct VideoPlayer {
+    private session: Shared<_Session>;
+    /// Sampled position plus immediate state and first-frame changes.
+    state: Signal<VideoStatus>;
+}
+
+let _sequence: u64 = 0;
+
+fn _make(path: string, source: VideoSource | null, duration: int, autoplay: bool): VideoPlayer {
+    _sequence += 1;
+    const initial = new VideoStatus { durationMillis: duration };
+    const updates = store(clone(initial));
+    return new VideoPlayer {
+        state: updates.readonly(),
+        session: share(new _Session {
+            identity: _sequence, status: initial, changes: updates,
+            path: path, source: source, playing: autoplay
+        })
+    };
+}
+
+/// Prepare an inspected, app-owned file. Keep it stable until the view closes.
+/// The decoder and audio start only after the first accepted visible frame.
+export fn openVideoFile(path: &string, autoplay: bool = true): Result<VideoPlayer, string> {
+    if !videoViewAvailable() { return Err("VIDEO_UNAVAILABLE"); }
+    const file = canonicalize(path)?;
+    const movie = inspectMp4VideoFile(&file, MAX_VIDEO_FILE_BYTES)?;
+    return Ok(_make(file, null, movie.durationMillis, autoplay));
+}
+
+/// Transfer one authenticated source to a view. Inspection, loading and
+/// playback are owned by the mount. Do not share it across different players.
+export fn openVideoSource(source: VideoSource, autoplay: bool = true): Result<VideoPlayer, string> {
+    if source.isClosed() { return Err("VIDEO_CLOSED"); }
+    if !videoViewAvailable() { return Err("VIDEO_UNAVAILABLE"); }
+    return Ok(_make("", source, 0, autoplay));
+}
+
+export fn VideoPlayer.identity(self: &Self): u64 => read(self.session, s => s.identity);
+export fn VideoPlayer.snapshot(self: &Self): VideoStatus => read(self.session, s => clone(s.status));
+export fn VideoPlayer.isClosed(self: &Self): bool => read(self.session, s => s.disposed);
+
+fn _wake(state: &Shared<_Session>) {
+    match write(state, s => replace(s.resume, null)) {
+        signal: Deferred<null> => { signal.resolve(null); },
+        null => {}
+    }
+}
+
+fn _change(state: &Shared<_Session>, playing: bool, seek: int): Result<null, string> {
+    const active = write(state, (s: &mut _Session): Result<VideoDriver | null, string> => {
+        if s.disposed { return Err("VIDEO_CLOSED"); }
+        if seek > 2147483646 || (s.status.durationMillis > 0 && seek > s.status.durationMillis) {
+            return Err("VIDEO_POSITION");
+        }
+        if seek >= 0 { s.seek = seek; }
+        if playing && seek < 0 && s.status.phase == VideoPhase.Ended { s.seek = 0; }
+        s.playing = playing;
+        s.revision += 1;
+        if s.prepared { return Ok(clone(s.driver)); }
+        return Ok(null);
+    })?;
+    _wake(state);
+    // Pause immediately, even between two frame callbacks or during a seek.
+    if !playing {
+        match active {
+            backend: VideoDriver => { backend.setPlaying(false)?; },
+            null => {}
+        }
+    }
+    return Ok(null);
+}
+
+export fn VideoPlayer.play(self: &Self): Result<null, string> => _change(self.session, true, -1);
+export fn VideoPlayer.pause(self: &Self): Result<null, string> => _change(self.session, false, -1);
+export fn VideoPlayer.seek(self: &Self, positionMillis: int): Result<null, string> {
+    if positionMillis < 0 { return Err("VIDEO_POSITION"); }
+    return _change(self.session, read(self.session, s => s.playing), positionMillis);
+}
+
+fn _releaseImage(value: ImageView | null) {
+    match value { image: ImageView => { const _ = image.close(); }, null => {} }
+}
+
+fn _publish(state: &Shared<_Session>) {
+    const changes = read(state, s => clone(s.changes));
+    const _ = changes.set(read(state, s => clone(s.status)));
+}
+
+fn _stop(state: &Shared<_Session>, failure: string | null) {
+    const already = write(state, s => {
+        if s.disposed { return true; }
+        s.disposed = true;
+        s.playing = false;
+        s.status.phase = failure == null ? VideoPhase.Closed : VideoPhase.Failed;
+        s.status.error = clone(failure);
+        s.status.firstFrameReady = false;
+        s.resume = null;
+        return false;
+    });
+    if already { return; }
+    match write(state, s => replace(s.driver, null)) {
+        backend: VideoDriver => { backend.close(); },
+        null => {}
+    }
+    match write(state, s => replace(s.source, null)) {
+        source: VideoSource => { source.close(); },
+        null => {}
+    }
+    _releaseImage(write(state, s => replace(s.image, null)));
+    match write(state, s => replace(s.job, null)) {
+        running: Future<null> => { if failure == null { running.cancel(); } },
+        null => {}
+    }
+    _publish(state);
+    // A player can be stopped without its owner removing VideoView or
+    // observing state. Clear the last presented frame even in that case.
+    match write(state, s => replace(s.redraw, null)) {
+        invalidate: fn(): bool => { invalidate(); },
+        null => {}
+    }
+}
+
+export fn VideoPlayer.close(self: &Self) { _stop(self.session, null); }
+
+@cfg(os == "macos" || os == "windows" || os == "linux") {
+    import { VideoBridge, videoBridge } from "std/media/video/loopback";
+    @cfg(os == "macos") {
+        import { avVideoAvailable as _available, openAvVideo as _open } from "std/media/video/avplayer";
+    } else {
+        import { gstVideoAvailable as _available, openGstVideo as _open } from "std/media/video/gstreamer";
+    }
+    export fn videoViewAvailable(): bool => _available();
+
+    async fn _start(session: Shared<_Session>, redraw: fn(): bool): Result<null, string> {
+        match read(session, s => clone(s.source)) {
+            remote: VideoSource => {
+                const movie = (await ownFuture(remote.inspect()))?;
+                const bridge = videoBridge(remote, movie.quickTime)?;
+                defer { bridge.close(); }
+                const url = bridge.url();
+                const driver = unsafe _open(&url, true)?;
+                write(session, s => { s.status.durationMillis = movie.durationMillis; });
+                return await ownFuture(_drive(clone(session), driver, redraw, () => bridge.failure()));
+            },
+            null => {
+                const path = read(session, s => clone(s.path));
+                const driver = unsafe _open(&path, false)?;
+                return await ownFuture(_drive(clone(session), driver, redraw, () => null));
+            }
+        }
+    }
+} else {
+    @cfg(os == "ios" || os == "android") {
+        import { embeddedVideoAvailable, openEmbeddedVideo } from "std/media/video/mobile";
+
+        export fn videoViewAvailable(): bool => embeddedVideoAvailable();
+
+        async fn _start(session: Shared<_Session>, redraw: fn(): bool): Result<null, string> {
+            const path = read(session, s => clone(s.path));
+            const source = read(session, s => clone(s.source));
+            let mov = false;
+            match &source {
+                remote: VideoSource => {
+                    const movie = (await ownFuture(remote.inspect()))?;
+                    mov = movie.quickTime;
+                    write(session, s => { s.status.durationMillis = movie.durationMillis; });
+                },
+                null => {}
+            }
+            const driver = unsafe openEmbeddedVideo(&path, source, mov)?;
+            return await ownFuture(_drive(clone(session), driver, redraw, () => null));
+        }
+    } else {
+        export fn videoViewAvailable(): bool => false;
+        async fn _start(session: Shared<_Session>, redraw: fn(): bool): Result<null, string> =>
+            Err("VIDEO_UNAVAILABLE");
+    }
+}
+
+// Adopt synchronously. The caller can be cancelled before the first poll
+// of the playback task, including after the native player has been opened.
+fn _drive(
+    session: Shared<_Session>, driver: VideoDriver, redraw: fn(): bool, failure: fn(): string | null
+): Future<Result<null, string>> {
+    write(session, s => { s.driver = clone(driver); s.window = driver.window; });
+    return _pump(session, driver, redraw, failure);
+}
+
+async fn _pump(
+    session: Shared<_Session>, driver: VideoDriver, redraw: fn(): bool, failure: fn(): string | null
+): Result<null, string> {
+    redraw();
+    let command = false;
+    let revision = u64(0);
+    let seeking = false;
+    let published = u64(0);
+    let began = monotonicNanos();
+    while !read(session, s => s.disposed) {
+        match failure() { error: string => { return Err(error); }, null => {} }
+        const sample = driver.sample()?;
+        const now = monotonicNanos();
+        const old = read(session, s => clone(s.status));
+        let phase = old.phase;
+        if sample.prepared {
+            write(session, s => { s.prepared = true; });
+            const seek = write(session, s => replace(s.seek, -1));
+            if sample.suspended && read(session, s => s.revision) == revision {
+                command = false;
+                write(session, s => { s.playing = false; });
+            }
+            const playing = read(session, s => s.playing);
+            // An already presented, paused timestamp may not yield a second
+            // frame (notably AVPlayerItemVideoOutput). Keep the original.
+            const sameFrame = !seeking && old.phase == VideoPhase.Paused && old.firstFrameReady &&
+                seek == old.positionMillis && seek == sample.positionMillis;
+            if seek >= 0 && !sameFrame {
+                if (sample.durationMillis > 0 && seek > sample.durationMillis) || seek > 2147483646 {
+                    _releaseImage(clone(sample.image));
+                    return Err("VIDEO_POSITION");
+                }
+                _releaseImage(clone(sample.image));
+                driver.seek(seek)?;
+                seeking = true;
+                began = now;
+                await ownFuture(sleep(10));
+                continue;
+            }
+            const intent = read(session, s => s.revision);
+            if playing != command || intent != revision {
+                match driver.setPlaying(playing) {
+                    Ok(_) => {},
+                    Err(error) => { _releaseImage(clone(sample.image)); return Err(error); }
+                }
+                revision = intent;
+                command = playing;
+                began = now;
+            }
+            if sample.ended && !seeking {
+                command = false;
+                write(session, s => { s.playing = false; });
+                phase = VideoPhase.Ended;
+            } else if !playing {
+                phase = VideoPhase.Paused;
+            } else if sample.playing {
+                phase = VideoPhase.Playing;
+            } else {
+                phase = VideoPhase.Loading;
+            }
+        }
+        const settled = seeking && sample.prepared && (sample.firstFrame || sample.ended);
+        if settled { seeking = false; }
+        const first = sample.firstFrame && !old.firstFrameReady;
+        const changed = settled || phase != old.phase || first || (sample.durationMillis > 0
+            && sample.durationMillis != old.durationMillis);
+        const prior = write(session, (s: &mut _Session): ImageView | null => {
+            s.status.phase = phase;
+            if sample.durationMillis > 0 { s.status.durationMillis = sample.durationMillis; }
+            if sample.prepared { s.status.positionMillis = sample.positionMillis; }
+            if sample.firstFrame { s.status.firstFrameReady = true; }
+            match &sample.image {
+                image: ImageView => { return replace(s.image, clone(image)); },
+                null => { return null; }
+            }
+        });
+        _releaseImage(prior);
+        if changed || (now - published >= u64(100000000) && old.positionMillis != sample.positionMillis) {
+            published = now;
+            _publish(&session);
+        }
+        if read(session, s => s.disposed) { return Ok(null); }
+        if first || sample.image != null { redraw(); }
+        if (!old.firstFrameReady && !sample.firstFrame || seeking) && now - began > u64(30000000000) {
+            return Err("VIDEO_TIMEOUT");
+        }
+        // A paused image is retained by the view. Park the task, including
+        // after end-of-stream, until a new command or owner cancellation.
+        if !seeking && (phase == VideoPhase.Paused || phase == VideoPhase.Ended)
+            && read(session, s => s.status.firstFrameReady && !s.playing && s.seek < 0) {
+            const wake = deferred<null>();
+            write(session, s => { s.resume = clone(wake); });
+            await ownFuture(wake.future());
+            began = monotonicNanos();
+        } else {
+            const interval = driver.window > 0 && old.firstFrameReady ? 65 : 10;
+            await ownFuture(sleep(interval));
+        }
+    }
+    return Ok(null);
+}
+
+async fn _run(session: Shared<_Session>, redraw: fn(): bool): null {
+    match await ownFuture(_start(clone(session), clone(redraw))) {
+        Ok(_) => {},
+        Err(error) => { _stop(&session, error); }
+    }
+    return null;
+}
+
+fn _draw(session: &Shared<_Session>, bounds: &Canvas): Result<null, string> {
+    if !read(session, s => s.status.firstFrameReady && !s.disposed) { return Ok(null); }
+    const window = read(session, s => s.window);
+    if window != 0 {
+        if !drawVideoWindow(window, bounds) { return Err("VIDEO_SURFACE"); }
+        return Ok(null);
+    }
+    match read(session, s => clone(s.image)) {
+        frame: ImageView => {
+            const size = frame.dimensions()?;
+            const width = f64(size.width);
+            const height = f64(size.height);
+            const sx = bounds.width / width;
+            const sy = bounds.height / height;
+            const scale = sx < sy ? sx : sy;
+            let rect = clone(bounds);
+            rect.width = width * scale;
+            rect.height = height * scale;
+            rect.x += (bounds.width - rect.width) / 2.0;
+            rect.y += (bounds.height - rect.height) / 2.0;
+            return frame.draw(&rect);
+        },
+        null => { return Ok(null); }
+    }
+}
+
+export fn VideoPlayer.mount(self: &Self, redraw: fn(): bool): UiInstance {
+    const owner = clone(self);
+    if !write(owner.session, s => {
+        if s.attached || s.disposed { return false; }
+        s.attached = true;
+        s.redraw = clone(redraw);
+        return true;
+    }) {
+        return new UiInstance { draw: _ => Err("VIDEO_ALREADY_MOUNTED"), close: () => {} };
+    }
+    const job = _run(clone(owner.session), redraw);
+    write(owner.session, s => { s.job = clone(job); });
+    // A cancelled transport can cancel its awaiting owner without returning
+    // an error. A finish hook also covers cancellation before the first poll.
+    match job.task() {
+        running: Task => {
+            running.onFinish(() => {
+                write(owner.session, s => { s.job = null; });
+                _stop(owner.session, null);
+            });
+        },
+        null => { _stop(owner.session, "VIDEO_START"); }
+    }
+    return new UiInstance {
+        windowFocus: active => { if !active { const _ = owner.pause(); } },
+        draw: bounds => _draw(owner.session, bounds),
+        layout: rect => {
+            match read(owner.session, s => clone(s.driver)) {
+                driver: VideoDriver => { driver.layout(rect.x, rect.y, rect.width, rect.height); },
+                null => {}
+            }
+        },
+        close: () => {
+            // Detachment already invalidates the surface. Do not call back
+            // into a renderer that is being disposed.
+            write(owner.session, s => { s.redraw = null; });
+            owner.close();
+        }
+    };
+}

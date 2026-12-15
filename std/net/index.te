@@ -1,12 +1,12 @@
 // HTTP/1.1 client over native sockets. POSIX connect/read/write and OpenSSL
 // WANT_READ/WANT_WRITE use the kernel idle reactor. GNU Linux DNS uses its
 // asynchronous resolver. Windows DNS/socket I/O use owned kernel event waits;
-// macOS DNS-SD replies use kqueue on their owner executor. Each request owns
-// its connection and cancels owned child operations before releasing it.
+// macOS DNS-SD replies use kqueue on their owner executor. Desktop HTTP/1.1
+// requests lease an exclusive stream. Incomplete exchanges always close it.
 import {Pointer, fromAddress, nullPointer, utf8 as packedUtf8, bytes as packedBytes, free, readBytes, utf16} from "std/ffi";
 import {sleep, Future, Poll, ownFuture, currentTask, Task} from "std/tasks";
-import {clone, replace, share, write, read} from "std/memory";
-import {loadI32, loadU64, loadU16, storeI32, storeU64, storeU16, offset, fill, allocate, staticStorage} from "std/raw";
+import {clone, replace, share, write, writeWithMove, read} from "std/memory";
+import {loadI32, loadU64, loadU16, storeI32, storeU64, storeU16, offset, fill, allocate, staticStorage, addressOf} from "std/raw";
 import {fromUtf8, fromUtf8Lossy, utf8, toLowerCase, trim, indexOf, slice, split, startsWith, codeUnitAt, toString, TextBuilder} from "std/text";
 import {monotonicNanos} from "std/time";
 import {
@@ -440,6 +440,10 @@ fn _targetScheme(url:&string,scheme:&string,defaultPort:int):Result<_Target,stri
     const authority=slice(rest,0,end);let path=slice(rest,end,rest.length);
     if path.length==0||_unit(path,0)==63{path="/"+path;}
     i=0;while i<path.length{const unit=_unit(path,i);if unit<=32||unit==127{return Err("URL path contains spaces or control characters");}i+=1;}
+    for (let n = 0; n < authority.length; n += 1) {
+        const part = _unit(authority, n);
+        if part <= 32 || part == 127 { return Err("URL authority contains spaces or control characters"); }
+    }
     if indexOf(authority,"@",0)>=0{return Err("URLs with user information are not supported");}
     let host=authority;let port=defaultPort;
     if authority.length>0&&_unit(authority,0)==91{
@@ -802,11 +806,12 @@ fn _retry(code:int):bool=>code==_wouldBlock()||code==4;
 }
 
 fn _payload(request:&Request,target:&_Target):Result<u8[],string>=>_payloadBytes(request.method,request.headers,target,utf8(request.body)?);
-fn _payloadBytes(method:&string,headers:&Header[],target:&_Target,body:&u8[]):Result<u8[],string>{
+fn _payloadBytes(method:&string,headers:&Header[],target:&_Target,body:&u8[],persistent:bool=false):Result<u8[],string>{
     if !_token(method){return Err("invalid HTTP method");}
     let head=TextBuilder.make();
     head.append(method);head.append(" ");head.append(target.path);
-    head.append(" HTTP/1.1\r\nHost: ");head.append(target.authority);head.append("\r\nConnection: close\r\n");
+    head.append(" HTTP/1.1\r\nHost: ");head.append(target.authority);head.append("\r\n");
+    if !persistent { head.append("Connection: close\r\n"); }
     if body.length>0||method=="POST"||method=="PUT"||method=="PATCH"{
         head.append("Content-Length: ");head.append(toString(body.length));head.append("\r\n");
     }
@@ -827,7 +832,7 @@ fn _payloadBytes(method:&string,headers:&Header[],target:&_Target,body:&u8[]):Re
 // Incremental HTTP/1.1 response framing. Stages: 0 head, 1 Content-Length
 // body, 2 chunk size, 3 chunk data, 4 chunk end, 5 trailers, 6 body until
 // the connection closes, 7 complete.
-struct _Parser {input:u8[];start:int;stage:int;remaining:int;status:int;headers:Header[];body:u8[];noBody:bool;bodyLimit:int;}
+struct _Parser {input:u8[];start:int;stage:int;remaining:int;status:int;headers:Header[];body:u8[];noBody:bool;bodyLimit:int;reusable:bool=true;trailerBytes:int=0;}
 fn _Parser.make(noBody:bool):Self=>_Parser.makeBounded(noBody,2147483647);
 fn _Parser.makeBounded(noBody:bool,limit:int):Self=>new Self{input:[],start:0,stage:0,remaining:0,status:0,headers:[],body:[],noBody:noBody,bodyLimit:limit};
 fn _Parser._line(self:&Self,from:int):int{
@@ -867,6 +872,7 @@ fn _Parser._head(self:&mut Self):Result<bool,string>{
     const lines=split(text,"\r\n");
     const code=_statusCode(lines[0]);
     if code<0{return Err("invalid HTTP status line");}
+    if !startsWith(lines[0], "HTTP/1.1 ") || code < 200 { self.reusable = false; }
     if code<200{if code==101{return Err("unexpected HTTP protocol switch");}return Ok(true);}
     let headers:Header[]=[];let length=-1;let chunked=false;let i=1;
     while i<lines.length{
@@ -876,27 +882,46 @@ fn _Parser._head(self:&mut Self):Result<bool,string>{
         const value=trim(slice(line,colon+1,line.length));const lower=toLowerCase(name);
         if lower=="content-length"{
             const parsed=_contentLength(value);if parsed<0{return Err("invalid Content-Length");}
+            if length >= 0 { self.reusable = false; }
             if length>=0&&parsed!=length{return Err("conflicting Content-Length headers");}
             length=parsed;
         } else if lower=="transfer-encoding"{
+            if chunked { return Err("multiple chunked transfer codings"); }
             if toLowerCase(value)!="chunked"{return Err("unsupported Transfer-Encoding: "+value);}
             chunked=true;
+        } else if lower == "connection" {
+            const tokens = split(toLowerCase(value), ",");
+            for (let k = 0; k < tokens.length; k += 1) {
+                if trim(tokens[k]) != "keep-alive" { self.reusable = false; }
+            }
+        } else if lower == "upgrade" || lower == "proxy-connection" {
+            self.reusable = false;
         }
+        if !_fieldValue(value) { self.reusable = false; }
         headers.push(new Header{name:name,value:value});i+=1;
     }
     if chunked&&length>=0{return Err("response has both Content-Length and Transfer-Encoding");}
     if !self.noBody&&code!=204&&code!=304&&length>self.bodyLimit{return Err("HTTP response body exceeds configured bound");}
+    if code == 204 && (chunked || length > 0) { self.reusable = false; }
     self.status=code;self.headers=headers;
     if self.noBody||code==204||code==304{self.stage=7;}
     else if chunked{self.stage=2;}
     else if length==0{self.stage=7;}
     else if length>0{self.stage=1;self.remaining=length;}
-    else{self.stage=6;}
+    else{self.reusable=false;self.stage=6;}
     return Ok(true);
 }
 fn _Parser._take(self:&mut Self,count:int):Result<null,string>{
     if count<0||count>self.bodyLimit-self.body.length{return Err("HTTP response body exceeds configured bound");}
-    const part=self.input.slice(self.start,self.start+count);self.body.pushAll(part);self.start+=count;return Ok(null);
+    if count > 0 && self.start == 0 && count == self.input.length {
+        if self.body.length == 0 { self.body = replace(self.input, []); }
+        else { self.body.pushAllMove(replace(self.input, [])); }
+    } else {
+        let part = self.input.slice(self.start, self.start + count);
+        self.body.pushAllMove(part);
+        self.start += count;
+    }
+    return Ok(null);
 }
 // Consumes buffered input into `body`. Ok(true) once the response is complete.
 fn _Parser.feed(self:&mut Self):Result<bool,string>{
@@ -918,7 +943,26 @@ fn _Parser.feed(self:&mut Self):Result<bool,string>{
         }
         const line=self._line(self.start);
         if line<0{if available>4096{return Err("invalid chunked response");}return Ok(false);}
-        if self.stage==5{const blank=line==self.start;self.start=line+2;if blank{self.stage=7;}continue;}
+        if line - self.start > 4096 { return Err("invalid chunked response"); }
+        if self.stage == 5 {
+            self.trailerBytes += line - self.start + 2;
+            if self.trailerBytes > 65536 { return Err("HTTP response trailers are too large"); }
+            if line == self.start { self.stage = 7; }
+            else {
+                const trailer = fromUtf8Lossy(self.input.slice(self.start, line));
+                const colon = indexOf(trailer, ":", 0);
+                if colon <= 0 || !_token(slice(trailer, 0, colon)) {
+                    return Err("invalid HTTP trailer line");
+                }
+                const name = toLowerCase(slice(trailer, 0, colon));
+                if name == "connection" || name == "transfer-encoding" || name == "content-length"
+                    || name == "upgrade" || !_fieldValue(slice(trailer, colon + 1, trailer.length)) {
+                    self.reusable = false;
+                }
+            }
+            self.start = line + 2;
+            continue;
+        }
         const size=_chunkSize(self.input,self.start,line);
         if size<0{return Err("invalid chunk size");}
         self.start=line+2;
@@ -933,7 +977,8 @@ fn _Parser.closed(self:&mut Self):Result<null,string>{
     return Ok(null);
 }
 fn _Parser.compact(self:&mut Self){
-    if self.start>0{const rest=self.input.slice(self.start,self.input.length);self.input=rest;self.start=0;}
+    if self.start == self.input.length { self.input.clear(); self.start = 0; }
+    else if self.start>0{const rest=self.input.slice(self.start,self.input.length);self.input=rest;self.start=0;}
 }
 
 // Decodes the complete UTF-8 prefix of `bytes` into `text` and keeps an
@@ -973,6 +1018,7 @@ async fn _sendAll(socket:_Socket,payload:u8[]):Result<null,string>{
     }
     return Ok(null);
 }
+@cfg(!(((os=="macos"||os=="linux")&&(arch=="x86_64"||arch=="aarch64"))||(os=="windows"&&(arch=="x86_64"||arch=="aarch64")))) {
 async fn _fetch(request:Request):Result<Response,string>{
     const target=_target(request.url)?;
     const payload=_payload(request,target)?;
@@ -998,6 +1044,7 @@ async fn _fetch(request:Request):Result<Response,string>{
     return Ok(new Response{status:parser.status,headers:replace(parser.headers,[]),body:text.finish()});
 }
 
+}
 @cfg(((os=="macos"||os=="linux")&&(arch=="x86_64"||arch=="aarch64"))||(os=="windows"&&(arch=="x86_64"||arch=="aarch64"))) {
     const _SSL_VERIFY_PEER=1;
     const _SSL_CTRL_SET_TLSEXT_HOSTNAME=55;
@@ -2905,32 +2952,274 @@ import {NativeLease} from "std/ffi/resource";
 // owning codec, and the HTTP parser does not require body UTF8 or decompress it.
 export fn fetchBytesUntil(request:&ByteRequest,deadlineNanos:u64):Future<Result<ByteResponse,string>>=>fetchBytesBoundedUntil(request,deadlineNanos,33554432);
 export fn fetchBytesBoundedUntil(request:&ByteRequest,deadlineNanos:u64,maxResponseBytes:int):Future<Result<ByteResponse,string>>=>_fetchBytes(clone<ByteRequest>(request),deadlineNanos,maxResponseBytes);
-async fn _fetchBytes(request:ByteRequest,deadline:u64,maxResponseBytes:int):Result<ByteResponse,string>{
-    if maxResponseBytes<1||maxResponseBytes>33554432{return Err("byte HTTP response bound must be1..33554432");}
-    _clientRemaining(deadline)?;let secure=false;let target=new _Target{host:"",port:0,path:"/",authority:""};
-    if startsWith(request.url,"https://"){secure=true;target=_httpsTarget(request.url)?;}else{target=_target(request.url)?;}
-    if request.body.length>33554432{return Err("byte HTTP request exceeds32 MiB");}
-    const payload=_payloadBytes(request.method,request.headers,target,request.body)?;
-    let options=clone(request.tls);
-    if secure{if options==null{let defaults=TlsClientOptions.make();defaults.alpn=["http/1.1"];options=defaults;}}
-    else if options!=null{return Err("TLS options require an HTTPS URL");}
-    const connecting=connectByteStreamUntil(target.host,target.port,options,deadline);const accepted=share(false);
-    // A Ready constructor result still needs cleanup when this caller is
-    // cancelled before it resumes and takes its explicit stream ownership.
-    defer{connecting.cancel();if !read(accepted,value=>value){connecting.inspect(result=>{match &result{Ok(owned)=>{owned.stream().close();},Err(_)=>{}}});}}
-    const owned=(await clone(connecting))?;defer{owned.stream().close();}write(accepted,value=>{value=true;});
-    const connectionInfo=owned.stream().info();match &connectionInfo.tls{tls:ByteStreamTlsInfo=>{if tls.negotiatedAlpn!=""&&tls.negotiatedAlpn!="http/1.1"{return Err("byte HTTP requires negotiated HTTP/1.1");}},null=>{}}
-    (await ownFuture(owned.stream().writeAll(payload,deadline)))?;
-    let parser=_Parser.makeBounded(request.method=="HEAD",maxResponseBytes);
-    while true{
-        const bytes=(await ownFuture(owned.stream().read(65536,deadline)))?;
-        parser.input.pushAll(bytes);const done=parser.feed()?;
-        if parser.body.length>33554432{return Err("byte HTTP response exceeds32 MiB");}
-        if bytes.length==0{parser.closed()?;}
-        if done||bytes.length==0{return Ok(new ByteResponse{status:parser.status,headers:replace(parser.headers,[]),body:replace(parser.body,[])});}
+// This pool belongs to the network executor. Checking out a stream removes
+// it synchronously. There is no pipelining or shared response reader.
+struct _IdleHttp {
+    host: string;
+    port: int;
+    secure: bool;
+    until: u64;
+    endpoint: Shared<_ClientEndpoint>;
+    owner: OwnedByteStream;
+}
+const _idleHttp = share<_IdleHttp[]>([]);
+const _MAX_IDLE_HTTP = 8;
+const _MAX_IDLE_ORIGIN = 2;
+const _HTTP_IDLE_NS: u64 = 15000000000;
+
+fn _matchesOrigin(value: &_IdleHttp, host: &string, port: int, secure: bool): bool =>
+    value.port == port && value.secure == secure && value.host == host;
+
+// Remove the handles before calling close. Native cleanup may run callbacks.
+// Expire on activity so an idle pool never keeps a CLI event loop running.
+fn _pruneHttp(all: bool): int {
+    const now = monotonicNanos();
+    const discard = write(_idleHttp, entries => {
+        let expired: _IdleHttp[] = [];
+        let i = entries.length;
+        while i > 0 {
+            i -= 1;
+            if all || entries[i].until <= now {
+                expired.push(clone(entries[i]));
+                entries.splice(i, 1);
+            }
+        }
+        return expired;
+    });
+    for (let i = 0; i < discard.length; i += 1) { discard[i].owner.stream().close(); }
+    return discard.length;
+}
+
+/// Close idle client connections without cancelling active requests.
+export fn closeIdleHttpConnections(): int => _pruneHttp(true);
+
+@cfg(os == "windows") {
+    unsafe fn _quietSocket(socket: _Socket, byte: Pointer): bool =>
+        _winRecv(socket, byte, 1, 2) < 0 && _wsaError() == 10035;
+} else {
+    unsafe fn _quietSocket(socket: _Socket, byte: Pointer): bool {
+        if _recv(socket, byte, u64(1), _receiveFlags() | 2) >= 0 { return false; }
+        const error = _errno();
+        return error != 4 && _retry(error);
+    }
+}
+
+// Never lend a socket with an EOF, queued data, unprocessed TLS records or
+// unexpected plaintext. MSG_PEEK does not consume the next message.
+fn _quietHttp(idle: &_IdleHttp): bool {
+    if idle.owner.stream().closed() { return false; }
+    const state = read(idle.endpoint, info => clone(info));
+    if !_socketValid(state.socket) { return false; }
+    if state.session != 0 && unsafe _clientPending(unsafe fromAddress(state.session)) != 0 { return false; }
+    let scratch = u8(0);
+    return unsafe _quietSocket(state.socket, unsafe addressOf(scratch));
+}
+
+fn _takeHttp(host: &string, port: int, secure: bool): _IdleHttp | null {
+    _pruneHttp(false);
+    while true {
+        const next = write(_idleHttp, (entries: &mut _IdleHttp[]): _IdleHttp | null => {
+            let index = entries.length;
+            while index > 0 {
+                index -= 1;
+                if _matchesOrigin(entries[index], host, port, secure) {
+                    const item = clone(entries[index]);
+                    entries.splice(index, 1);
+                    return item;
+                }
+            }
+            return null;
+        });
+        match next {
+            idle: _IdleHttp => {
+                if _quietHttp(idle) { return idle; }
+                idle.owner.stream().close();
+            },
+            null => { return null; }
+        }
+    }
+}
+
+fn _returnHttp(idle: _IdleHttp) {
+    const evicted = writeWithMove(_idleHttp, idle,
+        (entries: &mut _IdleHttp[], value: &move _IdleHttp): _IdleHttp | null => {
+            let count = 0;
+            let oldest = -1;
+            for (let i = 0; i < entries.length; i += 1) {
+                if _matchesOrigin(entries[i], value.host, value.port, value.secure) {
+                    if oldest < 0 { oldest = i; }
+                    count += 1;
+                }
+            }
+            let drop: _IdleHttp | null = null;
+            if count >= _MAX_IDLE_ORIGIN || entries.length >= _MAX_IDLE_HTTP {
+                const index = count >= _MAX_IDLE_ORIGIN ? oldest : 0;
+                drop = clone(entries[index]);
+                entries.splice(index, 1);
+            }
+            entries.push(value);
+            return drop;
+        });
+    match evicted { previous: _IdleHttp => { previous.owner.stream().close(); }, null => {} }
+}
+
+fn _mayPersist(method: &string, headers: &Header[], defaults: bool): bool {
+    if !defaults || toLowerCase(method) == "connect" { return false; }
+    for (let i = 0; i < headers.length; i += 1) {
+        const name = toLowerCase(headers[i].name);
+        if name == "upgrade" || name == "expect" || name == "proxy-authorization"
+            || name == "authorization" || name == "cookie" || name == "proxy-connection" {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct _HttpReply { status: int; headers: Header[]; bytes: u8[]; text: string; }
+
+// Keep the original text limit (UTF-16 units) independent of the bounded
+// byte API. A connection is returned only after framing and decoding succeed.
+async fn _httpExchange(
+    connection: OwnedByteStream, payload: u8[], deadline: u64, limit: int, textMode: bool,
+    head: bool, retry: Shared<bool>, complete: Shared<bool>
+): Result<_HttpReply, string> {
+    const stream = connection.stream();
+    (await ownFuture(stream.writeAll(payload, deadline)))?;
+    let parser = _Parser.makeBounded(head, limit);
+    let text = TextBuilder.make();
+    while true {
+        let bytes = (await ownFuture(stream.read(65536, deadline)))?;
+        const eof = bytes.length == 0;
+        if !eof {
+            write(retry, enabled => { enabled = false; });
+            if parser.input.length == 0 {
+                parser.input = replace(bytes, []);
+            } else {
+                parser.input.pushAllMove(bytes);
+            }
+        }
+        const done = parser.feed()?;
+        if textMode {
+            _decode(parser.body, text)?;
+            if text.length() > 33554432 { return Err("response body is too large"); }
+        }
+        if eof { parser.closed()?; }
+        if done || eof {
+            if textMode && parser.body.length > 0 { return Err("response body is not valid UTF-8"); }
+            if !eof && parser.reusable && parser.start == parser.input.length {
+                write(complete, value => { value = true; });
+            }
+            return Ok(new _HttpReply {
+                status: parser.status, headers: replace(parser.headers, []),
+                bytes: replace(parser.body, []), text: text.finish()
+            });
+        }
         parser.compact();
     }
 }
+
+async fn _httpAttempt(
+    target: _Target, secure: bool, method: string, options: TlsClientOptions | null, payload: u8[],
+    deadline: u64, limit: int, textMode: bool, persist: bool, reuse: bool, retry: Shared<bool>
+): Result<_HttpReply, string> {
+    _clientRemaining(deadline)?;
+    let endpoint = share(new _ClientEndpoint {socket: _clientInvalid(), context: 0, session: 0});
+    const cached: _IdleHttp | null = persist && reuse ? _takeHttp(target.host, target.port, secure) : null;
+    const connecting = match cached {
+        idle: _IdleHttp => {
+            endpoint = clone(idle.endpoint);
+            Future<Result<OwnedByteStream, string>>.ready(Ok(clone(idle.owner)))
+        },
+        null => {
+            write(retry, enabled => { enabled = false; });
+            _connectTracked(target.host, target.port, options, deadline, clone(endpoint))
+        }
+    };
+    // Also covers cancellation between a ready connect and the first poll.
+    const returned = share(false);
+    defer {
+        connecting.cancel();
+        if !read(returned, value => value) {
+            connecting.inspect(result => {
+                match &result { Ok(owned) => { owned.stream().close(); }, Err(_) => {} }
+            });
+        }
+    }
+    const owned = (await clone(connecting))?;
+    const info = owned.stream().info();
+    match &info.tls {
+        tls: ByteStreamTlsInfo => {
+            if tls.negotiatedAlpn != "" && tls.negotiatedAlpn != "http/1.1" {
+                return Err("byte HTTP requires negotiated HTTP/1.1");
+            }
+        },
+        null => {}
+    }
+    const complete = share(false);
+    const reply = (await ownFuture(_httpExchange(clone(owned), payload, deadline, limit,
+        textMode, method == "HEAD", clone(retry), clone(complete))))?;
+    if persist && read(complete, value => value) && monotonicNanos() < deadline {
+        _returnHttp(new _IdleHttp {
+            host: clone(target.host), port: target.port, secure: secure,
+            until: monotonicNanos() + _HTTP_IDLE_NS, endpoint: endpoint, owner: owned
+        });
+        write(returned, value => { value = true; });
+    }
+    return Ok(reply);
+}
+
+async fn _httpRequest(request: ByteRequest, deadline: u64, limit: int, textMode: bool): Result<_HttpReply, string> {
+    _clientRemaining(deadline)?;
+    const secure = startsWith(request.url, "https://");
+    const target = secure ? _httpsTarget(request.url)? : _target(request.url)?;
+    if !secure && request.tls != null { return Err("TLS options require an HTTPS URL"); }
+    const persist = _mayPersist(request.method, request.headers, request.tls == null);
+    let options = clone(request.tls);
+    if secure && options == null {
+        let defaults = TlsClientOptions.make();
+        defaults.alpn = ["http/1.1"];
+        options = defaults;
+    }
+    const payload = _payloadBytes(request.method, request.headers, target, request.body, persist)?;
+    // A keep-alive peer can disappear between the idle check and the write.
+    // Retry once, only for a bodyless safe request before any response byte.
+    const retry = share(request.body.length == 0 && (request.method == "GET" || request.method == "HEAD"));
+    const result = await ownFuture(_httpAttempt(clone(target), secure, clone(request.method), clone(options),
+        payload, deadline, limit, textMode, persist, true, clone(retry)));
+    if read(retry, value => value) && monotonicNanos() < deadline {
+        match &result {
+            Err(_) => {
+                const again = _payloadBytes(request.method, request.headers, target, request.body, persist)?;
+                return await ownFuture(_httpAttempt(target, secure, clone(request.method), options, again, deadline,
+                    limit, textMode, persist, false, retry));
+            },
+            Ok(_) => {}
+        }
+    }
+    return result;
+}
+
+async fn _fetchBytes(request: ByteRequest, deadline: u64, maxResponseBytes: int): Result<ByteResponse, string> {
+    if maxResponseBytes < 1 || maxResponseBytes > 33554432 { return Err("byte HTTP response bound must be 1..33554432"); }
+    if request.body.length > 33554432 { return Err("byte HTTP request exceeds 32 MiB"); }
+    let result = (await ownFuture(_httpRequest(request, deadline, maxResponseBytes, false)))?;
+    return Ok(new ByteResponse {
+        status: result.status, headers: replace(result.headers, []), body: replace(result.bytes, [])
+    });
+}
+
+async fn _fetch(request: Request): Result<Response, string> {
+    if !startsWith(request.url, "http://") { return Err("URL must use http://"); }
+    const binary = new ByteRequest {
+        method: clone(request.method), url: clone(request.url), headers: clone(request.headers), body: utf8(request.body)?, tls: null
+    };
+    const deadline = monotonicNanos() + u64(86400000000000);
+    let result = (await ownFuture(_httpRequest(binary, deadline, 2147483647, true)))?;
+    return Ok(new Response {
+        status: result.status, headers: replace(result.headers, []), body: replace(result.text, "")
+    });
+}
+
 fn _clientConfigureContext(context:u64,options:&TlsClientOptions):Result<null,string>{
     match &options.caFile{file:string=>{
         if file.length==0{return Err("TLS CA file is empty");}const path=packedUtf8(file)?;const address=path.address();defer{_free(address);}
@@ -3048,7 +3337,12 @@ async fn _clientBuild(endpoint:Shared<_ClientEndpoint>,backend:NativeResource,st
 // Resolving the public output is explicit: a cancellation requested from native
 // reentry cannot publish a newly-created socket/TLS stream after that request.
 export fn connectByteStreamUntil(host:&string,port:int,options:TlsClientOptions|null,deadlineNanos:u64):Future<Result<OwnedByteStream,string>>{
-    const output=deferred<Result<OwnedByteStream,string>>();const endpoint=share(new _ClientEndpoint{socket:_clientInvalid(),context:0,session:0});
+    const endpoint = share(new _ClientEndpoint { socket: _clientInvalid(), context: 0, session: 0 });
+    return _connectTracked(host, port, options, deadlineNanos, endpoint);
+}
+fn _connectTracked(host: &string, port: int, options: TlsClientOptions | null, deadlineNanos: u64,
+    endpoint: Shared<_ClientEndpoint>): Future<Result<OwnedByteStream, string>> {
+    const output=deferred<Result<OwnedByteStream,string>>();
     const storage=unsafe allocate(1);const storageAddress=storage.address();const backend=match unsafe ownNativeResource(storage,pointer=>_clientCloseEndpoint(endpoint,pointer)){Ok(value)=>value,Err(error)=>{_free(storageAddress);return Future.ready(Err(error));}};
     const started=share(false);const source=_clientBuild(clone(endpoint),clone(backend),clone(started),host,port,options,deadlineNanos,clone(output));
     match source.task(){task:Task=>{
@@ -3062,6 +3356,7 @@ export fn connectByteStreamUntil(host:&string,port:int,options:TlsClientOptions|
 }
 @cfg(os=="macos") {
  import native fn _clientLoadCa(context:Pointer,file:Pointer,directory:Pointer):int from "libssl.3.dylib" as "SSL_CTX_load_verify_locations";
+ import native fn _clientPending(session: Pointer): int from "libssl.3.dylib" as "SSL_has_pending";
  import native fn _clientCert(context:Pointer,file:Pointer):int from "libssl.3.dylib" as "SSL_CTX_use_certificate_chain_file";
  import native fn _clientKey(context:Pointer,file:Pointer,kind:int):int from "libssl.3.dylib" as "SSL_CTX_use_PrivateKey_file";
  import native fn _clientCheckKey(context:Pointer):int from "libssl.3.dylib" as "SSL_CTX_check_private_key";
@@ -3075,6 +3370,7 @@ export fn connectByteStreamUntil(host:&string,port:int,options:TlsClientOptions|
 }
 @cfg(os=="linux") {
  import native fn _clientLoadCa(context:Pointer,file:Pointer,directory:Pointer):int from "libssl.so.3" as "SSL_CTX_load_verify_locations";
+ import native fn _clientPending(session: Pointer): int from "libssl.so.3" as "SSL_has_pending";
  import native fn _clientCert(context:Pointer,file:Pointer):int from "libssl.so.3" as "SSL_CTX_use_certificate_chain_file";
  import native fn _clientKey(context:Pointer,file:Pointer,kind:int):int from "libssl.so.3" as "SSL_CTX_use_PrivateKey_file";
  import native fn _clientCheckKey(context:Pointer):int from "libssl.so.3" as "SSL_CTX_check_private_key";
@@ -3088,6 +3384,7 @@ export fn connectByteStreamUntil(host:&string,port:int,options:TlsClientOptions|
 }
 @cfg(os=="windows") {
  import native fn _clientLoadCa(context:Pointer,file:Pointer,directory:Pointer):int from "libssl-3-x64.dll" as "SSL_CTX_load_verify_locations";
+ import native fn _clientPending(session: Pointer): int from "libssl-3-x64.dll" as "SSL_has_pending";
  import native fn _clientCert(context:Pointer,file:Pointer):int from "libssl-3-x64.dll" as "SSL_CTX_use_certificate_chain_file";
  import native fn _clientKey(context:Pointer,file:Pointer,kind:int):int from "libssl-3-x64.dll" as "SSL_CTX_use_PrivateKey_file";
  import native fn _clientCheckKey(context:Pointer):int from "libssl-3-x64.dll" as "SSL_CTX_check_private_key";

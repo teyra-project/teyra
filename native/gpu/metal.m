@@ -6,6 +6,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
@@ -51,6 +52,7 @@ struct vg_metal_object {
 struct vg_metal_device {
     vg_metal_object base;
     id<MTLDevice> device;
+    CVMetalTextureCacheRef video_cache;
     char name[VG_METAL_MAX_LABEL_BYTES];
     uint32_t name_length;
     uint32_t object_count;
@@ -76,9 +78,28 @@ typedef struct vg_metal_buffer {
     uint32_t storage_mode;
 } vg_metal_buffer_impl;
 
+// Retaining just the MTLTexture does not prevent a decoder from recycling
+// its backing surface. Keep both CoreVideo references for every command
+// that references the imported texture, even after its public handle closes.
+@interface TeyraMetalVideoLease : NSObject {
+@public
+    CVPixelBufferRef image;
+    CVMetalTextureRef view;
+}
+@end
+
+@implementation TeyraMetalVideoLease
+- (void)dealloc {
+    if (view != NULL) CFRelease(view);
+    if (image != NULL) CVPixelBufferRelease(image);
+    [super dealloc];
+}
+@end
+
 typedef struct vg_metal_texture {
     vg_metal_object base;
     id<MTLTexture> texture;
+    TeyraMetalVideoLease *video;
     id<MTLHeap> heap_reference;
     uint32_t width;
     uint32_t height;
@@ -737,6 +758,16 @@ static void vg_retain_resource(vg_metal_command_buffer_impl *command,
     command->retained_count += 1;
 }
 
+static void vg_retain_texture(vg_metal_command_buffer_impl *command,
+                              vg_metal_texture_impl *texture) {
+    if (texture->video != nil) {
+        // CVMetalTexture owns the MTLTexture returned by GetTexture.
+        vg_retain_resource(command, texture->video);
+    } else {
+        vg_retain_resource(command, texture->texture);
+    }
+}
+
 static BOOL vg_validate_texture(const vg_metal_texture_impl *texture,
                                 const char *field) {
     if (!vg_object_alive((const vg_metal_object *)texture, VG_METAL_KIND_TEXTURE) ||
@@ -1107,6 +1138,7 @@ void vg_metal_device_destroy(vg_metal_device device_handle) {
         }
         device->base.alive = 0;
         device->base.magic = 0;
+        if (device->video_cache != NULL) CFRelease(device->video_cache);
         [device->device release];
         device->device = nil;
         free(device);
@@ -1607,6 +1639,68 @@ vg_metal_status vg_metal_texture_create(vg_metal_device device_handle,
     }
 }
 
+vg_metal_status vg_metal_texture_import_video(vg_metal_device device_handle,
+                                              const void *pixel_buffer,
+                                              uint32_t width, uint32_t height,
+                                              vg_metal_texture *out_texture) {
+    vg_clear_error();
+    if (out_texture == NULL) {
+        return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT, "out_texture is null");
+    }
+    *out_texture = NULL;
+    vg_metal_device_impl *device = (vg_metal_device_impl *)device_handle;
+    CVPixelBufferRef buffer = (CVPixelBufferRef)pixel_buffer;
+    if (!vg_device_alive(device) || buffer == NULL ||
+        CFGetTypeID(buffer) != CVPixelBufferGetTypeID() ||
+        CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA ||
+        CVPixelBufferGetWidth(buffer) != width || CVPixelBufferGetHeight(buffer) != height) {
+        return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT, "invalid BGRA video surface or device");
+    }
+    if (CVPixelBufferGetIOSurface(buffer) == NULL) {
+        return vg_fail(VG_METAL_ERROR_UNSUPPORTED, "video frame has no shareable IOSurface");
+    }
+    const vg_metal_texture_desc desc = {
+        .width = width, .height = height, .depth = 1, .array_layers = 1,
+        .mip_levels = 1, .sample_count = 1, .format = VG_METAL_FORMAT_BGRA8_UNORM,
+        .usage = VG_METAL_TEXTURE_USAGE_SAMPLED | VG_METAL_TEXTURE_USAGE_COPY_SOURCE,
+        .storage_mode = VG_METAL_STORAGE_SHARED
+    };
+    vg_metal_status validation = vg_texture_desc_validate(device, &desc);
+    if (validation != VG_METAL_OK) return validation;
+    @autoreleasepool {
+        if (device->video_cache == NULL &&
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, device->device,
+                                      NULL, &device->video_cache) != kCVReturnSuccess) {
+            return vg_fail(VG_METAL_ERROR_UNSUPPORTED, "cannot create CoreVideo texture cache");
+        }
+        CVMetalTextureRef view = NULL;
+        NSDictionary *options = @{(id)kCVMetalTextureUsage: @(MTLTextureUsageShaderRead)};
+        CVReturn code = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, device->video_cache, buffer, (CFDictionaryRef)options,
+            MTLPixelFormatBGRA8Unorm, width, height, 0, &view);
+        id<MTLTexture> texture = view != NULL ? CVMetalTextureGetTexture(view) : nil;
+        if (code != kCVReturnSuccess || texture == nil) {
+            if (view != NULL) CFRelease(view);
+            return vg_fail(VG_METAL_ERROR_UNSUPPORTED, "cannot import decoder surface (%d)", code);
+        }
+        TeyraMetalVideoLease *lease = [[TeyraMetalVideoLease alloc] init];
+        if (lease == nil) {
+            CFRelease(view);
+            return vg_fail(VG_METAL_ERROR_OUT_OF_MEMORY, "cannot retain decoder surface");
+        }
+        lease->view = view;
+        lease->image = CVPixelBufferRetain(buffer);
+        vg_metal_status status = vg_texture_finish(device, [texture retain], nil, &desc,
+                                                    "video", 5, out_texture);
+        if (status == VG_METAL_OK) {
+            ((vg_metal_texture_impl *)*out_texture)->video = lease;
+        } else {
+            [lease release];
+        }
+        return status;
+    }
+}
+
 static void vg_metal_texture_destroy_impl(vg_metal_texture_impl *texture) {
     if (texture == NULL) {
         return;
@@ -1615,6 +1709,7 @@ static void vg_metal_texture_destroy_impl(vg_metal_texture_impl *texture) {
         [texture->texture release];
         texture->texture = nil;
     }
+    [texture->video release];
     if (texture->heap_reference != nil) {
         [texture->heap_reference release];
         texture->heap_reference = nil;
@@ -1766,6 +1861,9 @@ vg_metal_status vg_metal_texture_write(vg_metal_texture texture_handle,
         texture, mip_level, slice, x, y, z, width, height, depth);
     if (validation != VG_METAL_OK) {
         return validation;
+    }
+    if (texture->video != nil) {
+        return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT, "decoder surfaces are read-only");
     }
     if (texture->storage_mode == VG_METAL_STORAGE_PRIVATE) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
@@ -3502,7 +3600,7 @@ vg_metal_status vg_metal_command_buffer_set_compute_texture(
     }
     @autoreleasepool {
         [command->compute_encoder setTexture:texture->texture atIndex:index];
-        vg_retain_resource(command, texture->texture);
+        vg_retain_texture(command, texture);
     }
     return vg_succeed();
 }
@@ -3825,7 +3923,7 @@ vg_metal_status vg_metal_command_buffer_set_texture(
         } else {
             [command->encoder setFragmentTexture:texture->texture atIndex:index];
         }
-        vg_retain_resource(command, texture->texture);
+        vg_retain_texture(command, texture);
     }
     return vg_succeed();
 }
@@ -4189,6 +4287,9 @@ vg_metal_status vg_metal_command_buffer_copy_texture_to_texture(
     if (validation != VG_METAL_OK) {
         return validation;
     }
+    if (destination->video != nil) {
+        return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT, "decoder surfaces are read-only");
+    }
     if (source->base.device != command->base.device ||
         destination->base.device != command->base.device) {
         return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT,
@@ -4216,7 +4317,7 @@ vg_metal_status vg_metal_command_buffer_copy_texture_to_texture(
                destinationOrigin:MTLOriginMake(destination_x, destination_y,
                                                destination_z)];
         [encoder endEncoding];
-        vg_retain_resource(command, source->texture);
+        vg_retain_texture(command, source);
         vg_retain_resource(command, destination->texture);
     }
     return vg_succeed();
@@ -4294,7 +4395,7 @@ vg_metal_status vg_metal_command_buffer_copy_texture_to_buffer(
             destinationBytesPerRow:(NSUInteger)bytes_per_row
           destinationBytesPerImage:(NSUInteger)bytes_per_image];
         [encoder endEncoding];
-        vg_retain_resource(command, source->texture);
+        vg_retain_texture(command, source);
         vg_retain_resource(command, destination->buffer);
     }
     return vg_succeed();
@@ -4317,6 +4418,9 @@ vg_metal_status vg_metal_command_buffer_copy_buffer_to_texture(
         destination, mip_level, slice, x, y, z, width, height, depth);
     if (validation != VG_METAL_OK) {
         return validation;
+    }
+    if (destination->video != nil) {
+        return vg_fail(VG_METAL_ERROR_INVALID_ARGUMENT, "decoder surfaces are read-only");
     }
     vg_metal_buffer_impl *source = (vg_metal_buffer_impl *)source_handle;
     if (!vg_validate_buffer(source, "source buffer")) {

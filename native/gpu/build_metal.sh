@@ -2,7 +2,7 @@
 # Build the bounded Metal C ABI shim and its plain-C harness.
 #
 # Usage:
-#   native/gpu/build_metal.sh [output-directory] [--run]
+#   native/gpu/build_metal.sh [output-directory] [--run] [--library-only] [--arch=arm64|x86_64]
 #
 # The default output directory is build/native at the repository root. The
 # script prints the produced library and harness paths. --run executes the
@@ -14,9 +14,13 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
 out="$root/build/native"
 run_tests=0
+library_only=0
+arch_args=
 for argument in "$@"; do
     case "$argument" in
         --run) run_tests=1 ;;
+        --library-only) library_only=1 ;;
+        --arch=arm64|--arch=x86_64) arch_args="-arch ${argument#--arch=}" ;;
         --*) echo "unknown option: $argument" >&2; exit 2 ;;
         *) out=$argument ;;
     esac
@@ -24,15 +28,20 @@ done
 
 mkdir -p "$out"
 sdk=$(xcrun --sdk macosx --show-sdk-path)
-common="-mmacosx-version-min=11.0 -isysroot $sdk -O2 -Wall -Wextra -Werror -Wno-unused-parameter"
+common="$arch_args -mmacosx-version-min=11.0 -isysroot $sdk -O2 -Wall -Wextra -Werror -Wno-unused-parameter"
 
 # Objective-C manual retain/release keeps ownership explicit at the ABI edge.
 # shellcheck disable=SC2086
 clang $common -fno-objc-arc -fblocks \
-    -framework Metal -framework QuartzCore -framework Foundation \
+    -framework Metal -framework CoreVideo -framework QuartzCore -framework Foundation \
     -dynamiclib -install_name @rpath/libteyra_metal.dylib \
     "$root/native/gpu/metal.m" \
     -o "$out/libteyra_metal.dylib"
+
+if [ "$library_only" -eq 1 ]; then
+    printf 'shim:    %s\n' "$out/libteyra_metal.dylib"
+    exit 0
+fi
 
 # The harness is C, not Objective-C: it proves the ABI is usable without
 # Objective-C or Metal headers.

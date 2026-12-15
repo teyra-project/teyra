@@ -54,7 +54,11 @@ function buildCompanions(compiler, bin, platform, targetArgs) {
   const serviceName = apple ? 'libteyra_ui_native.dylib' : windows ? 'teyra_ui_native.dll' : 'libteyra_ui_native.so';
   const service = path.join(bin, serviceName);
   const serviceSource = `native/ui/${apple ? 'appkit' : 'desktop'}/service.te`;
-  run(compiler, ['build', serviceSource, '--lib', '--dev', '-o', service, ...targetArgs], root);
+  run(compiler, ['build', serviceSource, '--lib', '--prod', '-o', service, ...targetArgs], root);
+  if (apple) {
+    const arch = platform === 'macos-arm64' ? 'arm64' : 'x86_64';
+    run('sh', ['native/gpu/build_metal.sh', bin, '--library-only', `--arch=${arch}`], root);
+  }
 }
 
 function smokeLanguageServer(compiler, cwd) {

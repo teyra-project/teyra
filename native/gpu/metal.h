@@ -18,7 +18,7 @@
 //
 // Build (macOS 13+, Objective-C manual retain/release):
 //   clang -fno-objc-arc -Wall -Wextra -Werror -mmacosx-version-min=11.0 \
-//     -framework Metal -framework QuartzCore -framework Foundation \
+//     -framework Metal -framework CoreVideo -framework QuartzCore -framework Foundation \
 //     -dynamiclib -install_name @rpath/libteyra_metal.dylib \
 //     native/gpu/metal.m -o build/native/libteyra_metal.dylib
 //
@@ -359,6 +359,13 @@ vg_metal_status vg_metal_buffer_read(vg_metal_buffer buffer, uint64_t offset,
                                      void *out_bytes, uint64_t length);
 
 /* Textures. */
+/* Optional extension. pixel_buffer is a borrowed, live CVPixelBufferRef from
+ * the native decoder. On success the texture keeps it alive independently.
+ * It may be sampled or copied from, never written to. */
+vg_metal_status vg_metal_texture_import_video(vg_metal_device device,
+                                              const void *pixel_buffer,
+                                              uint32_t width, uint32_t height,
+                                              vg_metal_texture *out_texture);
 vg_metal_status vg_metal_texture_create(vg_metal_device device,
                                         const vg_metal_texture_desc *desc,
                                         const char *label, uint32_t label_length,

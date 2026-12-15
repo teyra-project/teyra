@@ -6,7 +6,7 @@
     import {clone, read, share, write} from "std/memory";
     import {Map} from "std/maps";
     import {indexOf,slice} from "std/text";
-    import {Future, ownFuture, sleep} from "std/tasks";
+    import {Deferred, deferred, Future, ownFuture, sleep} from "std/tasks";
     import {NativeLease} from "std/ffi/resource";
 
     // Compiler-known RT-02 marker capabilities. These interfaces have no
@@ -191,7 +191,7 @@
     // Layout: owner->worker word, worker->owner word, closed flag. Each word
     // is an atomic slot; zero means empty. Text words are VStr* headers and
     // array words are VArr* headers, both owned by the worker runtime.
-    const _MAILBOX_BYTES:u64=24;
+    const _MAILBOX_BYTES:u64=72;
     export struct ManagedMailbox {private _address:u64;}
     fn _managedMailbox(address:u64):ManagedMailbox=>new ManagedMailbox{_address:address};
     export fn ManagedMailbox.attach(address:u64):ManagedMailbox {
@@ -257,6 +257,307 @@
         const word=workerStringArrayTakePrimitive(values);
         if !_mailboxPublish(self,8,word){return _rejectTexts(word,"managed mailbox inbound slot is full");}
         return Ok(null);
+    }
+
+    // Byte jobs share the executor's worker limit with other native calls.
+    // Keep at most four codecs running. Waiting tasks are parked on their
+    // own futures and only the task promoted from the FIFO is woken.
+    import { AdmissionDecision, AdmissionGate, AdmissionPolicy, AdmissionTicket } from "std/tasks/bounded_admission";
+    struct _ByteQueue {
+        gate: AdmissionGate;
+        waiting: Map<u64, Deferred<bool>>;
+        bytes: int = 0;
+    }
+    fn _byteQueue(): _ByteQueue {
+        const gate = match AdmissionGate.make(4, 64, AdmissionPolicy.Wait) {
+            Ok(value) => value, Err(_) => panic("invalid worker admission limits")
+        };
+        return new _ByteQueue { gate: gate, waiting: Map<u64, Deferred<bool>>.make() };
+    }
+    let _byteJobs: Shared<_ByteQueue> = share(_byteQueue());
+
+    fn _releaseByteSlot(ticket: &AdmissionTicket, length: int) {
+        const id = ticket.value();
+        const token = clone(ticket);
+        write(_byteJobs, queue => {
+            queue.bytes -= length;
+            queue.waiting.remove(id);
+            const _ = queue.gate.cancel(&token);
+            const ready = queue.gate.pump();
+            for (let i = 0; i < ready.length; i += 1) {
+                match queue.waiting.remove(ready[i].value()) {
+                    wake: Deferred<bool> => { wake.resolve(true); },
+                    null => {}
+                }
+            }
+        });
+    }
+
+    // One bounded byte transform, with no Teyra objects shared across the
+    // thread boundary. Slots 0..23 remain the regular managed mailbox.
+    // Before launch the owner writes input address/length and a scalar.
+    // Only the worker writes output address/length and an optional error.
+    // The owner reads them only once the join has completed.
+    import {
+        bytes as packJobBytes, readBytes as unpackJobBytes,
+        utf8 as packJobError, readUtf8 as unpackJobError, free as freeJob
+    } from "std/ffi";
+
+    /// A single result allocation, owned by the mailbox until the collector
+    /// finishes. Only the active managed worker may allocate and fill it.
+    export struct WorkerBuffer {
+        private _box: ManagedMailbox;
+    }
+
+    export unsafe fn allocateWorkerBuffer(slot: &WorkerBuffer, length: int): Result<Pointer, string> {
+        if length < 1 || length > 67108864 {
+            return Err("byte worker output must be between 1 byte and 64 MiB");
+        }
+        if loadU64(_mailboxSlot(slot._box, 48)) != 0 {
+            return Err("byte worker output already allocated");
+        }
+        if _mailboxClosed(slot._box) { return Err("byte worker cancelled"); }
+        const packed = allocate(u64(length));
+        storeU64(_mailboxSlot(slot._box, 48), packed.address());
+        storeU64(_mailboxSlot(slot._box, 56), u64(length));
+        return Ok(packed);
+    }
+
+    unsafe fn _transformBytes(
+        box: &ManagedMailbox, transform: &fn(&u8[], u64, &WorkerBuffer): Result<null, string>
+    ): Result<null, string> {
+        const source = loadU64(_mailboxSlot(box, 24));
+        const length = loadU64(_mailboxSlot(box, 32));
+        const options = loadU64(_mailboxSlot(box, 40));
+        if source == 0 || length > 67108864 || loadU64(_mailboxSlot(box, 48)) != 0 {
+            return Err("invalid byte worker request");
+        }
+        if _mailboxClosed(box) {
+            return Err("byte worker cancelled");
+        }
+        const input = unpackJobBytes(fromAddress(source), int(length))?;
+        const reply = new WorkerBuffer {_box: clone(box)};
+        return transform(input, options, reply);
+    }
+
+    /// Worker-side entry for runByteWorker. The transform runs in the
+    /// managed thread and must use only thread-local data and native codecs.
+    export unsafe fn transformWorkerBytes(
+        input: u64, transform: &fn(&u8[], u64): Result<u8[], string>
+    ): u64 {
+        const convert = clone(transform);
+        return transformWorkerBuffer(input, (data, options, reply) => {
+            const output = convert(data, options)?;
+            if output.length > 67108864 { return Err("byte worker output exceeds 64 MiB"); }
+            if !_mailboxClosed(reply._box) {
+                const packed = packJobBytes(output);
+                unsafe storeU64(_mailboxSlot(reply._box, 48), packed.address());
+                unsafe storeU64(_mailboxSlot(reply._box, 56), u64(output.length));
+            }
+            return Ok(null);
+        });
+    }
+
+    /// Fill a packed reply without constructing a managed byte array. The
+    /// callback must initialize the entire allocation before returning Ok.
+    /// Neither the buffer nor its address may be retained after the callback.
+    export unsafe fn transformWorkerBuffer(
+        input: u64, transform: &fn(&u8[], u64, &WorkerBuffer): Result<null, string>
+    ): u64 {
+        if input == 0 || input % u64(8) != 0 { return 0; }
+        const box = ManagedMailbox.attach(input);
+        if loadU64(_mailboxSlot(&box, 24)) == 0 || loadU64(_mailboxSlot(&box, 64)) != 0 {
+            return 0;
+        }
+        match _transformBytes(&box, transform) {
+            Ok(_) => { return 1; },
+            Err(message) => {
+                if message.length < 1024 {
+                    match packJobError(&message) {
+                        Ok(text) => { storeU64(_mailboxSlot(&box, 64), text.address()); },
+                        Err(_) => {}
+                    }
+                }
+                return 0;
+            }
+        }
+    }
+
+    unsafe fn _disposeByteJob(box: &ManagedMailbox) {
+        const input = loadU64(_mailboxSlot(box, 24));
+        const output = loadU64(_mailboxSlot(box, 48));
+        const error = loadU64(_mailboxSlot(box, 64));
+        if input != 0 { freeJob(fromAddress(input)); }
+        if output != 0 { freeJob(fromAddress(output)); }
+        if error != 0 { freeJob(fromAddress(error)); }
+        release(fromAddress(box._address));
+    }
+
+    unsafe fn _consumeByteReply<T>(
+        box: &ManagedMailbox, consume: &fn(&Pointer, int): Result<T, string>
+    ): Result<T, string> {
+        const error = loadU64(_mailboxSlot(box, 64));
+        if error != 0 {
+            return Err(unpackJobError(fromAddress(error), 4096)?);
+        }
+        const address = loadU64(_mailboxSlot(box, 48));
+        const length = loadU64(_mailboxSlot(box, 56));
+        if address == 0 || length > 67108864 {
+            return Err("byte worker did not publish a valid reply");
+        }
+        const bytes = fromAddress(address);
+        return consume(bytes, int(length));
+    }
+
+    // The scalar ABI also signals a completed managed job. Register
+    // before launching so a job that finishes immediately cannot be missed.
+    // Closing the pair is deferred by the worker lease until after join.
+    struct _ByteSignal {
+        wake: _WorkerWake;
+        ready: fn(): Future<null>;
+        cancel: fn(): void;
+    }
+
+    @cfg(os == "macos" || os == "linux") {
+        import { IoWaitHandle, waitReadable } from "std/io_loop";
+
+        async fn _waitByteSignal(handle: IoWaitHandle): null {
+            const _ = await ownFuture(handle.future());
+            return null;
+        }
+
+        fn _byteSignal(): _ByteSignal | null {
+            const pair = match _makeWakePair() {
+                Ok(value) => value, Err(_) => { return null; }
+            };
+            defer { pair.resource.close(); }
+            const handle = match waitReadable(pair.readFd, -1) {
+                Ok(value) => value, Err(_) => { return null; }
+            };
+            const lease = match pair.resource.acquire() {
+                Ok(value) => value, Err(_) => { handle.cancel(); return null; }
+            };
+            return new _ByteSignal {
+                wake: new _WorkerWake { descriptor: pair.writeFd, address: pair.shutdown, lease: lease },
+                ready: () => _waitByteSignal(clone(handle)),
+                cancel: () => { handle.cancel(); }
+            };
+        }
+    } else {
+        fn _byteSignal(): _ByteSignal | null => null;
+    }
+
+    // This task owns the join, including when the outer request was cancelled.
+    // A cancelled request marks its native mailbox directly. It cannot free
+    // buffers still in use by the codec or the worker trampoline.
+    async fn _collectByteJob<T>(
+        worker: ScalarWorker, box: ManagedMailbox, joined: Shared<bool>,
+        ticket: AdmissionTicket, length: int, signal: _ByteSignal | null,
+        consume: fn(&Pointer, int): Result<T, string>
+    ): Result<T, string> {
+        defer { _releaseByteSlot(&ticket, length); }
+        match signal {
+            pending: _ByteSignal => {
+                if !_published(worker) { await ownFuture(pending.ready()); }
+                pending.cancel();
+            },
+            null => {}
+        }
+        // Portable fallback for hosts without a readiness loop, or when
+        // the loop was closed before the native operation finished.
+        while !_published(worker) { await ownFuture(sleep(1)); }
+        const _ = worker.join()?;
+        write(joined, done => { done = true; });
+        defer { unsafe _disposeByteJob(&box); }
+        if _mailboxClosed(&box) { return Err("byte worker cancelled"); }
+        return unsafe _consumeByteReply<T>(&box, consume);
+    }
+
+    /// Copy packed buffers to and from a one-shot managed worker. The result
+    /// is shared only on the calling executor. Both directions are size limited.
+    export async fn runByteWorker(
+        entry: ManagedWorkerEntry, data: u8[], options: u64
+    ): Result<Shared<u8[]>, string> {
+        return await ownFuture(withByteWorkerReply<Shared<u8[]>>(entry, data, options,
+            (bytes, count) => Ok(share(unsafe unpackJobBytes(bytes, count)?))));
+    }
+
+    /// Consume a joined worker's packed reply synchronously on the owning
+    /// executor. The pointer is borrowed only for this callback. Cancellation
+    /// keeps the job alive through join and skips the callback.
+    export async fn withByteWorkerReply<T>(
+        entry: ManagedWorkerEntry, data: u8[], options: u64, consume: fn(&Pointer, int): Result<T, string>
+    ): Result<T, string> {
+        if data.length > 67108864 {
+            return Err("byte worker input exceeds 64 MiB");
+        }
+        const length = data.length;
+        const decision = write(_byteJobs, queue => {
+            if length > 134217728 - queue.bytes {
+                return AdmissionDecision.Rejected;
+            }
+            const decision = queue.gate.tryAcquire();
+            match &decision {
+                AdmissionDecision.Granted(_) => { queue.bytes += length; },
+                AdmissionDecision.Queued(_) => { queue.bytes += length; },
+                _ => {}
+            }
+            return decision;
+        });
+        const ticket = match &decision {
+            AdmissionDecision.Granted(value) => clone(value),
+            AdmissionDecision.Queued(value) => clone(value),
+            _ => { return Err("byte worker queue or memory budget exhausted"); }
+        };
+        const launched = share(false);
+        defer {
+            if !read(launched, flag => flag) { _releaseByteSlot(&ticket, length); }
+        }
+        match decision {
+            AdmissionDecision.Queued(value) => {
+                const wait = deferred<bool>();
+                const id = value.value();
+                write(_byteJobs, queue => { queue.waiting.set(id, clone(wait)); });
+                await ownFuture(wait.future());
+            },
+            _ => {}
+        }
+        const raw = unsafe allocate(_MAILBOX_BYTES);
+        if raw.isNull() { return Err("cannot allocate byte worker mailbox"); }
+        unsafe fill(&raw, u8(0), _MAILBOX_BYTES);
+        const box = _managedMailbox(raw.address());
+        const packed = packJobBytes(data);
+        if packed.isNull() {
+            unsafe release(unsafe fromAddress(box._address));
+            return Err("cannot pack byte worker input");
+        }
+        unsafe storeU64(_mailboxSlot(&box, 24), packed.address());
+        unsafe storeU64(_mailboxSlot(&box, 32), u64(data.length));
+        unsafe storeU64(_mailboxSlot(&box, 40), options);
+        const signal = _byteSignal();
+        const wake: _WorkerWake | null = match &signal {
+            pending: _ByteSignal => clone(pending.wake), null => null
+        };
+        const worker = match _startScalarWorker(
+            new ScalarWorkerEntry { _address: entry._address }, box._address, wake
+        ) {
+            Ok(value) => value,
+            Err(why) => {
+                match &signal {
+                    pending: _ByteSignal => { pending.cancel(); pending.wake.lease.release(); },
+                    null => {}
+                }
+                unsafe _disposeByteJob(&box);
+                return Err(why);
+            }
+        };
+        const joined = share(false);
+        defer {
+            if !read(joined, done => done) { _mailboxClose(&box); }
+        }
+        // A plain await intentionally lets the collector outlive this waiter.
+        write(launched, flag => { flag = true; });
+        return await _collectByteJob<T>(worker, clone(box), clone(joined), clone(ticket), length, signal, consume);
     }
 
     struct _ManagedState {worker:ScalarWorker;mailbox:u64;joined:bool;result:WorkerPoll;}

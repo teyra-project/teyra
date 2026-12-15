@@ -1,0 +1,207 @@
+@cfg(os == "macos" || os == "windows" || os == "linux") {
+    // AVPlayer and playbin both natively support HTTP byte ranges. Give each
+    // player a private, single-file endpoint. The app supplies an authenticated
+    // reader; no application URL, cookie, key or token is forwarded to a player.
+    import { Future, ownFuture } from "std/tasks";
+    import { clone, share, read, write } from "std/memory";
+    import { bytes as randomBytes } from "std/crypto/random";
+    import { hex } from "std/crypto/sha256_stream";
+    import { TcpListener } from "std/tcp_server";
+    import { ByteStream } from "std/net/stream";
+    import { HttpRequest, RequestLimits, RequestParser } from "std/http1_request";
+    import { monotonicNanos } from "std/time";
+    import { toString, toLowerCase, codeUnitAt, startsWith, indexOf, utf8 } from "std/text";
+    import { VideoSource } from "std/media/video/ranges";
+
+    struct _Request {
+        start: int;
+        end: int;
+        partial: bool;
+        head: bool;
+    }
+
+    struct _Server {
+        source: VideoSource;
+        listener: TcpListener;
+        host: string;
+        target: string;
+        error: Shared<string | null>;
+        contentType: string;
+    }
+
+    export struct VideoBridge {
+        private endpoint: string;
+        private server: _Server;
+        private task: Future<null>;
+    }
+
+    fn _integer(value: &string, start: int, end: int): Result<int, string> {
+        if start >= end || end - start > 19 { return Err("416"); }
+        let number = 0;
+        for (let i = start; i < end; i += 1) {
+            const c = codeUnitAt(value, i)?;
+            if c < 48 || c > 57 { return Err("416"); }
+            // Saturate only after exceeding the largest supported file size.
+            const digit = c - 48;
+            if number > (1073741824 - digit) / 10 { number = 1073741825; }
+            else { number = number * 10 + digit; }
+        }
+        return Ok(number);
+    }
+
+    fn _parse(server: &_Server, request: &HttpRequest): Result<_Request, string> {
+        const length = server.source.length();
+        const head = request.method == "HEAD";
+        if (!head && request.method != "GET") || request.target != server.target || request.body.length > 0 {
+            return Err("404");
+        }
+        let host = false;
+        let range = "";
+        for (let i = 0; i < request.headers.length; i += 1) {
+            const field = &request.headers[i];
+            const name = toLowerCase(&field.name);
+            if name == "host" {
+                if host || field.value != server.host { return Err("404"); }
+                host = true;
+            } else if name == "range" {
+                if range.length != 0 || field.value.length == 0 { return Err("416"); }
+                range = clone(field.value);
+            } else if name == "origin" || name == "transfer-encoding" {
+                return Err("404");
+            }
+        }
+        if !host { return Err("404"); }
+        let start = 0;
+        let end = length;
+        const partial = range.length != 0 && !head;
+        if partial {
+            if !startsWith(&range, "bytes=") { return Err("416"); }
+            const dash = indexOf(&range, "-", 6);
+            if dash < 6 { return Err("416"); }
+            if dash == 6 {
+                const count = _integer(&range, 7, range.length)?;
+                if count <= 0 { return Err("416"); }
+                if count < length { start = length - count; }
+            } else {
+                start = _integer(&range, 6, dash)?;
+                if dash + 1 < range.length {
+                    const last = _integer(&range, dash + 1, range.length)?;
+                    if last < length { end = last + 1; }
+                }
+            }
+            if start >= end { return Err("416"); }
+        }
+        return Ok(new _Request { start: start, end: end, partial: partial, head: head });
+    }
+
+    async fn _send(stream: ByteStream, text: string): Result<null, string> {
+        const bytes = utf8(&text)?;
+        return await ownFuture(stream.writeAll(bytes, monotonicNanos() + u64(5000000000)));
+    }
+
+    async fn _request(stream: ByteStream): Result<HttpRequest, string> {
+        const deadline = monotonicNanos() + u64(2500000000);
+        let parser = RequestParser.make(new RequestLimits {
+            requestLine: 512, head: 8192, headerCount: 48, body: 0, chunkLine: 128, trailerBytes: 0, trailerCount: 0
+        });
+        while true {
+            const input = (await ownFuture(stream.read(4096, deadline)))?;
+            if input.length == 0 { return Err("EOF"); }
+            parser.feed(&input)?;
+            match parser.next()? {
+                value: HttpRequest => { return Ok(value); },
+                null => {}
+            }
+        }
+        return Err("EOF");
+    }
+
+    async fn _respond(server: _Server, stream: ByteStream): Result<null, string> {
+        const request = (await ownFuture(_request(clone(stream))))?;
+        const length = server.source.length();
+        const size = toString(length);
+        const last = "Connection: close\r\nCache-Control: no-store\r\n\r\n";
+        const range = match _parse(&server, &request) {
+            Ok(value) => value,
+            Err(reason) => {
+                const text = reason == "416"
+                    ? "416 Range Not Satisfiable\r\nContent-Range: bytes */" + size
+                    : "404 Not Found";
+                const message = "HTTP/1.1 " + text + "\r\nContent-Length: 0\r\n" + last;
+                return await ownFuture(_send(clone(stream), message));
+            }
+        };
+        let headers = "HTTP/1.1 200 OK\r\n";
+        if range.partial {
+            headers = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + toString(range.start)
+                + "-" + toString(range.end - 1) + "/" + size + "\r\n";
+        }
+        const response = headers + "Content-Length: " + toString(range.end - range.start)
+            + "\r\nAccept-Ranges: bytes\r\nContent-Type: " + server.contentType + "\r\n" + last;
+        (await ownFuture(_send(clone(stream), response)))?;
+        if range.head { return Ok(null); }
+
+        let offset = range.start;
+        const part = server.source.partBytes();
+        while offset < range.end {
+            let wanted = part - offset % part;
+            if wanted > 65536 { wanted = 65536; }
+            if wanted > range.end - offset { wanted = range.end - offset; }
+            const chunk = match await ownFuture(server.source.read(offset, wanted)) {
+                Ok(value) => value,
+                Err(error) => {
+                    write(server.error, failed => { failed = clone(error); });
+                    return Err(error);
+                }
+            };
+            (await ownFuture(stream.writeAll(chunk, monotonicNanos() + u64(10000000000))))?;
+            offset += wanted;
+        }
+        return Ok(null);
+    }
+
+    async fn _serve(server: _Server): null {
+        defer { server.listener.shutdown(); }
+        while !server.source.isClosed() {
+            const connection = match await ownFuture(server.listener.acceptByteStream(
+                monotonicNanos() + u64(86400000000000)
+            )) {
+                Ok(value) => value,
+                Err(_) => {
+                    write(server.error, reason => { reason = "VIDEO_LISTENER"; });
+                    return null;
+                }
+            };
+            defer { connection.stream().close(); }
+            // A seek may abort a write. Only the authenticated reader failing
+            // is terminal. Never treat a disconnected local client as corrupt data.
+            const _ = await ownFuture(_respond(clone(server), connection.stream()));
+            if read(server.error, reason => reason != null) { return null; }
+        }
+        return null;
+    }
+
+    /// Used only by the desktop owner after validating the container.
+    export fn videoBridge(source: VideoSource, quickTime: bool): Result<VideoBridge, string> {
+        if source.isClosed() { return Err("VIDEO_CLOSED"); }
+        const secret = randomBytes(32)?;
+        const listener = TcpListener.bindIpv4("127.0.0.1", 0)?;
+        const host = "127.0.0.1:" + toString(listener.localPort());
+        const target = "/" + hex(&secret) + (quickTime ? ".mov" : ".mp4");
+        const endpoint = "http://" + host + target;
+        const server = new _Server {
+            source: source, listener: listener, host: host, target: target,
+            contentType: quickTime ? "video/quicktime" : "video/mp4",
+            error: share<string | null>(null)
+        };
+        return Ok(new VideoBridge { endpoint: endpoint, server: clone(server), task: _serve(server) });
+    }
+
+    export fn VideoBridge.url(self: &Self): string => clone(self.endpoint);
+    export fn VideoBridge.failure(self: &Self): string | null => read(self.server.error, value => clone(value));
+    export fn VideoBridge.close(self: &Self) {
+        self.server.listener.shutdown();
+        self.task.cancel();
+        self.server.source.close();
+    }
+}

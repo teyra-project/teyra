@@ -1,0 +1,722 @@
+// SDL batches the commands. Cache *content*, never screen positions, so a
+// scroll moves quads without shaping text or uploading a framebuffer.
+import {Pointer,fromAddress,readBytes} from "std/ffi";
+import {fromUtf8} from "std/text";
+import {allocate,release,copy,loadU8} from "std/raw";
+import {clone} from "std/memory";
+import {ceil} from "std/math";
+import {Box,Raster,clear,drawBox,validBox,coordinate,newRaster,releaseRaster,line} from "./raster";
+import {shape,dimensions,paint,releaseLayout,inkBounds} from "./text";
+import {gradient} from "./gradient";
+import {DesktopSnapshots,paintSnapshot} from "./snapshots";
+import {Backdrop, beginBackdrop, finishBackdrop, filterBackdrop, releaseBackdrop} from "./gpu_blur";
+import {BlurRegion,blurRect} from "./blur";
+import {DesktopImages} from "./image";
+import {RoundMesh,releaseMesh,drawRounded,closeRenderer,resetClip,setClip,clearRenderer,readRenderer,readRendererAt,presentRenderer,
+    solid,updateTexture,uploadTexture,dropTexture,blitTexture,drawTexture} from "./sdl_renderer";
+import native fn _compare(first:Pointer,second:Pointer,count:u64):int from "c" as "memcmp";
+
+const white: u32 = 0xffffffff;
+const textureBudget: u64 = 67108864;
+const metricBudget: u64 = 4194304;
+
+enum Kind { Shape, Line, Gradient, Image, Snapshot, Text }
+
+struct Key {
+    kind: Kind;
+    id: u64 = 0;
+    width: float = 0.0;
+    height: float = 0.0;
+    radius: float = 0.0;
+    stroke: float = 0.0;
+    startY: float = 0.0;
+    endX: float = 0.0;
+    endY: float = 0.0;
+    flags: int = 0;
+    lines: int = 0;
+    color: u32 = 0;
+    // Borrowed for lookup. Resident keys own copies, including embedded NULs.
+    bytes: u64 = 0;
+    count: u64 = 0;
+    extra: u64 = 0;
+    extent: u64 = 0;
+}
+
+struct Tile {
+    key: Key;
+    texture: u64 = 0;
+    layout: u64 = 0;
+    label: string = "";
+    size: u64 = 0;
+    older: int = -1;
+    newer: int = -1;
+    sibling: int = -1;
+    bucket: int = -1;
+    x: float = 0.0;
+    y: float = 0.0;
+    width: float = 0.0;
+    height: float = 0.0;
+    logicalWidth: float = 0.0;
+    logicalHeight: float = 0.0;
+}
+
+export struct Compositor {
+    renderer: u64 = 0;
+    private mesh: RoundMesh = new RoundMesh {};
+    private textures: _Tiles = new _Tiles { limit: 512, capacity: textureBudget };
+    // Only needed when rendering through Cairo. Keep a small hot set of
+    // visible Pango layouts, independently bounded by count and input bytes.
+    private layouts: _Tiles = new _Tiles { limit: 128, capacity: 131072 };
+    private metrics: _Tiles = new _Tiles { limit: 4096, capacity: metricBudget };
+    private clip: Box = new Box { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+    // Keep at most one unpainted Pango layout for an immediately
+    // following draw. Its text key is owned by the measurement tile.
+    private measured: u64 = 0;
+    private measuredSlot: int = -1;
+    private backdrop: Backdrop = new Backdrop {};
+    filters: u64 = 0;
+    private filtered: u64 = 0;
+    private filterWidth: int = 0;
+    private filterHeight: int = 0;
+    private fallback: u64 = 0;
+    private cpu: bool = false;
+    private width: int = 0;
+    private height: int = 0;
+    private scale: float = 0.0;
+    private releaseCursor: u64 = 0;
+    private recycleId: u64 = 0;
+    // Monotonic over this renderer's lifetime, including layouts that have
+    // since left the LRU. A text line can paint beyond its logical height.
+    textOutset: float = 0.0;
+    reusedImages: u64 = 0;
+    uploads: u64 = 0;
+    skipped: u64 = 0;
+    readbacks: u64 = 0;
+}
+
+// Standalone input hosts can attach a Cairo surface without starting
+// a presentation frame. They have no viewport or cache lifetime to own.
+export fn Compositor.hasFrame(self: &Self): bool => self.scale > 0.0;
+export fn Compositor.active(self: &Self): bool => self.renderer != 0 && !self.cpu;
+export fn Compositor.residentBytes(self: &Self): u64 => self.textures.bytes + self.metrics.bytes + self.layouts.bytes;
+export fn Compositor.hitCount(self: &Self): u64 => self.textures.hits + self.metrics.hits + self.layouts.hits;
+
+unsafe fn same(a: &Key, b: &Key): bool {
+    return a.kind == b.kind && a.id == b.id && a.width == b.width && a.height == b.height &&
+        a.radius == b.radius && a.stroke == b.stroke && a.startY == b.startY && a.endX == b.endX && a.endY == b.endY &&
+        a.flags == b.flags && a.lines == b.lines && a.color == b.color &&
+        a.count == b.count && a.extent == b.extent &&
+        (a.count == 0 || _compare(fromAddress(a.bytes), fromAddress(b.bytes), a.count) == 0) &&
+        (a.extent == 0 || _compare(fromAddress(a.extra), fromAddress(b.extra), a.extent) == 0);
+}
+
+// Stable slots keep the hash chains and LRU links valid when another entry
+// expires. Metrics cannot evict a visible GPU texture or vice versa.
+struct _Tiles {
+    entries: Tile[] = [];
+    heads: int[] = [];
+    free: int = -1;
+    oldest: int = -1;
+    newest: int = -1;
+    bytes: u64 = 0;
+    limit: int;
+    capacity: u64;
+    hits: u64 = 0;
+}
+
+fn _dimensionKey(value: float): u64 {
+    if !coordinate(value) { return 0; }
+    return u64(int((value + 1000000.0) * 32.0));
+}
+
+// Only the index is approximate. A match compares the complete typed key
+// and the original bytes, even for colliding, non-ASCII or long labels.
+unsafe fn _bucket(key: &Key, mask: int): int {
+    let h = key.id ^ (key.id >> 32) ^ u64(key.color) ^ (key.count << 7);
+    h ^= _dimensionKey(key.width) ^ (_dimensionKey(key.height) << 4) ^ (_dimensionKey(key.radius) << 9);
+    let i: u64 = 0;
+    while i < key.count {
+        h = ((h & u64(4294967295)) * u64(16777619)) ^ u64(loadU8(fromAddress(key.bytes + i)));
+        i += 1;
+    }
+    return int((h ^ (h >> 16) ^ (h >> 7)) & u64(mask));
+}
+
+fn _unlink(store: &mut _Tiles, index: int) {
+    const older = store.entries[index].older;
+    const newer = store.entries[index].newer;
+    if older < 0 { store.oldest = newer; } else { store.entries[older].newer = newer; }
+    if newer < 0 { store.newest = older; } else { store.entries[newer].older = older; }
+}
+
+fn _append(store: &mut _Tiles, index: int) {
+    const tail = store.newest;
+    store.entries[index].older = tail;
+    store.entries[index].newer = -1;
+    if tail < 0 { store.oldest = index; } else { store.entries[tail].newer = index; }
+    store.newest = index;
+}
+
+unsafe fn _find(store: &mut _Tiles, key: &Key): int {
+    if store.newest < 0 { return -1; }
+    // Measuring and drawing the same label back to back is common.
+    if same(&store.entries[store.newest].key, key) {
+        store.hits += 1;
+        return store.newest;
+    }
+    let index = store.heads[_bucket(key, store.heads.length - 1)];
+    while index >= 0 {
+        if same(&store.entries[index].key, key) {
+            if index != store.newest {
+                _unlink(store, index);
+                _append(store, index);
+            }
+            store.hits += 1;
+            return index;
+        }
+        index = store.entries[index].sibling;
+    }
+    return -1;
+}
+
+unsafe fn _evict(store: &mut _Tiles, index: int) {
+    _unlink(store, index);
+    const bucket = store.entries[index].bucket;
+    const sibling = store.entries[index].sibling;
+    let previous = store.heads[bucket];
+    if previous == index { store.heads[bucket] = sibling; }
+    else {
+        while store.entries[previous].sibling != index { previous = store.entries[previous].sibling; }
+        store.entries[previous].sibling = sibling;
+    }
+    store.bytes -= store.entries[index].size;
+    dropTexture(store.entries[index].texture);
+    if store.entries[index].layout != 0 { releaseLayout(store.entries[index].layout); }
+    if store.entries[index].key.count != 0 { release(fromAddress(store.entries[index].key.bytes)); }
+    if store.entries[index].key.extent != 0 { release(fromAddress(store.entries[index].key.extra)); }
+    store.entries[index].label = "";
+    store.entries[index].sibling = store.free;
+    store.free = index;
+}
+
+unsafe fn _clear(store: &mut _Tiles) {
+    while store.oldest >= 0 { _evict(store, store.oldest); }
+    store.entries.clear();
+    store.heads.clear();
+    store.free = -1;
+}
+
+unsafe fn own(data: u64, count: u64): u64 {
+    if count == 0 { return 0; }
+    const ptr = allocate(count);
+    if ptr.isNull() { return 0; }
+    copy(&ptr, fromAddress(data), count);
+    return ptr.address();
+}
+
+unsafe fn _insert(store: &mut _Tiles, tile: Tile): int {
+    tile.size += tile.key.count + tile.key.extent;
+    if tile.size > store.capacity { dropTexture(tile.texture); return -1; }
+    tile.key.bytes = own(tile.key.bytes, tile.key.count);
+    tile.key.extra = own(tile.key.extra, tile.key.extent);
+    if (tile.key.count > 0 && tile.key.bytes == 0) || (tile.key.extent > 0 && tile.key.extra == 0) {
+        if tile.key.bytes != 0 { release(fromAddress(tile.key.bytes)); }
+        if tile.key.extra != 0 { release(fromAddress(tile.key.extra)); }
+        dropTexture(tile.texture);
+        return -1;
+    }
+    if store.heads.length == 0 {
+        store.heads.reserve(store.limit);
+        for (let i = 0; i < store.limit; i += 1) { store.heads.push(-1); }
+    }
+    while (store.entries.length >= store.limit && store.free < 0) || store.bytes > store.capacity - tile.size {
+        _evict(store, store.oldest);
+    }
+    const bucket = _bucket(&tile.key, store.heads.length - 1);
+    tile.bucket = bucket;
+    tile.sibling = store.heads[bucket];
+    store.bytes += tile.size;
+    let index = store.free;
+    if index < 0 {
+        index = store.entries.length;
+        store.entries.push(tile);
+    } else {
+        store.free = store.entries[index].sibling;
+        store.entries[index] = tile;
+    }
+    store.heads[bucket] = index;
+    _append(store, index);
+    return index;
+}
+
+unsafe fn lookup(g: &mut Compositor, key: &Key): int => _find(g.textures, key);
+unsafe fn remember(g: &mut Compositor, tile: Tile): int {
+    const texture = tile.texture;
+    const index = _insert(g.textures, tile);
+    if index >= 0 && texture != 0 { g.uploads += 1; }
+    return index;
+}
+
+unsafe fn releaseMeasurement(g: &mut Compositor) {
+    if g.measured != 0 { releaseLayout(g.measured); }
+    g.measured = 0;
+    g.measuredSlot = -1;
+}
+
+fn _outside(g: &Compositor, x: float, y: float, w: float, h: float, stroke: float = 0.0): bool {
+    const clip = &g.clip;
+    const pad = stroke * 0.5 + 1.0 / g.scale;
+    return clip.width <= 0.0 || clip.height <= 0.0 ||
+        x + w + pad <= clip.x || x - pad >= clip.x + clip.width ||
+        y + h + pad <= clip.y || y - pad >= clip.y + clip.height;
+}
+
+export unsafe fn resetCompositor(g: &mut Compositor) {
+    releaseMeasurement(g);
+    releaseBackdrop(g.backdrop, g.renderer);
+    g.recycleId = 0;
+    _clear(g.textures);
+    _clear(g.metrics);
+    _clear(g.layouts);
+    dropTexture(g.filtered);
+    g.filtered = 0;
+    dropTexture(g.fallback);
+    g.fallback = 0;
+}
+
+export unsafe fn disposeCompositor(g: &mut Compositor) {
+    resetCompositor(g);
+    releaseMesh(g.mesh);
+    closeRenderer(g.renderer);
+    g.renderer = 0;
+    g.scale = 0.0;
+}
+
+unsafe fn cache(g: &mut Compositor, key: &Key, raster: &Raster, x: float, y: float,
+    logicalWidth: float = 0.0, logicalHeight: float = 0.0): int {
+    let texture: u64 = 0;
+    if key.kind == Kind.Image && g.recycleId != 0 {
+        const slot = _imageSlot(&g.textures, g.recycleId);
+        if slot >= 0 && g.textures.entries[slot].width == f64(raster.width) &&
+            g.textures.entries[slot].height == f64(raster.height) {
+            texture = g.textures.entries[slot].texture;
+            g.textures.entries[slot].texture = 0;
+            _evict(g.textures, slot);
+            g.recycleId = 0;
+            if updateTexture(texture, raster) { g.reusedImages += 1; }
+            else { dropTexture(texture); texture = 0; }
+        }
+    }
+    if texture == 0 { texture = uploadTexture(g.renderer, raster); }
+    if texture == 0 { return -1; }
+    return remember(g, new Tile {
+        texture: texture, key: clone(key), x: x, y: y, size: u64(raster.width) * u64(raster.height) * 4,
+        width: f64(raster.width) / raster.scale, height: f64(raster.height) / raster.scale,
+        logicalWidth: logicalWidth, logicalHeight: logicalHeight,
+    });
+}
+
+unsafe fn place(g: &Compositor, slot: int, x: float, y: float, tint: u32): bool {
+    if slot < 0 { return false; }
+    const tile = &g.textures.entries[slot];
+    if tile.texture == 0 { return true; }
+    const box = new Box { x: x + tile.x, y: y + tile.y, width: tile.width, height: tile.height };
+    if tile.key.kind == Kind.Text || tile.key.kind == Kind.Gradient {
+        return drawTexture(g.renderer, tile.texture, &box, g.scale);
+    }
+    return blitTexture(g.renderer, tile.texture, &box, g.scale, tint);
+}
+
+// Retirement never counts as a cache hit or moves an LRU entry. Keep one
+// candidate in its existing budgeted slot until the next matching upload.
+// An intervening eviction is harmless because handles are never recycled.
+unsafe fn _imageSlot(store: &_Tiles, id: u64): int {
+    if store.oldest < 0 { return -1; }
+    const key = new Key { kind: Kind.Image, id: id };
+    let i = store.heads[_bucket(&key, store.heads.length - 1)];
+    while i >= 0 {
+        if store.entries[i].key.kind == Kind.Image && store.entries[i].key.id == id { return i; }
+        i = store.entries[i].sibling;
+    }
+    return -1;
+}
+
+unsafe fn _discardCandidate(g: &mut Compositor) {
+    if g.recycleId == 0 { return; }
+    const slot = _imageSlot(&g.textures, g.recycleId);
+    if slot >= 0 { _evict(g.textures, slot); }
+    g.recycleId = 0;
+}
+
+unsafe fn _retireImages(g: &mut Compositor, images: &DesktopImages) {
+    const end = images.releaseCount();
+    if g.releaseCursor == end { return; }
+    while g.releaseCursor < end && g.textures.oldest >= 0 {
+        const id = images.releasedAt(g.releaseCursor);
+        if id == 0 {
+            // A hidden window may miss the entire release journal. Recheck
+            // only resident bitmap handles once, leaving text and shapes hot.
+            let slot = g.textures.oldest;
+            while slot >= 0 {
+                const next = g.textures.entries[slot].newer;
+                if g.textures.entries[slot].key.kind == Kind.Image &&
+                    images.pixelsFor(g.textures.entries[slot].key.id) == null {
+                    _evict(g.textures, slot);
+                }
+                slot = next;
+            }
+            break;
+        }
+        if _imageSlot(&g.textures, id) >= 0 {
+            _discardCandidate(g);
+            g.recycleId = id;
+        }
+        g.releaseCursor += 1;
+    }
+    g.releaseCursor = end;
+}
+
+export unsafe fn beginFrame(g: &mut Compositor, canvas: &Raster): bool {
+    releaseMeasurement(g);
+    g.cpu = false;
+    if g.scale != canvas.scale { resetCompositor(g); }
+    if g.width != canvas.width || g.height != canvas.height {
+        dropTexture(g.fallback);
+        g.fallback = 0;
+    }
+    g.width = canvas.width;
+    g.height = canvas.height;
+    g.scale = canvas.scale;
+    g.clip = _windowClip(g);
+    if g.renderer == 0 { return clear(canvas, 0); }
+    beginBackdrop(g.backdrop, g.renderer, canvas.width, canvas.height);
+    return resetClip(g.renderer) && clearRenderer(g.renderer, 0);
+}
+
+export unsafe fn beginFrame(g: &mut Compositor, canvas: &Raster, images: &DesktopImages): bool {
+    if !beginFrame(g, canvas) { return false; }
+    if g.active() { _retireImages(g, images); }
+    return true;
+}
+
+// A backdrop filter, an oversized primitive or an unsupported blend keeps
+// exact painter order. Transition at most once per frame and retry next frame.
+export unsafe fn requirePixels(g: &mut Compositor, canvas: &Raster): bool {
+    if !g.active() { return true; }
+    if !readRenderer(g.renderer, canvas) { return false; }
+    g.cpu = true;
+    g.readbacks += 1;
+    return true;
+}
+
+// SDL can return a subrectangle of the current render target. The blur
+// uses physical pixels and clamps to the region, just like the CPU path.
+// Restore the clip in the caller before submitting more draw operations.
+export unsafe fn filterRegion(g: &mut Compositor, region: &BlurRegion, radius: int): bool {
+    if region.width > 4096 || region.height > 4096 || region.width * region.height > 1048576 {
+        return false;
+    }
+    if filterBackdrop(g.backdrop, g.renderer, region, radius) {
+        g.filters += 1;
+        return true;
+    }
+    const piece = match newRaster(region.width, region.height, 1.0) {
+        Ok(value) => value, Err(_) => { return false; }
+    };
+    defer releaseRaster(&piece);
+    if !readRendererAt(g.renderer, &piece, region.x, region.y) { return false; }
+    g.readbacks += 1;
+    let bounds = new Box { x: 0.0, y: 0.0, width: f64(region.width), height: f64(region.height) };
+    match blurRect(&piece, &bounds, radius, []) {
+        Ok(ok) => { if !ok { return false; } }, Err(_) => { return false; }
+    }
+    if g.filterWidth != region.width || g.filterHeight != region.height {
+        dropTexture(g.filtered);
+        g.filtered = 0;
+    }
+    if g.filtered == 0 {
+        g.filtered = uploadTexture(g.renderer, &piece, true);
+        if g.filtered == 0 { return false; }
+        g.filterWidth = region.width;
+        g.filterHeight = region.height;
+    } else if !updateTexture(g.filtered, &piece) { return false; }
+    bounds.x = f64(region.x);
+    bounds.y = f64(region.y);
+    return drawTexture(g.renderer, g.filtered, &bounds, 1.0);
+}
+
+export unsafe fn finishFrame(g: &mut Compositor, canvas: &Raster): bool {
+    _discardCandidate(g);
+    if g.cpu {
+        if g.fallback == 0 {
+            g.fallback = uploadTexture(g.renderer, canvas, true);
+            if g.fallback == 0 { return false; }
+        } else if !updateTexture(g.fallback, canvas) { return false; }
+        const full = new Box { x: 0.0, y: 0.0, width: f64(canvas.width), height: f64(canvas.height) };
+        if !drawTexture(g.renderer, g.fallback, &full, 1.0) { return false; }
+    }
+    return finishBackdrop(g.backdrop, g.renderer) && presentRenderer(g.renderer);
+}
+
+fn _windowClip(g: &Compositor): Box => new Box {
+    x: 0.0, y: 0.0, width: f64(g.width) / g.scale, height: f64(g.height) / g.scale
+};
+
+export unsafe fn applyClip(clip: Box | null, g: &mut Compositor): bool {
+    if !g.hasFrame() { return true; }
+    match clip {
+        bounds: Box => {
+            const window = _windowClip(g);
+            const x = bounds.x < 0.0 ? 0.0 : bounds.x;
+            const y = bounds.y < 0.0 ? 0.0 : bounds.y;
+            const right = bounds.x + bounds.width;
+            const bottom = bounds.y + bounds.height;
+            const w = (right > window.width ? window.width : right) - x;
+            const h = (bottom > window.height ? window.height : bottom) - y;
+            g.clip = new Box { x: x, y: y, width: w > 0.0 ? w : 0.0, height: h > 0.0 ? h : 0.0 };
+            return !g.active() || setClip(g.renderer, &bounds, g.scale);
+        },
+        null => {
+            g.clip = _windowClip(g);
+            return !g.active() || resetClip(g.renderer);
+        }
+    }
+}
+
+fn extent(size: float, scale: float): int {
+    if !(size > 0.0 && size * scale <= 8192.0) { return 0; }
+    return int(ceil(size * scale));
+}
+
+// Masks are white with premultiplied coverage. A change to fill, stroke or
+// opacity only changes the vertex colour, including during animations.
+export unsafe fn drawShape(g: &mut Compositor, b: &Box, radius: float, stroke: float, color: u32): bool {
+    if !validBox(b) || !coordinate(radius) || radius < 0.0 || !coordinate(stroke) || stroke < 0.0 { return false; }
+    if b.width == 0.0 || b.height == 0.0 || color >> 24 == 0 { return true; }
+    if _outside(g, b.x, b.y, b.width, b.height, stroke) { g.skipped += 1; return true; }
+    if !g.active() { return false; }
+    if radius == 0.0 && stroke == 0.0 && b.width * g.scale >= 1.0 && b.height * g.scale >= 1.0 {
+        return solid(g.renderer, b, g.scale, color);
+    }
+    // Use geometry for large cards and panels whose dimensions can change
+    // every tick. Small repeated decorations share cheaper coverage masks.
+    if radius > 0.0 && stroke == 0.0 && b.width * b.height * g.scale * g.scale >= 65536.0 {
+        const renderer = g.renderer;
+        const scale = g.scale;
+        return drawRounded(g.mesh, renderer, 0, b, scale, radius, color);
+    }
+    const key = new Key { kind: Kind.Shape, width: b.width, height: b.height, radius: radius, stroke: stroke };
+    let slot = lookup(g, &key);
+    if slot < 0 {
+        const pad = ceil(stroke * g.scale / 2.0) / g.scale;
+        const w = extent(b.width + pad * 2.0, g.scale);
+        const h = extent(b.height + pad * 2.0, g.scale);
+        const bmp = match newRaster(w, h, g.scale) { Ok(r) => r, Err(_) => { return false; } };
+        defer releaseRaster(&bmp);
+        const local = new Box { x: pad, y: pad, width: b.width, height: b.height };
+        if !drawBox(&bmp, &local, radius, stroke, white) { return false; }
+        slot = cache(g, &key, &bmp, -pad, -pad);
+    }
+    return place(g, slot, b.x, b.y, color);
+}
+
+export unsafe fn drawLine(g: &mut Compositor, x: float, y: float, x2: float, y2: float, width: float, color: u32): bool {
+    if !coordinate(x) || !coordinate(y) || !coordinate(x2) || !coordinate(y2) || !coordinate(width) || width <= 0.0 { return false; }
+    const dx = x2 - x;
+    const dy = y2 - y;
+    if _outside(g, dx < 0.0 ? x2 : x, dy < 0.0 ? y2 : y,
+        dx < 0.0 ? -dx : dx, dy < 0.0 ? -dy : dy, width) {
+        g.skipped += 1;
+        return true;
+    }
+    if !g.active() { return false; }
+    const key = new Key { kind: Kind.Line, width: dx, height: dy, stroke: width };
+    let slot = lookup(g, &key);
+    if slot < 0 {
+        const pad = ceil(width * g.scale / 2.0) / g.scale;
+        const w = extent((dx < 0.0 ? -dx : dx) + pad * 2.0, g.scale);
+        const h = extent((dy < 0.0 ? -dy : dy) + pad * 2.0, g.scale);
+        const bmp = match newRaster(w, h, g.scale) { Ok(r) => r, Err(_) => { return false; } };
+        defer releaseRaster(&bmp);
+        const left = dx < 0.0 ? pad - dx : pad;
+        const top = dy < 0.0 ? pad - dy : pad;
+        if !line(&bmp, left, top, left + dx, top + dy, width, white) { return false; }
+        slot = cache(g, &key, &bmp, -left, -top);
+    }
+    return place(g, slot, x, y, color);
+}
+
+export unsafe fn drawGradient(g: &mut Compositor, b: &Box, r: float, stops: &Pointer,
+    offsets: &Pointer, count: u64, sx: float, sy: float, ex: float, ey: float): bool {
+    if !validBox(b) || stops.isNull() || offsets.isNull() || count < 2 || count > 256 { return false; }
+    const key = new Key { kind: Kind.Gradient, width: b.width, height: b.height, radius: r,
+        stroke: sx, endX: ex, endY: ey, id: count, bytes: stops.address(), count: count * 32,
+        extra: offsets.address(), extent: count * 8, startY: sy };
+    let slot = lookup(g, &key);
+    if slot < 0 {
+        const bmp = match newRaster(extent(b.width, g.scale), extent(b.height, g.scale), g.scale) {
+            Ok(value) => value, Err(_) => { return false; }
+        };
+        defer releaseRaster(&bmp);
+        const local = new Box { x: 0.0, y: 0.0, width: b.width, height: b.height };
+        if !gradient(bmp.context, &local, r, stops, offsets, count, sx, sy, ex, ey) { return false; }
+        slot = cache(g, &key, &bmp, 0.0, 0.0);
+    }
+    return place(g, slot, b.x, b.y, white);
+}
+
+export unsafe fn drawBitmap(g: &mut Compositor, images: &DesktopImages, id: u64, b: &Box): int {
+    // Validate lifetime even on a cache hit. Released handles cannot draw.
+    const bitmap = match images.pixelsFor(id) { value: Raster => value, null => { return -1; } };
+    if !validBox(b) || b.width <= 0.0 || b.height <= 0.0 { return -2; }
+    if _outside(g, b.x, b.y, b.width, b.height) { g.skipped += 1; return 1; }
+    if !g.active() { return 0; }
+    const key = new Key { kind: Kind.Image, id: id };
+    let slot = lookup(g, &key);
+    if slot < 0 { slot = cache(g, &key, &bitmap, 0.0, 0.0); }
+    if slot < 0 || !drawTexture(g.renderer, g.textures.entries[slot].texture, b, g.scale) { return 0; }
+    return 1;
+}
+
+// Display text is normally followed by the accessibility label. Reuse
+// the decoded string only if it exactly matches an owned measurement key.
+// Keep input values and long labels out of this cache.
+export unsafe fn displayLabel(g: &mut Compositor, data: u64, length: u64): Result<string,string> {
+    if length == 0 { return Ok(""); }
+    if data == 0 || length > 262144 { return Err("invalid display label"); }
+    const i = g.metrics.newest;
+    if length <= 256 && i >= 0 && g.metrics.entries[i].key.count == length &&
+        _compare(fromAddress(g.metrics.entries[i].key.bytes), fromAddress(data), length) == 0 {
+        let tile = &mut g.metrics.entries[i];
+        if tile.label.length == 0 { tile.label = fromUtf8(readBytes(fromAddress(data), int(length))?)?; }
+        return Ok(tile.label);
+    }
+    return fromUtf8(readBytes(fromAddress(data), int(length))?);
+}
+
+// Width, height and exact ink bounds survive after the texture leaves the
+// viewport. A clipped line needs neither a pixel buffer nor an SDL command.
+export unsafe fn drawText(g: &mut Compositor, canvas: &Raster, text: &Pointer, length: u64,
+    x: float, y: float, w: float, size: float, color: u32, flags: int, lines: int, mode: int): float {
+    if length > 65536 || (length > 0 && text.isNull()) || !coordinate(x) || !coordinate(y) { return -1.0; }
+    let key = new Key {
+        kind: Kind.Text, width: w, height: size, flags: flags, lines: lines,
+        bytes: text.address(), count: length
+    };
+    let measured = _find(g.metrics, &key);
+    if measured < 0 {
+        const layout = match shape(canvas, text, length, w, size, flags, lines) {
+            Ok(value) => value, Err(_) => { return -1.0; }
+        };
+        releaseMeasurement(g);
+        const metrics = dimensions(layout);
+        const ink = inkBounds(layout);
+        if -ink.y > g.textOutset { g.textOutset = -ink.y; }
+        const below = ink.y + ink.height - metrics.height;
+        if below > g.textOutset { g.textOutset = below; }
+        measured = _insert(g.metrics, new Tile {
+            key: clone(key), logicalWidth: metrics.width, logicalHeight: metrics.height,
+            x: ink.x, y: ink.y, width: ink.width, height: ink.height
+        });
+        if measured < 0 { releaseLayout(layout); return -1.0; }
+        g.measured = layout;
+        g.measuredSlot = measured;
+    }
+    if mode != 0 {
+        return mode == 1 ? g.metrics.entries[measured].logicalHeight : g.metrics.entries[measured].logicalWidth;
+    }
+    const left = g.metrics.entries[measured].x;
+    const top = g.metrics.entries[measured].y;
+    const width = g.metrics.entries[measured].width;
+    const height = g.metrics.entries[measured].height;
+    if width <= 0.0 || height <= 0.0 || _outside(g, x + left, y + top, width, height) {
+        g.skipped += 1;
+        return 1.0;
+    }
+    const hardware = g.active();
+    if hardware {
+        key.color = color;
+        const hit = lookup(g, &key);
+        if hit >= 0 { return place(g, hit, x, y, white) ? 1.0 : -1.0; }
+    } else {
+        const hit = _find(g.layouts, &key);
+        if hit >= 0 { return paint(canvas, g.layouts.entries[hit].layout, x, y, color) ? 1.0 : -1.0; }
+    }
+    let layout: u64 = 0;
+    if g.measuredSlot == measured {
+        layout = g.measured;
+        g.measured = 0;
+        g.measuredSlot = -1;
+    }
+    if layout == 0 {
+        layout = match shape(canvas, text, length, w, size, flags, lines) {
+            Ok(value) => value, Err(_) => { return -1.0; }
+        };
+    }
+    if !hardware {
+        const painted = paint(canvas, layout, x, y, color);
+        if !painted || _insert(g.layouts, new Tile { key: key, layout: layout }) < 0 {
+            releaseLayout(layout);
+        }
+        return painted ? 1.0 : -1.0;
+    }
+    defer releaseLayout(layout);
+    const pad = ceil(g.scale + 1.0) / g.scale;
+    const bmp = match newRaster(extent(width + 2.0 * pad, g.scale), extent(height + 2.0 * pad, g.scale), g.scale) {
+        Ok(value) => value, Err(_) => { return -1.0; }
+    };
+    defer releaseRaster(&bmp);
+    if !paint(&bmp, layout, pad - left, pad - top, color) { return -1.0; }
+    const slot = cache(g, &key, &bmp, left - pad, top - pad);
+    return place(g, slot, x, y, white) ? 1.0 : -1.0;
+}
+
+unsafe fn snapshotSlot(g: &mut Compositor, snapshots: &DesktopSnapshots, id: u64): int {
+    const b = match snapshots.bounds(id) { value: Box => value, null => { return -1; } };
+    const key = new Key { kind: Kind.Snapshot, id: id };
+    const slot = lookup(g, &key);
+    if slot >= 0 { return slot; }
+    const bmp = match newRaster(extent(b.width, g.scale), extent(b.height, g.scale), g.scale) {
+        Ok(value) => value, Err(_) => { return -1; }
+    };
+    defer releaseRaster(&bmp);
+    const local = new Box { x: 0.0, y: 0.0, width: f64(bmp.width) / g.scale, height: f64(bmp.height) / g.scale };
+    if !paintSnapshot(snapshots, id, bmp.context, &local) { return -1; }
+    return cache(g, &key, &bmp, 0.0, 0.0);
+}
+
+fn fade(alpha: float): u32 => (u32(alpha * 255.0 + 0.5) << 24) | u32(0xffffff);
+
+export unsafe fn compositePair(g: &mut Compositor, snapshots: &DesktopSnapshots, source: u64, destination: u64,
+    bounds: &Box, clip: &Box, radius: float, progress: float, opacity: float): bool {
+    if !coordinate(radius) || radius < 0.0 || !validBox(bounds) || !validBox(clip) || bounds.width <= 0.0 || bounds.height <= 0.0 ||
+        !(progress >= 0.0 && progress <= 1.0 && opacity >= 0.0 && opacity <= 1.0) { return false; }
+    if snapshots.bounds(source) == null || snapshots.bounds(destination) == null { return false; }
+    // Prepare both before issuing the first command. Insertion can evict an
+    // earlier entry, so resolve its slot again after the second upload.
+    const a = fade(opacity * (1.0 - progress));
+    const b = fade(opacity * progress);
+    if a >> 24 != 0 && snapshotSlot(g, snapshots, source) < 0 { return false; }
+    let second = -1;
+    if b >> 24 != 0 {
+        second = snapshotSlot(g, snapshots, destination);
+        if second < 0 { return false; }
+    }
+    let first = -1;
+    if a >> 24 != 0 {
+        first = lookup(g, new Key { kind: Kind.Snapshot, id: source });
+        if first < 0 { return false; }
+    }
+    if !setClip(g.renderer, clip, g.scale) { return false; }
+    if radius > 0.0 {
+        const renderer = g.renderer;
+        const scale = g.scale;
+        const texA = first >= 0 ? g.textures.entries[first].texture : u64(0);
+        const texB = second >= 0 ? g.textures.entries[second].texture : u64(0);
+        if texA != 0 && !drawRounded(g.mesh, renderer, texA, bounds, scale, radius, a) { return false; }
+        return texB == 0 || drawRounded(g.mesh, renderer, texB, bounds, scale, radius, b);
+    }
+    if first >= 0 && !blitTexture(g.renderer, g.textures.entries[first].texture, bounds, g.scale, a) { return false; }
+    if second >= 0 && !blitTexture(g.renderer, g.textures.entries[second].texture, bounds, g.scale, b) { return false; }
+    return true;
+}

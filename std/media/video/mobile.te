@@ -1,0 +1,306 @@
+@cfg(os == "ios" || os == "android") {
+    import { VideoSource } from "std/media/video/ranges";
+    import { VideoDriver, VideoSample } from "std/media/video/driver";
+    import { select2, SelectResult } from "std/channel";
+    import { monotonicNanos } from "std/time";
+    import { Future, sleep, ownFuture } from "std/tasks";
+    import { clone, share, write, read, replace } from "std/memory";
+    import { Pointer, fromAddress, bytes as packBytes, free } from "std/ffi";
+
+    struct _Bounds { id: int; x: float; y: float; width: float; height: float; }
+    let _visible: _Bounds | null = null;
+    let _next: int = 0;
+    let _active: int = 0;
+
+    // Native commands shared with the two host templates. Non-negative
+    // queries are read-only except close/play/pause. A negative command
+    // seeks to -(command + 1) milliseconds, including position zero.
+    const _status = 0;
+    const _close = 1;
+    const _play = 2;
+    const _pause = 3;
+    const _position = 4;
+    const _duration = 5;
+    const _displayed = 6;
+    const _request = 7;
+    const _offset = 8;
+    const _count = 9;
+
+    /// Reconcile after layout, not from a reentrant draw callback.
+    export fn layoutEmbeddedVideo(parent: u64, left: float, top: float) {
+        match &_visible {
+            box: _Bounds => {
+                const _ = _layout(box.id, parent, box.x + left, box.y + top, box.width, box.height);
+            },
+            null => {}
+        }
+    }
+
+    // The decoder can retire a pending range during a seek. Cancel its
+    // transport immediately on close and within one check on supersession.
+    async fn _retired(id: int, ticket: int, job: Future<Result<u8[], string>>): Result<null, string> {
+        const began = monotonicNanos();
+        while _active == id {
+            await ownFuture(sleep(40));
+            if _active != id || _command(id, _request)? != ticket { return Ok(null); }
+            if job.isCancelled() { return Err("VIDEO_RANGE_CANCELLED"); }
+            if monotonicNanos() - began > u64(30000000000) { return Err("VIDEO_RANGE_TIMEOUT"); }
+        }
+        return Ok(null);
+    }
+
+    async fn _supply(id: int, source: VideoSource): Result<null, string> {
+        let wait = 8;
+        while _active == id && !source.isClosed() {
+            const ticket = _command(id, _request)?;
+            if ticket <= 0 {
+                await ownFuture(sleep(wait));
+                if wait < 128 { wait *= 2; }
+                continue;
+            }
+            wait = 8;
+            const offset = _command(id, _offset)?;
+            let length = _command(id, _count)?;
+            if ticket != _command(id, _request)? { continue; }
+            if length < 1 || length > 262144 { return Err("VIDEO_RANGE"); }
+            // The native loader may request the whole remaining asset. Reply
+            // with a verified prefix as soon as ONE part is available.
+            const part = source.partBytes();
+            const remaining = part - offset % part;
+            if length > remaining { length = remaining; }
+            if length > 65536 { length = 65536; }
+            // A seek can retire a request while the transport is still busy.
+            const job = source.read(offset, length);
+            const retired = _retired(id, ticket, clone(job));
+            match await ownFuture(select2(job, retired)) {
+                SelectResult.First(reply) => {
+                    if _active == id && ticket == _command(id, _request)? {
+                        const data = reply?;
+                        _reply(id, ticket, &data)?;
+                    }
+                },
+                SelectResult.Second(result) => { result?; },
+                SelectResult.BothCancelled => { return Err("VIDEO_RANGE_CANCELLED"); }
+            }
+            await ownFuture(sleep(0));
+        }
+        return Ok(null);
+    }
+
+    async fn _feed(id: int, source: VideoSource, error: Shared<string | null>): null {
+        match await ownFuture(_supply(id, source)) {
+            Err(reason) => {
+                write(error, failure => { failure = clone(reason); });
+                if _active == id { const _ = _command(id, _close); }
+            },
+            Ok(_) => {}
+        }
+        return null;
+    }
+
+    fn _sample(id: int, error: &Shared<string | null>): Result<VideoSample, string> {
+        match read(error, failure => clone(failure)) {
+            reason: string => { return Err(reason); },
+            null => {}
+        }
+        const status = _command(id, _status)?;
+        if status == 3 { return Err("VIDEO_PLAYBACK"); }
+        if status == 4 { return Err("VIDEO_INACTIVE"); }
+        if status == 0 { return Ok(new VideoSample {}); }
+        return Ok(new VideoSample {
+            prepared: true, playing: status == 1, ended: status == 2, suspended: status == 6,
+            firstFrame: _command(id, _displayed)? == 1,
+            positionMillis: _command(id, _position)?,
+            durationMillis: _command(id, _duration)?
+        });
+    }
+
+    fn _apply(id: int, code: int): Result<null, string> {
+        if _active != id || _command(id, code)? != 1 { return Err("VIDEO_CONTROL"); }
+        return Ok(null);
+    }
+
+    export unsafe fn openEmbeddedVideo(
+        path: &string, source: VideoSource | null, quickTime: bool
+    ): Result<VideoDriver, string> {
+        if _active != 0 { return Err("VIDEO_BUSY"); }
+        if _next >= 2147483646 { _next = 0; }
+        _next += 1;
+        const id = _next;
+        const length = match &source { data: VideoSource => data.length(), null => 0 };
+        if !_start(id, path, length, quickTime)? { return Err("VIDEO_START"); }
+        _active = id;
+        const error = share<string | null>(null);
+        const task: Future<null> | null = match source {
+            data: VideoSource => _feed(id, data, clone(error)),
+            null => null
+        };
+        return Ok(new VideoDriver {
+            window: id,
+            setPlaying: playing => _apply(id, playing ? _play : _pause),
+            seek: millis => _apply(id, -1 - millis),
+            sample: () => _sample(id, &error),
+            layout: (x, y, width, height) => {
+                if _active == id {
+                    _visible = new _Bounds {id: id, x: x, y: y, width: width, height: height};
+                }
+            },
+            close: () => {
+                if _active != id { return; }
+                _active = 0;
+                _visible = null;
+                match &task { job: Future<null> => { job.cancel(); }, null => {} }
+                const _ = _command(id, _close);
+            }
+        });
+    }
+
+    @cfg(os == "ios") {
+        import { utf8 } from "std/ffi";
+        import { classFor, operation, pool, drain } from "native/apple/ObjC";
+        import native fn _main(): i32 from "c" as "pthread_main_np";
+        import native fn _text(target: Pointer, selector: Pointer, raw: Pointer): Pointer
+            from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+        import native fn _begin(target: Pointer, selector: Pointer, id: i64, path: Pointer, size: i64, mov: i8): i8
+            from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+        import native fn _action(target: Pointer, selector: Pointer, id: i64, command: i64): i64
+            from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+        import native fn _positionView(
+            target: Pointer, selector: Pointer, parent: Pointer, id: i64, x: f64, y: f64, w: f64, h: f64
+        ): void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+        import native fn _provide(
+            target: Pointer, selector: Pointer, id: i64, ticket: i64, bytes: Pointer, count: i64
+        ): void from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+
+        const _foundation = "/System/Library/Frameworks/Foundation.framework/Foundation";
+        fn _class(): Result<Pointer, string> {
+            if unsafe _main() == i32(0) { return Err("VIDEO_UI_THREAD"); }
+            return classFor(_foundation, "TeyraEmbeddedVideo");
+        }
+
+        export fn embeddedVideoAvailable(): bool => match _class() {
+            Ok(value) => !value.isNull(), Err(_) => false
+        };
+
+        fn _start(id: int, path: &string, size: int, mov: bool): Result<bool, string> {
+            const scope = unsafe pool();
+            defer { unsafe drain(&scope); }
+            const player = _class()?;
+            const label = utf8(path)?;
+            const address = label.address();
+            defer { unsafe free(unsafe fromAddress(address)); }
+            const strings = classFor(_foundation, "NSString")?;
+            const construct = unsafe operation(&strings, "stringWithUTF8String:")?;
+            const text = unsafe _text(strings, construct, label);
+            if text.isNull() { return Err("VIDEO_PATH"); }
+            const start = unsafe operation(&player, "start:path:length:quickTime:")?;
+            return Ok(unsafe _begin(player, start, i64(id), text, i64(size), mov ? i8(1) : i8(0)) != i8(0));
+        }
+
+        fn _command(id: int, command: int): Result<int, string> {
+            const scope = unsafe pool();
+            defer { unsafe drain(&scope); }
+            const player = _class()?;
+            const send = unsafe operation(&player, "command:code:")?;
+            return Ok(int(unsafe _action(player, send, i64(id), i64(command))));
+        }
+
+        fn _reply(id: int, ticket: int, data: &u8[]): Result<null, string> {
+            const scope = unsafe pool();
+            defer { unsafe drain(&scope); }
+            const player = _class()?;
+            const send = unsafe operation(&player, "provide:ticket:bytes:count:")?;
+            const packed = packBytes(data);
+            const address = packed.address();
+            defer { unsafe free(unsafe fromAddress(address)); }
+            unsafe _provide(player, send, i64(id), i64(ticket), packed, i64(data.length));
+            return Ok(null);
+        }
+
+        fn _layout(id: int, parent: u64, x: float, y: float, w: float, h: float): Result<null, string> {
+            const player = _class()?;
+            const send = unsafe operation(&player, "layout:id:x:y:width:height:")?;
+            unsafe _positionView(player, send, unsafe fromAddress(parent), i64(id), x, y, w, h);
+            return Ok(null);
+        }
+    }
+
+    @cfg(os == "android") {
+        import { withAndroidPermissionActivity } from "std/mobile_android_permissions";
+        import {
+            JNIHost, withJNIHost, withJNIEnvironmentAddress, jniCurrentContext, jniString,
+            jniDeleteLocal, jniSlot, jniChecked, jniRequireMainLooper
+        } from "native/android/JNI";
+        import { JValue, javaBoolean, javaInt, javaVoid } from "native/android/jni_calls";
+        import { withCurrentAndroidCanvas } from "native/ui/android/context";
+        import native fn _newBytes(method: Pointer, env: Pointer, count: int): Pointer from "pointer";
+        import native fn _copyBytes(
+            method: Pointer, env: Pointer, array: Pointer, offset: int, count: int, data: Pointer
+        ): void from "pointer";
+
+        fn _activity<T>(body: &fn(&JNIHost, &Pointer): Result<T, string>): Result<T, string> {
+            return withAndroidPermissionActivity(() => {
+                return unsafe withJNIHost((host: &JNIHost): Result<T, string> => {
+                    unsafe jniRequireMainLooper(host)?;
+                    const activity = unsafe jniCurrentContext(host)?;
+                    return body(host, &activity);
+                })?;
+            });
+        }
+
+        export fn embeddedVideoAvailable(): bool => match _activity<bool>((host, activity) =>
+            unsafe javaBoolean(host, activity, "teyraEmbeddedVideoAvailable", "()Z", [])
+        ) { Ok(value) => value, Err(_) => false };
+
+        fn _start(id: int, path: &string, size: int, mov: bool): Result<bool, string> {
+            const file = clone(path);
+            return _activity<bool>((host, activity) => {
+                const text = unsafe jniString(host, &file)?;
+                defer { unsafe jniDeleteLocal(host, &text); }
+                return unsafe javaBoolean(host, activity, "teyraOpenEmbeddedVideo", "(ILjava/lang/String;IZ)Z",
+                    [JValue.Int(id), JValue.Object(text.address()), JValue.Int(size), JValue.Boolean(mov)]);
+            });
+        }
+
+        fn _command(id: int, code: int): Result<int, string> => _activity<int>((host, activity) =>
+            unsafe javaInt(host, activity, "teyraEmbeddedVideoCommand", "(II)I", [JValue.Int(id), JValue.Int(code)])
+        );
+
+        fn _reply(id: int, ticket: int, data: &u8[]): Result<null, string> {
+            const packed = packBytes(data);
+            const address = packed.address();
+            const count = data.length;
+            defer { unsafe free(unsafe fromAddress(address)); }
+            return _activity<null>((host, activity) => {
+                const env = unsafe withJNIEnvironmentAddress(host, value => unsafe fromAddress(value.address()))?;
+                const array = unsafe _newBytes(unsafe jniSlot(host, 176)?, clone(env), count);
+                unsafe jniChecked(host, "allocate video range")?;
+                if array.isNull() { return Err("VIDEO_ALLOCATION"); }
+                defer { unsafe jniDeleteLocal(host, &array); }
+                unsafe _copyBytes(unsafe jniSlot(host, 208)?, env, clone(array), 0, count, unsafe fromAddress(address));
+                unsafe jniChecked(host, "copy video range")?;
+                return unsafe javaVoid(host, activity, "teyraEmbeddedVideoReply", "(II[B)V",
+                    [JValue.Int(id), JValue.Int(ticket), JValue.Object(array.address())]);
+            });
+        }
+
+        fn _layout(id: int, parent: u64, x: float, y: float, w: float, h: float): Result<null, string> {
+            return unsafe withCurrentAndroidCanvas((host, view, canvas, frame) => {
+                const activity = unsafe jniCurrentContext(host)?;
+                return unsafe javaVoid(host, &activity, "teyraLayoutEmbeddedVideo", "(Landroid/view/View;IFFFF)V",
+                    [JValue.Object(view.address()), JValue.Int(id), JValue.Float(x), JValue.Float(y),
+                        JValue.Float(w), JValue.Float(h)]);
+            });
+        }
+
+        export unsafe fn drawAndroidVideoWindow(id: int, x: float, y: float, w: float, h: float): bool {
+            const drawn = withCurrentAndroidCanvas((host, view, canvas, frame) => {
+                const activity = unsafe jniCurrentContext(host)?;
+                return unsafe javaVoid(host, &activity, "teyraDrawVideoWindow", "(Landroid/graphics/Canvas;IFFFF)V",
+                    [JValue.Object(canvas.address()), JValue.Int(id), JValue.Float(x), JValue.Float(y),
+                        JValue.Float(w), JValue.Float(h)]);
+            });
+            return match drawn { Ok(_) => true, Err(_) => false };
+        }
+    }
+}

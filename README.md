@@ -5,8 +5,8 @@
 <h1 align="center">Teyra</h1>
 
 <p align="center">
-  A native language for <b>CLI tools, servers and apps</b>.<br>
-  Checked ownership, asynchronous I/O and reactive JSX.
+  A <b>general-purpose programming language</b> that compiles to native code.<br>
+  Static typing, checked ownership and asynchronous I/O.
 </p>
 
 <p align="center">
@@ -37,8 +37,8 @@
   <a href="#quick-start">Run this example →</a></sub>
 </p>
 
-Teyra’s compiler is written in Teyra. The same `teyra` command that runs a single `.te` file
-can build the compiler from source.
+Teyra’s [compiler](compiler/) is written in Teyra. The same `teyra` command that runs a single
+`.te` file can build the compiler from source.
 
 ## Contents
 
@@ -55,6 +55,13 @@ can build the compiler from source.
 **Ownership in the signature.** A function can borrow a value with `&T`, modify it through
 `&mut T` or take ownership with `&move T`. The compiler checks how the caller uses the value
 afterwards. [Learn about ownership](https://movpushmov.dev/teyra-language/en/book/ownership/)
+
+**Systems programming.** Allocate blocks of memory in an arena and reset it to a
+checkpoint to reuse the space. Call functions in native libraries with `import native fn`.
+
+**Numerical computing and machine learning.** The [standard library](#standard-library)
+can multiply matrices and solve linear systems. When training a model with stochastic
+gradient descent, you can save both the weights and optimizer state and resume later.
 
 **Reactive state outside the UI.** Derive a value with `store.map` and it stays in sync
 with its source. The example above uses that in a terminal. A JSX component can read
@@ -133,13 +140,25 @@ the threshold is 80.
 
 ## Standard library
 
-| Task | Package | Guide |
+| Task | Package | Guide or example |
 | --- | --- | --- |
+| Manage memory with an arena | [`std/mem/arena`](std/mem/arena.te) | [Allocation and reset](tests/mem_arena_test.te) |
+| Solve a system of linear equations | [`std/math/linalg`](std/math/linalg.te) | [Matrices and vectors](std/math/tests/math_linalg_test.te) |
+| Group and join tables | [`std/data/dataframe`](std/data/dataframe.te) | [Data analysis](std/data/tests/data_dataframe_test.te) |
+| Resume model training | [`std/ml/train`](std/ml/train.te) | [SGD and checkpoints](std/ml/tests/ml_train_test.te) |
+| Manage entities in a game | [`std/game/ecs`](std/game/ecs.te) | [Components and queries](std/game/tests/game_ecs_test.te) |
 | Derive state from other values | [`std/reactivity`](std/reactivity/) | [Stores and derived values](https://movpushmov.dev/teyra-language/en/sdk/state/reactivity/) |
 | Compose and validate fields | [`std/forms`](std/forms/) | [Forms](https://movpushmov.dev/teyra-language/en/sdk/state/forms/) |
 | Send an HTTP request | [`std/net`](std/net/) | [Fetch](https://movpushmov.dev/teyra-language/en/sdk/network/fetch/) |
 | Read a JSON response | [`std/json`](std/json/) | [JSON](https://movpushmov.dev/teyra-language/en/sdk/system/json/) |
 | Build a native interface | [`std/ui`](std/ui/) | [JSX](https://movpushmov.dev/teyra-language/en/sdk/ui/jsx/) · [Animation](https://movpushmov.dev/teyra-language/en/sdk/ui/animation/) |
+
+Run the test examples from the repository root. The arena tests use `--memory-check`
+to track allocations.
+
+```sh
+teyra test tests/mem_arena_test.te --memory-check
+```
 
 ## Developer tools
 

@@ -17,9 +17,9 @@ int host_complete(void) {
 }
 
 void *rive_file_import(const uint8_t *data, size_t n, void *owner) {
-    assert(!phase && !input && data && n == 8 && data[0] == 'R' && owner == &factory);
+    assert(!phase && !input && data && n == 9 && data[0] == 'R' && owner == &factory);
     ++imported;
-    if (data[7] == 1) return NULL;
+    if (data[8] == 1) return NULL;
     phase = 1;
     input = data;
     return &file;
@@ -27,14 +27,14 @@ void *rive_file_import(const uint8_t *data, size_t n, void *owner) {
 
 void *rive_file_artboard_default(void *value) {
     assert(phase == 1 && value == &file);
-    if (input[7] == 2) return NULL;
+    if (input[8] == 2) return NULL;
     phase = 2;
     return &board;
 }
 
 void *rive_artboard_scene_default(void *value) {
     assert(phase == 2 && value == &board);
-    if (input[7] == 3) return NULL;
+    if (input[8] == 3) return NULL;
     phase = 3;
     return &scene;
 }
@@ -71,7 +71,7 @@ void rive_file_delete(void *value) {
 #ifdef BORROW_ARTBOARD
     if (phase == 2) phase = 1;
 #endif
-    assert(phase == 1 && value == &file && input[0] == 'R' && input[7] > 1);
+    assert(phase == 1 && value == &file && input[0] == 'R' && input[8] > 1);
     ++deleted;
     phase = 0;
     input = NULL;

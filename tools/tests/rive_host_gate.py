@@ -20,13 +20,13 @@ test "shared Rive scene lifetime and partial import cleanup" {
     const renderer = unsafe _renderer();
     const status = riveProviderStatus();
     expect(status.available).toBeTrue();
-    let data: u8[] = [82, 73, 86, 69, 7, 0, 1, 1];
+    let data: u8[] = [82, 73, 86, 69, 7, 0, 1, 0, 1];
     for (let i = 1; i <= 3; i += 1) {
-        data[7] = u8(i);
-        expect(unsafe openRiveRuntime(&data, 8, factory.address())).toBeErr();
+        data[8] = u8(i);
+        expect(unsafe openRiveRuntime(&data, 9, factory.address())).toBeErr();
     }
-    data[7] = u8(4);
-    let scene = (unsafe openRiveRuntime(&data, 8, factory.address()))?;
+    data[8] = u8(4);
+    let scene = (unsafe openRiveRuntime(&data, 9, factory.address()))?;
     let alias = clone(scene);
     data[0] = u8(0);
     expect(scene.artboardCount()?).toBe(2);

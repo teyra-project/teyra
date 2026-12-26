@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.18)
+project(teyra_ffv1 LANGUAGES C)
+
+# Use a single installation for headers and shared libraries. This host
+# adapter is optional and is never linked into the compiler or the SDK.
+set(FFMPEG_ROOT "" CACHE PATH "FFmpeg 9.0.2 installation prefix")
+if(NOT IS_ABSOLUTE "${FFMPEG_ROOT}")
+    message(FATAL_ERROR "Set FFMPEG_ROOT to an absolute FFmpeg installation prefix")
+endif()
+find_path(AV_INCLUDE libavformat/avformat.h PATHS "${FFMPEG_ROOT}/include" NO_DEFAULT_PATH REQUIRED)
+add_library(teyra_ffv1 SHARED bridge.c)
+target_compile_features(teyra_ffv1 PRIVATE c_std_11)
+target_include_directories(teyra_ffv1 SYSTEM PRIVATE "${AV_INCLUDE}")
+foreach(lib avformat avcodec avutil)
+    find_library(${lib}_path NAMES ${lib} PATHS "${FFMPEG_ROOT}/lib" "${FFMPEG_ROOT}/lib64" NO_DEFAULT_PATH REQUIRED)
+    if("${${lib}_path}" MATCHES "\\.a$")
+        message(FATAL_ERROR "Expected shared FFmpeg libraries")
+    endif()
+    target_link_libraries(teyra_ffv1 PRIVATE "${${lib}_path}")
+endforeach()
+set_target_properties(teyra_ffv1 PROPERTIES C_VISIBILITY_PRESET hidden)

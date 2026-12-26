@@ -1,7 +1,9 @@
 #!/bin/bash
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
-wave=$(cd "$repo/../.." && pwd -P)
+compiler="${TEYRA:-teyra}"
+locks="$repo/.build/test-locks"
+mkdir -p "$locks" "$repo/logs/strong14-data"
 profile=${1:-deadline}
 case "$profile" in deadline|pool) ;; *) echo 'expected deadline or pool profile';exit 1;; esac
 tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
@@ -12,11 +14,11 @@ cp "$repo/std/db/postgresql.te" "$bundle/db_postgresql.te"
 if test "$profile" = pool; then cp "$repo/std/db/postgresql/pool.te" "$bundle/db_postgresql_pool.te"; fi
 lease=
 for lane in I J C D G H; do
- candidate=$wave/native-slot-$lane.lock
+ candidate=$locks/native-slot-$lane.lock
  if mkdir "$candidate" 2>/dev/null; then lease=$candidate; break; fi
 done
 test -n "$lease" || { echo 'eligible native slots busy'; exit 2; }
-echo "sol14_data PostgreSQL $profile $$" > "$lease/owner"
+echo "PostgreSQL $profile $$" > "$lease/owner"
 pid=
 db=
 cleanup(){
@@ -47,4 +49,4 @@ for i in {1..100}; do
  sleep .1
 done
 test "$ready" = 1 || { cat "$db/postgres.log"; exit 4; }
-"$wave/strong-preflight-341-recovery/teyra" test "$repo/tests/db_postgresql_${profile}_live_test.te" --jobs 1 --memory-check
+"$compiler" test "$repo/tests/db_postgresql_${profile}_live_test.te" --jobs 1 --memory-check

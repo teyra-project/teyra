@@ -2,7 +2,10 @@
 set -euo pipefail
 
 task_dir="$(cd "$(dirname "$0")/.." && pwd)"
-work_root="$(cd "$task_dir/../.." && pwd)"
+compiler="$(command -v "${TEYRA:-teyra}")" || { echo "Set TEYRA to a compiler executable" >&2; exit 2; }
+centrifugo="$(command -v "${CENTRIFUGO_BIN:-centrifugo}")" || { echo "Set CENTRIFUGO_BIN to a server executable" >&2; exit 2; }
+work_root="$task_dir/.build/test-locks"
+mkdir -p "$work_root"
 slot="$work_root/native-slot-F.lock"
 if ! mkdir "$slot" 2>/dev/null; then
     echo "native slot E is busy" >&2
@@ -14,9 +17,7 @@ umask 077
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-subscription-token.XXXXXX")"
 server_pid=""
 port=27882
-compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
-client="$task_dir/.subauth-probe/out/subscription-token-client"
+client="$tmp/subscription-token-client"
 logs="$task_dir/logs"
 secret=""
 connection_token=""
@@ -47,12 +48,12 @@ shasum -a 256 "$task_dir/tests/run_centrifugo_subscription_token_refresh.sh" > "
 "$compiler" --version > "$logs/db-08-subauth-compiler.txt" 2>&1
 
 set +e
-"$compiler" check .subauth-probe/tests/subtoken.te > "$logs/db-08-subauth-source-check.log" 2>&1
+"$compiler" check "$task_dir/tests/fixtures/centrifugo_subscription_token_refresh.te" > "$logs/db-08-subauth-source-check.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-subauth-source-check.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi
 rm -f "$client"
-"$compiler" build .subauth-probe/tests/subtoken.te -o "$client" > "$logs/db-08-subauth-build.log" 2>&1
+"$compiler" build "$task_dir/tests/fixtures/centrifugo_subscription_token_refresh.te" -o "$client" > "$logs/db-08-subauth-build.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-subauth-build.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi

@@ -4,7 +4,126 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
 
 ## Unreleased
 
+### Typed updates, forms and JSON projections
+
+- Write to fields directly. Adjacent projected assignments on the same
+  stored receiver publish one final snapshot. Each right-hand side sees
+  earlier writes. A whole `.value` assignment replaces the record. Use
+  `batch` to group multiple stores or updates separated by control flow.
+- `transactionResult` discards staged reactive writes when its body returns
+  `Err`. A failed nested operation restores the enclosing values. A successful
+  one stays pending until the outer transaction commits. Writes outside the
+  reactive graph, such as sending a request, cannot be rolled back.
+- `std/forms` builds a single form from ordinary values, existing fields
+  and reusable groups. A field has `.value`. A form has `.values` for
+  reads and assignments, `.fields` for the controls and `.changes` for
+  subscriptions. Use `group({ ... })` only when the data has a named group
+  of related fields or needs a separate reset. Submission belongs to `form`.
+- `setValues` patches selected fields. `setErrors` replaces external errors
+  and preserves local validation. Use `trySetValues` and `trySetErrors`
+  for checked writes. A rejected custom write rolls back the whole update.
+  `reset(["code"])` restores only the listed fields. Use `tryReset` for
+  the checked variant of either full or selective form reset.
+- `fieldType<T>()` builds reusable normalizers and validators. Each call to
+  `.create(initial)` owns a new field. `arrayField` and `arrayFieldBy`
+  support ordered items and composite rows. `shapeField<T>()` tracks
+  dynamic keys. Use `defineField(parts, read, write)` to expose a custom
+  value backed by several typed fields. Editing one array element leaves
+  the custom writers of unchanged sibling rows alone.
+- Generic property getters resolve their concrete return type when used
+  as arguments, including `labels.fill(labels.value)` on a dynamic shape.
+  Tuple fields support a checked constant position in both directions,
+  for example `layout.values.position[0] = 12;`. Existing array and
+  record access rules also apply inside a tuple.
+- Use `mapRecord` from `std/types` to transform each member of a typed
+  record with its own return type. `zipRecord` matches members by key
+  and rejects missing keys at compile time.
+- In JSX, `TextInput`, `Checkbox` and `Slider` accept `field={...}`. Text
+  editors retain selection and composition while mounted in a scope.
+  Pass `{...field.bind()}` to a component that accepts `value` and
+  `onChange`, or use `field.bind(controlledRating)` with an adapter.
+  `useForm` and `kitForm` accept the same form. A separate `textForm`
+  is no longer needed for new screens.
+
+  ```te
+  import { fieldType, form } from "std/forms";
+  import {
+      Checkbox,
+      Column,
+      Node,
+      TextInput
+  } from "std/ui";
+
+  const required = fieldType<string>().validate(text => text == "" ? ["Required"] : []);
+  const email = required.create("");
+
+  const login = form({
+      email,
+      username: required.create(""),
+      remember: false
+  });
+
+  fn Login(): Node {
+      return (
+          <Column>
+              <TextInput field={email} label="Email" />
+              <TextInput field={login.fields.username} label="Username" />
+              <Checkbox field={login.fields.remember} label="Remember" />
+          </Column>
+      );
+  }
+
+  fn main() {
+      login.values.email = "user@example.org";
+      login.values.remember = true;
+      login.setErrors({
+          username: "Required"
+      });
+      login.reset(["username"]);
+      const _ = Login();
+  }
+  ```
+
+- `std/types` provides `FieldValues<T, V>` and `mapFields(record, mapper)`.
+  The compiler checks a shared input type across public fields and emits
+  direct accesses. Each field is passed by reference to the mapper.
+- `std/schema.project<T>(&data)` reads a typed subset of a JSON object,
+  allowing extra keys. `projectWithDefaults<T>(&data)` also uses declared
+  primitive defaults on a mismatched JSON kind. Required fields, constraints,
+  duplicate keys and numeric bounds remain checked. Use `fromJson<T>` when
+  extra keys must be rejected.
+- Use `const saved = state.saved ?? return;` to leave a void function when
+  a value is null. Use `?? return other` for a return value. A failed
+  `Result` can also exit a void function with `else return;`. Each form
+  evaluates its input once. Copyable fields and borrowed records are read
+  as snapshots. Unique owners and loans are never implicitly duplicated.
+- Schema fields can use `@minCodeUnits` and `@maxCodeUnits` to match the
+  UTF-16 length returned by `string.length`. The existing `@min` and `@max`
+  still count Unicode scalars. Dynamic schemas support the corresponding
+  `minCodeUnits` and `maxCodeUnits` methods. JSON Schema and OpenAPI expose
+  these limits as `x-teyra-min-code-units` and `x-teyra-max-code-units`.
+- The language server shows field names and types for inferred records,
+  including imported editor groups and snapshots, while you type.
+- Instrumented native builds compare their exact transformed program with
+  the cached LLVM file. Large memory-check suites no longer need a second
+  copy of that program in the cache recipe.
+
 ### Breaking changes
+
+- `form(schema)` returns a typed record form. Use `login.values.email`
+  for a property and `login.changes.subscribe(...)` for a subscription.
+  `createForm` remains available for explicit adapters. Use `group` for
+  fixed child fields and `shapeField` for dynamic keys instead of the
+  former `createShapeField` alias. For a checked form reset, migrate
+  `login.reset()?` to `login.tryReset()?`. Custom implementations of
+  `FormControl` now expose their checked reset as `tryReset`.
+
+- Import battery, device, network, permission and orientation APIs from
+  `std/system/battery`, `std/system/device`, `std/system/network`,
+  `std/system/permissions` and `std/system/screen_orientation`. A device
+  reading has type `DeviceSnapshot`. Rooted file access lives in `std/fs/scope`.
+- `std/id` exposes one URL-safe generator, `randomId()` or `randomId(size)`,
+  with `RANDOM_ID_DEFAULT_SIZE`, `RANDOM_ID_MAX_SIZE` and `RANDOM_ID_ALPHABET`.
 
 - A statement that drops a `Result` or a `std/tasks.Future` is a compile error.
   Propagate a failure with `?`, handle the result with `match`, or await or
@@ -28,6 +147,62 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
   `docs/pattern-matching-structural.md`.
 
 ### Language and compiler
+
+- Infer open type arguments from a named function in a configuration record,
+  including `query({ handler: lookup })`. Fixed parameters and results still
+  have to match. The project budget now allows 65,536 closures and deferred
+  cleanups while keeping the existing nesting limits.
+- Native type ordering reuses common prefixes during merging. Large sets of
+  generated names can share module paths without spending the comparison
+  budget on those paths at every pass.
+- Array spread converts each item to the target element type when widening
+  a fixed or dynamic array. This preserves union tags and ownership when
+  combining ordinary views with route groups.
+
+- A read-only `match &panel.value.preview` evaluates a property once and
+  retains the result through its selected arm. Mutable matches still
+  require addressable storage.
+- The formatter now wraps calls, handlers and conditionals containing JSX
+  children, including expressions with generic tags and embedded comments.
+- JSX conditional children stay lazy when the formatter groups a multiline
+  element in parentheses, including nested and chained conditions.
+- Large projects use the combined function, closure and field default
+  budgets during reachability, reference checking and LLVM emission. The
+  specialization registry accepts the same 65,536 functions as the body
+  checker. The limit per generic function still applies.
+- Mobile app libraries emit the ownership helpers their entry points need.
+  Standalone objects keep their separate link ABI.
+- Cyclic UI graphs reuse field checks within a single root validation.
+  Ownership scans share completed record checks across repeated subtrees
+  while preserving the nesting limit and checking later owned fields.
+- Closures and deferred blocks start their own local body depth. Generated
+  reactive JSX and live editing hooks no longer exhaust the caller's local
+  budget. The combined traversal and active frame limits still apply.
+- Contextual literals accept `{ id, name }` for known record types and
+  `.Incoming` for enum variants. Use `{ ...user, name }` to move the base
+  and override fields in source order. Clone a base you intend to keep.
+- Destructure value parameters with `fn card({ name: label, lines = 1 }: Props)`.
+  Only an omitted field selects its default. Explicit `null` remains a value.
+- Iterate arrays with `for (const row of rows)` or
+  `for (const [i, row] of rows.entries())`. The array stays borrowed for the loop.
+- `await load(id)?` ties a direct async child to its caller and propagates errors.
+  Awaiting a stored future observes it without transferring cancellation.
+  `loadConfig() else defaults()` evaluates the fallback only for `Err`.
+- Define project import prefixes with `"aliases": {"@shared": "./src/shared"}`.
+  An exact file precedes a directory index. Completion, definitions, auto-imports
+  and file moves use project aliases.
+
+- Types may expose an owned property through a synchronous `get_name(self: &Self): T`
+  and an optional `set_name(self: &Self, next: T): void`. Declared fields take
+  precedence. Checked assignment supports fields, array elements and built-in
+  compound operations. The receiver and indices run once in source order.
+- `Store<T>` and `ModelState<T>` support `profile.value.name = next` in the active
+  scope. `Signal<T>.value` is read-only. Property assignment follows the same
+  fail-fast policy as `get()`. Use `set` or `update` to handle a rejected write.
+  Reading a property produces a snapshot. References cannot escape it.
+- Overload resolution can use the declared result of a visible, unambiguous
+  instance method with no arguments, including a generic receiver. Array
+  literals containing expressions retain their array shape during ranking.
 
 - On macOS and Linux, repeated `teyra build --dev` invocations for the
   same project can reuse the last successfully published module graph,
@@ -115,6 +290,54 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
 
 ### Development and UI
 
+- Choose dates and times in JSX with `DatePicker`, `TimePicker` and
+  `DateTimePicker` from `std/ui/kit/date_picker`. The calendar supports
+  month and year navigation, bounds and clearing the selection. The time
+  wheels resolve local times in a specified zone and report daylight saving gaps.
+- Use `onStartReached` and `onEndReached` on `Scroll` and virtual lists.
+  `Scroll.preserveVisibleContent` anchors a row by its key. Save virtual
+  list positions with `virtualListPositions()` in `std/ui/kit/virtual`.
+  `std/ui/kit/timeline` supports paging in both directions.
+- Set breakpoints and page insets with `ThemeLayout`. Read the current
+  layout with `isCompactLayout()` and `pagePadding()`. Motion preferences
+  follow the system by default.
+- Bind screens with `routeView({ route, view })` and render a component created by
+  `routesView({ routes, otherwise })`. The deepest active screen wins. Use
+  `children` and `<Outlet />` for explicit nesting, `routeViewGroup` for a shared
+  layout and `stackNavigator({ router, view: RoutesView })` for native navigation.
+- Hover, completion and early inlay hints can use an unambiguous factory's
+  declared record or function result before project checks finish. This also
+  covers imported route bindings and components returned by `routesView`.
+- Numeric JSX key slots accept string IDs. Use `uiKey(id)` to address the same
+  control through focus and accessibility APIs. A component declaring a string
+  prop named `key` still receives its original text.
+
+- The CLI and editor format expressions inside JSX properties and children.
+  Long labels wrap their opening tags without adding spaces to the label.
+  Width checks include conditional arms, `else return`, and typed arrows.
+- Use JSX fragments, conditional children, enum shorthand and typed prop
+  spreads. Standalone controls get implicit keys. Pass stable keys for repeated
+  instances, data-driven lists and controls addressed by the application.
+- Style sheets support `px`, `em`, `rem`, `pill`, responsive `@media` rules
+  and `@container` on rows and columns. Use `fill`, `fit` or percentages for
+  row and column dimensions. Container rules cannot resize their own bounds.
+
+- Mounted JSX tracks data read by individual control expressions and branches.
+  A change to `profile.value.name` can update `<Text>{profile.value.name}</Text>`
+  without rebuilding the screen. `Text` and `Button` accept a single label child.
+  A conditional child such as `{open.value && <Menu />}` stops collecting reads
+  when hidden. Unmounted markup still produces ordinary eager values.
+- Editor completion and navigation follow typed properties, including simple
+  generic factories and snapshots while a member access is being typed.
+- Navigation uses callback arity and declared result types to select unique
+  overloads before a full check. Member completion works after a trailing dot,
+  including at end of file. Signatures show higher-kinded parameters and defaults.
+- Capture a bounded, scope-local trace with `inspectReactivity`. Export it
+  through `std/reactivity/inspector` and use **Teyra: Open Reactivity Trace**
+  in VS Code to inspect causal paths. The recorder omits event payloads.
+- Reuse named scenarios with mock effects and a virtual clock in headless
+  tests and JSX previews via `std/reactivity/scenario` and `std/ui/preview`.
+
 - `teyra run --dev` rebuilds and restarts on incompatible or oversized
   edits and on targets without live replacement. A restart resets process
   state. Compatible patches preserve state, and invalid edits keep the last
@@ -142,6 +365,66 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
   The file picker clears its busy state on failure.
 
 ### Standard library
+
+- Async WebSocket clients accept a GET `Request` with application headers, expose
+  the HTTP status on rejected upgrades and support an idle read timeout.
+  An HTTP/1 streaming handler can authorize a WebSocket session and hand it
+  the connection with any bytes already buffered by the parser.
+
+- Use `connectWebSocketAsync(url)` on desktop, iOS and Android. The same
+  `receive()` and `received` / `startReceiving()` APIs support text,
+  binary messages, cancellation, and reactive message pools. Provide
+  subprotocols and limits when needed. For a private CA or a client
+  identity use `connectWebSocketTlsAsync(url, options)`. Mobile hosts
+  accept a certificate chain with a matching unencrypted PKCS#8 RSA or
+  EC key. Rebuild the native shell once to include the SDK transport.
+  Android's cleartext policy still applies to `ws://`.
+- Async upgrades now tolerate fragmented HTTP headers up to the byte
+  limit and deadline. WSS can use HTTP/1.1 when the server omits ALPN.
+  Other negotiated protocols and unverified certificates are rejected.
+- `std/net/messages` routes WebSocket and server-sent messages into
+  reactive events. Create a pool with `messagePool([on("post", posts),
+  when(m => m.event == "sync", refresh)])`. Attach it with
+  `pool.listen(socket.received)` before `startReceiving()`, or pass a
+  complete message to `pool.dispatch(message)`. JSON uses `type` and
+  `data` by default. SSE uses its own event name and ID. All matching
+  rules run in order unless `firstMatch` is enabled. Observe `failed`,
+  `unmatched` and `binary` independently of application events.
+- `std/schema.fromJson<T>` decodes an existing JSON value with the same
+  type checks and error paths as `parse<T>`. A pool parses the input once
+  and validates each matched payload against its destination type.
+- `Event.filter` can now forward records containing owned fields to
+  subscribers without taking ownership of the original event payload.
+- `std/intl` adds `Intl.DateTimeFormat` for Gregorian dates and times and
+  `Intl.RelativeTimeFormat` for integer intervals. Both support
+  `formatToParts` and ship locale data for 80 locales. `std/time/local`
+  provides the current zone and locale in each application scope.
+- Use `currentPermission`, `requestPermission` and `cancelPermission` in
+  `std/system/permissions`. Read contacts with `deviceContacts()` from
+  `std/system/contacts/device`, export bytes with `exportDocumentBytes`
+  from `std/system/documents/dialogs` and detect a push provider with
+  `devicePushProvider()` from `std/notifications/push/device`.
+- `std/storage/encrypted_cache` stores authenticated, encrypted entries
+  bound to a secret and a domain. `std/cache/decoded` caches parsed
+  values with limits on entry count and original text length.
+- `std/query` adds `infiniteQuery` with scoped cancellation, debounced input,
+  first-page hydration, cursor cycle detection and stable deduplication.
+  Passing `true` as the second argument to `call` bypasses the delay.
+  Repeated `next()` calls share pending work, even from a pending observer.
+- `std/net/fetch` adds `createClient` for asynchronous, schema-checked JSON
+  requests with per-request origin and token providers, custom transports
+  and response decoders.
+- `std/collections` adds `uniqueBy`, `mergeBy` and `associateBy`. Keyed merges
+  keep the first occurrence in encounter order.
+
+- Import signed mobile app sessions and downloads from `std/update` and
+  the optional control tree from `std/ui/app_update`. Apps no longer need
+  a sibling compiler checkout. Signing tools remain outside the client SDK.
+- `std/reactivity` adds explicit and automatically tracked `reaction`,
+  per-scope cancellation, `model`, `staticModel` and keyed collections.
+  Null-payload events accept `emit()` in ordinary arrow callbacks.
+- `std/i18n/reactive` connects existing message catalogs to reactive locales,
+  placeholders and plural counts.
 
 - On Apple Silicon, host builds resolve pinned macOS archives against
   the SDK deployment target after checking the compiler's effective
@@ -227,6 +510,39 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
 ## 0.106.0 — 2026-11-26
 
 ### Language and compiler
+
+- A read-only `match &panel.value.preview` evaluates a property once and
+  retains the result through its selected arm. Mutable matches still
+  require addressable storage.
+- The formatter now wraps calls, handlers and conditionals containing JSX
+  children, including expressions with generic tags and embedded comments.
+- JSX conditional children stay lazy when the formatter groups a multiline
+  element in parentheses, including nested and chained conditions.
+- Large projects use the combined function, closure and field default
+  budgets during reachability, reference checking and LLVM emission. The
+  specialization registry accepts the same 65,536 functions as the body
+  checker. The limit per generic function still applies.
+- Mobile app libraries emit the ownership helpers their entry points need.
+  Standalone objects keep their separate link ABI.
+- Cyclic UI graphs reuse field checks within a single root validation.
+  Ownership scans share completed record checks across repeated subtrees
+  while preserving the nesting limit and checking later owned fields.
+- Closures and deferred blocks start their own local body depth. Generated
+  reactive JSX and live editing hooks no longer exhaust the caller's local
+  budget. The combined traversal and active frame limits still apply.
+- Contextual literals accept `{ id, name }` for known record types and
+  `.Incoming` for enum variants. Use `{ ...user, name }` to move the base
+  and override fields in source order. Clone a base you intend to keep.
+- Destructure value parameters with `fn card({ name: label, lines = 1 }: Props)`.
+  Only an omitted field selects its default. Explicit `null` remains a value.
+- Iterate arrays with `for (const row of rows)` or
+  `for (const [i, row] of rows.entries())`. The array stays borrowed for the loop.
+- `await load(id)?` ties a direct async child to its caller and propagates errors.
+  Awaiting a stored future observes it without transferring cancellation.
+  `loadConfig() else defaults()` evaluates the fallback only for `Err`.
+- Define project import prefixes with `"aliases": {"@shared": "./src/shared"}`.
+  An exact file precedes a directory index. Completion, definitions, auto-imports
+  and file moves use project aliases.
 
 - The language, compiler, CLI, environment variables, cache directories and
   generated catalogs are renamed from Veyra to Teyra. Source files use `.te`.
@@ -532,6 +848,39 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
 ## 0.105.0 — 2026-11-24
 
 ### Language and compiler
+
+- A read-only `match &panel.value.preview` evaluates a property once and
+  retains the result through its selected arm. Mutable matches still
+  require addressable storage.
+- The formatter now wraps calls, handlers and conditionals containing JSX
+  children, including expressions with generic tags and embedded comments.
+- JSX conditional children stay lazy when the formatter groups a multiline
+  element in parentheses, including nested and chained conditions.
+- Large projects use the combined function, closure and field default
+  budgets during reachability, reference checking and LLVM emission. The
+  specialization registry accepts the same 65,536 functions as the body
+  checker. The limit per generic function still applies.
+- Mobile app libraries emit the ownership helpers their entry points need.
+  Standalone objects keep their separate link ABI.
+- Cyclic UI graphs reuse field checks within a single root validation.
+  Ownership scans share completed record checks across repeated subtrees
+  while preserving the nesting limit and checking later owned fields.
+- Closures and deferred blocks start their own local body depth. Generated
+  reactive JSX and live editing hooks no longer exhaust the caller's local
+  budget. The combined traversal and active frame limits still apply.
+- Contextual literals accept `{ id, name }` for known record types and
+  `.Incoming` for enum variants. Use `{ ...user, name }` to move the base
+  and override fields in source order. Clone a base you intend to keep.
+- Destructure value parameters with `fn card({ name: label, lines = 1 }: Props)`.
+  Only an omitted field selects its default. Explicit `null` remains a value.
+- Iterate arrays with `for (const row of rows)` or
+  `for (const [i, row] of rows.entries())`. The array stays borrowed for the loop.
+- `await load(id)?` ties a direct async child to its caller and propagates errors.
+  Awaiting a stored future observes it without transferring cancellation.
+  `loadConfig() else defaults()` evaluates the fallback only for `Err`.
+- Define project import prefixes with `"aliases": {"@shared": "./src/shared"}`.
+  An exact file precedes a directory index. Completion, definitions, auto-imports
+  and file moves use project aliases.
 
 - Minimal-annotation type inference, slice 1: local `let`/`const`, property and
   enum access, lambdas from expected callable types, struct literals and generic

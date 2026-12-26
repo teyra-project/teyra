@@ -119,7 +119,7 @@ def main():
     parser.add_argument('--device-type', default=os.environ.get('TEYRA_IOS_DEVICE_TYPE', 'com.apple.CoreSimulator.SimDeviceType.iPhone-17'))
     parser.add_argument('--runtime', default=os.environ.get('TEYRA_IOS_RUNTIME', 'com.apple.CoreSimulator.SimRuntime.iOS-27-2'))
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix='teyra-share-abi-', dir='/private/tmp') as temp:
+    with tempfile.TemporaryDirectory(prefix='teyra-share-abi-') as temp:
         app = args.app if args.app else build_app(Path(temp), args.teyra_bin)
         execute(app, args.screenshot, args.device_type, args.runtime)
 

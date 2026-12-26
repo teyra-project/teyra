@@ -4,6 +4,7 @@ const {LanguageClient, TransportKind, State} = require('vscode-languageclient/no
 const {resolveServer} = require('./server.cjs');
 const {createWatchers, disposeWatchers} = require('./watchers.cjs');
 const {registerDebug} = require('./debug.cjs');
+const {openTrace} = require('./reactivity-trace.cjs');
 let client;
 let output;
 let status;
@@ -12,7 +13,7 @@ const labels = {auto: 'Auto', macos: 'macOS', windows: 'Windows', linux: 'Linux'
 function options() {
   const configuration = vscode.workspace.getConfiguration('teyra');
   const target = configuration.get('target', 'auto');
-  return {projectRoot: configuration.get('projectRoot', ''), target: target === 'host' ? 'auto' : target, diagnostics: configuration.get('diagnostics', true), debounceMs: configuration.get('debounceMs', 350)};
+  return {projectRoot: configuration.get('projectRoot', ''), target: target === 'host' ? 'auto' : target, diagnostics: configuration.get('diagnostics', true), debounceMs: configuration.get('debounceMs', 90)};
 }
 function configuredExecutable() {
   const configuration = vscode.workspace.getConfiguration('teyra');
@@ -66,6 +67,7 @@ async function activate(context) {
   context.subscriptions.push(output, status, registerDebug(vscode),
     vscode.commands.registerCommand('teyra.restartServer', () => enqueueStart(context)),
     vscode.commands.registerCommand('teyra.showOutput', () => output.show()),
+    vscode.commands.registerCommand('teyra.openReactivityTrace', uri => openTrace(vscode, uri)),
     vscode.commands.registerCommand('teyra.selectTarget', async () => {
       const current = options().target;
       const choices = Object.entries(labels).map(([value, label]) => ({label, description: value === current ? 'Current target' : undefined, value}));

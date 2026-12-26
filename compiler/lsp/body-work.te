@@ -1,0 +1,283 @@
+// An interactive check owns the open source modules. A project-wide query
+// also owns all workspace bodies. Only the idle worker can postpone work.
+import { clone } from "std/memory";
+import { Map } from "std/maps";
+import { DeclarationImpact, hasImplicitMembers } from "./declaration-impact";
+import { ModuleItemKind } from "../ast";
+import { Resolution } from "../resolve";
+import { LoadedModule, ModuleGraph } from "../modules";
+import { LexExtension } from "../lexer_extension";
+import { ProjectChecker } from "../semantic/project_checker";
+import { NominalFrontend } from "../semantic/nominal_world";
+import { CheckedSignatures } from "../semantic/signatures";
+import { SemanticWorld } from "../semantic/world";
+import { DevNode, DevEffects } from "../project/dev_data";
+import { ReferenceOrigin, ReferenceRoot } from "../reference/graph";
+import { ReferenceProjectResult } from "../reference/project";
+import { prepareReferenceProject, prepareReferenceRevision } from "../reference/project_prepare";
+import { TypeStore } from "../semantic/types";
+import { NativeDynamicPlan } from "../llvm/vtable_plan";
+import { BuildProgress } from "../build/progress";
+import { ReferenceExecution } from "../reference/workers";
+
+// Count syntax nodes instead of files so large and small sources can
+// share a batch without retaining the entire project's checked bodies.
+const eagerNodes = 16384;
+const batchNodes = 53248;
+
+export struct BodyWork {
+    isolatedSdk: bool = false;
+    focus: bool[] = [];
+    remaining: int[][] = [];
+}
+
+fn applicationModule(graph: &ModuleGraph, m: int): bool {
+    const source = &graph.modules[m];
+    return source.developerOverlay || !source.validatedStandard() && !source.validatedNativeSdk();
+}
+
+export fn editorWork(
+    graph: &ModuleGraph,
+    open: &Map<string, bool>,
+    enabled: bool,
+    stage: bool
+): BodyWork {
+    let work = new BodyWork {};
+
+    if !enabled {
+        return work;
+    }
+
+    let pending: int[] = [];
+    let covered = 0;
+    let nodes = 0;
+    for (let i = 0; i < graph.modules.length; i += 1) {
+        const source = &graph.modules[i];
+        const user = applicationModule(graph, i);
+        const visible = open.has(source.path);
+        if visible {
+            covered += 1;
+        }
+
+        const selected = visible || user && (!stage || open.size() == 0);
+        work.focus.push(selected);
+        if !selected && user {
+            nodes += source.syntax.expressions.length + source.syntax.statements.length;
+            pending.push(i);
+        }
+    }
+    // Only a single project baseline is retained. Another open graph
+    // could replace its pending queue, so finish that work synchronously.
+    if nodes < eagerNodes || covered < open.size() {
+        for (let i = 0; i < pending.length; i += 1) {
+            const module = pending[i];
+            work.focus[module] = true;
+        }
+    } else {
+        enqueue(work, graph, pending);
+    }
+
+    return work;
+}
+
+fn enqueue(work: &mut BodyWork, graph: &ModuleGraph, pending: &int[]) {
+    let batch: int[] = [];
+    let nodes = 0;
+    for (let i = 0; i < pending.length; i += 1) {
+        const id = pending[i];
+        const syntax = &graph.modules[id].syntax;
+        batch.push(id);
+        nodes += syntax.expressions.length + syntax.statements.length;
+        if nodes >= batchNodes {
+            work.remaining.pushMove(batch);
+            batch = [];
+            nodes = 0;
+        }
+    }
+
+    if batch.length > 0 {
+        work.remaining.pushMove(batch);
+    }
+}
+
+// Include indirect users (and cycles) once. Previously pending dependencies
+// must still be checked even if this declaration edit does not touch them.
+export fn affectedWork(
+    graph: &ModuleGraph, focus: &bool[], pending: &int[][], affected: &mut Map<int, bool>,
+    resolution: &Resolution, impact: &DeclarationImpact
+): BodyWork {
+    let consumers: int[][] = [];
+    for (let i = 0; i < graph.modules.length; i += 1) { consumers.push([]); }
+    // A named re-export does not connect every user of a barrel to every
+    // module it exposes. Resolution already points through aliases to the
+    // actual owner. Namespace consumers also depend on the barrel itself.
+    let namespace = Map<int, bool>.make();
+    const bindings = &resolution.bindings;
+    for (let i = 0; i < bindings.length; i += 1) {
+        if bindings[i].namespace { namespace.set(bindings[i].sourceModule, true); }
+    }
+    for (let i = 0; i < bindings.length; i += 1) {
+        const binding = &bindings[i];
+        if binding.sourceModule < 0 || binding.sourceModule == binding.module { continue; }
+        if binding.sourceModule == impact.module && !binding.namespace
+            && !impact.names.has(binding.sourceName) { continue; }
+        if !binding.exported || namespace.has(binding.module) {
+            consumers[binding.sourceModule].push(binding.module);
+        }
+    }
+    // Keep side-effect imports and implicit method/operator edges even
+    // when there is no lexical binding for the imported declaration.
+    // The previous graph has already checked every SDK ABI declaration.
+    // Reuse that result only if there is no application-defined boundary
+    // or reverse dependency. Called imports are always materialized again.
+    let isolatedSdk = true;
+    let implicit = Map<int, bool>.make();
+    let unbound: Map<int, bool>[] = [];
+    for (let m = 0; m < graph.modules.length; m += 1) {
+        unbound.pushMove(Map<int, bool>.make());
+        if !applicationModule(graph, m) { continue; }
+        if impact.implicitEdit { affected.set(m, true); }
+        const source = &graph.modules[m];
+        if source.developerOverlay { isolatedSdk = false; }
+        if m != impact.module && hasImplicitMembers(source) { implicit.set(m, true); }
+        const items = &source.syntax.items;
+        for (let j = 0; j < items.length; j += 1) {
+            match &items[j].kind {
+                ModuleItemKind.Function(value) => {
+                    if value.foreign != null || value.nativeExport { isolatedSdk = false; }
+                },
+                ModuleItemKind.Import(value) => {
+                    if value.names.length == 0 && value.namespace == null && value.defaultName == null {
+                        unbound[m].set(items[j].span.start, true);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const edge = &graph.edges[i];
+        match edge.target {
+            id: int => {
+                if isolatedSdk && !applicationModule(graph, edge.from) && applicationModule(graph, id) {
+                    isolatedSdk = false;
+                }
+                if impact.members || implicit.has(id) || unbound[edge.from].has(edge.span.start) {
+                    consumers[id].push(edge.from);
+                }
+            },
+            null => {},
+        }
+    }
+    let queue = affected.keys();
+    for (let i = 0; !impact.additive && i < queue.length; i += 1) {
+        const uses = &consumers[queue[i]];
+        for (let j = 0; j < uses.length; j += 1) {
+            // A cycle can feed the change back into a second, previously
+            // unrelated declaration in the edited module.
+            if uses[j] == impact.module {
+                return affectedWork(graph, focus, pending, affected, resolution,
+                    new DeclarationImpact { implicitEdit: hasImplicitMembers(graph.modules[uses[j]]) });
+            }
+            if affected.insert(uses[j], true) { queue.push(uses[j]); }
+        }
+    }
+
+    let work = new BodyWork { isolatedSdk: isolatedSdk };
+    let waiting = Map<int, bool>.make();
+    for (let i = 0; i < pending.length; i += 1) {
+        for (let j = 0; j < pending[i].length; j += 1) { waiting.set(pending[i][j], true); }
+    }
+    let deferred: int[] = [];
+    for (let i = 0; i < graph.modules.length; i += 1) {
+        const selected = affected.has(i) && focus[i];
+        work.focus.push(selected);
+        if !selected && (waiting.has(i) || affected.has(i) && applicationModule(graph, i)) {
+            deferred.push(i);
+        }
+    }
+    enqueue(work, graph, deferred);
+    return work;
+}
+
+export fn validateBodies<Hook: LexExtension>(
+    graph: &ModuleGraph,
+    store: &mut TypeStore,
+    checker: &mut ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>,
+    world: &mut SemanticWorld<NominalFrontend<CheckedSignatures>>,
+    dynamic: &NativeDynamicPlan,
+    proofs: &ReferenceExecution,
+    contracts: &mut DevNode[]
+): Result<ReferenceProjectResult, string> {
+    world.beginReferenceScanMemo(store);
+    const prepared = checker.deferred(store, world);
+    world.endReferenceScanMemo();
+    const leaves = prepared?;
+    let imports: int[] = [];
+    for (let i = 0; i < leaves.length; i += 1) {
+        const leaf = &leaves[i];
+        let effects = clone(leaf.effects);
+        if leaf.carriers.length > 0 {
+            let escapes: ReferenceOrigin[] = [];
+            for (let c = 0; c < leaf.carriers.length; c += 1) {
+                escapes.push(
+                    new ReferenceOrigin {
+                        root: ReferenceRoot.Reachable(leaf.carriers[c]),
+                        path: [],
+                        mutable: false,
+                        chain: []
+                    }
+                );
+            }
+
+            effects = new DevEffects {
+                returns: [],
+                writes: [],
+                escapes: escapes
+            };
+        }
+
+        contracts.push(
+            new DevNode {
+                effects: effects,
+                module: leaf.module,
+                item: leaf.item,
+                name: leaf.name,
+                declaration: leaf.declaration,
+                signature: leaf.signature,
+                logical: leaf.logical
+            }
+        );
+        imports.push(i);
+    }
+
+    const functions = checker.checkedView();
+    const lambdas = checker.checkedLambdasView();
+    const defaults = checker.checkedDefaultsView();
+    if contracts.length > 0 {
+        return prepareReferenceRevision(
+            store,
+            world,
+            graph,
+            functions,
+            lambdas,
+            defaults,
+            dynamic,
+            contracts,
+            imports,
+            proofs
+        );
+    }
+
+    return prepareReferenceProject(
+        store,
+        world,
+        graph,
+        functions,
+        lambdas,
+        defaults,
+        dynamic,
+        new BuildProgress {},
+        proofs
+    );
+}

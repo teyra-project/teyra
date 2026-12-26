@@ -105,9 +105,7 @@ if [ "$force" -eq 0 ] && [ -x "$out" ] && [ -f "$receipt" ] && [ "$(cat "$receip
     exit 0
 fi
 
-# Serialize heavyweight compiler builds across parallel agents and worktrees:
-# at most three clang/LLVM images at a time. Coding and tests still run
-# concurrently.
+# Limit concurrent compiler builds to three clang/LLVM processes by default.
 slots="${TEYRA_COMPILER_BUILD_SLOTS:-$HOME/.cache/teyra/compiler-dev-slots}"
 mkdir -p "$slots"
 slot=""

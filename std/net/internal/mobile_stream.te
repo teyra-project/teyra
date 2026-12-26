@@ -1,0 +1,736 @@
+// The SDK host is a byte transport. Teyra owns the HTTP upgrade, frame
+// boundaries, flow control and tasks. One read and one write may overlap.
+// Every native step either copies a bounded chunk before returning, or reports
+// pending. Foreign completions never retain a Teyra pointer or invoke a task.
+@cfg((os == "ios" || os == "android") && (arch == "aarch64" || arch == "x86_64")) {
+    import {
+        Pointer,
+        fromAddress,
+        nullPointer,
+        readBytes
+    } from "std/ffi";
+    import { allocate, release } from "std/raw";
+    import { ownNativeResource } from "std/ffi/resource";
+    import {
+        clone,
+        share,
+        read,
+        write
+    } from "std/memory";
+    import { codeUnitAt, fromUtf8 } from "std/text";
+    import { Future, ownFuture, sleep } from "std/tasks";
+    import { monotonicNanos } from "std/time";
+    import {
+        ByteStreamInfo,
+        ByteStreamTlsInfo,
+        NativeByteOperations,
+        NativeIoStep,
+        OwnedByteStream,
+        StreamRole,
+        ownNativeByteStream
+    } from "std/net/stream";
+
+    const statusOp = 0;
+    const readOp = 1;
+    const writeOp = 2;
+    const metadataOp = 3;
+    const closeOp = 4;
+    const chunkSize = 65536;
+    const maxMetadata = 287;
+
+    struct Endpoint {
+        object: u64;
+        method: u64;
+        vm: u64 = 0;
+    }
+
+    struct Settings {
+        host: string;
+        port: int;
+        secure: bool;
+        protocols: string;
+        authority: string;
+        certificate: string;
+        key: string;
+        timeout: int;
+    }
+
+    fn failure(code: int): string => match code {
+        -3 => "mobile TLS handshake or certificate verification failed",
+        -4 => "mobile stream is closed",
+        -5 => "mobile stream connection timed out",
+        -6 => "cleartext traffic is not allowed for this host on Android",
+        -7 => "mobile stream capacity exhausted",
+        _ => "mobile stream I/O failed"
+    };
+
+    fn protocolList(protocols: &string[]): Result<string, string> {
+        let result = "";
+        for (let i = 0; i < protocols.length; i += 1) {
+            const name = &protocols[i];
+            if name.length == 0 || name.length > 255 || result.length + name.length + 1 > 65535 {
+                return Err("invalid TLS protocol list");
+            }
+
+            for (let j = 0; j < name.length; j += 1) {
+                const unit = codeUnitAt(name, j)?;
+                if unit < 33 || unit > 126 {
+                    return Err("invalid TLS protocol name");
+                }
+            }
+
+            if i != 0 {
+                result += "\n";
+            }
+
+            result += name;
+        }
+
+        return Ok(result);
+    }
+
+    fn peerInfo(
+        endpoint: &Endpoint,
+        host: &string,
+        protocols: &string[]
+    ): Result<ByteStreamTlsInfo, string> {
+        // SHA-256 of the actual verified peer leaf followed by its selected ALPN.
+        const buffer = unsafe allocate(u64(maxMetadata));
+        if buffer.isNull() {
+            return Err("cannot allocate TLS metadata");
+        }
+
+        const address = buffer.address();
+        defer {
+            unsafe release(unsafe fromAddress(address));
+        }
+
+        const count = step(endpoint, metadataOp, &buffer, maxMetadata)?;
+        if count < 32 || count > maxMetadata {
+            return Err("mobile TLS peer certificate is missing");
+        }
+
+        const data = unsafe readBytes(&buffer, count)?;
+        const selected = fromUtf8(data.slice(32, count))?;
+        let offered = selected == "";
+        for (let i = 0; i < protocols.length; i += 1) {
+            if protocols[i] == selected {
+                offered = true;
+            }
+        }
+
+        if !offered {
+            return Err("mobile TLS negotiated an unoffered protocol");
+        }
+
+        return Ok(new ByteStreamTlsInfo {
+            negotiatedAlpn: selected,
+            verifiedServer: true,
+            verifiedClient: false,
+            clientCertificateRequired: false,
+            peerCertificateSha256: data.slice(0, 32),
+            serverIdentity: host
+        });
+    }
+
+    struct Flow {
+        idle: int = 1;
+        writing: bool = false;
+    }
+
+    fn transfer(
+        endpoint: &Endpoint,
+        flow: &Shared<Flow>,
+        buffer: &Pointer,
+        size: int,
+        writing: bool
+    ): Result<NativeIoStep, string> {
+        const capacity = size < chunkSize ? size : chunkSize;
+        // A write retry observes the original completion. It must never queue
+        // the same bytes twice. Avoid a temporary JNI buffer on idle reads.
+        let count = 0;
+        if writing {
+            if read(flow, state => state.writing) {
+                count = step(endpoint, writeOp, nullPointer(), 0)?;
+            } else {
+                count = step(endpoint, writeOp, buffer, capacity)?;
+            }
+
+            write(flow, state => {
+                state.writing = count == 0;
+            });
+        } else {
+            count = step(endpoint, readOp, nullPointer(), 0)?;
+            if count > 0 {
+                count = step(endpoint, readOp, buffer, capacity)?;
+            }
+
+            write(flow, state => {
+                if count != 0 {
+                    state.idle = 1;
+                }
+            });
+        }
+
+        if count == 0 {
+            return Ok(NativeIoStep.Wait(writing));
+        }
+
+        if !writing && count == -1 {
+            return Ok(NativeIoStep.Eof);
+        }
+
+        if count < 0 || count > capacity {
+            return Err(failure(count));
+        }
+
+        return Ok(NativeIoStep.Progress(count));
+    }
+
+    async fn waitForIO(flow: Shared<Flow>, writing: bool): Result<null, string> {
+        let delay = 1;
+        if !writing {
+            delay = write(
+                flow,
+                state => {
+                    const current = state.idle;
+                    if current < 32 {
+                        state.idle *= 2;
+                    }
+
+                    return current;
+                }
+            );
+        }
+
+        await ownFuture(sleep(delay));
+        return Ok(null);
+    }
+
+    fn fileName(value: &(string | null)): Result<string, string> {
+        const name = value ?? "";
+        if value != null && (name.length == 0 || name.length > 4096 || name.indexOf("\0") >= 0) {
+            return Err("invalid TLS file path");
+        }
+
+        return Ok(name);
+    }
+
+    export async fn connectMobileStream(
+        host: string,
+        port: int,
+        secure: bool,
+        protocols: string[],
+        caFile: string | null,
+        certificateFile: string | null,
+        privateKeyFile: string | null,
+        deadline: u64
+    ): Result<OwnedByteStream, string> {
+        const now = monotonicNanos();
+        if deadline <= now || deadline - now > u64(86400000000000) {
+            return Err("invalid mobile connection deadline");
+        }
+
+        if host.length == 0 || host.length > 253 || host.indexOf("\0") >= 0 || port < 1
+            || port > 65535 {
+            return Err("invalid mobile connection endpoint");
+        }
+
+        if (certificateFile == null) != (privateKeyFile == null) {
+            return Err("TLS client certificate and key must be supplied together");
+        }
+
+        if !secure && (caFile != null || certificateFile != null || protocols.length > 0) {
+            return Err("TLS options require a secure stream");
+        }
+
+        const settings = new Settings {
+            host: host,
+            port: port,
+            secure: secure,
+            protocols: protocolList(protocols)?,
+            authority: fileName(caFile)?,
+            certificate: fileName(certificateFile)?,
+            key: fileName(privateKeyFile)?,
+            timeout: int((deadline - now + 999999) / 1000000)
+        };
+
+        const endpoint = openEndpoint(settings)?;
+        const backend = unsafe ownNativeResource(
+            unsafe fromAddress(endpoint.object),
+            _ => disposeEndpoint(endpoint)
+        )?;
+        const transferred = share(false);
+        defer {
+            if !read(transferred, value => value) {
+                backend.close();
+            }
+        }
+
+        let delay = 1;
+        while true {
+            const current = monotonicNanos();
+            if current >= deadline {
+                return Err("mobile connection deadline exceeded");
+            }
+
+            const state = step(endpoint, statusOp, nullPointer(), 0)?;
+            if state == 1 {
+                break;
+            }
+
+            if state != 0 {
+                return Err(failure(state));
+            }
+
+            const remaining = int((deadline - current + 999999) / 1000000);
+            await ownFuture(sleep(delay < remaining ? delay : remaining));
+            if delay < 8 {
+                delay *= 2;
+            }
+        }
+
+        let info = new ByteStreamInfo {
+            role: StreamRole.Client,
+            tls: null
+        };
+
+        if secure {
+            info.tls = peerInfo(endpoint, host, protocols)?;
+        }
+
+        if monotonicNanos() >= deadline {
+            return Err("mobile connection deadline exceeded");
+        }
+
+        const flow = share(new Flow {});
+        const ops = new NativeByteOperations {
+            read: (buffer, size) => transfer(endpoint, flow, buffer, size, false),
+            write: (buffer, size) => transfer(endpoint, flow, buffer, size, true),
+            wait: writing => waitForIO(clone(flow), writing),
+            stop: () => {}
+        };
+
+        const owner = unsafe ownNativeByteStream(info, backend, ops)?;
+        write(transferred, value => {
+            value = true;
+        });
+        return Ok(owner);
+    }
+
+    @cfg(os == "ios") {
+        import { utf8, free } from "std/ffi";
+        import {
+            classFor,
+            drain,
+            operation,
+            pool
+        } from "native/apple/ObjC";
+
+        const foundation = "/System/Library/Frameworks/Foundation.framework/Foundation";
+
+        // lint-ignore-next-line max-line-length -- Objective-C ABI declaration
+        import native fn makeText(cls: Pointer, op: Pointer, value: Pointer): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+
+        import native fn start(
+            receiver: Pointer,
+            op: Pointer,
+            host: Pointer,
+            port: i32,
+            secure: i32,
+            protocols: Pointer,
+            authority: Pointer,
+            certificate: Pointer,
+            key: Pointer,
+            timeout: i32
+        ): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+
+        import native fn invoke(
+            receiver: Pointer,
+            op: Pointer,
+            code: i32,
+            buffer: Pointer,
+            length: i32
+        ): i32 from "/usr/lib/libobjc.A.dylib" as "objc_msgSend";
+
+        // lint-ignore-next-line max-line-length -- Objective-C ABI declaration
+        import native fn retainObject(value: Pointer): Pointer from "/usr/lib/libobjc.A.dylib" as "objc_retain";
+
+        // lint-ignore-next-line max-line-length -- Objective-C ABI declaration
+        import native fn releaseObject(value: Pointer): void from "/usr/lib/libobjc.A.dylib" as "objc_release";
+
+        unsafe fn nsText(value: &string): Result<Pointer, string> {
+            const storage = utf8(value)?;
+            const address = storage.address();
+            defer {
+                free(fromAddress(address));
+            }
+
+            const cls = classFor(foundation, "NSString")?;
+            const op = operation(cls, "stringWithUTF8String:")?;
+            const text = makeText(cls, op, fromAddress(address));
+            if text.isNull() {
+                return Err("invalid mobile stream string");
+            }
+
+            return Ok(text);
+        }
+
+        fn openEndpoint(settings: &Settings): Result<Endpoint, string> {
+            const scope = unsafe pool();
+            defer {
+                unsafe drain(scope);
+            }
+
+            const driver = classFor(foundation, "TeyraMobileStream")?;
+            const op = unsafe operation(
+                driver,
+                "openHost:port:secure:protocols:authority:certificate:key:timeout:"
+            )?;
+            const host = unsafe nsText(settings.host)?;
+            const protocols = unsafe nsText(settings.protocols)?;
+            const authority = unsafe nsText(settings.authority)?;
+            const certificate = unsafe nsText(settings.certificate)?;
+            const key = unsafe nsText(settings.key)?;
+            const instance = unsafe start(
+                driver,
+                op,
+                host,
+                i32(settings.port),
+                settings.secure ? i32(1) : i32(0),
+                protocols,
+                authority,
+                certificate,
+                key,
+                i32(settings.timeout)
+            );
+            if instance.isNull() {
+                return Err("cannot start iOS stream");
+            }
+
+            const method = unsafe operation(instance, "step:buffer:length:")?;
+            const active = unsafe retainObject(instance);
+            return Ok(new Endpoint {
+                object: active.address(),
+                method: method.address()
+            });
+        }
+
+        fn step(endpoint: &Endpoint, code: int, data: &Pointer, length: int): Result<int, string> {
+            const result = unsafe invoke(
+                unsafe fromAddress(endpoint.object),
+                unsafe fromAddress(endpoint.method),
+                i32(code),
+                unsafe fromAddress(data.address()),
+                i32(length)
+            );
+            return Ok(int(result));
+        }
+
+        fn disposeEndpoint(endpoint: &Endpoint) {
+            const ignored = step(endpoint, closeOp, nullPointer(), 0);
+            unsafe releaseObject(unsafe fromAddress(endpoint.object));
+        }
+    }
+
+    @cfg(os == "android") {
+        import { loadU64, offset, storeU64 } from "std/raw";
+        import { withAndroidPermissionActivity } from "std/mobile_android_permissions";
+        import {
+            JNIHost,
+            withJNIHost,
+            withEnvironment,
+            withJNIEnvironmentAddress,
+            jniSlot,
+            jniCurrentContext,
+            jniChecked,
+            jniMember,
+            jniString,
+            jniDeleteLocal
+        } from "native/android/JNI";
+        import {
+            JValue,
+            javaApplicationClass,
+            javaGlobal,
+            javaDeleteGlobal,
+            newJavaObjectOfClass,
+            jniArguments
+        } from "native/android/jni_calls";
+
+        import native fn getVM(target: Pointer, env: Pointer, out: Pointer): int from "pointer";
+
+        // lint-ignore-next-line max-line-length -- JNI invocation ABI declaration
+        import native fn getEnv(target: Pointer, vm: Pointer, out: Pointer, version: int): int from "pointer";
+
+        // lint-ignore-next-line max-line-length -- JNI invocation ABI declaration
+        import native fn attach(target: Pointer, vm: Pointer, out: Pointer, options: Pointer): int from "pointer";
+
+        import native fn detach(target: Pointer, vm: Pointer): int from "pointer";
+
+        import native fn directBuffer(
+            target: Pointer,
+            env: Pointer,
+            data: Pointer,
+            length: i64
+        ): Pointer from "pointer";
+
+        import native fn callInt(
+            target: Pointer,
+            env: Pointer,
+            object: Pointer,
+            method: Pointer,
+            args: Pointer
+        ): int from "pointer";
+
+        unsafe fn javaVM(host: &JNIHost): Result<u64, string> {
+            const target = jniSlot(host, 219)?;
+            const cell = allocate(8);
+            if cell.isNull() {
+                return Err("cannot allocate JavaVM slot");
+            }
+
+            const address = cell.address();
+            defer {
+                release(fromAddress(address));
+            }
+
+            storeU64(cell, 0);
+            const result = withJNIEnvironmentAddress(
+                host,
+                env => getVM(
+                    fromAddress(target.address()),
+                    fromAddress(env.address()),
+                    fromAddress(address)
+                )
+            )?;
+            jniChecked(host, "GetJavaVM")?;
+            const vm = loadU64(cell);
+            if result != 0 || vm == 0 {
+                return Err("Android JavaVM is unavailable");
+            }
+
+            return Ok(vm);
+        }
+
+        unsafe fn callStep(
+            host: &JNIHost,
+            endpoint: &Endpoint,
+            code: int,
+            data: &Pointer,
+            length: int
+        ): Result<int, string> {
+            let buffer = u64(0);
+            if length > 0 {
+                const wrap = jniSlot(host, 229)?;
+                const local = withJNIEnvironmentAddress(
+                    host,
+                    env => directBuffer(
+                        fromAddress(wrap.address()),
+                        fromAddress(env.address()),
+                        fromAddress(data.address()),
+                        i64(length)
+                    )
+                )?;
+                jniChecked(host, "NewDirectByteBuffer")?;
+                if local.isNull() {
+                    return Err("cannot borrow a mobile stream buffer");
+                }
+
+                buffer = local.address();
+            }
+
+            const localBuffer = buffer;
+            defer {
+                if localBuffer != 0 {
+                    jniDeleteLocal(host, fromAddress(localBuffer));
+                }
+            }
+
+            const args = jniArguments(
+                [JValue.Int(code), JValue.Object(buffer), JValue.Int(length)]
+            )?;
+            const address = args.address();
+            defer {
+                release(fromAddress(address));
+            }
+
+            const invoke = jniSlot(host, 51)?;
+            const result = withJNIEnvironmentAddress(
+                host,
+                env => callInt(
+                    fromAddress(invoke.address()),
+                    fromAddress(env.address()),
+                    fromAddress(endpoint.object),
+                    fromAddress(endpoint.method),
+                    fromAddress(address)
+                )
+            )?;
+            jniChecked(host, "TeyraMobileStream.step")?;
+            return Ok(result);
+        }
+
+        // Resolve the class with the application's ClassLoader once. Only the
+        // JavaVM, a global socket reference and its method ID survive this scope.
+        unsafe fn createAndroid(host: &JNIHost, settings: &Settings): Result<Endpoint, string> {
+            const vm = javaVM(host)?;
+            const context = jniCurrentContext(host)?;
+            const driver = javaApplicationClass(
+                host,
+                context,
+                "dev.teyra.runtime.TeyraMobileStream"
+            )?;
+            defer {
+                jniDeleteLocal(host, driver);
+            }
+
+            const method = jniMember(host, driver, "step", "(ILjava/nio/ByteBuffer;I)I", 33)?;
+            const name = jniString(host, settings.host)?;
+            defer {
+                jniDeleteLocal(host, name);
+            }
+
+            const protocols = jniString(host, settings.protocols)?;
+            defer {
+                jniDeleteLocal(host, protocols);
+            }
+
+            const authority = jniString(host, settings.authority)?;
+            defer {
+                jniDeleteLocal(host, authority);
+            }
+
+            const certificate = jniString(host, settings.certificate)?;
+            defer {
+                jniDeleteLocal(host, certificate);
+            }
+
+            const key = jniString(host, settings.key)?;
+            defer {
+                jniDeleteLocal(host, key);
+            }
+
+            const signature = "(Ljava/lang/String;IZLjava/lang/String;Ljava/lang/String;"
+                + "Ljava/lang/String;Ljava/lang/String;I)V";
+            const instance = newJavaObjectOfClass(
+                host,
+                driver,
+                signature,
+                [
+                    JValue.Object(name.address()),
+                    JValue.Int(settings.port),
+                    JValue.Boolean(settings.secure),
+                    JValue.Object(protocols.address()),
+                    JValue.Object(authority.address()),
+                    JValue.Object(certificate.address()),
+                    JValue.Object(key.address()),
+                    JValue.Int(settings.timeout)
+                ]
+            )?;
+            defer {
+                jniDeleteLocal(host, instance);
+            }
+
+            let endpoint = new Endpoint {
+                object: instance.address(),
+                method: method.address(),
+                vm: vm
+            };
+
+            match javaGlobal(host, instance) {
+                Ok(reference) => {
+                    endpoint.object = reference.address();
+                },
+                Err(reason) => {
+                    const stopped = callStep(host, endpoint, closeOp, nullPointer(), 0);
+                    return Err(reason);
+                }
+            }
+
+            return Ok(endpoint);
+        }
+
+        fn openEndpoint(settings: &Settings): Result<Endpoint, string> {
+            return withAndroidPermissionActivity(
+                () => unsafe withJNIHost(host => unsafe createAndroid(host, settings))?
+            );
+        }
+
+        // A task may resume after the Activity callback returned. Never reuse
+        // its JNIEnv or retain the Activity. Close can also run during teardown.
+        unsafe fn androidStep(
+            endpoint: &Endpoint,
+            code: int,
+            data: &Pointer,
+            length: int
+        ): Result<int, string> {
+            const vm = endpoint.vm;
+            const table = loadU64(fromAddress(vm));
+            if table == 0 {
+                return Err("invalid JavaVM invocation table");
+            }
+
+            const lookup = loadU64(offset(fromAddress(table), 48));
+            const enter = loadU64(offset(fromAddress(table), 32));
+            const leave = loadU64(offset(fromAddress(table), 40));
+            if lookup == 0 || enter == 0 || leave == 0 {
+                return Err("missing Android thread operations");
+            }
+
+            const cell = allocate(8);
+            if cell.isNull() {
+                return Err("cannot allocate Android stream environment");
+            }
+
+            const address = cell.address();
+            defer {
+                release(fromAddress(address));
+            }
+
+            storeU64(cell, 0);
+            const status = getEnv(
+                fromAddress(lookup),
+                fromAddress(vm),
+                fromAddress(address),
+                65542
+            );
+            const attached = status == -2;
+            if attached {
+                if attach(fromAddress(enter), fromAddress(vm), fromAddress(address), nullPointer())
+                    != 0 {
+                    return Err("cannot attach Android stream thread");
+                }
+            } else if status != 0 {
+                return Err("cannot obtain Android stream environment");
+            }
+
+            defer {
+                if attached {
+                    const ignored = detach(fromAddress(leave), fromAddress(vm));
+                }
+            }
+
+            const env = fromAddress(loadU64(cell));
+            return withEnvironment(
+                env,
+                () => unsafe withJNIHost(
+                    host => {
+                        const result = unsafe callStep(host, endpoint, code, data, length);
+                        if code == closeOp {
+                            unsafe javaDeleteGlobal(host, unsafe fromAddress(endpoint.object))?;
+                        }
+
+                        return result;
+                    }
+                )?
+            )?;
+        }
+
+        fn step(endpoint: &Endpoint, code: int, data: &Pointer, length: int): Result<int, string> {
+            return unsafe androidStep(endpoint, code, data, length);
+        }
+
+        fn disposeEndpoint(endpoint: &Endpoint) {
+            const closed = step(endpoint, closeOp, nullPointer(), 0);
+        }
+    }
+}

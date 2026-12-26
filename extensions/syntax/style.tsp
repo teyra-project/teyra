@@ -9,28 +9,34 @@ float scale rotation translateX translateY
 target Button
 size radius padding width height size focusWidth flex
 color background color focusColor
+size fontWeight lineHeight
+float letterSpacing
 bool bold italic
 opacity opacity
 float x y
 size scale
 states hover focused focusVisible pressed loading disabled
 animate background color focusColor focusWidth radius scale opacity x y
-part label color color size size bold bold italic italic
+part label color color size size bold bold italic italic fontWeight fontWeight letterSpacing letterSpacing lineHeight lineHeight
 part focus color focusColor width focusWidth
 part surface background background radius radius padding padding
 target Text
 size size width flex
 color color
+size fontWeight lineHeight
+float letterSpacing
 bool bold italic
 opacity opacity
 animate color opacity
 target Checkbox
 size radius size width flex focusWidth
 color color accent boxColor focusColor markColor disabledColor
+size fontWeight lineHeight
+float letterSpacing
 bool bold italic
 states hover focused focusVisible checked pressed readOnly disabled
 animate color accent boxColor focusColor markColor focusWidth radius
-part label color color size size bold bold italic italic
+part label color color size size bold bold italic italic fontWeight fontWeight letterSpacing letterSpacing lineHeight lineHeight
 part indicator background boxColor accent accent radius radius
 part mark color markColor
 part focus color focusColor width focusWidth

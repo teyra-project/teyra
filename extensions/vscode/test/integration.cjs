@@ -203,6 +203,8 @@ exports.run = async function () {
   const standard = await until(async () => {
     const active = vscode.window.activeTextEditor?.document;
     if (active?.uri.toString() === stdPath.toString()) return active;
+    // Open Link acts on the focused editor, which can differ from activeTextEditor in a test host.
+    await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
     await vscode.commands.executeCommand('editor.action.openLink');
     return vscode.window.activeTextEditor?.document;
   }, active => active?.uri.toString() === stdPath.toString(), 'Open Link on the standard library import', 10000);

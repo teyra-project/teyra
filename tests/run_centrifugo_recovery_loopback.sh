@@ -2,7 +2,10 @@
 set -euo pipefail
 
 task_dir="$(cd "$(dirname "$0")/.." && pwd)"
-work_root="$(cd "$task_dir/../.." && pwd)"
+compiler="$(command -v "${TEYRA:-teyra}")" || { echo "Set TEYRA to a compiler executable" >&2; exit 2; }
+centrifugo="$(command -v "${CENTRIFUGO_BIN:-centrifugo}")" || { echo "Set CENTRIFUGO_BIN to a server executable" >&2; exit 2; }
+work_root="$task_dir/.build/test-locks"
+mkdir -p "$work_root"
 slot="$work_root/native-slot-E.lock"
 if ! mkdir "$slot" 2>/dev/null; then
     echo "native slot E is busy" >&2
@@ -13,9 +16,7 @@ printf 'task=DB-08-RECOVERY-POSITION pid=%s\n' "$$" > "$slot/owner"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-recovery.XXXXXX")"
 server_pid=""
 port=27882
-compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
-client="$task_dir/.recover-probe/out/recovery-client"
+client="$tmp/recovery-client"
 logs="$task_dir/logs"
 
 cleanup() {
@@ -39,11 +40,11 @@ shasum -a 256 "$centrifugo" > "$logs/db-08-recovery-server.sha256"
 "$compiler" --version > "$logs/db-08-recovery-compiler.txt" 2>&1
 
 set +e
-"$compiler" check .recover-probe/tests/recovery.te > "$logs/db-08-recovery-source-check.log" 2>&1
+"$compiler" check "$task_dir/tests/fixtures/centrifugo_recovery_position.te" > "$logs/db-08-recovery-source-check.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-recovery-source-check.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi
-"$compiler" build .recover-probe/tests/recovery.te -o "$client" > "$logs/db-08-recovery-build.log" 2>&1
+"$compiler" build "$task_dir/tests/fixtures/centrifugo_recovery_position.te" -o "$client" > "$logs/db-08-recovery-build.log" 2>&1
 status=$?
 printf '%s\n' "$status" > "$logs/db-08-recovery-build.exit"
 if [[ $status -ne 0 ]]; then exit "$status"; fi

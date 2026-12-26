@@ -49,7 +49,7 @@ function buildCompanions(compiler, bin, platform, targetArgs) {
   const windows = platform.startsWith('windows-');
   const apple = platform.startsWith('macos-');
   const lsp = path.join(bin, windows ? 'teyra-lsp.exe' : 'teyra-lsp');
-  run(compiler, ['build', 'extensions/jsx/lsp.te', '--dev', '-o', lsp, ...targetArgs], root);
+  run(compiler, ['build', 'extensions/jsx/lsp.te', '--prod', '-o', lsp, ...targetArgs], root);
 
   const serviceName = apple ? 'libteyra_ui_native.dylib' : windows ? 'teyra_ui_native.dll' : 'libteyra_ui_native.so';
   const service = path.join(bin, serviceName);

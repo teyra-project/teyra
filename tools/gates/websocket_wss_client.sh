@@ -1,5 +1,5 @@
 #!/bin/sh
-# Local synchronous WebSocket client gate.
+# Local WebSocket clients and portable async API gate.
 # Usage: tools/gates/websocket_wss_client.sh <compiler> <output-directory>
 set -eu
 
@@ -67,9 +67,11 @@ cat "$OUT/wss-peer.log"
 
 echo "== WSS cross-target source checks"
 for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc \
-    aarch64-apple-ios15.0-simulator aarch64-linux-android33; do
+    aarch64-apple-ios15.0 aarch64-apple-ios15.0-simulator x86_64-apple-ios15.0-simulator \
+    aarch64-linux-android33 x86_64-linux-android33; do
     echo "   $target"
     "$COMPILER" check tests/fixtures/websocket_wss_cross_target_check.te --target "$target"
+    "$COMPILER" check tests/fixtures/websocket_async_portable.te --target "$target"
 done
 for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
     echo "   $target connectWebSocketTls"

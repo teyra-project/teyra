@@ -1,0 +1,346 @@
+// One set of rules for WebSocket and Server-Sent Events. The caller owns the
+// connection and can reattach the same pool when the transport reconnects.
+import { clone, replace } from "std/memory";
+import { Json, parse } from "std/json";
+import { fromJson } from "std/schema";
+import { fromUtf8 } from "std/text";
+import { Event, EventView, event } from "std/reactivity";
+import { ServerEvent } from "std/net";
+import { Message, Opcode } from "std/net/websocket/frame";
+
+export enum MessageFormat {
+    Json,
+    Text
+}
+
+/// WebSocket JSON defaults to {"type":"name","data":...}. Set eventKey
+/// to "" for unwrapped documents, or dataKey to "" to keep a named document
+/// whole. Raw binary frames go to binary unless binaryAsText is enabled.
+export struct MessageOptions {
+    format: MessageFormat = MessageFormat.Json;
+    eventKey: string = "type";
+    dataKey: string = "data";
+    binaryAsText: bool = false;
+    firstMatch: bool = false;
+}
+
+/// SSE supplies event and id separately. WebSocket reads them from a JSON
+/// envelope. Unwrapped messages have an empty event name.
+export struct IncomingMessage {
+    event: string = "";
+    id: string = "";
+    data: Json;
+}
+
+export enum MessageErrorKind {
+    Encoding,
+    Syntax,
+    Envelope,
+    Schema,
+    Delivery
+}
+
+export struct MessageError {
+    kind: MessageErrorKind;
+    event: string = "";
+    id: string = "";
+    path: string = "";
+    message: string;
+}
+
+export struct MessageRule {
+    private accepts: fn(&IncomingMessage): bool;
+    private deliver: fn(&IncomingMessage): Result<null, MessageError>;
+}
+
+fn send<T>(
+    target: &Event<T>,
+    packet: &IncomingMessage,
+    value: &move T
+): Result<null, MessageError> {
+    return match target.emitMoveResult(value) {
+        Ok(_) => Ok(null),
+        Err(reason) => Err(new MessageError {
+            kind: .Delivery,
+            event: packet.event,
+            id: packet.id,
+            message: reason
+        })
+    };
+}
+
+/// Notification-only targets ignore the payload. Dynamic targets retain the
+/// JSON subtree or the full incoming message, including transport metadata.
+export fn when(accepts: fn(&IncomingMessage): bool, target: &Event<null>): MessageRule => when(
+    accepts,
+    target,
+    _ => null
+);
+
+export fn when(accepts: fn(&IncomingMessage): bool, target: &Event<Json>): MessageRule => when(
+    accepts,
+    target,
+    packet => clone(packet.data)
+);
+
+export fn when(accepts: fn(&IncomingMessage): bool, target: &Event<IncomingMessage>): MessageRule =>
+    when(accepts, target, packet => clone(packet));
+
+/// Check the predicate first. Only matched rules decode the payload, using
+/// the target event's T as the schema.
+export fn when<T>(accepts: fn(&IncomingMessage): bool, target: &Event<T>): MessageRule {
+    const output = clone(target);
+    return {
+        accepts: accepts,
+        deliver: (packet: &IncomingMessage): Result<null, MessageError> => {
+            const value = match fromJson<T>(&packet.data) {
+                Ok(item) => item,
+                Err(error) => {
+                    return Err(new MessageError {
+                        kind: .Schema,
+                        event: packet.event,
+                        id: packet.id,
+                        path: error.path,
+                        message: error.message
+                    });
+                }
+            };
+
+            return send(output, packet, value);
+        }
+    };
+}
+
+/// A projection can include envelope metadata or reduce a notification to a signal.
+export fn when<T>(
+    accepts: fn(&IncomingMessage): bool,
+    target: &Event<T>,
+    select: fn(&IncomingMessage): T
+): MessageRule {
+    const output = clone(target);
+    return {
+        accepts: accepts,
+        deliver: packet => send(output, packet, select(packet))
+    };
+}
+
+/// Match the event name exactly. The target determines the payload type.
+export fn on<T>(name: string, target: &Event<T>): MessageRule => when(
+    packet => packet.event == name,
+    target
+);
+
+export fn on<T>(name: string, target: &Event<T>, select: fn(&IncomingMessage): T): MessageRule =>
+    when(packet => packet.event == name, target, select);
+
+export struct MessagePool {
+    private rules: MessageRule[];
+    private options: MessageOptions;
+    private missed: Event<IncomingMessage>;
+    private errors: Event<MessageError>;
+    private bytes: Event<u8[]>;
+    unmatched: EventView<IncomingMessage>;
+    failed: EventView<MessageError>;
+    binary: EventView<u8[]>;
+}
+
+/// Create a reusable pool of typed destinations. For example,
+/// messagePool([on("post", posts), when(m => m.event == "sync", refresh)]).
+/// Unmatched packets go to unmatched. Bad input and rejected payloads go
+/// to failed and leave the subscription active.
+///
+/// By default every matching rule runs in declaration order. firstMatch
+/// stops at the first accepted rule even if its payload fails validation.
+export fn messagePool(
+    rules: MessageRule[],
+    options: MessageOptions = new MessageOptions {}
+): MessagePool {
+    const missed = event<IncomingMessage>();
+    const errors = event<MessageError>();
+    const bytes = event<u8[]>();
+    return {
+        rules: rules,
+        options: options,
+        unmatched: missed.readonly(),
+        failed: errors.readonly(),
+        binary: bytes.readonly(),
+        missed: missed,
+        errors: errors,
+        bytes: bytes
+    };
+}
+
+fn MessagePool.route(self: &Self, packet: &move IncomingMessage): Result<null, string> {
+    let matched = false;
+    for (let i = 0; i < self.rules.length; i += 1) {
+        const rule = &self.rules[i];
+        if rule.accepts(packet) {
+            matched = true;
+            match rule.deliver(packet) {
+                Ok(_) => {},
+                Err(problem) => {
+                    self.errors.emitMoveResult(problem)?;
+                }
+            }
+
+            if self.options.firstMatch {
+                break;
+            }
+        }
+    }
+
+    if !matched {
+        return self.missed.emitMoveResult(packet);
+    }
+
+    return Ok(null);
+}
+
+fn decode(text: &string, format: MessageFormat): Result<Json, string> {
+    if format == MessageFormat.Text {
+        return Ok(Json.String(text));
+    }
+
+    return parse(text);
+}
+
+fn envelope(value: &move Json, options: &MessageOptions): Result<IncomingMessage, string> {
+    if options.eventKey == "" {
+        return Ok(new IncomingMessage {
+            data: value
+        });
+    }
+
+    if options.eventKey == options.dataKey {
+        return Err("event and data keys must be distinct");
+    }
+
+    let body = value;
+    let name: string | null = null;
+    let id: string | null = null;
+    let index = -1;
+    match &mut body {
+        Json.Object(fields) => {
+            for (let i = 0; i < fields.length; i += 1) {
+                const field = &fields[i];
+                if field.key == options.eventKey {
+                    if name != null {
+                        return Err("duplicate event name");
+                    }
+
+                    name = field.value.asString() else return Err("expected a string event name");
+                } else if options.dataKey != "" && field.key == options.dataKey {
+                    if index >= 0 {
+                        return Err("duplicate event data");
+                    }
+
+                    index = i;
+                } else if field.key == "id" {
+                    if id != null {
+                        return Err("duplicate event id");
+                    }
+
+                    id = field.value.asString() else "";
+                }
+            }
+
+            // Without a discriminator this is an ordinary JSON value, even if
+            // the document has a field named data. Move a nested payload once.
+            if name != null && index >= 0 {
+                const payload = replace(fields[index].value, Json.Null);
+                return Ok(new IncomingMessage {
+                    event: name,
+                    id: id ?? "",
+                    data: payload
+                });
+            }
+        },
+        _ => {}
+    }
+
+    return Ok(new IncomingMessage {
+        event: name ?? "",
+        id: id ?? "",
+        data: body
+    });
+}
+
+/// Dispatch a complete WebSocket message from a pull-based client.
+export fn MessagePool.dispatch(self: &Self, frame: &Message): Result<null, string> {
+    if frame.opcode == Opcode.Binary && !self.options.binaryAsText {
+        return self.bytes.emitResult(clone(frame.payload));
+    }
+
+    if frame.opcode != Opcode.Text && frame.opcode != Opcode.Binary {
+        return Ok(null);
+    }
+
+    const text = match fromUtf8(&frame.payload) {
+        Ok(value) => value,
+        Err(reason) => {
+            return self.errors.emitResult({
+                kind: .Encoding,
+                message: reason
+            });
+        }
+    };
+
+    return self.dispatch(&text);
+}
+
+/// Use the WebSocket envelope rules for an already decoded string.
+export fn MessagePool.dispatch(self: &Self, text: &string): Result<null, string> {
+    const data = match decode(text, self.options.format) {
+        Ok(value) => value,
+        Err(reason) => {
+            return self.errors.emitResult({
+                kind: .Syntax,
+                message: reason
+            });
+        }
+    };
+
+    return match envelope(data, self.options) {
+        Ok(packet) => self.route(packet),
+        Err(reason) => self.errors.emitResult({
+            kind: .Envelope,
+            message: reason
+        })
+    };
+}
+
+/// SSE names and ids are authoritative, including when data is an object.
+export fn MessagePool.dispatch(self: &Self, item: &ServerEvent): Result<null, string> {
+    return match decode(&item.data, self.options.format) {
+        Ok(value) => self.route(
+            new IncomingMessage {
+                event: item.event,
+                id: item.id,
+                data: value
+            }
+        ),
+        Err(reason) => self.errors.emitResult(
+            {
+                kind: .Syntax,
+                event: item.event,
+                id: item.id,
+                message: reason
+            }
+        )
+    };
+}
+
+/// Attach before startReceiving(). Call the returned function to detach
+/// early. The reactive owner also removes this subscription on cleanup.
+export fn MessagePool.listen(self: &Self, source: &EventView<Message>): Result<fn(): void, string> {
+    const pool = clone(self);
+    return source.subscribeResult((frame, scope) => pool.dispatch(frame));
+}
+
+export fn MessagePool.listen(
+    self: &Self,
+    source: &EventView<ServerEvent>
+): Result<fn(): void, string> {
+    const pool = clone(self);
+    return source.subscribeResult((item, scope) => pool.dispatch(item));
+}

@@ -2,7 +2,10 @@
 set -euo pipefail
 
 task_dir="$(cd "$(dirname "$0")/.." && pwd)"
-work_root="$(cd "$task_dir/../.." && pwd)"
+compiler="$(command -v "${TEYRA:-teyra}")" || { echo "Set TEYRA to a compiler executable" >&2; exit 2; }
+centrifugo="$(command -v "${CENTRIFUGO_BIN:-centrifugo}")" || { echo "Set CENTRIFUGO_BIN to a server executable" >&2; exit 2; }
+work_root="$task_dir/.build/test-locks"
+mkdir -p "$work_root"
 slot="$work_root/native-slot-F.lock"
 if ! mkdir "$slot" 2>/dev/null; then echo "native slot F is busy" >&2; exit 90; fi
 printf 'task=DB08-TOKEN-RECOVERY slot=F pid=%s\n' "$$" > "$slot/owner"
@@ -10,9 +13,7 @@ umask 077
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-token-recovery.XXXXXX")"
 server_pid=""
 port=27883
-compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
-probe="$task_dir/.tokenrecover-probe"
+probe="$tmp/probe"
 client="$probe/out/token-recovery"
 logs="$task_dir/logs"
 trace="$logs/db-08-token-recovery-runner-trace.log"

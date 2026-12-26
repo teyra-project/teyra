@@ -1,19 +1,23 @@
 #!/bin/bash
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
-wave=$(cd "$repo/../.." && pwd -P)
+compiler="${TEYRA:-teyra}"
+locks="$repo/.build/test-locks"
+mkdir -p "$locks" "$repo/logs/strong14-data"
 tmp_root=${TMPDIR:-/tmp};tmp_root=${tmp_root%/}
 bundle=$repo/build/strong14-redis-deadline
 mkdir -p "$bundle"
 cp "$repo/tests/fixtures/redis-deadline-manifest.json" "$bundle/manifest.json"
-for source in net_tcp db_redis_client db_redis_pipeline db_redis_streams; do cp "$repo/std/$source.te" "$bundle/$source.te"; done
+for source in net/tcp db/redis/client db/redis/pipeline db/redis/streams; do
+ cp "$repo/std/$source.te" "$bundle/${source//\//_}.te"
+done
 lease=
 for lane in I J C D G H; do
- candidate=$wave/native-slot-$lane.lock
+ candidate=$locks/native-slot-$lane.lock
  if mkdir "$candidate" 2>/dev/null; then lease=$candidate; break; fi
 done
 test -n "$lease" || { echo 'eligible native slots busy'; exit 2; }
-echo "sol14_data Redis deadlines $$" > "$lease/owner"
+echo "Redis deadlines $$" > "$lease/owner"
 pid=
 db=
 cleanup(){
@@ -26,7 +30,7 @@ cleanup(){
  rm -f "$lease/owner";rmdir "$lease";exit "$rc"
 }
 trap cleanup EXIT
-redis=${REDIS_SERVER:-/tmp/resp03-redis-cache/redis-8.10.3/src/redis-server}
+redis=${REDIS_SERVER:-$(command -v redis-server)}
 expected=0ae0fb617e1a2ef0190f88098d55e87b9f847630b6db1e36499c4d6a69c5fe08
 test "$(shasum -a 256 "$redis" | awk '{print $1}')" = "$expected"
 if /usr/bin/nc -z -w1 127.0.0.1 56381; then echo 'private fixture port occupied'; exit 3; fi
@@ -43,4 +47,4 @@ for i in {1..100}; do
 done
 test "$ready" = 1 || { cat "$db/redis.log"; exit 4; }
 export TEYRA_STD_MANIFEST="$bundle/manifest.json"
-"$wave/strong-preflight-341-recovery/teyra" test "$repo/tests/db_redis_deadline_server_test.te" --jobs 1 --memory-check
+"$compiler" test "$repo/tests/db_redis_deadline_server_test.te" --jobs 1 --memory-check

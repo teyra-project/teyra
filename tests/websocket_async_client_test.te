@@ -2,6 +2,12 @@
 import {connectWebSocketAsync,connectWebSocketTlsAsync,WebSocketEvent,WebSocketLimits} from "std/net/websocket";
 import {Frame,FrameDecoder,EndpointRole,Opcode,encodeFrame} from "std/net/websocket/frame";
 import {buildServerHandshake} from "std/net/websocket/handshake";
+import {Request} from "std/net";
+import {
+    Http1AsyncStreamChunk, Http1AsyncStreamHandler, Http1AsyncStreamResponse, serveHttp1AsyncStream
+} from "std/http1/stream";
+import {OwnedByteStream} from "std/net/stream";
+import {upgradeWebSocketServer} from "std/net/websocket";
 import {HttpRequest,RequestParser} from "std/http1_request";
 import {IoLoop} from "std/io_loop";
 import {TlsClientOptions} from "std/net/tls";
@@ -10,8 +16,10 @@ import {TcpListener} from "std/tcp_server";
 import {ClientCertificatePolicy,TlsServerContext,TlsServerProtocol,newTlsServerContext} from "std/server/tls";
 import {Future,Poll,deferred,ownFuture,sleep} from "std/tasks";
 import {clone,read,share,write} from "std/memory";
-import {fromUtf8,toString,utf8} from "std/text";
+import {fromUtf8,toString,toLowerCase,utf8} from "std/text";
 import {monotonicNanos} from "std/time";
+import {messagePool,on,when} from "std/net/messages";
+import {event,reaction,store} from "std/reactivity";
 import {expect} from "std/testing";
 
 const certificate="tests/fixtures/tls/localhost.pem";
@@ -41,7 +49,9 @@ async fn readFrame(stream:ByteStream,decoder:Shared<FrameDecoder>,deadline:u64):
 fn serverFrame(opcode:Opcode,payload:u8[],fin:bool):Result<u8[],string> =>
     encodeFrame(new Frame{opcode:opcode,payload:payload,fin:fin},EndpointRole.Server,null);
 
-enum Scenario { Exchange, Pull, RemoteClose, Heartbeats, Cancel, EarlyCancel, ReentrantAbort, Untrusted }
+struct Post { text:string; urgent:bool; }
+
+enum Scenario { HttpUpgrade, Idle, Forbidden, SlowUpgrade, Exchange, Routed, Pull, RemoteClose, Heartbeats, Cancel, EarlyCancel, ReentrantAbort, Untrusted }
 
 async fn expectDisconnect(stream:ByteStream,deadline:u64):Result<null,string> {
     return match await ownFuture(stream.read(1,deadline)) {
@@ -51,6 +61,31 @@ async fn expectDisconnect(stream:ByteStream,deadline:u64):Result<null,string> {
         },
         Err(error)=>{if monotonicNanos()<deadline {return Ok(null);}return Err(error);},
     };
+}
+
+async fn upgradedSession(
+    transport: OwnedByteStream,
+    request: HttpRequest,
+    buffered: u8[],
+    deadline: u64
+): Result<null, string> {
+    const socket = (await ownFuture(
+        upgradeWebSocketServer(transport, &request, ["proof"], buffered, 4096, deadline)
+    ))?;
+    defer { socket.close(); }
+    const message = (await ownFuture(socket.readFrame(deadline)))?;
+    if message.opcode != Opcode.Text || fromUtf8(&message.payload)? != "first" {
+        return Err("lost the first client frame");
+    }
+
+    const bye = new Frame { fin: true, opcode: Opcode.Close, payload: [3, 233] };
+    (await ownFuture(socket.writeFrame(bye, deadline)))?;
+    const ack = (await ownFuture(socket.readFrame(deadline)))?;
+    if ack.opcode != Opcode.Close {
+        return Err("missing close acknowledgement");
+    }
+
+    return Ok(null);
 }
 
 async fn runPeer(listener:TcpListener,context:TlsServerContext,loop:IoLoop,scenario:Scenario,deadline:u64):Result<null,string> {
@@ -66,16 +101,60 @@ async fn runPeer(listener:TcpListener,context:TlsServerContext,loop:IoLoop,scena
         };
     }
     const owner=accepted?;
+    if scenario == Scenario.HttpUpgrade {
+        const retired = share(0);
+        const handler: Http1AsyncStreamHandler = (request, info) =>
+            Future<Result<Http1AsyncStreamResponse, string>>.ready(Ok(new Http1AsyncStreamResponse {
+                status: 101,
+                headers: [],
+                next: () => Future<Result<Http1AsyncStreamChunk, string>>.ready(
+                    Err("unexpected HTTP body read")
+                ),
+                close: () => { write(retired, count => { count += 1; }); },
+                upgrade: (transport, bytes) =>
+                    upgradedSession(transport, clone(request), bytes, deadline)
+            }));
+        const request = (await ownFuture(serveHttp1AsyncStream(owner, deadline, handler, true)))?;
+        if request.target != "/socket" || read(retired, count => count) != 1 {
+            return Err("session did not retire exactly once");
+        }
+
+        return Ok(null);
+    }
+
     const stream=owner.stream();
     defer {stream.close();}
     const request=(await ownFuture(readUpgrade(clone(stream),deadline)))?;
+    if scenario == Scenario.Forbidden || scenario == Scenario.Routed {
+        let authorized = false;
+        for (const item of request.headers) {
+            if toLowerCase(item.name) == "authorization" && item.value == "Bearer sample" {
+                authorized = true;
+            }
+        }
+
+        if !authorized || request.target != "/socket" {
+            return Err("missing credentials or unexpected request target");
+        }
+
+        if scenario == Scenario.Forbidden {
+            const reply = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            return await ownFuture(stream.writeAll(utf8(&reply)?, deadline));
+        }
+    }
+
     const handshake=buildServerHandshake(&request,["proof"])?;
     let response=utf8(&handshake.responseHead)?;
     const exchange=scenario==Scenario.Exchange||scenario==Scenario.Pull;
     if exchange||scenario==Scenario.ReentrantAbort {
         response.pushAll(serverFrame(Opcode.Text,utf8("welcome")?,true)?);
     }
-    if scenario==Scenario.RemoteClose {
+    if scenario==Scenario.Routed {
+        response.pushAll(serverFrame(Opcode.Text,utf8("{")?,true)?);
+        response.pushAll(serverFrame(Opcode.Text,utf8("{\"type\":\"post\",\"data\":")?,false)?);
+        response.pushAll(serverFrame(Opcode.Continuation,utf8("{\"text\":\"привет\",\"urgent\":true}}")?,true)?);
+    }
+    if scenario==Scenario.RemoteClose||scenario==Scenario.Routed||scenario==Scenario.SlowUpgrade {
         response.pushAll(serverFrame(Opcode.Close,[u8(3),u8(233)],true)?);
     }
     if scenario==Scenario.Heartbeats {
@@ -86,8 +165,20 @@ async fn runPeer(listener:TcpListener,context:TlsServerContext,loop:IoLoop,scena
         response.pushAll(serverFrame(Opcode.Text,utf8("one")?,true)?);
         response.pushAll(serverFrame(Opcode.Text,utf8("two")?,true)?);
     }
-    (await ownFuture(stream.writeAll(response,deadline)))?;
-    if scenario==Scenario.RemoteClose {
+    if scenario == Scenario.SlowUpgrade {
+        // Force more than 32 short reads and split the final CRLFCRLF.
+        const split = response.length - 5;
+        for (let i = 0; i < split; i += 2) {
+            const end = i + 2 < split ? i + 2 : split;
+            (await ownFuture(stream.writeAll(response.slice(i, end), deadline)))?;
+            await ownFuture(sleep(5));
+        }
+
+        (await ownFuture(stream.writeAll(response.slice(split, response.length), deadline)))?;
+    } else {
+        (await ownFuture(stream.writeAll(response,deadline)))?;
+    }
+    if scenario==Scenario.RemoteClose||scenario==Scenario.Routed||scenario==Scenario.SlowUpgrade {
         const decoder=share(FrameDecoder.make(EndpointRole.Server,4096)?);
         const reply=(await ownFuture(readFrame(clone(stream),decoder,deadline)))?;
         if reply.opcode!=Opcode.Close||reply.payload.length!=2||reply.payload[0]!=u8(3)||reply.payload[1]!=u8(233) {
@@ -135,6 +226,7 @@ async fn runScenario(loop:IoLoop,scenario:Scenario):Result<null,string> {
     const url="wss://127.0.0.1:"+toString(listener.localPort())+"/socket";
     let limits=new WebSocketLimits{ioTimeoutSeconds:3};
     if scenario==Scenario.Heartbeats {limits.maxFrameBytes=4;}
+    if scenario == Scenario.Idle { limits.idleTimeoutSeconds = 1; }
     if scenario==Scenario.Untrusted {
         match await ownFuture(connectWebSocketAsync(&url,["proof"],&limits)) {
             Ok(socket)=>{socket.abort();return Err("untrusted server was accepted");},
@@ -145,12 +237,57 @@ async fn runScenario(loop:IoLoop,scenario:Scenario):Result<null,string> {
 
     let tls=TlsClientOptions.make();
     tls.caFile=certificate;
-    const socket=(await ownFuture(connectWebSocketTlsAsync(&url,["proof"],&limits,&tls)))?;
+    const authenticated = Request.get(&url).withHeader("Authorization", "Bearer sample");
+    if scenario == Scenario.Forbidden {
+        match await ownFuture(connectWebSocketTlsAsync(&authenticated, ["proof"], &limits, &tls)) {
+            Ok(unexpected) => {
+                unexpected.abort();
+                return Err("upgrade was accepted");
+            },
+            Err(error) => {
+                if error.status != 403 { return Err("lost HTTP status"); }
+            }
+        }
+
+        return await ownFuture(peer);
+    }
+
+    const socket = match scenario {
+        Scenario.Routed => match await ownFuture(
+            connectWebSocketTlsAsync(&authenticated, ["proof"], &limits, &tls)
+        ) {
+            Ok(value) => value,
+            Err(error) => { return Err(error.message); }
+        },
+        _ => (await ownFuture(connectWebSocketTlsAsync(&url,["proof"],&limits,&tls)))?
+    };
     defer {socket.abort();}
     match socket.selectedProtocol() {
         protocol:string=>{if protocol!="proof" {return Err("the selected protocol was lost");}},
         null=>{return Err("expected a selected protocol");},
     }
+    if scenario == Scenario.HttpUpgrade {
+        (await ownFuture(socket.sendText("first")))?;
+        const close = (await ownFuture(socket.startReceiving()))?;
+        if close.code != 1001 { return Err("unexpected close code"); }
+        return await ownFuture(peer);
+    }
+
+    if scenario == Scenario.Idle {
+        const started = monotonicNanos();
+        match await ownFuture(socket.startReceiving()) {
+            Ok(_) => { return Err("idle peer unexpectedly sent a close"); },
+            Err(_) => {}
+        }
+
+        const elapsed = monotonicNanos() - started;
+        if elapsed < u64(700000000) || elapsed >= u64(5000000000) || !socket.closed() {
+            return Err("idle read ignored its deadline");
+        }
+
+        return await ownFuture(peer);
+    }
+
     if scenario==Scenario.Pull {
         const emitted=share(false);
         const cleanup=socket.received.subscribe((message,scope)=>{write(emitted,value=>{value=true;});});
@@ -182,7 +319,27 @@ async fn runScenario(loop:IoLoop,scenario:Scenario):Result<null,string> {
         if read(emitted,value=>value)||!socket.closed() {return Err("pull unexpectedly published a reactive message");}
         return await ownFuture(peer);
     }
-    if scenario==Scenario.RemoteClose {
+    if scenario==Scenario.Routed {
+        const post = event<Post>();
+        const urgent = event<string>();
+        const inbox = messagePool([
+            on("post", post),
+            when(packet => packet.data.boolOr("urgent", false), urgent, packet => packet.event)
+        ]);
+        const log = store("");
+        const malformed = reaction(inbox.failed, () => { log.value += "error/"; });
+        const delivery = reaction(post, item => { log.value += item.text; });
+        const alert = reaction(urgent, name => { log.value += "/" + name; });
+        defer { malformed.stop(); delivery.stop(); alert.stop(); }
+        const detach = inbox.listen(socket.received)?;
+        defer { detach(); }
+        const closed = (await ownFuture(socket.startReceiving()))?;
+        if closed.code != 1001 || log.value != "error/привет/post" {
+            return Err("a bad frame disrupted routing or a fragmented post was lost");
+        }
+        return await ownFuture(peer);
+    }
+    if scenario==Scenario.RemoteClose || scenario==Scenario.SlowUpgrade {
         const received=(await ownFuture(socket.startReceiving()))?;
         if received.code!=1001||!socket.closed() {return Err("the peer's close did not terminate the pump");}
         return await ownFuture(peer);
@@ -285,6 +442,21 @@ fn verify(scenario:Scenario):Result<null,string> {
 test "async WebSocket publishes read-ahead and fragmented messages while send and close remain independent" {
     expect(verify(Scenario.Exchange)).toBeOk();
 }
+test "HTTP streaming hands the connection to exactly one WebSocket reader" {
+    expect(verify(Scenario.HttpUpgrade)).toBeOk();
+}
+
+test "the idle read deadline retires an unresponsive WebSocket peer" {
+    expect(verify(Scenario.Idle)).toBeOk();
+}
+
+test "authenticated WebSocket handshake returns the HTTP rejection status" {
+    expect(verify(Scenario.Forbidden)).toBeOk();
+}
+
+test "message pool handles one invalid and one fragmented JSON message over TLS" {
+    expect(verify(Scenario.Routed)).toBeOk();
+}
 test "async WebSocket cancellation closes an idle connection" {
     expect(verify(Scenario.Cancel)).toBeOk();
     expect(verify(Scenario.EarlyCancel)).toBeOk();
@@ -295,6 +467,10 @@ test "async WebSocket pulls one message, excludes the pump, and permits an indep
 test "async WebSocket acknowledges the peer's close before retiring the connection" {
     expect(verify(Scenario.RemoteClose)).toBeOk();
 }
+test "a WebSocket upgrade uses a time and byte bound across fragmented reads" {
+    expect(verify(Scenario.SlowUpgrade)).toBeOk();
+}
+
 test "async WebSocket handles an idle heartbeat stream and drains small frames before EOF" {
     expect(verify(Scenario.Heartbeats)).toBeOk();
 }

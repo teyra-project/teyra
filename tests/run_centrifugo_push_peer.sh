@@ -2,20 +2,22 @@
 set -euo pipefail
 
 task_dir="$(cd "$(dirname "$0")/.." && pwd)"
-work_root="$(cd "$task_dir/../.." && pwd)"
+compiler="$(command -v "${TEYRA:-teyra}")" || { echo "Set TEYRA to a compiler executable" >&2; exit 2; }
+work_root="$task_dir/.build/test-locks"
+mkdir -p "$work_root"
 slot_name="${TEYRA_NATIVE_SLOT:-E}"
+[[ "$slot_name" =~ ^[A-Z]$ ]] || { echo "Invalid TEYRA_NATIVE_SLOT" >&2; exit 2; }
 slot="$work_root/native-slot-$slot_name.lock"
 if ! mkdir "$slot" 2>/dev/null; then echo "native slot $slot_name is busy" >&2; exit 90; fi
 printf 'task=DB08-PUSH-DELIVERY slot=%s pid=%s\n' "$slot_name" "$$" > "$slot/owner"
 umask 077
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-push-peer.XXXXXX")"
-probe="$task_dir/.push-probe"
+probe="$tmp/probe"
 logs="$task_dir/logs"
 mode="${1:-mock}"
 peer_pid=""
 port=27886
 trace="$logs/db08-push-peer.trace"
-compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
 cleanup() {
   local result=$?
   if [[ -n "$peer_pid" ]]; then kill "$peer_pid" 2>/dev/null || true; wait "$peer_pid" 2>/dev/null || true; fi

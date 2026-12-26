@@ -1,0 +1,552 @@
+// Keep transport and latency-sensitive queries on an independent event loop.
+// The same executable runs the normal semantic session. It owns diagnostics,
+// checked queries and its revision cache. No managed handles cross a thread.
+import { monotonicNanos } from "std/time";
+import { Json, parse, stringify } from "std/json";
+import { fromUtf8, utf8, toString } from "std/text";
+import { clone } from "std/memory";
+import { Map } from "std/maps";
+import {
+    Child,
+    poll,
+    start,
+    stop,
+    write
+} from "std/process";
+import { hostExecutable } from "../host/executable";
+import { writeStderrBytes, environment } from "../host/platform/io";
+import { LexExtension } from "../lexer_extension";
+import { ProjectMacroExtension } from "../project/driver";
+import { initializeStdio, readStdin, send } from "./stdio";
+import { analysisReport, projectClosed, serveWithOptions } from "./server";
+import { FrameDecoder, encodeFrame } from "./protocol";
+import {
+    array,
+    boolean,
+    cancelledRequests,
+    entry,
+    failure,
+    field,
+    number,
+    stringValue
+} from "./json";
+import {
+    Session,
+    dispatch,
+    dispatchSourceNavigation,
+    drain,
+    sourceFeedbackRequest
+} from "./session";
+
+export const semanticWorker = "--teyra-editor-checks";
+
+// Retain only the initialization and workspace options necessary to start
+// a fresh worker. Document contents and file notifications are never logged.
+struct Bootstrap {
+    frames: u8[][] = [];
+    size: int = 0;
+    revisions: int = 0;
+    enabled: bool = true;
+}
+
+fn Bootstrap.remember(self: &mut Self, frame: u8[], revisions: int) {
+    if !self.enabled {
+        return;
+    }
+
+    if self.size + frame.length > 1048576 || self.frames.length >= 128 {
+        self.frames = [];
+        self.enabled = false;
+        return;
+    }
+
+    self.size += frame.length;
+    self.frames.pushMove(frame);
+    self.revisions += revisions;
+}
+
+struct Peer {
+    bootstrap: Bootstrap = new Bootstrap {};
+    revisionBase: int = 0;
+    restarting: bool = false;
+    retireAt: u64 = 0;
+    feedbackUntil: u64 = 0;
+    child: Child;
+    input: FrameDecoder;
+    output: FrameDecoder;
+    queue: u8[][] = [];
+    queued: int = 0;
+    offset: int = 0;
+    revision: int = -1;
+    checked: Map<string, bool> = Map<string, bool>.make();
+    checkingDependencies: bool = false;
+    // A client can interleave numeric and string IDs, and edit another
+    // document before a checked workspace edit has arrived.
+    pending: Map<string, int> = Map<string, int>.make();
+    searches: Map<string, string> = Map<string, string>.make();
+}
+
+fn uriFor(params: &Json): string => stringValue(field(field(params, "textDocument"), "uri"));
+
+fn forward(peer: &mut Peer, message: &Json, revision: int): Result<null, string> {
+    const method = stringValue(field(message, "method"));
+    if method == "$/cancelRequest" {
+        const key = stringify(field(field(message, "params"), "id"))?;
+        // Locally completed requests must not interrupt an unrelated check.
+        if !peer.pending.has(key) {
+            return Ok(null);
+        }
+
+        const cancelled = peer.searches.remove(key);
+    }
+
+    const bytes = utf8(encodeFrame(message)?)?;
+    peer.queued += bytes.length;
+    peer.queue.pushMove(bytes);
+    if method != "" && message.getOrNull("id") != null {
+        const key = stringify(field(message, "id"))?;
+        peer.pending.set(key, method == "initialize" ? -1 : revision);
+    }
+
+    return Ok(null);
+}
+
+// Never block the foreground on the checker's input pipe. Drain both output
+// streams even if the other process is still busy with the previous revision.
+fn writePending(peer: &mut Peer): Result<null, string> {
+    let budget = 262144;
+    while peer.queue.length > 0 && budget > 0 {
+        const n = write(peer.child, peer.queue[0], peer.offset)?;
+        if n == 0 {
+            break;
+        }
+
+        peer.offset += n;
+        peer.queued -= n;
+        budget -= n;
+        if peer.offset == peer.queue[0].length {
+            const sent = peer.queue.splice(0, 1);
+            peer.offset = 0;
+        }
+    }
+
+    return Ok(null);
+}
+
+fn updateCoverage(peer: &mut Peer, session: &mut Session, params: &Json): Result<null, string> {
+    peer.revision = peer.revisionBase + (number(field(params, "revision")) ?? -1);
+    peer.checked = Map<string, bool>.make();
+    peer.checkingDependencies = boolean(field(params, "checkingDependencies")) ?? false;
+    const uris = array(field(params, "uris"));
+    for (let i = 0; i < uris.length; i += 1) {
+        peer.checked.set(stringValue(uris[i]), true);
+    }
+
+    if !session.refreshInlayHints || peer.revision != session.revision {
+        return Ok(null);
+    }
+
+    let refresh = false;
+    for (let i = 0; i < session.documents.length; i += 1) {
+        if session.documents[i].awaitingInlayHints && peer.checked.has(session.documents[i].uri) {
+            session.documents[i].awaitingInlayHints = false;
+            refresh = true;
+        }
+    }
+
+    if refresh {
+        const id = "teyra-hints-" + toString(session.revision);
+        send(
+            Json.Object(
+                [
+                    entry("jsonrpc", Json.String("2.0")),
+                    entry("id", Json.String(id)),
+                    entry("method", Json.String("workspace/inlayHint/refresh"))
+                ]
+            )
+        )?;
+    }
+
+    return Ok(null);
+}
+
+fn receive(peer: &mut Peer, session: &mut Session): Result<bool, string> {
+    const chunk = poll(peer.child)?;
+    if chunk.error.length > 0 {
+        writeStderrBytes(chunk.error)?;
+    }
+
+    let startAt = 0;
+    while startAt < chunk.output.length {
+        let end = startAt + 65536;
+        if end > chunk.output.length {
+            end = chunk.output.length;
+        }
+
+        const frames = peer.output.feed(chunk.output.slice(startAt, end))?;
+        startAt = end;
+        for (let i = 0; i < frames.length; i += 1) {
+            const msg = parse(fromUtf8(frames[i])?)?;
+            const method = stringValue(field(msg, "method"));
+            if method == projectClosed {
+                if session.documents.length == 0 && peer.bootstrap.enabled {
+                    peer.retireAt = monotonicNanos() + u64(1500000000);
+                }
+
+                continue;
+            }
+
+            if method == analysisReport {
+                updateCoverage(peer, session, field(msg, "params"))?;
+                continue;
+            }
+
+            if method == "textDocument/publishDiagnostics" {
+                if peer.revision != session.revision { continue; }
+                peer.feedbackUntil = 0;
+            }
+
+            if method == "" {
+                if peer.restarting {
+                    // The original initialize result has already been sent.
+                    if msg.getOrNull("error") != null {
+                        return Err("cannot restore editor session");
+                    }
+
+                    peer.restarting = false;
+                    continue;
+                }
+
+                const id = field(msg, "id");
+                const key = stringify(id)?;
+                const search = peer.searches.remove(key);
+                match peer.pending.remove(key) {
+                    version: int => {
+                        const stale = (number(field(field(msg, "error"), "code")) ?? 0) == -32801;
+                        if version >= 0 && version != session.revision
+                            && (msg.getOrNull("error") == null || stale) {
+                            // A save and its filesystem notification can straddle
+                            // a workspace search. It has no document positions, so
+                            // we can safely repeat it once against the new graph.
+                            // Never replay an edit, a cancelled or a retried query.
+                            match search {
+                                query: string => {
+                                    forward(
+                                        peer,
+                                        Json.Object(
+                                            [
+                                                entry("jsonrpc", Json.String("2.0")),
+                                                entry("id", clone(id)),
+                                                entry("method", Json.String("workspace/symbol")),
+                                                entry(
+                                                    "params",
+                                                    Json.Object(
+                                                        [entry("query", Json.String(query))]
+                                                    )
+                                                )
+                                            ]
+                                        ),
+                                        session.revision
+                                    )?;
+                                    continue;
+                                },
+                                null => {},
+                            }
+
+                            send(failure(id, -32801, "Content modified"))?;
+                            continue;
+                        }
+                    },
+                    null => {},
+                }
+            }
+
+            send(msg)?;
+        }
+    }
+
+    if chunk.closed {
+        return Err("semantic language server stopped");
+    }
+
+    return Ok(chunk.output.length > 0);
+}
+
+fn reply(session: &mut Session): Result<null, string> {
+    const messages = drain(session);
+    for (let i = 0; i < messages.length; i += 1) {
+        send(messages[i])?;
+    }
+
+    return Ok(null);
+}
+
+fn localMethod(session: &Session, method: &string): bool => sourceFeedbackRequest(session, method)
+    || method == "textDocument/documentLink" || method == "textDocument/documentColor"
+    || method == "textDocument/colorPresentation" || method == "textDocument/formatting"
+    || method == "textDocument/rangeFormatting" || method == "textDocument/onTypeFormatting";
+
+fn route<Hook: LexExtension, Extension: ProjectMacroExtension>(
+    peer: &mut Peer,
+    session: &mut Session,
+    message: &Json,
+    lexer: &mut Hook,
+    macros: &mut Extension
+): Result<null, string> {
+    const method = stringValue(field(message, "method"));
+    const hasId = message.getOrNull("id") != null;
+    if method == "" && hasId
+        && (message.getOrNull("result") != null || message.getOrNull("error") != null) {
+        // The session accepts acknowledgements without changing state.
+        return Ok(null);
+    }
+
+    if method == "shutdown" || method == "exit" || session.shutdown {
+        dispatch(session, message, lexer, macros);
+        return reply(session);
+    }
+
+    // Neither side implements tracing. An editor log-level change must
+    // not cancel a snapshot and force a full pass over the same inputs.
+    if !hasId && method == "$/setTrace" { return Ok(null); }
+
+    if method == "initialize" || !hasId {
+        // The worker is the sole source of capabilities, diagnostics and watch
+        // registrations. Keep only a local mirror of the editor's inputs.
+        const revision = session.revision;
+        const initialized = session.initialized;
+        const ready = session.ready;
+        dispatch(session, message, lexer, macros);
+        if method == "initialize" {
+            session.dynamicFileWatchSupport = false;
+        }
+
+        const ignored = drain(session);
+        // The mirrored session already classified this batch. A delayed
+        // change event for a synchronized buffer has no effect. Sending it
+        // across the pipe would interrupt the worker before it could make
+        // that same decision, even during its first project snapshot.
+        if ready && method == "workspace/didChangeWatchedFiles" && session.revision == revision {
+            return Ok(null);
+        }
+        forward(peer, message, session.revision)?;
+        if (!initialized && session.initialized) || (!ready && session.ready)
+            || ((method == "workspace/didChangeConfiguration"
+                || method == "workspace/didChangeWorkspaceFolders")
+                && revision != session.revision) {
+            const buffered = clone(peer.queue[peer.queue.length - 1]);
+            peer.bootstrap.remember(buffered, session.revision - revision);
+        }
+
+        if session.diagnostics && (method == "textDocument/didChange" || method == "textDocument/didSave") {
+            peer.feedbackUntil = monotonicNanos() + u64(1500000000);
+        }
+        if session.documents.length > 0 {
+            peer.retireAt = 0;
+        }
+
+        return Ok(null);
+    }
+
+    if session.initialized && session.ready {
+        const uri = uriFor(field(message, "params"));
+        const checked = peer.revision == session.revision && peer.checked.has(uri);
+        // A workspace search or cross-file rename can still occupy the
+        // checker after it has published diagnostics for this document.
+        // Direct names and imports are already resolved in the source
+        // index. A request needing inference falls through to the worker.
+        const navigate = peer.checkingDependencies
+            && (method == "textDocument/definition" || method == "textDocument/hover");
+        if (!checked || navigate || peer.pending.size() > 0)
+            && dispatchSourceNavigation(session, message, lexer, macros, true, checked && navigate) {
+            return reply(session);
+        }
+        // With diagnostics off, the worker schedules checking only when a
+        // client explicitly requests hints. Let it own the refresh as well.
+        const workerHints = method == "textDocument/inlayHint" && (checked || !session.diagnostics);
+        if localMethod(session, method) && !workerHints {
+            dispatch(session, message, lexer, macros);
+            return reply(session);
+        }
+    }
+
+    if method == "workspace/symbol" && peer.searches.size() < 64 {
+        const query = stringValue(field(field(message, "params"), "query"));
+        if query.length <= 1024 {
+            peer.searches.set(stringify(field(message, "id"))?, query);
+        }
+    }
+
+    return forward(peer, message, session.revision);
+}
+
+// Large checks can leave fragmented pages in the system allocator even
+// after every project-owned object has been freed. Only replace a checker
+// once the last document is closed, the checker confirms the close, and
+// both pipes have drained. Reopening a tab during the grace period cancels it.
+fn recycleIdleChecker(peer: &mut Peer, session: &Session) {
+    if peer.retireAt == 0 || monotonicNanos() < peer.retireAt || !session.ready || session.shutdown
+        || session.documents.length != 0 || peer.pending.size() != 0 || peer.queued != 0
+        || peer.revision != session.revision || !peer.input.complete() || !peer.output.complete() {
+        return;
+    }
+
+    peer.retireAt = 0;
+    if !peer.bootstrap.enabled || peer.bootstrap.frames.length == 0 {
+        return;
+    }
+
+    const next = match startChecker() {
+        Ok(child) => child,
+        Err(_) => {
+            return;
+        }
+    };
+
+    stop(peer.child);
+    peer.child = next;
+    peer.revisionBase = session.revision - peer.bootstrap.revisions;
+    peer.revision = -1;
+    peer.checked.clear();
+    peer.restarting = true;
+    peer.queue = clone(peer.bootstrap.frames);
+    peer.queued = peer.bootstrap.size;
+    peer.offset = 0;
+}
+
+fn run<Hook: LexExtension, Extension: ProjectMacroExtension>(
+    peer: &mut Peer,
+    lexer: &mut Hook,
+    macros: &mut Extension,
+    replayable: bool
+): Result<int, string> {
+    initializeStdio()?;
+    let session = Session.make();
+    session.nextClientRequestId = 1500000000;
+    if replayable {
+        session.cache.enableReplayableLexer();
+    }
+
+    while !session.exiting {
+        const received = receive(peer, session)?;
+        if !received {
+            recycleIdleChecker(peer, session);
+        }
+
+        writePending(peer)?;
+        if peer.queued > 16777216 || peer.queue.length > 1024 {
+            return Err("semantic editor input exceeded its queue limit");
+        }
+
+        // Poll promptly for requested replies and back off when the client is idle.
+        let wait = peer.pending.size() > 0 || peer.queued > 0 ? 2 : 50;
+        if wait > 10 && peer.feedbackUntil > 0 {
+            if monotonicNanos() < peer.feedbackUntil { wait = 10; }
+            else { peer.feedbackUntil = 0; }
+        }
+        if received {
+            wait = 0;
+        }
+
+        const chunk = readStdin(wait)?;
+        if chunk.closed {
+            if !peer.input.complete() {
+                return Err("LSP stdin ended in an incomplete frame");
+            }
+
+            return Ok(session.exitCode);
+        }
+
+        if chunk.data.length == 0 {
+            continue;
+        }
+
+        const frames = peer.input.feed(chunk.data)?;
+        let messages: Json[] = [];
+        for (let i = 0; i < frames.length; i += 1) {
+            match fromUtf8(frames[i]) {
+                Ok(text) => {
+                    match parse(text) {
+                        Ok(message) => {
+                            messages.pushMove(message);
+                        },
+                        Err(_) => {
+                            send(failure(Json.Null, -32700, "Parse error"))?;
+                        },
+                    }
+                },
+                Err(_) => {
+                    send(failure(Json.Null, -32700, "Invalid UTF-8 JSON"))?;
+                },
+            }
+        }
+
+        const cancelled = cancelledRequests(messages)?;
+        for (let i = 0; i < messages.length && !session.exiting; i += 1) {
+            const method = stringValue(field(messages[i], "method"));
+            if method != "initialize" && method != "shutdown" && cancelled.has(i) {
+                send(failure(field(messages[i], "id"), -32800, "Request cancelled"))?;
+            } else {
+                route(peer, session, messages[i], lexer, macros)?;
+            }
+        }
+    }
+
+    return Ok(session.exitCode);
+}
+
+@cfg(os == "macos") {
+    // The allocator reads this setting before main. Apply it just to the
+    // checker, preserving the existing environment and any explicit choice.
+    // env replaces itself in place, keeping the pipes and child identity.
+    fn startChecker(): Result<Child, string> {
+        const executable = hostExecutable()?;
+        match environment("MallocSpaceEfficient") {
+            Ok(setting) => {
+                if setting == null {
+                    match start("/usr/bin/env", ["MallocSpaceEfficient=1", executable, semanticWorker], ".") {
+                        Ok(child) => { return Ok(child); },
+                        Err(_) => {},
+                    }
+                }
+            },
+            Err(_) => {},
+        }
+        return start(executable, [semanticWorker], ".");
+    }
+} else {
+    fn startChecker(): Result<Child, string> {
+        const executable = hostExecutable()?;
+        return start(executable, [semanticWorker], ".");
+    }
+}
+
+export fn serveEditor<Hook: LexExtension, Extension: ProjectMacroExtension>(
+    hook: Hook,
+    extension: Extension,
+    replayable: bool,
+    worker: bool
+): Result<int, string> {
+    if worker {
+        return serveWithOptions(hook, extension, replayable, true);
+    }
+    // Restricted hosts that disallow process creation keep the in-process server.
+    const child = match startChecker() {
+        Ok(value) => value,
+        Err(_) => {
+            return serveWithOptions(hook, extension, replayable, false);
+        },
+    };
+
+    let peer = new Peer {
+        child: child,
+        input: FrameDecoder.make(8388608),
+        output: FrameDecoder.make(8388608)
+    };
+
+    let lexer = hook;
+    let macros = extension;
+    const result = run(peer, lexer, macros, replayable);
+    stop(peer.child);
+    return result;
+}

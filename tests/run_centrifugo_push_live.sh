@@ -2,20 +2,22 @@
 set -euo pipefail
 
 task_dir="$(cd "$(dirname "$0")/.." && pwd)"
-work_root="$(cd "$task_dir/../.." && pwd)"
+compiler="$(command -v "${TEYRA:-teyra}")" || { echo "Set TEYRA to a compiler executable" >&2; exit 2; }
+centrifugo="$(command -v "${CENTRIFUGO_BIN:-centrifugo}")" || { echo "Set CENTRIFUGO_BIN to a server executable" >&2; exit 2; }
+work_root="$task_dir/.build/test-locks"
+mkdir -p "$work_root"
 slot_name="${TEYRA_NATIVE_SLOT:-E}"
+[[ "$slot_name" =~ ^[A-Z]$ ]] || { echo "Invalid TEYRA_NATIVE_SLOT" >&2; exit 2; }
 slot="$work_root/native-slot-$slot_name.lock"
 if ! mkdir "$slot" 2>/dev/null; then echo "native slot $slot_name is busy" >&2; exit 90; fi
 printf 'task=DB08-PUSH-DELIVERY-LIVE slot=%s pid=%s\n' "$slot_name" "$$" > "$slot/owner"
 umask 077
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/db08-push-live.XXXXXX")"
-probe="$task_dir/.push-live-probe"
+probe="$tmp/probe"
 logs="$task_dir/logs"
 port=27885
 server_pid=""
 client_pid=""
-compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
 trace="$logs/db08-push-live.trace"
 client="$probe/out/centrifugo-push-live"
 mkdir -p "$logs"

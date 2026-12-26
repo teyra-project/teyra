@@ -1,0 +1,1147 @@
+// A session keeps one successful semantic baseline. New revisions are always
+// compared with that baseline, including unsaved overlays. Neither cancellation
+// nor a failed edit commits a partially checked body or an updated type id.
+import { DeclarationImpact, describeEdit, hasImplicitMembers, changedFunctions } from "./declaration-impact";
+import { EditorInputs, replaceOverlay, sameOrdinaryBindings } from "./overlay";
+import { ModuleParseCache, ModuleEdge } from "../modules";
+import { Map } from "std/maps";
+import { fromUtf8 } from "std/text";
+import { Span } from "../source";
+import { clone, replace, owned } from "std/memory";
+import { Target } from "../target";
+import {
+    ModuleGraph,
+    LoadedModule
+} from "../modules";
+import { LexExtension } from "../lexer_extension";
+import { MacroProject, MacroCheckpoint } from "../macro/project";
+import { ModuleTokenStreams } from "../const_eval";
+import { TypeStore } from "../semantic/types";
+import { containsInferencePattern } from "../semantic/unify";
+import { RecordDefinition } from "../semantic/members";
+import { ReflectedDeclaration } from "../semantic/reflection";
+import { relocateSpecialization } from "../semantic/specializations";
+import { DeclarationDrafts, DeclarationError } from "../semantic/declarations";
+import { ProjectCatalog } from "../semantic/project_catalog";
+import { SemanticWorld, makeCheckedSemanticWorld } from "../semantic/world";
+import { AliasCatalog } from "../semantic/aliases";
+import { SdkDeclarationState, PreparedDeclarations } from "../semantic/project_declarations";
+import { NominalFrontend, makeCheckedNominalFrontend } from "../semantic/nominal_world";
+import { CheckedSignatures } from "../semantic/signatures";
+import { ProjectChecker, EditorBodyScope, RetainedSignature } from "../semantic/project_checker";
+import { CheckedProject } from "../project/check";
+import { ProjectSourceSnapshot, sameBytes } from "../project/source_snapshot";
+import { DevHeader, DevIndex, DevNode, DevEffects } from "../project/dev_data";
+import { DevChanges, collectDevIndexWithContracts, revisionChanges } from "../project/dev_index";
+import { checkRevisionBodies, revisionImports } from "../project/dev_revision";
+import {
+    ProjectMacroExtension,
+    ordinaryModule,
+    reusableHeader,
+    relocateDeclarations
+} from "../project/driver";
+import {
+    prepareProjectKindsWithTokens,
+    finalizeProjectFrontend,
+    ProjectFrontend
+} from "../project/frontend";
+import { planProjectBoundaries, validateProjectBoundaries } from "../project/ffi";
+import { NativeDynamicPlan } from "../llvm/vtable_plan";
+import { ReferenceProjectResult } from "../reference/project";
+import { validateReferenceRevision } from "../reference/project_prepare";
+import { EditorIndex } from "./model";
+import { InterruptState } from "./interrupt";
+import { WireWriter } from "../checked/wire";
+import { writeDevHeader } from "../project/sdk_wire";
+import { sameEditorTarget } from "./target_context";
+import { checkedDisplay, DisplayModule } from "./checked_display";
+import { enrichChecked } from "./semantic";
+
+export struct EditorRevision {
+    view: Owned<RevisionView>;
+    target: Target;
+    index: DevIndex;
+    headers: DevHeader[];
+    macros: MacroProject;
+    // Macro expansion can extend even fileBytes() for generated SDK items.
+    // Validate incoming bytes against the loader's pre-expansion image.
+    raw: string[];
+    inputs: EditorInputs = new EditorInputs {};
+    expanded: ModuleGraph | null = null;
+    private activePatch: RevisionPatch | null = null;
+    // Only the source tree for a diagnostic in transit. It is never a
+    // verified patch or a source of reusable signatures.
+    private failedSource: RevisionPatch | null = null;
+    focus: bool[];
+    staged: bool = false;
+    // Extra source bodies checked after the initial viewport. They have
+    // display facts but are not part of the original DevIndex.
+    visibleBodies: Map<int, bool> = Map<int, bool>.make();
+    conservative: bool = false;
+}
+
+// Failed type checking cannot create a semantic baseline. Retain only
+// successfully loaded and expanded sources for the next correction. No
+// type store, checked signatures, specialization or proof lives here.
+export struct EditorDraft {
+    raw: string[];
+    target: Target;
+    graph: ModuleGraph;
+    project: MacroProject;
+    inputs: EditorInputs = new EditorInputs {};
+}
+
+export struct EditorRevisions {
+    enabled: bool = false;
+    stage: bool = false;
+    priorityPath: string = "";
+    streamDiagnostics: bool = false;
+    current: bool = false;
+    projectable: bool = false;
+    open: Map<string, bool> = Map<string, bool>.make();
+    rechecked: int = 0;
+    overlays: int = 0;
+    recoveries: int = 0;
+    clean: int = 0;
+    baseline: EditorRevision | null = null;
+    draft: EditorDraft | null = null;
+}
+
+// Move the completed catalog out of the short-lived checker after its
+// last validation. The replacement is dropped with the checker. Only the
+// small entity lookup table lacks an infallible empty constructor.
+export fn takeCheckedFrontend(frontend: &mut ProjectFrontend): ProjectFrontend {
+    const declarations = new PreparedDeclarations {
+        modules: replace(frontend.declarations.modules, []),
+        aliases: replace(frontend.declarations.aliases, AliasCatalog.make()),
+        natives: replace(frontend.declarations.natives, []),
+        deferred: replace(frontend.declarations.deferred, []),
+        entityCatalog: clone(frontend.declarations.entityCatalog)
+    };
+    const empty = new ProjectCatalog<CheckedSignatures> {
+        world: makeCheckedSemanticWorld(makeCheckedNominalFrontend(CheckedSignatures.make())),
+        functions: [], deferred: []
+    };
+    return new ProjectFrontend {
+        declarations: declarations,
+        catalog: replace(frontend.catalog, empty),
+        defaults: replace(frontend.defaults, [])
+    };
+}
+
+export fn checkedRevision<Hook: LexExtension>(
+    target: &Target,
+    graph: &ModuleGraph,
+    store: &mut TypeStore,
+    checked: &mut CheckedProject<Hook>,
+    references: &ReferenceProjectResult,
+    headers: DevHeader[],
+    macros: &MacroProject,
+    raw: string[],
+    display: DisplayModule[],
+    contracts: DevNode[],
+    focus: bool[],
+    pending: int[][]
+): Result<EditorRevision, string> {
+    let index = collectDevIndexWithContracts(
+        graph,
+        checked.checker.checkedView(),
+        checked.checker.checkedDefaultsView(),
+        checked.checker.checkedLambdasView(),
+        references,
+        [],
+        checked.checker.syntheticCount(),
+        contracts
+    )?;
+    index.nominals = checked.frontend.catalog.world.nominalProvider().nominalSeed(store)?;
+    index.schemas = checked.frontend.catalog.world.schemaSeed();
+    let verified = new CheckedSignaturesByBody {};
+    verified.capture(checked.checker, references, store);
+    const staged = pending.length != 0;
+    const result = new EditorRevision {
+        staged: staged,
+        target: clone(target),
+        view: owned(new RevisionView {
+            store: replace(store, TypeStore.make()), frontend: takeCheckedFrontend(checked.frontend),
+            display: display, pending: pending,
+            verified: verified
+        }),
+        index: index,
+        headers: headers,
+        macros: clone(macros),
+        focus: focus,
+        raw: raw
+    };
+
+    return Ok(result);
+}
+
+fn sameInputs(inputs: &EditorInputs, previous: &ModuleGraph, graph: &ModuleGraph): bool {
+    if graph.modules.length != previous.modules.length
+        || graph.edges.length != previous.edges.length
+        || graph.assets.length != previous.assets.length {
+        return false;
+    }
+
+    for (let i = 0; i < graph.edges.length; i += 1) {
+        const a = &previous.edges[i];
+        const b = &graph.edges[i];
+        if a.from != b.from || (a.target ?? -1) != (b.target ?? -1) || a.standard != b.standard
+            || a.path != b.path || a.specifier != b.specifier || a.assetSource != b.assetSource {
+            return false;
+        }
+    }
+
+    if !inputs.sameFiles(graph.inputs) { return false; }
+
+    for (let i = 0; i < graph.assets.length; i += 1) {
+        const a = &previous.assets[i];
+        const b = &graph.assets[i];
+        if a.modulePath != b.modulePath || a.sourcePath != b.sourcePath || a.digest != b.digest
+            || a.byteLength != b.byteLength || a.importCount != b.importCount || a.kind != b.kind {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Only the function ranges can move when the rest of the module is
+// byte-identical. Compare every lowered kind input, generic observation,
+// default and declaration. In particular, never reuse after a changed
+// inferred result or an expression ID moving in a parameter default.
+export fn EditorRevision.sameBodyHeaders(
+    self: &Self, modules: &int[], headers: &DevHeader[], drafts: &DeclarationDrafts[]
+): bool {
+    if drafts.length != self.view.frontend.declarations.modules.length { return false; }
+    for (let i = 0; i < modules.length; i += 1) {
+        const m = modules[i];
+        if m < 0 || m >= self.headers.length || m >= headers.length
+            || !self.sameBodyHeader(m, headers[m]) { return false; }
+    }
+    for (let m = 0; m < drafts.length; m += 1) {
+        const old = &self.view.frontend.declarations.modules[m].functions;
+        const current = &drafts[m].functions;
+        if old.length != current.length { return false; }
+        for (let j = 0; j < current.length; j += 1) {
+            if old[j].signature != current[j].signature || old[j].result != current[j].result { return false; }
+        }
+    }
+    return true;
+}
+
+fn EditorRevision.sameBodyHeader(self: &Self, module: int, fresh: &DevHeader): bool {
+    const prior = &self.headers[module];
+    if prior.drafts.functions.length != fresh.drafts.functions.length || prior.uses.length != fresh.uses.length {
+        return false;
+    }
+    let aligned = clone(fresh);
+    // A changed body can shift later declarations, including the
+    // generated nominal key for each lazy global. Ignore locations only.
+    // Require identical field kinds, names, default IDs and ownership.
+    if prior.drafts.natives.length != aligned.drafts.natives.length { return false; }
+    for (let i = 0; i < aligned.drafts.natives.length; i += 1) {
+        const before = &prior.drafts.natives[i];
+        let next = &mut aligned.drafts.natives[i];
+        next.span = clone(before.span);
+        match &mut next.members {
+            fields: RecordDefinition => {
+                const saved = match &before.members {
+                    value: RecordDefinition => clone(value),
+                    null => { return false; },
+                };
+                if fields.fields.length != saved.fields.length { return false; }
+                for (let j = 0; j < fields.fields.length; j += 1) {
+                    fields.fields[j].span = clone(saved.fields[j].span);
+                }
+            },
+            null => {},
+        }
+        match &mut next.reflection {
+            record: ReflectedDeclaration => {
+                const saved = match &before.reflection {
+                    value: ReflectedDeclaration => clone(value),
+                    null => { return false; },
+                };
+                if record.fields.length != saved.fields.length { return false; }
+                for (let j = 0; j < record.fields.length; j += 1) {
+                    record.fields[j].span = clone(saved.fields[j].span);
+                }
+            },
+            null => {},
+        }
+    }
+    for (let i = 0; i < aligned.drafts.functions.length; i += 1) {
+        const old = &prior.drafts.functions[i];
+        let current = &mut aligned.drafts.functions[i];
+        current.span = clone(old.span);
+        current.parameterDefaultSpans = clone(old.parameterDefaultSpans);
+        if (current.seedSpan == null) != (old.seedSpan == null) { return false; }
+        current.seedSpan = clone(old.seedSpan);
+        // Lowered global accessors are appended after the source file.
+        // Their initializer locations shift with its byte length even
+        // for edits in an unrelated ordinary function.
+        if (current.globalInitializer == null) != (old.globalInitializer == null) { return false; }
+        current.globalInitializer = clone(old.globalInitializer);
+        if (current.globalSpan == null) != (old.globalSpan == null) { return false; }
+        current.globalSpan = clone(old.globalSpan);
+    }
+    if aligned.defaults.length != prior.defaults.length { return false; }
+    for (let i = 0; i < aligned.defaults.length; i += 1) {
+        aligned.defaults[i].span = clone(prior.defaults[i].span);
+    }
+    for (let i = 0; i < aligned.uses.length; i += 1) {
+        const before = &prior.uses[i].observations;
+        let after = &mut aligned.uses[i].observations;
+        if before.length != after.length { return false; }
+        for (let j = 0; j < after.length; j += 1) { after[j].span = clone(before[j].span); }
+    }
+    let a = new WireWriter {};
+    let b = new WireWriter {};
+    writeDevHeader(a, prior);
+    writeDevHeader(b, aligned);
+    return sameBytes(a.bytes, b.bytes);
+}
+
+// The canonical key embeds child keys, including generic arguments.
+// Anonymous object/tuple schemas also depend on revision-local ordinals.
+fn independentType(store: &TypeStore, id: int): bool {
+    match store.typeIdentity(id) {
+        Ok(key) => { return !key.includes("@module:") && !key.includes("@object:") && !key.includes("@tuple:"); },
+        Err(_) => { return false; },
+    }
+}
+
+export fn EditorRevision.restoreIndependentTypes(
+    self: &Self, store: &mut TypeStore, world: &mut SemanticWorld<NominalFrontend<CheckedSignatures>>
+): Result<null, string> {
+    let allowed: bool[] = [];
+    for (let i = 0; i < self.index.nominals.length; i += 1) {
+        const entry = &self.index.nominals[i];
+        allowed.push(independentType(store, entry.input) && independentType(store, entry.result));
+    }
+    return world.restoreNominals(store, self.index.nominals, allowed);
+}
+
+struct BodySignature {
+    module: int;
+    independent: bool;
+    signature: RetainedSignature;
+}
+
+// Only actual, ownership-checked specializations of this immutable graph.
+// A background checker works in a private store. Only retain IDs present
+// in the catalog actually committed to this view. Never infer an empty
+// borrow contract from a stub.
+export struct CheckedSignaturesByBody {
+    private entries: Map<string, BodySignature> = Map<string, BodySignature>.make();
+    // Absence means a proved empty summary, only for names in entries.
+    private effects: Map<string, DevEffects> = Map<string, DevEffects>.make();
+    private synthetic: int = 0;
+}
+
+export fn CheckedSignaturesByBody.capture<Hook: LexExtension>(
+    self: &mut Self, checker: &ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>, proof: &ReferenceProjectResult, resident: &TypeStore
+) {
+    self.captureWithin(checker, proof, resident, resident.typeCount());
+}
+
+export fn CheckedSignaturesByBody.captureWithin<Hook: LexExtension>(
+    self: &mut Self, checker: &ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>,
+    proof: &ReferenceProjectResult, resident: &TypeStore, types: int
+) {
+    if !proof.validated || types > resident.typeCount() { return; }
+    const bodies = checker.checkedView();
+    const synthetic = checker.syntheticCount();
+    let captured = Map<string, bool>.make();
+    for (let i = 0; i < bodies.length; i += 1) {
+        const body = &bodies[i];
+        if body.foreign || body.declaration < 0 || body.signature < 0 || body.signature >= types
+            || body.logicalResult < 0 || body.logicalResult >= types || !proof.approves(body.name) { continue; }
+        // A phantom generic may not appear in the result or signature.
+        // All the argument IDs in its specialization key must belong to
+        // the resident store too, not a discarded background copy.
+        const instance = match checker.instanceView(body.instance) {
+            Ok(value) => value,
+            Err(_) => { continue; },
+        };
+        if instance.name != body.name || instance.declaration != body.declaration { continue; }
+        let stable = true;
+        let independent = independentType(resident, body.signature) && independentType(resident, body.logicalResult);
+        for (let j = 0; j < instance.arguments.length; j += 1) {
+            const id = instance.arguments[j];
+            if id < 0 || id >= types { stable = false; break; }
+            if independent && !independentType(resident, id) { independent = false; }
+        }
+        const parameters = instance.bindings.keys();
+        for (let j = 0; stable && j < parameters.length; j += 1) {
+            const id = instance.bindings.get(parameters[j]) ?? -1;
+            if id < 0 || id >= types { stable = false; }
+            if independent && !independentType(resident, id) { independent = false; }
+        }
+        if !stable { continue; }
+        captured.set(body.name, true);
+        self.entries.set(body.name, new BodySignature {
+            module: body.module, independent: independent,
+            signature: new RetainedSignature {
+                declaration: body.declaration, signature: body.signature, logical: body.logicalResult
+            }
+        });
+    }
+    // Carry the complete fixed-point result across batches, including
+    // stored borrows, writes through arguments and escaping captures.
+    // Only the bodies above are eligible. Lambdas and imported stubs
+    // are also present in proof.summaries and are never new evidence.
+    for (let i = 0; i < proof.summaries.length; i += 1) {
+        const item = &proof.summaries[i];
+        if !captured.has(item.name) { continue; }
+        if proof.hasEmptyEffects(item.name) {
+            self.effects.remove(item.name);
+        } else {
+            self.effects.set(item.name, new DevEffects {
+                returns: clone(item.returns), writes: clone(item.writes), escapes: clone(item.escapes)
+            });
+        }
+    }
+    if synthetic > self.synthetic { self.synthetic = synthetic; }
+}
+
+// Reusing callers requires the same public behavior, not merely the
+// same declared result. Restrict this to a monomorphic ordinary body
+// whose concrete signature, predicate and complete borrow summary are
+// available from a real check. A stub never authorizes this fast path.
+export fn EditorRevision.preservesCallers<Hook: LexExtension>(
+    self: &Self, bodies: &Map<int, int[]>, store: &TypeStore,
+    checker: &ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>,
+    proof: &ReferenceProjectResult
+): bool {
+    const modules = bodies.keys();
+    for (let i = 0; i < modules.length; i += 1) {
+        const m = modules[i];
+        const items = bodies.get(m) ?? [];
+        if items.length == 0 { return false; }
+        for (let j = 0; j < items.length; j += 1) {
+            if !self.preservesContract(m, items[j], store, checker, proof) { return false; }
+        }
+    }
+    return modules.length > 0;
+}
+
+fn EditorRevision.preservesContract<Hook: LexExtension>(
+    self: &Self, module: int, item: int, store: &TypeStore,
+    checker: &ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>,
+    proof: &ReferenceProjectResult
+): bool {
+    if module < 0 || item < 0 || !proof.validated { return false; }
+    const drafts = &self.view.frontend.declarations.modules[module].functions;
+    let found = false;
+    for (let i = 0; i < drafts.length; i += 1) {
+        const draft = &drafts[i];
+        if draft.item != item { continue; }
+        if draft.generics.parameters.length != 0 || draft.ownerGenerics.parameters.length != 0
+            || draft.owner != null || draft.predicate != null { return false; }
+        for (let j = 0; j < draft.parameters.length; j += 1) {
+            match containsInferencePattern(store, draft.parameters[j].typeId) {
+                Ok(open) => { if open { return false; } },
+                Err(_) => { return false; },
+            }
+        }
+        found = true;
+    }
+    if !found { return false; }
+    const known = &self.view.verified;
+    const checked = checker.checkedView();
+    let confirmed = false;
+    for (let i = 0; i < checked.length; i += 1) {
+        const body = &checked[i];
+        if body.module != module || body.item != item { continue; }
+        if confirmed || body.foreign || body.predicate != null || body.scopedBorrow { return false; }
+        const prior = match known.entries.get(body.name) {
+            saved: BodySignature => saved,
+            null => { return false; },
+        };
+        if prior.module != module || prior.signature.declaration != body.declaration
+            || prior.signature.signature != body.signature || prior.signature.logical != body.logicalResult {
+            return false;
+        }
+        confirmed = match known.effects.get(body.name) {
+            before: DevEffects => proof.preservesEffects(body.name, before.returns, before.writes, before.escapes),
+            null => proof.hasEmptyEffects(body.name),
+        };
+        if !confirmed { return false; }
+    }
+    return confirmed;
+}
+
+export struct RevisionView {
+    verified: CheckedSignaturesByBody = new CheckedSignaturesByBody {};
+    store: TypeStore;
+    frontend: ProjectFrontend;
+    display: DisplayModule[];
+    pending: int[][];
+    affected: Map<int, bool> = Map<int, bool>.make();
+}
+
+// Preserve the displaced modules and declarations for rollback.
+export struct RevisionPatch {
+    private edges: ModuleEdge[] | null = null;
+    private view: Owned<RevisionView> | null = null;
+    private slots: int[] = [];
+    private original: LoadedModule[] = [];
+    private ranges: Span[][] = [];
+    private savedMacros: MacroCheckpoint | null = null;
+    private resident: bool = false;
+    prioritize: bool = false;
+    compatible: bool = false;
+    relink: bool = false;
+}
+
+// The next edit always starts from the original baseline. Between edits,
+// a successful body-only change can instead leave the verified trees
+// available to pending checks and references. Only the displaced modules,
+// the previous catalog and the relocated function spans need to be saved.
+fn RevisionPatch.captureRanges(self: &mut Self, frontend: &ProjectFrontend, count: int) {
+    if self.slots.length != count { return; }
+    for (let i = 0; i < self.slots.length; i += 1) {
+        const functions = &frontend.declarations.modules[self.slots[i]].functions;
+        let ranges: Span[] = [];
+        for (let j = 0; j < functions.length; j += 1) {
+            ranges.push(clone(functions[j].span));
+        }
+        self.ranges.pushMove(ranges);
+    }
+    self.compatible = true;
+}
+
+fn RevisionPatch.swapRanges(self: &mut Self, frontend: &mut ProjectFrontend) {
+    for (let i = 0; i < self.slots.length; i += 1) {
+        let functions = &mut frontend.declarations.modules[self.slots[i]].functions;
+        for (let j = 0; j < functions.length; j += 1) {
+            const span = clone(self.ranges[i][j]);
+            self.ranges[i][j] = replace(functions[j].span, span);
+        }
+    }
+}
+
+export fn EditorRevision.showVerified(self: &mut Self, patch: RevisionPatch) {
+    if patch.slots.length == 0 { return; }
+    let active = patch;
+    active.swapRanges(self.view.frontend);
+    self.activePatch = active;
+}
+
+// Retain the verified declaration view for references and pending batches,
+// but never accumulate a chain of stores across edits. A new overlay starts
+// from the last complete baseline, including its original type identities.
+export fn EditorRevision.showDeclarations(
+    self: &mut Self, patch: RevisionPatch, current: Owned<RevisionView>
+) {
+    let active = patch;
+    active.view = replace(self.view, current);
+    self.activePatch = active;
+}
+
+// Only select contracts outside the invalidation set. The index of a
+// declaration in this table is its project-wide ordinal, not its item ID.
+export fn EditorRevision.pendingScope(
+    self: &Self, modules: &bool[], precise: bool, background: bool, idle: bool
+): EditorBodyScope {
+    let ignored = new CheckedSignaturesByBody {};
+    return self.contractScope(modules, precise, background, idle, false, [], ignored);
+}
+
+struct DeclarationRange { start: int; end: int; shift: int; }
+
+fn EditorRevision.contractScope(
+    self: &Self, modules: &bool[], precise: bool, background: bool, idle: bool, independent: bool,
+    ranges: &DeclarationRange[], inherited: &mut CheckedSignaturesByBody
+): EditorBodyScope {
+    let scope = new EditorBodyScope { modules: clone(modules), precise: precise };
+    if !background || precise { return scope; }
+    scope.checkedBoundaries = true;
+    // A compatible body-only overlay shares the original view. Its body
+    // results must neither consume nor populate the original proofs.
+    if self.sharesView() { return scope; }
+    const table = &self.view.verified;
+    scope.nextSynthetic = table.synthetic;
+    if ranges.length > 0 { inherited.synthetic = table.synthetic; }
+    const names = table.entries.keys();
+    for (let i = 0; i < names.length; i += 1) {
+        match table.entries.get(names[i]) {
+            saved: BodySignature => {
+                if saved.module >= 0 && saved.module < modules.length && (idle || !modules[saved.module])
+                    && (!independent || saved.independent) {
+                    let key = names[i];
+                    let signature = clone(saved.signature);
+                    if ranges.length > 0 {
+                        const range = &ranges[saved.module];
+                        const id = signature.declaration;
+                        if id < range.start || id >= range.end { continue; }
+                        if range.shift != 0 {
+                            signature.declaration += range.shift;
+                            match relocateSpecialization(key, id, signature.declaration) {
+                                fresh: string => { key = fresh; },
+                                null => { continue; },
+                            }
+                        }
+                    }
+                    // Remember eligible proofs in the speculative view too.
+                    // Idle batches for this edit see the same checked inputs.
+                    if ranges.length > 0 {
+                        inherited.entries.set(key, new BodySignature {
+                            module: saved.module, independent: saved.independent, signature: clone(signature)
+                        });
+                    }
+                    scope.verified.set(key, signature);
+                    match table.effects.get(names[i]) {
+                        effects: DevEffects => {
+                            if ranges.length > 0 { inherited.effects.set(key, clone(effects)); }
+                            scope.effects.set(key, effects);
+                        },
+                        null => {},
+                    }
+                }
+            },
+            null => {},
+        }
+    }
+    return scope;
+}
+
+// A local insertion can move every subsequent declaration. Only relocate
+// contracts of whole, untouched modules whose items, order, spellings and
+// type IDs agree in both catalogs. The new scope never mutates the baseline.
+export fn EditorRevision.overlayScope(
+    self: &Self, active: &bool[], affected: &Map<int, bool>, frontend: &ProjectFrontend,
+    independent: bool, inherited: &mut CheckedSignaturesByBody
+): EditorBodyScope {
+    const old = &self.view.frontend.declarations.modules;
+    const next = &frontend.declarations.modules;
+    let blocked: bool[] = [];
+    let shifted = 0;
+    let offset = 0;
+    let ranges: DeclarationRange[] = [];
+    for (let m = 0; m < next.length; m += 1) {
+        const a = &old[m].functions;
+        const b = &next[m].functions;
+        let stable = a.length == b.length;
+        for (let i = 0; stable && i < a.length; i += 1) {
+            if a[i].item != b[i].item || a[i].name != b[i].name || a[i].signature != b[i].signature
+                || a[i].result != b[i].result { stable = false; }
+        }
+        blocked.push(!stable || affected.has(m));
+        ranges.push(new DeclarationRange { start: offset, end: offset + a.length, shift: shifted });
+        offset += a.length;
+        shifted += b.length - a.length;
+    }
+    let scope = self.contractScope(blocked, false, true, false, independent, ranges, inherited);
+    scope.modules = clone(active);
+    return scope;
+}
+
+// Only a batch checked against the unmodified baseline may extend its
+// type catalog. A speculative edit must never advance the rollback image.
+export fn EditorRevision.canExtendCatalog(self: &Self): bool => self.activePatch == null;
+
+fn EditorRevision.sharesView(self: &Self): bool {
+    return match &self.activePatch {
+        patch: RevisionPatch => patch.view == null,
+        null => false,
+    };
+}
+
+export fn EditorRevision.addProofs(self: &mut Self, batch: &CheckedSignaturesByBody) {
+    if self.sharesView() { return; }
+    const names = batch.entries.keys();
+    let current = &mut self.view.verified;
+    for (let i = 0; i < names.length; i += 1) {
+        match batch.entries.get(names[i]) {
+            value: BodySignature => {
+                current.entries.set(names[i], value);
+                match batch.effects.get(names[i]) {
+                    effects: DevEffects => { current.effects.set(names[i], effects); },
+                    null => { current.effects.remove(names[i]); },
+                }
+            },
+            null => {},
+        }
+    }
+    if batch.synthetic > current.synthetic { current.synthetic = batch.synthetic; }
+}
+
+// Failure in a pending body invalidates a cold baseline. Only a previously
+// completed snapshot, displaced by a declaration edit, is safe to recover.
+export fn EditorRevision.hasVerifiedBase(self: &Self): bool {
+    match &self.activePatch {
+        patch: RevisionPatch => {
+            match &patch.view {
+                base: Owned<RevisionView> => { return base.pending.length == 0; },
+                null => {},
+            }
+        },
+        null => {},
+    }
+    return false;
+}
+
+// A declaration overlay owns a speculative work queue. Carry completed
+// batches back to the baseline only for modules whose dependencies are
+// identical. A cancelled, failed or affected body must remain pending.
+export fn EditorRevision.finishBatch(self: &mut Self) {
+    let completed = Map<int, bool>.make();
+    const slot = self.view.pending.length - 1;
+    for (let i = 0; i < self.view.pending[slot].length; i += 1) {
+        const module = self.view.pending[slot][i];
+        if !self.view.affected.has(module) { completed.set(module, true); }
+    }
+    self.view.pending.pop();
+    if completed.size() == 0 { return; }
+    match &mut self.activePatch {
+        patch: RevisionPatch => {
+            match &mut patch.view {
+                original: Owned<RevisionView> => {
+                    let pending: int[][] = [];
+                    for (let i = 0; i < original.pending.length; i += 1) {
+                        let remaining: int[] = [];
+                        const batch = &original.pending[i];
+                        for (let j = 0; j < batch.length; j += 1) {
+                            if !completed.has(batch[j]) { remaining.push(batch[j]); }
+                        }
+                        if remaining.length > 0 { pending.pushMove(remaining); }
+                    }
+                    original.pending = pending;
+                },
+                null => {},
+            }
+        },
+        null => {},
+    }
+}
+
+export fn EditorRevision.holdFailedSource(self: &mut Self, patch: RevisionPatch) {
+    self.failedSource = patch;
+}
+
+export fn EditorRevision.restoreFailedSource(self: &mut Self, graph: &mut ModuleGraph): bool {
+    match replace(self.failedSource, null) {
+        patch: RevisionPatch => { patch.restore(graph, self.macros); return true; },
+        null => { return false; },
+    }
+}
+
+export fn EditorRevision.restoreOriginal(self: &mut Self, graph: &mut ModuleGraph) {
+    // Also cover a worker interrupted between its check and the flush.
+    if self.restoreFailedSource(graph) { return; }
+    match replace(self.activePatch, null) {
+        patch: RevisionPatch => {
+            patch.restore(graph, self.macros);
+            match replace(patch.view, null) {
+                view: Owned<RevisionView> => {
+                    self.view.store.finishEditorBatch(false);
+                    view.store = replace(self.view.store, TypeStore.make());
+                    self.view = view;
+                },
+                null => { patch.swapRanges(self.view.frontend); },
+            }
+        },
+        null => {},
+    }
+}
+
+export fn RevisionPatch.overlays<Hook: LexExtension>(
+    self: &mut Self, graph: &mut ModuleGraph, raw: &string[], slots: &int[], target: &Target,
+    lexer: &mut Hook, cache: &mut ModuleParseCache
+): Result<bool[], string> {
+    let markup: bool[] = [];
+    self.edges = clone(graph.edges);
+    for (let i = 0; i < slots.length; i += 1) {
+        const m = slots[i];
+        let fragments = false;
+        const fresh = replaceOverlay(graph, m, raw[m], target, lexer, cache, fragments, self.relink)?;
+        if !sameOrdinaryBindings(graph.modules[m], fresh) { self.relink = true; }
+        self.slots.push(m);
+        self.original.pushMove(replace(graph.modules[m], fresh));
+        markup.push(fragments);
+    }
+    self.resident = true;
+    return Ok(markup);
+}
+
+export fn RevisionPatch.impact(self: &Self, graph: &ModuleGraph, raw: &string[]): DeclarationImpact {
+    if self.slots.length == 1 {
+        const m = self.slots[0];
+        return describeEdit(self.original[0], graph.modules[m], m, raw);
+    }
+    let impact = new DeclarationImpact {};
+    for (let i = 0; i < self.slots.length; i += 1) {
+        const m = self.slots[i];
+        const old = &self.original[i];
+        const fresh = &graph.modules[m];
+        if hasImplicitMembers(old) || hasImplicitMembers(fresh) { impact.implicitEdit = true; }
+        if self.slots.length <= 8 {
+            const edits = changedFunctions(old, fresh);
+            if edits.items.length > 0 { impact.bodies.set(m, clone(edits.items)); }
+        }
+    }
+    return impact;
+}
+
+export fn RevisionPatch.checkpoint(self: &mut Self, project: &MacroProject) {
+    self.savedMacros = project.checkpoint(self.slots, self.relink);
+}
+
+export fn RevisionPatch.rebind<Extension: ProjectMacroExtension>(
+    self: &Self, graph: &mut ModuleGraph, project: &mut MacroProject, markup: &bool[],
+    extension: &Extension
+): Result<null, string> {
+    for (let i = 0; i < self.slots.length; i += 1) {
+        const m = self.slots[i];
+        if markup[i] {
+            if !extension.reindexFragments(graph, project, m) { return Err("fragment needs expansion"); }
+        } else if !project.reindexOrdinary(graph, m) {
+            return Err("module needs expansion");
+        }
+    }
+    return Ok(null);
+}
+
+export fn RevisionPatch.apply<Extension: ProjectMacroExtension>(
+    self: &mut Self,
+    previous: &mut EditorRevision,
+    graph: &mut ModuleGraph,
+    incoming: &ModuleGraph,
+    extension: &Extension
+): Result<null, string> {
+    if previous.raw.length != incoming.modules.length || !sameInputs(previous.inputs, graph, incoming) {
+        return Err("project inputs changed");
+    }
+
+    let markup: bool[] = [];
+    for (let i = 0; i < graph.modules.length; i += 1) {
+        const fresh = &incoming.modules[i];
+        const old = &graph.modules[i];
+        if fresh.path != old.path || fresh.validatedStandard() != old.validatedStandard()
+            || fresh.validatedNativeSdk() != old.validatedNativeSdk()
+            || fresh.developerOverlay != old.developerOverlay {
+            return Err("module origin changed");
+        }
+
+        if previous.raw[i] == fromUtf8(fresh.source.fileBytes())? {
+            continue;
+        }
+
+        let fragments = false;
+        if old.validatedStandard() || old.validatedNativeSdk() || fresh.path.startsWith("@")
+            || previous.raw[i] != fromUtf8(old.source.fileBytes())?
+            || !ordinaryModule(graph.modules[i].syntax, fragments)
+            || !ordinaryModule(fresh.syntax, fragments)
+            || graph.modules[i].syntax.items.length != fresh.syntax.items.length {
+            return Err("module requires macro expansion");
+        }
+
+        self.slots.push(i);
+        self.original.pushMove(replace(graph.modules[i], clone(fresh)));
+        markup.push(fragments);
+    }
+
+    self.checkpoint(previous.macros);
+    self.rebind(graph, previous.macros, markup, extension)?;
+    self.resident = true;
+    return Ok(null);
+}
+
+export fn RevisionPatch.restore(self: &mut Self, graph: &mut ModuleGraph, project: &mut MacroProject) {
+    match replace(self.savedMacros, null) {
+        checkpoint: MacroCheckpoint => { project.rollback(checkpoint); },
+        null => {},
+    }
+    self.restoreGraph(graph);
+}
+
+export fn RevisionPatch.restoreGraph(self: &mut Self, graph: &mut ModuleGraph) {
+    match replace(self.edges, null) {
+        edges: ModuleEdge[] => { graph.edges = edges; },
+        null => {},
+    }
+    for (let i = self.slots.length - 1; i >= 0; i -= 1) {
+        match self.original.pop() {
+            module: LoadedModule => {
+                graph.modules[self.slots[i]] = module;
+            },
+            null => {
+                panic("editor module rollback is incomplete");
+            },
+        }
+    }
+}
+
+fn compareModule(
+    index: &DevIndex, i: int, saved: &LoadedModule, module: &LoadedModule,
+    before: &mut ProjectSourceSnapshot[], changed: &mut Map<int, bool>
+): Result<null, string> {
+    if index.modules[i] != module.path || module.syntax.items.length != index.counts[i]
+        || saved.validatedStandard() != module.validatedStandard()
+        || saved.validatedNativeSdk() != module.validatedNativeSdk()
+        || saved.developerOverlay != module.developerOverlay {
+        return Err("different module identities");
+    }
+
+    const bytes = saved.source.fileBytes();
+    if !sameBytes(bytes, module.source.fileBytes()) {
+        changed.set(i, true);
+        before.pushMove(new ProjectSourceSnapshot { path: module.path, bytes: bytes });
+    } else if saved.syntax.expressions.length != module.syntax.expressions.length
+        || saved.syntax.statements.length != module.syntax.statements.length
+        || !sameBytes(saved.source.bytes(), module.source.bytes()) {
+        return Err("a dependent expansion changed");
+    }
+
+    return Ok(null);
+}
+
+// The baseline graph owns all validated file and generated bytes. A patch
+// moves displaced trees into original, leaving every other tree untouched.
+// Compare those slots directly instead of keeping three more project images.
+fn RevisionPatch.editedSources(
+    self: &Self, previous: &EditorRevision, graph: &ModuleGraph, changed: &mut Map<int, bool>
+): Result<ProjectSourceSnapshot[], string> {
+    let before: ProjectSourceSnapshot[] = [];
+    if self.resident {
+        for (let n = 0; n < self.slots.length; n += 1) {
+            const i = self.slots[n];
+            compareModule(previous.index, i, self.original[n], graph.modules[i], before, changed)?;
+        }
+        return Ok(before);
+    }
+
+    match &previous.expanded {
+        saved: ModuleGraph => {
+            if !sameInputs(previous.inputs, saved, graph) { return Err("different project inputs"); }
+            for (let i = 0; i < graph.modules.length; i += 1) {
+                compareModule(previous.index, i, saved.modules[i], graph.modules[i], before, changed)?;
+            }
+        },
+        null => { return Err("missing baseline"); },
+    }
+    return Ok(before);
+}
+
+export fn checkEditorRevision<Hook: LexExtension>(
+    previous: &EditorRevision,
+    graph: &ModuleGraph,
+    project: &MacroProject,
+    index: &mut EditorIndex,
+    target: &Target,
+    hook: Hook,
+    tokens: ModuleTokenStreams,
+    interrupt: InterruptState,
+    issue: &mut DeclarationError | null,
+    patch: &mut RevisionPatch
+): Result<null, string> {
+    if previous.focus.length > 0 {
+        if previous.focus.length != graph.modules.length || index.files.length > graph.modules.length {
+            return Err("editor scope changed");
+        }
+        for (let i = 0; i < index.files.length; i += 1) {
+            if !index.files[i].indexedBody || previous.focus[i] { continue; }
+            // Later tabs have display facts, but no roots in the original
+            // body graph. The idle worker checks them as a separate batch.
+            if patch.prioritize && previous.visibleBodies.has(i) {
+                let touched = false;
+                for (let j = 0; j < patch.slots.length; j += 1) {
+                    if patch.slots[j] == i { touched = true; break; }
+                }
+                if !touched { continue; }
+            }
+            // Workspace references expand the source walk to SDK files too.
+            // Their declarations already participate in the baseline.
+            const source = &graph.modules[i];
+            if !index.focused && !source.developerOverlay
+                && (source.validatedStandard() || source.validatedNativeSdk()) {
+                continue;
+            }
+            return Err("new document needs body checks");
+        }
+    }
+
+    if !sameEditorTarget(previous.target, target) {
+        return Err("different editor target");
+    }
+
+    let changed = Map<int, bool>.make();
+    const before = patch.editedSources(previous, graph, changed)?;
+    let current = new DevIndex {
+        modules: clone(previous.index.modules),
+        counts: clone(previous.index.counts),
+        nodes: clone(previous.index.nodes),
+        types: [],
+        nextSynthetic: previous.index.nextSynthetic
+    };
+
+    let changes = new DevChanges {};
+
+    if patch.relink { return Err("module bindings changed"); }
+    if before.length != 0 {
+        changes = revisionChanges(graph, current, before, true)?;
+    }
+
+    if changes.headers.size() != 0 {
+        return Err("declaration contract changed");
+    }
+
+    changes.includeModules(current, changed)?;
+    if interrupt.check() {
+        return Err("request cancelled");
+    }
+
+    let store = clone(previous.view.store);
+    let sdk = new SdkDeclarationState {
+        captureHeaders: true, consumeUnchanged: true,
+        headers: clone(previous.headers),
+        changed: clone(changed)
+    };
+
+    let lexer = hook;
+    const input = match prepareProjectKindsWithTokens(
+        store,
+        graph,
+        project,
+        lexer,
+        [],
+        tokens,
+        sdk
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(error.message);
+        },
+    };
+
+    if interrupt.check() {
+        return Err("request cancelled");
+    }
+
+    let reuse = sdk.headers.length == previous.headers.length;
+    const modules = changed.keys();
+    for (let i = 0; reuse && i < modules.length; i += 1) {
+        const module = modules[i];
+        reuse = reusableHeader(sdk.headers[module], previous.headers[module]);
+    }
+
+    let frontend = match reuse {
+        true => clone(previous.view.frontend),
+        false => match finalizeProjectFrontend(store, graph, input) {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(error.message);
+            },
+        },
+    };
+
+    if reuse {
+        relocateDeclarations(frontend, sdk.headers, modules)?;
+    } else {
+        frontend.catalog.world.restoreTypeCatalogs(
+            store,
+            previous.index.nominals,
+            previous.index.schemas
+        )?;
+    }
+
+    let checker = match ProjectChecker<NominalFrontend<CheckedSignatures>, Hook>.makeBorrowed(
+        store,
+        graph,
+        project,
+        project.scopeCatalogView(),
+        frontend.declarations,
+        [],
+        lexer,
+        clone(input.tokens)
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(error.message);
+        },
+    };
+
+    checker.setCancellation(() => interrupt.check());
+    checkRevisionBodies(checker, graph, store, frontend, current, changes, issue)?;
+    if interrupt.check() {
+        return Err("request cancelled");
+    }
+
+    const bodies = checker.checkedView();
+    const defaults = checker.checkedDefaultsView();
+    const lambdas = checker.checkedLambdasView();
+    const imports = revisionImports(current, changes, bodies, defaults, lambdas, false, false)?;
+    if defaults.length != 0 || checker.retainedConflict() {
+        return Err("additional initializer or changed callee");
+    }
+
+    for (let i = 0; i < bodies.length; i += 1) {
+        const facts = &bodies[i].state.checked;
+        if facts.awaitsView().length != 0 || facts.dynamicRequestsView().length != 0
+            || facts.workerEntries().length != 0 {
+            return Err("runtime planning required");
+        }
+    }
+
+    for (let i = 0; i < lambdas.length; i += 1) {
+        const facts = &lambdas[i].state.checked;
+        if lambdas[i].asynchronous || facts.awaitsView().length != 0
+            || facts.dynamicRequestsView().length != 0 || facts.workerEntries().length != 0 {
+            return Err("closure requires runtime planning");
+        }
+    }
+
+    const boundaries = match planProjectBoundaries(graph, store, bodies, lambdas, defaults) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(error.message);
+        },
+    };
+
+    validateProjectBoundaries(store, frontend.catalog.world, boundaries)?;
+    let dynamic = NativeDynamicPlan.make();
+    dynamic.seal()?;
+    const validation = validateReferenceRevision(
+        store,
+        frontend.catalog.world,
+        graph,
+        bodies,
+        lambdas,
+        defaults,
+        dynamic,
+        current.nodes,
+        changes.affected,
+        imports,
+        issue
+    );
+    match validation {
+        Ok(_) => {},
+        Err(message) => {
+            // Revisit opaque callees before publishing a potential escape.
+            if previous.conservative { issue = null; }
+            return Err(message);
+        },
+    }
+    if interrupt.check() {
+        return Err("request cancelled");
+    }
+
+    const display = checkedDisplay(index, graph, bodies, lambdas);
+    enrichChecked(
+        index,
+        graph,
+        project,
+        previous.macros.scopeCatalogView(),
+        store,
+        frontend.catalog.world,
+        frontend.declarations,
+        previous.view.display,
+        display,
+        changed
+    );
+    if reuse { patch.captureRanges(frontend, modules.length); }
+    return Ok(null);
+}

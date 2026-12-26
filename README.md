@@ -42,3 +42,8 @@ Standard packages keep their entry point in a package directory. For example, `s
 ~~~sh
 TEYRA="$PWD/build/teyra" tools/conformance_all.sh
 ~~~
+
+## License
+
+Teyra and its VS Code extension are available under the [MIT License](LICENSE).
+Third-party components retain their own licenses and copyright notices.

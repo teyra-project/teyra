@@ -2,19 +2,21 @@
 set -euo pipefail
 
 task_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-work_root="$(cd "$task_root/../.." && pwd)"
+work_root="$task_root/.build/test-locks"
+mkdir -p "$work_root"
 sdk=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}
 ndk="$sdk/ndk/27.1.12297006"
-compiler="${TEYRA:-$work_root/verify-pipeline-010-attempt-3/generation-2}"
+compiler="$(command -v "${TEYRA:-teyra}")"
 clang="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android33-clang"
 adb="$sdk/platform-tools/adb"
 emulator="$sdk/emulator/emulator"
 build_tools="$sdk/build-tools/36.0.0"
 android_jar="$sdk/platforms/android-33/android.jar"
-java_home="/Library/Java/JavaVirtualMachines/jdk-25.jdk/Contents/Home"
+java_home="${JAVA_HOME:-$(/usr/libexec/java_home)}"
 javac="$java_home/bin/javac"
 d8="$build_tools/d8"
-avd="Pixel_8_Pro_API_TiramisuPrivacySandbox"
+avd="${TEYRA_ANDROID_AVD:-$("$emulator" -list-avds | awk '/[Aa][Pp][Ii][-_ ]?(33|Tiramisu)/ && !found { print; found=1 }')}"
+[[ -n "$avd" ]] || { echo "Set TEYRA_ANDROID_AVD to an API 33 virtual device" >&2; exit 2; }
 device="emulator-5554"
 package="dev.teyra.mob01host"
 slot="${TEYRA_NATIVE_SLOT:-H}"
@@ -30,7 +32,7 @@ if ! mkdir "$lock"; then
   printf 'native slot %s is busy\n' "$slot" >&2
   exit 73
 fi
-printf 'agent=strong08_mobile\npid=%s\ntask=MOB01-RECREATE\n' "$$" > "$lock/owner"
+printf 'pid=%s\ncheck=android-recreate\n' "$$" > "$lock/owner"
 
 bounded_command() {
   local output_path="$1"

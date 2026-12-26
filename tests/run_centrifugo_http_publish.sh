@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 task_dir="$(cd "$(dirname "$0")/.." && pwd)"
-work_root="$(cd "$task_dir/../.." && pwd)"
+compiler="$(command -v "${TEYRA:-teyra}")" || { echo "Set TEYRA to a compiler executable" >&2; exit 2; }
+centrifugo="$(command -v "${CENTRIFUGO_BIN:-centrifugo}")" || { echo "Set CENTRIFUGO_BIN to a server executable" >&2; exit 2; }
+work_root="$task_dir/.build/test-locks"
+mkdir -p "$work_root"
 slot="$work_root/native-slot-F.lock"
 if ! mkdir "$slot" 2>/dev/null; then echo "native slot F is busy" >&2; exit 90; fi
 printf 'task=DB08-SERVER-PUBLISH slot=F pid=%s\n' "$$" > "$slot/owner"
@@ -13,9 +16,7 @@ port=27896
 server_pid=""
 api_key=""
 trace="$logs/db08-server-publish-runner.trace"
-compiler="$work_root/verify-pipeline-006-attempt-3-continuation/generation-2"
-centrifugo="${CENTRIFUGO_BIN:-/tmp/teyra-centrifugo-db07/centrifugo}"
-probe="$task_dir/.http-publish-probe"
+probe="$tmp/probe"
 client="$probe/out/centrifugo-http-publish"
 cleanup() {
   local task_exit=$?

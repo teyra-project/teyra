@@ -132,8 +132,41 @@ def compile_case(cli, root, name, source, flags=(), fail=None, *, android=False)
     return sizes["layer0"]
 
 
+def mounted_jsx(compiler):
+    # The native call graph cannot see every nested signal callback.
+    # Exercise actual mount and refresh on a bounded Darwin thread before
+    # selecting the iOS cross toolchain, keeping process exits observable.
+    fixture = Path(__file__).parent / "fixtures/ios-jsx-stack.te"
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        (work / "probe.te").write_bytes(fixture.read_bytes())
+        library = work / "probe.dylib"
+        env = os.environ.copy()
+        env.pop("SDKROOT", None)
+        subprocess.run([compiler, "build", "probe.te", "--lib", "--dev", "-o", library],
+                       cwd=work, env=env, check=True, timeout=180)
+        probe = """import ctypes
+import sys
+import threading
+
+check = ctypes.CDLL(sys.argv[1]).checkMount
+check.argtypes = []
+check.restype = ctypes.c_int32
+threading.stack_size(1024 * 1024)
+results = []
+worker = threading.Thread(target=lambda: results.append(check()))
+worker.start()
+worker.join()
+if results != [0]:
+    sys.exit(f"nested JSX lost its rendering context or failed to refresh: {results}")
+"""
+        subprocess.run([sys.executable, "-c", probe, library], cwd=work, env=env,
+                       check=True, timeout=30)
+
+
 if __name__ == "__main__":
     compiler = Path(sys.argv[1]).resolve()
+    mounted_jsx(compiler)
     sdk = ["xcrun", "--sdk", "iphoneos"]
     os.environ["SDKROOT"] = subprocess.check_output(sdk + ["--show-sdk-path"], text=True).strip()
     os.environ["TEYRA_CLANG"] = subprocess.check_output(sdk + ["--find", "clang"], text=True).strip()

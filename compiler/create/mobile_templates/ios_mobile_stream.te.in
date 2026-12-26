@@ -1,0 +1,304 @@
+import Foundation
+import Network
+import Security
+import CryptoKit
+
+// NWConnection owns the work queue. The language runtime may borrow a buffer
+// only during step(). Completion handlers own their data and never invoke Teyra.
+@objc(TeyraMobileStream)
+final class TeyraMobileStream: NSObject, @unchecked Sendable {
+    private static let chunk = 65536
+    private static let eof: Int32 = -1, io: Int32 = -2, tlsFailure: Int32 = -3
+    private static let closed: Int32 = -4, timeout: Int32 = -5
+    private let queue = DispatchQueue(label: "teyra.net.stream", qos: .userInitiated)
+    private let lock = NSLock()
+    private var connection: NWConnection?
+    private var state: Int32 = 0
+    private var metadata: Data?
+    private var incoming: Data?
+    private var end: Int32 = 0
+    private var written: Int32 = 0
+
+    @objc(openHost:port:secure:protocols:authority:certificate:key:timeout:)
+    static func open(host: String, port: Int32, secure: Int32, protocols: String,
+                     authority: String, certificate: String, key: String, timeout: Int32) -> TeyraMobileStream? {
+        guard let number = UInt16(exactly: port), let endpoint = NWEndpoint.Port(rawValue: number),
+              !host.isEmpty, timeout > 0 else { return nil }
+        let service = TeyraMobileStream()
+        service.queue.async { [weak service] in
+            service?.connect(host: host, port: endpoint, secure: secure != 0,
+                             protocols: protocols, authority: authority, certificate: certificate, key: key, timeout: timeout)
+        }
+        return service
+    }
+
+    private static func file(_ path: String) -> Data? {
+        guard let input = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else { return nil }
+        defer { try? input.close() }
+        guard let bytes = try? input.read(upToCount: 4194305), !bytes.isEmpty, bytes.count <= 4194304
+        else { return nil }
+        return bytes
+    }
+
+    // Security accepts PKCS#1 for RSA. A PKCS#8 PrivateKeyInfo contains
+    // this representation in its privateKey OCTET STRING. Only unwrap the
+    // bounded DER envelope here. Security parses and validates the key.
+    private static func rsaContents(_ der: Data) -> Data? {
+        var index = 0
+        func field(_ tag: UInt8, within limit: Int) -> Range<Int>? {
+            guard index + 2 <= limit, der[index] == tag else { return nil }
+            var size = Int(der[index + 1])
+            index += 2
+            if size >= 128 {
+                let width = size & 127
+                guard (1...4).contains(width), index + width <= limit, der[index] != 0 else { return nil }
+                size = 0
+                for _ in 0..<width {
+                    size = (size << 8) | Int(der[index])
+                    index += 1
+                }
+                guard size >= 128 else { return nil }
+            }
+            guard size <= limit - index else { return nil }
+            let result = index..<(index + size)
+            index += size
+            return result
+        }
+        guard let sequence = field(0x30, within: der.count), index == der.count else { return nil }
+        index = sequence.lowerBound
+        guard let version = field(2, within: der.count), der[version].elementsEqual([0]),
+              let identifier = field(0x30, within: der.count),
+              der[identifier].elementsEqual([6,9,42,134,72,134,247,13,1,1,1,5,0]),
+              let key = field(4, within: der.count), index == der.count else { return nil }
+        return der.subdata(in: key)
+    }
+
+    // Parse complete, bounded PEM blocks. Reject unexpected material
+    // between blocks and require exactly one block for a private key.
+    private static func pem(_ data: Data, label: String) -> [Data]? {
+        guard let text = String(data: data, encoding: .ascii) else { return nil }
+        let begin = "-----BEGIN \(label)-----", end = "-----END \(label)-----"
+        var remaining = text[...]
+        var result: [Data] = []
+        while !remaining.isEmpty {
+            remaining = remaining.drop(while: { $0.isWhitespace })
+            if remaining.isEmpty { break }
+            guard remaining.hasPrefix(begin) else { return nil }
+            remaining = remaining.dropFirst(begin.count)
+            guard let finish = remaining.range(of: end),
+                  let body = Data(base64Encoded: remaining[..<finish.lowerBound].filter { !$0.isWhitespace }),
+                  !body.isEmpty else { return nil }
+            result.append(body)
+            remaining = remaining[finish.upperBound...]
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    private static func privateKey(_ path: String, leaf: SecCertificate) -> SecKey? {
+        guard let bytes = file(path), let publicKey = SecCertificateCopyKey(leaf),
+              let attributes = SecKeyCopyAttributes(publicKey) as? [String: Any],
+              let type = attributes[kSecAttrKeyType as String] as? String else { return nil }
+        let der: Data
+        if bytes.first == 0x30 {
+            der = bytes
+        } else {
+            guard let keys = pem(bytes, label: "PRIVATE KEY"), keys.count == 1 else { return nil }
+            der = keys[0]
+        }
+        let material: Data
+        if type == (kSecAttrKeyTypeRSA as String) {
+            guard let data = rsaContents(der) else { return nil }
+            material = data
+        } else if type == (kSecAttrKeyTypeECSECPrimeRandom as String) {
+            guard let key = (try? P256.Signing.PrivateKey(derRepresentation: der).x963Representation)
+                    ?? (try? P384.Signing.PrivateKey(derRepresentation: der).x963Representation)
+                    ?? (try? P521.Signing.PrivateKey(derRepresentation: der).x963Representation)
+            else { return nil }
+            material = key
+        } else {
+            return nil
+        }
+        let params: [CFString: Any] = [kSecAttrKeyType: type, kSecAttrKeyClass: kSecAttrKeyClassPrivate]
+        return SecKeyCreateWithData(material as CFData, params as CFDictionary, nil)
+    }
+
+    private static func identity(certificate: String, key: String) -> sec_identity_t? {
+        guard let chain = certificates(certificate), let leaf = chain.first,
+              let privateKey = privateKey(key, leaf: leaf),
+              let expected = SecCertificateCopyKey(leaf), let actual = SecKeyCopyPublicKey(privateKey),
+              let first = SecKeyCopyExternalRepresentation(expected, nil),
+              let second = SecKeyCopyExternalRepresentation(actual, nil), CFEqual(first, second),
+              let pair = SecIdentityCreate(nil, leaf, privateKey) else { return nil }
+        if chain.count == 1 { return sec_identity_create(pair) }
+        return sec_identity_create_with_certificates(pair, chain as CFArray)
+    }
+
+    private static func certificates(_ path: String) -> [SecCertificate]? {
+        guard let data = file(path) else { return nil }
+        if let certificate = SecCertificateCreateWithData(nil, data as CFData) { return [certificate] }
+        guard let blocks = pem(data, label: "CERTIFICATE") else { return nil }
+        var result: [SecCertificate] = []
+        for der in blocks {
+            guard let certificate = SecCertificateCreateWithData(nil, der as CFData) else { return nil }
+            result.append(certificate)
+        }
+        return result
+    }
+
+    private func connect(host: String, port: NWEndpoint.Port, secure: Bool,
+                         protocols: String, authority: String, certificate: String, key: String, timeout: Int32) {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.connectionTimeout = (Int(timeout) + 999) / 1000
+        var tls: NWProtocolTLS.Options?
+        if secure {
+            let settings = NWProtocolTLS.Options()
+            let options = settings.securityProtocolOptions
+            sec_protocol_options_set_tls_server_name(options, host)
+            for name in protocols.split(separator: "\n") {
+                sec_protocol_options_add_tls_application_protocol(options, String(name))
+            }
+            if !certificate.isEmpty || !key.isEmpty {
+                guard let client = Self.identity(certificate: certificate, key: key) else {
+                    stop(Self.tlsFailure)
+                    return
+                }
+                sec_protocol_options_set_local_identity(options, client)
+            }
+            if !authority.isEmpty {
+                guard let trusted = Self.certificates(authority) else { stop(Self.tlsFailure); return }
+                sec_protocol_options_set_verify_block(options, { _, trust, complete in
+                    let server = sec_trust_copy_ref(trust).takeRetainedValue()
+                    let policy = SecPolicyCreateSSL(true, host as CFString)
+                    guard SecTrustSetPolicies(server, policy) == errSecSuccess,
+                          SecTrustSetAnchorCertificates(server, trusted as CFArray) == errSecSuccess,
+                          SecTrustSetAnchorCertificatesOnly(server, true) == errSecSuccess else {
+                        complete(false)
+                        return
+                    }
+                    complete(SecTrustEvaluateWithError(server, nil))
+                }, queue)
+            }
+            tls = settings
+        }
+        let socket = NWConnection(host: NWEndpoint.Host(host), port: port, using: NWParameters(tls: tls, tcp: tcp))
+        socket.stateUpdateHandler = { [weak self, weak socket] change in
+            guard let self, let socket else { return }
+            switch change {
+            case .ready:
+                self.opened(socket, secure: secure)
+            case .waiting(.tls), .failed(.tls):
+                self.stop(Self.tlsFailure)
+            case .failed:
+                self.stop(Self.io)
+            case .cancelled:
+                self.stop(Self.closed)
+            default:
+                break
+            }
+        }
+        lock.lock()
+        guard state == 0 else { lock.unlock(); socket.cancel(); return }
+        connection = socket
+        socket.start(queue: queue)
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + .milliseconds(Int(timeout))) { [weak self] in
+            self?.stop(Self.timeout, pendingOnly: true)
+        }
+    }
+
+    private func opened(_ socket: NWConnection, secure: Bool) {
+        var proof: Data?
+        if secure {
+            guard let tls = socket.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata
+            else { stop(Self.tlsFailure); return }
+            let info = tls.securityProtocolMetadata
+            var digest: Data?
+            let success = sec_protocol_metadata_access_peer_certificate_chain(info) { certificate in
+                if digest == nil {
+                    let leaf = sec_certificate_copy_ref(certificate).takeRetainedValue()
+                    let bytes = SecCertificateCopyData(leaf) as Data
+                    digest = Data(SHA256.hash(data: bytes))
+                }
+            }
+            guard success, var bytes = digest else { stop(Self.tlsFailure); return }
+            if let selected = sec_protocol_metadata_get_negotiated_protocol(info) {
+                bytes.append(contentsOf: String(cString: selected).utf8)
+            }
+            proof = bytes
+        }
+        lock.lock()
+        guard state == 0 else { lock.unlock(); return }
+        metadata = proof
+        state = 1
+        lock.unlock()
+        receive(socket)
+    }
+
+    // Do not arm another receive until the owner has consumed this chunk.
+    private func receive(_ socket: NWConnection) {
+        socket.receive(minimumIncompleteLength: 1, maximumLength: Self.chunk) { [weak self, weak socket] data, _, complete, error in
+            guard let self, let socket else { return }
+            self.lock.lock()
+            guard self.state > 0 else { self.lock.unlock(); return }
+            self.end = error != nil ? Self.io : (complete ? Self.eof : 0)
+            if let data, !data.isEmpty { self.incoming = data }
+            let again = self.end == 0 && self.incoming == nil
+            self.lock.unlock()
+            if again { self.receive(socket) }
+        }
+    }
+
+    private func stop(_ reason: Int32, pendingOnly: Bool = false) {
+        lock.lock()
+        guard state >= 0, !pendingOnly || state == 0 else { lock.unlock(); return }
+        state = reason
+        let socket = connection
+        connection = nil
+        lock.unlock()
+        socket?.cancel()
+    }
+
+    @objc(step:buffer:length:)
+    func step(_ operation: Int32, buffer: UnsafeMutableRawPointer?, length: Int32) -> Int32 {
+        if operation == 4 { stop(Self.closed); return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        if state <= 0 || operation == 0 { return state }
+        guard let socket = connection else { return Self.closed }
+        switch operation {
+        case 1:
+            guard let data = incoming else { return end }
+            guard let buffer else { return Int32(data.count) }
+            guard data.count <= Int(length) else { return Self.io }
+            data.copyBytes(to: buffer.assumingMemoryBound(to: UInt8.self), count: data.count)
+            incoming = nil
+            if end == 0 { queue.async { [weak self] in self?.receive(socket) } }
+            return Int32(data.count)
+        case 2:
+            if written < 0 { return 0 }
+            if written > 0 {
+                let result = written
+                written = 0
+                return result
+            }
+            guard let buffer, length > 0, length <= Self.chunk else { return Self.io }
+            let data = Data(bytes: buffer, count: Int(length))
+            written = -1
+            socket.send(content: data, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                if error != nil { self.stop(Self.io); return }
+                self.lock.lock()
+                self.written = length
+                self.lock.unlock()
+            })
+            return 0
+        case 3:
+            guard let buffer, let metadata, metadata.count <= Int(length) else { return Self.tlsFailure }
+            metadata.copyBytes(to: buffer.assumingMemoryBound(to: UInt8.self), count: metadata.count)
+            return Int32(metadata.count)
+        default:
+            return Self.io
+        }
+    }
+}

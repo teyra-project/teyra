@@ -1,47 +1,202 @@
-# Teyra
+<p align="center">
+  <img src=".github/assets/teyra.svg" width="88" height="88" alt="">
+</p>
 
-Teyra is a native programming language with checked ownership, asynchronous I/O, JSX, and a reactive standard library. Its toolchain includes a formatter, linter, test runner, and language server.
+<h1 align="center">Teyra</h1>
 
-**Release Preview · 0.106.0**
+<p align="center">
+  A native language for <b>CLI tools, servers and apps</b>.<br>
+  Checked ownership, asynchronous I/O and reactive JSX.
+</p>
 
-- [The Teyra Book](https://movpushmov.dev/teyra-language/en/book/)
-- [SDK guides](https://movpushmov.dev/teyra-language/en/sdk/)
-- [Установка и документация](https://movpushmov.dev/teyra-language/)
-- [Release previews](https://github.com/teyra-project/teyra/releases)
+<p align="center">
+  <a href="https://github.com/teyra-project/teyra/releases"><img src="https://img.shields.io/badge/Release%20Preview-0.106.0-8054CF" alt="Release Preview 0.106.0"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/CLI-macOS%20%7C%20Linux%20%7C%20Windows-8054CF" alt="CLI for macOS, Linux and Windows"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8054CF" alt="MIT License"></a>
+</p>
+
+<p align="center">
+  <a href="https://movpushmov.dev/teyra-language/en/"><b>Website</b></a> ·
+  <a href="https://movpushmov.dev/teyra-language/en/book/"><b>Teyra Book</b></a> ·
+  <a href="https://movpushmov.dev/teyra-language/en/sdk/" title="SDK guides">SDK</a> ·
+  <a href="https://movpushmov.dev/teyra-language/en/sdk/api/" title="API reference">API</a> ·
+  <a href="CHANGELOG.md">What’s&nbsp;new</a>
+</p>
+
+<p align="center">
+  <b>English</b> · <a href="README.ru.md">Русский</a>
+</p>
+
+<p align="center">
+  <img src=".github/assets/orbit.svg" width="900"
+       alt="A Teyra program derives launch status from the fuel level. Running teyra run prints Fueling, then Ready.">
+</p>
+
+<p align="center">
+  <sub>At 40% fuel, the status is <code>Fueling</code>. Set the level to 100% and it becomes <code>Ready</code>.
+  <a href="#quick-start">Run this example →</a></sub>
+</p>
+
+Teyra’s compiler is written in Teyra. The same `teyra` command that runs a single `.te` file
+can build the compiler from source.
+
+## Contents
+
+- [Highlights](#highlights)
+- [Install](#install) — [macOS and Linux](#macos-and-linux) · [Windows](#windows)
+- [Quick start](#quick-start)
+- [Standard library](#standard-library) · [Developer tools](#developer-tools)
+- [Build the compiler](#build-the-compiler) · [Tests](#tests)
+- [Project structure](#project-structure)
+- [Releases](#releases) · [License](#license)
+
+## Highlights
+
+**Ownership in the signature.** A function can borrow a value with `&T`, modify it through
+`&mut T` or take ownership with `&move T`. The compiler checks how the caller uses the value
+afterwards. [Learn about ownership](https://movpushmov.dev/teyra-language/en/book/ownership/)
+
+**Reactive state outside the UI.** Derive a value with `store.map` and it stays in sync
+with its source. The example above uses that in a terminal. A JSX component can read
+the same state to display the result.
+
+**JSX in ordinary `.te` files.** Write a component as a function, pass its inputs as
+properties and nest children directly in the markup. The language server can take you
+from a tag to its definition.
 
 ## Install
 
-For macOS or Linux, use the Preview installer from a terminal.
+The installer adds `teyra` to your PATH. You’ll also need Clang and your platform’s native
+toolchain to compile programs. [Installation guide](https://movpushmov.dev/teyra-language/en/book/getting-started/)
 
-~~~sh
+### macOS and Linux
+
+```sh
 curl -fsSL https://movpushmov.dev/teyra-language/install.sh | sh
-~~~
+```
 
-For Windows, use PowerShell.
+### Windows
 
-~~~powershell
+Run in PowerShell.
+
+```powershell
 irm https://movpushmov.dev/teyra-language/install.ps1 | iex
-~~~
+```
 
-Open a new terminal and run `teyra --version`. Use `teyra self-update` to update the installation.
+### Verify and update
+
+Open a new terminal and run `teyra --version`. To update later, run `teyra self-update`.
+
+## Quick start
+
+Create a command-line project.
+
+```sh
+teyra create orbit --type cli
+cd orbit
+```
+
+Replace `src/main.te` with the example from the illustration.
+
+```te
+import { print } from "std/io";
+import { store } from "std/reactivity";
+
+fn main() {
+    const fuel = store(40);
+    const status = fuel.map(level => level >= 80 ? "Ready" : "Fueling");
+    print(status.get());
+    const next = match fuel.set(100) {
+        Ok(_) => status.get(),
+        Err(reason) => reason
+    };
+
+    print(next);
+}
+```
+
+From the directory containing `project.json`, start the program.
+
+```sh
+teyra run
+```
+
+You should see two lines.
+
+```text
+Fueling
+Ready
+```
+
+Try changing `fuel.set(100)` to `fuel.set(70)`. Both lines now read `Fueling` because
+the threshold is 80.
+
+## Standard library
+
+| Task | Package | Guide |
+| --- | --- | --- |
+| Derive state from other values | [`std/reactivity`](std/reactivity/) | [Stores and derived values](https://movpushmov.dev/teyra-language/en/sdk/state/reactivity/) |
+| Compose and validate fields | [`std/forms`](std/forms/) | [Forms](https://movpushmov.dev/teyra-language/en/sdk/state/forms/) |
+| Send an HTTP request | [`std/net`](std/net/) | [Fetch](https://movpushmov.dev/teyra-language/en/sdk/network/fetch/) |
+| Read a JSON response | [`std/json`](std/json/) | [JSON](https://movpushmov.dev/teyra-language/en/sdk/system/json/) |
+| Build a native interface | [`std/ui`](std/ui/) | [JSX](https://movpushmov.dev/teyra-language/en/sdk/ui/jsx/) · [Animation](https://movpushmov.dev/teyra-language/en/sdk/ui/animation/) |
+
+## Developer tools
+
+| Command | What it does |
+| --- | --- |
+| `teyra check` | Check types and ownership without building an executable |
+| `teyra fmt src/main.te` | Format a file in place |
+| `teyra lint src/main.te` | Check a file for lint issues |
+| `teyra test tests` | Run the project’s tests |
+| `teyra run --dev` | Run a development build |
+| `teyra build --prod` | Build an optimized executable |
+
+The [VS Code extension](extensions/vscode/README.md) adds completion, inferred type hints,
+diagnostics, formatting and go to definition for symbols, imports and JSX components.
 
 ## Build the compiler
 
-Use an installed Teyra Preview compiler, Clang, and the native toolchain for your host.
+Use Clang, your platform’s native toolchain and a Teyra compiler that understands the
+syntax in your checkout. For `v0.106.0-preview.6`, use the [matching source tag](https://github.com/teyra-project/teyra/tree/v0.106.0-preview.6).
+The current `main` branch uses newer syntax.
 
-~~~sh
+From the repository root on macOS or Linux, run these commands.
+
+```sh
 mkdir -p build
 teyra build compiler/main.te --prod -o build/teyra
 ./build/teyra --version
-~~~
+```
 
-The implementation lives in `compiler/`, the standard library in `std/`, platform runtime code in `native/` and `runtime/`, and automated tests in `tests/` and `compiler/tests/`.
+### Tests
 
-Standard packages keep their entry point in a package directory. For example, `std/text` loads `std/text/index.te`. Package tests and probes live beside their implementation. Developer manifests in `std/overlays/` set `sourceRoot` to `..` to select the library tree.
+Run the conformance suite with the compiler you just built.
 
-~~~sh
+```sh
 TEYRA="$PWD/build/teyra" tools/conformance_all.sh
-~~~
+```
+
+## Project structure
+
+| Path | Contents |
+| --- | --- |
+| [`compiler/`](compiler/) | Parser, type checker, ownership analysis and code generation |
+| [`std/`](std/) | Standard library packages with their tests and probes |
+| [`native/`](native/) · [`runtime/`](runtime/) | Platform integrations and runtime support |
+| [`extensions/`](extensions/) | Editor integrations and language server |
+| [`tests/`](tests/) · [`compiler/tests/`](compiler/tests/) | Test suites and compiler regressions |
+| [`tools/`](tools/) | Build, release and conformance scripts |
+
+An import of `std/text` resolves to [`std/text/index.te`](std/text/index.te).
+Development manifests in [`std/overlays/`](std/overlays/) set `sourceRoot` to `..`
+to load packages from this checkout.
+
+## Releases
+
+[Release previews](https://github.com/teyra-project/teyra/releases) include the compiler and SDK.
+Preview updates can change source compatibility. Check the [changelog](CHANGELOG.md)
+before upgrading.
 
 ## License
 

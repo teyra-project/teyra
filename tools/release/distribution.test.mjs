@@ -151,11 +151,17 @@ test('home paths in LLVM, native symbols and wide strings block publication', as
   const hex = Buffer.from(value).toString('hex');
   for (const bytes of [Buffer.from(value), Buffer.from(hex), Buffer.from(hex.toUpperCase()), Buffer.from(value, 'utf16le')]) {
     await writeFile(file, Buffer.concat([Buffer.alloc(1024 * 1024 - 3), bytes]));
-    await assert.rejects(checkBuildPaths(file), /Personal build path in compiler/);
+    await assert.rejects(checkBuildPaths(file), error => {
+      assert.match(error.message, /Personal build path in compiler \(user profile, (UTF-8|UTF-16LE|hex), byte 1048573\)/);
+      assert.ok(!error.message.includes('example') && !error.message.includes(dir));
+      return true;
+    });
   }
   for (const encoding of ['utf8', 'utf16le']) {
-    await writeFile(file, Buffer.from('C:\\Users\\example\\AppData\\Local\\Temp\\teyra-package-test', encoding));
-    await assert.rejects(checkBuildPaths(file), /Personal build path/);
+    for (const base of ['Users', 'users']) {
+      await writeFile(file, Buffer.from('C:\\' + base + '\\example\\AppData\\Local\\Temp\\teyra-package-test', encoding));
+      await assert.rejects(checkBuildPaths(file), /Windows profile/);
+    }
     await writeFile(file, Buffer.from('src/screens/home/view/screen.te', encoding));
     await checkBuildPaths(file);
     await writeFile(file, Buffer.from('module:22:/home/example/src/main.te', encoding));

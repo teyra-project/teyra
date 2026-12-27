@@ -63,6 +63,7 @@ export struct TransferPlatformPlan {
     source: string;
     destination: string;
     expectedBytes: u64;
+    offsetBytes: u64;
     etag: string | null;
     digestSha256: string | null;
     resumable: bool;
@@ -70,27 +71,19 @@ export struct TransferPlatformPlan {
     command: string;
     arguments: string[];
 }
-fn digest(value: &string | null): bool {
-    match value {
-        text: string => {
-            if text.length != 64 { return false; }
-            let index = 0;
-            while index < text.length {
-                const unit = unitAt(&text, index);
-                if !(unit >= 48 && unit <= 57 || unit >= 97 && unit <= 102) { return false; }
-                index += 1;
-            }
-            return true;
-        }, null => { return true; },
-    }
-    return false;
-}
+
+
 export fn transferPlatformPlan(platform: &string, descriptor: &TransferDescriptor, nowMillis: i64): Result<TransferPlatformPlan, string> {
     validateTransferDescriptor(descriptor, nowMillis)?;
     const support = transferPlatformSupportV2(platform)?;
     const sessionIdentifier = "teyra.transfer." + descriptor.identifier;
     if !sessionText(&sessionIdentifier) { return Err("transfer session identifier is invalid"); }
-    if !digest(&descriptor.digestSha256) { return Err("transfer digest is invalid"); }
+    if descriptor.state == TransferState.Cancelled || descriptor.state == TransferState.Completed || descriptor.state == TransferState.Failed {
+        return Err("cannot start a terminal transfer");
+    }
+    if (descriptor.state == TransferState.Retry || descriptor.state == TransferState.Pending) && nowMillis < descriptor.nextAttemptMillis {
+        return Err("transfer attempt is not due");
+    }
     let command = "NSURLSession";
     let arguments: string[] = [];
     if support.kind == TransferPlatformKind.WindowsBits {
@@ -118,7 +111,7 @@ export fn transferPlatformPlan(platform: &string, descriptor: &TransferDescripto
     return Ok(new TransferPlatformPlan {
         kind: support.kind, identifier: clone(descriptor.identifier), sessionIdentifier: sessionIdentifier,
         direction: descriptor.direction, source: clone(descriptor.source), destination: clone(descriptor.destination),
-        expectedBytes: descriptor.totalBytes, etag: clone(descriptor.etag), digestSha256: clone(descriptor.digestSha256),
+        expectedBytes: descriptor.totalBytes, offsetBytes: descriptor.offsetBytes, etag: clone(descriptor.etag), digestSha256: clone(descriptor.digestSha256),
         resumable: support.resumable, discretionary: descriptor.retry.strategy != TransferRetryStrategy.None,
         command: command, arguments: arguments
     });
@@ -135,81 +128,106 @@ export fn unsupportedBackgroundTransferPort(): BackgroundTransferPort => new Bac
     pause: token => Err("background transfer host is not installed"),
     cancel: token => Err("background transfer host is not installed")
 };
-struct _BackgroundCell {active: bool; token: u64; state: TransferState; progress: u64; lastError: string | null;}
+// The controller is the only source of truth for progress and state.
+// Serialize host operations without holding a state guard across callbacks.
+struct _BackgroundCell { token: u64; busy: bool; }
+
 export struct BackgroundTransfer {
     private _controller: TransferController;
     private _port: BackgroundTransferPort;
     private _plan: TransferPlatformPlan;
     private _state: Shared<_BackgroundCell>;
 }
+
 export fn backgroundTransfer(platform: &string, descriptor: &TransferDescriptor, port: BackgroundTransferPort, nowMillis: i64): Result<BackgroundTransfer, string> {
     const plan = transferPlatformPlan(platform, descriptor, nowMillis)?;
     const controller = transferController(descriptor, nowMillis)?;
+    controller.begin(nowMillis)?;
     const token = port.create(&plan)?;
     if token == u64(0) { return Err("background transfer returned an invalid token"); }
-    controller.begin(nowMillis)?;
     return Ok(new BackgroundTransfer {
         _controller: controller, _port: port, _plan: plan,
-        _state: share(new _BackgroundCell {active: true, token: token, state: TransferState.Running, progress: u64(0), lastError: null})
+        _state: share(new _BackgroundCell {token: token, busy: false})
     });
 }
+
+fn _claim(job: &BackgroundTransfer, closing: bool): Result<u64, string> {
+    return write(job._state, cell => {
+        if cell.busy { return Err("a background transfer operation is in progress"); }
+        if cell.token == u64(0) {
+            if closing { return Ok(u64(0)); }
+            return Err("background transfer is closed");
+        }
+        cell.busy = true;
+        return Ok(cell.token);
+    });
+}
+
+fn _release(job: &BackgroundTransfer) {
+    write(job._state, cell => { cell.busy = false; });
+}
+
 export fn BackgroundTransfer.plan(self: &Self): TransferPlatformPlan => clone(self._plan);
-export fn BackgroundTransfer.progress(self: &Self): u64 => read(self._state, cell => cell.progress);
-// The host reports a completed byte range. Offsets must advance the checked
-// controller; an invalid offset fails the transfer without emitting a
-// synthetic completion.
+export fn BackgroundTransfer.progress(self: &Self): u64 => self._controller.descriptor().offsetBytes;
+export fn BackgroundTransfer.state(self: &Self): TransferState => self._controller.descriptor().state;
+export fn BackgroundTransfer.lastError(self: &Self): string | null => self._controller.descriptor().lastError;
+
 export fn BackgroundTransfer.advance(self: &Self, offset: u64): Result<TransferProgress, string> {
-    if !read(self._state, cell => cell.active) { return Err("background transfer is closed"); }
-    const progress = self._controller.advance(offset)?;
-    write(self._state, cell => {cell.progress = offset; cell.state = TransferState.Running;});
-    return Ok(progress);
+    _claim(self, false)?;
+    defer { _release(self); }
+    return self._controller.advance(offset);
 }
+
 export fn BackgroundTransfer.pause(self: &Self): Result<null, string> {
-    self._controller.pause()?;
-    const token = read(self._state, cell => cell.token);
+    const token = _claim(self, false)?;
+    defer { _release(self); }
+    const state = self.state();
+    if state == TransferState.Paused { return Ok(null); }
+    if state != TransferState.Running { return Err("transfer is not running"); }
     self._port.pause(token)?;
-    write(self._state, cell => {cell.state = TransferState.Paused;});
-    return Ok(null);
+    return self._controller.pause();
 }
+
 export fn BackgroundTransfer.resume(self: &Self, remoteTotal: u64, remoteEtag: string | null, nowMillis: i64): Result<null, string> {
-    self._controller.resume(remoteTotal, remoteEtag, nowMillis)?;
-    const token = read(self._state, cell => cell.token);
+    const token = _claim(self, false)?;
+    defer { _release(self); }
+    // Check the validators before contacting the host. A rejected request
+    // must retain the original paused/retry state, including its deadline.
+    const previous = self._controller.descriptor();
+    const attempt = transferController(&previous, nowMillis)?;
+    attempt.resume(remoteTotal, clone(remoteEtag), nowMillis)?;
     self._port.resume(token)?;
-    write(self._state, cell => {cell.state = TransferState.Running;});
-    return Ok(null);
+    return self._controller.resume(remoteTotal, remoteEtag, nowMillis);
 }
+
 export fn BackgroundTransfer.complete(self: &Self, actualDigest: string | null): Result<null, string> {
-    self._controller.complete(actualDigest)?;
-    write(self._state, cell => {cell.state = TransferState.Completed;});
-    return Ok(null);
+    _claim(self, false)?;
+    defer { _release(self); }
+    return self._controller.complete(actualDigest);
 }
+
 export fn BackgroundTransfer.fail(self: &Self, message: &string, nowMillis: i64): Result<TransferState, string> {
-    const state = self._controller.fail(message, nowMillis)?;
-    write(self._state, cell => {cell.state = state; cell.lastError = clone(message);});
-    return Ok(state);
+    _claim(self, false)?;
+    defer { _release(self); }
+    return self._controller.fail(message, nowMillis);
 }
-export fn BackgroundTransfer.cancel(self: &Self): Result<null, string> {
-    const token = read(self._state, cell => cell.token);
-    if token != u64(0) { self._port.cancel(token)?; }
-    self._controller.cancel()?;
-    write(self._state, cell => {cell.state = TransferState.Cancelled; cell.active = false; cell.token = u64(0);});
-    return Ok(null);
-}
-export fn BackgroundTransfer.state(self: &Self): TransferState => read(self._state, cell => cell.state);
-export fn BackgroundTransfer.lastError(self: &Self): string | null => read(self._state, cell => clone(cell.lastError));
-export fn BackgroundTransfer.close(self: &Self): Result<bool, string> {
-    const token = write(self._state, (cell: &mut _BackgroundCell): u64 => {
-        if !cell.active { return u64(0); }
-        cell.active = false;
-        const value = cell.token;
-        cell.token = u64(0);
-        return value;
-    });
+
+fn _close(job: &BackgroundTransfer, cancelling: bool): Result<bool, string> {
+    const token = _claim(job, true)?;
     if token == u64(0) { return Ok(false); }
-    self._port.cancel(token)?;
-    const state = read(self._state, cell => cell.state);
-    if state != TransferState.Completed && state != TransferState.Cancelled {
-        self._controller.cancel()?;
-    }
+    defer { _release(job); }
+    const state = job.state();
+    const finished = state == TransferState.Completed || state == TransferState.Failed;
+    if cancelling && finished { return Err("cannot cancel a terminal transfer"); }
+    job._port.cancel(token)?;
+    if !finished { job._controller.cancel()?; }
+    write(job._state, cell => { cell.token = u64(0); });
     return Ok(true);
 }
+
+export fn BackgroundTransfer.cancel(self: &Self): Result<null, string> {
+    _close(self, true)?;
+    return Ok(null);
+}
+
+export fn BackgroundTransfer.close(self: &Self): Result<bool, string> => _close(self, false);

@@ -193,3 +193,25 @@ int32_t RoGetActivationFactory(Handle *name, void *iid, void **out) {
         return retain(out, &activation);
     return geoFactory(name, iid, out);
 }
+
+// IVectorView<T> inherits six slots from IInspectable. GetAt precedes Size.
+static uint64_t viewItem(void *self, uintptr_t index, void **out) {
+    if (index != 0 || !out) return 0x8000000b;
+    return retain(out, &notifier);
+}
+static uint64_t viewSize(void *self, uint32_t *out) {
+    if (!out) return 0x80070057;
+    *out = 1;
+    return 0;
+}
+static uint64_t hugeSize(void *self, uint32_t *out) {
+    *out = UINT32_MAX;
+    return 0;
+}
+static void *viewSlots[] = {[2] = releaseInterface, [6] = viewItem, [7] = viewSize};
+static void *hugeSlots[] = {[2] = releaseInterface, [6] = viewItem, [7] = hugeSize};
+static void **view = viewSlots, **hugeView = hugeSlots;
+void *makeVector(int huge) {
+    ++toastRefs;
+    return huge ? &hugeView : &view;
+}

@@ -138,3 +138,20 @@ test "replacing Windows geofences cannot transfer an old token to another ID" {
     expect(windowsGeofenceRemove("third")?).toBeTrue();
     expect(unsafe geoRefs()).toBe(u64(0));
 }
+
+import { winmdVectorAt, winmdVectorSize } from "./iids";
+import native fn makeVector(huge: int): Pointer from "provider";
+
+test "WinRT vectors use the GetAt and Size slots with the correct argument counts" {
+    const vector = (unsafe adoptCom(unsafe makeVector(0)))?;
+    const first = winmdVectorAt(&vector, 0)?;
+    expect(winmdVectorSize(&vector)?).toBe(1);
+    expect(winmdVectorAt(&vector, 1)).toBeErr();
+    expect(winmdVectorAt(&vector, -1)).toBeErr();
+    expect(first.release()?).toBeTrue();
+    expect(vector.release()?).toBeTrue();
+    const oversized = (unsafe adoptCom(unsafe makeVector(1)))?;
+    expect(winmdVectorSize(&oversized)).toBeErr();
+    expect(oversized.release()?).toBeTrue();
+    expect(unsafe toastRefs()).toBe(u64(0));
+}

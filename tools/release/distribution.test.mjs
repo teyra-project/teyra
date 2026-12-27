@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
-import { archiveDistribution, stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
+import { archiveDistribution, stageNotices, stageStandard, verifyNotices, verifyWindowsStack } from './distribution.mjs';
 import { checkBuildPaths } from './check-paths.mjs';
 import { frames } from './lsp-smoke.mjs';
 import { seedAsset, unpackSeed, version } from './seed.mjs';
@@ -17,6 +17,32 @@ async function workspace(t) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('the Windows stack policy requires an x64 PE executable with a real reserve', async t => {
+  const file = path.join(await workspace(t), 'tool.exe');
+  const header = Buffer.alloc(512);
+  const pe = 128;
+  header.write('MZ');
+  header.writeUInt32LE(pe, 0x3c);
+  header.write('PE', pe);
+  header.writeUInt16LE(0x8664, pe + 4);
+  header.writeUInt16LE(240, pe + 20);
+  header.writeUInt16LE(2, pe + 22);
+  header.writeUInt16LE(0x20b, pe + 24);
+  header.writeBigUInt64LE(8388608n, pe + 24 + 72);
+  await writeFile(file, header);
+  await verifyWindowsStack(file);
+  await assert.rejects(verifyWindowsStack(file, 67108864), /stack reserve/);
+  header.writeBigUInt64LE(1048576n, pe + 24 + 72);
+  await writeFile(file, header);
+  await assert.rejects(verifyWindowsStack(file), /stack reserve/);
+  header.writeBigUInt64LE(67108864n, pe + 24 + 72);
+  header.writeUInt16LE(0x2002, pe + 22);
+  await writeFile(file, header);
+  await assert.rejects(verifyWindowsStack(file), /Invalid Windows/);
+  await writeFile(file, header.subarray(0, 96));
+  await assert.rejects(verifyWindowsStack(file), /Invalid Windows/);
+});
 
 test('the seed has a fixed version and a separate SHA-256 for each release target', () => {
   assert.match(version, /^v\d+\.\d+\.\d+-preview\.[1-9]\d*$/);

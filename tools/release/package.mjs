@@ -1,6 +1,6 @@
 import { checkBuildPaths } from './check-paths.mjs';
 import { smokeLanguageServer } from './lsp-smoke.mjs';
-import { archiveDistribution, stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
+import { archiveDistribution, stageNotices, stageStandard, verifyNotices, verifyWindowsStack } from './distribution.mjs';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -66,10 +66,15 @@ async function packageCompiler(platform, sourceInputs, standard, output) {
       }
       const args = step.arguments;
       if (windows && step.program === 'clang' && !args.includes('-c')) {
-        args.push('-Xlinker', '/STACK:67108864');
+        // The compiler has a larger reserve than an ordinary executable.
+        // Replace the plan's flag so the linker never gets conflicting sizes.
+        const stack = args.indexOf('/STACK:8388608');
+        if (stack < 1 || args[stack - 1] !== '-Xlinker') throw new Error('Missing Windows stack reserve');
+        args[stack] = '/STACK:67108864';
       }
       run(step.program, args, inputs);
     }
+    if (windows) await verifyWindowsStack(path.join(inputs, 'teyra.exe'), 64 * 1024 * 1024);
     await checkBuildPaths(path.join(inputs, windows ? 'teyra.exe' : 'teyra'));
     const bin = path.join(staging, 'bin');
     await mkdir(bin);
@@ -79,6 +84,7 @@ async function packageCompiler(platform, sourceInputs, standard, output) {
     await stageNotices(bin);
     await stageStandard(standard, path.join(bin, 'std'));
     buildCompanions(compiler, bin, platform, targetArgs);
+    if (windows) await verifyWindowsStack(path.join(bin, 'teyra-lsp.exe'));
     const installer = windows ? 'install.ps1' : 'install.sh';
     await copyFile(path.join(scripts, installer), path.join(bin, windows ? 'teyra-update.ps1' : 'teyra-update.sh'));
 

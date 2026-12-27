@@ -26,7 +26,7 @@ void *teyra_alarm_environment(void) {
 }
 
 void *teyra_alarm_context(void) {
-    jclass type = (*env)->FindClass(env, "android/content/Context");
+    jclass type = (*env)->FindClass(env, "android/app/Activity");
     if (!type) return NULL;
     jmethodID init = (*env)->GetMethodID(env, type, "<init>", "()V");
     if (!init) return NULL;

@@ -1,10 +1,11 @@
-"""Exercise Android scheduling and transfers against the JDK's checked JNI table."""
+"""Exercise Android scheduling, documents and transfers against the JDK's checked JNI table."""
 
 import os
 from pathlib import Path
 import subprocess
 import sys
 
+from android_document_fixtures import TYPES as DOCUMENT_TYPES
 from android_transfer_fixtures import TYPES as TRANSFER_TYPES
 from tempfile import TemporaryDirectory
 
@@ -30,14 +31,8 @@ TYPES = {
             public int count() { return alarms.active.size(); }
             public int deliverOnce() { return alarms.deliverOnce(); }
         }''',
-    'android.content.Intent': '''
-        public class Intent {
-            public String action;
-            public Class<?> target;
-            public Intent() {}
-            public Intent(Context app, Class<?> receiver) { target = receiver; }
-            public Intent setAction(String text) { action = text; return this; }
-        }''',
+    **DOCUMENT_TYPES,
+
     'android.app.PendingIntent': '''
         import android.content.*;
         public class PendingIntent {
@@ -97,7 +92,16 @@ def check(compiler, java, root):
     # Android-only UI entry points and OS imports.
     jni = load(SDK / 'android_jni.te')
     jni = jni[:jni.index('export unsafe fn withActivity<')]
+    # Exercise the native document port. The generated Activity's independent
+    # asynchronous file-copy API requires the mobile host.
+    docs = load(ROOT / 'std/system/documents/platform/native.android.te')
+    docs = (docs[:docs.index('// The generated Activity owns the SAF result.')]
+            + docs[docs.index('export fn nativeDocumentAdapter()'):])
+    docs = docs.replace('@cfg(os == "android")', '@cfg(os == "macos")')
+    docs = docs.replace('import {withEnvironment} from "native/android/Runtime";', '')
     files = {
+        'documents': docs,
+        'document_checks': load(HERE / 'android_documents.inc'),
         'jni': jni,
         'internal': load(SDK / 'internal/android_jni.te'),
         'text': load(SDK / 'internal/text.te'),

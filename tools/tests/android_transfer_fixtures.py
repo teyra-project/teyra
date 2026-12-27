@@ -9,6 +9,7 @@ TYPES = {
         public final class Uri {
             public final String value;
             private Uri(String value) { this.value = value; }
+            @Override public String toString() { return value; }
             public static Uri parse(String text) { return new Uri(text); }
             public static Uri fromFile(java.io.File file) { return new Uri(file.getPath()); }
         }''',

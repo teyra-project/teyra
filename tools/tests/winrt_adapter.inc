@@ -71,3 +71,70 @@ test "Toast XML loads through the document interface and hide receives the origi
     expect(unsafe toastRefs()).toBe(u64(0));
     expect(unsafe apartments()).toBe(u64(0));
 }
+
+import { Geofence } from "std/system/location";
+import { windowsLocationAdapter, windowsGeofenceRemove, windowsGeofenceRestore } from "./location";
+import { roInitialize, roUninitialize } from "./winrt";
+import native fn monitoredCount(): u32 from "provider" as "monitoredCount";
+import native fn denyNextRemoval(): void from "provider" as "denyNextRemoval";
+import native fn geoRefs(): u64 from "provider" as "outstandingGeoRefs";
+
+fn office(id: string): Geofence => new Geofence {
+    id: id, latitude: 1.0, longitude: 2.0, radiusMeters: 150.0,
+    notifyOnEntry: true, notifyOnExit: false
+};
+
+test "the Windows location port removes only the fence owned by its token" {
+    roInitialize()?;
+    defer { roUninitialize(); }
+    const adapter = windowsLocationAdapter()?;
+    const port = adapter.port();
+    const north = office("north");
+    const south = office("south");
+    const first = port.monitor(&north)?;
+    const second = port.monitor(&south)?;
+    expect(unsafe monitoredCount()).toBe(u32(2));
+    expect(second != first).toBeTrue();
+    expect(port.stopMonitoring(u64(0))).toBeErr();
+    unsafe denyNextRemoval();
+    expect(port.stopMonitoring(second)).toBeErr();
+    expect(unsafe monitoredCount()).toBe(u32(2));
+    adapter.port().stopMonitoring(second)?;
+    expect(unsafe monitoredCount()).toBe(u32(1));
+    expect(port.stopMonitoring(second)).toBeErr();
+    expect(windowsGeofenceRemove("south")?).toBeFalse();
+    port.stopMonitoring(first)?;
+    expect(unsafe monitoredCount()).toBe(u32(0));
+    expect(unsafe geoRefs()).toBe(u64(0));
+}
+
+test "invalid geofence input cannot clear the Windows collection" {
+    roInitialize()?;
+    defer { roUninitialize(); }
+    const initial = [office("registered")];
+    expect(windowsGeofenceRestore(&initial)?).toBe(1);
+    const repeated = [office("a"), office("a")];
+    expect(windowsGeofenceRestore(&repeated)).toBeErr();
+    expect(unsafe monitoredCount()).toBe(u32(1));
+    expect(windowsGeofenceRemove("registered")?).toBeTrue();
+    expect(unsafe geoRefs()).toBe(u64(0));
+}
+
+test "replacing Windows geofences cannot transfer an old token to another ID" {
+    roInitialize()?;
+    defer { roUninitialize(); }
+    let adapter = windowsLocationAdapter()?;
+    const port = adapter.port();
+    const original = office("first");
+    const retained = office("南");
+    const first = port.monitor(&original)?;
+    const second = port.monitor(&retained)?;
+    expect(port.monitor(&original)).toBeErr();
+    const replacement = [office("third"), retained];
+    expect(adapter.restoreFences(&replacement)?).toBe(2);
+    expect(port.stopMonitoring(first)).toBeErr();
+    port.stopMonitoring(second)?;
+    expect(unsafe monitoredCount()).toBe(u32(1));
+    expect(windowsGeofenceRemove("third")?).toBeTrue();
+    expect(unsafe geoRefs()).toBe(u64(0));
+}

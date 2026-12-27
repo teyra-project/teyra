@@ -181,6 +181,8 @@ static uint64_t notifierForId(void *self, Handle *name, void **out) {
 static void *managerSlots[9] = {[2] = releaseInterface, [7] = notifierForId};
 static void **manager = managerSlots;
 
+#include "winrt_location.h"
+
 int32_t RoGetActivationFactory(Handle *name, void *iid, void **out) {
     if (!initCount) return -1;
     if (same(name, "Windows.UI.Notifications.ToastNotificationManager") && !memcmp(iid, managerId, 16))
@@ -189,5 +191,5 @@ int32_t RoGetActivationFactory(Handle *name, void *iid, void **out) {
         return retain(out, &toastFactory);
     if (same(name, "Windows.Data.Xml.Dom.XmlDocument") && !memcmp(iid, activationId, 16))
         return retain(out, &activation);
-    return -1;
+    return geoFactory(name, iid, out);
 }

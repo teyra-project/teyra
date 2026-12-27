@@ -1,4 +1,4 @@
-"""Run WinRT string, toast and vtable tests against a deterministic macOS fixture."""
+"""Exercise WinRT strings, async, notifications and location against a macOS ABI fixture."""
 
 from pathlib import Path
 import subprocess
@@ -23,8 +23,12 @@ def check(compiler, directory):
     if 'fn testClock()' not in module:
         raise RuntimeError('WinRT clock fixture is missing')
     toast = (ROOT / 'std/notifications/native/windows.te').read_text(encoding='utf-8')
-    toast = toast.replace('from "std/interop/winrt"', 'from "./winrt"')
-    for name, source in (('winrt.te', module), ('toast.te', toast), ('winrt_test.te', test)):
+    iids = (ROOT / 'std/system/winmd/iids.te').read_text(encoding='utf-8')
+    location = (ROOT / 'std/system/location/windows.te').read_text(encoding='utf-8')
+    location = location.replace('from "std/system/winmd/iids"', 'from "./iids"')
+    for name, source in (('winrt.te', module), ('toast.te', toast), ('iids.te', iids),
+                         ('location.te', location), ('winrt_test.te', test)):
+        source = source.replace('from "std/interop/winrt"', 'from "./winrt"')
         source = source.replace('@cfg(os != "windows")', '@cfg(os != "macos")')
         source = source.replace('@cfg(os == "windows")', '@cfg(os == "macos")')
         for library in ('combase.dll', 'kernel32', 'kernel32.dll', 'shell32.dll', 'provider'):

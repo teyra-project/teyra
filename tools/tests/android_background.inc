@@ -1,5 +1,6 @@
 import { Pointer } from "std/ffi";
 import { runDocuments } from "./document_checks";
+import { runLocation } from "./location_checks";
 import { runTransfers } from "./transfer_checks";
 import { share, read, write } from "std/memory";
 import { expect } from "std/testing";
@@ -18,6 +19,7 @@ import native fn fireOnce(): int from "provider" as "teyra_alarm_fire_once";
 import native fn stopVM(): void from "provider" as "teyra_alarm_stop";
 
 fn runAlarms(): Result<null, string> {
+    runLocation()?;
     runTransfers()?;
     runDocuments()?;
     const config = new AndroidBackgroundConfig { receiverClassName: "sample.AlarmReceiver" };
@@ -79,7 +81,7 @@ fn runAlarms(): Result<null, string> {
     return Ok(null);
 }
 
-test "Android alarms, transfers and document pickers use the checked JNI contracts" {
+test "Android location, alarms, transfers and document pickers use the checked JNI contracts" {
     const env = unsafe openVM();
     if env.isNull() { return Err("could not start the test JVM"); }
     defer { unsafe stopVM(); }

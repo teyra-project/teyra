@@ -1,4 +1,4 @@
-"""Exercise Android scheduling, documents and transfers against the JDK's checked JNI table."""
+"""Exercise Android scheduling, documents, location and transfers against the JDK's checked JNI table."""
 
 import os
 from pathlib import Path
@@ -7,6 +7,7 @@ import sys
 
 from android_document_fixtures import TYPES as DOCUMENT_TYPES
 from android_transfer_fixtures import TYPES as TRANSFER_TYPES
+from android_location_fixtures import TYPES as LOCATION_TYPES, CONTEXT as LOCATION_CONTEXT
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
@@ -14,13 +15,16 @@ ROOT = HERE.parents[1]
 SDK = ROOT / 'native' / 'sdk'
 TYPES = {
     **TRANSFER_TYPES,
+    **LOCATION_TYPES,
     'sample.AlarmReceiver': 'public class AlarmReceiver {}',
     'android.content.Context': '''
         public class Context {
+            LOCATION_CONTEXT
             private final android.app.AlarmManager alarms = new android.app.AlarmManager();
             public ClassLoader getClassLoader() { return getClass().getClassLoader(); }
             private final android.app.DownloadManager downloads = new android.app.DownloadManager();
             public Object getSystemService(String name) {
+                if ("location".equals(name)) return locations;
                 if ("download".equals(name)) return downloads;
                 return "alarm".equals(name) ? alarms : null;
             }
@@ -75,7 +79,7 @@ def check(compiler, java, root):
     for qualified, source in TYPES.items():
         package, name = qualified.rsplit('.', 1)
         path = root / (name + '.java')
-        path.write_text('package ' + package + ';\n' + source, encoding='utf-8')
+        path.write_text('package ' + package + ';\n' + source.replace('LOCATION_CONTEXT', LOCATION_CONTEXT), encoding='utf-8')
         sources.append(path)
     subprocess.run([java / 'bin/javac', '-d', root, *sources], check=True, timeout=60)
     provider = root / 'libalarm.dylib'
@@ -99,9 +103,13 @@ def check(compiler, java, root):
             + docs[docs.index('export fn nativeDocumentAdapter()'):])
     docs = docs.replace('@cfg(os == "android")', '@cfg(os == "macos")')
     docs = docs.replace('import {withEnvironment} from "native/android/Runtime";', '')
+
+
     files = {
         'documents': docs,
         'document_checks': load(HERE / 'android_documents.inc'),
+        'location': load(ROOT / 'std/system/location/android.te'),
+        'location_checks': load(HERE / 'android_location.inc'),
         'jni': jni,
         'internal': load(SDK / 'internal/android_jni.te'),
         'text': load(SDK / 'internal/text.te'),
@@ -122,7 +130,7 @@ def check(compiler, java, root):
     for name, source in files.items():
         for original, local in paths.items():
             source = source.replace('from "' + original + '"', 'from "' + local + '"')
-        if name == 'background':
+        if name in ('background', 'location'):
             source = source.replace('@cfg(os == "android")', '@cfg(os == "macos")')
             source = source.replace('@cfg(os != "android")', '@cfg(os != "macos")')
         (root / (name + '.te')).write_text(source, encoding='utf-8')

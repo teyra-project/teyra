@@ -68,6 +68,19 @@ test('only the exact source files listed in the standard bundle are packaged', a
   await assert.rejects(stageStandard(dir, path.join(dir, 'edited')), /does not match/);
 });
 
+test('clean builds keep native and Node temporary files inside the release workspace', {
+  skip: !existsSync('.git') || (process.platform === 'win32' && process.env.RUNNER_OS !== 'Windows'),
+}, () => {
+  const check = `
+    const { realpathSync } = require('node:fs');
+    const assert = require('node:assert/strict');
+    for (const dir of [require('node:os').tmpdir(), process.env.TEMP, process.env.TMP, process.env.TMPDIR]) {
+      assert.equal(realpathSync(dir), realpathSync('.tmp'));
+    }
+  `;
+  execFileSync('bash', ['tools/release/clean-source.sh', process.execPath, '-e', check]);
+});
+
 test('release archives preserve data without storing local owners or extended metadata', async t => {
   const dir = await workspace(t);
   const windows = process.platform === 'win32';
@@ -141,6 +154,8 @@ test('home paths in LLVM, native symbols and wide strings block publication', as
     await assert.rejects(checkBuildPaths(file), /Personal build path in compiler/);
   }
   for (const encoding of ['utf8', 'utf16le']) {
+    await writeFile(file, Buffer.from('C:\\Users\\example\\AppData\\Local\\Temp\\teyra-package-test', encoding));
+    await assert.rejects(checkBuildPaths(file), /Personal build path/);
     await writeFile(file, Buffer.from('src/screens/home/view/screen.te', encoding));
     await checkBuildPaths(file);
     await writeFile(file, Buffer.from('module:22:/home/example/src/main.te', encoding));

@@ -20,8 +20,12 @@ git archive HEAD -- compiler extensions/jsx native runtime std tools third_party
 (
   cd "$work"
   mkdir -p .tmp
-  if [[ ${RUNNER_OS:-} != Windows ]]; then
-    export TMPDIR="$PWD/.tmp"
+  # Node on Windows consults TEMP/TMP. Clang and the linker may embed
+  # the working directory of a build step in their output.
+  scratch="$PWD/.tmp"
+  if [[ ${RUNNER_OS:-} == Windows ]]; then
+    scratch=$(cygpath -aw "$scratch")
   fi
+  export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"
   "$@"
 )

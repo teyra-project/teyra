@@ -182,6 +182,7 @@ static void *managerSlots[9] = {[2] = releaseInterface, [7] = notifierForId};
 static void **manager = managerSlots;
 
 #include "winrt_location.h"
+#include "winrt_nearby.h"
 
 int32_t RoGetActivationFactory(Handle *name, void *iid, void **out) {
     if (!initCount) return -1;
@@ -191,6 +192,10 @@ int32_t RoGetActivationFactory(Handle *name, void *iid, void **out) {
         return retain(out, &toastFactory);
     if (same(name, "Windows.Data.Xml.Dom.XmlDocument") && !memcmp(iid, activationId, 16))
         return retain(out, &activation);
+    if (same(name, "Windows.Storage.Streams.Buffer") ||
+        same(name, "Windows.Devices.Bluetooth.BluetoothLEDevice") ||
+        same(name, "Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher"))
+        return bluetoothFactory(name, iid, out);
     return geoFactory(name, iid, out);
 }
 

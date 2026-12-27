@@ -1,4 +1,4 @@
-"""Exercise WinRT strings, async, notifications and location against a macOS ABI fixture."""
+"""Exercise WinRT strings, async, notifications, location and Bluetooth against a macOS ABI fixture."""
 
 from pathlib import Path
 import subprocess
@@ -16,6 +16,7 @@ def check(compiler, directory):
     module = (ROOT / 'std/interop/winrt.te').read_text(encoding='utf-8')
     test = (ROOT / 'tests/interop_winrt_async_test.te').read_text(encoding='utf-8')
     test += '\n' + (HERE / 'winrt_adapter.inc').read_text(encoding='utf-8')
+    test += '\n' + (HERE / 'winrt_nearby.inc').read_text(encoding='utf-8')
     test = test.replace('"../std/interop/winrt"', '"./winrt"').replace('"../std/', '"std/')
     module = module.replace('import { monotonicNanos } from "std/time";',
                             'import native fn testClock(): u64 from "provider" as "clockNanos";\n'
@@ -25,13 +26,15 @@ def check(compiler, directory):
     toast = (ROOT / 'std/notifications/native/windows.te').read_text(encoding='utf-8')
     iids = (ROOT / 'std/system/winmd/iids.te').read_text(encoding='utf-8')
     location = (ROOT / 'std/system/location/windows.te').read_text(encoding='utf-8')
-    location = location.replace('from "std/system/winmd/iids"', 'from "./iids"')
+    nearby = (ROOT / 'std/system/nearby/windows.te').read_text(encoding='utf-8')
     for name, source in (('winrt.te', module), ('toast.te', toast), ('iids.te', iids),
-                         ('location.te', location), ('winrt_test.te', test)):
+                         ('location.te', location), ('nearby.te', nearby), ('winrt_test.te', test)):
+        source = source.replace('from "std/system/winmd/iids"', 'from "./iids"')
         source = source.replace('from "std/interop/winrt"', 'from "./winrt"')
         source = source.replace('@cfg(os != "windows")', '@cfg(os != "macos")')
         source = source.replace('@cfg(os == "windows")', '@cfg(os == "macos")')
-        for library in ('combase.dll', 'kernel32', 'kernel32.dll', 'shell32.dll', 'provider'):
+        for library in ('combase.dll', 'kernel32', 'kernel32.dll', 'shell32.dll', 'hid.dll',
+                        'setupapi.dll', 'winusb.dll', 'provider'):
             source = source.replace(f'from "{library}"', f'from "{bridge}"')
         (directory / name).write_text(source, encoding='utf-8')
     subprocess.run([compiler, 'test', 'winrt_test.te', '--memory-check', '--jobs', '1'],

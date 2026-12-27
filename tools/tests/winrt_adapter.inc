@@ -33,3 +33,41 @@ test "GetResults and ErrorCode use distinct interfaces" {
     job.object().release()?;
     expect(unsafe references()).toBe(u64(0));
 }
+
+import { installWindowsNativeNotificationAdapter, windowsNotificationNativeAvailability } from "./toast";
+import native fn useThread(id: u32): void from "provider";
+import native fn apartments(): u64 from "provider" as "initializedApartments";
+import native fn toastRefs(): u64 from "provider" as "outstandingToastRefs";
+import native fn displayed(): u64 from "provider" as "visibleToasts";
+import native fn calls(): u64 from "provider" as "toastCalls";
+
+test "Toast XML loads through the document interface and hide receives the original toast" {
+    const available = windowsNotificationNativeAvailability();
+    expect(available.xmlDocument).toBeTrue();
+    expect(unsafe apartments()).toBe(u64(0));
+    expect(unsafe toastRefs()).toBe(u64(0));
+    const adapter = installWindowsNativeNotificationAdapter("Teyra.Demo")?;
+    expect(adapter.show("<toast/>", "a")?).toBe(u64(1));
+    unsafe useThread(2);
+    expect(adapter.withdraw("a")).toBeErr();
+    expect(adapter.show("<toast/>", "alien")).toBeErr();
+    expect(adapter.close()).toBeErr();
+    unsafe useThread(1);
+    expect(adapter.show("<bad>", "a")).toBeErr();
+    expect(unsafe toastRefs()).toBe(u64(1));
+    expect(unsafe displayed()).toBe(u64(1));
+    expect(adapter.show("<toast/>", "a")?).toBe(u64(2));
+    expect(unsafe displayed()).toBe(u64(1));
+    expect(adapter.activeCount()).toBe(1);
+    expect(adapter.withdraw("a")?).toBeTrue();
+    expect(adapter.withdraw("a")?).toBeFalse();
+    expect(unsafe displayed()).toBe(u64(0));
+    expect(unsafe toastRefs()).toBe(u64(0));
+    expect(adapter.show("<toast/>", "b")?).toBe(u64(3));
+    expect(adapter.close()).toBeOk();
+    expect(adapter.close()).toBeOk();
+    expect(adapter.show("<toast/>", "c")).toBeErr();
+    expect(unsafe calls()).toBe(u64(3));
+    expect(unsafe toastRefs()).toBe(u64(0));
+    expect(unsafe apartments()).toBe(u64(0));
+}

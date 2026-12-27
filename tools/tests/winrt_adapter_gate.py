@@ -1,4 +1,4 @@
-"""Run WinRT string and vtable tests against a deterministic macOS fixture."""
+"""Run WinRT string, toast and vtable tests against a deterministic macOS fixture."""
 
 from pathlib import Path
 import subprocess
@@ -22,9 +22,12 @@ def check(compiler, directory):
                             'fn monotonicNanos(): u64 => unsafe testClock();')
     if 'fn testClock()' not in module:
         raise RuntimeError('WinRT clock fixture is missing')
-    for name, source in (('winrt.te', module), ('winrt_test.te', test)):
+    toast = (ROOT / 'std/notifications/native/windows.te').read_text(encoding='utf-8')
+    toast = toast.replace('from "std/interop/winrt"', 'from "./winrt"')
+    for name, source in (('winrt.te', module), ('toast.te', toast), ('winrt_test.te', test)):
+        source = source.replace('@cfg(os != "windows")', '@cfg(os != "macos")')
         source = source.replace('@cfg(os == "windows")', '@cfg(os == "macos")')
-        for library in ('combase.dll', 'kernel32', 'provider'):
+        for library in ('combase.dll', 'kernel32', 'kernel32.dll', 'shell32.dll', 'provider'):
             source = source.replace(f'from "{library}"', f'from "{bridge}"')
         (directory / name).write_text(source, encoding='utf-8')
     subprocess.run([compiler, 'test', 'winrt_test.te', '--memory-check', '--jobs', '1'],

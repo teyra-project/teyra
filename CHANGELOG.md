@@ -4,6 +4,15 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
 
 ## Unreleased
 
+### Building and contributing
+
+- Bootstrap the compiler and the release exporter from the pinned public seed.
+  Follow the [contributor guide](CONTRIBUTING.md) for online and offline builds.
+- Run pull request checks on hosted Linux, Windows and macOS machines.
+- Verify SDK digests, native build paths and license notices during packaging.
+  The packaged editor check waits for initialization and looks up a function
+  in a real document before shutting down.
+
 ### Typed updates, forms and JSON projections
 
 - Write to fields directly. Adjacent projected assignments on the same
@@ -143,8 +152,7 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
 - Total dynamic-array destructuring `let [a, b]? = values` now binds each slot
   as `Result<T, BoundsError>` instead of `Result<T, string>`. The error carries
   the slot index, receiver length and `BoundsErrorKind.PastEnd`; this uses the
-  same `std/collections` identity as `at`. See
-  `docs/pattern-matching-structural.md`.
+  same `std/collections` identity as `at`. See [the pattern fixtures](tests/fixtures/pattern_structures/).
 
 ### Language and compiler
 
@@ -249,7 +257,7 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
   use the total `let [a, b]? = values` form with per-slot
   `Result<T, BoundsError>`. Borrowed structural matches, record rest patterns,
   dynamic `Json` key checks and macro-template structural patterns remain
-  cuts. See `docs/pattern-matching-structural.md`; fixtures are under
+  cuts. The corresponding fixtures are under
   `tests/fixtures/pattern_structures`.
 - Typed record keys: `KeyOf<T>`, `ValueOf<T>`, call-site-only
   `record.keys()/values()/entries()`, `for key in record|map`, and
@@ -269,7 +277,7 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
   imported by cloning their elements, so the source remains available. Result
   type is always `Array<T>`. Record spread, tuple-literal spread, `for…of` and
   dynamic-array destructuring remain cuts.
-- Documentation: `docs/destructuring-and-array-spread.md`. Fixtures:
+- Supporting fixtures include
   `tests/fixtures/destructuring` and `tests/fixtures/array_spread`.
 - Function parameters support trailing defaults, and calls accept named
   arguments (`fn serve(host: string, port: int = 8080)`,
@@ -448,8 +456,7 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
   requirement, so normal app start does not show BiometricPrompt; the provider
   floor is Android API 23. Pure limits/envelope tests run on macOS, the JNI
   adapter is source-checked and type-checked for an API 28 target, and
-  physical-device Keystore/GCM execution remains an open gate. See
-  `docs/security-android-token-vault.md`.
+  physical-device Keystore/GCM execution remains an open gate.
 
 ### Mobile
 
@@ -504,8 +511,7 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
 - `std/notifications/push/backend/sqlite` adds durable token revision history,
   an idempotent outbox with restart-safe retries, bounded redacted outcomes and
   dead letters, and explicit schema migrations. The existing routes and the
-  in-memory test/profile stores keep their API. See
-  `docs/durable-chat-push.md`.
+  in-memory test/profile stores keep their API.
 
 ## 0.106.0 — 2026-11-26
 
@@ -709,8 +715,7 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
   thread. `connectWebSocketTls` remains exported on macOS, Linux and Windows;
   iOS and Android use platform default trust and do not expose custom CA or
   client-certificate options. Windows, iOS and Android have source-check
-  evidence only; no device or Windows runtime was executed. See
-  `docs/wss-sync-client.md`.
+  evidence only; no device or Windows runtime was executed.
 - Schema-first `App.*Json` routes, typed query/path parameters, resources and
   an in-process typed client.
 - `std/console/progress`, `std/time/tz`, `std/time/format`,
@@ -744,8 +749,7 @@ All notable changes to Teyra are recorded here. Release Preview versions may cha
   `App.listenConcurrent`/`listenOnConcurrent`/`serveConcurrent` remain for
   explicit `ConcurrentHttpOptions`/`ConcurrentHttpStats`, and the low-level
   sequential `TcpListener.serve*` methods are still available. macOS runtime
-  tests pass; Linux and Windows are source-checked only. See
-  `docs/app-listen-concurrent-default.md`.
+  tests pass; Linux and Windows are source-checked only.
 - `std/app`: chainable application builder, groups, plugins, lifecycle hooks,
   `HttpError`, `dispatch` and `listen`; request handling no longer touches
   `IoLoop`, `Future` or `TcpListener`.

@@ -1,12 +1,14 @@
 # Native UI service
 
-Проектный код UI развивается на Teyra. Rust/Cargo backend удалён. На macOS используется [AppKit service](appkit/README.md):
+Для macOS соберите [сервис AppKit](appkit/README.md) из корня репозитория
+после [сборки компилятора](../../README.ru.md#сборка-компилятора).
 
 ```sh
-bin/teyra build native/ui/appkit/service.te --lib --release -o bin/libteyra_ui_native.dylib
+./build/teyra build native/ui/appkit/service.te --lib --prod -o build/libteyra_ui_native.dylib
 ```
 
-Команда выполняется из корня Teyra. В [настольном сервисе](desktop/window.te) на Teyra окна и события Linux и Windows обслуживает SDL3, а рисование выполняет Cairo. Ранее собранные библиотеки сохранены в исторических артефактах. Изолированные старые GUI probes в `tests/` также требуют переноса runners на Teyra. Полный IME/accessibility, мобильный host и device validation не объявлены готовыми. См. [единый backlog](../../docs/unfinished-work.md) и [UI contract](../../docs/ui.md).
+В [настольном сервисе](desktop/window.te) для Linux и Windows окна и события
+обслуживает SDL3. Сценарии и типы компонентов собраны в [документации std/ui](https://movpushmov.dev/teyra-language/sdk/std/ui/).
 
 ## Фокус поля при открытии
 

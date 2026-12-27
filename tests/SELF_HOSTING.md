@@ -1,10 +1,21 @@
 # Проверка самокомпиляции
 
-Используется только Teyra selfhost. Старый Python/Cargo orchestration удалён.
+Сначала [соберите компилятор](../README.ru.md#сборка-компилятора).
+Следующие команды для macOS и Linux выполняются из корня репозитория.
+Выберите новый каталог для поколений. Если `work` уже существует,
+проверка остановится, чтобы сохранить предыдущие результаты.
 
 ```sh
-bin/teyra build tools/bootstrap.te --release -o /tmp/teyra-bootstrap
-/tmp/teyra-bootstrap --seed "$PWD/bin/teyra" --root "$PWD" --work /tmp/teyra-two-generations-new
+work="$PWD/.build/selfhost-$(date +%Y%m%d-%H%M%S)"
+./build/teyra build tools/bootstrap.te --release -o build/teyra-bootstrap
+./build/teyra-bootstrap --seed "$PWD/build/teyra" --root "$PWD" --work "$work"
 ```
 
-Инструмент замораживает исходники, последовательно строит два поколения и требует побайтово одинаковый LLVM. Функциональные runners на Teyra и платформенные ограничения перечислены в [toolchains.md](../docs/toolchains.md). Уникальные ещё не перенесённые проверки перечислены через `tests/legacy-test-origins.json` и [backlog](../docs/unfinished-work.md).
+Программа фиксирует исходники и проверяет их. Затем она собирает первое
+поколение компилятора и использует его для сборки второго. Оба поколения
+генерируют LLVM для одних и тех же исходников. Проверка требует побайтового
+совпадения двух файлов. Результаты и исполняемые файлы остаются в `$work`.
+
+[Дополнительную проверку](../tools/bootstrap-gate.md) можно запустить после
+первого или второго поколения. Список проверок для [полного прогона](../.github/workflows/ci.yml)
+включает тесты SDK, владения, платформенных адаптеров и нативной сборки.

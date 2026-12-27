@@ -19,7 +19,7 @@
   <a href="https://movpushmov.dev/teyra-language/en/"><b>Website</b></a> ·
   <a href="https://movpushmov.dev/teyra-language/en/book/"><b>Teyra Book</b></a> ·
   <a href="https://movpushmov.dev/teyra-language/en/sdk/" title="SDK guides">SDK</a> ·
-  <a href="https://movpushmov.dev/teyra-language/en/sdk/api/" title="API reference">API</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a> ·
   <a href="CHANGELOG.md">What’s&nbsp;new</a>
 </p>
 
@@ -147,11 +147,11 @@ the threshold is 80.
 | Group and join tables | [`std/data/dataframe`](std/data/dataframe.te) | [Data analysis](std/data/tests/data_dataframe_test.te) |
 | Resume model training | [`std/ml/train`](std/ml/train.te) | [SGD and checkpoints](std/ml/tests/ml_train_test.te) |
 | Manage entities in a game | [`std/game/ecs`](std/game/ecs.te) | [Components and queries](std/game/tests/game_ecs_test.te) |
-| Derive state from other values | [`std/reactivity`](std/reactivity/) | [Stores and derived values](https://movpushmov.dev/teyra-language/en/sdk/state/reactivity/) |
-| Compose and validate fields | [`std/forms`](std/forms/) | [Forms](https://movpushmov.dev/teyra-language/en/sdk/state/forms/) |
-| Send an HTTP request | [`std/net`](std/net/) | [Fetch](https://movpushmov.dev/teyra-language/en/sdk/network/fetch/) |
-| Read a JSON response | [`std/json`](std/json/) | [JSON](https://movpushmov.dev/teyra-language/en/sdk/system/json/) |
-| Build a native interface | [`std/ui`](std/ui/) | [JSX](https://movpushmov.dev/teyra-language/en/sdk/ui/jsx/) · [Animation](https://movpushmov.dev/teyra-language/en/sdk/ui/animation/) |
+| Derive state from other values | [`std/reactivity`](std/reactivity/) | [Stores and derived values](https://movpushmov.dev/teyra-language/en/sdk/std/reactivity/) |
+| Compose and validate fields | [`std/forms`](std/forms/) | [Forms](https://movpushmov.dev/teyra-language/en/sdk/std/forms/) |
+| Send an HTTP request | [`std/net`](std/net/) | [Fetch](https://movpushmov.dev/teyra-language/en/sdk/std/net/fetch/) |
+| Read a JSON response | [`std/json`](std/json/) | [JSON](https://movpushmov.dev/teyra-language/en/sdk/std/json/) |
+| Build a native interface | [`std/ui`](std/ui/) | [JSX](https://movpushmov.dev/teyra-language/en/sdk/std/ui/) · [Animation](https://movpushmov.dev/teyra-language/en/sdk/std/ui/animation/) |
 
 Run the test examples from the repository root. The arena tests use `--memory-check`
 to track allocations.
@@ -176,17 +176,23 @@ diagnostics, formatting and go to definition for symbols, imports and JSX compon
 
 ## Build the compiler
 
-Use Clang, your platform’s native toolchain and a Teyra compiler that understands the
-syntax in your checkout. For `v0.106.0-preview.6`, use the [matching source tag](https://github.com/teyra-project/teyra/tree/v0.106.0-preview.6).
-The current `main` branch uses newer syntax.
+Start with Git, Node.js 24, curl, tar and a native Clang toolchain. The seed
+script downloads a pinned Teyra release, checks the archive's SHA-256 and
+extracts it into a new `.build/seed` directory. Your global installation stays
+unchanged.
 
-From the repository root on macOS or Linux, run these commands.
+On macOS or Linux, run these commands in the repository root.
 
 ```sh
+node tools/release/seed.mjs .build/seed
+if [ "$(uname -s)" = Linux ]; then ulimit -s 65536; fi
 mkdir -p build
-teyra build compiler/main.te --prod -o build/teyra
+.build/seed/bin/teyra build compiler/main.te --prod -o build/teyra
 ./build/teyra --version
 ```
+
+Download the seed once. Use `--dev` for faster iteration.
+The [contributor guide](CONTRIBUTING.md) covers Windows and offline builds.
 
 ### Tests
 
@@ -220,4 +226,6 @@ before upgrading.
 ## License
 
 Teyra and its VS Code extension are available under the [MIT License](LICENSE).
-Third-party components retain their own licenses and copyright notices.
+The SDK ships with [third-party notices](THIRD_PARTY.md).
+
+[Report a security issue privately](SECURITY.md)

@@ -23,11 +23,11 @@ Rename and references rely on complete checked analysis and exact symbol identit
 Install the local `.vsix` through **Extensions → … → Install from VSIX**. The `darwin-arm64` package includes a native Teyra language server for that host. Other desktop hosts need a matching `teyra-lsp` on `PATH` or an absolute `teyra.serverPath` setting. Use the self-hosted compiler for an optimized server build.
 
 ```sh
-bin/teyra build extensions/jsx/lsp.te --prod -o bin/teyra-lsp
+build/teyra build extensions/jsx/lsp.te --prod -o build/teyra-lsp
 ```
 
 On Apple Silicon, the full LLVM toolchain packaged beside the compiler also supports
-profile-guided optimization. Run `python3 tools/build_profiled_lsp.py bin/teyra build/lsp`
+profile-guided optimization. Run `python3 tools/build_profiled_lsp.py build/teyra build/lsp`
 from the repository root with a fresh output directory. The script generates its own
 project for profiling and verifies both the stack reports and the signed binary.
 Set `teyra.serverPath` to the absolute path of `build/lsp/teyra-lsp`. The matching
@@ -55,7 +55,7 @@ This is a local experimental package and has not been published to the Marketpla
 Run the editor integration suite from the repository root with the built server and a local VS Code executable. The suite opens a separate VS Code profile and writes its report under `logs/`.
 
 ```sh
-TEYRA_LSP_SERVER="$PWD/bin/teyra-lsp" \
+TEYRA_LSP_SERVER="$PWD/build/teyra-lsp" \
 VSCODE_TEST_EXECUTABLE="/Applications/Visual Studio Code.app/Contents/MacOS/Code" \
 npm --prefix extensions/vscode run test:host
 ```

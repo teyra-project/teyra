@@ -19,7 +19,7 @@
   <a href="https://movpushmov.dev/teyra-language/"><b>Сайт</b></a> ·
   <a href="https://movpushmov.dev/teyra-language/book/"><b>Книга Teyra</b></a> ·
   <a href="https://movpushmov.dev/teyra-language/sdk/" title="Руководства SDK">SDK</a> ·
-  <a href="https://movpushmov.dev/teyra-language/sdk/api/" title="Справочник API">API</a> ·
+  <a href="CONTRIBUTING.md">Как участвовать</a> ·
   <a href="CHANGELOG.md">Что&nbsp;нового</a>
 </p>
 
@@ -149,11 +149,11 @@ Ready
 | Сгруппировать данные и объединить таблицы | [`std/data/dataframe`](std/data/dataframe.te) | [Анализ данных](std/data/tests/data_dataframe_test.te) |
 | Возобновить обучение модели | [`std/ml/train`](std/ml/train.te) | [SGD и сохранение состояния](std/ml/tests/ml_train_test.te) |
 | Управлять игровыми сущностями | [`std/game/ecs`](std/game/ecs.te) | [Компоненты и запросы](std/game/tests/game_ecs_test.te) |
-| Вычислить значение на основе другого | [`std/reactivity`](std/reactivity/) | [Хранилища и производные значения](https://movpushmov.dev/teyra-language/sdk/state/reactivity/) |
-| Собрать форму и проверить поля | [`std/forms`](std/forms/) | [Формы](https://movpushmov.dev/teyra-language/sdk/state/forms/) |
-| Отправить HTTP-запрос | [`std/net`](std/net/) | [Fetch](https://movpushmov.dev/teyra-language/sdk/network/fetch/) |
-| Прочитать ответ в формате JSON | [`std/json`](std/json/) | [JSON](https://movpushmov.dev/teyra-language/sdk/system/json/) |
-| Собрать нативный интерфейс | [`std/ui`](std/ui/) | [JSX](https://movpushmov.dev/teyra-language/sdk/ui/jsx/) · [Анимации](https://movpushmov.dev/teyra-language/sdk/ui/animation/) |
+| Вычислить значение на основе другого | [`std/reactivity`](std/reactivity/) | [Хранилища и производные значения](https://movpushmov.dev/teyra-language/sdk/std/reactivity/) |
+| Собрать форму и проверить поля | [`std/forms`](std/forms/) | [Формы](https://movpushmov.dev/teyra-language/sdk/std/forms/) |
+| Отправить HTTP-запрос | [`std/net`](std/net/) | [Fetch](https://movpushmov.dev/teyra-language/sdk/std/net/fetch/) |
+| Прочитать ответ в формате JSON | [`std/json`](std/json/) | [JSON](https://movpushmov.dev/teyra-language/sdk/std/json/) |
+| Собрать нативный интерфейс | [`std/ui`](std/ui/) | [JSX](https://movpushmov.dev/teyra-language/sdk/std/ui/) · [Анимации](https://movpushmov.dev/teyra-language/sdk/std/ui/animation/) |
 
 Примеры из тестов запускайте из корня репозитория. Для тестов арены нужен флаг
 `--memory-check`, чтобы отслеживать выделение памяти.
@@ -178,17 +178,24 @@ teyra test tests/mem_arena_test.te --memory-check
 
 ## Сборка компилятора
 
-Понадобятся Clang, системные инструменты сборки и компилятор Teyra, который понимает
-синтаксис выбранной версии исходников. Для `v0.106.0-preview.6` возьмите [исходники с тем же тегом](https://github.com/teyra-project/teyra/tree/v0.106.0-preview.6).
-В текущей ветке `main` уже используется более новый синтаксис.
+Для сборки с нуля нужны Git, Node.js 24, curl, tar и Clang с системными
+инструментами разработки. Скрипт скачивает закреплённую версию Teyra,
+сверяет SHA-256 архива и распаковывает её в новый каталог `.build/seed`.
+Глобальная установка остаётся без изменений.
 
-На macOS или Linux выполните из корня репозитория следующие команды.
+На macOS и Linux выполните из корня репозитория следующие команды.
 
 ```sh
+node tools/release/seed.mjs .build/seed
+if [ "$(uname -s)" = Linux ]; then ulimit -s 65536; fi
 mkdir -p build
-teyra build compiler/main.te --prod -o build/teyra
+.build/seed/bin/teyra build compiler/main.te --prod -o build/teyra
 ./build/teyra --version
 ```
+
+Начальный компилятор достаточно скачать один раз. Для быстрой разработки
+замените `--prod` на `--dev`. В [руководстве для участников](CONTRIBUTING.md)
+есть инструкции для Windows и сборки без доступа к сети.
 
 ### Тесты
 
@@ -222,4 +229,6 @@ TEYRA="$PWD/build/teyra" tools/conformance_all.sh
 ## Лицензия
 
 Teyra и расширение для VS Code распространяются по [лицензии MIT](LICENSE).
-Для сторонних компонентов сохраняются их лицензии и уведомления об авторских правах.
+[Лицензии сторонних компонентов](THIRD_PARTY.md) входят в архивы вместе с SDK.
+
+[Как сообщить об уязвимости приватно](SECURITY.md)

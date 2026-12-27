@@ -77,12 +77,12 @@ acceptance but is not a failure, because the mutation oracle is unknown.
 ## Running
 
 ```sh
-./bin/teyra run tools/compiler_fuzz.te -- --iterations 100 --seed 1
-./bin/teyra run tools/compiler_fuzz.te -- --iterations 100 --seed 1 --json
-./bin/teyra run tools/compiler_fuzz.te -- --iterations 200 --seed 7 \
+./build/teyra run tools/compiler_fuzz.te -- --compiler "$PWD/build/teyra" --iterations 100 --seed 1
+./build/teyra run tools/compiler_fuzz.te -- --compiler "$PWD/build/teyra" --iterations 100 --seed 1 --json
+./build/teyra run tools/compiler_fuzz.te -- --compiler "$PWD/build/teyra" --iterations 200 --seed 7 \
   --timeout-ms 15000 --keep-failures
-./bin/teyra run tools/compiler_fuzz.te -- --iterations 100 --seed 1 \
-  --timeout-ms 30000 --compiler "$PWD/build/teyra-current"
+./build/teyra run tools/compiler_fuzz.te -- --iterations 100 --seed 1 \
+  --timeout-ms 30000 --compiler "$PWD/build/teyra"
 ```
 
 A compiler built from source is considerably slower than the pinned seed.

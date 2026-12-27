@@ -1,4 +1,5 @@
 import { Pointer } from "std/ffi";
+import { runTransfers } from "./transfer_checks";
 import { share, read, write } from "std/memory";
 import { expect } from "std/testing";
 import { withEnvironment, withBorrowedAndroidContext } from "./jni";
@@ -16,6 +17,7 @@ import native fn fireOnce(): int from "provider" as "teyra_alarm_fire_once";
 import native fn stopVM(): void from "provider" as "teyra_alarm_stop";
 
 fn runAlarms(): Result<null, string> {
+    runTransfers()?;
     const config = new AndroidBackgroundConfig { receiverClassName: "sample.AlarmReceiver" };
     const service = backgroundNativeService(androidBackgroundNativeAdapter(&config));
     const deliveries = share(0);
@@ -75,7 +77,7 @@ fn runAlarms(): Result<null, string> {
     return Ok(null);
 }
 
-test "Android alarms target the configured receiver and survive replacement" {
+test "Android transfer and alarm adapters use the checked JNI contracts" {
     const env = unsafe openVM();
     if env.isNull() { return Err("could not start the test JVM"); }
     defer { unsafe stopVM(); }

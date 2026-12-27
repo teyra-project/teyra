@@ -1,21 +1,32 @@
-"""Test Android scheduling against the installed JDK's checked JNI table."""
+"""Exercise Android scheduling and transfers against the JDK's checked JNI table."""
 
 import os
 from pathlib import Path
 import subprocess
 import sys
+
+from android_transfer_fixtures import TYPES as TRANSFER_TYPES
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SDK = ROOT / 'native' / 'sdk'
 TYPES = {
+    **TRANSFER_TYPES,
     'sample.AlarmReceiver': 'public class AlarmReceiver {}',
     'android.content.Context': '''
         public class Context {
             private final android.app.AlarmManager alarms = new android.app.AlarmManager();
             public ClassLoader getClassLoader() { return getClass().getClassLoader(); }
-            public Object getSystemService(String name) { return "alarm".equals(name) ? alarms : null; }
+            private final android.app.DownloadManager downloads = new android.app.DownloadManager();
+            public Object getSystemService(String name) {
+                if ("download".equals(name)) return downloads;
+                return "alarm".equals(name) ? alarms : null;
+            }
+            public int cursors() { return android.database.Cursor.open; }
+            public void missingColumn(boolean missing) { android.database.Cursor.missingColumn = missing; }
+            public void finish() { android.database.Cursor.status = 8; }
+            public void finishWork() { androidx.work.WorkInfo.state = androidx.work.WorkInfo.State.SUCCEEDED; }
             public int count() { return alarms.active.size(); }
             public int deliverOnce() { return alarms.deliverOnce(); }
         }''',
@@ -93,6 +104,10 @@ def check(compiler, java, root):
         'bio': load(SDK / 'biometric_state.te'),
         'calls': load(SDK / 'android_jni_calls.te'),
         'background': load(ROOT / 'std/system/background/android.te'),
+        'transfers': load(ROOT / 'std/system/transfers/native.te').replace(
+            'os == "macos"', 'os == "ios"'
+        ).replace('os == "android"', 'os == "macos"'),
+        'transfer_checks': load(HERE / 'android_transfers.inc'),
         'alarm_test': load(HERE / 'android_background.inc')
     }
     paths = {

@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
+import { frames } from './lsp-smoke.mjs';
+import { seedAsset, unpackSeed, version } from './seed.mjs';
+
+async function workspace(t) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'teyra release test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('the seed has a fixed version and a separate SHA-256 for each release target', () => {
+  assert.match(version, /^v\d+\.\d+\.\d+-preview\.[1-9]\d*$/);
+  const hashes = new Set();
+  for (const [platform, name, cpu] of [
+    ['linux', 'linux', 'arm64'], ['linux', 'linux', 'x64'],
+    ['darwin', 'macos', 'arm64'], ['darwin', 'macos', 'x64'], ['win32', 'windows', 'x64'],
+  ]) {
+    const { digest, url, filename } = seedAsset(platform, cpu);
+    assert.match(digest, /^[a-f0-9]{64}$/);
+    hashes.add(digest);
+    assert.equal(filename, `teyra-${name}-${cpu}.${platform === 'win32' ? 'zip' : 'tar.gz'}`);
+    assert.equal(url, 'https://movpushmov.dev/teyra-language/releases/' + version + '/' + filename);
+  }
+  assert.equal(hashes.size, 5);
+  assert.throws(() => seedAsset('linux', 'ia32'), /No bootstrap/);
+});
+
+test('damaged seed archives are rejected before extraction, including offline builds', async t => {
+  const dir = await workspace(t);
+  const archive = path.join(dir, 'corrupt.tar.gz');
+  const out = path.join(dir, 'seed');
+  await writeFile(archive, 'incomplete');
+  await assert.rejects(unpackSeed(out, archive), /Checksum mismatch/);
+  assert.equal(existsSync(out), false);
+});
+
+test('only the exact source files listed in the standard bundle are packaged', async t => {
+  const dir = await workspace(t);
+  const module = { path: 'std/demo', source: 'demo/index.te',
+    sha256: createHash('sha256').update('demo').digest('hex') };
+  const manifest = modules => writeFile(path.join(dir, '.teyra-standard-bundle.json'),
+    JSON.stringify({ kind: 'teyra-standard-bundle', version: 1, modules }));
+  await mkdir(path.join(dir, 'demo'));
+  await writeFile(path.join(dir, module.source), 'demo');
+  await writeFile(path.join(dir, 'demo', 'test.te'), 'excluded');
+  await manifest([module]);
+  await stageStandard(dir, path.join(dir, 'valid'));
+  assert.equal(await readFile(path.join(dir, 'valid', module.source), 'utf8'), 'demo');
+  assert.equal(existsSync(path.join(dir, 'valid/demo/test.te')), false);
+  await manifest([module, module]);
+  await assert.rejects(stageStandard(dir, path.join(dir, 'duplicate')), /duplicate/);
+  await manifest([{ ...module, source: '../other.te' }]);
+  await assert.rejects(stageStandard(dir, path.join(dir, 'traversal')), /path/);
+  await manifest([]);
+  await assert.rejects(stageStandard(dir, path.join(dir, 'empty')), /empty/);
+  await manifest([module]);
+  await writeFile(path.join(dir, module.source), 'replaced');
+  await assert.rejects(stageStandard(dir, path.join(dir, 'edited')), /does not match/);
+});
+
+test('the completed archive contains intact project and third-party notices', async t => {
+  const dir = await workspace(t);
+  await stageNotices(path.join(dir, 'bin'));
+  const windows = process.platform === 'win32';
+  const archive = path.join(dir, windows ? 'result.zip' : 'result.tar.gz');
+  const tar = windows ? path.join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
+  const pack = () => execFileSync(tar, [windows ? '-acf' : '-czf', archive, 'bin'], { cwd: dir });
+  pack();
+  await verifyNotices(archive);
+  await writeFile(path.join(dir, 'bin/third_party/unicode/LICENSE.txt'), 'truncated');
+  pack();
+  await assert.rejects(verifyNotices(archive), /license notice/);
+});
+
+test('LSP framing handles split UTF-8 input, notifications and multiple replies per read', async () => {
+  function frame(message) {
+    const body = JSON.stringify(message);
+    return Buffer.from(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  }
+  const messages = [{ method: 'diagnostic', params: 'проверка' }, { id: 1, result: {} }, { id: 2, result: null }];
+  const data = Buffer.concat(messages.map(frame));
+  const split = data.indexOf('проверка') + 1;
+  const output = [];
+  for await (const reply of frames([data.subarray(0, 2), data.subarray(2, split), data.subarray(split)])) {
+    output.push(reply);
+  }
+  assert.deepEqual(output, messages);
+  await assert.rejects(frames([data.subarray(0, split)]).next(), /Incomplete/);
+  await assert.rejects(frames([Buffer.from('Content-Length: 9000000\r\n\r\n')]).next(), /Invalid/);
+});

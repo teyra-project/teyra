@@ -1,3 +1,5 @@
+import { smokeLanguageServer } from './lsp-smoke.mjs';
+import { stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -30,21 +32,6 @@ async function verifyTag(tag) {
   }
 }
 
-async function stageStandard(source, destination) {
-  const manifestName = '.teyra-standard-bundle.json';
-  const manifest = JSON.parse(await readFile(path.join(source, manifestName), 'utf8'));
-  for (const module of manifest.modules) {
-    const filename = module.source;
-    if (!/^[a-zA-Z0-9_./-]+\.te$/.test(filename) || filename.split('/').some(part => !part || part === '.' || part === '..')) {
-      throw new Error('Invalid standard module path');
-    }
-    const out = path.join(destination, filename);
-    await mkdir(path.dirname(out), { recursive: true });
-    await copyFile(path.join(source, filename), out);
-  }
-  await copyFile(path.join(source, manifestName), path.join(destination, manifestName));
-}
-
 function buildCompanions(compiler, bin, platform, targetArgs) {
   const windows = platform.startsWith('windows-');
   const apple = platform.startsWith('macos-');
@@ -58,24 +45,6 @@ function buildCompanions(compiler, bin, platform, targetArgs) {
   if (apple) {
     const arch = platform === 'macos-arm64' ? 'arm64' : 'x86_64';
     run('sh', ['native/gpu/build_metal.sh', bin, '--library-only', `--arch=${arch}`], root);
-  }
-}
-
-function smokeLanguageServer(compiler, cwd) {
-  const messages = [
-    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { capabilities: {} } },
-    { jsonrpc: '2.0', method: 'initialized', params: {} },
-    { jsonrpc: '2.0', id: 2, method: 'shutdown' },
-    { jsonrpc: '2.0', method: 'exit' },
-  ];
-  const input = messages.map(message => {
-    const json = JSON.stringify(message);
-    return `Content-Length: ${Buffer.byteLength(json)}\r\n\r\n${json}`;
-  }).join('');
-  const result = spawnSync(compiler, ['lsp', '--stdio'], { cwd, input, encoding: 'utf8', timeout: 30_000 });
-  if (result.error) throw result.error;
-  if (result.status !== 0 || !result.stdout.includes('"capabilities"')) {
-    throw new Error('Language server did not initialize: ' + result.stderr);
   }
 }
 
@@ -101,6 +70,7 @@ async function packageCompiler(platform, inputs, standard, output) {
     const executable = windows ? 'teyra.exe' : 'teyra';
     const compiler = path.join(bin, executable);
     await copyFile(path.join(inputs, executable), compiler);
+    await stageNotices(bin);
     await stageStandard(standard, path.join(bin, 'std'));
     buildCompanions(compiler, bin, platform, targetArgs);
     const installer = windows ? 'install.ps1' : 'install.sh';
@@ -111,7 +81,7 @@ async function packageCompiler(platform, inputs, standard, output) {
     run(compiler, ['check', 'hello.te', ...targetArgs], staging, { ...process.env, TEYRA_STD_BUNDLE: path.join(bin, 'std') });
     run(compiler, ['fmt', 'hello.te'], staging);
     run(compiler, ['lint', 'hello.te'], staging);
-    smokeLanguageServer(compiler, staging);
+    await smokeLanguageServer(compiler, staging);
     run(compiler, ['run', 'hello.te', '--prod', ...targetArgs], staging);
     await mkdir(output, { recursive: true });
     const archive = path.resolve(output, nameOf(platform));
@@ -120,6 +90,7 @@ async function packageCompiler(platform, inputs, standard, output) {
     } else {
       run('tar', ['-czf', archive, 'bin'], staging);
     }
+    await verifyNotices(archive);
   } finally {
     await rm(staging, { recursive: true, force: true });
   }

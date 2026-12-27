@@ -51,6 +51,11 @@ def main(compiler, directory):
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Werror',
                     str(HERE / 'dbus_notifications.c'), *flags, '-o', str(directory / 'service')],
                    check=True, timeout=30)
+    dbus = (ROOT / 'native/sdk/linux_dbus.te').read_text(encoding='utf-8')
+    if sys.platform == 'darwin':
+        dbus = dbus.replace('libdbus-1.so.3', str(root / 'lib/libdbus-1.dylib'))
+    (directory / 'dbus.te').write_text(dbus, encoding='utf-8')
+    shutil.copyfile(HERE / 'dbus_session.inc', directory / 'session.te')
     for service in ('notifications', 'location', 'progress', 'nearby'):
         base = 'notifications/native' if service == 'notifications' else f'system/{service}'
         source = (ROOT / 'std' / base / 'linux.te').read_text(encoding='utf-8')

@@ -107,6 +107,14 @@ test('home paths in LLVM, native symbols and wide strings block publication', as
     await writeFile(file, Buffer.concat([Buffer.alloc(1024 * 1024 - 3), bytes]));
     await assert.rejects(checkBuildPaths(file), /Personal build path in compiler/);
   }
-  await writeFile(file, 'compiler/main.te');
+  for (const encoding of ['utf8', 'utf16le']) {
+    await writeFile(file, Buffer.from('src/screens/home/view/screen.te', encoding));
+    await checkBuildPaths(file);
+    await writeFile(file, Buffer.from('module:22:/home/example/src/main.te', encoding));
+    await assert.rejects(checkBuildPaths(file), /Personal build path/);
+  }
+  await writeFile(file, Buffer.from('src/screens/home/view').toString('hex'));
   await checkBuildPaths(file);
+  await writeFile(file, Buffer.from('module:22:/home/example/main.te').toString('hex'));
+  await assert.rejects(checkBuildPaths(file), /Personal build path/);
 });

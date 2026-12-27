@@ -3,7 +3,7 @@ import { smokeLanguageServer } from './lsp-smoke.mjs';
 import { stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -49,23 +49,28 @@ function buildCompanions(compiler, bin, platform, targetArgs) {
   }
 }
 
-async function packageCompiler(platform, inputs, standard, output) {
+async function packageCompiler(platform, sourceInputs, standard, output) {
   if (!platforms.includes(platform)) throw new Error(`Unsupported release target ${platform}`);
   const windows = platform.startsWith('windows-');
   const targetArgs = appleTargets[platform] ? ['--target', appleTargets[platform]] : [];
-  const plan = JSON.parse(await readFile(path.join(inputs, 'build-plan.json'), 'utf8'));
-  for (const step of plan) {
-    if (!['clang', 'dsymutil'].includes(step.program) || !step.arguments.every(arg => typeof arg === 'string')) {
-      throw new Error('Invalid release build command');
-    }
-    const args = step.arguments;
-    if (windows && step.program === 'clang' && !args.includes('-c')) {
-      args.push('-Xlinker', '/STACK:67108864');
-    }
-    run(step.program, args, inputs);
-  }
   const staging = await mkdtemp(path.join(tmpdir(), 'teyra-package-'));
   try {
+    // Linkers can retain the absolute path of each object, even with -g0.
+    // Keep object files out of the input tree and away from user directories.
+    const inputs = path.join(staging, 'inputs');
+    await cp(sourceInputs, inputs, { recursive: true });
+    const plan = JSON.parse(await readFile(path.join(inputs, 'build-plan.json'), 'utf8'));
+    for (const step of plan) {
+      if (!['clang', 'dsymutil'].includes(step.program) || !step.arguments.every(arg => typeof arg === 'string')) {
+        throw new Error('Invalid release build command');
+      }
+      const args = step.arguments;
+      if (windows && step.program === 'clang' && !args.includes('-c')) {
+        args.push('-Xlinker', '/STACK:67108864');
+      }
+      run(step.program, args, inputs);
+    }
+    await checkBuildPaths(path.join(inputs, windows ? 'teyra.exe' : 'teyra'));
     const bin = path.join(staging, 'bin');
     await mkdir(bin);
     const executable = windows ? 'teyra.exe' : 'teyra';

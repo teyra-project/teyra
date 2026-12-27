@@ -10,11 +10,12 @@ TYPES = {
             public final String value;
             private Uri(String value) { this.value = value; }
             @Override public String toString() { return value; }
+            public String getLastPathSegment() { return value.substring(value.lastIndexOf('/') + 1); }
             public static Uri parse(String text) { return new Uri(text); }
             public static Uri fromFile(java.io.File file) { return new Uri(file.getPath()); }
         }''',
     'android.database.Cursor': '''
-        public final class Cursor {
+        public class Cursor {
             public static int open;
             public static boolean missingColumn;
             public static int status = 2;
@@ -26,6 +27,11 @@ TYPES = {
                 if (advanced || id < 0) return false;
                 advanced = true;
                 return true;
+            }
+            public int getColumnIndexOrThrow(String name) {
+                int index = getColumnIndex(name);
+                if (index < 0) throw new IllegalArgumentException(name);
+                return index;
             }
             public int getColumnIndex(String name) {
                 if (missingColumn && name.equals("bytes_so_far")) return -1;

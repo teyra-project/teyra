@@ -56,7 +56,7 @@ TYPES = {
             }
         }''',
     'android.content.ContentResolver': '''
-        public final class ContentResolver {
+        public final class ContentResolver extends AddressBook {
             public int grants;
             public void takePersistableUriPermission(android.net.Uri uri, int mode) {
                 if (mode != 1 || uri == null) throw new IllegalArgumentException();

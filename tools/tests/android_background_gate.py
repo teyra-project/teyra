@@ -1,10 +1,11 @@
-"""Exercise Android scheduling, documents, location and transfers against the JDK's checked JNI table."""
+"""Exercise Android scheduling, documents, contacts, location and transfers against the JDK's checked JNI table."""
 
 import os
 from pathlib import Path
 import subprocess
 import sys
 
+from android_contacts_fixtures import TYPES as CONTACT_TYPES
 from android_document_fixtures import TYPES as DOCUMENT_TYPES
 from android_transfer_fixtures import TYPES as TRANSFER_TYPES
 from android_location_fixtures import TYPES as LOCATION_TYPES, CONTEXT as LOCATION_CONTEXT
@@ -15,11 +16,13 @@ ROOT = HERE.parents[1]
 SDK = ROOT / 'native' / 'sdk'
 TYPES = {
     **TRANSFER_TYPES,
+    **CONTACT_TYPES,
     **LOCATION_TYPES,
     'sample.AlarmReceiver': 'public class AlarmReceiver {}',
     'android.content.Context': '''
         public class Context {
             LOCATION_CONTEXT
+            public ContentResolver getContentResolver() { throw new UnsupportedOperationException(); }
             private final android.app.AlarmManager alarms = new android.app.AlarmManager();
             public ClassLoader getClassLoader() { return getClass().getClassLoader(); }
             private final android.app.DownloadManager downloads = new android.app.DownloadManager();
@@ -107,6 +110,8 @@ def check(compiler, java, root):
 
     files = {
         'documents': docs,
+        'contacts': load(ROOT / 'std/system/contacts/android.te'),
+        'contact_checks': load(HERE / 'android_contacts.inc'),
         'document_checks': load(HERE / 'android_documents.inc'),
         'location': load(ROOT / 'std/system/location/android.te'),
         'location_checks': load(HERE / 'android_location.inc'),
@@ -130,7 +135,7 @@ def check(compiler, java, root):
     for name, source in files.items():
         for original, local in paths.items():
             source = source.replace('from "' + original + '"', 'from "' + local + '"')
-        if name in ('background', 'location'):
+        if name in ('background', 'location', 'contacts'):
             source = source.replace('@cfg(os == "android")', '@cfg(os == "macos")')
             source = source.replace('@cfg(os != "android")', '@cfg(os != "macos")')
         (root / (name + '.te')).write_text(source, encoding='utf-8')

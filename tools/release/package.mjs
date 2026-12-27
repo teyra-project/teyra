@@ -1,8 +1,9 @@
+import { checkBuildPaths } from './check-paths.mjs';
 import { smokeLanguageServer } from './lsp-smoke.mjs';
 import { stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -76,6 +77,9 @@ async function packageCompiler(platform, inputs, standard, output) {
     const installer = windows ? 'install.ps1' : 'install.sh';
     await copyFile(path.join(scripts, installer), path.join(bin, windows ? 'teyra-update.ps1' : 'teyra-update.sh'));
 
+    for (const entry of await readdir(bin, { withFileTypes: true })) {
+      if (entry.isFile()) await checkBuildPaths(path.join(bin, entry.name));
+    }
     run(compiler, ['--version'], staging);
     await writeFile(path.join(staging, 'hello.te'), 'import { print } from "std/io";\nimport { toString } from "std/text";\n\nfn main() {\n    print("Teyra Release Preview: " + toString(42));\n}\n');
     run(compiler, ['check', 'hello.te', ...targetArgs], staging, { ...process.env, TEYRA_STD_BUNDLE: path.join(bin, 'std') });

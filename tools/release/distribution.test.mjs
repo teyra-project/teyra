@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
+import { checkBuildPaths } from './check-paths.mjs';
 import { frames } from './lsp-smoke.mjs';
 import { seedAsset, unpackSeed, version } from './seed.mjs';
 
@@ -95,4 +96,17 @@ test('LSP framing handles split UTF-8 input, notifications and multiple replies 
   assert.deepEqual(output, messages);
   await assert.rejects(frames([data.subarray(0, split)]).next(), /Incomplete/);
   await assert.rejects(frames([Buffer.from('Content-Length: 9000000\r\n\r\n')]).next(), /Invalid/);
+});
+
+test('home paths in LLVM, native symbols and wide strings block publication', async t => {
+  const dir = await workspace(t);
+  const file = path.join(dir, 'compiler');
+  const value = '/Users/example/work/project/main.te';
+  const hex = Buffer.from(value).toString('hex');
+  for (const bytes of [Buffer.from(value), Buffer.from(hex), Buffer.from(hex.toUpperCase()), Buffer.from(value, 'utf16le')]) {
+    await writeFile(file, Buffer.concat([Buffer.alloc(1024 * 1024 - 3), bytes]));
+    await assert.rejects(checkBuildPaths(file), /Personal build path in compiler/);
+  }
+  await writeFile(file, 'compiler/main.te');
+  await checkBuildPaths(file);
 });

@@ -41,6 +41,14 @@ files used to build the compiler and the release exporter. Exercise the new
 syntax in tests compiled with the **new** compiler. To produce an optimized
 binary, use `--prod` in place of `--dev`.
 
+### Offline builds on macOS
+
+The Preview 6 Mac archives have been repackaged to strip machine-specific
+metadata. For each architecture the seed downloader accepts exactly two
+SHA-256 digests, one per packaging of the same files. The normal command
+above works with either. For an offline build, supply your local archive
+as the second argument to `node tools/release/seed.mjs .build/seed`.
+
 ## Pick the checks that cover your change
 
 From the repository root on macOS or Linux, start with the smallest relevant

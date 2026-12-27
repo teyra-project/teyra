@@ -1,4 +1,4 @@
-"""Exercise the Linux notification, progress, location and BlueZ adapters on a temporary session bus, without a desktop.
+"""Exercise Linux notification, progress, location, media and BlueZ adapters on a private session bus.
 
 Pass the Teyra compiler as argv[1]. On Linux use libdbus-1-dev and dbus-run-session.
 For a custom build, set DBUS_PREFIX to a libdbus installation. On Darwin set
@@ -56,9 +56,16 @@ def main(compiler, directory):
         dbus = dbus.replace('libdbus-1.so.3', str(root / 'lib/libdbus-1.dylib'))
     (directory / 'dbus.te').write_text(dbus, encoding='utf-8')
     shutil.copyfile(HERE / 'dbus_session.inc', directory / 'session.te')
-    for service in ('notifications', 'location', 'progress', 'nearby'):
+    library = directory / ('libmpris.dylib' if sys.platform == 'darwin' else 'libmpris.so')
+    shared = '-dynamiclib' if sys.platform == 'darwin' else '-shared'
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Werror', '-fPIC', shared,
+                    str(HERE / 'dbus_media.c'), *flags, '-o', str(library)], check=True, timeout=30)
+    checks = (HERE / 'dbus_media.inc').read_text(encoding='utf-8').replace('"mpris-probe"', f'"{library}"')
+    (directory / 'media.te').write_text(checks, encoding='utf-8')
+    for service in ('notifications', 'location', 'progress', 'nearby', 'media_session'):
         base = 'notifications/native' if service == 'notifications' else f'system/{service}'
         source = (ROOT / 'std' / base / 'linux.te').read_text(encoding='utf-8')
+        source = source.replace('"native/linux/DBus"', '"./dbus"')
         if sys.platform == 'darwin':
             source = source.replace('os == "linux"', 'os == "macos"')
             source = source.replace('os != "linux"', 'os != "macos"')

@@ -1,12 +1,14 @@
 import { bluezAdapterPresent, bluezGattRead, bluezGattWrite } from "./nearby";
+import { testPlayer } from "./media";
 import { testSession } from "./session";
 import { linuxLocationFix } from "./location";
 import { sendLauncherBadge, clearLauncherBadge } from "./progress";
 import { expect } from "std/testing";
 import { installLinuxNativeNotificationAdapter } from "./notifications";
 
-test "D-Bus replaces by ID, reads action and close signals once, and checks reply types" {
+test "D-Bus lifetime, MPRIS properties and commands, notifications, location and BlueZ" {
     testSession()?;
+    testPlayer()?;
     sendLauncherBadge("demo.desktop", 12, false)?;
     clearLauncherBadge("demo.desktop")?;
     const fix = linuxLocationFix(3000)?;

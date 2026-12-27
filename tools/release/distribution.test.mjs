@@ -6,7 +6,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
+import { gunzipSync } from 'node:zlib';
+import { archiveDistribution, stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
 import { checkBuildPaths } from './check-paths.mjs';
 import { frames } from './lsp-smoke.mjs';
 import { seedAsset, unpackSeed, version } from './seed.mjs';
@@ -67,13 +68,45 @@ test('only the exact source files listed in the standard bundle are packaged', a
   await assert.rejects(stageStandard(dir, path.join(dir, 'edited')), /does not match/);
 });
 
+test('release archives preserve data without storing local owners or extended metadata', async t => {
+  const dir = await workspace(t);
+  const windows = process.platform === 'win32';
+  const archive = path.join(dir, windows ? 'result.zip' : 'result.tar.gz');
+  const bin = path.join(dir, 'bin');
+  await mkdir(bin);
+  const payload = Buffer.alloc(611, 65); // crosses a tar block boundary
+  await writeFile(path.join(bin, 'sample'), payload);
+  if (process.platform === 'darwin') {
+    execFileSync('xattr', ['-w', 'org.teyra.release.test', 'private', path.join(bin, 'sample')]);
+  }
+  archiveDistribution(dir, archive);
+  const tar = windows ? path.join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
+  assert.deepEqual(execFileSync(tar, ['-xOf', archive, 'bin/sample']), payload);
+  if (windows) return;
+
+  const data = gunzipSync(await readFile(archive));
+  const names = [];
+  for (let pos = 0; data[pos];) {
+    const text = (offset, size) => data.toString('ascii', pos + offset, pos + offset + size)
+      .split('\0')[0].trim();
+    names.push(text(0, 100));
+    assert.equal(Number.parseInt(text(108, 8), 8), 0);
+    assert.equal(Number.parseInt(text(116, 8), 8), 0);
+    assert.ok(['', 'root'].includes(text(265, 32)));
+    assert.ok(['', 'root'].includes(text(297, 32)));
+    const size = Number.parseInt(text(124, 12), 8);
+    assert.ok(Number.isSafeInteger(size));
+    pos += 512 * (1 + Math.ceil(size / 512));
+  }
+  assert.deepEqual(names, ['bin/', 'bin/sample']);
+});
+
 test('the completed archive contains intact project and third-party notices', async t => {
   const dir = await workspace(t);
   await stageNotices(path.join(dir, 'bin'));
   const windows = process.platform === 'win32';
   const archive = path.join(dir, windows ? 'result.zip' : 'result.tar.gz');
-  const tar = windows ? path.join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
-  const pack = () => execFileSync(tar, [windows ? '-acf' : '-czf', archive, 'bin'], { cwd: dir });
+  const pack = () => archiveDistribution(dir, archive);
   pack();
   await verifyNotices(archive);
   await writeFile(path.join(dir, 'bin/third_party/unicode/LICENSE.txt'), 'truncated');

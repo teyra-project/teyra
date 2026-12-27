@@ -1,6 +1,6 @@
 import { checkBuildPaths } from './check-paths.mjs';
 import { smokeLanguageServer } from './lsp-smoke.mjs';
-import { stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
+import { archiveDistribution, stageNotices, stageStandard, verifyNotices } from './distribution.mjs';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -94,11 +94,7 @@ async function packageCompiler(platform, sourceInputs, standard, output) {
     run(compiler, ['run', 'hello.te', '--prod', ...targetArgs], staging);
     await mkdir(output, { recursive: true });
     const archive = path.resolve(output, nameOf(platform));
-    if (windows) {
-      run(path.join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-acf', archive, 'bin'], staging);
-    } else {
-      run('tar', ['-czf', archive, 'bin'], staging);
-    }
+    archiveDistribution(staging, archive);
     await verifyNotices(archive);
   } finally {
     await rm(staging, { recursive: true, force: true });

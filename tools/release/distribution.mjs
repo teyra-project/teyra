@@ -18,9 +18,23 @@ export async function stageNotices(bin) {
   }
 }
 
+const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
+
+// Strip machine-specific ownership and macOS metadata even for local builds.
+// ZIP does not carry the user and group fields of a tar header.
+export function archiveDistribution(directory, archive) {
+  const options = process.platform === 'win32' ? ['-acf']
+    : process.platform === 'darwin'
+      ? ['--uid', '0', '--gid', '0', '--uname', 'root', '--gname', 'root',
+        '--no-mac-metadata', '--no-xattrs', '--no-acls', '--no-fflags', '-czf']
+      : ['--owner=0', '--group=0', '--numeric-owner', '-czf'];
+  execFileSync(tar, [...options, path.resolve(archive), 'bin'], {
+    cwd: directory, env: { ...process.env, COPYFILE_DISABLE: '1' },
+  });
+}
+
 // Verify the final archive, including the Windows ZIP, before it can be uploaded.
 export async function verifyNotices(archive) {
-  const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
   for (const name of notices) {
     const actual = execFileSync(tar, ['-xOf', archive, 'bin/' + name]);
     if (!actual.equals(await readFile(path.join(root, name)))) {

@@ -31,10 +31,13 @@ mkdir -p build
 
 ```powershell
 node tools/release/seed.mjs .build/seed
-New-Item -ItemType Directory -Force build | Out-Null
-.\.build\seed\bin\teyra.exe build compiler/main.te --dev -o build\teyra.exe
+node tools/release/build-windows.mjs --dev
 .\build\teyra.exe --version
 ```
+
+The Windows helper gives the compiler the same 64 MiB virtual stack reserve
+as the release build and verifies it in the executable. It leaves the
+linker settings in your shell unchanged.
 
 When a change introduces new syntax, the seed must still parse the source
 files used to build the compiler and the release exporter. Exercise the new

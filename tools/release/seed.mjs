@@ -7,13 +7,13 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const version = 'v0.106.0-preview.7';
+export const version = 'v0.106.0-preview.8';
 const checksums = new Map([
-  ['linux-arm64', ['bd89a6bcc019e98905167ad59baf564dc7eb46232c3e18d821b6cd9423237071']],
-  ['linux-x64', ['4c64e14316736d1f4dde0b6d364fdc9084f27eee12758708f45ec774a30d59a4']],
-  ['macos-arm64', ['86bfd3dc7de52f192deb200c442323b9644b78911619622e98e9751ddec071ec']],
-  ['macos-x64', ['d9c656f38db63dd10dc47fc81fef764ad8906188fc9230e2deab2a6bf49b50e0']],
-  ['windows-x64', ['880ede01f34e3a63b9203e7e98c80b42f154d51f13d8d5688f85e11b7aa38be0']],
+  ['linux-arm64', ['953f11c3c1cc669c7f69739fc9bbdba1d0789ae39a661dd45bc01491c906defa']],
+  ['linux-x64', ['6e926cb3d678c614a0c6a7bf78b69249581ae01fa5045b872280552b98cab207']],
+  ['macos-arm64', ['f79782fe0fa54c587c51938a895cd23efc0da3ae404546aa333d4b7d18366c27']],
+  ['macos-x64', ['fccd0cee0d6dedb69af24a030bd50b36d89d51d4a15197413035c751aeb6c365']],
+  ['windows-x64', ['de75e2cf9ea78ec46b5323cd780a0937f4cde88f731bff4ea0f116b57d9b8715']],
 ]);
 
 export function seedAsset(os = process.platform, arch = process.arch) {

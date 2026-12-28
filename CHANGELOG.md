@@ -2,13 +2,23 @@
 
 All notable changes to Teyra are recorded here. Release Preview versions may change source compatibility.
 
-## Unreleased
+## 0.106.0-preview.8 — 2026-12-28
 
 - **Breaking change.** Submodules now live under their owning libraries.
   The 39 import changes include `std/app/docs`, `std/io/loop`, `std/router/host`,
   `std/ffi/callback/mailbox` and `std/mobile/android/permissions`. HTTP/1,
   HTTP/2 and the TCP listener live under `std/net`. MongoDB wire formats live
   under `std/db/mongodb`. Export names and target availability are unchanged.
+- The compiler, language server and [SDK examples](https://movpushmov.dev/teyra-language/en/sdk/)
+  now use the same nested imports. The standard library has one canonical
+  path per module. Update affected imports and re-exports in existing projects
+  and run `teyra check`.
+- Refresh the generated iOS input host and standard library target metadata.
+
+For an installer-managed copy, run `teyra self-update` followed by
+`teyra self-update --check`. The installed preview should be
+`v0.106.0-preview.8`. Both Preview 7 and Preview 8 report the base compiler
+version `0.106.0` with `teyra --version`.
 
 ## 0.106.0-preview.7 — 2026-12-28
 

@@ -162,7 +162,7 @@ teyra test tests/mem_arena_test.te --memory-check
 
 ### Standard library paths
 
-On `main`, import submodules from their library. For example, use
+Starting with Preview 8, import submodules from their library. For example, use
 [`std/app/docs`](std/app/docs.te) for HTTP documentation and
 [`std/net/tcp/server`](std/net/tcp/server.te) for the TCP listener.
 The compiler selects the provider for your target. When switching from

@@ -48,16 +48,17 @@ binary, use `--prod` in place of `--dev`.
 
 Use the archive pinned by the checkout you are building. For example, on
 an Apple Silicon Mac, the following command verifies a local copy of the
-Preview 7 compiler for `main` before unpacking it.
+pinned compiler before unpacking it.
 
 ```sh
 node tools/release/seed.mjs .build/seed ./teyra-macos-arm64.tar.gz
 ```
 
-The `v0.106.0-preview.7` tag itself builds with Preview 6. On macOS its
+The `v0.106.0-preview.8` tag bootstraps from Preview 7. The previous
+`v0.106.0-preview.7` tag builds with Preview 6. On macOS the older
 downloader accepts both published packagings of Preview 6. They contain
-identical files and differ only in archive metadata. On `main` there is
-one pinned Preview 7 checksum per target.
+identical files and differ only in archive metadata. For `main`, check the
+version and target checksums in [seed.mjs](tools/release/seed.mjs).
 
 ## Pick the checks that cover your change
 

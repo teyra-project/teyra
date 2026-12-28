@@ -1,0 +1,1659 @@
+@cfg(os=="macos") {
+// A bounded HTTP/1 POSIX TCP server adapter for macOS. Every socket is
+// nonblocking; readiness is supplied explicitly by std/io/loop.
+import {
+    Pointer, fromAddress, nullPointer, utf8 as cString, bytes as packedBytes, free, readBytes
+}
+from "std/ffi";
+import {
+    allocate, release, offset, loadU8, storeU8, loadU32, storeU32, loadI32
+}
+from "std/raw";
+import {
+    share, read, write, clone
+}
+from "std/memory";
+import {
+    utf8 as encodeUtf8
+}
+from "std/text";
+import {
+    Future, Deferred, deferred, Task
+}
+from "std/tasks";
+import {
+    IoLoop, IoWaitHandle, IoEvents, IoStatus, IoLoopError
+}
+from "std/io/loop";
+import {
+    HttpHeader, HttpRequest, RequestParser
+}
+from "std/net/http1/request";
+import {Map} from "std/maps";
+import {monotonicNanos} from "std/time";
+import {Http1StreamBudget, encodeHttp1ChunkPrefix, encodeHttp1ResponseHeaders} from "std/net/http1/stream";
+import {H2SessionLimits,H2Request,H2RequestHead,H2RequestData,H2ClientStreamEvent,H2Response,H2ResponseHeader,H2StreamDataChunk,H2ServerSession,newH2ServerSession,newH2ClientStreamSession,serverH2Preface,feedH2ServerSession,feedH2ClientStreamSession,acknowledgeH2ClientStreamData,respondH2ServerSession,finishH2ServerSession,beginH2ServerStreamResponse,availableH2ServerStreamDataBytes,writeH2ServerStreamData,finishH2ServerStreamResponse} from "std/net/http2/session";
+import {OwnedByteStream} from "std/net/stream";
+import {acceptSocketWith} from "std/server/socket";
+import {TlsServerContext,acceptTlsByteStream as adoptTlsByteStream} from "std/server/tls";
+import {ownFuture} from "std/tasks";
+import {replace} from "std/memory";
+import native fn _socket(domain: int, kind: int, protocol: int): int from "c" as "socket";
+import native fn _bind(fd: int, address: Pointer, length: u32): int from "c" as "bind";
+import native fn _listen(fd: int, backlog: int): int from "c" as "listen";
+import native fn _accept(fd: int, address: Pointer, length: Pointer): int from "c" as "accept";
+import native fn _getSockName(fd: int, address: Pointer, length: Pointer): int from "c" as "getsockname";
+import native fn _inetPton(family: int, address: Pointer, output: Pointer): int from "c" as "inet_pton";
+import native fn _getFlags(fd:int,command:int):int from "c" as "fcntl";
+import native fn _putFlags(fd:int,command:int,... flags:int):int from "c" as "fcntl";
+import native fn _recv(fd: int, buffer: Pointer, length: u64, flags: int): i64 from "c" as "recv";
+import native fn _send(fd: int, buffer: Pointer, length: u64, flags: int): i64 from "c" as "send";
+import native fn _close(fd: int): int from "c" as "close";
+import native fn _errno(): Pointer from "c" as "__error";
+const _AF_INET = 2;
+const _SOCK_STREAM = 1;
+const _O_NONBLOCK = 4;
+const _F_GETFL = 3;
+const _F_SETFL = 4;
+const _F_GETFD = 1;
+const _F_SETFD = 2;
+const _FD_CLOEXEC = 1;
+const _EINTR = 4;
+const _EAGAIN = 35;
+const _MSG_NOSIGNAL = 524288;
+const _MSG_DONTWAIT = 128;
+const _MAX_BODY = 33554432;
+const _READ_CHUNK = 16384;
+const _BACKLOG = 16;
+struct _ListenerState {
+    fd: int;
+    port: int;
+    closed: bool;
+    active: bool;
+    acceptWait: IoWaitHandle|null = null;
+    acceptEpoch:u64=1;
+}
+struct _OwnedFd {
+    fd: int;
+}
+struct _ConcurrentState {
+    maxConcurrent:int;
+    closed:bool;
+    active:int;
+    peakActive:int;
+    nextId:int;
+    accepted:u64;
+    completed:u64;
+    failed:u64;
+    rejected:u64;
+    timedOut:u64;
+    tasks:Map<int,Task>;
+    wake:Deferred<null>|null;
+}
+struct _ConcurrentSnapshot {
+    accepted:u64;
+    completed:u64;
+    failed:u64;
+    rejected:u64;
+    timedOut:u64;
+    peakActive:int;
+    active:int;
+    closed:bool;
+}
+struct _H2ResponseStreamState {
+    loop:IoLoop;
+    fd:int;
+    session:Shared<H2ServerSession>;
+    maxFrameBytes:int;
+    cancelled:bool;
+    started:bool;
+    ended:bool;
+}
+struct _H2RequestDataStreamState {
+    loop:IoLoop;
+    fd:int;
+    session:Shared<H2ServerSession>;
+    maxFrameBytes:int;
+    events:H2ClientStreamEvent[];
+    headDelivered:bool;
+    endSeen:bool;
+    ended:bool;
+    cancelled:bool;
+    busy:bool;
+    outstandingToken:int;
+    endToken:int;
+}
+struct _H2BidiStreamState {
+    loop:IoLoop;
+    fd:int;
+    session:Shared<H2ServerSession>;
+    maxFrameBytes:int;
+    events:H2ClientStreamEvent[];
+    cancelled:bool;
+    requestEndSeen:bool;
+    requestHalfClosed:bool;
+    responseStarted:bool;
+    responseEnded:bool;
+    busy:bool;
+    outstandingToken:int;
+}
+export struct H2ResponseStream {private _state:Shared<_H2ResponseStreamState>;}
+export struct H2RequestDataStream {private _state:Shared<_H2RequestDataStreamState>;}
+export struct H2BidiStream {private _state:Shared<_H2BidiStreamState>;}
+export struct TcpListener {
+    private _state: Shared<_ListenerState>;
+}
+export struct HttpResponseHeader { name: string; value: string; }
+export struct HttpServeStats {accepted:u64;completed:u64;failed:u64;}
+// Admission policy when every concurrent connection slot is occupied.
+// `Wait` stops accepting and lets the kernel backlog apply backpressure.
+// `Reject` accepts one extra socket and answers 503 without reading a request.
+export enum ConcurrentFullPolicy { Wait, Reject }
+// Options for the concurrent HTTP/1 listener mode. `maxConcurrent` bounds
+// connections with an active request/keep-alive loop; `maxTotalConnections`
+// optionally bounds the accepted batch (tests/scripted servers). Read and
+// write deadlines are per request and bound a slow or non-reading client even
+// when its slot is otherwise idle.
+export struct ConcurrentHttpOptions {
+    maxConcurrent:int = 64;
+    maxTotalConnections:int|null = null;
+    maxRequestsPerConnection:int = 16;
+    readTimeoutMillis:int = 30000;
+    writeTimeoutMillis:int = 30000;
+    fullPolicy:ConcurrentFullPolicy = ConcurrentFullPolicy.Wait;
+}
+export struct ConcurrentHttpStats {
+    accepted:u64;
+    completed:u64;
+    failed:u64;
+    rejected:u64;
+    timedOut:u64;
+    peakActive:int;
+}
+export struct HttpResponse {
+    status: int;
+    body: u8[];
+    headers: HttpResponseHeader[] = [];
+}
+export struct HttpResponseChunk {
+    body: u8[];
+    final: bool;
+}
+export struct HttpStreamResponse {
+    status: int;
+    next: fn(): Result<HttpResponseChunk, string>;
+    headers: HttpResponseHeader[] = [];
+}
+fn _errnoValue(): int => unsafe loadI32(unsafe _errno());
+fn _freeAddress(address: u64) {
+    unsafe free(unsafe fromAddress(address));
+}
+fn _releaseAddress(address: u64) {
+    unsafe release(unsafe fromAddress(address));
+}
+fn _setNonblocking(fd: int): Result<null, string>{
+    let flags = 0;
+    while true {
+        flags = unsafe _getFlags(fd, _F_GETFL);
+        if flags>=0 {
+            break;
+        }
+        if _errnoValue() != _EINTR {
+            return Err("fcntl(F_GETFL) failed");
+        }
+    }
+    while true {
+        if unsafe _putFlags(fd, _F_SETFL, flags | _O_NONBLOCK)>=0 {
+            return Ok(null);
+        }
+        if _errnoValue() != _EINTR {
+            return Err("fcntl(F_SETFL, O_NONBLOCK) failed");
+        }
+    }
+}
+fn _setCloseOnExec(fd: int): Result<null, string>{
+    let flags = 0;
+    while true {
+        flags = unsafe _getFlags(fd, _F_GETFD);
+        if flags>=0 {
+            break;
+        }
+        if _errnoValue() != _EINTR {
+            return Err("fcntl(F_GETFD) failed");
+        }
+    }
+    while true {
+        if unsafe _putFlags(fd, _F_SETFD, flags | _FD_CLOEXEC)>=0 {
+            return Ok(null);
+        }
+        if _errnoValue() != _EINTR {
+            return Err("fcntl(F_SETFD, FD_CLOEXEC) failed");
+        }
+    }
+}
+fn _prepareSocket(fd: int): Result<null, string>{
+    _setNonblocking(fd)?;
+    return _setCloseOnExec(fd);
+}
+fn _writeU8(pointer:&Pointer, index: int, value: int) {
+    unsafe storeU8(unsafe offset(pointer, i64(index)), u8(value));
+}
+fn _ioFailure(error:&IoLoopError): string {
+    match clone(error) {
+        IoLoopError.Unsupported => {
+            return "I/O readiness is unsupported on this target";
+        }, IoLoopError.Stalled => {
+            return "I/O loop has pending work without a readiness registration";
+        }, IoLoopError.Closed => {
+            return "I/O loop is closed";
+        }, IoLoopError.InvalidDescriptor => {
+            return "I/O loop rejected the socket descriptor";
+        }, IoLoopError.InvalidTimeout => {
+            return "I/O loop rejected the readiness timeout";
+        }, IoLoopError.InvalidLimit => {
+            return "I/O loop rejected its poll limit";
+        }, IoLoopError.TooManyWaiters => {
+            return "I/O loop waiter limit reached";
+        }, IoLoopError.PollFailed => {
+            return "I/O readiness poll failed";
+        }, IoLoopError.TimedOut => {
+            return "I/O readiness wait timed out";
+        }, IoLoopError.Runtime(message) => {
+            return "I/O loop runtime error: " + message;
+        }
+    }
+}
+fn _checkEvents(events:&IoEvents, writable: bool, allowHangup: bool): Result<null, string>{
+    if events.status == IoStatus.Closed {
+        return Err("I/O loop closed while waiting for socket readiness");
+    }
+    if events.status == IoStatus.TimedOut {
+        return Err("socket readiness wait timed out");
+    }
+    if events.error || events.invalid {
+        return Err("socket readiness reported an error");
+    }
+    if writable {
+        if events.writable {
+            return Ok(null);
+        }
+    } else if events.readable || (allowHangup && events.hangup) {
+        return Ok(null);
+    }
+    return Err("socket readiness completed without the requested event");
+}
+async fn _awaitHandle(registration: Result<IoWaitHandle, IoLoopError>, writable: bool, allowHangup: bool): Result<null, string>{
+    match registration {
+        Err(error) => {
+            return Err(_ioFailure(&error));
+        }, Ok(handle) => {
+            defer {
+                handle.cancel();
+            }
+            const events = await handle.future();
+            return _checkEvents(&events, writable, allowHangup);
+        }
+    }
+}
+async fn _waitReady(loop: IoLoop, fd: int, writable: bool, allowHangup: bool): Result<null, string>{
+    if writable {
+        return await _awaitHandle(loop.waitWritable(fd, - 1), true, false);
+    }
+    return await _awaitHandle(loop.waitReadable(fd, - 1), false, allowHangup);
+}
+// Convert an absolute monotonic deadline into a bounded poll timeout. A
+// zero/expired deadline returns -1 so callers fail before issuing socket I/O.
+fn _remainingMillis(deadline:u64):int{
+    const now=monotonicNanos();
+    if deadline<=now{return -1;}
+    const delta=deadline-now;
+    if delta>u64(2147483647)*u64(1000000){return 2147483647;}
+    const millis=int((delta+u64(999999))/u64(1000000));
+    if millis<1{return 1;}
+    return millis;
+}
+async fn _waitReadyUntil(loop:IoLoop,fd:int,writable:bool,allowHangup:bool,deadline:u64):Result<null,string>{
+    const millis=_remainingMillis(deadline);
+    if millis<0{return Err("connection deadline expired");}
+    if writable{
+        return await _awaitHandle(loop.waitWritable(fd,millis),true,false);
+    }
+    return await _awaitHandle(loop.waitReadable(fd,millis),false,allowHangup);
+}
+async fn _sendAllUntil(loop:IoLoop,fd:int,address:u64,length:int,deadline:u64):Result<null,string>{
+    let sent=0;
+    while sent<length{
+        const count=unsafe _send(fd,unsafe offset(unsafe fromAddress(address),i64(sent)),u64(length-sent),_MSG_NOSIGNAL|_MSG_DONTWAIT);
+        if count>0{sent+=int(count);continue;}
+        if count==0{return Err("send returned zero before completing the response");}
+        const error=_errnoValue();
+        if error==_EINTR{continue;}
+        if error==_EAGAIN{(await _waitReadyUntil(clone(&loop),fd,true,false,deadline))?;continue;}
+        return Err("send failed");
+    }
+    return Ok(null);
+}
+fn _decimal(value: int): string {
+    if value == 0 {
+        return "0";
+    }
+    let remaining = value;
+    let digits = "";
+    while remaining>0 {
+        const digit = remaining % 10;
+        let character = "0";
+        if digit == 1 {
+            character = "1";
+        } else if digit == 2 {
+            character = "2";
+        } else if digit == 3 {
+            character = "3";
+        } else if digit == 4 {
+            character = "4";
+        } else if digit == 5 {
+            character = "5";
+        } else if digit == 6 {
+            character = "6";
+        } else if digit == 7 {
+            character = "7";
+        } else if digit == 8 {
+            character = "8";
+        } else if digit == 9 {
+            character = "9";
+        }
+        digits = character + digits;
+        remaining = remaining / 10;
+    }
+    return digits;
+}
+
+// Bind an explicit IPv4 literal. Port 0 asks the kernel for a free local port.
+export fn TcpListener.bindIpv4(address:&string, port: int): Result<Self, string>{
+    if port<0 || port>65535 {
+        return Err("TCP port is outside 0..65535");
+    }
+    const text = cString(address)?;
+    const textAddress = text.address();
+    defer {
+        _freeAddress(textAddress);
+    }
+    const sockaddr = unsafe allocate(16);
+    const sockaddrAddress = sockaddr.address();
+    defer {
+        _releaseAddress(sockaddrAddress);
+    }
+    const length = unsafe allocate(4);
+    const lengthAddress = length.address();
+    defer {
+        _releaseAddress(lengthAddress);
+    }
+    let state = share(new _ListenerState {
+        fd: - 1, port: 0, closed: false, active: false
+    });
+    let i = 0;
+    while i<16 {
+        _writeU8(&sockaddr, i, 0);
+        i += 1;
+    }
+    _writeU8(&sockaddr, 0, 16);
+    _writeU8(&sockaddr, 1, _AF_INET);
+    _writeU8(&sockaddr, 2, port / 256);
+    _writeU8(&sockaddr, 3, port % 256);
+    const addressResult = unsafe _inetPton(_AF_INET, text, unsafe offset(unsafe fromAddress(sockaddrAddress), 4));
+    if addressResult != 1 {
+        return Err("invalid IPv4 address literal");
+    }
+    const fd = unsafe _socket(_AF_INET, _SOCK_STREAM, 0);
+    if fd<0 {
+        return Err("cannot create TCP socket");
+    }
+    const nonblocking = _prepareSocket(fd);
+    match nonblocking {
+        Err(message) => {
+            unsafe _close(fd);
+            return Err(message);
+        }, Ok(_) => {}
+    }
+    if unsafe _bind(fd, unsafe fromAddress(sockaddrAddress), u32(16))<0 {
+        unsafe _close(fd);
+        return Err("cannot bind TCP socket (errno " + _decimal(_errnoValue()) + ")");
+    }
+    if unsafe _listen(fd, _BACKLOG)<0 {
+        unsafe _close(fd);
+        return Err("cannot listen on TCP socket");
+    }
+    unsafe storeU32(unsafe fromAddress(lengthAddress), u32(16));
+    if unsafe _getSockName(fd, unsafe fromAddress(sockaddrAddress), unsafe fromAddress(lengthAddress))<0 {
+        unsafe _close(fd);
+        return Err("getsockname failed for TCP listener");
+    }
+    const high = int(unsafe loadU8(unsafe offset(unsafe fromAddress(sockaddrAddress), 2)));
+    const low = int(unsafe loadU8(unsafe offset(unsafe fromAddress(sockaddrAddress), 3)));
+    write(state, state => {
+        state.fd = fd; state.port = high * 256 + low;
+    });
+    return Ok(new Self {
+        _state: state
+    });
+}
+export fn TcpListener.localPort(self:&Self): int => read(self._state, state => state.port);
+// close returns false while a serveOne operation owns the listener, or after
+// the first successful close. serveOne closes the one-shot listener on exit.
+export fn TcpListener.close(self:&Self): bool {
+    const fd = write(self._state, state => {
+        if state.closed || state.active {
+            return - 1;
+        }
+        state.closed = true; const value = state.fd; state.fd = - 1; return value;
+    });
+    if fd<0 {
+        return false;
+    }
+    unsafe _close(fd);
+    return true;
+}
+// Stop accepting immediately. A serve future that already accepted a client
+// keeps owning that client descriptor and may finish its request/response.
+export fn TcpListener.shutdown(self:&Self):bool{
+    const retired=write(self._state,state=>{if state.closed{return new _AcceptRetired{fd:-1,waiter:null};}state.closed=true;const fd=state.fd;state.fd=-1;return new _AcceptRetired{fd:fd,waiter:replace(state.acceptWait,null)};});
+    match &retired.waiter{waiter:IoWaitHandle=>{waiter.cancel();},null=>{}}if retired.fd<0{return false;}unsafe _close(retired.fd);return true;
+}
+fn _closeListenerState(state: Shared<_ListenerState>): bool {
+    const fd = write(state, state => {
+        state.active = false; if state.closed {
+            return - 1;
+        }
+        state.closed = true; state.active = false; const value = state.fd; state.fd = - 1; return value;
+    });
+    if fd<0 {
+        return false;
+    }
+    unsafe _close(fd);
+    return true;
+}
+fn _storeOwnedFd(state: Shared<_OwnedFd>, fd: int) {
+    write(state, state => {
+        state.fd = fd;
+    });
+}
+fn _closeOwnedFd(state: Shared<_OwnedFd>) {
+    const fd = write(state, state => {
+        const value = state.fd; state.fd = - 1; return value;
+    });
+    if fd>=0 {
+        unsafe _close(fd);
+    }
+}
+async fn _acceptOne(loop: IoLoop, fd: int, owner: Shared<_OwnedFd>): Result<int, string>{
+    while true {
+        (await _waitReady(clone(&loop), fd, false, false))?;
+        const accepted = unsafe _accept(fd, nullPointer(), nullPointer());
+        if accepted>=0 {
+            match _prepareSocket(accepted) {
+                Err(message) => {
+                    unsafe _close(accepted);
+                    return Err(message);
+                }, Ok(_) => {
+                    _storeOwnedFd(owner, accepted);
+                    return Ok(accepted);
+                }
+            }
+        }
+        const error = _errnoValue();
+        if error == _EINTR {
+            continue;
+        }
+        if error == _EAGAIN {
+            (await _waitReady(clone(&loop), fd, false, false))?;
+            continue;
+        }
+        return Err("accept failed");
+    }
+}
+async fn _readRequest(loop: IoLoop, fd: int): Result<HttpRequest, string>{
+    let parser = RequestParser.default();
+    const buffer = unsafe allocate(u64(_READ_CHUNK));
+    const bufferAddress = buffer.address();
+    defer {
+        _releaseAddress(bufferAddress);
+    }
+    while true {
+        match parser.next() {
+            Ok(request) => {
+                match request {
+                    value: HttpRequest => {
+                        return Ok(value);
+                    }, null => {}
+                }
+            }, Err(message) => {
+                return Err(message);
+            }
+        }
+        const count = unsafe _recv(fd, unsafe fromAddress(bufferAddress), u64(_READ_CHUNK), _MSG_DONTWAIT);
+        if count>0 {
+            const bytes = unsafe readBytes(unsafe fromAddress(bufferAddress), int(count))?;
+            parser.feed(&bytes)?;
+            continue;
+        }
+        if count == 0 {
+            parser.finish()?;
+            return Err("peer closed before sending an HTTP request");
+        }
+        const error = _errnoValue();
+        if error == _EINTR {
+            continue;
+        }
+        if error == _EAGAIN {
+            (await _waitReady(clone(&loop), fd, false, true))?;
+            continue;
+        }
+        return Err("recv failed");
+    }
+}
+async fn _sendAll(loop: IoLoop, fd: int, address: u64, length: int): Result<null, string>{
+    let sent = 0;
+    while sent<length {
+        const count = unsafe _send(fd, unsafe offset(unsafe fromAddress(address), i64(sent)), u64(length - sent), _MSG_NOSIGNAL | _MSG_DONTWAIT);
+        if count>0 {
+            sent += int(count);
+            continue;
+        }
+        if count == 0 {
+            return Err("send returned zero before completing the response");
+        }
+        const error = _errnoValue();
+        if error == _EINTR {
+            continue;
+        }
+        if error == _EAGAIN {
+            (await _waitReady(clone(&loop), fd, true, false))?;
+            continue;
+        }
+        return Err("send failed");
+    }
+    return Ok(null);
+}
+fn _applicationHeaders(headers: &HttpResponseHeader[]): Result<HttpHeader[], string> {
+    if headers.length > 64 { return Err("HTTP response has more than 64 application headers"); }
+    let values: HttpHeader[] = [];
+    for (let i = 0; i < headers.length; i += 1) {
+        const header = &headers[i];
+        if header.name.length > 128 { return Err("invalid HTTP response header name"); }
+        if header.value.length > 8192 { return Err("invalid HTTP response header value"); }
+        values.push(new HttpHeader{name: header.name, value: header.value});
+    }
+    return Ok(values);
+}
+async fn _writeResponse(loop: IoLoop, fd: int, response: HttpResponse, keepAlive: bool, headRequest:bool): Result<null, string>{
+    const status = response.status;
+    const bodyLength = response.body.length;
+    if status<200 || status>599 {
+        return Err("HTTP response status must be in 200..599");
+    }
+    if bodyLength>_MAX_BODY {
+        return Err("HTTP response body exceeds 32 MiB");
+    }
+    const statusForbidsBody=status==204||status==205||status==304;
+    if statusForbidsBody&&bodyLength>0{return Err("HTTP status forbids response content");}
+    const applicationHeaders=encodeHttp1ResponseHeaders(_applicationHeaders(&response.headers)?)?;
+    let connection = "close";
+    if keepAlive {
+        connection = "keep-alive";
+    }
+    let contentLength="";
+    if status!=204&&status!=304{contentLength="Content-Length: "+_decimal(bodyLength)+"\r\n";}
+    const head = "HTTP/1.1 " + _decimal(status) + " Response\r\n" + applicationHeaders + contentLength + "Connection: " + connection + "\r\n\r\n";
+    const headBytes = encodeUtf8(&head)?;
+    const packedHead = packedBytes(&headBytes);
+    const headAddress = packedHead.address();
+    defer {
+        _freeAddress(headAddress);
+    }
+    const packedBody = packedBytes(&response.body);
+    const bodyAddress = packedBody.address();
+    defer {
+        _freeAddress(bodyAddress);
+    }
+    (await _sendAll(clone(&loop), fd, headAddress, headBytes.length))?;
+    if !headRequest&&!statusForbidsBody{(await _sendAll(clone(&loop), fd, bodyAddress, bodyLength))?;}
+    return Ok(null);
+}
+// Deadline-bounded variant used by concurrent connections so a peer that
+// stops reading cannot retain a slot indefinitely.
+async fn _writeResponseUntil(loop:IoLoop,fd:int,response:HttpResponse,keepAlive:bool,headRequest:bool,deadline:u64):Result<null,string>{
+    const status=response.status;
+    const bodyLength=response.body.length;
+    if status<200||status>599{return Err("HTTP response status must be in 200..599");}
+    if bodyLength>_MAX_BODY{return Err("HTTP response body exceeds 32 MiB");}
+    const statusForbidsBody=status==204||status==205||status==304;
+    if statusForbidsBody&&bodyLength>0{return Err("HTTP status forbids response content");}
+    const applicationHeaders=encodeHttp1ResponseHeaders(_applicationHeaders(&response.headers)?)?;
+    let connection="close";
+    if keepAlive{connection="keep-alive";}
+    let contentLength="";
+    if status!=204&&status!=304{contentLength="Content-Length: "+_decimal(bodyLength)+"\r\n";}
+    const head="HTTP/1.1 "+_decimal(status)+" Response\r\n"+applicationHeaders+contentLength+"Connection: "+connection+"\r\n\r\n";
+    const headBytes=encodeUtf8(&head)?;
+    const packedHead=packedBytes(&headBytes);
+    const headAddress=packedHead.address();
+    defer{_freeAddress(headAddress);}
+    const packedBody=packedBytes(&response.body);
+    const bodyAddress=packedBody.address();
+    defer{_freeAddress(bodyAddress);}
+    (await _sendAllUntil(clone(&loop),fd,headAddress,headBytes.length,deadline))?;
+    if !headRequest&&!statusForbidsBody{(await _sendAllUntil(clone(&loop),fd,bodyAddress,bodyLength,deadline))?;}
+    return Ok(null);
+}
+async fn _sendText(loop: IoLoop, fd: int, text: string): Result<null, string>{
+    const bytes = encodeUtf8(&text)?;
+    const packed = packedBytes(&bytes);
+    const address = packed.address();
+    defer { _freeAddress(address); }
+    (await _sendAll(clone(&loop), fd, address, bytes.length))?;
+    return Ok(null);
+}
+async fn _sendStreamBody(loop: IoLoop, fd: int, body: u8[]): Result<null, string>{
+    const packed = packedBytes(&body);
+    const address = packed.address();
+    defer { _freeAddress(address); }
+    (await _sendAll(clone(&loop), fd, address, body.length))?;
+    return Ok(null);
+}
+async fn _writeStreamResponse(loop: IoLoop, fd: int, headRequest: bool, response: HttpStreamResponse): Result<null, string>{
+    const status = response.status;
+    if status < 200 || status > 599 { return Err("HTTP streaming response status must be in 200..599"); }
+    const applicationHeaders = encodeHttp1ResponseHeaders(_applicationHeaders(&response.headers)?)?;
+    if status == 204 || status == 205 || status == 304 {
+        let framing = "";
+        if status == 205 { framing = "Content-Length: 0\r\n"; }
+        const bodylessHead = "HTTP/1.1 " + _decimal(status) + " Response\r\n" + applicationHeaders + framing + "Connection: close\r\n\r\n";
+        (await _sendText(clone(&loop), fd, bodylessHead))?;
+        return Ok(null);
+    }
+    const head = "HTTP/1.1 " + _decimal(status) + " Response\r\n" + applicationHeaders + "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    (await _sendText(clone(&loop), fd, head))?;
+    if headRequest { return Ok(null); }
+    let budget = Http1StreamBudget.make();
+    while true {
+        budget.beginPull()?;
+        const chunk = response.next()?;
+        const length = chunk.body.length;
+        budget.account(length, chunk.final)?;
+        if length > 0 {
+            (await _sendText(clone(&loop), fd, encodeHttp1ChunkPrefix(length)?))?;
+            (await _sendStreamBody(clone(&loop), fd, clone(chunk.body)))?;
+            (await _sendText(clone(&loop), fd, "\r\n"))?;
+        }
+        if chunk.final {
+            (await _sendText(clone(&loop), fd, "0\r\n\r\n"))?;
+            return Ok(null);
+        }
+    }
+}
+async fn _readH2Request(loop:IoLoop,fd:int,session:Shared<H2ServerSession>,maxFrameBytes:int):Result<H2Request,string>{
+    const maxChunk=maxFrameBytes+9;
+    const buffer=unsafe allocate(u64(maxChunk));
+    const address=buffer.address();
+    defer{_releaseAddress(address);}
+    while true{
+        const count=unsafe _recv(fd,unsafe fromAddress(address),u64(maxChunk),_MSG_DONTWAIT);
+        if count>0{
+            const bytes=unsafe readBytes(unsafe fromAddress(address),int(count))?;
+            const batch=write(session,state=>feedH2ServerSession(state,&bytes))?;
+            let i=0;
+            while i<batch.outbound.length{
+                const frame=clone(batch.outbound[i]);
+                const packed=packedBytes(&frame);const outAddress=packed.address();defer{_freeAddress(outAddress);}
+                (await _sendAll(clone(&loop),fd,outAddress,frame.length))?;i+=1;
+            }
+            match &batch.request{request:H2Request=>{return Ok(clone(request));},null=>{}}
+            if batch.closed{return Err("HTTP/2 peer closed the active session");}
+            continue;
+        }
+        if count==0{return Err("HTTP/2 peer closed before completing a request");}
+        const error=_errnoValue();
+        if error==_EINTR{continue;}
+        if error==_EAGAIN{(await _waitReady(clone(&loop),fd,false,true))?;continue;}
+        return Err("HTTP/2 recv failed");
+    }
+}
+struct _H2ClientStreamSnapshot {loop:IoLoop;fd:int;session:Shared<H2ServerSession>;maxFrameBytes:int;}
+struct _ShiftedH2ClientStreamEvent {hasEvent:bool;event:H2ClientStreamEvent;}
+fn _h2ClientStreamSnapshot(state:&Shared<_H2RequestDataStreamState>):_H2ClientStreamSnapshot=>read(state,state=>new _H2ClientStreamSnapshot{loop:clone(state.loop),fd:state.fd,session:clone(state.session),maxFrameBytes:state.maxFrameBytes});
+fn _shiftH2ClientStreamEvent(state:Shared<_H2RequestDataStreamState>):_ShiftedH2ClientStreamEvent=>write(state,state=>{if state.events.length==0{return new _ShiftedH2ClientStreamEvent{hasEvent:false,event:H2ClientStreamEvent.Reset(u32(0))};}const event=clone(state.events[0]);state.events.splice(0,1);return new _ShiftedH2ClientStreamEvent{hasEvent:true,event:event};});
+async fn _sendH2ClientStreamControl(state:Shared<_H2RequestDataStreamState>,frames:u8[][]):Result<null,string>{
+    const snapshot=_h2ClientStreamSnapshot(&state);let i=0;
+    while i<frames.length{const wire=clone(frames[i]);const packed=packedBytes(&wire);const address=packed.address();defer{_freeAddress(address);}(await _sendAll(clone(&snapshot.loop),snapshot.fd,address,wire.length))?;i+=1;}
+    return Ok(null);
+}
+async fn _fillH2ClientStreamEvents(state:Shared<_H2RequestDataStreamState>,wait:bool):Result<bool,string>{
+    const snapshot=_h2ClientStreamSnapshot(&state);const maxChunk=snapshot.maxFrameBytes+9;const buffer=unsafe allocate(u64(maxChunk));const address=buffer.address();defer{_releaseAddress(address);}
+    while true{
+        const count=unsafe _recv(snapshot.fd,unsafe fromAddress(address),u64(maxChunk),_MSG_DONTWAIT);
+        if count>0{
+            const bytes=unsafe readBytes(unsafe fromAddress(address),int(count))?;
+            const batch=write(snapshot.session,session=>feedH2ClientStreamSession(session,&bytes))?;
+            (await _sendH2ClientStreamControl(clone(state),clone(batch.outbound)))?;
+            let sawReset=false;let i=0;while i<batch.events.length{match &batch.events[i]{H2ClientStreamEvent.Reset(_)=>{sawReset=true;},_=>{}}i+=1;}
+            if sawReset||batch.closed{write(state,state=>{state.cancelled=true;state.events=[];});return Err("HTTP/2 peer cancelled or closed the client stream");}
+            write(state,state=>{state.events.pushAll(clone(batch.events));});return Ok(true);
+        }
+        if count==0{write(state,state=>{state.cancelled=true;});return Err("HTTP/2 peer closed before client-stream half-close");}
+        const error=_errnoValue();if error==_EINTR{continue;}
+        if error==_EAGAIN{if !wait{return Ok(false);}(await _waitReady(clone(&snapshot.loop),snapshot.fd,false,true))?;continue;}
+        return Err("HTTP/2 client-stream receive failed");
+    }
+}
+async fn _readH2ClientStreamHead(state:Shared<_H2RequestDataStreamState>):Result<H2RequestHead,string>{
+    while true{
+        const shifted=_shiftH2ClientStreamEvent(clone(state));
+        if shifted.hasEvent{
+            match &shifted.event{
+                H2ClientStreamEvent.RequestHead(head)=>{
+                    const accepted=write(state,state=>{if state.headDelivered{return false;}state.headDelivered=true;if head.endStream{state.endSeen=true;state.ended=true;}return true;});
+                    if !accepted{return Err("HTTP/2 client stream delivered duplicate request headers");}return Ok(clone(head));
+                },
+                H2ClientStreamEvent.Reset(_)=>{write(state,state=>{state.cancelled=true;});return Err("HTTP/2 peer cancelled the client stream");},
+                _=>{return Err("HTTP/2 client stream delivered DATA before its request head");}
+            }
+        }
+        (await _fillH2ClientStreamEvents(clone(state),true))?;
+    }
+}
+async fn _nextH2ClientStreamData(state:Shared<_H2RequestDataStreamState>):Result<H2RequestData|null,string>{
+    const entered=write(state,state=>{if state.busy{return 1;}if state.cancelled{return 2;}if state.outstandingToken!=0{return 3;}if state.ended{return 4;}state.busy=true;return 0;});
+    if entered==1{return Err("concurrent HTTP/2 client-stream reads are unsupported");}
+    if entered==2{return Err("HTTP/2 client stream was cancelled");}
+    if entered==3{return Err("acknowledge the current HTTP/2 DATA event before reading again");}
+    if entered==4{return Ok(null);}
+    defer{write(state,state=>{state.busy=false;});}
+    while true{
+        const shifted=_shiftH2ClientStreamEvent(clone(state));
+        if shifted.hasEvent{
+            match &shifted.event{
+                H2ClientStreamEvent.RequestData(data)=>{
+                    write(state,state=>{if data.endStream{state.endSeen=true;state.endToken=data.token;}state.outstandingToken=data.token;});return Ok(clone(data));
+                },
+                H2ClientStreamEvent.Reset(_)=>{write(state,state=>{state.cancelled=true;state.events=[];});return Err("HTTP/2 peer cancelled the client stream");},
+                _=>{return Err("HTTP/2 client stream delivered an unexpected request-head event");}
+            }
+        }
+        if read(state,state=>state.endSeen){write(state,state=>{state.ended=true;});return Ok(null);}
+        (await _fillH2ClientStreamEvents(clone(state),true))?;
+    }
+}
+async fn _ackH2ClientStreamData(state:Shared<_H2RequestDataStreamState>,token:int):Result<null,string>{
+    const current=read(state,state=>state.outstandingToken);if token<=0||token!=current{return Err("HTTP/2 client-stream DATA credit token is stale or unknown");}
+    const snapshot=_h2ClientStreamSnapshot(&state);const frames=write(snapshot.session,session=>acknowledgeH2ClientStreamData(session,token))?;
+    (await _sendH2ClientStreamControl(clone(state),frames))?;write(state,state=>{state.outstandingToken=0;if token==state.endToken{state.ended=true;}});return Ok(null);
+}
+export fn H2RequestDataStream.nextData(self:&Self):Future<Result<H2RequestData|null,string>>=>_nextH2ClientStreamData(clone(self._state));
+export fn H2RequestDataStream.acknowledge(self:&Self,token:int):Future<Result<null,string>>=>_ackH2ClientStreamData(clone(self._state),token);
+export fn H2RequestDataStream.isHalfClosed(self:&Self):bool=>read(self._state,state=>state.ended);
+struct _H2BidiSnapshot {loop:IoLoop;fd:int;session:Shared<H2ServerSession>;maxFrameBytes:int;}
+fn _h2BidiSnapshot(state:&Shared<_H2BidiStreamState>):_H2BidiSnapshot=>read(state,state=>new _H2BidiSnapshot{loop:clone(state.loop),fd:state.fd,session:clone(state.session),maxFrameBytes:state.maxFrameBytes});
+fn _shiftH2BidiEvent(state:Shared<_H2BidiStreamState>):H2ClientStreamEvent|null=>write(state,state=>{if state.events.length==0{return null;}const event=clone(state.events[0]);state.events.splice(0,1);return event;});
+async fn _sendH2BidiControl(state:Shared<_H2BidiStreamState>,frames:u8[][]):Result<null,string>{
+    const snapshot=_h2BidiSnapshot(&state);let i=0;
+    while i<frames.length{const wire=clone(frames[i]);const packed=packedBytes(&wire);const address=packed.address();defer{_freeAddress(address);}(await _sendAll(clone(&snapshot.loop),snapshot.fd,address,wire.length))?;i+=1;}
+    return Ok(null);
+}
+async fn _fillH2BidiEvents(state:Shared<_H2BidiStreamState>,wait:bool):Result<bool,string>{
+    const snapshot=_h2BidiSnapshot(&state);const maxChunk=snapshot.maxFrameBytes+9;const buffer=unsafe allocate(u64(maxChunk));const address=buffer.address();defer{_releaseAddress(address);}
+    while true{
+        if read(state,state=>state.cancelled){return Err("HTTP/2 bidi call was cancelled");}
+        const count=unsafe _recv(snapshot.fd,unsafe fromAddress(address),u64(maxChunk),_MSG_DONTWAIT);
+        if count>0{
+            const bytes=unsafe readBytes(unsafe fromAddress(address),int(count))?;
+            const batch=write(snapshot.session,session=>feedH2ClientStreamSession(session,&bytes))?;
+            (await _sendH2BidiControl(clone(state),clone(batch.outbound)))?;
+            let reset=false;let endSeen=false;let i=0;
+            while i<batch.events.length{
+                match &batch.events[i]{
+                    H2ClientStreamEvent.Reset(_)=>{reset=true;},
+                    H2ClientStreamEvent.RequestHead(head)=>{if head.endStream{endSeen=true;}},
+                    H2ClientStreamEvent.RequestData(data)=>{if data.endStream{endSeen=true;}},
+                }
+                i+=1;
+            }
+            if reset||batch.closed{write(state,state=>{state.cancelled=true;state.events=[];});return Err("HTTP/2 bidi peer reset or closed the stream");}
+            write(state,state=>{state.events.pushAll(clone(batch.events));if endSeen{state.requestEndSeen=true;}});
+            return Ok(true);
+        }
+        if count==0{write(state,state=>{state.cancelled=true;state.events=[];});return Err("HTTP/2 bidi peer closed the connection");}
+        const error=_errnoValue();if error==_EINTR{continue;}
+        if error==_EAGAIN{if !wait{return Ok(false);}(await _waitReady(clone(&snapshot.loop),snapshot.fd,false,true))?;continue;}
+        return Err("HTTP/2 bidi receive failed");
+    }
+}
+async fn _pollH2BidiForOutput(state:Shared<_H2BidiStreamState>,wait:bool):Result<bool,string>{
+    match await _fillH2BidiEvents(clone(state),wait){
+        Ok(_)=>{return Ok(false);},
+        Err(message)=>{if read(state,state=>state.cancelled){return Ok(true);}return Err(message);}
+    }
+}
+async fn _nextH2BidiRequestData(state:Shared<_H2BidiStreamState>):Result<H2RequestData|null,string>{
+    const entered=write(state,state=>{if state.busy{return 1;}if state.cancelled{return 2;}if state.outstandingToken!=0{return 3;}if state.requestHalfClosed{return 4;}state.busy=true;return 0;});
+    if entered==1{return Err("concurrent HTTP/2 bidi operations are unsupported");}if entered==2{return Err("HTTP/2 bidi call was cancelled");}if entered==3{return Err("acknowledge the current HTTP/2 DATA event before reading again");}if entered==4{return Ok(null);}
+    defer{write(state,state=>{state.busy=false;});}
+    while true{
+        const shifted=_shiftH2BidiEvent(clone(state));
+        match &shifted{
+            dataEvent:H2ClientStreamEvent=>{
+                match &dataEvent{
+                    H2ClientStreamEvent.RequestData(data)=>{write(state,state=>{state.outstandingToken=data.token;});return Ok(clone(data));},
+                    H2ClientStreamEvent.Reset(_)=>{write(state,state=>{state.cancelled=true;state.events=[];});return Err("HTTP/2 bidi peer cancelled the stream");},
+                    H2ClientStreamEvent.RequestHead(_)=>{return Err("HTTP/2 bidi stream received duplicate request headers");}
+                }
+            },
+            null=>{
+                if read(state,state=>state.requestEndSeen){write(state,state=>{state.requestHalfClosed=true;});return Ok(null);}
+                (await _fillH2BidiEvents(clone(state),true))?;
+            }
+        }
+    }
+}
+async fn _ackH2BidiRequestData(state:Shared<_H2BidiStreamState>,token:int):Result<null,string>{
+    const entered=write(state,state=>{if state.busy{return 1;}if state.cancelled{return 2;}if token<=0||state.outstandingToken!=token{return 3;}state.busy=true;return 0;});
+    if entered==1{return Err("concurrent HTTP/2 bidi operations are unsupported");}if entered==2{return Err("HTTP/2 bidi call was cancelled");}if entered==3{return Err("HTTP/2 bidi DATA credit token is stale or unknown");}
+    defer{write(state,state=>{state.busy=false;});}
+    const snapshot=_h2BidiSnapshot(&state);const frames=write(snapshot.session,session=>acknowledgeH2ClientStreamData(session,token))?;
+    (await _sendH2BidiControl(clone(state),frames))?;write(state,state=>{state.outstandingToken=0;});return Ok(null);
+}
+async fn _startH2BidiResponse(state:Shared<_H2BidiStreamState>,status:int,contentType:u8[],headers:H2ResponseHeader[]):Result<null,string>{
+    const entered=write(state,state=>{if state.busy{return 1;}if state.cancelled{return 2;}if state.responseStarted{return 3;}state.busy=true;return 0;});
+    if entered==1{return Err("concurrent HTTP/2 bidi operations are unsupported");}if entered==2{return Err("HTTP/2 bidi call was cancelled");}if entered==3{return Err("HTTP/2 bidi response headers were already sent");}
+    defer{write(state,state=>{state.busy=false;});}
+    const snapshot=_h2BidiSnapshot(&state);const wire=write(snapshot.session,session=>beginH2ServerStreamResponse(session,status,clone(contentType),&headers))?;
+    const packed=packedBytes(&wire);const address=packed.address();defer{_freeAddress(address);}(await _sendAll(clone(&snapshot.loop),snapshot.fd,address,wire.length))?;
+    write(state,state=>{state.responseStarted=true;});return Ok(null);
+}
+async fn _sendH2BidiResponseData(state:Shared<_H2BidiStreamState>,bytes:u8[]):Result<bool,string>{
+    const entered=write(state,state=>{if state.busy{return 1;}if state.cancelled{return 2;}if !state.responseStarted{return 3;}if state.responseEnded{return 4;}state.busy=true;return 0;});
+    if entered==1{return Err("concurrent HTTP/2 bidi operations are unsupported");}if entered==2{return Ok(false);}if entered==3{return Err("start the HTTP/2 bidi response before sending DATA");}if entered==4{return Err("HTTP/2 bidi response is already half-closed");}
+    defer{write(state,state=>{state.busy=false;});}
+    let offset=0;
+    while offset<bytes.length{
+        if read(state,state=>state.cancelled){return Ok(false);}
+        if (await _pollH2BidiForOutput(clone(state),false))?{return Ok(false);}
+        const snapshot=_h2BidiSnapshot(&state);const available=read(snapshot.session,session=>availableH2ServerStreamDataBytes(session));
+        if available<0{return Err("HTTP/2 bidi response stream byte budget exceeded");}
+        if available==0{if (await _pollH2BidiForOutput(clone(state),true))?{return Ok(false);}continue;}
+        const chunk=write(snapshot.session,session=>writeH2ServerStreamData(session,&bytes,offset))?;
+        if chunk.payloadBytes<=0{if (await _pollH2BidiForOutput(clone(state),true))?{return Ok(false);}continue;}
+        const wire=clone(chunk.wire);const packed=packedBytes(&wire);const outAddress=packed.address();defer{_freeAddress(outAddress);}
+        (await _sendAll(clone(&snapshot.loop),snapshot.fd,outAddress,wire.length))?;offset+=chunk.payloadBytes;
+    }
+    return Ok(true);
+}
+async fn _finishH2BidiResponse(state:Shared<_H2BidiStreamState>,trailers:H2ResponseHeader[]):Result<bool,string>{
+    const entered=write(state,state=>{if state.busy{return 1;}if state.cancelled{return 2;}if !state.responseStarted{return 3;}if state.responseEnded{return 4;}if !state.requestHalfClosed||state.outstandingToken!=0||state.events.length!=0{return 5;}state.busy=true;return 0;});
+    if entered==1{return Err("concurrent HTTP/2 bidi operations are unsupported");}if entered==2{return Ok(false);}if entered==3{return Err("start the HTTP/2 bidi response before terminal trailers");}if entered==4{return Err("HTTP/2 bidi response was already half-closed");}if entered==5{return Err("HTTP/2 bidi response requires consumed clean request half-close");}
+    defer{write(state,state=>{state.busy=false;});}
+    const snapshot=_h2BidiSnapshot(&state);let headers=write(snapshot.session,session=>finishH2ServerStreamResponse(session,&trailers))?;
+    const goAway=write(snapshot.session,session=>finishH2ServerSession(session))?;headers.pushAll(goAway);
+    const packed=packedBytes(&headers);const address=packed.address();defer{_freeAddress(address);}
+    (await _sendAll(clone(&snapshot.loop),snapshot.fd,address,headers.length))?;
+    write(state,state=>{state.responseEnded=true;});return Ok(true);
+}
+export fn H2BidiStream.nextRequestData(self:&Self):Future<Result<H2RequestData|null,string>>=>_nextH2BidiRequestData(clone(self._state));
+export fn H2BidiStream.acknowledgeRequestData(self:&Self,token:int):Future<Result<null,string>>=>_ackH2BidiRequestData(clone(self._state),token);
+export fn H2BidiStream.startResponse(self:&Self,status:int,contentType:&u8[],headers:&H2ResponseHeader[]):Future<Result<null,string>>=>_startH2BidiResponse(clone(self._state),status,clone(contentType),clone(headers));
+export fn H2BidiStream.sendResponseData(self:&Self,bytes:u8[]):Future<Result<bool,string>>=>_sendH2BidiResponseData(clone(self._state),clone(bytes));
+export fn H2BidiStream.finishResponse(self:&Self,trailers:&H2ResponseHeader[]):Future<Result<bool,string>>=>_finishH2BidiResponse(clone(self._state),clone(trailers));
+export fn H2BidiStream.isRequestHalfClosed(self:&Self):bool=>read(self._state,state=>state.requestHalfClosed);
+export fn H2BidiStream.isCancelled(self:&Self):bool=>read(self._state,state=>state.cancelled);
+struct _H2StreamPumpSnapshot {loop:IoLoop;fd:int;session:Shared<H2ServerSession>;maxFrameBytes:int;}
+fn _h2StreamPumpSnapshot(state:&Shared<_H2ResponseStreamState>):_H2StreamPumpSnapshot=>read(state,state=>new _H2StreamPumpSnapshot{loop:clone(state.loop),fd:state.fd,session:clone(state.session),maxFrameBytes:state.maxFrameBytes});
+async fn _pumpH2StreamControl(state:Shared<_H2ResponseStreamState>,wait:bool):Result<bool,string>{
+    const snapshot=_h2StreamPumpSnapshot(&state);const maxChunk=snapshot.maxFrameBytes+9;
+    const buffer=unsafe allocate(u64(maxChunk));const address=buffer.address();defer{_releaseAddress(address);}
+    while true{
+        const count=unsafe _recv(snapshot.fd,unsafe fromAddress(address),u64(maxChunk),_MSG_DONTWAIT);
+        if count>0{
+            const bytes=unsafe readBytes(unsafe fromAddress(address),int(count))?;
+            const batch=write(snapshot.session,session=>feedH2ServerSession(session,&bytes))?;
+            let i=0;while i<batch.outbound.length{const wire=clone(batch.outbound[i]);const packed=packedBytes(&wire);const wireAddress=packed.address();defer{_freeAddress(wireAddress);}(await _sendAll(clone(&snapshot.loop),snapshot.fd,wireAddress,wire.length))?;i+=1;}
+            if batch.closed{write(state,state=>{state.cancelled=true;});return Ok(true);}
+            return Ok(false);
+        }
+        if count==0{write(state,state=>{state.cancelled=true;});return Ok(true);}
+        const error=_errnoValue();if error==_EINTR{continue;}if error==_EAGAIN{if !wait{return Ok(false);}(await _waitReady(clone(&snapshot.loop),snapshot.fd,false,true))?;continue;}return Err("HTTP/2 stream control read failed");
+    }
+}
+async fn _sendH2StreamBytes(state:Shared<_H2ResponseStreamState>,bytes:u8[]):Result<bool,string>{
+    let offset=0;
+    while offset<bytes.length{
+        if read(state,state=>state.cancelled){return Ok(false);}
+        const resetPending=(await _pumpH2StreamControl(clone(state),false))?;if resetPending{return Ok(false);}
+        const snapshot=_h2StreamPumpSnapshot(&state);
+        const available=read(snapshot.session,session=>availableH2ServerStreamDataBytes(session));
+        if available<0{return Err("HTTP/2 response stream byte budget exceeded");}
+        if available==0{const cancelled=(await _pumpH2StreamControl(clone(state),true))?;if cancelled{return Ok(false);}continue;}
+        const chunk=write(snapshot.session,session=>writeH2ServerStreamData(session,&bytes,offset))?;
+        if chunk.payloadBytes<=0{const cancelled=(await _pumpH2StreamControl(clone(state),true))?;if cancelled{return Ok(false);}continue;}
+        const wire=clone(chunk.wire);const packed=packedBytes(&wire);const address=packed.address();defer{_freeAddress(address);}
+        (await _sendAll(clone(&snapshot.loop),snapshot.fd,address,wire.length))?;offset+=chunk.payloadBytes;
+    }
+    return Ok(true);
+}
+async fn _waitH2StreamCancellation(state:Shared<_H2ResponseStreamState>):Result<null,string>{
+    while !read(state,state=>state.cancelled){(await _pumpH2StreamControl(clone(state),true))?;}
+    return Ok(null);
+}
+async fn _pauseH2StreamProducer(state:Shared<_H2ResponseStreamState>,milliseconds:int):Result<null,string>{
+    if milliseconds<0||milliseconds>30000{return Err("HTTP/2 producer pause exceeds the 30-second bound");}
+    const loop=read(state,state=>clone(state.loop));const handle=match loop.sleep(milliseconds){Ok(value)=>{value},Err(_)=>{return Err("cannot register bounded HTTP/2 producer pause");}};
+    defer{handle.cancel();}
+    const events=await handle.future();if events.status==IoStatus.Closed{return Err("I/O loop closed during HTTP/2 producer pause");}return Ok(null);
+}
+async fn _finishH2Stream(state:Shared<_H2ResponseStreamState>,trailers:H2ResponseHeader[]):Result<bool,string>{
+    const resetPending=(await _pumpH2StreamControl(clone(state),false))?;if resetPending{return Ok(false);}
+    if read(state,state=>state.cancelled){return Ok(false);}
+    let bytes=write(read(state,state=>clone(state.session)),session=>finishH2ServerStreamResponse(session,&trailers))?;
+    let goAway=write(read(state,state=>clone(state.session)),session=>finishH2ServerSession(session))?;bytes.pushAll(goAway);
+    const snapshot=_h2StreamPumpSnapshot(&state);const packed=packedBytes(&bytes);const address=packed.address();defer{_freeAddress(address);}
+    (await _sendAll(clone(&snapshot.loop),snapshot.fd,address,bytes.length))?;
+    write(state,state=>{state.ended=true;});return Ok(true);
+}
+export fn H2ResponseStream.sendData(self:&Self,bytes:u8[]):Future<Result<bool,string>>=>_sendH2StreamBytes(clone(self._state),bytes);
+export fn H2ResponseStream.awaitPeerCancellation(self:&Self):Future<Result<null,string>>=>_waitH2StreamCancellation(clone(self._state));
+export fn H2ResponseStream.pauseProducer(self:&Self,milliseconds:int):Future<Result<null,string>>=>_pauseH2StreamProducer(clone(self._state),milliseconds);
+export fn H2ResponseStream.isCancelled(self:&Self):bool=>read(self._state,state=>state.cancelled);
+export fn H2ResponseStream.finish(self:&Self,trailers:&H2ResponseHeader[]):Future<Result<bool,string>>=>_finishH2Stream(clone(self._state),clone(trailers));
+async fn _writeH2Response(loop:IoLoop,fd:int,session:Shared<H2ServerSession>,response:H2Response):Result<null,string>{
+    let bytes=write(session,state=>respondH2ServerSession(state,&response))?;
+    const goAway=write(session,state=>finishH2ServerSession(state))?;bytes.pushAll(goAway);
+    const packed=packedBytes(&bytes);const address=packed.address();defer{_freeAddress(address);}
+    (await _sendAll(clone(&loop),fd,address,bytes.length))?;
+    return Ok(null);
+}
+
+// Handle a single accepted request with a length-delimited, close response.
+// The outer application must pump loop.drive() until this Future settles.
+export fn TcpListener.serveOne(self:&Self, loop:&IoLoop, status: int, body:&u8[]): Future<Result<HttpRequest, string>>{
+    return _serveOne(clone(self._state), clone(loop), status, clone(body));
+}
+// Accept one request, run the application handler once, and close both
+// sockets after a length-delimited response. The outer app drives the Future.
+export fn TcpListener.serveOneWith(self:&Self, loop:&IoLoop, handler: fn(&HttpRequest): Result<HttpResponse, string>): Future<Result<HttpRequest, string>>{
+    return _serveOneWith(clone(self._state), clone(loop), handler);
+}
+// Persistent listener, one bounded HTTP/1 exchange per accepted connection.
+// Shutdown or future cancellation closes the listener and the active socket.
+export fn TcpListener.serveWith(self:&Self,loop:&IoLoop,handler:fn(&HttpRequest):Result<HttpResponse,string>):Future<Result<HttpServeStats,string>>=>
+    _serveConnectionsWith(clone(self._state),clone(loop),null,handler);
+export fn TcpListener.serveConnectionsWith(self:&Self,loop:&IoLoop,maxConnections:int,handler:fn(&HttpRequest):Result<HttpResponse,string>):Future<Result<HttpServeStats,string>>=>
+    _serveConnectionsWith(clone(self._state),clone(loop),maxConnections,handler);
+// Serve one buffered HTTP/1 response from a Future-returning application
+// callback. The caller owns the IoLoop pump; cancellation closes both sockets
+// and cancels the callback Future currently being awaited.
+export fn TcpListener.serveOneAsyncWith(self:&Self, loop:&IoLoop, handler: fn(HttpRequest):Future<HttpResponse>):Future<Result<HttpRequest,string>>{
+    return _serveOneAsyncWith(clone(self._state),clone(loop),handler);
+}
+// Serve a bounded sequence of async HTTP/1 responses on one accepted client.
+// The caller owns the IoLoop pump; request suffixes are consumed in wire order.
+export fn TcpListener.serveKeepAliveAsyncWith(self:&Self, loop:&IoLoop, maxRequests:int, handler:fn(HttpRequest):Future<HttpResponse>):Future<Result<int,string>>{
+    return _serveKeepAliveAsyncWith(clone(self._state),clone(loop),maxRequests,handler);
+}
+// Serve one request with a pull-driven, bounded chunked response. The outer
+// application must pump loop.drive() until this Future settles.
+export fn TcpListener.serveOneStreamWith(self:&Self, loop:&IoLoop, handler: fn(&HttpRequest): Result<HttpStreamResponse, string>): Future<Result<HttpRequest, string>>{
+    return _serveOneStreamWith(clone(self._state), clone(loop), handler);
+}
+// Serve one cleartext HTTP/2 prior-knowledge connection and one request stream.
+// The outer application must pump IoLoop.drive() until this Future settles.
+export fn TcpListener.serveH2OneWith(self:&Self,loop:&IoLoop,limits:&H2SessionLimits,handler:fn(&H2Request):Result<H2Response,string>):Future<Result<H2Request,string>>{
+    return _serveH2OneWith(clone(self._state),clone(loop),clone(limits),handler);
+}
+// Serve one cleartext H2 request with per-item DATA writes. The producer must
+// await the sink at backpressure/cancellation checkpoints; output is never
+// aggregated into an H2Response body.
+export fn TcpListener.serveH2StreamWith(self:&Self,loop:&IoLoop,limits:&H2SessionLimits,status:int,contentType:&u8[],headers:&H2ResponseHeader[],handler:fn(H2Request,H2ResponseStream):Future<Result<H2ResponseHeader[],string>>):Future<Result<H2Request,string>>{
+    return _serveH2StreamWith(clone(self._state),clone(loop),clone(limits),status,clone(contentType),clone(headers),handler);
+}
+// Serve one cleartext H2 client stream. The handler consumes DATA events and
+// must observe the clean half-close before returning its single response.
+export fn TcpListener.serveH2ClientStreamWith(self:&Self,loop:&IoLoop,limits:&H2SessionLimits,handler:fn(H2RequestHead,H2RequestDataStream):Future<Result<H2Response,string>>):Future<Result<H2RequestHead,string>>{
+    return _serveH2ClientStreamWith(clone(self._state),clone(loop),clone(limits),handler);
+}
+// Serve one cleartext H2 bidi call. Request DATA and response DATA share one
+// socket reader/session pump; callbacks must serialize stream operations.
+export fn TcpListener.serveH2BidiWith(self:&Self,loop:&IoLoop,limits:&H2SessionLimits,handler:fn(H2RequestHead,H2BidiStream):Future<Result<null,string>>):Future<Result<H2RequestHead,string>>{
+    return _serveH2BidiWith(clone(self._state),clone(loop),clone(limits),handler);
+}
+async fn _serveH2OneWith(state:Shared<_ListenerState>,loop:IoLoop,limits:H2SessionLimits,handler:fn(&H2Request):Result<H2Response,string>):Result<H2Request,string>{
+    const fd=write(state,state=>{if state.closed||state.active{return -1;}state.active=true;return state.fd;});
+    if fd<0{return Err("TCP listener is closed or already serving a connection");}
+    defer{_closeListenerState(clone(&state));}
+    const clientState=share(new _OwnedFd{fd:-1});defer{_closeOwnedFd(clone(&clientState));}
+    const client=(await _acceptOne(clone(&loop),fd,clone(&clientState)))?;
+    const session=share(newH2ServerSession(&limits)?);
+    const initial=serverH2Preface(&limits)?;
+    const packed=packedBytes(&initial);const address=packed.address();defer{_freeAddress(address);}
+    (await _sendAll(clone(&loop),client,address,initial.length))?;
+    const request=(await _readH2Request(clone(&loop),client,clone(&session),limits.maxFrameBytes))?;
+    const response=handler(&request)?;
+    (await _writeH2Response(clone(&loop),client,clone(&session),response))?;
+    return Ok(request);
+}
+async fn _serveH2StreamWith(state:Shared<_ListenerState>,loop:IoLoop,limits:H2SessionLimits,status:int,contentType:u8[],headers:H2ResponseHeader[],handler:fn(H2Request,H2ResponseStream):Future<Result<H2ResponseHeader[],string>>):Result<H2Request,string>{
+    const fd=write(state,state=>{if state.closed||state.active{return -1;}state.active=true;return state.fd;});
+    if fd<0{return Err("TCP listener is closed or already serving a connection");}
+    defer{_closeListenerState(clone(&state));}
+    const clientState=share(new _OwnedFd{fd:-1});defer{_closeOwnedFd(clone(&clientState));}
+    const client=(await _acceptOne(clone(&loop),fd,clone(&clientState)))?;
+    const session=share(newH2ServerSession(&limits)?);
+    const initial=serverH2Preface(&limits)?;const initialPacked=packedBytes(&initial);const initialAddress=initialPacked.address();defer{_freeAddress(initialAddress);}
+    (await _sendAll(clone(&loop),client,initialAddress,initial.length))?;
+    const request=(await _readH2Request(clone(&loop),client,clone(&session),limits.maxFrameBytes))?;
+    let responseHeaders=write(session,state=>beginH2ServerStreamResponse(state,status,clone(contentType),&headers))?;
+    const headerPacked=packedBytes(&responseHeaders);const headerAddress=headerPacked.address();defer{_freeAddress(headerAddress);}
+    (await _sendAll(clone(&loop),client,headerAddress,responseHeaders.length))?;
+    const stream=new H2ResponseStream{_state:share(new _H2ResponseStreamState{loop:clone(loop),fd:client,session:clone(session),maxFrameBytes:limits.maxFrameBytes,cancelled:false,started:true,ended:false})};
+    const trailers=(await handler(clone(request),clone(stream)))?;
+    if stream.isCancelled(){return Ok(request);}
+    const completed=(await stream.finish(&trailers))?;
+    if !completed{return Ok(request);}
+    return Ok(request);
+}
+async fn _serveH2ClientStreamWith(state:Shared<_ListenerState>,loop:IoLoop,limits:H2SessionLimits,handler:fn(H2RequestHead,H2RequestDataStream):Future<Result<H2Response,string>>):Result<H2RequestHead,string>{
+    const fd=write(state,state=>{if state.closed||state.active{return -1;}state.active=true;return state.fd;});
+    if fd<0{return Err("TCP listener is closed or already serving a connection");}
+    defer{_closeListenerState(clone(&state));}
+    const clientState=share(new _OwnedFd{fd:-1});defer{_closeOwnedFd(clone(&clientState));}
+    const client=(await _acceptOne(clone(&loop),fd,clone(&clientState)))?;
+    const session=share(newH2ClientStreamSession(&limits)?);
+    const initial=serverH2Preface(&limits)?;const packed=packedBytes(&initial);const address=packed.address();defer{_freeAddress(address);}
+    (await _sendAll(clone(&loop),client,address,initial.length))?;
+    const stream=new H2RequestDataStream{_state:share(new _H2RequestDataStreamState{loop:clone(loop),fd:client,session:clone(session),maxFrameBytes:limits.maxFrameBytes,events:[],headDelivered:false,endSeen:false,ended:false,cancelled:false,busy:false,outstandingToken:0,endToken:0})};
+    const requestHead=(await _readH2ClientStreamHead(clone(stream._state)))?;
+    const response=(await handler(clone(requestHead),clone(stream)))?;
+    if stream.isHalfClosed()==false{return Err("HTTP/2 client-stream handler returned before clean half-close");}
+    let wire=write(session,current=>respondH2ServerSession(current,&response))?;
+    const goAway=write(session,current=>finishH2ServerSession(current))?;wire.pushAll(goAway);
+    const responsePacked=packedBytes(&wire);const responseAddress=responsePacked.address();defer{_freeAddress(responseAddress);}
+    (await _sendAll(clone(&loop),client,responseAddress,wire.length))?;
+    return Ok(requestHead);
+}
+async fn _serveH2BidiWith(state:Shared<_ListenerState>,loop:IoLoop,limits:H2SessionLimits,handler:fn(H2RequestHead,H2BidiStream):Future<Result<null,string>>):Result<H2RequestHead,string>{
+    const fd=write(state,state=>{if state.closed||state.active{return -1;}state.active=true;return state.fd;});
+    if fd<0{return Err("TCP listener is closed or already serving a connection");}
+    defer{_closeListenerState(clone(&state));}
+    const clientState=share(new _OwnedFd{fd:-1});defer{_closeOwnedFd(clone(&clientState));}
+    const client=(await _acceptOne(clone(&loop),fd,clone(&clientState)))?;
+    const session=share(newH2ClientStreamSession(&limits)?);
+    const initial=serverH2Preface(&limits)?;const packed=packedBytes(&initial);const address=packed.address();defer{_freeAddress(address);}
+    (await _sendAll(clone(&loop),client,address,initial.length))?;
+    const bidiState=share(new _H2BidiStreamState{loop:clone(loop),fd:client,session:clone(session),maxFrameBytes:limits.maxFrameBytes,events:[],cancelled:false,requestEndSeen:false,requestHalfClosed:false,responseStarted:false,responseEnded:false,busy:false,outstandingToken:0});
+    let requestHead:H2RequestHead|null=null;let foundHead=false;
+    while true{
+        const shifted=_shiftH2BidiEvent(clone(bidiState));
+        match &shifted{
+            event:H2ClientStreamEvent=>{
+                match &event{
+                    H2ClientStreamEvent.RequestHead(head)=>{requestHead=clone(head);if head.endStream{write(bidiState,state=>{state.requestEndSeen=true;});}foundHead=true;},
+                    H2ClientStreamEvent.RequestData(_)=>{return Err("HTTP/2 bidi DATA arrived before request head delivery");},
+                    H2ClientStreamEvent.Reset(_)=>{return Err("HTTP/2 peer cancelled before request head delivery");}
+                }
+            },
+            null=>{(await _fillH2BidiEvents(clone(bidiState),true))?;}
+        }
+        if foundHead{break;}
+    }
+    const head=match &requestHead{value:H2RequestHead=>{clone(value)},null=>{return Err("HTTP/2 bidi request head was not delivered");}};
+    const bidi=new H2BidiStream{_state:clone(bidiState)};
+    (await handler(clone(head),clone(bidi)))?;
+    if bidi.isCancelled(){return Ok(head);}
+    if !bidi.isRequestHalfClosed()||!read(bidiState,state=>state.responseStarted&&state.responseEnded){return Err("HTTP/2 bidi handler returned before both stream directions completed");}
+    return Ok(head);
+}
+async fn _serveOne(state: Shared<_ListenerState>, loop: IoLoop, status: int, body: u8[]): Result<HttpRequest, string>{
+    const fd = write(state, state => {
+        if state.closed || state.active {
+            return - 1;
+        }
+        state.active = true; return state.fd;
+    });
+    if fd<0 {
+        return Err("TCP listener is closed or already serving a connection");
+    }
+    defer {
+        _closeListenerState(clone(&state));
+    }
+    const clientState = share(new _OwnedFd {
+        fd: - 1
+    });
+    defer {
+        _closeOwnedFd(clone(&clientState));
+    }
+    const client = (await _acceptOne(clone(&loop), fd, clone(&clientState)))?;
+    const request = (await _readRequest(clone(&loop), client))?;
+    (await _writeResponse(clone(&loop), client, new HttpResponse {
+        status: status, body: body
+    }, false, request.method=="HEAD"))?;
+    return Ok(request);
+}
+async fn _serveOneWith(state: Shared<_ListenerState>, loop: IoLoop, handler: fn(&HttpRequest): Result<HttpResponse, string>): Result<HttpRequest, string>{
+    const fd = write(state, state => {
+        if state.closed || state.active {
+            return - 1;
+        }
+        state.active = true; return state.fd;
+    });
+    if fd<0 {
+        return Err("TCP listener is closed or already serving a connection");
+    }
+    defer {
+        _closeListenerState(clone(&state));
+    }
+    const clientState = share(new _OwnedFd {
+        fd: - 1
+    });
+    defer {
+        _closeOwnedFd(clone(&clientState));
+    }
+    const client = (await _acceptOne(clone(&loop), fd, clone(&clientState)))?;
+    const request = (await _readRequest(clone(&loop), client))?;
+    const response = handler(&request)?;
+    (await _writeResponse(clone(&loop), client, response, false, request.method=="HEAD"))?;
+    return Ok(request);
+}
+async fn _serveConnectionsWith(state:Shared<_ListenerState>,loop:IoLoop,maxConnections:int|null,handler:fn(&HttpRequest):Result<HttpResponse,string>):Result<HttpServeStats,string>{
+    match maxConnections{n:int=>{if n<1 || n>65536{return Err("HTTP connection batch must be in 1..65536");}},null=>{}}
+    const fd=write(state,state=>{if state.closed || state.active{return -1;}state.active=true;return state.fd;});
+    if fd<0{return Err("TCP listener is closed or already serving connections");}
+    defer{_closeListenerState(clone(state));}
+    let stats=new HttpServeStats{accepted:0,completed:0,failed:0};
+    while true{
+        if read(state,state=>state.closed){return Ok(stats);}
+        match maxConnections{n:int=>{if stats.accepted>=u64(n){return Ok(stats);}},null=>{}}
+        if stats.accepted==18446744073709551615{return Err("HTTP connection counter exhausted");}
+        {
+            const clientState=share(new _OwnedFd{fd:-1});defer{_closeOwnedFd(clone(clientState));}
+            const client=match await _acceptOne(clone(loop),fd,clone(clientState)){
+                Ok(client)=>client,Err(error)=>{if read(state,state=>state.closed){return Ok(stats);}return Err(error);}
+            };
+            stats.accepted+=1;
+            const request=match await _readRequest(clone(loop),client){
+                Ok(request)=>request,Err(_)=>{
+                    const rejected=await _writeResponse(clone(loop),client,new HttpResponse{status:400,body:[]},false,false);
+                    stats.failed+=1;continue;
+                }
+            };
+            const response=match handler(&request){Ok(response)=>response,Err(_)=>new HttpResponse{status:500,body:[]}};
+            match await _writeResponse(clone(loop),client,response,false,request.method=="HEAD"){
+                Ok(_)=>{stats.completed+=1;},Err(_)=>{stats.failed+=1;}
+            }
+        }
+    }
+}
+// Persistent plaintext listener with bounded HTTP/1 keep-alive per accepted
+// connection. `completed` counts responses written; `accepted` counts
+// connections. A null maxConnections accepts until shutdown/error.
+export fn TcpListener.serveConnectionsKeepAliveWith(self:&Self,loop:&IoLoop,maxConnections:int|null,maxRequests:int,
+    handler:fn(&HttpRequest):Result<HttpResponse,string>):Future<Result<HttpServeStats,string>>{
+    return _serveConnectionsKeepAliveWith(clone(self._state),clone(loop),maxConnections,maxRequests,handler);
+}
+async fn _serveConnectionsKeepAliveWith(state:Shared<_ListenerState>,loop:IoLoop,maxConnections:int|null,maxRequests:int,
+    handler:fn(&HttpRequest):Result<HttpResponse,string>):Result<HttpServeStats,string>{
+    match maxConnections{n:int=>{if n<1 || n>65536{return Err("HTTP connection batch must be in 1..65536");}},null=>{}}
+    if maxRequests<1 || maxRequests>16{return Err("HTTP keep-alive maxRequests must be in 1..16");}
+    const fd=write(state,state=>{if state.closed || state.active{return -1;}state.active=true;return state.fd;});
+    if fd<0{return Err("TCP listener is closed or already serving connections");}
+    defer{_closeListenerState(clone(state));}
+    let stats=new HttpServeStats{accepted:0,completed:0,failed:0};
+    while true{
+        if read(state,state=>state.closed){return Ok(stats);}
+        match maxConnections{n:int=>{if stats.accepted>=u64(n){return Ok(stats);}},null=>{}}
+        if stats.accepted==18446744073709551615{return Err("HTTP connection counter exhausted");}
+        {
+            const clientState=share(new _OwnedFd{fd:-1});defer{_closeOwnedFd(clone(clientState));}
+            const client=match await _acceptOne(clone(loop),fd,clone(clientState)){
+                Ok(client)=>client,Err(error)=>{if read(state,state=>state.closed){return Ok(stats);}return Err(error);}
+            };
+            stats.accepted+=1;
+            const parser=share(RequestParser.default());
+            let served=0;
+            while served<maxRequests && !read(state,state=>state.closed){
+                const maybe=await _readNextRequest(clone(loop),client,clone(parser));
+                match maybe {
+                    Ok(value)=>{
+                        match value {
+                            request:HttpRequest=>{
+                                const response=match handler(&request){Ok(response)=>response,Err(_)=>new HttpResponse{status:500,body:[]}};
+                                const keepAlive=request.keepAlive && served+1<maxRequests && !read(state,state=>state.closed);
+                                match await _writeResponse(clone(loop),client,response,keepAlive,request.method=="HEAD"){
+                                    Ok(_)=>{stats.completed+=1;served+=1;if !keepAlive{break;}},
+                                    Err(_)=>{stats.failed+=1;break;}
+                                }
+                            },
+                            null=>{break;}
+                        }
+                    },
+                    Err(_)=>{
+                        const rejected=await _writeResponse(clone(loop),client,new HttpResponse{status:400,body:[]},false,false);
+                        stats.failed+=1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+async fn _serveOneAsyncWith(state:Shared<_ListenerState>,loop:IoLoop,handler:fn(HttpRequest):Future<HttpResponse>):Result<HttpRequest,string>{
+    const fd=write(state,state=>{
+        if state.closed||state.active{return -1;}
+        state.active=true;return state.fd;
+    });
+    if fd<0{return Err("TCP listener is closed or already serving a connection");}
+    defer{_closeListenerState(clone(&state));}
+    const clientState=share(new _OwnedFd{fd:-1});
+    defer{_closeOwnedFd(clone(&clientState));}
+    const client=(await _acceptOne(clone(&loop),fd,clone(&clientState)))?;
+    const request=(await _readRequest(clone(&loop),client))?;
+    let pending=handler(clone(request));
+    let cancelPending=clone(pending);
+    defer{cancelPending.cancel();}
+    const response=await pending;
+    (await _writeResponse(clone(&loop),client,response,false,request.method=="HEAD"))?;
+    return Ok(request);
+}
+async fn _serveKeepAliveAsyncWith(state:Shared<_ListenerState>,loop:IoLoop,maxRequests:int,handler:fn(HttpRequest):Future<HttpResponse>):Result<int,string>{
+    if maxRequests<1||maxRequests>16{return Err("HTTP keep-alive maxRequests must be in 1..16");}
+    const fd=write(state,state=>{if state.closed||state.active{return -1;}state.active=true;return state.fd;});
+    if fd<0{return Err("TCP listener is closed or already serving a connection");}
+    defer{_closeListenerState(clone(&state));}
+    const clientState=share(new _OwnedFd{fd:-1});
+    defer{_closeOwnedFd(clone(&clientState));}
+    const client=(await _acceptOne(clone(&loop),fd,clone(&clientState)))?;
+    const parser=share(RequestParser.default());
+    let served=0;
+    while served<maxRequests {
+        const maybeRequest=(await _readNextRequest(clone(&loop),client,clone(&parser)))?;
+        match maybeRequest {
+            request:HttpRequest=>{
+                {
+                    const pending=handler(clone(request));
+                    let cancelPending=clone(pending);
+                    defer{cancelPending.cancel();}
+                    const response=await pending;
+                    const keepAlive=request.keepAlive&&served+1<maxRequests;
+                    (await _writeResponse(clone(&loop),client,response,keepAlive,request.method=="HEAD"))?;
+                    served+=1;
+                    if !keepAlive{return Ok(served);}
+                }
+            },null=>{return Ok(served);}
+        }
+    }
+    return Ok(served);
+}
+async fn _serveOneStreamWith(state: Shared<_ListenerState>, loop: IoLoop, handler: fn(&HttpRequest): Result<HttpStreamResponse, string>): Result<HttpRequest, string>{
+    const fd = write(state, state => {
+        if state.closed || state.active {
+            return - 1;
+        }
+        state.active = true; return state.fd;
+    });
+    if fd < 0 {
+        return Err("TCP listener is closed or already serving a connection");
+    }
+    defer {
+        _closeListenerState(clone(&state));
+    }
+    const clientState = share(new _OwnedFd {
+        fd: - 1
+    });
+    defer {
+        _closeOwnedFd(clone(&clientState));
+    }
+    const client = (await _acceptOne(clone(&loop), fd, clone(&clientState)))?;
+    const request = (await _readRequest(clone(&loop), client))?;
+    const response = handler(&request)?;
+    (await _writeStreamResponse(clone(&loop), client, request.method == "HEAD", response))?;
+    return Ok(request);
+}
+fn _nextBuffered(parser:&Shared<RequestParser>): Result<HttpRequest | null, string> => write(parser, parser => parser.next());
+fn _feedBuffered(parser:&Shared<RequestParser>, bytes:&u8[]): Result<null, string> => write(parser, parser => parser.feed(bytes));
+fn _finishBuffered(parser:&Shared<RequestParser>): Result<null, string> => write(parser, parser => parser.finish());
+async fn _readNextRequest(loop: IoLoop, fd: int, parser: Shared<RequestParser>): Result<HttpRequest | null, string>{
+    const buffer = unsafe allocate(u64(_READ_CHUNK));
+    const bufferAddress = buffer.address();
+    defer {
+        _releaseAddress(bufferAddress);
+    }
+    while true {
+        match _nextBuffered(&parser)? {
+            request: HttpRequest => {
+                return Ok(request);
+            }, null => {}
+        }
+        const count = unsafe _recv(fd, unsafe fromAddress(bufferAddress), u64(_READ_CHUNK), _MSG_DONTWAIT);
+        if count>0 {
+            const bytes = unsafe readBytes(unsafe fromAddress(bufferAddress), int(count))?;
+            _feedBuffered(&parser, &bytes)?;
+            continue;
+        }
+        if count == 0 {
+            _finishBuffered(&parser)?;
+            return Ok(null);
+        }
+        const error = _errnoValue();
+        if error == _EINTR {
+            continue;
+        }
+        if error == _EAGAIN {
+            (await _waitReady(clone(&loop), fd, false, true))?;
+            continue;
+        }
+        return Err("recv failed");
+    }
+}
+async fn _readNextRequestUntil(loop:IoLoop,fd:int,parser:Shared<RequestParser>,deadline:u64):Result<HttpRequest|null,string>{
+    const buffer=unsafe allocate(u64(_READ_CHUNK));
+    const bufferAddress=buffer.address();
+    defer{_releaseAddress(bufferAddress);}
+    while true{
+        match _nextBuffered(&parser)?{
+            request:HttpRequest=>{return Ok(request);},null=>{}
+        }
+        const count=unsafe _recv(fd,unsafe fromAddress(bufferAddress),u64(_READ_CHUNK),_MSG_DONTWAIT);
+        if count>0{
+            const bytes=unsafe readBytes(unsafe fromAddress(bufferAddress),int(count))?;
+            _feedBuffered(&parser,&bytes)?;
+            continue;
+        }
+        if count==0{
+            _finishBuffered(&parser)?;
+            return Ok(null);
+        }
+        const error=_errnoValue();
+        if error==_EINTR{continue;}
+        if error==_EAGAIN{(await _waitReadyUntil(clone(&loop),fd,false,true,deadline))?;continue;}
+        return Err("recv failed");
+    }
+}
+// Handle one accepted client with a bounded request sequence and shared parser.
+// Pipelined request suffixes stay in RequestParser and are served in wire order.
+export fn TcpListener.serveKeepAliveWith(self:&Self, loop:&IoLoop, maxRequests: int, handler: fn(&HttpRequest): Result<HttpResponse, string>): Future<Result<int, string>>{
+    return _serveKeepAliveWith(clone(self._state), clone(loop), maxRequests, handler);
+}
+async fn _serveKeepAliveWith(state: Shared<_ListenerState>, loop: IoLoop, maxRequests: int, handler: fn(&HttpRequest): Result<HttpResponse, string>): Result<int, string>{
+    if maxRequests<1 || maxRequests>16 {
+        return Err("HTTP keep-alive maxRequests must be in 1..16");
+    }
+    const fd = write(state, state => {
+        if state.closed || state.active {
+            return - 1;
+        }
+        state.active = true; return state.fd;
+    });
+    if fd<0 {
+        return Err("TCP listener is closed or already serving a connection");
+    }
+    defer {
+        _closeListenerState(clone(&state));
+    }
+    const clientState = share(new _OwnedFd {
+        fd: - 1
+    });
+    defer {
+        _closeOwnedFd(clone(&clientState));
+    }
+    const client = (await _acceptOne(clone(&loop), fd, clone(&clientState)))?;
+    const parser = share(RequestParser.default());
+    let served = 0;
+    while served<maxRequests {
+        const maybeRequest = (await _readNextRequest(clone(&loop), client, clone(&parser)))?;
+        match maybeRequest {
+            request: HttpRequest => {
+                const response = handler(&request)?;
+                const keepAlive = request.keepAlive && served + 1<maxRequests;
+                (await _writeResponse(clone(&loop), client, response, keepAlive, request.method=="HEAD"))?;
+                served += 1;
+                if !keepAlive {
+                    return Ok(served);
+                }
+            }, null => {
+                return Ok(served);
+            }
+        }
+    }
+    return Ok(served);
+}
+
+
+struct _AcceptRetired{fd:int;waiter:IoWaitHandle|null;}
+struct _AcceptClaim{fd:int;epoch:u64;}
+async fn _acceptStream(state:Shared<_ListenerState>,loop:IoLoop,deadline:u64,adopt:fn(int):Future<Result<OwnedByteStream,string>>):Result<OwnedByteStream,string>{
+    const claim=write(state,value=>{if value.closed||value.active||value.acceptEpoch==u64(18446744073709551615){return new _AcceptClaim{fd:-1,epoch:0};}value.active=true;value.acceptEpoch+=1;return new _AcceptClaim{fd:value.fd,epoch:value.acceptEpoch};});if claim.fd<0{return Err("listener is closed or already accepting");}
+    defer{const waiter=write(state,(value:&mut _ListenerState):IoWaitHandle|null=>{if value.acceptEpoch!=claim.epoch{return null;}value.active=false;return replace(value.acceptWait,null);});match waiter{handle:IoWaitHandle=>{handle.cancel();},null=>{}}}
+    const opened=()=>read(state,value=>!value.closed&&value.active&&value.acceptEpoch==claim.epoch);
+    const watch=(handle:IoWaitHandle|null):bool=>write(state,value=>{if value.acceptEpoch!=claim.epoch||value.closed||!value.active{return false;}value.acceptWait=clone(handle);return true;});
+    const transferred=(accepted:int):Future<Result<OwnedByteStream,string>>=>{
+        const admitted=write(state,value=>{if value.closed||!value.active||value.acceptEpoch!=claim.epoch{return false;}value.active=false;value.acceptWait=null;return true;});
+        if !admitted{unsafe _close(accepted);return Future<Result<OwnedByteStream,string>>.ready(Err("listener stopped before accepted ownership transfer"));}
+        return adopt(accepted);
+    };
+    return await ownFuture(unsafe acceptSocketWith(claim.fd,loop,deadline,opened,watch,transferred));
+}
+import { socketWaitLoop } from "std/io/loop";
+import { ownAcceptedSocket } from "std/server/socket";
+
+/// Consume one plain connection through the executor's existing socket loop.
+/// The returned lifetime is independent of the listening socket.
+export fn TcpListener.acceptByteStream(self: &Self, deadlineNanos: u64): Future<Result<OwnedByteStream, string>> {
+    const loop = match socketWaitLoop() {
+        Ok(value) => value,
+        Err(_) => { return Future<Result<OwnedByteStream, string>>.ready(Err("socket loop unavailable")); }
+    };
+    const target = clone(loop);
+    return _acceptStream(clone(self._state), loop, deadlineNanos, fd =>
+        Future<Result<OwnedByteStream, string>>.ready(unsafe ownAcceptedSocket(fd, clone(target)))
+    );
+}
+
+export fn TcpListener.acceptTlsByteStream(self:&Self,context:&TlsServerContext,loop:&IoLoop,deadlineNanos:u64):Future<Result<OwnedByteStream,string>>{
+ const target=clone<IoLoop>(loop);const policy=clone<TlsServerContext>(context);return _acceptStream(clone(self._state),clone<IoLoop>(loop),deadlineNanos,accepted=>unsafe adoptTlsByteStream(&policy,accepted,clone(target),deadlineNanos));
+}
+
+// ---------------------------------------------------------------------------
+// Concurrent HTTP/1 listener mode.
+//
+// One accept loop owns the listening descriptor. Every accepted connection is
+// serviced by its own coroutine, so readiness for one client never blocks
+// another. `maxConcurrent` is the explicit active-connection bound. When full,
+// `Wait` stops accepting (kernel backlog backpressure) and `Reject` answers a
+// fresh socket with 503. Per-request read/write deadlines bound slow clients.
+// The sequential serve* APIs above are unchanged.
+// ---------------------------------------------------------------------------
+fn _validateConcurrentOptions(options:&ConcurrentHttpOptions):Result<null,string>{
+    if options.maxConcurrent<1||options.maxConcurrent>65536{return Err("concurrent maxConcurrent must be in 1..65536");}
+    match &options.maxTotalConnections{value:int=>{if value<1||value>2147483647{return Err("concurrent maxTotalConnections must be null or in 1..2147483647");}},null=>{}}
+    if options.maxRequestsPerConnection<1||options.maxRequestsPerConnection>16{return Err("concurrent maxRequestsPerConnection must be in 1..16");}
+    if options.readTimeoutMillis<1||options.readTimeoutMillis>86400000{return Err("concurrent readTimeoutMillis must be in 1..86400000");}
+    if options.writeTimeoutMillis<1||options.writeTimeoutMillis>86400000{return Err("concurrent writeTimeoutMillis must be in 1..86400000");}
+    return Ok(null);
+}
+fn _concurrentSnapshot(state:&Shared<_ConcurrentState>):_ConcurrentSnapshot=>read(state,s=>new _ConcurrentSnapshot{
+    accepted:s.accepted,completed:s.completed,failed:s.failed,rejected:s.rejected,timedOut:s.timedOut,
+    peakActive:s.peakActive,active:s.active,closed:s.closed
+});
+fn _concurrentStats(state:&Shared<_ConcurrentState>):ConcurrentHttpStats{
+    const snapshot=_concurrentSnapshot(state);
+    return new ConcurrentHttpStats{accepted:snapshot.accepted,completed:snapshot.completed,failed:snapshot.failed,
+        rejected:snapshot.rejected,timedOut:snapshot.timedOut,peakActive:snapshot.peakActive};
+}
+fn _concurrentWake(state:&Shared<_ConcurrentState>):Future<null>|null=>write(state,s=>{
+    // A shutdown still needs a wakeup so the accept loop can observe that the
+    // last in-flight connection drained after `closed` became true.
+    if s.wake==null{s.wake=deferred<null>();}
+    const wake=match &s.wake{value:Deferred<null>=>clone(value),null=>{return null;}};
+    return wake.future();
+});
+fn _concurrentRelease(state:Shared<_ConcurrentState>,id:int){
+    const wake=write(state,s=>{
+        s.tasks.delete(id);
+        if s.active>0{s.active-=1;}
+        return replace(s.wake,null);
+    });
+    match &wake{value:Deferred<null>=>{const ignored=value.resolve(null);},null=>{}}
+}
+async fn _serveConcurrentConnection(state:Shared<_ConcurrentState>,loop:IoLoop,fd:int,
+    options:ConcurrentHttpOptions,id:int,handler:fn(&HttpRequest):Result<HttpResponse,string>):Result<null,string>{
+    defer{unsafe _close(fd);}
+    defer{_concurrentRelease(clone(state),id);}
+    const parser=share(RequestParser.default());
+    let served=0;
+    while served<options.maxRequestsPerConnection{
+        if read(state,s=>s.closed){return Ok(null);}
+        const readDeadline=monotonicNanos()+u64(options.readTimeoutMillis)*u64(1000000);
+        const maybe=match await _readNextRequestUntil(clone(&loop),fd,clone(parser),readDeadline){
+            Ok(value)=>value,
+            Err(message)=>{
+                const timedOut=message=="connection deadline expired"||message=="socket readiness wait timed out";
+                write(state,s=>{s.failed+=1;if timedOut{s.timedOut+=1;}});
+                if timedOut{
+                    const ignored=await _writeResponseUntil(clone(&loop),fd,new HttpResponse{status:408,body:[]},false,false,monotonicNanos()+u64(250000000));
+                }
+                return Err(message);
+            }
+        };
+        match maybe{
+            request:HttpRequest=>{
+                const response=match handler(&request){Ok(value)=>value,Err(_)=>new HttpResponse{status:500,body:[]}};
+                const writeDeadline=monotonicNanos()+u64(options.writeTimeoutMillis)*u64(1000000);
+                const keepAlive=request.keepAlive&&served+1<options.maxRequestsPerConnection&&!read(state,s=>s.closed);
+                match await _writeResponseUntil(clone(&loop),fd,response,keepAlive,request.method=="HEAD",writeDeadline){
+                    Ok(_)=>{
+                        write(state,s=>{s.completed+=1;});served+=1;
+                        if !keepAlive{return Ok(null);}
+                    },
+                    Err(message)=>{
+                        const timedOut=message=="connection deadline expired"||message=="socket readiness wait timed out";
+                        write(state,s=>{s.failed+=1;if timedOut{s.timedOut+=1;}});
+                        return Err(message);
+                    }
+                }
+            },
+            null=>{return Ok(null);}
+        }
+    }
+    return Ok(null);
+}
+fn _concurrentSpawn(state:Shared<_ConcurrentState>,loop:IoLoop,fd:int,options:ConcurrentHttpOptions,
+    handler:fn(&HttpRequest):Result<HttpResponse,string>):bool{
+    const id=write(state,s=>{
+        if s.closed||s.active>=s.maxConcurrent{return -1;}
+        if s.nextId==2147483647{return -2;}
+        const value=s.nextId;s.nextId+=1;s.active+=1;
+        if s.active>s.peakActive{s.peakActive=s.active;}
+        return value;
+    });
+    if id<0{return false;}
+    const future=_serveConcurrentConnection(clone(state),clone(&loop),fd,options,id,handler);
+    match future.task(){
+        task:Task=>{
+            if task.pending(){write(state,s=>{s.tasks.set(id,clone(task));});}
+        },
+        null=>{}
+    }
+    return true;
+}
+async fn _serveConcurrent(state:Shared<_ListenerState>,loop:IoLoop,options:ConcurrentHttpOptions,
+    handler:fn(&HttpRequest):Result<HttpResponse,string>):Result<ConcurrentHttpStats,string>{
+    const fd=write(state,value=>{if value.closed||value.active{return -1;}value.active=true;return value.fd;});
+    if fd<0{return Err("TCP listener is closed or already serving connections");}
+    defer{_closeListenerState(clone(state));}
+    const shared=share(new _ConcurrentState{maxConcurrent:options.maxConcurrent,closed:false,active:0,peakActive:0,
+        nextId:1,accepted:u64(0),completed:u64(0),failed:u64(0),rejected:u64(0),timedOut:u64(0),
+        tasks:Map<int,Task>.make(),wake:null});
+    // Cancellation (including the owner's shutdown deadline) must close every
+    // accepted descriptor through the coroutine defer, even when the accept
+    // loop itself is unwound before its normal drain completes.
+    defer{
+        const tasks=read(shared,current=>current.tasks.values());
+        let index=0;
+        while index<tasks.length{
+            const ignored=tasks[index].cancel();
+            index+=1;
+        }
+    }
+    let stop=false;
+    while !stop{
+        if read(state,value=>value.closed){
+            write(shared,current=>{current.closed=true;});
+            stop=true;break;
+        }
+        match &options.maxTotalConnections{
+            limit:int=>{
+                if read(shared,current=>current.accepted>=u64(limit)){
+                    while !read(state,value=>value.closed)&&read(shared,current=>current.active>0){
+                        const wake=_concurrentWake(&shared);
+                        match &wake{value:Future<null>=>{const ignored=await clone(value);},null=>{}}
+                    }
+                    if read(state,value=>value.closed){write(shared,current=>{current.closed=true;});}
+                    stop=true;break;
+                }
+            },null=>{}
+        }
+        const saturated=read(shared,current=>current.active>=current.maxConcurrent);
+        if saturated{
+            if options.fullPolicy==ConcurrentFullPolicy.Reject{
+                const rejectState=share(new _OwnedFd{fd:-1});
+                const client=match await _acceptOne(clone(&loop),fd,clone(rejectState)){
+                    Ok(value)=>value,
+                    Err(error)=>{
+                        _closeOwnedFd(rejectState);
+                        if read(state,value=>value.closed){write(shared,current=>{current.closed=true;});stop=true;break;}
+                        return Err(error);
+                    }
+                };
+                write(shared,current=>{current.accepted+=1;current.rejected+=1;});
+                const ignored=await _writeResponseUntil(clone(&loop),client,new HttpResponse{status:503,body:[]},false,false,monotonicNanos()+u64(1000000000));
+                _closeOwnedFd(rejectState);
+                continue;
+            }
+            const wake=_concurrentWake(&shared);
+            match &wake{value:Future<null>=>{const ignored=await clone(value);},null=>{}}
+            continue;
+        }
+        const clientState=share(new _OwnedFd{fd:-1});
+        const client=match await _acceptOne(clone(&loop),fd,clone(clientState)){
+            Ok(value)=>value,
+            Err(error)=>{
+                _closeOwnedFd(clientState);
+                if read(state,value=>value.closed){write(shared,current=>{current.closed=true;});stop=true;break;}
+                return Err(error);
+            }
+        };
+        write(shared,current=>{current.accepted+=1;});
+        const started=_concurrentSpawn(clone(shared),clone(&loop),client,clone(&options),clone(handler));
+        if !started{_closeOwnedFd(clientState);}
+        else{write(clientState,value=>{value.fd=-1;});}
+    }
+    // A listener shutdown stops keep-alive admission and drains every
+    // connection that is already in flight. The deferred cancellation above is
+    // the deadline escape hatch: it closes descriptors when the owner cancels
+    // this future before the drain finishes.
+    if read(shared,current=>current.closed){
+        while read(shared,current=>current.active>0){
+            const wake=_concurrentWake(&shared);
+            match &wake{value:Future<null>=>{const ignored=await clone(value);},null=>{}}
+        }
+    }
+    return Ok(_concurrentStats(&shared));
+}
+// Serve an explicit, bounded number of concurrent HTTP/1 connections (or an
+// unbounded stream when maxTotalConnections is null). The caller owns the
+// IoLoop pump, exactly like the sequential serve* methods.
+export fn TcpListener.serveConcurrentWith(self:&Self,loop:&IoLoop,options:ConcurrentHttpOptions,
+    handler:fn(&HttpRequest):Result<HttpResponse,string>):Future<Result<ConcurrentHttpStats,string>>{
+    match _validateConcurrentOptions(&options){
+        Err(message)=>{return Future<Result<ConcurrentHttpStats,string>>.ready(Err(message));},
+        Ok(_)=>{}
+    }
+    return _serveConcurrent(clone(self._state),clone(loop),clone(&options),handler);
+}
+
+}

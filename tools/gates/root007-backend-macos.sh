@@ -56,7 +56,7 @@ run_logged check-http1-framing "$TEYRA_BIN" check tests/fixtures/server/http1_re
 run_logged check-http1-lifecycle "$TEYRA_BIN" check tests/fixtures/server/tcp_server_macos_loopback.te
 run_logged check-crud-loopback "$TEYRA_BIN" check tests/fixtures/server/notes_crud_loopback.te
 run_logged check-h2-session "$TEYRA_BIN" check tests/http2_session_test.te
-run_logged check-h2-hpack "$TEYRA_BIN" check std/http2/tests/http2_hpack_test.te
+run_logged check-h2-hpack "$TEYRA_BIN" check std/net/http2/tests/http2_hpack_test.te
 run_logged check-protobuf-codec "$TEYRA_BIN" check std/protobuf/tests/protobuf_codec_test.te
 run_logged check-protobuf-message "$TEYRA_BIN" check std/protobuf/tests/protobuf_message_test.te
 run_logged check-protobuf-schema "$TEYRA_BIN" check std/protobuf/tests/protobuf_schema_test.te
@@ -86,7 +86,7 @@ printf '0\n' > "$ARTIFACT_DIR/run-http1-framing-marker.exit"
 run_logged test-http1-lifecycle "$TEYRA_BIN" test tests/fixtures/server/tcp_server_macos_loopback.te --jobs 1 --memory-check --timeout 180
 run_logged test-crud-pagination "$TEYRA_BIN" test tests/fixtures/server/notes_crud_loopback.te --jobs 1 --memory-check --timeout 180
 run_logged test-h2-session "$TEYRA_BIN" test tests/http2_session_test.te --jobs 1 --memory-check --timeout 180
-run_logged test-h2-hpack "$TEYRA_BIN" test std/http2/tests/http2_hpack_test.te --jobs 1 --memory-check --timeout 180
+run_logged test-h2-hpack "$TEYRA_BIN" test std/net/http2/tests/http2_hpack_test.te --jobs 1 --memory-check --timeout 180
 run_logged test-protobuf-codec "$TEYRA_BIN" test std/protobuf/tests/protobuf_codec_test.te --jobs 1 --memory-check --timeout 180
 run_logged test-protobuf-message "$TEYRA_BIN" test std/protobuf/tests/protobuf_message_test.te --jobs 1 --memory-check --timeout 180
 run_logged test-protobuf-schema "$TEYRA_BIN" test std/protobuf/tests/protobuf_schema_test.te --jobs 1 --memory-check --timeout 180

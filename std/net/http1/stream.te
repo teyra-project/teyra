@@ -1,0 +1,285 @@
+@cfg(os == "macos" || os == "linux" || os == "windows") {
+import {SelectResult, select2} from "std/channel";
+import {HttpHeader, HttpRequest, RequestParser} from "std/net/http1/request";
+import {clone} from "std/memory";
+import {ByteStream, ByteStreamInfo, ByteStreamTlsInfo, OwnedByteStream, StreamRole} from "std/net/stream";
+import {Future, Task, ownFuture} from "std/tasks";
+import {codeUnitAt, slice, toLowerCase, toString, utf8, utf8Lossy} from "std/text";
+import {monotonicNanos} from "std/time";
+
+fn _unit(value: &string, index: int): int => match codeUnitAt(value, index) { Ok(unit) => unit, Err(_) => -1 };
+
+fn _headerName(name: &string): bool {
+    if name.length == 0 || name.length > 128 { return false; }
+    for (let i = 0; i < name.length; i += 1) {
+        const unit = _unit(name, i);
+        const alphanumeric = unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 || unit >= 48 && unit <= 57;
+        const punctuation = unit == 33 || unit == 35 || unit == 36 || unit == 37 || unit == 38 || unit == 39 ||
+            unit == 42 || unit == 43 || unit == 45 || unit == 46 || unit == 94 || unit == 95 || unit == 96 ||
+            unit == 124 || unit == 126;
+        if !alphanumeric && !punctuation { return false; }
+    }
+    return true;
+}
+
+fn _headerValue(value: &string): bool {
+    if value.length > 8192 { return false; }
+    for (let i = 0; i < value.length; i += 1) {
+        const unit = _unit(value, i);
+        if (unit < 32 && unit != 9) || unit == 127 { return false; }
+    }
+    return true;
+}
+
+export fn encodeHttp1ResponseHeaders(headers: &HttpHeader[]): Result<string, string> {
+    if headers.length > 64 { return Err("HTTP response has more than 64 application headers"); }
+    let result = "";
+    for (let i = 0; i < headers.length; i += 1) {
+        const header = &headers[i];
+        if !_headerName(&header.name) { return Err("invalid HTTP response header name"); }
+        if !_headerValue(&header.value) { return Err("invalid HTTP response header value"); }
+        const lower = toLowerCase(&header.name);
+        if lower == "content-length" || lower == "transfer-encoding" || lower == "connection" {
+            return Err("application response cannot override transport framing headers");
+        }
+        result += header.name + ": " + header.value + "\r\n";
+        if result.length > 65536 { return Err("HTTP response headers exceed 64 KiB"); }
+    }
+    const encoded = utf8(&result)?;
+    if encoded.length > 65536 { return Err("HTTP response headers exceed 64 KiB"); }
+    return Ok(result);
+}
+
+struct Http1StreamHead { bytes: u8[]; hasBody: bool; }
+
+fn _streamHead(status: int, headers: &HttpHeader[], headRequest: bool): Result<Http1StreamHead, string> {
+    if status < 200 || status > 599 { return Err("HTTP streaming response status must be in 200..599"); }
+    const application = encodeHttp1ResponseHeaders(headers)?;
+    const bodyless = status == 204 || status == 205 || status == 304;
+    const framing = match status {
+        204 => "",
+        205 => "Content-Length: 0\r\n",
+        304 => "",
+        _ => "Transfer-Encoding: chunked\r\n"
+    };
+    const head = "HTTP/1.1 " + toString(status) + " Response\r\n" + application + framing + "Connection: close\r\n\r\n";
+    return Ok(new Http1StreamHead{bytes: utf8(&head)?, hasBody: !headRequest && !bodyless});
+}
+
+export struct Http1StreamBudget {
+    private _pulls: int = 0;
+    private _chunks: int = 0;
+    private _bytes: int = 0;
+}
+
+export const HTTP1_MAX_STREAM_CHUNKS: int = 4096;
+export const HTTP1_MAX_STREAM_BODY_BYTES: int = 33554432;
+
+export fn Http1StreamBudget.make(): Self => new Self{};
+
+export fn Http1StreamBudget.beginPull(self: &mut Self): Result<null, string> {
+    if self._pulls >= HTTP1_MAX_STREAM_CHUNKS + 1 { return Err("HTTP streaming producer exceeded its 4,097-call budget"); }
+    self._pulls += 1;
+    return Ok(null);
+}
+
+export fn encodeHttp1ChunkPrefix(length: int): Result<string, string> {
+    if length < 0 || length > 65536 { return Err("invalid HTTP streaming chunk length"); }
+    if length == 0 { return Ok("0\r\n"); }
+    let remaining = length;
+    let result = "";
+    while remaining > 0 {
+        const digit = remaining % 16;
+        result = slice("0123456789abcdef", digit, digit + 1) + result;
+        remaining = remaining / 16;
+    }
+    return Ok(result + "\r\n");
+}
+
+export fn Http1StreamBudget.account(self: &mut Self, length: int, final: bool): Result<null, string> {
+    if length < 0 { return Err("invalid HTTP streaming chunk length"); }
+    if length > 65536 { return Err("HTTP streaming chunk exceeds 64 KiB"); }
+    if length == 0 {
+        if !final { return Err("HTTP streaming producer returned an empty nonfinal chunk"); }
+        return Ok(null);
+    }
+    if self._chunks >= HTTP1_MAX_STREAM_CHUNKS || length > HTTP1_MAX_STREAM_BODY_BYTES - self._bytes {
+        return Err("HTTP streaming response exceeds its chunk or 32 MiB budget");
+    }
+    self._chunks += 1;
+    self._bytes += length;
+    return Ok(null);
+}
+
+fn _frame(budget: &mut Http1StreamBudget, body: &u8[], final: bool): Result<u8[], string> {
+    const length = body.length;
+    budget.account(length, final)?;
+    if length == 0 { return Ok(utf8Lossy("0\r\n\r\n")); }
+    let bytes = utf8Lossy(encodeHttp1ChunkPrefix(length)?);
+    bytes.pushAll(body);
+    bytes.pushAll(utf8Lossy("\r\n"));
+    if final { bytes.pushAll(utf8Lossy("0\r\n\r\n")); }
+    return Ok(bytes);
+}
+
+export struct Http1AsyncStreamChunk { body: u8[]; final: bool; }
+export struct Http1AsyncStreamResponse {
+    status: int;
+    headers: HttpHeader[] = [];
+    next: fn(): Future<Result<Http1AsyncStreamChunk, string>>;
+    close: fn(): void;
+    // A 101 handler owns the protocol handshake and all subsequent I/O. The
+    // second argument contains any bytes already read past the HTTP request.
+    upgrade: (fn(OwnedByteStream, u8[]): Future<Result<null, string>>) | null = null;
+}
+export type Http1AsyncStreamHandler = fn(HttpRequest, ByteStreamInfo): Future<Result<Http1AsyncStreamResponse, string>>;
+
+struct _StreamRequest {
+    head: HttpRequest;
+    readAhead: u8[];
+}
+
+async fn _readRequest(stream: ByteStream, deadline: u64): Result<_StreamRequest, string> {
+    let parser = RequestParser.default();
+    while true {
+        const bytes = (await ownFuture(stream.read(16384, deadline)))?;
+        if bytes.length == 0 {
+            parser.finish()?;
+            return Err("peer closed before sending an HTTP request");
+        }
+        parser.feed(&bytes)?;
+        match parser.next()? {
+            request: HttpRequest => {
+                return Ok(new _StreamRequest {
+                    head: request,
+                    readAhead: parser.input.slice(parser.start, parser.input.length)
+                });
+            },
+            null => {}
+        }
+    }
+}
+
+fn _closeResponse(result: &Result<Http1AsyncStreamResponse, string>) {
+    match &result { Ok(reply) => { reply.close(); }, Err(_) => {} }
+}
+
+async fn _writeResponse(stream: ByteStream, request: HttpRequest, info: ByteStreamInfo,
+    deadline: u64, handler: Http1AsyncStreamHandler, owner: OwnedByteStream | null,
+    readAhead: u8[]): Result<null, string> {
+    const pending = handler(clone(request), info);
+    defer {
+        pending.cancel();
+        pending.inspect(_closeResponse);
+    }
+    const reply = (await ownFuture(clone(pending)))?;
+    if reply.status == 101 {
+        const session = match clone(reply.upgrade) {
+            run: fn(OwnedByteStream, u8[]): Future<Result<null, string>> => run,
+            null => { return Err("HTTP 101 requires an upgrade session"); }
+        };
+        const transport = match owner {
+            accepted: OwnedByteStream => accepted,
+            null => { return Err("HTTP upgrade was not requested or enabled"); }
+        };
+        return await ownFuture(session(transport, readAhead));
+    }
+
+    const head = _streamHead(reply.status, &reply.headers, request.method == "HEAD")?;
+    (await ownFuture(stream.writeAll(clone(head.bytes), deadline)))?;
+    if !head.hasBody { return Ok(null); }
+    let budget = Http1StreamBudget.make();
+    while true {
+        budget.beginPull()?;
+        const chunk = (await ownFuture(reply.next()))?;
+        const bytes = _frame(budget, &chunk.body, chunk.final)?;
+        // The next pull is admitted only after this entire frame reaches the native writer.
+        (await ownFuture(stream.writeAll(bytes, deadline)))?;
+        if chunk.final { return Ok(null); }
+    }
+}
+
+async fn _waitForPeerEnd(stream: ByteStream, deadline: u64): Result<null, string> {
+    let discarded = 0;
+    while true {
+        const input = (await ownFuture(stream.read(4096, deadline)))?;
+        if input.length == 0 { return Ok(null); }
+        // The first response still owns the connection. Bound any bytes of
+        // requests pipelined before the client learned we would close it.
+        if input.length > 65536 - discarded { return Err("HTTP/1 pipelined input exceeds 64 KiB"); }
+        discarded += input.length;
+    }
+}
+
+fn _upgradeRequested(request: &HttpRequest): bool {
+    for (const header of request.headers) {
+        if toLowerCase(header.name) == "upgrade" && header.value.length > 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+async fn _serve(
+    owned: OwnedByteStream,
+    deadline: u64,
+    handler: Http1AsyncStreamHandler,
+    allowUpgrade: bool
+): Result<HttpRequest, string> {
+    const stream = owned.stream();
+    const now = monotonicNanos();
+    if deadline <= now || deadline - now > u64(86400000000000) { return Err("invalid HTTP/1 stream deadline"); }
+    const info = stream.info();
+    if info.role != StreamRole.Server { return Err("HTTP/1 streaming requires an accepted byte stream"); }
+    match &info.tls {
+        tls: ByteStreamTlsInfo => {
+            if tls.negotiatedAlpn != "" && tls.negotiatedAlpn != "http/1.1" { return Err("accepted transport did not negotiate HTTP/1.1"); }
+        },
+        null => {}
+    }
+    const input = (await ownFuture(_readRequest(clone(stream), deadline)))?;
+    const request = clone(input.head);
+    if request.version != "HTTP/1.1" { return Err("asynchronous response streaming requires HTTP/1.1"); }
+
+    // A second reader waiting for EOF would consume the first protocol frame.
+    // A rejected upgrade still uses the normal status, headers and body writer.
+    if allowUpgrade && _upgradeRequested(request) {
+        (await ownFuture(_writeResponse(
+            stream, clone(request), info, deadline, handler, owned, clone(input.readAhead)
+        )))?;
+        return Ok(request);
+    }
+
+    const result = await ownFuture(select2(
+        _writeResponse(clone(stream), clone(request), info, deadline, handler, null, []),
+        _waitForPeerEnd(clone(stream), deadline)));
+    match result {
+        SelectResult.First(written) => { written?; return Ok(request); },
+        SelectResult.Second(peer) => {
+            if monotonicNanos() >= deadline { return Err("HTTP/1 stream deadline expired"); }
+            peer?;
+            return Err("HTTP/1 peer closed before its streaming response completed");
+        },
+        SelectResult.BothCancelled => { return Err("HTTP/1 response and peer wait were cancelled"); }
+    }
+}
+
+// Owns one HTTP/1.1 request and its connection-close response. An input EOF
+// cancels the pending handler or producer and the owned transport closes once.
+// Pass allowUpgrade only when the handler validates and authorizes Upgrade
+// requests and supplies its own bounded session or an immediate rejection.
+export fn serveHttp1AsyncStream(
+    owned: OwnedByteStream,
+    deadlineNanos: u64,
+    handler: Http1AsyncStreamHandler,
+    allowUpgrade: bool = false
+): Future<Result<HttpRequest, string>> {
+    const stream = owned.stream();
+    const result = _serve(owned, deadlineNanos, handler, allowUpgrade);
+    match result.task() {
+        task: Task => { task.onFinish(() => { stream.close(); }); },
+        null => { stream.close(); }
+    }
+    return result;
+}
+}

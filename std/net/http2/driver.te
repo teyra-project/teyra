@@ -1,0 +1,103 @@
+@cfg(os == "macos" || os == "linux" ) {
+// One owner-executor actor for nghttp2. Reads persist across command wakeups;
+// independent ordered output keeps duplex peers progressing. No framing/TLS here.
+import {H2NativeSession,H2NativeEvent} from "std/net/http2/nghttp2";
+import {Future,Deferred,TaskGroup,deferred,ownFuture,Poll} from "std/tasks";
+import {select2,SelectResult,withTimeout,TimeoutResult} from "std/channel";
+import {share,read,write,clone,replace} from "std/memory";
+import {monotonicNanos} from "std/time";
+export type H2DriverRead=fn(int,u64):Future<Result<u8[],string>>;
+export type H2DriverWrite=fn(u8[],u64):Future<Result<null,string>>;
+struct _State{group:TaskGroup;session:H2NativeSession;reader:H2DriverRead;writer:H2DriverWrite;stop:fn():bool;closed:bool;callbackBusy:bool;readBusy:bool;writeBusy:bool;pendingRead:Future<Result<u8[],string>>|null;pendingWrite:Future<Result<null,string>>|null;writeDone:Deferred<null>|null;wake:Deferred<null>;background:Future<Result<null,string>>|null;}
+export struct H2SessionDriver{private _state:Shared<_State>;}
+struct _Retired{group:TaskGroup;session:H2NativeSession;stop:fn():bool;reader:Future<Result<u8[],string>>|null;writer:Future<Result<null,string>>|null;done:Deferred<null>|null;wake:Deferred<null>;background:Future<Result<null,string>>|null;}
+fn _notify(state:&Shared<_State>){const signal=write(state,value=>replace(value.wake,deferred<null>()));signal.resolve(null);}
+fn _close(state:&Shared<_State>):bool{
+    const retired=write(state,(value:&mut _State):_Retired|null=>{if value.closed{return null;}value.closed=true;value.readBusy=false;value.writeBusy=false;
+        return new _Retired{group:clone(value.group),session:clone(value.session),stop:clone(value.stop),reader:replace(value.pendingRead,null),writer:replace(value.pendingWrite,null),done:replace(value.writeDone,null),wake:clone(value.wake),background:replace(value.background,null)};});
+    match retired{owner:_Retired=>{owner.group.cancel();
+        match &owner.reader{pending:Future<Result<u8[],string>>=>{pending.cancel();},null=>{}}match &owner.writer{pending:Future<Result<null,string>>=>{pending.cancel();},null=>{}}
+        match &owner.background{pending:Future<Result<null,string>>=>{pending.cancel();},null=>{}}match &owner.done{done:Deferred<null>=>{done.resolve(null);},null=>{}}owner.wake.cancel();
+        owner.stop();owner.session.close();return true;
+    },null=>{return false;}}
+}
+fn _deadline(deadline:u64):Result<null,string>{if monotonicNanos()>=deadline{return Err("HTTP/2 transport deadline exceeded");}return Ok(null);}
+fn _milliseconds(deadline:u64):Result<int,string>{const now=monotonicNanos();if now>=deadline{return Err("HTTP/2 transport deadline exceeded");}const nanos=deadline-now;let milliseconds=nanos/u64(1000000);if nanos%u64(1000000)!=u64(0){milliseconds+=u64(1);}if milliseconds>u64(2147483647){return Ok(2147483647);}return Ok(int(milliseconds));}
+fn _claimCallback(state:&Shared<_State>):Result<H2NativeSession,string>{return write(state,value=>{if value.closed{return Err("HTTP/2 driver closed");}if value.callbackBusy{return Err("HTTP/2 callback already active");}value.callbackBusy=true;return Ok(clone(value.session));});}
+export fn newH2SessionDriver(session:H2NativeSession,reader:H2DriverRead,writer:H2DriverWrite,close:fn():bool):Result<H2SessionDriver,string>{session.lastProcessedStream()?;return Ok(new H2SessionDriver{_state:share(new _State{group:TaskGroup.make(),session:session,reader:reader,writer:writer,stop:close,closed:false,callbackBusy:false,readBusy:false,writeBusy:false,pendingRead:null,pendingWrite:null,writeDone:null,wake:deferred<null>(),background:null})});}
+// Session callbacks are synchronous and cannot retain aliases into concurrent
+// work. Native calls remain serialized by the owner executor, not by an I/O wait.
+export fn H2SessionDriver.withSession<T>(self:&Self,operation:&fn(&H2NativeSession):Result<T,string>):Result<T,string>{const session=_claimCallback(self._state)?;defer{write(self._state,state=>{state.callbackBusy=false;});}const result=operation(&session);_notify(self._state);return result;}
+enum _WriteClaim{Owned(H2NativeSession),Wait(Future<null>),Closed}
+fn _claimWrite(state:&Shared<_State>):_WriteClaim{return write(state,(value:&mut _State):_WriteClaim=>{
+    if value.closed{return _WriteClaim.Closed;}if value.writeBusy{match &value.writeDone{signal:Deferred<null>=>{return _WriteClaim.Wait(signal.future());},null=>{return _WriteClaim.Closed;}}}
+    value.writeBusy=true;value.writeDone=deferred<null>();return _WriteClaim.Owned(clone(value.session));
+});}
+fn _finishWrite(state:&Shared<_State>){const signal=write(state,value=>{value.writeBusy=false;value.pendingWrite=null;return replace(value.writeDone,null);});match signal{done:Deferred<null>=>{done.resolve(null);},null=>{}}}
+async fn _wait(signal:Future<null>,deadline:u64):Result<null,string>{
+    const milliseconds=_milliseconds(deadline)?;const result=(await ownFuture(withTimeout(signal.map(_=>null),milliseconds)))?;
+    match result{TimeoutResult.Ready(_)=>{return Ok(null);},TimeoutResult.TimedOut=>{return Err("HTTP/2 transport deadline exceeded");},TimeoutResult.Cancelled=>{return Err("HTTP/2 driver wait cancelled");}}
+}
+async fn _flushLoop(state:Shared<_State>,session:H2NativeSession,deadline:u64):Result<null,string>{
+    let remaining=16777216;let frames=0;while frames<65536{
+        _deadline(deadline)?;if read(state,value=>value.closed){return Err("HTTP/2 driver closed");}const bytes=session.nextOutput()?;
+        if bytes.length==0{return Ok(null);}if bytes.length>remaining{return Err("HTTP/2 flush exceeds its 16MiB operation budget");}remaining-=bytes.length;frames+=1;_notify(&state);
+        const writer=read(state,value=>clone(value.writer));const pending=writer(bytes,deadline);const active=write(state,value=>{if value.closed{return false;}value.pendingWrite=clone(pending);return true;});if !active{pending.cancel();return Err("HTTP/2 driver closed");}
+        (await ownFuture(pending))?;write(state,value=>{value.pendingWrite=null;});
+    }return Err("HTTP/2 flush frame limit exceeded");
+}
+async fn _flushOwned(state:Shared<_State>,deadline:u64):Result<null,string>{
+    const acquired=share(false);const complete=share(false);defer{if read(acquired,value=>value){if !read(complete,value=>value){_close(&state);}_finishWrite(&state);}}
+    let native:H2NativeSession|null=null;while true{match _claimWrite(&state){_WriteClaim.Closed=>{return Err("HTTP/2 driver closed");},_WriteClaim.Wait(signal)=>{(await ownFuture(_wait(signal,deadline)))?;},_WriteClaim.Owned(session)=>{native=session;write(acquired,value=>{value=true;});break;}}}
+    match native{session:H2NativeSession=>{(await ownFuture(_flushLoop(clone(state),session,deadline)))?;},null=>{return Err("HTTP/2 writer did not acquire a session");}}write(complete,value=>{value=true;});return Ok(null);
+}
+export fn H2SessionDriver.flush(self:&Self,deadlineNanos:u64):Future<Result<null,string>>=>_flushOwned(clone(self._state),deadlineNanos);
+fn _ensureOutput(state:&Shared<_State>,deadline:u64){
+    if read(state,value=>value.closed||value.writeBusy||value.background!=null){return;}const group=read(state,value=>clone(value.group));const pending=group.run(()=>_flushOwned(clone<Shared<_State>>(state),deadline));
+    const admitted=write(state,value=>{if value.closed||value.background!=null{return false;}value.background=clone(pending);return true;});if !admitted{pending.cancel();return;}
+    const owner=clone<Shared<_State>>(state);match pending.task(){task:Task=>{task.onFinish(()=>{write(owner,value=>{value.background=null;});});},null=>{write(state,value=>{value.background=null;});}}
+}
+fn _ownedRead(state:&Shared<_State>,deadline:u64):Result<Future<Result<u8[],string>>,string>{
+    match read(state,value=>clone(value.pendingRead)){pending:Future<Result<u8[],string>>=>{return Ok(pending);},null=>{}}
+    const reader=read(state,value=>clone(value.reader));const group=read(state,value=>clone(value.group));const pending=group.run(()=>reader(65536,deadline));const admitted=write(state,value=>{if value.closed{return false;}value.pendingRead=clone(pending);return true;});if !admitted{pending.cancel();return Err("HTTP/2 driver closed");}return Ok(pending);
+}
+async fn _next(state:Shared<_State>,deadline:u64):Result<H2NativeEvent,string>{
+    const session=write(state,(value:&mut _State):Result<H2NativeSession,string>=>{if value.closed{return Err("HTTP/2 driver closed");}if value.readBusy{return Err("HTTP/2 event receiver already active");}value.readBusy=true;return Ok(clone(value.session));})?;
+    const complete=share(false);defer{if !read(complete,value=>value){_close(&state);}write(state,value=>{value.readBusy=false;});}let remaining=16777216;let reads=0;
+    while reads<1024{
+        _deadline(deadline)?;if read(state,value=>value.closed){return Err("HTTP/2 driver closed");}
+        _ensureOutput(&state,deadline);match session.pollEvent()?{event:H2NativeEvent=>{write(complete,value=>{value=true;});return Ok(event);},null=>{}}
+        const wake=read(state,value=>value.wake.future());const pending=_ownedRead(&state,deadline)?;
+        // Losing the command race cancels only a proxy. Original read ownership
+        // and partially received bytes remain in state for the next iteration.
+        const selected=select2(pending.map(value=>clone<Result<u8[],string>>(value)),wake.map(_=>null));
+        const outcome=(await ownFuture(withTimeout(selected,_milliseconds(deadline)?)))?;_deadline(deadline)?;
+        match outcome{TimeoutResult.TimedOut=>{return Err("HTTP/2 transport deadline exceeded");},TimeoutResult.Cancelled=>{return Err("HTTP/2 driver wait cancelled");},TimeoutResult.Ready(choice)=>{match choice{
+            SelectResult.Second(_)=>{continue;},SelectResult.BothCancelled=>{return Err("HTTP/2 byte owner cancelled");},SelectResult.First(result)=>{
+                write(state,value=>{value.pendingRead=null;});const bytes=result?;if bytes.length==0{return Err("HTTP/2 peer closed the transport");}if bytes.length>65536||bytes.length>remaining{return Err("HTTP/2 input exceeds its operation budget");}remaining-=bytes.length;reads+=1;
+                if session.receive(&bytes)?!=bytes.length{return Err("HTTP/2 transport bytes were not completely consumed");}_ensureOutput(&state,deadline);
+            }
+        }}}
+    }return Err("HTTP/2 event read limit exceeded");
+}
+export fn H2SessionDriver.nextEvent(self:&Self,deadlineNanos:u64):Future<Result<H2NativeEvent,string>>=>_next(clone(self._state),deadlineNanos);
+fn _pendingData(state:&Shared<_State>,id:int,requireWritable:bool):Result<bool,string>{
+    const session=_claimCallback(state)?;defer{write(state,value=>{value.callbackBusy=false;});}if requireWritable{return session.pendingData(id);}return session.dataSourcePending(id);
+}
+// One connection event reader must remain active to receive WINDOW_UPDATE.
+// This waiter observes progress without consuming events or owning that read.
+async fn _waitDataRetired(state:Shared<_State>,id:int,deadline:u64,requireWritable:bool):Result<null,string>{
+    if id<=0{return Err("HTTP/2 DATA waiter requires a positive stream id");}
+    while true{
+        _deadline(deadline)?;const progress=read(state,value=>value.wake.future());
+        if !(_pendingData(&state,id,requireWritable)?){return Ok(null);}
+        (await ownFuture(_wait(progress,deadline)))?;
+    }
+}
+export fn H2SessionDriver.waitDataRetired(self:&Self,id:int,deadlineNanos:u64):Future<Result<null,string>>=>_waitDataRetired(clone(self._state),id,deadlineNanos,true);
+// Requires the same single active event reader as waitDataRetired. Reset and
+// closure policy belongs to the stream owner; this reports DATA source lifetime.
+export fn H2SessionDriver.waitDataSourceRetired(self:&Self,id:int,deadlineNanos:u64):Future<Result<null,string>>=>_waitDataRetired(clone(self._state),id,deadlineNanos,false);
+export fn H2SessionDriver.close(self:&Self):bool=>_close(self._state);
+import {Task} from "std/tasks";
+}

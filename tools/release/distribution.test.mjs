@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -42,6 +42,27 @@ test('the Windows stack policy requires an x64 PE executable with a real reserve
   await assert.rejects(verifyWindowsStack(file), /Invalid Windows/);
   await writeFile(file, header.subarray(0, 96));
   await assert.rejects(verifyWindowsStack(file), /Invalid Windows/);
+});
+
+test('the SDK has one directory per library and a canonical source for each submodule', async () => {
+  const root = new URL('../../', import.meta.url);
+  const modules = JSON.parse(await readFile(new URL('tools/standard_exports.json', root), 'utf8'));
+  const intrinsics = new Set(['std/io', 'std/memory', 'std/random']);
+  const libraries = new Set();
+  const sources = new Set();
+  for (const { path: name } of modules) {
+    assert.match(name, /^std\/[a-z][a-z0-9]*(?:\/|$)/, 'Put submodules and providers under their library: ' + name);
+    if (intrinsics.has(name)) continue;
+    libraries.add(name.split('/')[1]);
+    const candidates = [name + '.te', name + '/index.te'].filter(file => existsSync(new URL(file, root)));
+    assert.equal(candidates.length, 1, 'Expected one canonical source for ' + name);
+    assert.ok(!sources.has(candidates[0]), 'Shared source path for ' + name);
+    sources.add(candidates[0]);
+  }
+  for (const entry of await readdir(new URL('std/', root), { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || entry.name === 'overlays') continue;
+    assert.ok(entry.isDirectory() && libraries.has(entry.name), 'Unexpected std entry: ' + entry.name);
+  }
 });
 
 test('the seed has a fixed version and a separate SHA-256 for each release target', () => {

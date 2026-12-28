@@ -2,7 +2,12 @@
 
 All notable changes to Teyra are recorded here. Release Preview versions may change source compatibility.
 
-## Unreleased
+## 0.106.0-preview.7 — 2026-12-28
+
+This section covers changes since 0.106.0, including changes shipped in earlier
+previews. The compiler still prints `0.106.0` with `--version`. For an
+installer-managed copy, run `teyra self-update --check` to see which preview
+is installed or available.
 
 ### Building and contributing
 

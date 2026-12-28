@@ -44,13 +44,20 @@ files used to build the compiler and the release exporter. Exercise the new
 syntax in tests compiled with the **new** compiler. To produce an optimized
 binary, use `--prod` in place of `--dev`.
 
-### Offline builds on macOS
+### Offline builds
 
-The Preview 6 Mac archives have been repackaged to strip machine-specific
-metadata. For each architecture the seed downloader accepts exactly two
-SHA-256 digests, one per packaging of the same files. The normal command
-above works with either. For an offline build, supply your local archive
-as the second argument to `node tools/release/seed.mjs .build/seed`.
+Use the archive pinned by the checkout you are building. For example, on
+an Apple Silicon Mac, the following command verifies a local copy of the
+Preview 7 compiler for `main` before unpacking it.
+
+```sh
+node tools/release/seed.mjs .build/seed ./teyra-macos-arm64.tar.gz
+```
+
+The `v0.106.0-preview.7` tag itself builds with Preview 6. On macOS its
+downloader accepts both published packagings of Preview 6. They contain
+identical files and differ only in archive metadata. On `main` there is
+one pinned Preview 7 checksum per target.
 
 ## Pick the checks that cover your change
 

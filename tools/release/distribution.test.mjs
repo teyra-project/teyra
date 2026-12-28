@@ -52,7 +52,7 @@ test('the seed has a fixed version and a separate SHA-256 for each release targe
     ['darwin', 'macos', 'arm64'], ['darwin', 'macos', 'x64'], ['win32', 'windows', 'x64'],
   ]) {
     const { digests, url, filename } = seedAsset(platform, cpu);
-    assert.equal(digests.length, platform === 'darwin' ? 2 : 1);
+    assert.equal(digests.length, 1);
     for (const digest of digests) {
       assert.match(digest, /^[a-f0-9]{64}$/);
       assert.ok(!hashes.has(digest));
@@ -61,7 +61,7 @@ test('the seed has a fixed version and a separate SHA-256 for each release targe
     assert.equal(filename, `teyra-${name}-${cpu}.${platform === 'win32' ? 'zip' : 'tar.gz'}`);
     assert.equal(url, 'https://movpushmov.dev/teyra-language/releases/' + version + '/' + filename);
   }
-  assert.equal(hashes.size, 7);
+  assert.equal(hashes.size, 5);
   assert.throws(() => seedAsset('linux', 'ia32'), /No bootstrap/);
 });
 

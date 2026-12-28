@@ -104,12 +104,9 @@ After changing the catalog or its sources, regenerate tracked inputs in order.
 
 Rebuild the compiler and language server. Use the new compiler to run
 `tools/generate_std_bundle.te` when working with an external SDK bundle.
-For a renamed import, update the [migration table](compiler/standard/moves.te)
-and run `node --test tools/tests/standard-imports.test.mjs` with `TEYRA`
-pointing to the new compiler. The CLI skips hidden entries, symbolic links,
-`bin`, `build`, `dist`, `node_modules`, `target`, `third_party` and `vendor`
-during directory traversal. It parses the selected sources before replacing
-files. Each replacement checks that the source still matches its original bytes.
+After renaming a module, check its imports in the compiler, standard library,
+native hosts, tests and documentation. Run `node --test tools/tests/standard-imports.test.mjs`
+with `TEYRA` pointing to the new compiler.
 
 ## Before opening a pull request
 

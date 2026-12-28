@@ -84,6 +84,33 @@ TEYRA="$TEYRA" tools/conformance_all.sh --jobs 2
   The [release workflow](.github/workflows/release-preview.yml) builds native
   packages and tests the CLI, editor and installer.
 
+## Organize SDK sources
+
+Use a short lowercase library name at the root of `std/`. Keep submodules
+and platform providers under the library. A module such as `std/net/tcp/server`
+maps to [`std/net/tcp/server.te`](std/net/tcp/server.te). Its platform files
+live in [`std/net/tcp/server/`](std/net/tcp/server/). Use one source per
+import path, either `name.te` or `name/index.te`.
+
+Register public exports and target masks in [the SDK catalog](tools/standard_exports.json).
+After changing the catalog or its sources, regenerate tracked inputs in order.
+
+```sh
+"$TEYRA" run tools/generate_catalog.te
+"$TEYRA" run tools/generate_platform_matrix.te
+"$TEYRA" run tools/generate_create_mobile_hosts.te
+"$TEYRA" run tools/generate_sources.te -- --standard
+```
+
+Rebuild the compiler and language server. Use the new compiler to run
+`tools/generate_std_bundle.te` when working with an external SDK bundle.
+For a renamed import, update the [migration table](compiler/standard/moves.te)
+and run `node --test tools/tests/standard-imports.test.mjs` with `TEYRA`
+pointing to the new compiler. The CLI skips hidden entries, symbolic links,
+`bin`, `build`, `dist`, `node_modules`, `target`, `third_party` and `vendor`
+during directory traversal. It parses the selected sources before replacing
+files. Each replacement checks that the source still matches its original bytes.
+
 ## Before opening a pull request
 
 Format the files you touched and keep generated output out of source changes

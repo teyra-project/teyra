@@ -62,6 +62,7 @@ test('native LSP keeps workspace search and target selection across save and reo
   await check('macos');
   await checkSaveNotifications(rpc, root, uri);
   await checkCallbackEdits(rpc, uri);
+  await checkSdkPaths(rpc, uri);
   await rpc.sendRequest('shutdown');
   await rpc.sendNotification('exit');
   assert.deepEqual(await exited, [0, null]);
@@ -143,4 +144,27 @@ async function checkCallbackEdits(rpc, uri) {
   } finally {
     listener.dispose();
   }
+}
+
+async function checkSdkPaths(rpc, uri) {
+  const change = (version, text) => rpc.sendNotification('textDocument/didChange', {
+    textDocument: {uri, version}, contentChanges: [{text}]
+  });
+  const query = (method, character) => rpc.sendRequest('textDocument/' + method, {
+    textDocument: {uri}, position: {line: 0, character}
+  });
+  const prefix = 'import { hostSync } from "std/router';
+  await change(6, prefix);
+  const matches = await query('completion', prefix.length);
+  const labels = (matches.items || matches).map(item => item.label);
+  assert.ok(labels.includes('std/router/host'), 'nested module path completion');
+  assert.ok(!labels.includes('std/router_host_sync'), 'obsolete module was suggested');
+
+  const code = prefix + '/host"; fn main() { const state = hostSync(u64(1)); }';
+  await change(7, code);
+  const path = await query('definition', code.indexOf('/host') + 2);
+  assert.match(path.uri, /\/std\/router\/host\.te$/);
+  const cursor = code.indexOf('hostSync(') + 2;
+  assert.equal((await query('definition', cursor)).uri, path.uri);
+  assert.match(JSON.stringify((await query('hover', cursor)).contents), /hostSync/);
 }

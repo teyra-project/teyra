@@ -2,6 +2,17 @@
 
 All notable changes to Teyra are recorded here. Release Preview versions may change source compatibility.
 
+## Unreleased
+
+- **Breaking change.** Submodules now live under their owning libraries.
+  The 39 import changes include `std/app/docs`, `std/io/loop`, `std/router/host`,
+  `std/ffi/callback/mailbox` and `std/mobile/android/permissions`. HTTP/1,
+  HTTP/2 and the TCP listener live under `std/net`. MongoDB wire formats live
+  under `std/db/mongodb`. Export names and target availability are unchanged.
+- [Migrate a project](README.md#migrating-from-preview-7) with
+  `teyra migrate std --check .` followed by `teyra migrate std .`.
+  The [migration table](compiler/standard/moves.te) lists every changed path.
+
 ## 0.106.0-preview.7 — 2026-12-28
 
 This section covers changes since 0.106.0, including changes shipped in earlier

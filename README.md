@@ -160,6 +160,27 @@ to track allocations.
 teyra test tests/mem_arena_test.te --memory-check
 ```
 
+### Migrating from Preview 7
+
+On `main`, submodules live under their library. For example, use
+[`std/app/docs`](std/app/docs.te) for HTTP documentation and
+[`std/net/tcp/server`](std/net/tcp/server.te) for the listener. The latter
+selects the provider for your target.
+
+With a [compiler built from main](#build-the-compiler), run these commands
+in your project. Preview 7 still uses the original imports.
+
+```sh
+teyra migrate std --check .
+teyra migrate std .
+teyra check
+```
+
+The first command lists proposed edits and exits with status 1 if a change
+is needed. The second updates imports and re-exports in `.te` files, including
+inactive `@cfg` branches. Pass a single file or directory instead of `.` to
+limit the scope. Review the diff before committing.
+
 ## Developer tools
 
 | Command | What it does |

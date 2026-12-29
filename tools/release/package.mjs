@@ -1,4 +1,5 @@
 import { checkBuildPaths } from './check-paths.mjs';
+import { smokeSdk } from './sdk-smoke.mjs';
 import { smokeLanguageServer } from './lsp-smoke.mjs';
 import { archiveDistribution, stageNotices, stageStandard, verifyNotices, verifyWindowsStack } from './distribution.mjs';
 import { createHash } from 'node:crypto';
@@ -92,6 +93,7 @@ async function packageCompiler(platform, sourceInputs, standard, output) {
       if (entry.isFile()) await checkBuildPaths(path.join(bin, entry.name));
     }
     run(compiler, ['--version'], staging);
+    smokeSdk(compiler, staging);
     await writeFile(path.join(staging, 'hello.te'), 'import { print } from "std/io";\nimport { toString } from "std/text";\n\nfn main() {\n    print("Teyra Release Preview: " + toString(42));\n}\n');
     run(compiler, ['check', 'hello.te', ...targetArgs], staging, { ...process.env, TEYRA_STD_BUNDLE: path.join(bin, 'std') });
     run(compiler, ['fmt', 'hello.te'], staging);

@@ -182,6 +182,24 @@ Preview 7, update any affected imports and re-exports, then run `teyra check`.
 The [VS Code extension](extensions/vscode/README.md) adds completion, inferred type hints,
 diagnostics, formatting and go to definition for symbols, imports and JSX components.
 
+### Offline SDK help
+
+On builds with `teyra sdk --help`, search by task or symbol and pass the returned
+reference to `inspect` or `examples`. The reference is bundled with the compiler.
+No project, network access or JavaScript runtime is required.
+
+```sh
+teyra sdk search "virtual list"
+teyra sdk inspect std/ui/kit/virtual
+teyra sdk inspect 'std/ui/kit/virtual#VirtualList' --target ios --json
+teyra sdk examples 'std/ui/kit/virtual#VirtualList' --limit 1
+```
+
+Use `--lang ru` for Russian and `--offset` to continue a page. For an MCP client,
+configure `teyra sdk mcp --stdio` with the same executable. The server exposes three
+read-only lookups. See [Teyra Skills](https://github.com/teyra-project/skills)
+for examples of agent setup. For Preview 8, use the [SDK site](https://movpushmov.dev/teyra-language/en/sdk/).
+
 ## Build the compiler
 
 Start with Git, Node.js 24, curl, tar and a native Clang toolchain. The seed

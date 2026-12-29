@@ -184,6 +184,24 @@ teyra test tests/mem_arena_test.te --memory-check
 [Расширение для VS Code](extensions/vscode/README.md) добавляет автодополнение, подсказки
 типов, диагностику, форматирование и переход к определениям символов, импортов и JSX-компонентов.
 
+### Офлайн-поиск по SDK
+
+В сборках с `teyra sdk --help` можно искать по задаче или имени и передать найденный
+путь в `inspect` или `examples`. Данные встроены в компилятор. Поиск работает без
+сети, проекта и Node.js.
+
+```sh
+teyra sdk search "виртуальный список" --lang ru
+teyra sdk inspect std/ui/kit/virtual --lang ru
+teyra sdk inspect 'std/ui/kit/virtual#VirtualList' --target ios --json --lang ru
+teyra sdk examples 'std/ui/kit/virtual#VirtualList' --limit 1 --lang ru
+```
+
+Для следующей страницы передай `--offset`. Для подключения по MCP укажи команду
+`teyra sdk mcp --stdio` с тем же компилятором. Сервер предоставляет три инструмента
+только для чтения. Настройка для агентов описана в [Teyra Skills](https://github.com/teyra-project/skills).
+Для Preview 8 доступен [SDK на сайте](https://movpushmov.dev/teyra-language/sdk/).
+
 ## Сборка компилятора
 
 Для сборки с нуля нужны Git, Node.js 24, curl, tar и Clang с системными

@@ -22,6 +22,23 @@ export function smokeSdk(compiler, cwd) {
   assert.match(search.revision, /^[a-f0-9]{40}$/);
   assert.equal(search.nextOffset, 1);
   assert.equal(query(['search', 'virtual', 'list', '--limit', '1', '--offset', '1']).offset, 1);
+  for (const [task, expected] of [
+    ['Как прочитать файл?', 'std/fs#readText'],
+    ['HTTP request', 'std/net#fetch'],
+    ['запрос HTTPS', 'std/net#fetchHttps'],
+    ['WebSocket', 'std/net/websocket'],
+    ['проверить форму', 'std/forms#Form.validate'],
+  ]) {
+    assert.equal(query(['search', task, '--limit', '1']).results[0].ref, expected, task);
+  }
+  const local = query(['examples', 'std/net#fetch', '--limit', '1']).results[0];
+  assert.equal(local.kind, 'snippet');
+  assert.match(local.code, /await fetch\(&request\)/);
+  assert.match(local.appendForCheck, /fn main\(/);
+  const overloaded = 'std/forms#Field.bind';
+  assert.equal(query(['search', overloaded]).total, 1);
+  assert.ok(query(['inspect', overloaded]).total > 1);
+  assert.equal(query(['examples', 'std/forms#Field', '--limit', '1']).results[0].ref, 'std/forms#field');
   const inspection = query(['inspect', ref, '--target', 'ios']);
   const [list] = inspection.results;
   assert.equal(list.import, 'import { VirtualList } from "std/ui/kit/virtual";');

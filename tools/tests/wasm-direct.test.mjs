@@ -140,6 +140,8 @@ test('direct rejects unsupported code at check and build and preserves the previ
     ['export native fn demo(n: i32): i32 { const items = [n]; return items[0]; }', /direct/],
     ['fn bump(n: &mut i32) { n += 1; } export native fn demo(n: i32): i32 { let x = n; bump(x); return x; }', /mutable/],
     ['export native fn demo(n: i32) { panic(n > 0 ? "positive" : "other"); }', /panic requires a string literal/],
+    ['let counter: i32 = 1; const next: i32 = counter + 1; export native fn demo(n: i32): i32 => next;', /unsupported direct dependency/],
+    ['const first: i32 = second; const second: i32 = first; export native fn demo(n: i32): i32 => first;', /unsupported direct dependency/],
     ['export native fn demo(n: i32): i32 => n + true;', /type|operator|numeric|integer/],
     ['export native fn demo(n: i32): i32 => n;', /LLVM backend/]
   ]) {

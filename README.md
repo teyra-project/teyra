@@ -182,6 +182,23 @@ Preview 7, update any affected imports and re-exports, then run `teyra check`.
 The [VS Code extension](extensions/vscode/README.md) adds completion, inferred type hints,
 diagnostics, formatting and go to definition for symbols, imports and JSX components.
 
+### One terminal for desktop and mobile
+
+With the compiler from `main`, run `teyra run --dev` in an app project with desktop or
+mobile targets. The session starts the default target. Press **d** for the desktop,
+**i** for a physical iPhone or iPad, **s** for the iOS simulator, **a** for Android
+or **m** to choose a device with the arrow keys and Enter. Each target keeps its own
+hot reload state. Press **r** to restart all active apps, **h** for shortcuts or
+**q** to end the session. A manual restart resets in-memory app state.
+
+```sh
+teyra run --dev --target desktop,ios-device
+teyra run --dev --target desktop,android --device emulator-5554
+```
+
+An explicit single target keeps the usual standalone launch. Mobile targets use
+the app's platform projects and require the corresponding local SDK and signing setup.
+
 ### Offline SDK help
 
 On builds with `teyra sdk --help`, search by task or symbol and pass the returned

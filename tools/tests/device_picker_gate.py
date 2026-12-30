@@ -59,7 +59,7 @@ def interactive(command, root, env, keys):
         os.close(slave)
 
 
-def check(cli, root):
+def android_fixture(root):
     (root / "project.json").write_text(json.dumps({
         "name": "mobile", "type": "app", "entry": "main.te", "defaultTarget": "host",
         "targets": {"phone": "aarch64-linux-android33"},
@@ -97,6 +97,11 @@ fi
     }))
     env = dict(os.environ, TERM="xterm-256color", ANDROID_SDK_ROOT=str(sdk),
                TEYRA_CLANG="/usr/bin/false", CALLS=str(calls), NO_COLOR="1")
+    return env, calls
+
+
+def check(cli, root):
+    env, calls = android_fixture(root)
     run = [cli, "run", "--dev", "--device"]
     app = [cli, "app", "run", "--target", "android", "--device", "--dev"]
     for command, keys, wanted in [

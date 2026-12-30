@@ -179,11 +179,23 @@ interface or the root of a provider loaded under that interface name. Parameter 
 and the WIT async flag must agree. Missing, duplicate, ambiguous and unused providers fail during
 loading. Granting a provider does not grant any of the process's files or environment.
 
-Both synchronous and asynchronous live imports work. Wasmtime 52 requires different entry mechanisms
-for them. Use separate stores for different live import modes or use `compose` for mixed graphs,
-asynchronous exports depending on live synchronous imports, renaming edges or importing resource
-types. A synchronous live client executes synchronously even when called through `startCall`.
-Ordinary async exports, streams, futures and core modules remain usable alongside these providers.
+Choose how the components share state before loading the clients.
+
+- For a chain of live imports, use one calling mode per store. A synchronous client uses nested
+  calls and still runs synchronously through `startCall`. An asynchronous link requires Wasmtime
+  52's event loop for the whole store. A grant for an async WIT import handled by
+  `onImport` has the same requirement.
+- For independent clients using different modes, open separate hosts. Keep each handle in the
+  host that created it. Ordinary async exports, streams, futures and core modules can still run
+  alongside synchronous live links.
+- For one graph with both kinds of imports, an async export that calls a synchronous provider,
+  renamed edges or imported resource types, use `compose` before loading. Instantiating the
+  assembled binary creates fresh state. It cannot adopt the state of an existing provider.
+
+Loading a client that mixes the two live modes fails before instantiation. The error names the
+conflicting edge within one component or reports a conflict with the current store. Previously
+loaded clients and pending calls remain usable. Keep the original WIT types. Changing a synchronous
+import to `async` can trap when the caller cannot suspend.
 
 A component may depend on other components, including ones generated in other languages. To satisfy
 same-name imports from in-memory binaries, pass the entry and named dependencies to `compose`.

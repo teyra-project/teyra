@@ -22,18 +22,23 @@ pub(super) enum Mode {
     Async,
 }
 impl Mode {
-    fn add(&mut self, ty: &ComponentFunc) -> Result<()> {
+    fn add(&mut self, ty: &ComponentFunc, provider: &str, name: &str) -> Result<()> {
         let mode = if ty.async_() { Self::Async } else { Self::Sync };
-        self.check(mode)?;
+        self.check(mode)
+            .map_err(|e| format_err!("mixed imports in one component at {provider}#{name}. {e}"))?;
         *self = mode;
         Ok(())
     }
     pub fn check(self, mode: Self) -> Result<()> {
-        ensure!(
-            self == Self::Unlinked || mode == Self::Unlinked || self == mode,
-            "live synchronous and asynchronous imports require separate stores; use compose for a mixed component graph"
-        );
-        Ok(())
+        let (existing, requested) = match (self, mode) {
+            (Self::Sync, Self::Async) => ("synchronous", "asynchronous"),
+            (Self::Async, Self::Sync) => ("asynchronous", "synchronous"),
+            _ => return Ok(()),
+        };
+        bail!(
+            "Wasmtime 52 cannot add {requested} imports to {existing} live links. \
+             Use compose before loading a mixed graph or separate hosts for independent clients"
+        )
     }
 }
 
@@ -54,8 +59,9 @@ fn forward(
         signature(required, actual),
         "incompatible component function {name}"
     );
-    // Do not serialize between the two guests or grant a host callback. The
-    // shared accessor also supports an asynchronous endpoint on either side.
+    // Wasmtime checks the WIT async flag against the host function kind.
+    // func_new_async keeps an exclusive store while waiting, so it cannot
+    // drive a nested call_concurrent. A sync task cannot suspend for it either.
     if !required.async_() {
         return scope.func_new(name, move |store, _, params, results| {
             f.call(store, params, results)
@@ -125,7 +131,7 @@ impl Host {
                             !grants.contains(&(String::new(), name.to_owned())),
                             "duplicate host and component import {name}"
                         );
-                        mode.add(&ty)?;
+                        mode.add(&ty, provider, name)?;
                         forward(&mut linker.root(), name, &ty, &f.ty(&self.store), f)?;
                         used.insert(provider);
                     }
@@ -158,7 +164,7 @@ impl Host {
                                         .ok_or_else(|| {
                                             format_err!("missing {name}#{member} in {provider}")
                                         })?;
-                                    mode.add(&ty)?;
+                                    mode.add(&ty, provider, member)?;
                                     forward(&mut scope, member, &ty, &f.ty(&self.store), f)?;
                                 }
                                 Item::Type(_) => {}
@@ -179,7 +185,12 @@ impl Host {
                 "unused component dependency {provider}"
             );
         }
-        self.mode.check(mode)?;
+        self.mode
+            .check(mode)
+            .map_err(|e| format_err!("incompatible client for the current store. {e}"))?;
         Ok(mode)
     }
 }
+
+#[cfg(test)]
+mod tests;

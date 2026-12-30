@@ -1,0 +1,239 @@
+// wasm-ld resolves references, types, tables and relocations before this pass.
+// Only compiler-created marker functions are replaced. Keeping function indexes
+// stable also preserves indirect calls, debug names and ordinary host imports.
+import { Map } from "std/maps";
+import { readFileBounded } from "std/fs";
+import { writeBytesAtomic, AtomicWriteMode } from "std/fs/atomic";
+import { Reader, coreHeader, unsignedLeb, sized, section, exportName, memoryLimits } from "./binary";
+import { WasmOptions } from "./options";
+import { MemoryOp } from "./memory";
+
+export struct WasmLink {
+    options: WasmOptions;
+    operations: MemoryOp[];
+}
+
+struct Markers {
+    byName: Map<string, int>;
+    byFunction: Map<int, int>;
+    imports: int = 0;
+    defined: int = 0;
+}
+
+fn append(out: &mut u8[], bytes: &u8[], first: int, last: int) {
+    for (let i = first; i < last; i += 1) { out.push(bytes[i]); }
+}
+
+fn importCount(bytes: &u8[], body: &mut Reader): Result<int, string> {
+    const count = body.leb(bytes)?;
+    if count > 65536 { return Err("too many WebAssembly imports"); }
+    for (let i = 0; i < count; i += 1) {
+        body.block(bytes)?;
+        body.block(bytes)?;
+        if body.byte(bytes)? != 0 { return Err("only explicit function imports may precede named memories"); }
+        body.leb(bytes)?;
+    }
+    body.finished()?;
+    return Ok(count);
+}
+
+fn addMemories(out: &mut u8[], bytes: &u8[], body: &mut Reader, options: &WasmOptions): Result<null, string> {
+    if body.leb(bytes)? != 1 { return Err("expected one primary WebAssembly memory"); }
+    const first = body.at;
+    if body.leb(bytes)? != 1 { return Err("expected bounded primary wasm32 memory"); }
+    const minimum = body.leb(bytes)?;
+    const maximum = body.leb(bytes)?;
+    if minimum > maximum || maximum > 16 { return Err("invalid primary WebAssembly memory limit"); }
+    body.finished()?;
+    let memories: u8[] = [];
+    unsignedLeb(memories, options.memories.length + 1);
+    append(memories, bytes, first, body.end);
+    for (let i = 0; i < options.memories.length; i += 1) {
+        memoryLimits(memories, options.memories[i]);
+    }
+    section(out, 5, memories);
+    return Ok(null);
+}
+
+fn exports(out: &mut u8[], bytes: &u8[], body: &mut Reader, plan: &WasmLink,
+    markers: &mut Markers): Result<null, string> {
+    const count = body.leb(bytes)?;
+    if count > 131072 { return Err("too many WebAssembly exports"); }
+    let names = Map<string, int>.make();
+    let kept = 0;
+    let entries: u8[] = [];
+    let primary = false;
+    for (let i = 0; i < count; i += 1) {
+        const name = body.name(bytes)?;
+        const kind = body.byte(bytes)?;
+        const index = body.leb(bytes)?;
+        if names.has(name) { return Err("duplicate WebAssembly export"); }
+        names.set(name, 1);
+        if kind == 2 {
+            if index != 0 || primary { return Err("invalid primary memory export"); }
+            primary = true;
+            if plan.options.primary == "private" { continue; }
+        }
+        match markers.byName.get(name) {
+            op: int => {
+                if kind != 0 || index < markers.imports || index - markers.imports >= markers.defined ||
+                    markers.byFunction.has(index) {
+                    return Err("unexpected WebAssembly memory function index");
+                }
+                markers.byFunction.set(index, op);
+                continue;
+            },
+            null => {}
+        }
+        exportName(entries, name, kind, index)?;
+        kept += 1;
+    }
+    body.finished()?;
+    if !primary && plan.options.primary == "export" { return Err("primary memory is missing"); }
+    if markers.byFunction.size() != plan.operations.length { return Err("missing WebAssembly memory function"); }
+    for (let i = 0; i < plan.options.memories.length; i += 1) {
+        const memory = &plan.options.memories[i];
+        if !memory.exported { continue; }
+        if names.has(memory.name) { return Err("duplicate memory export '" + memory.name + "'"); }
+        exportName(entries, memory.name, 2, i + 1)?;
+        kept += 1;
+    }
+    let payload: u8[] = [];
+    unsignedLeb(payload, kept);
+    payload.pushAllMove(entries);
+    section(out, 7, payload);
+    return Ok(null);
+}
+
+fn placeholder(bytes: &u8[], code: &Reader): bool =>
+    code.end - code.at == 3 && int(bytes[code.at]) == 0 && int(bytes[code.at + 1]) == 0 &&
+    int(bytes[code.at + 2]) == 11;
+
+// When libc supplies destructors, wasm-ld exports a forwarding function and
+// uses the underlying symbol for internal calls. Only accept the exact thunk:
+// local.get for each parameter, call the marker, call the finalizer, end.
+// Reject unfamiliar shapes instead of publishing a module with a latent trap.
+fn markerIndex(bytes: &u8[], id: int, code: &mut Reader, params: int): Result<int, string> {
+    if placeholder(bytes, code) { return Ok(id); }
+    if code.byte(bytes)? != 0 { return Err("unexpected WebAssembly intrinsic locals"); }
+    for (let i = 0; i < params; i += 1) {
+        if code.byte(bytes)? != 32 || code.leb(bytes)? != i {
+            return Err("unexpected WebAssembly intrinsic argument");
+        }
+    }
+    if code.byte(bytes)? != 16 { return Err("missing WebAssembly intrinsic call"); }
+    const callee = code.leb(bytes)?;
+    if code.byte(bytes)? != 16 { return Err("unexpected WebAssembly intrinsic wrapper"); }
+    code.leb(bytes)?;
+    if code.byte(bytes)? != 11 { return Err("unterminated WebAssembly intrinsic wrapper"); }
+    code.finished()?;
+    return Ok(callee);
+}
+
+fn replacements(bytes: &u8[], original: &Reader, plan: &WasmLink,
+    markers: &Markers): Result<Map<int, int>, string> {
+    let reader = new Reader { at: original.at, end: original.end };
+    let targets = Map<int, int>.make();
+    for (let i = 0; i < markers.defined; i += 1) {
+        let code = reader.block(bytes)?;
+        const id = i + markers.imports;
+        match markers.byFunction.get(id) {
+            op: int => {
+                const target = markerIndex(bytes, id, code, plan.operations[op].arguments.length)?;
+                if target < markers.imports || target - markers.imports >= markers.defined || targets.has(target) {
+                    return Err("invalid WebAssembly intrinsic target");
+                }
+                targets.set(target, op);
+            },
+            null => {}
+        }
+    }
+    reader.finished()?;
+    return Ok(targets);
+}
+
+fn replaceBodies(out: &mut u8[], bytes: &u8[], body: &mut Reader, plan: &WasmLink,
+    markers: &Markers): Result<null, string> {
+    const count = body.leb(bytes)?;
+    if count != markers.defined || count > 1048576 { return Err("WebAssembly function and code counts differ"); }
+    const targets = replacements(bytes, body, plan, markers)?;
+    let payload: u8[] = [];
+    payload.reserve(body.end - body.at);
+    unsignedLeb(payload, count);
+    for (let i = 0; i < count; i += 1) {
+        const start = body.at;
+        const code = body.block(bytes)?;
+        if code.end == code.at || int(bytes[code.end - 1]) != 11 { return Err("incomplete WebAssembly function body"); }
+        match targets.get(i + markers.imports) {
+            op: int => {
+                if !placeholder(bytes, code) { return Err("WebAssembly memory marker is not an isolated stub"); }
+                sized(payload, plan.operations[op].body());
+            },
+            null => { append(payload, bytes, start, body.at); }
+        }
+    }
+    body.finished()?;
+    section(out, 10, payload);
+    return Ok(null);
+}
+
+export fn rewriteMemories(bytes: &u8[], plan: &WasmLink): Result<u8[], string> {
+    let out = coreHeader();
+    if bytes.length < 8 || bytes.length > 67108864 { return Err("invalid linked WebAssembly size"); }
+    for (let i = 0; i < 8; i += 1) {
+        if bytes[i] != out[i] { return Err("expected a linked core WebAssembly module"); }
+    }
+    let markers = new Markers { byName: Map<string, int>.make(), byFunction: Map<int, int>.make() };
+    for (let i = 0; i < plan.operations.length; i += 1) {
+        markers.byName.set(plan.operations[i].symbol, i);
+    }
+    let reader = new Reader { at: 8, end: bytes.length };
+    let imports = false;
+    let functions = false;
+    let memories = false;
+    let names = false;
+    let code = false;
+    out.reserve(bytes.length);
+    while reader.at < reader.end {
+        const start = reader.at;
+        const id = reader.byte(bytes)?;
+        let body = reader.block(bytes)?;
+        if id == 2 {
+            if imports || functions { return Err("unexpected import section"); }
+            imports = true;
+            markers.imports = importCount(bytes, body)?;
+        } else if id == 3 {
+            if functions || memories { return Err("unexpected function section"); }
+            functions = true;
+            markers.defined = body.leb(bytes)?;
+            if markers.defined > 1048576 { return Err("WebAssembly function budget exceeded"); }
+        } else if id == 5 {
+            if memories || !functions { return Err("unexpected memory section"); }
+            addMemories(out, bytes, body, plan.options)?;
+            memories = true;
+            continue;
+        } else if id == 7 {
+            if names || !memories { return Err("unexpected export section"); }
+            exports(out, bytes, body, plan, markers)?;
+            names = true;
+            continue;
+        } else if id == 10 {
+            if code || !names { return Err("unexpected code section"); }
+            replaceBodies(out, bytes, body, plan, markers)?;
+            code = true;
+            continue;
+        }
+        append(out, bytes, start, reader.at);
+    }
+    if !code { return Err("linked WebAssembly module is missing required sections"); }
+    return Ok(out);
+}
+
+export fn finishWasmLink(path: &string, plan: &WasmLink): Result<null, string> {
+    const bytes = readFileBounded(path, 67108864)?;
+    const result = rewriteMemories(bytes, plan)?;
+    if !writeBytesAtomic(path, result, AtomicWriteMode.Replace)? {
+        return Err("cannot publish WebAssembly memory sections");
+    }
+    return Ok(null);
+}

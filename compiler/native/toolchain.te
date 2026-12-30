@@ -15,9 +15,12 @@ import { copyFileAtomic, writeTextAtomic, AtomicWriteMode } from "std/fs/atomic"
 import { renamePath, removeTree } from "std/system/platform/tools";
 import { run as runProcess, output as outputProcess } from "std/process";
 import { TypeStore } from "../semantic/types";
-import { NativeTypeCatalog } from "../llvm/types";
+import { NativeTypeCatalog, llvmFunctionSymbol } from "../llvm/types";
+import { memoryImport, memoryOperation, MemoryOp } from "../wasm/memory";
+import { WasmLink, finishWasmLink } from "../wasm/link";
 import { FfiPlan, validateFfiPlan } from "../semantic/ffi";
 import { validateWasmHostImport } from "../wasm/imports";
+import { WasmOptions } from "../wasm/options";
 import { wasmValueHeapMarker } from "../llvm/wasi_values";
 import {nativeDevEntryExports} from "./dev_exports";
 import { Target, validatedTarget, targetIsWasi } from "../target";
@@ -44,6 +47,7 @@ import { BuildProgress } from "../build/progress";
 import { DevCodegenTools, devCodegenTools, ReleaseCodegenHelper, ReleaseCodegenTools, ReleaseThinLtoTools } from "./release_tools";
 
 export struct NativeToolchainOptions {
+    wasmOptions: WasmOptions = new WasmOptions {};
     clang: string; dsymutil: string; target: string | null; windowsGnu: bool;
     release: bool; library: bool; dev: bool; publicName: string; memoryCheck: bool; consumerRpaths:string[] = []; nativeIncludePaths:string[] = [];
     // Development builds use O2 without debug metadata. The release profile
@@ -120,6 +124,7 @@ struct DevCodegenPlan {
 }
 
 export struct NativeToolchainPlan {
+    private _wasmLink: WasmLink | null = null;
     private _directory: string; private _artifact: string; private _header: string | null;
     private _files: NativeFile[]; private _commands: NativeCommand[];
     private _toolBundle: CheckedTargetToolBundle | null = null;
@@ -206,6 +211,24 @@ fn exportText(names: &string[], apple: bool): string {
     if !apple { output.append("; local: *; };\n"); }
     return output.finish();
 }
+fn wasmCodegen(arguments: &mut string[], options: &NativeToolchainOptions): Result<null, string> {
+    const config = &options.wasmOptions;
+    if config.backend == "direct" { return Err("direct WebAssembly cannot fall back to LLVM"); }
+    const optimization = config.optimize != "" ? config.optimize : (options.release ? "3" : "0");
+    arguments.push("-O" + optimization);
+    for (let i = 0; i < config.features.length; i += 1) {
+        const feature = &config.features[i];
+        if feature != "none" { arguments.push("-m" + feature); }
+    }
+    return Ok(null);
+}
+
+fn wasmStack(arguments: &mut string[], options: &NativeToolchainOptions) {
+    if options.wasmOptions.stackBytes > 0 {
+        arguments.push("-Wl,-z,stack-size=" + toString(options.wasmOptions.stackBytes));
+    }
+}
+
 fn planWasmToolchain(store: &TypeStore, records: &NativeTypeCatalog, options: &NativeToolchainOptions,
     directory: &string, ir: &string, ffi: &string, boundaries: &FfiPlan[]): Result<NativeToolchainPlan, string> {
     if !options.library || options.dev || options.memoryCheck { return Err("WebAssembly builds currently require a standalone scalar library without memory instrumentation"); }
@@ -214,6 +237,7 @@ fn planWasmToolchain(store: &TypeStore, records: &NativeTypeCatalog, options: &N
     if !supportedTarget { return Err("unsupported WebAssembly target; only wasm32-unknown-unknown is supported"); }
     if ffi.length != 0 { return Err("WebAssembly scalar exports do not use generated C ABI bridges"); }
     if boundaries.length == 0 { return Err("WebAssembly scalar module requires at least one export native function"); }
+    let operations: MemoryOp[] = [];
     let exports: string[] = []; let index = 0;
     while index < boundaries.length {
         const plan = clone(boundaries[index]); validateFfiPlan(store, records, plan)?;
@@ -223,6 +247,12 @@ fn planWasmToolchain(store: &TypeStore, records: &NativeTypeCatalog, options: &N
             // LLVM wasm-import-module/name attributes; never enable generic
             // unresolved symbols in wasm-ld.
             validateWasmHostImport(store, records, plan)?;
+            if memoryImport(plan) {
+                let op = memoryOperation(store, plan, options.wasmOptions)?;
+                op.symbol = llvmFunctionSymbol(plan.function)?;
+                if op.symbol.length > 8192 { return Err("WebAssembly intrinsic symbol exceeds budget"); }
+                operations.pushMove(op);
+            }
         } else {
             exports.push(plan.symbol);
         }
@@ -231,11 +261,25 @@ fn planWasmToolchain(store: &TypeStore, records: &NativeTypeCatalog, options: &N
     if exports.length == 0 { return Err("WebAssembly scalar module requires at least one export native function"); }
     const artifact = join(directory, options.publicName)?;
     const source = join(directory, "program.ll")?;
-    const files = [new NativeFile { path: source, text: ir }];
+    let files = [new NativeFile { path: source, text: ir }];
     let arguments = ["--target=wasm32-unknown-unknown", "-nostdlib", "-x", "ir"];
-    if options.release { arguments.push("-O3"); } else { arguments.push("-O0"); }
+    wasmCodegen(arguments, options)?;
     arguments.push(source);
     let commands: NativeCommand[] = [];
+    let extra = "";
+    if operations.length > 0 {
+        const defs = join(directory, "memory-operations.ll")?;
+        extra = join(directory, "memory-operations.o")?;
+        let markers = TextBuilder.make();
+        markers.append("target triple = \"wasm32-unknown-unknown\"\n");
+        for (let i = 0; i < operations.length; i += 1) {
+            markers.append(operations[i].prototype());
+        }
+        files.push(new NativeFile { path: defs, text: markers.finish() });
+        let flags = ["--target=wasm32-unknown-unknown", "-nostdlib", "-x", "ir", "-c", defs, "-o", extra];
+        wasmCodegen(flags, options)?;
+        commands.push(command(options.clang, flags, "WebAssembly memory operations"));
+    }
     if includes(ir, wasmValueHeapMarker) {
         const object = join(directory, "program.o")?;
         arguments.pushAll(["-c", "-o", object]);
@@ -244,13 +288,25 @@ fn planWasmToolchain(store: &TypeStore, records: &NativeTypeCatalog, options: &N
         // uses the freestanding target and has no startup or implicit host ABI.
         arguments = ["--target=wasm32-wasip1", "-nostdlib", object, "-lc"];
     }
+    if operations.length > 0 {
+        arguments.pushAll(["-x", "none", extra]);
+        for (let i = 0; i < operations.length; i += 1) {
+            arguments.push("-Wl,--export=" + operations[i].symbol);
+        }
+    }
+    wasmStack(arguments, options);
     arguments.pushAll(["-Wl,--no-entry", "-Wl,--gc-sections"]);
     // Both library variants use the same limit, including in signed hosts.
     arguments.push("-Wl,--max-memory=" + toString(freestandingWasmMemoryLimit));
     index = 0; while index < exports.length { arguments.push("-Wl,--export=" + exports[index]); index += 1; }
     arguments.push("-o"); arguments.push(artifact);
     commands.push(command(options.clang, arguments, "WebAssembly library linking"));
-    return Ok(new NativeToolchainPlan { _directory: directory, _artifact: artifact, _header: null, _files: files, _commands: commands });
+    let link: WasmLink | null = null;
+    if options.wasmOptions.primary != "" || options.wasmOptions.memories.length > 0 {
+        link = new WasmLink { options: clone(options.wasmOptions), operations: operations };
+    }
+    return Ok(new NativeToolchainPlan { _directory: directory, _artifact: artifact, _header: null,
+        _files: files, _commands: commands, _wasmLink: link });
 }
 fn planWasiToolchain(options: &NativeToolchainOptions, directory: &string, ir: &string, ffi: &string,
     boundaries: &FfiPlan[]): Result<NativeToolchainPlan, string> {
@@ -261,9 +317,10 @@ fn planWasiToolchain(options: &NativeToolchainOptions, directory: &string, ir: &
     const source = join(directory, "program.ll")?;
     const files = [new NativeFile { path: source, text: ir }];
     let arguments = ["--target=wasm32-wasip1", "-nostdlib", "-x", "ir"];
-    if options.release { arguments.push("-O3"); } else { arguments.push("-O0"); }
+    wasmCodegen(arguments, options)?;
     arguments.push(source);
     if includes(ir, wasmValueHeapMarker) { arguments.push("-lc"); arguments.push("-Wl,--max-memory=134217728"); }
+    wasmStack(arguments, options);
     arguments.push("-Wl,--entry=_start"); arguments.push("-Wl,--export=_start"); arguments.push("-Wl,--gc-sections");
     arguments.push("-o"); arguments.push(artifact);
     const commands = [command(options.clang, arguments, "WASI Preview 1 scalar executable linking")];
@@ -1704,6 +1761,10 @@ export fn executeNativeToolchain(plan: &NativeToolchainPlan, progress: &BuildPro
     }
     match &plan._toolBundle { bundle: CheckedTargetToolBundle => { revalidateTargetToolBundle(bundle)?; }, null => {} }
     match kind(plan._artifact)? { FileKind.File => {}, _ => { return Err( "native linker did not produce a regular artifact"); } }
+    match &plan._wasmLink {
+        wasm: WasmLink => { finishWasmLink(plan._artifact, wasm)?; },
+        null => {}
+    }
     if plan._stackReports.length > 0 && !linked {
         progress.phase("check native stack");
         checkStackUsage(plan._stackFunctions, plan._stackReports, stackBudgetForLink(plan._stackTarget, plan._standalone, plan._windowsStackReserve),

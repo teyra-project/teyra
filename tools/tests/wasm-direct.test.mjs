@@ -59,7 +59,107 @@ function verifyIntegers(e, bits, signed, prefix) {
   }
 }
 
+const singleUpdate = `@wasm(backend: "direct", primary: "private")
+fn bump(n: &mut i32) {
+    if n < 0 { n = 20; return; }
+    n += 1;
+}
+
+fn relay(n: &mut i32): void => bump(n);
+
+fn repeat(n: &mut i32, count: i32) {
+    if count == 0 { return; }
+    relay(&mut n);
+    repeat(n, count - 1);
+}
+
+fn add(n: &mut i32, value: i32) { n += value; }
+
+export native fn update(n: i32): i32 {
+    let x = n;
+    repeat(x, 2);
+    add(x, x);
+    return x;
+}
+`
+
+const multipleUpdates = `@wasm(backend: "direct", primary: "private", features: "multivalue")
+fn adjust(n: &mut i32, total: &mut i64, by: i32 = 1): i32 {
+    n += by;
+    if n < 0 {
+        total += 7;
+        return n;
+    }
+    total -= 3;
+    return n * 2;
+}
+
+fn forward(n: &mut i32, total: &mut i64): i32 => adjust(total: total, n: n);
+
+export native fn pair(n: i32): i64 {
+    let x = n;
+    let y: i64 = 100;
+    const result = forward(&mut x, &mut y);
+    return y * 10000 + i64(x) * 100 + i64(result);
+}
+
+fn replace(dst: &mut i32, by: i32): i32 {
+    const previous = dst;
+    dst += by;
+    return previous;
+}
+
+export native fn nested(n: i32): i32 {
+    let x = n;
+    const previous = replace(by: replace(x, 1), dst: x);
+    return x * 100 + previous;
+}
+
+fn change(n: &mut u8, scale: &mut f64, active: &mut bool) {
+    n += 2;
+    scale += 1.5;
+    active = !active;
+}
+
+export native fn mixed(n: u8): f64 {
+    let byte = n;
+    let scale: f64 = 5.0;
+    let active = false;
+    change(active: active, scale: scale, n: byte);
+    return active ? scale + f64(byte) : 0.0;
+}
+`
+
+function localCalls(t, backend, code, options = []) {
+  const { source, command, path } = project(t)
+  writeFileSync(source, code)
+  const result = command(backend, ['build', ...args, '--prod', ...options, '-o', 'out.wasm'])
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+  if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', path])
+  const module = new WebAssembly.Module(readFileSync(path))
+  assert.deepEqual(WebAssembly.Module.imports(module), [])
+  return new WebAssembly.Instance(module).exports
+}
+
 for (const backend of backends) {
+  test(backend + ' writes back one mutable scalar across returns and recursion without multivalue', t => {
+    const e = localCalls(t, backend, singleUpdate)
+    assert.deepEqual(Object.keys(e), ['update'])
+    assert.deepEqual([-1, 0, 1, 7, 20].map(e.update), [42, 4, 6, 18, 44])
+    assert.throws(() => e.update(2147483647), WebAssembly.RuntimeError)
+    assert.equal(e.update(1), 6)
+  })
+
+  test(backend + ' keeps multiple mutable results private across named and default arguments', t => {
+    const e = localCalls(t, backend, multipleUpdates)
+    assert.deepEqual(Object.keys(e).sort(), ['mixed', 'nested', 'pair'])
+    assert.deepEqual([0, 3, -2].map(e.nested), [101, 704, -301])
+    assert.deepEqual([-9, 0, 4].map(e.pair), [1069192n, 970102n, 970510n])
+    assert.deepEqual([0, 5, 253].map(e.mixed), [8.5, 13.5, 261.5])
+    assert.throws(() => e.mixed(254), WebAssembly.RuntimeError)
+    assert.equal(e.mixed(0), 8.5)
+  })
+
   test(backend + ' follows checked control flow and traps on integer overflow', t => {
     const e = project(t).build(backend)
     assert.equal(e.triangular(8), 50)
@@ -107,6 +207,17 @@ for (const backend of backends) {
   })
 }
 
+test('direct honors CLI overrides for hidden multivalue results', t => {
+  const input = multipleUpdates.replace(', features: "multivalue"', '')
+  const e = localCalls(t, 'direct', input, ['--wasm-features', 'multivalue'])
+  assert.equal(e.pair(0), 970102n)
+  const { source, command } = project(t)
+  writeFileSync(source, multipleUpdates)
+  const refused = command('direct', ['check', ...args, '--wasm-features', 'none'])
+  assert.equal(refused.status, 1)
+  assert.match(refused.stderr, /multivalue/)
+})
+
 test('direct evaluates defaults after supplied arguments and preserves scalar borrows', t => {
   const { source, build } = project(t)
   writeFileSync(source, readFileSync(source, 'utf8') + `
@@ -138,7 +249,32 @@ test('direct rejects unsupported code at check and build and preserves the previ
   const good = readFileSync(path)
   for (const [input, diagnostic] of [
     ['export native fn demo(n: i32): i32 { const items = [n]; return items[0]; }', /direct/],
-    ['fn bump(n: &mut i32) { n += 1; } export native fn demo(n: i32): i32 { let x = n; bump(x); return x; }', /mutable/],
+    [
+      'fn pair(a: &mut i32, b: &mut i32) { a += 1; b += 1; } ' +
+      'export native fn bad(n: i32): i32 { let x = n; pair(x, x); return x; }',
+      /conflicting borrows|exclusive access/
+    ],
+    [
+      'fn pair(a: &mut i32, b: &mut i32) { a += 1; b += 1; } ' +
+      'export native fn bad(n: i32): i32 { let x = n; pair(&mut x, &mut x); return x; }',
+      /conflicting reference|conflicting borrows/
+    ],
+    [
+      'fn bump(n: &mut i32) { n += 1; } ' +
+      'export native fn bad(n: i32) { bump(n + 1); }',
+      /mutable|stored|writable/
+    ],
+    ['export native fn bad(n: &mut i32): i32 { n += 1; return n; }', /by-value parameters/],
+    [
+      'import native fn bad(n: &mut i32): void from "wasm/test" as "bad"; ' +
+      'export native fn demo(n: i32): i32 { unsafe bad(n); return n; }',
+      /by-value parameters/
+    ],
+    [
+      'fn bump(n: &mut i32): i32 { n += 1; return n; } ' +
+      'export native fn bad(n: i32): i32 { let x = n; return bump(x); }',
+      /multivalue/
+    ],
     ['export native fn demo(n: i32) { panic(n > 0 ? "positive" : "other"); }', /panic requires a string literal/],
     ['let counter: i32 = 1; const next: i32 = counter + 1; export native fn demo(n: i32): i32 => next;', /unsupported direct dependency/],
     ['const first: i32 = second; const second: i32 = first; export native fn demo(n: i32): i32 => first;', /unsupported direct dependency/],

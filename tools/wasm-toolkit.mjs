@@ -2,7 +2,7 @@
 // Optional checkout-local Wasm tools. No shell, global installation or dependency fetch.
 import { spawnSync } from 'node:child_process'
 import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -13,6 +13,7 @@ const library = { darwin: 'libteyra_wasm_host.dylib', linux: 'libteyra_wasm_host
 const groups = {
   direct: ['node', 'teyra'],
   llvm: ['node', 'teyra', 'clang'],
+  web: ['node', 'teyra', 'tools', 'jco', 'tsc'],
   component: ['node', 'teyra', 'tools', 'wasmtime', 'wac', 'jco', 'clang', 'sdk'],
   link: ['teyra', 'tools', 'wasmtime', 'sdk'],
   runtime: ['teyra', 'tools', 'provider'],
@@ -53,11 +54,22 @@ export function environment(source, release) {
                      'TEYRA_WASM_TOOLKIT', 'TEYRA_WASM_PROVIDER']) {
     if (env[key]) env[key] = resolve(env[key])
   }
-  for (const key of ['TEYRA', 'WASM_TOOLS', 'TEYRA_WASMTIME', 'TEYRA_WAC', 'TEYRA_JCO', 'TEYRA_NODE',
+  for (const key of ['TEYRA', 'WASM_TOOLS', 'TEYRA_WASMTIME', 'TEYRA_WAC', 'TEYRA_JCO', 'TEYRA_TSC', 'TEYRA_NODE',
                      'TEYRA_WIT_BINDGEN', 'TEYRA_CLANG', 'CARGO', 'RUSTC']) {
     if (/[\\/]/.test(env[key] || '')) env[key] = resolve(env[key])
   }
-  if (/\.[cm]?js$/.test(env.TEYRA_JCO)) env.TEYRA_JCO = resolve(env.TEYRA_JCO)
+  for (const key of ['TEYRA_JCO', 'TEYRA_TSC']) {
+    if (/\.[cm]?js$/.test(env[key])) env[key] = resolve(env[key])
+  }
+  if (!env.TEYRA_TSC && env.TEYRA_JCO && isAbsolute(env.TEYRA_JCO)) {
+    const dir = dirname(env.TEYRA_JCO)
+    const modules = basename(dir) === '.bin' ? dirname(dir) : resolve(dir, '../../..')
+    if (basename(modules) === 'node_modules' &&
+        (basename(dir) === '.bin' || dir === join(modules, '@bytecodealliance', 'jco', 'dist'))) {
+      const local = join(modules, 'typescript', 'lib', 'tsc.js')
+      if (statSync(local, { throwIfNoEntry: false })?.isFile()) env.TEYRA_TSC = local
+    }
+  }
   env.CARGO_TARGET_DIR ||= env.CARGO_BUILD_TARGET_DIR ? resolve(env.CARGO_BUILD_TARGET_DIR) : join(host, 'target')
   env.TEYRA_NODE ||= process.execPath
   env.TEYRA ||= 'teyra'
@@ -97,11 +109,14 @@ function check(selected, { env, clang, output }) {
     },
     teyra() {
       const info = version(env.TEYRA)
-      features(inspect(env.TEYRA, '--help'), '--wasm-backend', '--wasm-memory')
-      if (needed.has('generator') || needed.has('wasmtime')) {
+      const flags = inspect(env.TEYRA, '--help')
+      features(flags, '--wasm-backend', '--wasm-memory')
+      if (selected.includes('llvm')) features(flags, '--wasm-opt')
+      if (needed.has('generator') || needed.has('wasmtime') || selected.includes('web')) {
         const commands = inspect(env.TEYRA, 'component', '--help')
         if (needed.has('generator')) features(commands, 'bindings', '--guest')
         if (selected.includes('component')) features(commands, 'shared', 'web')
+        if (selected.includes('web')) features(commands, 'web', '--sync', '--multi-memory')
         if (selected.includes('link')) features(commands, '--stack-size')
       }
       return info
@@ -109,7 +124,7 @@ function check(selected, { env, clang, output }) {
     tools() {
       const tool = env.WASM_TOOLS || 'wasm-tools'
       const info = version(tool)
-      if (needed.has('wasmtime')) execute(env, tool, ['validate', '--features',
+      if (needed.has('wasmtime') || selected.includes('web')) execute(env, tool, ['validate', '--features',
         'cm-async,cm-error-context,cm-map,cm-fixed-length-lists', '-'], false, Buffer.from('0061736d0d000100', 'hex'))
       return info
     },
@@ -133,6 +148,10 @@ function check(selected, { env, clang, output }) {
       const info = version(...cmd)
       features(inspect(...cmd, 'transpile', '--help'), '--instantiation', '--no-wasi-shim', '--no-nodejs-compat', '--multi-memory')
       return info
+    },
+    tsc() {
+      const tool = env.TEYRA_TSC || 'tsc'
+      return /\.[cm]?js$/.test(tool) ? version(process.execPath, tool) : version(tool)
     },
     clang() {
       const info = version(clang)
@@ -197,7 +216,7 @@ export function suites(group, { env, clang }) {
   const child = { ...env }
   if (groups[group].includes('clang')) child.TEYRA_CLANG = clang
   if (group === 'direct' || group === 'llvm') child.TEST_WASM_BACKEND = group
-  const names = child.TEST_WASM_BACKEND ? ['direct', 'memory'] : [group]
+  const names = child.TEST_WASM_BACKEND ? ['direct', 'memory', 'arithmetic'] : [group]
   return { child, files: names.map(name => join(root, 'tools', 'tests', 'wasm-' + name + '.test.mjs')) }
 }
 
@@ -236,7 +255,7 @@ function main([command, ...args]) {
     if (group === 'rust') cargo('test')
     else {
       const { child, files } = suites(group, config)
-      // Both scalar suites include unconditional direct-only cases. Run them once.
+      // Some backend suites include unconditional direct-only cases. Run them once.
       const filter = group === 'llvm' ? ['--test-name-pattern=^llvm '] : []
       execute(child, process.execPath, ['--test', '--test-concurrency=1', ...filter, ...files], true)
     }

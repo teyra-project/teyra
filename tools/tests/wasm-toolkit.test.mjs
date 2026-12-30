@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import test from 'node:test'
@@ -27,7 +27,7 @@ test('test children receive absolute overrides and cannot reuse a Wasm compiler 
   assert.equal(config.env.TEYRA_STD_BUNDLE, resolve(source.TEYRA_STD_BUNDLE))
   assert.equal(config.env.TEYRA_WIT_BINDGEN, resolve(source.TEYRA_WIT_BINDGEN))
   assert.equal(config.env.TEYRA_WASM_PROVIDER, resolve(source.TEYRA_WASM_PROVIDER))
-  for (const group of ['runtime', 'bindings', 'direct']) {
+  for (const group of ['runtime', 'bindings', 'direct', 'web']) {
     assert.equal(suites(group, config).child.TEYRA_CLANG, undefined)
   }
   for (const group of ['guest', 'component', 'llvm']) {
@@ -48,6 +48,26 @@ test('the default Cargo profile, SDK clang and JavaScript jco resolve independen
   assert.equal(release.output, resolve('target dir', 'release'))
   assert.equal(debug.env.TEYRA_JCO, resolve('entry.mjs'))
   assert.equal(debug.clang, resolve('my wasi', 'bin', process.platform === 'win32' ? 'clang.exe' : 'clang'))
+})
+
+test('backend tests include checked arithmetic, web checks its own declarations without native tools', t => {
+  const modules = join(scratch(t), 'node_modules')
+  const bin = join(modules, '.bin', 'jco')
+  const js = join(modules, '@bytecodealliance', 'jco', 'dist', 'jco.js')
+  const tsc = join(modules, 'typescript', 'lib', 'tsc.js')
+  mkdirSync(join(modules, 'typescript', 'lib'), { recursive: true })
+  writeFileSync(tsc, '')
+  for (const TEYRA_JCO of [bin, js]) {
+    const config = environment({ TEYRA_JCO }, false)
+    const web = suites('web', config)
+    assert.equal(web.child.TEYRA_TSC, tsc)
+    assert.deepEqual(web.files.map(file => basename(file)), ['wasm-web.test.mjs'])
+    assert.equal(environment({ TEYRA_JCO, TEYRA_TSC: 'ours.mjs' }, false).env.TEYRA_TSC, resolve('ours.mjs'))
+  }
+  for (const group of ['direct', 'llvm']) {
+    const { files } = suites(group, environment({}, false))
+    assert.ok(files.some(file => basename(file) === 'wasm-arithmetic.test.mjs'))
+  }
 })
 
 test('local installation refuses existing destinations and incomplete pairs', t => {

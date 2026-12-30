@@ -92,7 +92,8 @@ example runs on macOS and Linux.
 | Group | What runs | Additional tools |
 | --- | --- | --- |
 | `direct` | Scalar control flow, checked arithmetic and multi-memory without LLVM | Node with multi-memory and Teyra |
-| `llvm` | Scalar execution and multi-memory through LLVM | Clang with a wasm32 target and linker |
+| `llvm` | Checked 64-bit arithmetic at `--wasm-opt 0`, `1`, `2`, `3`, `s`, `z`, scalar execution and multi-memory | Clang with a wasm32 target and linker |
+| `web` | Browser ESM bindings in Node and TypeScript declarations | wasm-tools, jco and tsc |
 | `component` | WIT checks, WAC, guest libraries, WASI profiles and browser ESM in Node | WASI SDK, wasm-tools, wasmtime, wac and jco. A configured provider also exercises embedded linking. |
 | `link` | PIC import checks, guest aliases, stack limits and `dlopen` | WASI SDK, wasm-tools and wasmtime. Set a provider for the in-process path. |
 | `runtime` | Native host, linked instances and async calls | Native compiler, provider and wasm-tools |
@@ -103,6 +104,7 @@ example runs on macOS and Linux.
 ```sh
 node tools/wasm-toolkit.mjs doctor component guest
 node tools/wasm-toolkit.mjs test direct llvm
+node tools/wasm-toolkit.mjs test web
 node tools/wasm-toolkit.mjs test component link guest
 node tools/wasm-toolkit.mjs test all
 ```
@@ -121,7 +123,8 @@ the Rust manifest and the actual integration tests determine compatibility.
 | `TEYRA_WASMTIME` | `wasmtime` | 52.0.1 |
 | `TEYRA_WAC` | `wac` | 0.12.1 |
 | `TEYRA_JCO` | `jco` or its JS entry point | 1.44.0 |
-| `TEYRA_NODE` | Node for the JS entry point | 26.13.1 |
+| `TEYRA_TSC` | TypeScript compiler or its JS entry point for `web` | 7.0.2 |
+| `TEYRA_NODE` | Node for the jco JS entry point | 26.13.1 |
 | `WASI_SDK_PATH` | WASI SDK root with `bin` and `share/wasi-sysroot` | 35 |
 | `TEYRA_CLANG` | Explicit Wasm Clang, preferred over the SDK path | 23.1.6 |
 | `RUSTC`, `CARGO` | Native Rust tools | 1.100.1 |
@@ -130,6 +133,11 @@ For a local jco package on Windows, point `TEYRA_JCO` to the JavaScript file
 listed in the package's `bin.jco` entry, such as
 `node_modules/@bytecodealliance/jco/dist/jco.js`. Teyra runs `.js`, `.mjs` and
 `.cjs` entries with Node directly. Shell launchers such as `jco.cmd` are unnecessary.
+
+The `web` tests run offline in Node. They do not launch a browser. Set `TEYRA_TSC`
+to your TypeScript executable or `node_modules/typescript/lib/tsc.js`. If omitted,
+the helper looks beside a local `TEYRA_JCO` installation in `node_modules` before
+trying `tsc` on the search path.
 
 Use `CARGO_HOME` for an existing dependency cache, `CARGO_TARGET_DIR` for build
 products and `CARGO_BUILD_JOBS` for build parallelism. Keep `TEYRA_CLANG` scoped

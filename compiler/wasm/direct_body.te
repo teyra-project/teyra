@@ -1,0 +1,380 @@
+// Lower only expressions for which the semantic checker recorded a scalar
+// type and a resolved binding or dispatch. No source-level name lookup.
+import { Map } from "std/maps";
+import { fromUtf8, substring, toString } from "std/text";
+import { Source, Span } from "../source";
+import { LoadedModule } from "../modules";
+import { ExprKind, StmtKind, ModuleItemKind, FunctionDeclaration, MatchArmBody, PatternKind } from "../ast";
+import { ConstValue } from "../const_eval";
+import { TypeStore, CallableType } from "../semantic/types";
+import { CheckedFunctionBody } from "../semantic/function_body";
+import {
+    CheckedBodyFacts, CheckedCall, CallDispatch, CheckedPlace, CheckedBuiltin, BuiltinKind, CheckedScalarConstant
+} from "../semantic/expression_facts";
+import { unsignedLeb } from "./binary";
+import { Instructions, Scalar, scalarType } from "./direct_numbers";
+
+struct Frame {
+    out: Instructions;
+    locals: Map<int, int> = Map<int, int>.make();
+    result: int;
+    line: int = 0;
+    steps: int = 0;
+}
+
+fn Frame.enter(self: &mut Self, depth: int, line: int): Result<null, string> {
+    self.line = line;
+    if depth > 192 || self.steps >= 262144 || self.out.code.length > 8388608 {
+        return Err("direct WebAssembly function exceeds the nesting or code budget");
+    }
+    self.steps += 1;
+    return Ok(null);
+}
+
+fn spelling(source: &Source, span: &Span): Result<string, string> {
+    if span.start < 0 || span.end < span.start || span.end > source.length() || span.end - span.start > 16 {
+        return Err("invalid checked scalar operator");
+    }
+    let bytes: u8[] = [];
+    for (let i = span.start; i < span.end; i += 1) { bytes.push(u8(source.byteAt(i))); }
+    return fromUtf8(bytes);
+}
+
+fn Frame.lookup(self: &Self, facts: &CheckedBodyFacts, id: u64): Result<int, string> {
+    match facts.place(id) {
+        value: CheckedPlace => {
+            if value.steps.length == 0 {
+                match self.locals.get(value.binding) {
+                    index: int => { return Ok(index); },
+                    null => {}
+                }
+            }
+        },
+        null => {}
+    }
+    return Err("expected a checked scalar local in the direct backend");
+}
+
+fn indexOfFunction(ids: &Map<string, int>, call: &CheckedCall): Result<int, string> {
+    if call.dispatch != CallDispatch.Foreign && call.dispatch != CallDispatch.Direct ||
+        call.receiver != null || call.optionalReceiver {
+        return Err("the direct backend requires a resolved free function with explicit arguments");
+    }
+    for (let i = 0; i < call.defaults.length; i += 1) {
+        if call.defaults[i] != null { return Err("the direct backend requires explicit arguments"); }
+    }
+    return match ids.get(call.function) {
+        id: int => Ok(id),
+        null => Err("unresolved direct WebAssembly call " + call.function)
+    };
+}
+
+fn Frame.expression(self: &mut Self, store: &TypeStore, module: &LoadedModule, facts: &CheckedBodyFacts,
+    ids: &Map<string, int>, index: int, depth: int): Result<Scalar, string> {
+    if index < 0 || index >= module.syntax.expressions.length { return Err("missing direct expression"); }
+    const node = &module.syntax.expressions[index];
+    self.enter(depth, node.span.line)?;
+    const info = facts.expressionType(node.id)?;
+    const t = scalarType(store, info.original)?;
+    match &node.kind {
+        ExprKind.Integer(value) => { self.out.literal(t, value, false)?; },
+        ExprKind.Float(value) => { self.out.real(t, value)?; },
+        ExprKind.Boolean(value) => { self.out.integer(false, value ? i64(1) : i64(0)); },
+        ExprKind.Name(_) => {
+            match facts.findScalarConstant(node.id) {
+                constant: CheckedScalarConstant => {
+                    match &constant.value {
+                        ConstValue.Integer(number) => { self.out.literal(t, number.magnitude, number.negative)?; },
+                        ConstValue.Boolean(value) => { self.out.integer(false, value ? i64(1) : i64(0)); },
+                        _ => { return Err("expected an integer or boolean constant"); }
+                    }
+                },
+                null => {
+                    const local = self.lookup(facts, node.id)?;
+                    self.out.indexed(32, local);
+                }
+            }
+        },
+        ExprKind.Unary(unary) => {
+            const op = spelling(module.source, unary.operator)?;
+            let folded = false;
+            if op == "-" && t.code >= 126 {
+                match &module.syntax.expressions[unary.operand].kind {
+                    ExprKind.Integer(number) => {
+                        self.out.literal(t, number, true)?;
+                        folded = true;
+                    },
+                    _ => {}
+                }
+            }
+            if !folded {
+                const input = self.expression(store, module, facts, ids, unary.operand, depth + 1)?;
+                self.out.unary(input, op)?;
+            }
+        },
+        ExprKind.Binary(binary) => {
+            const op = spelling(module.source, binary.operator)?;
+            const left = self.expression(store, module, facts, ids, binary.left, depth + 1)?;
+            if op == "&&" || op == "||" {
+                self.out.op(4);
+                self.out.op(127);
+                if op == "||" { self.out.integer(false, i64(1)); self.out.op(5); }
+                self.expression(store, module, facts, ids, binary.right, depth + 1)?;
+                if op == "&&" { self.out.op(5); self.out.integer(false, i64(0)); }
+                self.out.op(11);
+            } else {
+                const right = self.expression(store, module, facts, ids, binary.right, depth + 1)?;
+                self.out.binary(left, right, op)?;
+            }
+        },
+        ExprKind.Match(choice) => {
+            if choice.arms.length != 2 || choice.borrow != 0 {
+                return Err("direct WebAssembly supports conditional expressions over bool");
+            }
+            const condition = self.expression(store, module, facts, ids, choice.value, depth + 1)?;
+            if condition.bits != 1 { return Err("direct conditional requires a boolean"); }
+            if !choice.booleanCondition {
+                match &choice.arms[0].pattern.kind {
+                    PatternKind.Value(v) => {
+                        match &module.syntax.expressions[v].kind {
+                            ExprKind.Boolean(flag) => { if !flag { self.out.op(69); } },
+                            _ => { return Err("expected a boolean match arm"); }
+                        }
+                    },
+                    _ => { return Err("expected a boolean match arm"); }
+                }
+            }
+            self.out.op(4);
+            self.out.op(t.code);
+            for (let i = 0; i < 2; i += 1) {
+                if i == 1 { self.out.op(5); }
+                match &choice.arms[i].body {
+                    MatchArmBody.Expression(value) => {
+                        self.expression(store, module, facts, ids, value, depth + 1)?;
+                    },
+                    _ => { return Err("direct conditional arms must be expressions"); }
+                }
+            }
+            self.out.op(11);
+        },
+        ExprKind.Call(syntax) => {
+            match facts.findBuiltin(node.id) {
+                builtin: CheckedBuiltin => {
+                    if builtin.kind != BuiltinKind.Numeric || syntax.arguments.length != 1 {
+                        return Err("unsupported direct WebAssembly builtin " + builtin.name);
+                    }
+                    const input = self.expression(store, module, facts, ids, syntax.arguments[0], depth + 1)?;
+                    self.out.cast(input, t)?;
+                },
+                null => {
+                    const call = match facts.findCall(node.id) {
+                        value: CheckedCall => value,
+                        null => { return Err("missing checked WebAssembly dispatch"); }
+                    };
+                    const function = indexOfFunction(ids, call)?;
+                    const count = syntax.arguments.length;
+                    if call.arguments.length != count || call.parameterOrder.length != 0 && call.parameterOrder.length != count {
+                        return Err("direct call arguments differ from the checked call");
+                    }
+                    // Named arguments are evaluated in source order and only
+                    // then moved onto the stack in parameter order.
+                    let slots: int[] = [];
+                    if call.parameterOrder.length > 0 {
+                        for (let i = 0; i < count; i += 1) { slots.push(-1); }
+                    }
+                    for (let i = 0; i < count; i += 1) {
+                        const arg = self.expression(store, module, facts, ids, syntax.arguments[i], depth + 1)?;
+                        if slots.length != 0 {
+                            const pos = call.parameterOrder[i];
+                            if pos < 0 || pos >= count || slots[pos] >= 0 { return Err("invalid argument order"); }
+                            const local = self.out.local(arg.code);
+                            slots[pos] = local;
+                            self.out.indexed(33, local);
+                        }
+                    }
+                    for (let i = 0; i < slots.length; i += 1) { self.out.indexed(32, slots[i]); }
+                    self.out.indexed(16, function);
+                    if t.bits > 0 && t.bits < 32 { self.out.normalize(t); }
+                }
+            }
+        },
+        _ => { return Err("unsupported expression in a direct scalar WebAssembly function"); }
+    }
+    if info.original == info.result { return Ok(t); }
+    const result = scalarType(store, info.result)?;
+    self.out.cast(t, result)?;
+    return Ok(result);
+}
+
+// Branch depth relative to the current statement. Each loop gets a block
+// around its body so continue reaches the step of a for-loop.
+struct Branches {
+    exit: int = -1;
+    next: int = -1;
+}
+
+fn Branches.nested(self: &Self): Self =>
+    new Branches { exit: self.exit < 0 ? -1 : self.exit + 1, next: self.next < 0 ? -1 : self.next + 1 };
+
+fn Frame.loopBody(self: &mut Self, store: &TypeStore, module: &LoadedModule, facts: &CheckedBodyFacts,
+    ids: &Map<string, int>, condition: int | null, step: int | null, body: &int[], depth: int): Result<null, string> {
+    self.out.op(2);
+    self.out.op(64);
+    self.out.op(3);
+    self.out.op(64);
+    match condition {
+        expression: int => {
+            self.expression(store, module, facts, ids, expression, depth + 1)?;
+            self.out.op(69);
+            self.out.indexed(13, 1);
+        },
+        null => {}
+    }
+    self.out.op(2);
+    self.out.op(64);
+    self.statements(store, module, facts, ids, body, new Branches { exit: 2, next: 0 }, depth + 1)?;
+    self.out.op(11);
+    match step {
+        statement: int => { self.statements(store, module, facts, ids, [statement], new Branches {}, depth + 1)?; },
+        null => {}
+    }
+    self.out.indexed(12, 0);
+    self.out.op(11);
+    self.out.op(11);
+    return Ok(null);
+}
+
+fn Frame.statements(self: &mut Self, store: &TypeStore, module: &LoadedModule, facts: &CheckedBodyFacts,
+    ids: &Map<string, int>, statements: &int[], branches: &Branches, depth: int): Result<null, string> {
+    for (let i = 0; i < statements.length; i += 1) {
+        const index = statements[i];
+        const node = &module.syntax.statements[index];
+        self.enter(depth, node.span.line)?;
+        match &node.kind {
+            StmtKind.Declare(decl) => {
+                if decl.pattern != null { return Err("direct WebAssembly requires a simple scalar binding"); }
+                const binding = facts.binding("local", index, 0)?;
+                const value = self.expression(store, module, facts, ids, decl.value, depth + 1)?;
+                const local = self.out.local(value.code);
+                self.locals.set(binding.binding, local);
+                self.out.indexed(33, local);
+            },
+            StmtKind.Assign(assign) => {
+                const fact = facts.assignment(index)?;
+                if fact.operatorCall != null || fact.globalSetter != null || fact.globalWriteback != null {
+                    return Err("direct WebAssembly assignment requires a scalar local");
+                }
+                const local = self.lookup(facts, fact.target)?;
+                if fact.operation != "=" { self.out.indexed(32, local); }
+                const rhs = self.expression(store, module, facts, ids, assign.value, depth + 1)?;
+                if fact.operation != "=" {
+                    const operator = substring(fact.operation, 0, fact.operation.length - 1);
+                    self.out.binary(scalarType(store, fact.typeId)?, rhs, operator)?;
+                }
+                self.out.indexed(33, local);
+            },
+            StmtKind.Return(expression) => {
+                match expression {
+                    value: int => { self.expression(store, module, facts, ids, value, depth + 1)?; },
+                    null => {}
+                }
+                self.out.op(15);
+            },
+            StmtKind.Expression(expression) => {
+                const t = self.expression(store, module, facts, ids, expression, depth + 1)?;
+                if t.code != 64 { self.out.op(26); }
+            },
+            StmtKind.Block(block) => { self.statements(store, module, facts, ids, block, branches, depth + 1)?; },
+            StmtKind.If(branch) => {
+                self.expression(store, module, facts, ids, branch.condition, depth + 1)?;
+                self.out.op(4);
+                self.out.op(64);
+                self.statements(store, module, facts, ids, branch.thenBody, branches.nested(), depth + 1)?;
+                if branch.elseBody.length > 0 {
+                    self.out.op(5);
+                    self.statements(store, module, facts, ids, branch.elseBody, branches.nested(), depth + 1)?;
+                }
+                self.out.op(11);
+            },
+            StmtKind.While(loop) => {
+                self.loopBody(store, module, facts, ids, loop.condition, null, loop.body, depth + 1)?;
+            },
+            StmtKind.For(loop) => {
+                match loop.initializer {
+                    init: int => { self.statements(store, module, facts, ids, [init], branches, depth + 1)?; },
+                    null => {}
+                }
+                self.loopBody(store, module, facts, ids, loop.condition, loop.step, loop.body, depth + 1)?;
+            },
+            StmtKind.Break => {
+                if branches.exit < 0 { return Err("break outside a direct loop"); }
+                self.out.indexed(12, branches.exit);
+            },
+            StmtKind.Continue => {
+                if branches.next < 0 { return Err("continue outside a direct loop"); }
+                self.out.indexed(12, branches.next);
+            },
+            _ => { return Err("unsupported statement in a direct scalar WebAssembly function"); }
+        }
+    }
+    return Ok(null);
+}
+
+fn Frame.functionBody(self: &mut Self, store: &TypeStore, module: &LoadedModule, body: &CheckedFunctionBody,
+    ids: &Map<string, int>, signature: &CallableType, syntax: &FunctionDeclaration): Result<null, string> {
+    if syntax.asynchronous || body.foreign { return Err("expected a synchronous checked function"); }
+    const facts = &body.state.checked;
+    for (let i = 0; i < signature.parameters.length; i += 1) {
+        const binding = facts.binding("parameter", body.item, i)?;
+        self.locals.set(binding.binding, i);
+        const t = scalarType(store, binding.typeId)?;
+        if t.bits < 32 {
+            self.out.indexed(32, i);
+            self.out.normalize(t);
+            self.out.indexed(33, i);
+        }
+    }
+    match syntax.expressionBody {
+        index: int => { self.expression(store, module, facts, ids, index, 0)?; },
+        null => {
+            self.statements(store, module, facts, ids, syntax.body, new Branches {}, 0)?;
+            // A typed block where both arms returned has no fallthrough,
+            // but the core validator does not infer that from a void if.
+            if self.result != 64 { self.out.op(0); }
+        }
+    }
+    self.out.op(11);
+    return Ok(null);
+}
+
+export fn directBody(store: &TypeStore, module: &LoadedModule, body: &CheckedFunctionBody,
+    ids: &Map<string, int>, signature: &CallableType): Result<u8[], string> {
+    const t = scalarType(store, signature.result)?;
+    let frame = new Frame { out: new Instructions { parameters: signature.parameters.length }, result: t.code };
+    match &module.syntax.items[body.item].kind {
+        ModuleItemKind.Function(syntax) => {
+            match frame.functionBody(store, module, body, ids, signature, syntax) {
+                Ok(_) => {},
+                Err(error) => { return Err(module.path + ":" + toString(frame.line) + ": " + error); }
+            }
+        },
+        _ => { return Err("the direct backend requires checked function declarations"); }
+    }
+    const locals = &frame.out.locals;
+    if locals.length + signature.parameters.length > 50000 { return Err("too many direct WebAssembly locals"); }
+    let groups: u8[] = [];
+    let count = 0;
+    let at = 0;
+    while at < locals.length {
+        const first = at;
+        while at < locals.length && locals[at] == locals[first] { at += 1; }
+        unsignedLeb(groups, at - first);
+        groups.push(locals[first]);
+        count += 1;
+    }
+    let result: u8[] = [];
+    unsignedLeb(result, count);
+    for (let i = 0; i < groups.length; i += 1) { result.push(groups[i]); }
+    for (let i = 0; i < frame.out.code.length; i += 1) { result.push(frame.out.code[i]); }
+    return Ok(result);
+}

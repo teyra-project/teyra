@@ -10,7 +10,7 @@ const compiler = process.env.TEYRA || 'teyra'
 const fixture = fileURLToPath(new URL('../../compiler/tests/fixtures/wasm/multi_memory.te', import.meta.url))
 const args = ['main.te', '--lib', '--target', 'wasm32-unknown-unknown']
 const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
-const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm']
+const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
 
 function project(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra-memory-'))

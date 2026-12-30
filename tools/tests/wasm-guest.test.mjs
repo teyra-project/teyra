@@ -10,6 +10,13 @@ const cli = process.env.TEYRA || 'teyra'
 const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
 const guest = { skip: !env.TEYRA_WIT_BINDGEN && 'build the optional WIT tool and set TEYRA_WIT_BINDGEN' }
 
+function compileFixture(cwd, input, output) {
+  const source = fileURLToPath(new URL('../../runtime/wasm-host/tests/' + input, import.meta.url))
+  const result = spawnSync(env.WASM_TOOLS || 'wasm-tools', ['parse', source, '-o', output],
+                           { cwd, env, encoding: 'utf8', timeout: 30000 })
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+}
+
 function project(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra guest '))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
@@ -517,10 +524,7 @@ export fn verify(): u32 {
 
 test('a Teyra guest reads transferred records from a stream and a future and acknowledges both', guest, t => {
   const { cwd, write, generate, invoke, component } = project(t)
-  const source = fileURLToPath(new URL('../../runtime/wasm-host/tests/packets.wat', import.meta.url))
-  const result = spawnSync(env.WASM_TOOLS || 'wasm-tools', ['parse', source, '-o', 'sender.wasm'],
-                           { cwd, env, encoding: 'utf8', timeout: 30000 })
-  assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+  compileFixture(cwd, 'packets.wat', 'sender.wasm')
   write('world.wit', `package bench:channels;
 world reader {
     import events: interface {
@@ -565,4 +569,39 @@ export fn verify(): string {
   generate()
   component('plug', 'api.wasm', '--plug', 'sender.wasm', '-o', 'composed.wasm')
   assert.equal(invoke('composed', 'verify()'), '"hello 🪐hello 🪐"')
+})
+
+test('a Teyra producer hands both readers to another component and completes the waiting copies', guest, t => {
+  const { cwd, write, generate, invoke, component } = project(t)
+  compileFixture(cwd, 'channel-reader.wat', 'reader.wasm')
+  write('world.wit', `package bench:channels;
+world sender {
+    import listen: func(events: stream<u32>, answer: future<u32>);
+    import finish: func() -> u32;
+    export verify: func() -> u32;
+}`)
+  write('main.te', `import { WitStream, WitStreamWrite, WitFuture, WitFutureWrite, listen, finish } from "./api";
+
+export fn verify(): u32 {
+    let events = WitStream.pipe();
+    let answer = WitFuture.pipe();
+    const stream = events.takeWriter();
+    const future = answer.takeWriter();
+    listen(events.takeReader(), answer.takeReader());
+    match stream.tryWrite(17) {
+        WitStreamWrite.Sent => {},
+        _ => { return u32(1); }
+    }
+    match future.tryWrite(25) {
+        WitFutureWrite.Sent => {},
+        _ => { return u32(2); }
+    }
+    const result = finish();
+    stream.close();
+    future.close();
+    return result;
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'reader.wasm', '-o', 'composed.wasm')
+  assert.equal(invoke('composed', 'verify()'), '42')
 })

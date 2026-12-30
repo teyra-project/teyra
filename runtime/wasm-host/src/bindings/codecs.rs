@@ -156,6 +156,9 @@ export fn {name}.release(self: &Self, host: &WasmHost): Result<null, string> =>
     done: bool;
 }}
 
+export fn {name}.poll(self: &Self, host: &WasmHost): Result<{batch}, string> =>
+    self.poll(host, 256);
+
 export fn {name}.poll(self: &Self, host: &WasmHost, limit: int): Result<{batch}, string> {{
     const raw = host.poll(self.token, limit)?;
     let values: {text}[] = [];
@@ -262,11 +265,7 @@ export fn {name}.poll(self: &Self, host: &WasmHost, limit: int): Result<{batch},
                     "stream"
                 };
                 let t = payload.map(|t| self.ty(r, t, next)).transpose()?;
-                // Wasmtime's direct reader requires a statically known element type.
-                let readable = t
-                    .as_ref()
-                    .is_none_or(|t| !t.composite || matches!(t.text.as_str(), "string" | "u8[]"));
-                self.handle(name, kind, readable.then_some(t))
+                self.handle(name, kind, Some(t))
             }
             Kind::Resource => self.handle(name, "resource", None),
             _ => unreachable!(),

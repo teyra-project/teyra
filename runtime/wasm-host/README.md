@@ -2,7 +2,8 @@
 
 Applications choose this optional native provider when they need persistent Wasm instances, host functions,
 WIT validation or a Component Model runtime. The compiler and ordinary SDK programs have no Rust build step.
-The provider uses the Wasmtime 52 component API, wit-parser, wit-component and wasm-compose.
+The provider uses the Wasmtime 52 component API, wit-parser, wit-component, wasm-compose, wat,
+wasmparser and wasm-encoder.
 
 ## Build and verify
 
@@ -162,12 +163,24 @@ with `TEYRA_WASM_PROVIDER` and `WASI_SDK_PATH` to exercise guest dynamic lookup 
 An owned handle moves at the call boundary. A borrow can be reused. Call `host.release(handle)` for unused
 handles. A handle cannot be borrowed and consumed in the same call. Do not pass handles through the JSON
 callback boundary or persist them. Before the first read you can forward a future or stream to another
-component in the same store. For unit, scalar, string and byte-list payloads, call
+component in the same store. To subscribe from the application, call
 `host.poll(handle)` or `host.poll(handle, limit)` to receive a `WasmRead`. An empty `values` array with
 `done == false` means pending. Process the final batch even when `done` is true. Completion retires
 the handle, and `host.release(handle)` cancels an unfinished reader. The first poll takes the
 handle for reading. Each poll returns at most 256 items by default (range 1..65,536).
-All readers share a 4 MiB buffer budget. Other payloads can be forwarded to a typed guest consumer.
+Unit, scalar, string and byte-list queues share a 4 MiB budget. Structured readers transfer one item
+per poll, including records, variants, lists and owned resources. Each uses a bounded canonical ABI
+buffer charged to the store's linear-memory quota. Up to 16 adapters per store are reused by payload
+type and channel kind. A resource in a channel must have its owning type exported at the root or by
+an exported interface. These checks happen before the first read moves the handle.
+The host privately adds typed transfer functions to such components in memory to preserve the
+owner's destructor. It never rewrites the input file or passes a native pointer to the guest.
+Release an owned item exactly once. Cancelling a pending read also releases items that arrived
+before the cancellation was processed.
+
+Generated bindings provide `reader.poll(host)` and `reader.poll(host, limit)` with typed
+`values` and `done` fields. A unit item is represented by `true` in the typed array.
+See the [stream and future example](../../compiler/tests/fixtures/wasm/typed_components.te).
 The host callback interface is synchronous.
 `call` drives the call to completion on the calling thread. Keep long-running work off a UI executor.
 

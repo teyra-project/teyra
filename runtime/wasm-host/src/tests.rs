@@ -473,3 +473,174 @@ fn bindings_bound_expansion_before_printing_types() {
     let id = r.select_world(&[package], None).unwrap();
     assert!(crate::bindings::generate(&r, id).is_err());
 }
+
+#[test]
+fn dynamic_packet_reader_canonical_abi() {
+    for is_stream in [true, false] {
+        let mut h = Host::new(&json!({})).unwrap();
+        load(&mut h, "packets", include_str!("../tests/packets.wat"));
+        let (kind, method, write, finish) = if is_stream {
+            ("stream", "packets", "send", "end")
+        } else {
+            ("future", "next", "resolve", "finish")
+        };
+        let tokens = get(
+            &mut h,
+            json!({"op":"call","name":"packets","interface":"events","export":method,"arguments":[]}),
+        );
+        let source = include_str!("read-channel.wat.in")
+            .replace("@KIND@",kind)
+            .replace("@DEFS@",r#"(type $r (record (field "id" u32) (field "name" string))) (export $t "shape" (type $r))"#)
+            .replace("@ITEM@","$t")
+            .replace("@COUNT-TYPE@",if is_stream {"i32"}else{""})
+            .replace("@COUNT@",if is_stream {"i32.const 1"}else{""});
+        load(&mut h, "reader", &source);
+        call(&mut h, "reader", "start", tokens);
+        assert_eq!(
+            call(&mut h, "reader", "advance", json!([])),
+            json!([u32::MAX])
+        );
+        let reply = call(
+            &mut h,
+            "packets",
+            write,
+            if is_stream { json!([16]) } else { json!([]) },
+        );
+        let status = call(&mut h, "reader", "advance", json!([]));
+        let complete = if is_stream { json!([16]) } else { json!([0]) };
+        assert_eq!(reply, complete);
+        assert_eq!(status, complete);
+        assert_eq!(
+            call(&mut h, "reader", "item", json!([])),
+            json!([[0,0,{"id":42,"name":"hello 🪐"}]])
+        );
+        call(&mut h, "packets", finish, json!([]));
+        if is_stream {
+            assert_eq!(call(&mut h, "reader", "advance", json!([])), json!([1]));
+        }
+        call(&mut h, "reader", "stop", json!([]));
+    }
+}
+
+#[test]
+fn structured_readers_poll_without_waiting_and_reuse_adapters() {
+    let mut h = Host::new(&json!({"memoryBytes":5*65536})).unwrap();
+    load(&mut h, "packets", include_str!("../tests/packets.wat"));
+    let expected = json!({"id":42,"name":"hello 🪐"});
+    let empty = json!({"values":[],"done":false});
+    for i in 0..36 {
+        let stream = i % 2 == 0;
+        let name = if stream { "packets" } else { "next" };
+        let token = get(
+            &mut h,
+            json!({"op":"call","name":"packets","interface":"events","export":name,"arguments":[]}),
+        )[0]
+        .clone();
+        let poll = json!({"op":"poll","handle":token,"limit":2});
+        let drop = json!({"op":"drop","handle":token});
+        let send = json!({"op":"call","name":"packets","export":if stream{"send"}else{"resolve"},"arguments":if stream {json!([16])}else{json!([])}});
+        // Writes can be initiated before the host subscribes.
+        if i % 6 < 2 {
+            get(&mut h, send.clone());
+        } else {
+            assert_eq!(get(&mut h, poll.clone()), empty);
+            assert_eq!(get(&mut h, poll.clone()), empty);
+            if i % 6 < 4 {
+                get(&mut h, send);
+            }
+        }
+        let finish = if stream { "end" } else { "finish" };
+        if i % 6 >= 4 {
+            get(&mut h, drop.clone());
+            if !stream {
+                call(&mut h, "packets", "resolve", json!([]));
+            }
+            call(&mut h, "packets", finish, json!([]));
+        } else {
+            assert_eq!(
+                get(&mut h, poll.clone()),
+                json!({"values":[expected],"done":!stream})
+            );
+            if i % 6 < 2 {
+                let ack = if stream { "ack-stream" } else { "ack-future" };
+                assert_eq!(
+                    call(&mut h, "packets", ack, json!([])),
+                    if stream { json!([16]) } else { json!([0]) }
+                );
+            }
+            if stream {
+                assert_eq!(get(&mut h, poll.clone()), empty);
+                call(&mut h, "packets", "send", json!([28]));
+                assert_eq!(
+                    get(&mut h, poll.clone()),
+                    json!({"values":[{"id":17,"name":"hello"}],"done":false})
+                );
+            }
+            call(&mut h, "packets", finish, json!([]));
+            if stream {
+                assert_eq!(get(&mut h, poll.clone()), json!({"values":[],"done":true}));
+            }
+        }
+        assert!(h.run(&poll, &[]).is_err());
+        assert!(h.run(&drop, &[]).is_err());
+        assert_eq!(h.handles.count(), 0);
+    }
+}
+
+#[test]
+fn structured_reader_preserves_the_resource_destructor() {
+    let mut h = Host::new(&json!({})).unwrap();
+    load(&mut h, "sender", include_str!("../tests/resource-pipe.wat"));
+    for i in 1..=3 {
+        let chan = call(&mut h, "sender", "tickets", json!([]))[0].clone();
+        let poll = json!({"op":"poll","handle":chan});
+        assert_eq!(get(&mut h, poll.clone()), json!({"values":[],"done":false}));
+        assert_eq!(call(&mut h, "sender", "send", json!([])), json!([16]));
+        if i != 2 {
+            let value = get(&mut h, poll)["values"][0].clone();
+            assert_eq!(value["kind"], "resource");
+            assert_eq!(call(&mut h, "sender", "read", json!([value])), json!([42]));
+            get(&mut h, json!({"op":"drop","handle":value}));
+        }
+        get(&mut h, json!({"op":"drop","handle":chan}));
+        call(&mut h, "sender", "end", json!([]));
+        assert_eq!(call(&mut h, "sender", "count", json!([])), json!([i]));
+    }
+}
+
+#[test]
+fn nested_future_releases_owned_payload_after_completion_or_cancel() {
+    let mut h = Host::new(&json!({})).unwrap();
+    let source = include_str!("../tests/resource-pipe.wat")
+        .replace("(stream (own $ticket))", "(future (tuple (own $ticket)))")
+        .replace("canon stream.", "canon future.")
+        .replace("(param i32 i32 i32)", "(param i32 i32)")
+        .replace("i32.const 1 call $write", "call $write")
+        .replacen("(component", "(component $user", 1);
+    let nested = format!(
+        "(component {source} (instance $i (instantiate $user)) (export \"app\" (instance $i)))"
+    );
+    load(&mut h, "future", &nested);
+    let operation = |name: &str| json!({"op":"call","name":"future","interface":"app","export":name,"arguments":[]});
+    for i in 1..=4 {
+        let token = get(&mut h, operation("tickets"))[0].clone();
+        let poll = json!({"op":"poll","handle":token});
+        let cancel = json!({"op":"drop","handle":token});
+        assert_eq!(get(&mut h, poll.clone()), json!({"done":false,"values":[]}));
+        assert_eq!(get(&mut h, operation("send")), json!([0]));
+        if i % 2 == 0 {
+            get(&mut h, cancel.clone());
+        } else {
+            let result = get(&mut h, poll.clone());
+            assert_eq!(result["done"], true);
+            let ticket = &result["values"][0][0];
+            assert_eq!(ticket["kind"], "resource");
+            get(&mut h, json!({"op":"drop","handle":ticket}));
+        }
+        get(&mut h, operation("end"));
+        assert!(h.run(&poll, &[]).is_err());
+        assert!(h.run(&cancel, &[]).is_err());
+        assert_eq!(get(&mut h, operation("count")), json!([i]));
+        assert_eq!(h.handles.count(), 0);
+    }
+}

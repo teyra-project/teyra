@@ -65,6 +65,7 @@ pub(super) fn handle_id(v: &Json) -> Result<u64> {
 pub struct Handles {
     pub(super) live: HashMap<u64, (Val, Type)>,
     pub(super) readers: HashMap<u64, crate::channel::Reader>,
+    pub(super) structured: crate::structured::Pool,
     pub(super) queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -78,6 +79,10 @@ pub struct Transfers {
 }
 
 impl Handles {
+    pub fn count(&self) -> usize {
+        self.live.len() + self.readers.len() + self.structured.len()
+    }
+
     pub fn drop_value(&mut self, store: &mut Store<Budget>, handle: &Json) -> Result<()> {
         let id = handle_id(handle)?;
         let (v, _) = self

@@ -269,8 +269,8 @@ fn attach<T: Item>(store: &mut Store<Budget>, value: &Val, reader: Reader) -> Re
 }
 
 // The public dynamic Wasmtime API pipes readers through statically typed
-// consumers. Unsupported shapes remain movable into another component.
-fn subscribe(store: &mut Store<Budget>, value: &Val, ty: &Type, reader: Reader) -> Result<()> {
+// consumers. For other shapes the store can lazily instantiate a typed adapter.
+fn subscribe(store: &mut Store<Budget>, value: &Val, ty: &Type, reader: Reader) -> Result<bool> {
     let payload = match ty {
         Type::Future(t) => t.ty(),
         Type::Stream(t) => t.ty(),
@@ -292,8 +292,9 @@ fn subscribe(store: &mut Store<Budget>, value: &Val, ty: &Type, reader: Reader) 
         Some(Type::Float64) => attach::<f64>(store, value, reader),
         Some(Type::String) => attach::<String>(store, value, reader),
         Some(Type::List(t)) if t.ty() == Type::U8 => attach::<Vec<u8>>(store, value, reader),
-        _ => bail!("structured stream payload requires a typed guest reader"),
-    }
+        _ => return Ok(false),
+    }?;
+    Ok(true)
 }
 
 impl Host {
@@ -312,6 +313,10 @@ impl Host {
 
     pub(super) fn cancel(&mut self, handle: &Json) -> Result<()> {
         let id = handle_id(handle)?;
+        if self.handles.structured.active(id) {
+            self.read_structured(id, true)?;
+            return Ok(());
+        }
         if let Some(reader) = self.handles.readers.remove(&id) {
             reader.cancel();
             return self.drive();
@@ -323,6 +328,9 @@ impl Host {
         let id = handle_id(&query["handle"])?;
         let limit = number(query, "limit", 256, MAX_VALUES as u64)? as usize;
         ensure!(limit > 0, "poll limit must be positive");
+        if self.handles.structured.active(id) {
+            return self.read_structured(id, false);
+        }
         let reader = if let Some(reader) = self.handles.readers.get(&id) {
             reader.clone()
         } else {
@@ -339,7 +347,10 @@ impl Host {
                 waiting: None,
                 bytes: 0,
             })));
-            subscribe(&mut self.store, value, ty, reader.clone())?;
+            if !subscribe(&mut self.store, value, ty, reader.clone())? {
+                self.open_structured(id)?;
+                return self.read_structured(id, false);
+            }
             self.handles.live.remove(&id);
             self.handles.readers.insert(id, reader.clone());
             reader

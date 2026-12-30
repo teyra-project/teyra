@@ -17,7 +17,11 @@ impl Host {
         bytes: &[u8],
         bindings: &Imports,
     ) -> Result<()> {
-        let component = Component::from_binary(&self.engine, bytes)?;
+        let extension = crate::relays::extend(bytes)?;
+        let component = Component::from_binary(
+            &self.engine,
+            extension.as_ref().map_or(bytes, |ext| &ext.bytes),
+        )?;
         let mut linker = Linker::new(&self.engine);
         // Group functions in the same instance. Register no ambient WASI
         // context, filesystem, inherited environment or network access.
@@ -51,6 +55,11 @@ impl Host {
             }
         }
         let instance = block_on(linker.instantiate_async(&mut self.store, &component))?;
+        if let Some(ext) = extension {
+            self.relays
+                .register(&mut self.store, instance, &ext.private)?;
+            self.private.insert(name.into(), ext.private);
+        }
         self.components.insert(name.into(), instance);
         Ok(())
     }
@@ -122,8 +131,7 @@ impl Host {
                 });
             }
             ensure!(
-                self.handles.live.len() + self.handles.readers.len() + staged.live.len()
-                    <= crate::limits::MAX_HANDLES,
+                self.handles.count() + staged.live.len() <= crate::limits::MAX_HANDLES,
                 "too many live component handles"
             );
             let reply = Json::Array(json);

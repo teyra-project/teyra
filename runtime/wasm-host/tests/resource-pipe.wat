@@ -1,0 +1,41 @@
+(component
+  (core module $counter
+    (global $drops (mut i32) i32.const 0)
+    (func (export "drop") (param i32)
+      global.get $drops i32.const 1 i32.add global.set $drops)
+    (func (export "count") (result i32) global.get $drops))
+  (core instance $tracker (instantiate $counter))
+  (type $resource (resource (rep i32) (dtor (core func $tracker "drop"))))
+  (export $ticket "ticket" (type $resource))
+  (core func $new (canon resource.new $ticket))
+  (type $stream (stream (own $ticket)))
+  (core module $heap (memory (export "m") 1))
+  (core instance $h (instantiate $heap))
+  (alias core export $h "m" (core memory $m))
+  (core func $create (canon stream.new $stream))
+  (core func $write (canon stream.write $stream (memory $m) async))
+  (core func $end (canon stream.drop-writable $stream))
+  (core module $api
+    (import "e" "m" (memory 1))
+    (import "e" "new" (func $new (param i32) (result i32)))
+    (import "e" "create" (func $create (result i64)))
+    (import "e" "write" (func $write (param i32 i32 i32) (result i32)))
+    (import "e" "end" (func $end (param i32)))
+    (global $writer (mut i32) i32.const 0)
+    (func (export "tickets") (result i32) (local $pair i64)
+      call $create local.tee $pair i64.const 32 i64.shr_u i32.wrap_i64 global.set $writer
+      local.get $pair i32.wrap_i64)
+    (func (export "send") (result i32)
+      i32.const 0 i32.const 42 call $new i32.store
+      global.get $writer i32.const 0 i32.const 1 call $write)
+    (func (export "read") (param i32) (result i32) local.get 0)
+    (func (export "end") global.get $writer call $end))
+  (core instance $i (instantiate $api
+    (with "e" (instance
+      (export "m" (memory $m)) (export "new" (func $new))
+      (export "create" (func $create)) (export "write" (func $write)) (export "end" (func $end))))))
+  (func (export "tickets") (result $stream) (canon lift (core func $i "tickets")))
+  (func (export "send") (result u32) (canon lift (core func $i "send")))
+  (func (export "read") (param "v" (borrow $ticket)) (result u32) (canon lift (core func $i "read")))
+  (func (export "count") (result u32) (canon lift (core func $tracker "count")))
+  (func (export "end") (canon lift (core func $i "end"))))

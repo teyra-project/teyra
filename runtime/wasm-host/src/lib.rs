@@ -8,6 +8,8 @@ mod component;
 mod compose;
 mod core;
 mod limits;
+mod relays;
+mod structured;
 mod values;
 mod wit;
 
@@ -35,6 +37,8 @@ struct Host {
     engine: Engine,
     core: HashMap<String, wasmtime::Instance>,
     components: HashMap<String, wasmtime::component::Instance>,
+    relays: relays::Relays,
+    private: HashMap<String, Vec<String>>,
     handles: values::Handles,
     fuel: u64,
     code_left: usize,
@@ -150,6 +154,8 @@ impl Host {
             fuel,
             core: HashMap::new(),
             components: HashMap::new(),
+            relays: relays::Relays::default(),
+            private: HashMap::new(),
             handles: values::Handles::default(),
             code_left: 64 << 20,
         })
@@ -246,6 +252,14 @@ impl Host {
             .get(name)
             .copied()
             .ok_or_else(|| format_err!("unknown module {name}"))?;
+        ensure!(
+            !interface.is_empty()
+                || !self
+                    .private
+                    .get(name)
+                    .is_some_and(|names| names.iter().any(|s| s == export)),
+            "missing component export {export}"
+        );
         self.call_component(instance, interface, export, args, op == "wave")
     }
 }

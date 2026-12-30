@@ -104,6 +104,83 @@ def check_release_cache(compiler, root):
     assert status != 0 and b"error:" in error, error
 
 
+def check_debug_cache(compiler, root):
+    """An exact debug hit must skip codegen and still validate all inputs."""
+    root.mkdir()
+    source = root / "main.te"
+    dependency = root / "message.te"
+    source.write_text('import { message } from "./message";\nimport { print } from "std/io";\n'
+                      'fn main(): int { print(message()); return 0; }\n', encoding="utf-8")
+    dependency.write_text('export fn message(): string => "first";\n', encoding="utf-8")
+    env = {**os.environ, "TEYRA_BUILD_WORKER": "0", "NO_COLOR": "1"}
+
+    def execute(*args, ok=True):
+        process = subprocess.run([str(compiler), *args], cwd=root, env=env, capture_output=True, timeout=120)
+        assert (process.returncode == 0) == ok, process.stderr
+        return process
+
+    execute("build", "main.te")
+    receipt, = (root / ".teyra/build").glob("dev-*.receipt")
+    original = receipt.read_bytes()
+    before = receipt.stat().st_mtime_ns
+    warm = execute("run", "main.te")
+    assert warm.stdout.strip() == b"first" and b"cached " in warm.stderr, warm.stderr
+    assert receipt.stat().st_mtime_ns == before
+    # The in-memory build cache must not hide a damaged receipt or executable.
+    receipt.write_bytes(original[:65])
+    execute("build", "main.te")
+    assert len(receipt.read_bytes()) > 65
+    program = root / "dist/main"
+    program.write_bytes(b"damaged")
+    assert execute("run", "main.te").stdout.strip() == b"first"
+    if sys.platform == "darwin":
+        symbols = root / "dist/main.dSYM/Contents/Info.plist"
+        metadata = symbols.read_bytes()
+        symbols.write_bytes(metadata + b"changed")
+        execute("build", "main.te")
+        assert symbols.read_bytes() == metadata
+
+    dependency.write_text('export fn message(): string => "second";\n', encoding="utf-8")
+    assert execute("run", "main.te").stdout.strip() == b"second"
+    assert b"cached " not in execute("build", "main.te", "--memory-check").stderr
+    dependency.write_text('export fn message(): string => 0;\n', encoding="utf-8")
+    assert b"error:" in execute("run", "main.te", ok=False).stderr
+
+
+def check_sdk_overlap(compiler, root):
+    """A physical SDK input can also be a relative import in a compiler build."""
+    import json
+    import shutil
+    root.mkdir()
+    std = Path(__file__).resolve().parents[2] / "std"
+    local = root / "std"
+    shutil.copytree(std, local, ignore=shutil.ignore_patterns(".teyra*", "dist"))
+    source = root / "main.te"
+    source.write_text('import { compareVersions } from "std/system/sdk/api_version";\n'
+                      'import { compareVersions as direct } from "./std/system/sdk/api_version";\n'
+                      'fn main(): int { const a = compareVersions("1", "2"); '
+                      'const b = direct("1", "2"); return 0; }\n', encoding="utf-8")
+    env = {**os.environ, "TEYRA_BUILD_WORKER": "0", "TEYRA_STD_SOURCE_DIR": str(local),
+           "TEYRA_BUILD_PROGRESS": "plain", "NO_COLOR": "1"}
+    env.pop("TEYRA_STD_BUNDLE", None)
+    env.pop("TEYRA_STD_MANIFEST", None)
+    def execute():
+        p = subprocess.run([str(compiler), "build", "main.te"], cwd=root, env=env, capture_output=True, timeout=120)
+        assert p.returncode == 0, p.stderr
+        return p.stderr
+
+    execute()
+    receipts = list((root / ".teyra/build").glob("dev-*.receipt"))
+    assert len(receipts) == 1, "the overlapping SDK input prevented caching"
+    report = json.loads(receipts[0].read_text().split("\n", 5)[5])
+    module = local / "system/sdk/api_version.te"
+    found = [r for r in report["inputs"] if r["path"] == str(module.resolve())]
+    assert len(found) == 1 and found[0]["standard_bundle"], found
+    assert b"ready from cache" in execute()
+    module.write_text(module.read_text() + "\n// new version\n", encoding="utf-8")
+    assert b"check types" in execute()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -116,6 +193,8 @@ def main():
         check(args.compiler.resolve(), root)
         if sys.platform in ("darwin", "linux"):
             check_release_cache(args.compiler.resolve(), root / "release")
+            check_debug_cache(args.compiler.resolve(), root / "debug")
+            check_sdk_overlap(args.compiler.resolve(), root / "sdk")
     print("build progress gate passed")
 
 

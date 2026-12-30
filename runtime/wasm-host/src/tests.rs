@@ -644,3 +644,99 @@ fn nested_future_releases_owned_payload_after_completion_or_cancel() {
         assert_eq!(h.handles.count(), 0);
     }
 }
+
+#[test]
+fn tasks_wait_for_a_later_call_without_blocking_the_application() {
+    let mut h = Host::new(&json!({})).unwrap();
+    load(&mut h, "sender", include_str!("../tests/async.wat"));
+    load(
+        &mut h,
+        "consumer",
+        include_str!("../tests/wait-for-number.wat"),
+    );
+    for i in 0..48 {
+        let input = call(&mut h, "sender", "number", json!([]))[0].clone();
+        let start = json!({"op":"start","name":"consumer","export":"double","arguments":[input]});
+        let ticket = get(&mut h, start.clone())[0].clone();
+        assert!(h.run(&start, &[]).is_err());
+        let poll = json!({"op":"poll","handle":ticket});
+        let drop = json!({"op":"drop","handle":ticket});
+        assert_eq!(get(&mut h, poll.clone()), json!({"values":[],"done":false}));
+        assert!(h.run(&drop, &[]).is_err());
+        assert_eq!(get(&mut h, poll.clone()), json!({"values":[],"done":false}));
+        call(&mut h, "sender", "resolve", json!([i]));
+        if i % 2 == 0 {
+            get(&mut h, drop.clone());
+        } else {
+            assert_eq!(
+                get(&mut h, poll.clone()),
+                json!({"values":[2*i],"done":true})
+            );
+        }
+        call(&mut h, "sender", "finish", json!([]));
+        assert!(h.run(&poll, &[]).is_err());
+        assert!(h.run(&drop, &[]).is_err());
+        assert_eq!(h.handles.count(), 0);
+    }
+}
+
+#[test]
+fn tasks_pin_borrowed_handles_and_bound_the_number_of_jobs() {
+    let mut h = Host::new(&json!({})).unwrap();
+    load(&mut h, "server", include_str!("../tests/tickets.wat"));
+    let api = |op: &str, name: &str, value: &Json| json!({"name":"server","op":op,"interface":"api","export":name,"arguments":[value]});
+    let ticket = get(&mut h, api("call", "issue", &json!(42)))[0].clone();
+    let borrowed = api("start", "read", &ticket);
+    let take = api("call", "take", &ticket);
+    let release = json!({"op":"drop","handle":ticket});
+    let tasks: Vec<_> = (0..32)
+        .map(|_| get(&mut h, borrowed.clone())[0].clone())
+        .collect();
+    assert!(h.run(&borrowed, &[]).is_err());
+    assert!(h.run(&api("start", "take", &ticket), &[]).is_err());
+    for (n, t) in tasks.into_iter().enumerate() {
+        assert!(h.run(&take, &[]).is_err());
+        assert!(h.run(&release, &[]).is_err());
+        let poll = json!({"op":"poll","handle":t});
+        let mut result = get(&mut h, poll.clone());
+        for _ in 0..32 {
+            if result["done"] == true {
+                break;
+            }
+            assert_eq!(result, json!({"done":false,"values":[]}));
+            assert!(h.run(&release, &[]).is_err());
+            result = get(&mut h, poll.clone());
+        }
+        assert_eq!(result, json!({"done":true,"values":[42]}), "job {n}");
+    }
+    assert_eq!(get(&mut h, take), json!([]));
+    assert!(h.run(&release, &[]).is_err());
+    assert_eq!(h.handles.count(), 0);
+}
+
+#[test]
+fn a_blocked_sync_call_cannot_park_the_caller_or_resume_later() {
+    let mut h = Host::new(&json!({})).unwrap();
+    for name in ["a", "b"] {
+        load(&mut h, name, include_str!("../tests/async.wat"));
+    }
+    for name in ["x", "y"] {
+        load(&mut h, name, include_str!("../tests/wait-for-number.wat"));
+    }
+    let a = call(&mut h, "a", "number", json!([]));
+    let b = call(&mut h, "b", "number", json!([]));
+    let ticket = get(
+        &mut h,
+        json!({"op":"start","name":"x","export":"double","arguments":a}),
+    )[0]
+    .clone();
+    let request = json!({"op":"poll","handle":ticket});
+    assert_eq!(get(&mut h, request.clone())["done"], false);
+    let stuck = json!({"op":"call","name":"y","export":"double","arguments":b});
+    let failure = h
+        .run(&stuck, &[])
+        .err()
+        .expect("blocked calls must not report success");
+    assert!(failure.to_string().contains("startCall"), "{failure:#}");
+    assert!(h.run(&request, &[]).is_err());
+}

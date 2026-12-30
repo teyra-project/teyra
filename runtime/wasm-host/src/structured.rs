@@ -1,12 +1,12 @@
 //! Bridge arbitrary component payloads to the dynamic Val API. Static readers
 //! remain the fast path. A small, store-local component owns the read end,
 //! keeping the canonical ABI and asynchronous copies inside Wasmtime.
+use crate::tasks::sync;
 use crate::{
     Host, Reply,
     limits::{Budget, MAX_DEPTH, MAX_HANDLES, MAX_REQUEST},
     values::{Handles, dispose},
 };
-use futures::executor::block_on;
 use serde_json::json;
 use wasmtime::{
     Engine, Result, Store, bail,
@@ -214,7 +214,9 @@ struct Adapter {
 }
 
 fn run(store: &mut Store<Budget>, f: Func, args: &[Val], results: &mut [Val]) -> Result<()> {
-    block_on(f.call_async(store, args, results))
+    sync(store, async |store| {
+        f.call_async(store, args, results).await
+    })
 }
 
 impl Adapter {
@@ -239,7 +241,9 @@ impl Adapter {
                 bail!("unexpected adapter resource drop")
             })?;
         }
-        let instance = block_on(linker.instantiate_async(&mut *store, &component))?;
+        let instance = sync(store, async |store| {
+            linker.instantiate_async(store, &component).await
+        })?;
         let mut get = |name: &str| {
             instance
                 .get_func(&mut *store, name)

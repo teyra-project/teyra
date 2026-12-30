@@ -2,7 +2,7 @@
 //! back in the component that defined its destructor. A canonical round trip
 //! through that instance does this without observing its raw representation.
 use crate::limits::Budget;
-use futures::executor::block_on;
+use crate::tasks::sync;
 use wasm_encoder::{
     Alias, CanonicalFunctionSection, ComponentAliasSection, ComponentExportKind as Kind,
     ComponentExportSection, ComponentSection, ComponentTypeSection, ComponentValType, ExportKind,
@@ -180,7 +180,9 @@ impl Relays {
                 ensure!(r.owned(), "borrowed async payload");
                 let f = self.get(&r.ty())?;
                 let mut output = [Val::Bool(false)];
-                block_on(f.call_async(store, &[Val::Resource(*r)], &mut output))?;
+                sync(store, async |store| {
+                    f.call_async(store, &[Val::Resource(*r)], &mut output).await
+                })?;
                 let [moved] = output;
                 *value = moved;
             }

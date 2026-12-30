@@ -5,7 +5,6 @@ use crate::{
     limits::{Budget, MAX_REQUEST, MAX_VALUES, number},
     values::{handle_id, real},
 };
-use futures::FutureExt;
 use serde_json::{Value as Json, json};
 use std::{
     collections::VecDeque,
@@ -298,14 +297,13 @@ fn subscribe(store: &mut Store<Budget>, value: &Val, ty: &Type, reader: Reader) 
 }
 
 impl Host {
-    // Poll once, including runnable guest callbacks. No blocking executor:
-    // scheduled writers are allowed to wait for a later host call.
-    fn drive(&mut self) -> Result<()> {
-        if let Some(result) = self
+    // Drain runnable callbacks with a bounded number of cooperative yields.
+    // A writer may wait for input supplied on a later host call.
+    pub(super) fn drive(&mut self) -> Result<()> {
+        let turn = self
             .store
-            .run_concurrent(async |_| std::future::pending::<()>().await)
-            .now_or_never()
-        {
+            .run_concurrent(async |_| std::future::pending::<()>().await);
+        if let Some(result) = crate::tasks::pump(turn, 256) {
             result?;
         }
         Ok(())
@@ -313,6 +311,10 @@ impl Host {
 
     pub(super) fn cancel(&mut self, handle: &Json) -> Result<()> {
         let id = handle_id(handle)?;
+        if self.handles.tasks.contains_key(&id) {
+            self.poll_task(id, true)?;
+            return Ok(());
+        }
         if self.handles.structured.active(id) {
             self.read_structured(id, true)?;
             return Ok(());
@@ -328,6 +330,9 @@ impl Host {
         let id = handle_id(&query["handle"])?;
         let limit = number(query, "limit", 256, MAX_VALUES as u64)? as usize;
         ensure!(limit > 0, "poll limit must be positive");
+        if self.handles.tasks.contains_key(&id) {
+            return self.poll_task(id, false);
+        }
         if self.handles.structured.active(id) {
             return self.read_structured(id, false);
         }

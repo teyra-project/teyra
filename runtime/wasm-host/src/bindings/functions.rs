@@ -8,6 +8,7 @@ impl Generator {
         interface: &str,
         args: &[(String, Ty)],
         ret: Option<&Ty>,
+        asynchronous: bool,
     ) -> Result<()> {
         self.uses.insert(("interop/wasm/runtime", "WasmModule"));
         let params = args
@@ -37,6 +38,48 @@ impl Generator {
         );
         self.reserve(body.len())?;
         self.exports.push_str(&body);
+        if asynchronous {
+            self.uses.insert(("interop/wasm/runtime", "WasmTask"));
+            let base = ident(method, true);
+            let begin = self.methods[1].take(format!("start{base}"));
+            let task = self.names.take(format!("{base}Task"));
+            let state = self.names.take(format!("{base}State"));
+            let case = ret.map_or("Ready".to_string(), |t| format!("Ready({})", t.text));
+            let value = ret.map_or(format!("{state}.Ready"), |t| {
+                format!("{state}.Ready({})", t.decode("batch.values[0]"))
+            });
+            self.add_type(&format!(
+                r#"export enum {state} {{
+    Pending,
+    {case}
+}}
+
+export struct {task} {{
+    task: WasmTask;
+}}
+
+export fn {task}.poll(self: &Self): Result<{state}, string> {{
+    const batch = self.task.poll()?;
+    if !batch.done {{ return Ok({state}.Pending); }}
+    if batch.values.length != {count} {{ return Err("unexpected result count for {name}"); }}
+    return Ok({value});
+}}
+
+export fn {task}.discard(self: &Self): Result<null, string> => self.task.discard();
+
+"#
+            ))?;
+            let body = format!(
+                r#"export fn Bindings.{begin}(self: &Self{params}): Result<{task}, string> {{
+    const _task = self.instance.startCall("{name}", [{items}], "{interface}")?;
+    return Ok(new {task} {{ task: _task }});
+}}
+
+"#
+            );
+            self.reserve(body.len())?;
+            self.exports.push_str(&body);
+        }
         Ok(())
     }
 

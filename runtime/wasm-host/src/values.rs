@@ -1,7 +1,7 @@
 //! Typed canonical values. JSON integers stay exact through 64 bits, including
 //! above 2^53. Cases and options are tagged to distinguish nested nulls.
 use crate::limits::{Budget, MAX_DEPTH, MAX_HANDLES, MAX_VALUES};
-use futures::executor::block_on;
+use crate::tasks::sync;
 use serde_json::{Value as Json, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -55,6 +55,12 @@ fn tag(v: &Json) -> Result<(&str, &Json)> {
     Ok((name, data))
 }
 
+pub(super) fn next_handle() -> Result<u64> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .map_err(|_| format_err!("component handles exhausted"))
+}
+
 pub(super) fn handle_id(v: &Json) -> Result<u64> {
     v["$handle"]
         .as_u64()
@@ -63,6 +69,7 @@ pub(super) fn handle_id(v: &Json) -> Result<u64> {
 
 #[derive(Default)]
 pub struct Handles {
+    pub(super) tasks: HashMap<u64, crate::tasks::Task>,
     pub(super) live: HashMap<u64, (Val, Type)>,
     pub(super) readers: HashMap<u64, crate::channel::Reader>,
     pub(super) structured: crate::structured::Pool,
@@ -80,17 +87,22 @@ pub struct Transfers {
 
 impl Handles {
     pub fn count(&self) -> usize {
-        self.live.len() + self.readers.len() + self.structured.len()
+        self.live.len() + self.readers.len() + self.structured.len() + self.tasks.len()
+    }
+
+    fn pinned(&self, id: u64) -> bool {
+        self.tasks.values().any(|t| t.borrowed.contains(&id))
     }
 
     pub fn drop_value(&mut self, store: &mut Store<Budget>, handle: &Json) -> Result<()> {
         let id = handle_id(handle)?;
+        ensure!(!self.pinned(id), "resource borrowed by a component task");
         let (v, _) = self
             .live
             .remove(&id)
             .ok_or_else(|| format_err!("invalid or expired handle"))?;
         match v {
-            Val::Resource(r) => block_on(r.resource_drop_async(store)),
+            Val::Resource(r) => sync(store, async |store| r.resource_drop_async(store).await),
             Val::Future(mut f) => f.close(store),
             Val::Stream(mut s) => s.close(store),
             Val::ErrorContext(_) => Ok(()),
@@ -98,10 +110,11 @@ impl Handles {
         }
     }
 
-    pub fn move_into_call(&mut self, transfers: Transfers) {
+    pub fn move_into_call(&mut self, transfers: Transfers) -> HashSet<u64> {
         for id in transfers.moved {
             self.live.remove(&id);
         }
+        transfers.borrowed
     }
 
     fn parameter(&self, t: &Type, v: &Json, transfers: &mut Transfers) -> Result<Val> {
@@ -127,7 +140,7 @@ impl Handles {
             transfers.borrowed.insert(id);
         } else {
             ensure!(
-                !transfers.borrowed.contains(&id),
+                !transfers.borrowed.contains(&id) && !self.pinned(id),
                 "cannot move a borrowed handle"
             );
             transfers.moved.insert(id);
@@ -440,10 +453,7 @@ impl Handles {
                     Val::ErrorContext(_) => "error-context",
                     _ => bail!("unknown component value"),
                 };
-                static NEXT: AtomicU64 = AtomicU64::new(1);
-                let id = NEXT
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-                    .map_err(|_| format_err!("component handles exhausted"))?;
+                let id = next_handle()?;
                 self.live.insert(id, (value.clone(), ty));
                 json!({"$handle": id, "kind": kind})
             }
@@ -477,7 +487,7 @@ pub fn needs_store(ty: &Type) -> bool {
 pub fn dispose(store: &mut Store<Budget>, value: Val) {
     match value {
         Val::Resource(r) => {
-            let _ = block_on(r.resource_drop_async(store));
+            let _ = sync(store, async |store| r.resource_drop_async(store).await);
         }
         Val::Future(mut f) => {
             let _ = f.close(store);

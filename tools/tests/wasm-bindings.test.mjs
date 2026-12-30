@@ -65,13 +65,13 @@ test('WIT package, package directory, binary WIT and component generate the same
 test('independent bindings exercise the canonical ABI, borrowed and owned resources, async callbacks and readers',
   { skip: requiresHost }, t => {
   const { path, run, bindings } = project(t)
-  for (const [source, module] of [['tickets', 'tickets'], ['shapes', 'shapes'], ['async', 'messages'], ['packets', 'packets']]) {
+  for (const [source, module] of [['tickets', 'tickets'], ['shapes', 'shapes'], ['async', 'messages'], ['packets', 'packets'], ['wait-for-number', 'consumer']]) {
     run(tools, 'parse', fixture(source + '.wat'), '-o', module + '.wasm')
     bindings(module + '.wasm', '-o', module + '.te')
   }
   copyFileSync(example('typed_components'), path('typed.te'))
   run(cli, 'run', 'typed.te', '--memory-check', '--',
-    realpathSync(env.TEYRA_WASM_PROVIDER), 'tickets.wasm', 'shapes.wasm', 'messages.wasm', 'packets.wasm')
+    realpathSync(env.TEYRA_WASM_PROVIDER), 'tickets.wasm', 'shapes.wasm', 'messages.wasm', 'packets.wasm', 'consumer.wasm')
 })
 
 test('generated codecs preserve nested cases, wide integers and non-finite floats',

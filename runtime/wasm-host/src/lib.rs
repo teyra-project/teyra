@@ -10,6 +10,7 @@ mod core;
 mod limits;
 mod relays;
 mod structured;
+mod tasks;
 mod values;
 mod wit;
 
@@ -162,6 +163,10 @@ impl Host {
     }
 
     fn run(&mut self, query: &Json, bytes: &[u8]) -> Result<Reply> {
+        ensure!(
+            !self.store.data().stalled,
+            "Wasm store was interrupted; close this host"
+        );
         self.store.set_fuel(self.fuel)?;
         self.store.data_mut().calls_left = 4096;
         let op = field(query, "op")?;
@@ -234,7 +239,10 @@ impl Host {
         if op == "read" || op == "write" || op == "pages" || op == "grow" {
             return self.memory(name, op, query, bytes);
         }
-        ensure!(op == "call" || op == "wave", "unknown Wasm request");
+        ensure!(
+            matches!(op, "call" | "wave" | "start"),
+            "unknown Wasm request"
+        );
         let export = field(query, "export")?;
         let interface = query["interface"].as_str().unwrap_or_default();
         let args = query["arguments"]
@@ -260,7 +268,7 @@ impl Host {
                     .is_some_and(|names| names.iter().any(|s| s == export)),
             "missing component export {export}"
         );
-        self.call_component(instance, interface, export, args, op == "wave")
+        self.call_component(instance, interface, export, args, op)
     }
 }
 

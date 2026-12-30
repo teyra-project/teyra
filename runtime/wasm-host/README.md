@@ -114,6 +114,48 @@ fn echo(provider: &string, file: &string): Result<Json[], string> {
 - A module retains its host. `close` invalidates all aliases. Release resources before closing.
   A trap can poison a component instance. Open a fresh store before retrying a trapped component.
 
+### Calling a component that waits for another event
+
+Use `startCall` on a component when the result depends on a later interaction with the same store.
+It returns a `WasmTask`. The no-argument and positional forms match `call`. For an interface use
+`module.startCall("double", args, "example:jobs/worker")`. An owned argument moves to the task.
+Borrowed resources cannot be released or consumed until you collect or discard the result.
+
+The following sequence uses [async.wat](tests/async.wat) and
+[wait-for-number.wat](tests/wait-for-number.wat) loaded into the same host.
+
+```te
+import { WasmModule } from "std/interop/wasm/runtime";
+import { integer } from "std/json";
+
+fn doubleLater(sender: &WasmModule, receiver: &WasmModule): Result<int, string> {
+    const input = sender.call("number")?;
+    const task = receiver.startCall("double", input)?;
+    const first = task.poll()?;
+    if first.done { return Err("expected a pending task"); }
+    sender.call("resolve", [integer(21)])?;
+    sender.call("finish")?;
+    const answer = task.poll()?;
+    if !answer.done || answer.values.length != 1 { return Err("missing result"); }
+    return match answer.values[0].asInt() {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error.message)
+    };
+}
+```
+
+Generated bindings for an async WIT export also include a typed entry point such as
+`api.startDouble(input)?` and a `poll()` method returning `DoubleState.Pending` or
+`DoubleState.Ready(value)`. A store can retain 32 tasks. Guest execution advances during calls into
+the store, including polls. Schedule another poll after an event or a cooperative yield.
+There is no background thread. Fuel limits each turn, including a poll.
+
+A result can be collected once. Use `task.discard()` to release a completed result, including
+nested owned values. It returns an error for a pending task and preserves its handle. Wasmtime 52
+only supports hard cancellation of a running component call by closing its entire store.
+Use a separate store per independently cancellable job. A stalled synchronous request quarantines
+the store so that later calls cannot resume abandoned work. Close that host before retrying.
+
 ### Wiring components in an application
 
 A component may depend on other components, including ones generated in other languages. To satisfy

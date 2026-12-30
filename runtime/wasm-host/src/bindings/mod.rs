@@ -284,7 +284,14 @@ impl Generator {
         }
         let ret = f.result.map(|t| self.ty(r, t, 0)).transpose()?;
         if export {
-            self.export(&method, name, interface, &args, ret.as_ref())
+            self.export(
+                &method,
+                name,
+                interface,
+                &args,
+                ret.as_ref(),
+                f.kind.is_async(),
+            )
         } else {
             self.import(&method, name, interface, &args, ret.as_ref())
         }
@@ -305,6 +312,7 @@ pub fn generate(r: &Resolve, id: WorldId) -> Result<String> {
         "WasmImport",
         "WasmImportCall",
         "WasmModule",
+        "WasmTask",
         "WasmImports",
         "WitErrorContext",
         "String",

@@ -1,12 +1,12 @@
+use crate::tasks::sync;
 use crate::{
     Host, Imports, Reply, callback,
     values::{Handles, Transfers},
 };
-use futures::executor::block_on;
 use serde_json::Value as Json;
 use wasmtime::{
     Result,
-    component::{Component, Instance, Linker, Val},
+    component::{Component, Instance, Linker, Type, Val},
     ensure, format_err,
 };
 
@@ -54,7 +54,9 @@ impl Host {
                 })?;
             }
         }
-        let instance = block_on(linker.instantiate_async(&mut self.store, &component))?;
+        let instance = sync(&mut self.store, async |store| {
+            linker.instantiate_async(store, &component).await
+        })?;
         if let Some(ext) = extension {
             self.relays
                 .register(&mut self.store, instance, &ext.private)?;
@@ -70,8 +72,9 @@ impl Host {
         interface: &str,
         name: &str,
         args: &[Json],
-        wave: bool,
+        op: &str,
     ) -> Result<Reply> {
+        let wave = op == "wave";
         let parent = if interface.is_empty() {
             None
         } else {
@@ -114,16 +117,34 @@ impl Host {
             };
             params.push(value.map_err(|e| format_err!("{name}({arg}): {e:#}"))?);
         }
+        if op == "start" {
+            return self.start_task(func, params, transfers, ty.results().collect());
+        }
         self.handles.move_into_call(transfers);
         let mut results = vec![Val::Bool(false); ty.results().len()];
         // Wasmtime 52 runs canonical post-return as part of a successful
         // call. It also drives async exports until completion or idle.
-        block_on(func.call_async(&mut self.store, &params, &mut results))?;
+        sync(&mut self.store, async |store| {
+            func.call_async(store, &params, &mut results).await
+        })?;
+        Ok(Reply::Json(self.lift_results(
+            results,
+            ty.results(),
+            wave,
+        )?))
+    }
+
+    pub(super) fn lift_results(
+        &mut self,
+        results: Vec<Val>,
+        types: impl Iterator<Item = Type>,
+        wave: bool,
+    ) -> Result<Json> {
         let mut staged = Handles::default();
         let lifted = (|| -> Result<_> {
             let mut count = 0;
             let mut json = Vec::new();
-            for (value, result_ty) in results.iter().zip(ty.results()) {
+            for (value, result_ty) in results.iter().zip(types) {
                 json.push(if wave {
                     Json::String(value.to_wave()?)
                 } else {
@@ -140,7 +161,7 @@ impl Host {
                     || serde_json::to_vec(&reply)
                         .map_err(|e| format_err!("{e}"))?
                         .len()
-                        <= crate::limits::MAX_REQUEST,
+                        <= crate::limits::MAX_REQUEST - 64,
                 "Wasm result exceeds the transfer limit"
             );
             Ok(reply)
@@ -148,7 +169,7 @@ impl Host {
         match lifted {
             Ok(reply) => {
                 self.handles.live.extend(staged.live);
-                Ok(Reply::Json(reply))
+                Ok(reply)
             }
             Err(e) => {
                 for value in results {

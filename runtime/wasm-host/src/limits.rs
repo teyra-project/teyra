@@ -17,6 +17,7 @@ pub struct Budget {
     table_requested: usize,
     pub callback: Option<Callback>,
     pub calls_left: usize,
+    pub stalled: bool,
 }
 
 pub fn number(query: &Value, key: &str, default: u64, max: u64) -> Result<u64> {
@@ -39,6 +40,7 @@ impl Budget {
             table_requested: 0,
             callback: None,
             calls_left: 0,
+            stalled: false,
         })
     }
 }

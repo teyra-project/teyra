@@ -23,13 +23,12 @@ function project(t) {
     else flags.push('--wasm-backend', backend)
     return spawnSync(compiler, flags, { env, cwd, encoding: 'utf8', timeout: 90000 })
   }
-  function build(backend) {
+  function build(backend, order = []) {
     const result = command(backend, ['build', ...args, '--prod', '-o', 'out.wasm'])
     assert.equal(result.status, 0, result.error?.message ?? result.stderr)
     if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', path])
     const module = new WebAssembly.Module(readFileSync(path))
     assert.deepEqual(WebAssembly.Module.imports(module), [{ module: 'test', name: 'mark', kind: 'function' }])
-    const order = []
     const { exports } = new WebAssembly.Instance(module, { test: { mark: n => (order.push(n), n) } })
     assert.equal(exports.order(), 5)
     assert.deepEqual(order, [2, 7])
@@ -37,6 +36,7 @@ function project(t) {
     assert.deepEqual([0, 7, 22, -3].map(exports.selectKey), [1, 2, 3, 4])
     assert.deepEqual(order, [0, 7, 5, 10, 22, 5, 10, 22, -3, 5, 10, 22])
     assert.ok(!('memory' in exports))
+    order.length = 0
     return exports
   }
   return { source, path, build, command }
@@ -67,6 +67,7 @@ for (const backend of backends) {
     assert.equal(e.factorial(5), 120)
     assert.deepEqual([-2, -1, 0, 2, 3, 4].map(e.selectValue), [-8, 0, 11, 21, 100, 0])
     assert.deepEqual([0, 4].map(e.selectBool), [-1, 5])
+    assert.deepEqual([0, 1, -4].map(e.selectBorrowed), [1, 3, -2])
     assert.deepEqual([0n, 3n, 4n, -1n].map(e.selectLane), [-1, 1, 0, 2])
     assert.deepEqual([0, 4, 6, 8].map(e.selectLoop), [0, 9, 42, 9])
     assert.equal(e.gcd(270, 192), 6)
@@ -91,6 +92,10 @@ for (const backend of backends) {
       () => e.narrow(2147483648n), () => e.narrow(-2147483649n), () => e.toUnsigned(-1),
       () => e.shortDiv(-32768, -1), () => e.byteAdd(255, 1)
     ]) assert.throws(fail, WebAssembly.RuntimeError, fail.toString())
+    verifyIntegers(e, 8, false, 'byte')
+    verifyIntegers(e, 8, true, 'tiny')
+    verifyIntegers(e, 16, false, 'ushort')
+    verifyIntegers(e, 16, true, 'short')
     verifyIntegers(e, 32, true, '')
     verifyIntegers(e, 64, true, 'long')
     verifyIntegers(e, 32, false, 'word')
@@ -98,12 +103,38 @@ for (const backend of backends) {
   })
 }
 
+test('direct evaluates defaults after supplied arguments and preserves scalar borrows', t => {
+  const { source, build } = project(t)
+  writeFileSync(source, readFileSync(source, 'utf8') + `
+fn amount(a: i32, b: i32 = unsafe mark(10), c: i32 = unsafe mark(3)): i32 => a + b * c;
+fn value(n: &i32): i32 => n * 2;
+fn transfer(n: &move i32): i32 => n + 1;
+
+export native fn defaulted(a: i32): i32 => amount(a);
+export native fn listed(): i32 => amount(c: unsafe mark(4), a: unsafe mark(7));
+export native fn borrowed(n: i32): i32 => value(n) + value(&n);
+export native fn moved(n: i32): i32 => transfer(n);
+
+fn preset(n: i32 = value(5)): i32 => n;
+export native fn readPreset(): i32 => preset();
+`)
+  const order = []
+  const e = build('direct', order)
+  assert.equal(e.defaulted(8), 38)
+  assert.equal(e.listed(), 47)
+  assert.deepEqual(order, [10, 3, 4, 7, 10])
+  assert.equal(e.readPreset(), 10)
+  assert.equal(e.borrowed(5), 20)
+  assert.equal(e.moved(5), 6)
+})
+
 test('direct rejects unsupported code at check and build and preserves the previous artifact', t => {
   const { source, path, build, command } = project(t)
   build('direct')
   const good = readFileSync(path)
   for (const [input, diagnostic] of [
     ['export native fn demo(n: i32): i32 { const items = [n]; return items[0]; }', /direct/],
+    ['fn bump(n: &mut i32) { n += 1; } export native fn demo(n: i32): i32 { let x = n; bump(x); return x; }', /mutable/],
     ['export native fn demo(n: i32): i32 => n + true;', /type|operator|numeric|integer/],
     ['export native fn demo(n: i32): i32 => n;', /LLVM backend/]
   ]) {

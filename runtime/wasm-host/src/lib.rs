@@ -3,6 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod component;
+mod compose;
 mod core;
 mod limits;
 mod values;
@@ -161,6 +162,9 @@ impl Host {
         }
         if matches!(op, "resolve" | "targets" | "wrap") {
             return wit::process(op, query, bytes);
+        }
+        if matches!(op, "compose" | "link") {
+            return compose::process(op, query, bytes);
         }
         if op == "wit" {
             let package = wit_component::decode(bytes).map_err(|e| format_err!("WIT: {e:#}"))?;

@@ -301,3 +301,37 @@ fn wrap_validate_resolve_and_reject_incompatible_world() {
     assert_eq!(graph["package"], "sample:app");
     assert_eq!(graph["graph"]["packages"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn compose_in_memory_and_reject_ambiguous_or_disconnected_graphs() {
+    let mut h = host();
+    let socket = wat::parse_str(include_str!("../tests/consumer.wat")).unwrap();
+    let plug = wat::parse_str(include_str!("../tests/provider.wat")).unwrap();
+    let bytes = [&socket[..], &plug].concat();
+    let mut req = json!({"op":"compose", "parts":[{"name":"","size":socket.len()}, {"name":"plug","size":plug.len()}], "connections":[]});
+    let Reply::Bytes(result) = h.run(&req, &bytes).unwrap() else {
+        panic!()
+    };
+    h.run(&json!({"op":"load", "name":"joined"}), &result)
+        .unwrap();
+    assert_eq!(call(&mut h, "joined", "answer", json!([20])), json!([42]));
+    assert!(h.run(&req, &bytes[..bytes.len() - 1]).is_err());
+    let edge = json!({"from":"plug","export":"twice","to":"","import":"twice"});
+    req["connections"] = json!([edge]);
+    assert!(h.run(&req, &bytes).is_ok());
+    req["connections"] = json!([edge, edge]);
+    assert!(h.run(&req, &bytes).is_err());
+    req["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"more","size":plug.len()}));
+    let bytes = [bytes, plug].concat();
+    req["connections"] = json!([edge]);
+    assert!(h.run(&req, &bytes).is_err());
+    req["connections"] = json!([]);
+    assert!(h.run(&req, &bytes).is_err());
+    req["parts"][2]["name"] = json!("plug");
+    assert!(h.run(&req, &bytes).is_err());
+    req["op"] = json!("link");
+    assert!(h.run(&req, &bytes).is_err());
+}

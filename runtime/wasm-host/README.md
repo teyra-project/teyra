@@ -2,7 +2,7 @@
 
 Applications choose this optional native provider when they need persistent Wasm instances, host functions,
 WIT validation or a Component Model runtime. The compiler and ordinary SDK programs have no Rust build step.
-The provider uses the Wasmtime 52 component API, wit-parser and wit-component.
+The provider uses the Wasmtime 52 component API, wit-parser, wit-component and wasm-compose.
 
 ## Build and verify
 
@@ -62,6 +62,37 @@ fn echo(provider: &string, file: &string): Result<Json[], string> {
   and 64 KiB pages. Private memories count towards the same quota.
 - A module retains its host. `close` invalidates all aliases. Release resources before closing.
   A trap can poison a component instance. Open a fresh store before retrying a trapped component.
+
+### Wiring components in an application
+
+A component may depend on other components, including ones generated in other languages. To satisfy
+same-name imports from in-memory binaries, pass the entry and named dependencies to `compose`.
+No library name is resolved on the host filesystem. Automatic matching requires one unambiguous
+provider per matched name. Unmatched imports stay visible to the caller.
+
+```te
+import { WasmHost, WasmBinary } from "std/interop/wasm/runtime";
+
+fn answer(host: &WasmHost, entry: &u8[], math: u8[]): Result<i64, string> {
+    const dependencies = [new WasmBinary { name: "math", bytes: math }];
+    const combined = host.compose(entry, dependencies)?;
+    const app = host.load("combined", combined)?;
+    return app.callInteger("answer", i64(20));
+}
+```
+
+For explicit wiring use `host.compose(entry, dependencies, connections)`. Each `WasmConnection` selects
+a dependency by `source`, the provided `exportName`, the destination dependency by `into`, and the
+required `importName`. An empty `into` targets the entry. An empty `exportName` passes the complete
+source instance. Every supplied dependency must contribute to the entry through an acyclic graph.
+Wiring checks the component types. The entry and up to 31 dependencies share one transfer limit.
+
+For position-independent core libraries use `host.link(libraries)`. Supply `WasmBinary` values including
+the client and its providers, all with `dylink.0` metadata. Embed the WIT world in the client first.
+Use `WasmLinkOptions { libdl: true }` and set `dlOpenable: true` only on libraries the guest can look up
+by name. The guest uses its own Wasm address space. An example of both paths is in
+[embedded_link.te](../../compiler/tests/fixtures/wasm/embedded_link.te). Run the component CLI test
+with `TEYRA_WASM_PROVIDER` and `WASI_SDK_PATH` to exercise guest dynamic lookup in the built-in host.
 
 ### Values
 

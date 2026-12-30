@@ -28,6 +28,11 @@ test('Teyra embeds core and component instances and shares only explicitly grant
   execFileSync(wasmTools, ['parse', wat('echo'), '-o', 'echo.wasm'], { cwd })
   copyFileSync(source('embedded_host'), join(cwd, 'app.te'))
   run(cli, ['run', 'app.te', '--memory-check', '--', provider, 'core.wasm', 'echo.wasm'], cwd)
+  for (const part of ['provider', 'consumer']) {
+    execFileSync(wasmTools, ['parse', wat(part), '-o', part + '.wasm'], { cwd })
+  }
+  copyFileSync(source('embedded_link'), join(cwd, 'link.te'))
+  run(cli, ['run', 'link.te', '--memory-check', '--', provider, 'consumer.wasm', 'provider.wasm'], cwd)
   if (process.platform === 'win32') return // std/interop/mods additionally requires POSIX source/process adapters.
   execFileSync(wasmTools, ['parse', wat('counter'), '-o', 'counter.wasm'], { cwd })
   copyFileSync(source('embedded_mods'), join(cwd, 'mods.te'))

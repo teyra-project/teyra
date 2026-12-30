@@ -181,4 +181,9 @@ test('PIC libraries expose only public FFI and support both linking and guest dl
   tools('component', 'embed', 'app.wit', 'lookup.so', '-o', 'lookup-linked.so')
   ok('link', 'lookup-linked.so', '--dl-openable', 'provider.so=provider.so', '--libdl', '-o', 'dynamic.wasm')
   assert.equal(answer('dynamic.wasm', 'answer(19)'), '38')
+  if (env.TEYRA_WASM_PROVIDER) {
+    copyFileSync(new URL('../../compiler/tests/fixtures/wasm/embedded_link.te', import.meta.url), join(cwd, 'host.te'))
+    checked(invoke(compiler, ['run', 'host.te', '--memory-check', '--', env.TEYRA_WASM_PROVIDER,
+      'client.so', 'provider.so', 'lookup-linked.so'], cwd, { TEYRA_CLANG: undefined }))
+  }
 })

@@ -111,12 +111,20 @@ with `TEYRA_WASM_PROVIDER` and `WASI_SDK_PATH` to exercise guest dynamic lookup 
 
 An owned handle moves at the call boundary. A borrow can be reused. Call `host.release(handle)` for unused
 handles. A handle cannot be borrowed and consumed in the same call. Do not pass handles through the JSON
-callback boundary or persist them. Opaque async values can be forwarded and closed.
+callback boundary or persist them. Before the first read you can forward a future or stream to another
+component in the same store. For unit, scalar, string and byte-list payloads, call
+`host.poll(handle)` or `host.poll(handle, limit)` to receive a `WasmRead`. An empty `values` array with
+`done == false` means pending. Process the final batch even when `done` is true. Completion retires
+the handle, and `host.release(handle)` cancels an unfinished reader. The first poll takes the
+handle for reading. Each poll returns at most 256 items by default (range 1..65,536).
+All readers share a 4 MiB buffer budget. Other payloads can be forwarded to a typed guest consumer.
+The host callback interface is synchronous.
 `call` drives the call to completion on the calling thread. Keep long-running work off a UI executor.
 
 ## Execution limits
 
-The store grants no implicit WASI, files, environment or network. The caller is responsible for the authority
+The separate CLI supports `teyra component run --wasi none|p2|p3`.
+The embedded store grants no implicit WASI, files, environment or network. The caller is responsible for the authority
 and execution time of each explicitly granted native callback. The default fuel is ten million units per
 request. The default combined linear-memory quota is 64 MiB, configurable from 64 KiB to 512 MiB.
 At most 32 modules, 64 MiB of loaded binary input, 16 MiB per binary transfer, 4 MiB per command,

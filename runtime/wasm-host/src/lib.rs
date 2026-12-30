@@ -2,6 +2,7 @@
 //! the Teyra processes that don't explicitly load this shared library.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod channel;
 mod component;
 mod compose;
 mod core;
@@ -128,6 +129,7 @@ impl Host {
             .wasm_multi_memory(true)
             .wasm_component_model(true)
             .wasm_component_model_async(true)
+            .concurrency_support(true)
             .wasm_component_model_error_context(true)
             .wasm_component_model_map(true)
             .wasm_component_model_fixed_length_lists(true)
@@ -156,8 +158,11 @@ impl Host {
         self.store.set_fuel(self.fuel)?;
         self.store.data_mut().calls_left = 4096;
         let op = field(query, "op")?;
+        if op == "poll" {
+            return self.poll(query);
+        }
         if op == "drop" {
-            self.handles.drop_value(&mut self.store, &query["handle"])?;
+            self.cancel(&query["handle"])?;
             return Ok(Reply::Json(Json::Null));
         }
         if matches!(op, "resolve" | "targets" | "wrap") {

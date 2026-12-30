@@ -55,7 +55,7 @@ fn tag(v: &Json) -> Result<(&str, &Json)> {
     Ok((name, data))
 }
 
-fn handle_id(v: &Json) -> Result<u64> {
+pub(super) fn handle_id(v: &Json) -> Result<u64> {
     v["$handle"]
         .as_u64()
         .ok_or_else(|| format_err!("expected a live component handle"))
@@ -63,7 +63,9 @@ fn handle_id(v: &Json) -> Result<u64> {
 
 #[derive(Default)]
 pub struct Handles {
-    live: HashMap<u64, Val>,
+    pub(super) live: HashMap<u64, (Val, Type)>,
+    pub(super) readers: HashMap<u64, crate::channel::Reader>,
+    pub(super) queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 // Consumption is deferred until every argument has passed type checking.
@@ -78,7 +80,7 @@ pub struct Transfers {
 impl Handles {
     pub fn drop_value(&mut self, store: &mut Store<Budget>, handle: &Json) -> Result<()> {
         let id = handle_id(handle)?;
-        let v = self
+        let (v, _) = self
             .live
             .remove(&id)
             .ok_or_else(|| format_err!("invalid or expired handle"))?;
@@ -99,7 +101,7 @@ impl Handles {
 
     fn parameter(&self, t: &Type, v: &Json, transfers: &mut Transfers) -> Result<Val> {
         let id = handle_id(v)?;
-        let value = self
+        let (value, actual) = self
             .live
             .get(&id)
             .ok_or_else(|| format_err!("invalid or expired component handle"))?;
@@ -108,7 +110,7 @@ impl Handles {
             (Type::Borrow(expected), Val::Resource(r)) => *expected == r.ty(),
             (Type::Future(_), Val::Future(_))
             | (Type::Stream(_), Val::Stream(_))
-            | (Type::ErrorContext, Val::ErrorContext(_)) => true,
+            | (Type::ErrorContext, Val::ErrorContext(_)) => actual == t,
             _ => false,
         };
         ensure!(valid, "handle belongs to a different resource type");
@@ -300,7 +302,7 @@ impl Handles {
         v: &Val,
         count: &mut usize,
         depth: usize,
-        handles: bool,
+        ty: Option<Type>,
     ) -> Result<Json> {
         *count += 1;
         ensure!(
@@ -308,9 +310,13 @@ impl Handles {
             "component result exceeds budget"
         );
         let next = depth + 1;
-        let payload = |s: &mut Handles, value: &Option<Box<Val>>, n: &mut usize| -> Result<Json> {
+        let payload = |s: &mut Handles,
+                       value: &Option<Box<Val>>,
+                       n: &mut usize,
+                       ty: Option<Type>|
+         -> Result<Json> {
             match value {
-                Some(v) => s.lift(v, n, next, handles),
+                Some(v) => s.lift(v, n, next, ty),
                 None => Ok(Json::Null),
             }
         };
@@ -328,37 +334,96 @@ impl Handles {
             Val::Float64(n) => real(*n),
             Val::Char(c) => json!(c),
             Val::String(s) | Val::Enum(s) => json!(s),
-            Val::List(values) | Val::Tuple(values) | Val::FixedLengthList(values) => Json::Array(
-                values
-                    .iter()
-                    .map(|v| self.lift(v, count, next, handles))
-                    .collect::<Result<_>>()?,
-            ),
-            Val::Map(entries) => Json::Array(
-                entries
-                    .iter()
-                    .map(|(k, v)| {
-                        Ok(Json::Array(vec![
-                            self.lift(k, count, next, handles)?,
-                            self.lift(v, count, next, handles)?,
-                        ]))
-                    })
-                    .collect::<Result<_>>()?,
-            ),
-            Val::Record(fields) => Json::Object(
-                fields
-                    .iter()
-                    .map(|(name, v)| Ok((name.clone(), self.lift(v, count, next, handles)?)))
-                    .collect::<Result<_>>()?,
-            ),
-            Val::Variant(name, value) => json!({(name): payload(self, value, count)?}),
-            Val::Option(Some(v)) => json!({"some": self.lift(v, count, next, handles)?}),
+            Val::List(values) | Val::FixedLengthList(values) => {
+                let inner = match ty {
+                    Some(Type::List(t)) => Some(t.ty()),
+                    Some(Type::FixedLengthList(t)) => Some(t.ty()),
+                    _ => None,
+                };
+                Json::Array(
+                    values
+                        .iter()
+                        .map(|v| self.lift(v, count, next, inner.clone()))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            Val::Tuple(values) => {
+                let mut types = match &ty {
+                    Some(Type::Tuple(t)) => Some(t.types()),
+                    _ => None,
+                };
+                Json::Array(
+                    values
+                        .iter()
+                        .map(|v| self.lift(v, count, next, types.as_mut().and_then(|it| it.next())))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            Val::Map(entries) => {
+                let (key, item) = match ty {
+                    Some(Type::Map(t)) => (Some(t.key()), Some(t.value())),
+                    _ => (None, None),
+                };
+                Json::Array(
+                    entries
+                        .iter()
+                        .map(|(k, v)| {
+                            Ok(Json::Array(vec![
+                                self.lift(k, count, next, key.clone())?,
+                                self.lift(v, count, next, item.clone())?,
+                            ]))
+                        })
+                        .collect::<Result<_>>()?,
+                )
+            }
+            Val::Record(fields) => {
+                let mut types = match &ty {
+                    Some(Type::Record(t)) => Some(t.fields()),
+                    _ => None,
+                };
+                Json::Object(
+                    fields
+                        .iter()
+                        .map(|(name, v)| {
+                            let child = types.as_mut().and_then(|it| it.next()).map(|f| f.ty);
+                            Ok((name.clone(), self.lift(v, count, next, child)?))
+                        })
+                        .collect::<Result<_>>()?,
+                )
+            }
+            Val::Variant(name, value) => {
+                let child = match ty {
+                    Some(Type::Variant(t)) => t.cases().find(|c| c.name == name).and_then(|c| c.ty),
+                    _ => None,
+                };
+                json!({(name): payload(self,value,count,child)?})
+            }
+            Val::Option(Some(v)) => {
+                let child = match ty {
+                    Some(Type::Option(t)) => Some(t.ty()),
+                    _ => None,
+                };
+                json!({"some":self.lift(v,count,next,child)?})
+            }
             Val::Option(None) => Json::Null,
-            Val::Result(Ok(v)) => json!({"ok": payload(self, v, count)?}),
-            Val::Result(Err(v)) => json!({"err": payload(self, v, count)?}),
+            Val::Result(Ok(v)) => {
+                let child = match ty {
+                    Some(Type::Result(t)) => t.ok(),
+                    _ => None,
+                };
+                json!({"ok":payload(self,v,count,child)?})
+            }
+            Val::Result(Err(v)) => {
+                let child = match ty {
+                    Some(Type::Result(t)) => t.err(),
+                    _ => None,
+                };
+                json!({"err":payload(self,v,count,child)?})
+            }
             Val::Flags(flags) => json!(flags),
             value => {
-                ensure!(handles, "cannot pass handles through a host callback");
+                let ty =
+                    ty.ok_or_else(|| format_err!("cannot pass handles through a host callback"))?;
                 ensure!(
                     self.live.len() < MAX_HANDLES,
                     "too many live component handles"
@@ -374,9 +439,67 @@ impl Handles {
                 let id = NEXT
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
                     .map_err(|_| format_err!("component handles exhausted"))?;
-                self.live.insert(id, value.clone());
+                self.live.insert(id, (value.clone(), ty));
                 json!({"$handle": id, "kind": kind})
             }
         })
+    }
+}
+
+// WAVE has no store to own returned resources. Detect nested handles before
+// starting the guest, including cases that may not actually be selected.
+pub fn needs_store(ty: &Type) -> bool {
+    match ty {
+        Type::Own(_) | Type::Borrow(_) | Type::Future(_) | Type::Stream(_) | Type::ErrorContext => {
+            true
+        }
+        Type::Option(t) => needs_store(&t.ty()),
+        Type::List(t) => needs_store(&t.ty()),
+        Type::FixedLengthList(t) => needs_store(&t.ty()),
+        Type::Record(t) => t.fields().any(|f| needs_store(&f.ty)),
+        Type::Tuple(t) => t.types().any(|v| needs_store(&v)),
+        Type::Variant(t) => t.cases().any(|c| c.ty.as_ref().is_some_and(needs_store)),
+        Type::Result(t) => {
+            t.ok().as_ref().is_some_and(needs_store) || t.err().as_ref().is_some_and(needs_store)
+        }
+        Type::Map(t) => needs_store(&t.key()) || needs_store(&t.value()),
+        _ => false,
+    }
+}
+
+// A failed result conversion must not leak handles that the owner never
+// received. Drop from the original value tree, even past the failing field.
+pub fn dispose(store: &mut Store<Budget>, value: Val) {
+    match value {
+        Val::Resource(r) => {
+            let _ = block_on(r.resource_drop_async(store));
+        }
+        Val::Future(mut f) => {
+            let _ = f.close(store);
+        }
+        Val::Stream(mut s) => {
+            let _ = s.close(store);
+        }
+        Val::List(items) | Val::Tuple(items) | Val::FixedLengthList(items) => {
+            for item in items {
+                dispose(store, item);
+            }
+        }
+        Val::Map(items) => {
+            for (key, val) in items {
+                dispose(store, key);
+                dispose(store, val);
+            }
+        }
+        Val::Record(items) => {
+            for (_, item) in items {
+                dispose(store, item);
+            }
+        }
+        Val::Option(Some(v))
+        | Val::Variant(_, Some(v))
+        | Val::Result(Ok(Some(v)))
+        | Val::Result(Err(Some(v))) => dispose(store, *v),
+        _ => (),
     }
 }

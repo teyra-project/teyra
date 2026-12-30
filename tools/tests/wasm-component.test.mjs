@@ -187,3 +187,15 @@ test('PIC libraries expose only public FFI and support both linking and guest dl
       'client.so', 'provider.so', 'lookup-linked.so'], cwd, { TEYRA_CLANG: undefined }))
   }
 })
+
+test('component run resumes an asynchronous export with explicit WASI selection', t => {
+  const { cwd, ok, fail } = project(t)
+  copyFileSync(new URL('../../runtime/wasm-host/tests/async.wat', import.meta.url), join(cwd, 'async.wat'))
+  checked(invoke(env.WASM_TOOLS || 'wasm-tools', ['parse', 'async.wat', '-o', 'async.wasm'], cwd))
+  ok('validate', 'async.wasm')
+  for (const mode of ['none', 'p2', 'p3']) {
+    assert.equal(ok('run', 'async.wasm', '--invoke', 'twice(21)', '--wasi', mode), '42')
+  }
+  fail(/--wasi/, 'run', 'async.wasm', '--wasi', 'unknown')
+  fail(/duplicate/, 'run', 'async.wasm', '--wasi', 'p2', '--wasi', 'p3')
+})

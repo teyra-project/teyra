@@ -260,7 +260,10 @@ fn nested_canonical_values_roundtrip_and_require_valid_shapes() {
             .handles
             .lower(&ty, &values[i], &mut Default::default(), 0)
             .unwrap();
-        assert_eq!(h.handles.lift(&v, &mut 0, 0, true).unwrap(), values[i]);
+        assert_eq!(
+            h.handles.lift(&v, &mut 0, 0, Some(ty.clone())).unwrap(),
+            values[i]
+        );
         assert!(
             h.handles
                 .lower(&ty, &invalid[i], &mut Default::default(), 0)
@@ -334,4 +337,84 @@ fn compose_in_memory_and_reject_ambiguous_or_disconnected_graphs() {
     assert!(h.run(&req, &bytes).is_err());
     req["op"] = json!("link");
     assert!(h.run(&req, &bytes).is_err());
+}
+
+#[test]
+fn async_callback_future_and_stream_are_driven_by_the_owner() {
+    let mut h = host();
+    load(&mut h, "clock", include_str!("../tests/async.wat"));
+    assert_eq!(call(&mut h, "clock", "twice", json!([21])), json!([42]));
+    assert!(
+        h.run(
+            &json!({"op":"wave","name":"clock","export":"number","arguments":[]}),
+            &[]
+        )
+        .is_err()
+    );
+    let future = call(&mut h, "clock", "number", json!([]))[0].clone();
+    let stream = call(&mut h, "clock", "bytes", json!([]))[0].clone();
+    assert_eq!(future["kind"], "future");
+    assert_eq!(stream["kind"], "stream");
+    let fp = json!({"op":"poll","handle":future});
+    let sp = json!({"op":"poll","handle":stream,"limit":4});
+    assert_eq!(get(&mut h, fp.clone()), json!({"values":[],"done":false}));
+    assert_eq!(get(&mut h, sp.clone()), json!({"values":[],"done":false}));
+    call(&mut h, "clock", "resolve", json!([4294967295u32]));
+    assert_eq!(
+        get(&mut h, fp.clone()),
+        json!({"values":[4294967295u32],"done":true})
+    );
+    assert!(h.run(&fp, &[]).is_err());
+    call(&mut h, "clock", "finish", json!([]));
+    call(&mut h, "clock", "emit", json!([]));
+    let first = get(&mut h, json!({"op":"poll","handle":stream,"limit":2}));
+    assert_eq!(first, json!({"values":[0,1],"done":false}));
+    call(&mut h, "clock", "end", json!([]));
+    assert_eq!(
+        get(&mut h, sp.clone()),
+        json!({"values":[128,255],"done":true})
+    );
+    assert!(h.run(&sp, &[]).is_err());
+    assert_eq!(
+        h.handles.queued.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(h.handles.readers.is_empty() && h.handles.live.is_empty());
+}
+
+#[test]
+fn polling_validates_before_consuming_and_bounds_pending_state() {
+    let mut h = host();
+    load(&mut h, "clock", include_str!("../tests/async.wat"));
+    load(&mut h, "tickets", RESOURCE);
+    let ticket = call(&mut h, "tickets", "issue", json!([7]))[0].clone();
+    assert!(h.run(&json!({"op":"poll","handle":ticket}), &[]).is_err());
+    assert_eq!(call(&mut h, "tickets", "read", json!([ticket])), json!([7]));
+    get(&mut h, json!({"op":"drop","handle":ticket}));
+    let stream = call(&mut h, "clock", "bytes", json!([]))[0].clone();
+    let mut other = host();
+    assert!(
+        other
+            .run(&json!({"op":"poll","handle":stream}), &[])
+            .is_err()
+    );
+    for limit in [0, 65537] {
+        assert!(
+            h.run(&json!({"op":"poll","handle":stream,"limit":limit}), &[])
+                .is_err()
+        );
+    }
+    let poll = json!({"op":"poll","handle":stream,"limit":4});
+    assert_eq!(get(&mut h, poll.clone()), json!({"done":false,"values":[]}));
+    call(&mut h, "clock", "emit", json!([]));
+    let close = json!({"op":"drop","handle":stream});
+    get(&mut h, close.clone());
+    assert!(h.run(&close, &[]).is_err());
+    assert!(h.run(&poll, &[]).is_err());
+    call(&mut h, "clock", "end", json!([]));
+    assert!(h.handles.readers.is_empty());
+    assert_eq!(
+        h.handles.queued.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 }

@@ -35,7 +35,7 @@ impl Host {
                     let mut count = 0;
                     let input = args
                         .iter()
-                        .map(|arg| plain.lift(arg, &mut count, 0, false))
+                        .map(|arg| plain.lift(arg, &mut count, 0, None))
                         .collect::<Result<_>>()?;
                     let values = callback(context.data_mut(), &key.0, &key.1, input)?;
                     ensure!(
@@ -83,6 +83,13 @@ impl Host {
             ty.params().len() == args.len(),
             "wrong argument count for {name}"
         );
+        if wave {
+            ensure!(
+                !ty.results().any(|v| crate::values::needs_store(&v))
+                    && !ty.params().any(|(_, v)| crate::values::needs_store(&v)),
+                "WAVE cannot transfer component handles; use call"
+            );
+        }
         let mut transfers = Transfers::default();
         let mut params = Vec::new();
         for ((arg, ty), input) in ty.params().zip(args) {
@@ -103,15 +110,44 @@ impl Host {
         // Wasmtime 52 runs canonical post-return as part of a successful
         // call. It also drives async exports until completion or idle.
         block_on(func.call_async(&mut self.store, &params, &mut results))?;
-        let mut count = 0;
-        let mut json = Vec::new();
-        for value in results {
-            json.push(if wave {
-                Json::String(value.to_wave()?)
-            } else {
-                self.handles.lift(&value, &mut count, 0, true)?
-            });
+        let mut staged = Handles::default();
+        let lifted = (|| -> Result<_> {
+            let mut count = 0;
+            let mut json = Vec::new();
+            for (value, result_ty) in results.iter().zip(ty.results()) {
+                json.push(if wave {
+                    Json::String(value.to_wave()?)
+                } else {
+                    staged.lift(value, &mut count, 0, Some(result_ty))?
+                });
+            }
+            ensure!(
+                self.handles.live.len() + self.handles.readers.len() + staged.live.len()
+                    <= crate::limits::MAX_HANDLES,
+                "too many live component handles"
+            );
+            let reply = Json::Array(json);
+            ensure!(
+                staged.live.is_empty()
+                    || serde_json::to_vec(&reply)
+                        .map_err(|e| format_err!("{e}"))?
+                        .len()
+                        <= crate::limits::MAX_REQUEST,
+                "Wasm result exceeds the transfer limit"
+            );
+            Ok(reply)
+        })();
+        match lifted {
+            Ok(reply) => {
+                self.handles.live.extend(staged.live);
+                Ok(Reply::Json(reply))
+            }
+            Err(e) => {
+                for value in results {
+                    crate::values::dispose(&mut self.store, value);
+                }
+                Err(e)
+            }
         }
-        Ok(Reply::Json(Json::Array(json)))
     }
 }

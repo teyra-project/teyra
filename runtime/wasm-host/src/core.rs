@@ -101,7 +101,13 @@ impl Host {
             requested.is_empty(),
             "host import is not used by this module"
         );
-        let instance = linker.instantiate(&mut self.store, &module)?;
+        let instance = if self.mode == crate::live::Mode::Async {
+            crate::tasks::sync(&mut self.store, async |store| {
+                linker.instantiate_async(store, &module).await
+            })?
+        } else {
+            linker.instantiate(&mut self.store, &module)?
+        };
         self.core.insert(name.into(), instance);
         Ok(())
     }
@@ -126,7 +132,13 @@ impl Host {
             .map(|(t, v)| lower(&t, v))
             .collect::<Result<Vec<_>>>()?;
         let mut results = vec![Val::I32(0); ty.results().len()];
-        func.call(&mut self.store, &params, &mut results)?;
+        if self.mode == crate::live::Mode::Async {
+            crate::tasks::sync(&mut self.store, async |store| {
+                func.call_async(store, &params, &mut results).await
+            })?;
+        } else {
+            func.call(&mut self.store, &params, &mut results)?;
+        }
         Ok(Reply::Json(Json::Array(
             results.iter().map(lift).collect::<Result<_>>()?,
         )))

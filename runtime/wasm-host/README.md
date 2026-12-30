@@ -103,7 +103,8 @@ fn echo(provider: &string, file: &string): Result<Json[], string> {
 - `load` retains an instance until the store closes. Names are unique per store. Choose distinct stores for
   untrusted peers. Each mod receives a new store through `ModHostOptions.wasmHost` on POSIX.
   For core modules use `WasmImports.modules` to reference explicitly loaded providers by their namespace.
-  For components compose first or explicitly grant named functions with `WasmImports.functions`
+  For components, connect live providers or compose before loading. Grant individual host
+  functions with `WasmImports.functions`
   and supply `WasmHostOptions.onImport`. A callback is synchronous and must return one item per result.
   Calls into another host during the callback are rejected on that executor.
 - `call` accepts an export, a list of arguments and optionally the exact exported interface name.
@@ -157,6 +158,32 @@ Use a separate store per independently cancellable job. A stalled synchronous re
 the store so that later calls cannot resume abandoned work. Close that host before retrying.
 
 ### Wiring components in an application
+
+Use `WasmImports.modules` to reuse providers which are already running in the current store. This
+preserves the provider's memory, globals and resource tables. For example, load
+[provider.wat](tests/provider.wat) and [consumer.wat](tests/consumer.wat) as separate binaries.
+
+```te
+import { WasmHost, WasmImports } from "std/interop/wasm/runtime";
+
+fn linked(host: &WasmHost, math: &u8[], consumer: &u8[]): Result<i64, string> {
+    host.load("math", math)?;
+    const grants = new WasmImports { modules: ["math"] };
+    const client = host.load("client", consumer, grants)?;
+    return client.callInteger("answer", 20);
+}
+```
+
+A root function selects a unique same-name export. An interface selects a whole matching exported
+interface or the root of a provider loaded under that interface name. Parameter names, types, results
+and the WIT async flag must agree. Missing, duplicate, ambiguous and unused providers fail during
+loading. Granting a provider does not grant any of the process's files or environment.
+
+Both synchronous and asynchronous live imports work. Wasmtime 52 requires different entry mechanisms
+for them. Use separate stores for different live import modes or use `compose` for mixed graphs,
+asynchronous exports depending on live synchronous imports, renaming edges or importing resource
+types. A synchronous live client executes synchronously even when called through `startCall`.
+Ordinary async exports, streams, futures and core modules remain usable alongside these providers.
 
 A component may depend on other components, including ones generated in other languages. To satisfy
 same-name imports from in-memory binaries, pass the entry and named dependencies to `compose`.

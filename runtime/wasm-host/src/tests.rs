@@ -740,3 +740,102 @@ fn a_blocked_sync_call_cannot_park_the_caller_or_resume_later() {
     assert!(failure.to_string().contains("startCall"), "{failure:#}");
     assert!(h.run(&request, &[]).is_err());
 }
+
+#[test]
+fn live_links_use_the_same_instance_and_resolve_only_explicit_dependencies() {
+    let mut h = Host::new(&json!({})).unwrap();
+    let source=include_str!("../tests/provider.wat").replace(
+        "(func (export \"double\")", "(global $calls (mut i32) i32.const 0) (func (export \"double\")"
+    ).replace("local.get 0 i32.const 2 i32.mul", "global.get $calls i32.const 1 i32.add global.set $calls local.get 0 global.get $calls i32.add");
+    load(&mut h, "counter", &source);
+    load(&mut h, "other", &source);
+    load(&mut h, "wrong", &source.replace("u32", "s32"));
+    assert_eq!(call(&mut h, "counter", "twice", json!([39])), json!([40]));
+    let consumer = wat::parse_str(include_str!("../tests/consumer.wat")).unwrap();
+    let client = |names: Json| json!({"op":"load","name":"client","modules":names});
+    for names in [
+        json!([]),
+        json!(["missing"]),
+        json!(["wrong"]),
+        json!(["counter", "other"]),
+        json!(["counter", "counter"]),
+    ] {
+        assert!(h.run(&client(names), &consumer).is_err());
+    }
+    h.run(&client(json!(["counter"])), &consumer).unwrap();
+    assert_eq!(call(&mut h, "client", "answer", json!([38])), json!([42]));
+    assert_eq!(call(&mut h, "counter", "twice", json!([39])), json!([42]));
+    assert_eq!(call(&mut h, "other", "twice", json!([40])), json!([41]));
+}
+
+#[test]
+fn live_async_call_runs_without_reentry() {
+    let mut h = Host::new(&json!({})).unwrap();
+    load(&mut h, "math", include_str!("../tests/async.wat"));
+    let bytes = wat::parse_str(include_str!("../tests/async-client.wat")).unwrap();
+    h.run(
+        &json!({"op":"load","name":"client","modules":["math"]}),
+        &bytes,
+    )
+    .unwrap();
+    assert_eq!(call(&mut h, "client", "answer", json!([20])), json!([42]));
+    assert_eq!(call(&mut h, "math", "twice", json!([22])), json!([44]));
+    let number = call(&mut h, "math", "number", json!([]));
+    get(&mut h, json!({"op":"drop","handle":number[0]}));
+}
+
+#[test]
+fn live_interface_selection_and_rejected_mode_changes_preserve_providers() {
+    let math = include_str!("../tests/provider.wat");
+    let interface = include_str!("../tests/consumer.wat").replace(
+        "(import \"twice\" (func $double (param \"n\" u32) (result u32)))",
+        r#"(import "math" (instance $math (export "twice" (func (param "n" u32) (result u32)))))
+           (alias export $math "twice" (func $double))"#,
+    );
+    let client = wat::parse_str(&interface).unwrap();
+    let asynchronous = wat::parse_str(include_str!("../tests/async-client.wat")).unwrap();
+    for first_plain in [true, false] {
+        let mut h = Host::new(&json!({})).unwrap();
+        load(&mut h, "math", math);
+        load(&mut h, "later", include_str!("../tests/async.wat"));
+        let link = |provider: &str| json!({"op":"load","name":format!("client-{provider}"),"modules":[provider]});
+        let (first, good, second, bad) = if first_plain {
+            ("math", &client, "later", &asynchronous)
+        } else {
+            ("later", &asynchronous, "math", &client)
+        };
+        h.run(&link(first), good).unwrap();
+        let e = h.run(&link(second), bad).err().unwrap();
+        assert!(e.to_string().contains("compose"), "{e:#}");
+        let name = format!("client-{first}");
+        assert_eq!(call(&mut h, &name, "answer", json!([20])), json!([42]));
+        let task = get(
+            &mut h,
+            json!({"op":"start","name":name,"export":"answer","arguments":[20]}),
+        );
+        assert_eq!(
+            get(&mut h, json!({"op":"poll","handle":task[0]})),
+            json!({"values":[42],"done":true})
+        );
+        load(
+            &mut h,
+            "core",
+            "(module (func (export \"answer\") (result i32) i32.const 42))",
+        );
+        assert_eq!(call(&mut h, "core", "answer", json!([])), json!([42]));
+        assert_eq!(call(&mut h, "math", "twice", json!([21])), json!([42]));
+        assert_eq!(call(&mut h, "later", "twice", json!([21])), json!([42]));
+    }
+}
+
+#[test]
+fn named_host_grants_also_satisfy_async_imports() {
+    let mut h = Host::new(&json!({})).unwrap();
+    let bytes =
+        wat::parse_str(include_str!("../tests/async-client.wat").replace("twice", "inc")).unwrap();
+    let request = |name: &str| json!({"op":"load","name":"client","imports":[{"name":name}]});
+    assert!(h.run(&request("missing"), &bytes).is_err());
+    h.run(&request("inc"), &bytes).unwrap();
+    h.store.data_mut().callback = Some(plus_one);
+    assert_eq!(call(&mut h, "client", "answer", json!([41])), json!([44]));
+}

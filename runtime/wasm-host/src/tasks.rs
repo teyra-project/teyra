@@ -84,6 +84,7 @@ impl Host {
         params: Vec<Val>,
         transfers: Transfers,
         types: Vec<Type>,
+        direct: bool,
     ) -> Result<Reply> {
         ensure!(
             self.handles.tasks.len() < 32,
@@ -96,13 +97,20 @@ impl Host {
         let id = next_handle()?;
         let (tx, completion) = oneshot::channel();
         let mut results = vec![Val::Bool(false); types.len()];
-        // spawn queues the operation. It cannot run before the next
-        // run_concurrent, so failure leaves all arguments with their caller.
-        let _join = self.store.spawn(async move |store| {
-            let outcome = f.call_concurrent(store, &params, &mut results).await;
+        if direct {
+            // Synchronous live links must stay out of the async event loop.
+            // The call has no suspension point, so buffer its result now.
+            let outcome = f.call(&mut self.store, &params, &mut results);
             let _ = tx.send(outcome.map(|()| results));
-            Ok(())
-        })?;
+        } else {
+            // spawn queues the operation. It cannot run before the next
+            // run_concurrent, so failure leaves all arguments with their caller.
+            let _join = self.store.spawn(async move |store| {
+                let outcome = f.call_concurrent(store, &params, &mut results).await;
+                let _ = tx.send(outcome.map(|()| results));
+                Ok(())
+            })?;
+        }
         let borrowed = self.handles.move_into_call(transfers);
         self.handles.tasks.insert(
             id,

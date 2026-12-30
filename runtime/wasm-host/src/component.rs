@@ -1,14 +1,42 @@
 use crate::tasks::sync;
 use crate::{
-    Host, Imports, Reply, callback,
+    Budget, Host, Imports, Reply, callback,
     values::{Handles, Transfers},
 };
 use serde_json::Value as Json;
 use wasmtime::{
-    Result,
-    component::{Component, Instance, Linker, Type, Val},
+    AsContextMut, Result,
+    component::{
+        Component, Instance, Linker, Type, Val,
+        types::{ComponentFunc, ComponentItem},
+    },
     ensure, format_err,
 };
+
+fn invoke(
+    data: &mut Budget,
+    key: &(String, String),
+    ty: &ComponentFunc,
+    args: &[Val],
+    out: &mut [Val],
+) -> Result<()> {
+    let mut plain = Handles::default();
+    let mut count = 0;
+    let input = args
+        .iter()
+        .map(|arg| plain.lift(arg, &mut count, 0, None))
+        .collect::<Result<_>>()?;
+    let values = callback(data, &key.0, &key.1, input)?;
+    ensure!(
+        values.len() == out.len(),
+        "wrong host component result count"
+    );
+    let mut transfers = Transfers::default();
+    for ((slot, value), ty) in out.iter_mut().zip(values).zip(ty.results()) {
+        *slot = plain.lower(&ty, &value, &mut transfers, 0)?;
+    }
+    Ok(())
+}
 
 impl Host {
     pub(super) fn load_component(
@@ -16,6 +44,7 @@ impl Host {
         name: &str,
         bytes: &[u8],
         bindings: &Imports,
+        modules: &[String],
     ) -> Result<()> {
         let extension = crate::relays::extend(bytes)?;
         let component = Component::from_binary(
@@ -23,6 +52,7 @@ impl Host {
             extension.as_ref().map_or(bytes, |ext| &ext.bytes),
         )?;
         let mut linker = Linker::new(&self.engine);
+        let mut mode = self.connect_live(&component, &mut linker, modules, bindings)?;
         // Group functions in the same instance. Register no ambient WASI
         // context, filesystem, inherited environment or network access.
         let mut bindings = bindings.iter().peekable();
@@ -34,29 +64,60 @@ impl Host {
             };
             while let Some((interface, function)) = bindings.next_if(|(i, _)| i == namespace) {
                 let key = (interface.clone(), function.clone());
-                scope.func_new(function, move |mut context, ty, args, out| {
-                    let mut plain = Handles::default();
-                    let mut count = 0;
-                    let input = args
-                        .iter()
-                        .map(|arg| plain.lift(arg, &mut count, 0, None))
-                        .collect::<Result<_>>()?;
-                    let values = callback(context.data_mut(), &key.0, &key.1, input)?;
-                    ensure!(
-                        values.len() == out.len(),
-                        "wrong host component result count"
-                    );
-                    let mut transfers = Transfers::default();
-                    for ((slot, value), ty) in out.iter_mut().zip(values).zip(ty.results()) {
-                        *slot = plain.lower(&ty, &value, &mut transfers, 0)?;
-                    }
-                    Ok(())
-                })?;
+                let signature = component.component_type();
+                let ty = if namespace.is_empty() {
+                    signature.get_import(&self.engine, function).map(|v| v.ty)
+                } else if let Some(ComponentItem::ComponentInstance(i)) =
+                    signature.get_import(&self.engine, namespace).map(|v| v.ty)
+                {
+                    i.get_export(&self.engine, function).map(|v| v.ty)
+                } else {
+                    None
+                };
+                let Some(ComponentItem::ComponentFunc(ty)) = ty else {
+                    return Err(format_err!(
+                        "no component import {namespace}#{function} for host grant"
+                    ));
+                };
+                ensure!(
+                    !ty.params().any(|(_, t)| crate::values::needs_store(&t))
+                        && !ty.results().any(|t| crate::values::needs_store(&t)),
+                    "use compose for handle-bearing import {namespace}#{function}"
+                );
+                if ty.async_() {
+                    mode.check(Mode::Async)?;
+                    self.mode.check(Mode::Async)?;
+                    mode = Mode::Async;
+                    scope.func_new_concurrent(function, move |store, ty, args, out| {
+                        let result = store.with(|mut access| {
+                            invoke(access.as_context_mut().data_mut(), &key, &ty, args, out)
+                        });
+                        Box::pin(std::future::ready(result))
+                    })?;
+                } else {
+                    scope.func_new(function, move |mut store, ty, args, out| {
+                        invoke(store.data_mut(), &key, &ty, args, out)
+                    })?;
+                }
             }
         }
-        let instance = sync(&mut self.store, async |store| {
-            linker.instantiate_async(store, &component).await
-        })?;
+        use crate::live::Mode;
+        let pre = linker.instantiate_pre(&component)?;
+        let instance = if mode == Mode::Sync {
+            let instance = pre.instantiate(&mut self.store)?;
+            self.mode = mode;
+            self.direct_clients.insert(name.to_owned());
+            instance
+        } else {
+            // Wasmtime keeps the asynchronous call requirement even if
+            // executing the optional start function fails.
+            if mode == Mode::Async {
+                self.mode = mode;
+            }
+            sync(&mut self.store, async |store| {
+                pre.instantiate_async(store).await
+            })?
+        };
         if let Some(ext) = extension {
             self.relays
                 .register(&mut self.store, instance, &ext.private)?;
@@ -73,6 +134,7 @@ impl Host {
         name: &str,
         args: &[Json],
         op: &str,
+        direct: bool,
     ) -> Result<Reply> {
         let wave = op == "wave";
         let parent = if interface.is_empty() {
@@ -117,16 +179,24 @@ impl Host {
             };
             params.push(value.map_err(|e| format_err!("{name}({arg}): {e:#}"))?);
         }
+        ensure!(
+            !direct || !ty.async_(),
+            "use compose for an async export with live synchronous imports"
+        );
         if op == "start" {
-            return self.start_task(func, params, transfers, ty.results().collect());
+            return self.start_task(func, params, transfers, ty.results().collect(), direct);
         }
         self.handles.move_into_call(transfers);
         let mut results = vec![Val::Bool(false); ty.results().len()];
         // Wasmtime 52 runs canonical post-return as part of a successful
         // call. It also drives async exports until completion or idle.
-        sync(&mut self.store, async |store| {
-            func.call_async(store, &params, &mut results).await
-        })?;
+        if direct {
+            func.call(&mut self.store, &params, &mut results)?;
+        } else {
+            sync(&mut self.store, async |store| {
+                func.call_async(store, &params, &mut results).await
+            })?;
+        }
         Ok(Reply::Json(self.lift_results(
             results,
             ty.results(),

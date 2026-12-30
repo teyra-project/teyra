@@ -8,6 +8,7 @@ mod component;
 mod compose;
 mod core;
 mod limits;
+mod live;
 mod relays;
 mod structured;
 mod tasks;
@@ -38,6 +39,8 @@ struct Host {
     engine: Engine,
     core: HashMap<String, wasmtime::Instance>,
     components: HashMap<String, wasmtime::component::Instance>,
+    mode: live::Mode,
+    direct_clients: BTreeSet<String>,
     relays: relays::Relays,
     private: HashMap<String, Vec<String>>,
     handles: values::Handles,
@@ -155,6 +158,8 @@ impl Host {
             fuel,
             core: HashMap::new(),
             components: HashMap::new(),
+            mode: live::Mode::Unlinked,
+            direct_clients: BTreeSet::new(),
             relays: relays::Relays::default(),
             private: HashMap::new(),
             handles: values::Handles::default(),
@@ -224,11 +229,7 @@ impl Host {
                     "module"
                 }
                 Some(b"\0asm\x0d\0\x01\0") => {
-                    ensure!(
-                        modules.is_empty(),
-                        "compose components before loading them into the host"
-                    );
-                    self.load_component(name, bytes, &bindings)?;
+                    self.load_component(name, bytes, &bindings, &modules)?;
                     "component"
                 }
                 _ => bail!("expected a core Wasm binary or component"),
@@ -268,7 +269,14 @@ impl Host {
                     .is_some_and(|names| names.iter().any(|s| s == export)),
             "missing component export {export}"
         );
-        self.call_component(instance, interface, export, args, op)
+        self.call_component(
+            instance,
+            interface,
+            export,
+            args,
+            op,
+            self.direct_clients.contains(name),
+        )
     }
 }
 

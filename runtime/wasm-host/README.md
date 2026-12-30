@@ -1,0 +1,94 @@
+# In-process WebAssembly for Teyra
+
+Applications choose this optional native provider when they need persistent Wasm instances, host functions,
+WIT validation or a Component Model runtime. The compiler and ordinary SDK programs have no Rust build step.
+The provider uses the Wasmtime 52 component API, wit-parser and wit-component.
+
+## Build and verify
+
+From this directory with a current stable Rust toolchain, run
+
+```sh
+cargo build --release --locked
+cargo test --locked
+```
+
+The file under `target/release` is `libteyra_wasm_host.dylib` on macOS, `libteyra_wasm_host.so` on Linux
+and `teyra_wasm_host.dll` on Windows. Use the native architecture of the **host process**, even when the
+guest is `wasm32`. Keep the provider at a trusted location controlled by the application.
+Build against this checkout's SDK. An older installed compiler has no entry for the new module.
+
+To test all the way from Teyra, run `node --test tools/tests/wasm-runtime.test.mjs` from the repository root.
+Set `TEYRA` to the compiler, `TEYRA_WASM_PROVIDER` to the absolute provider path and `WASM_TOOLS`
+to `wasm-tools` if that tool is outside `PATH`.
+See the [host test](../../compiler/tests/fixtures/wasm/embedded_host.te) for a complete program and the
+[mod test](../../compiler/tests/fixtures/wasm/embedded_mods.te) for two stores with independent counters.
+
+## Calling a component
+
+```te
+import { openWasmHost, WitContract } from "std/interop/wasm/runtime";
+import { readBytes } from "std/fs";
+import { Json } from "std/json";
+
+fn echo(provider: &string, file: &string): Result<Json[], string> {
+    // Only the application may choose this native library.
+    const host = unsafe openWasmHost(provider)?;
+    defer { host.close(); }
+
+    const bytes = readBytes(file)?;
+    const declared = new WitContract {
+        source: "package sample:echo; world library { export echo: func(text: string) -> string; }"
+    };
+    const _ = host.targets(bytes, declared)?;
+    const api = host.load("example", bytes)?;
+    return api.call("echo", [Json.String("Hello")]);
+}
+```
+
+- `resolveWit` resolves a package and dependencies, supplied as WIT text in dependency order.
+  Use `world` to disambiguate multiple worlds. `wit` decodes a binary's interface. `targets` checks the
+  whole world, including imports. `component` wraps a core module implementing the UTF-8 canonical ABI.
+- `load` retains an instance until the store closes. Names are unique per store. Choose distinct stores for
+  untrusted peers. Each mod receives a new store through `ModHostOptions.wasmHost` on POSIX.
+  For core modules use `WasmImports.modules` to reference explicitly loaded providers by their namespace.
+  For components compose first or explicitly grant named functions with `WasmImports.functions`
+  and supply `WasmHostOptions.onImport`. A callback is synchronous and must return one item per result.
+  Calls into another host during the callback are rejected on that executor.
+- `call` accepts an export, a list of arguments and optionally the exact exported interface name.
+  Results are a list. `callInteger` checks the one-number case. `callWave` accepts and returns WAVE strings
+  for value types. Use `call` for resource-bearing signatures.
+- `pages`, `grow`, `readMemory` and `writeMemory` work on exported core memories, with byte offsets
+  and 64 KiB pages. Private memories count towards the same quota.
+- A module retains its host. `close` invalidates all aliases. Release resources before closing.
+  A trap can poison a component instance. Open a fresh store before retrying a trapped component.
+
+### Values
+
+| Guest type | In `call` |
+| --- | --- |
+| Integer | Exact JSON integer. Preserve the decimal token for `u64`. Core results are signed bit patterns. |
+| Float | Number, `"nan"`, `"inf"` or `"-inf"` |
+| Core `v128` | 16 little-endian bytes |
+| Bool, string, character, enum | JSON boolean or string. A character is one Unicode scalar. |
+| List, tuple, flags | Array, positional for tuples and names for flags |
+| Record | Object with the declared field names |
+| Variant | Single-key object such as `{"found":42}`. Use `null` for an empty payload. |
+| Option | `null` or `{"some":value}`, including nested options |
+| Result | `{"ok":value}` or `{"err":value}` |
+| Resource, future, stream, error context | Opaque handle scoped to the store |
+
+An owned handle moves at the call boundary. A borrow can be reused. Call `host.release(handle)` for unused
+handles. A handle cannot be borrowed and consumed in the same call. Do not pass handles through the JSON
+callback boundary or persist them. Opaque async values can be forwarded and closed.
+`call` drives the call to completion on the calling thread. Keep long-running work off a UI executor.
+
+## Execution limits
+
+The store grants no implicit WASI, files, environment or network. The caller is responsible for the authority
+and execution time of each explicitly granted native callback. The default fuel is ten million units per
+request. The default combined linear-memory quota is 64 MiB, configurable from 64 KiB to 512 MiB.
+At most 32 modules, 64 MiB of loaded binary input, 16 MiB per binary transfer, 4 MiB per command,
+256 KiB per callback, 4096 callbacks per request and 4096 live handles are supported.
+Fuel measures guest instructions. Compilation, native callback work and the host's own memory
+are outside that budget. Run hostile input in a separate OS-constrained process when those limits matter.

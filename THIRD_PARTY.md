@@ -10,6 +10,12 @@ Keep the following notices with the corresponding files when redistributing a bu
   See the [IETF notice](third_party/ietf/NOTICE.txt).
 - MMKV is an optional native dependency. The standard CLI archive contains no MMKV binary.
   If you bundle it in your application, keep its [upstream notices](third_party/mmkv/LICENSE.TXT).
+- The [optional in-process Wasm provider](runtime/wasm-host) uses
+  [Wasmtime](https://github.com/bytecodealliance/wasmtime) and
+  [wasm-tools](https://github.com/bytecodealliance/wasm-tools) crates.
+  Its [lockfile](runtime/wasm-host/Cargo.lock) pins transitive dependencies.
+  When shipping the provider include the corresponding upstream license and notice files.
+  The provider and external CLI tools are built and installed separately.
 
 The source repository also includes independent conformance fixtures. Their
 notices stay alongside the fixtures, including the gRPC compression data and

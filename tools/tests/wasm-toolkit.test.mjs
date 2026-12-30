@@ -36,6 +36,8 @@ test('test children receive absolute overrides and cannot reuse a Wasm compiler 
   assert.equal(suites('llvm', config).child.TEST_WASM_BACKEND, 'llvm')
   assert.equal(suites('direct', config).child.TEST_WASM_BACKEND, 'direct')
   assert.equal(suites('runtime', config).child.TEST_WASM_BACKEND, undefined)
+  assert.deepEqual(suites('guest', config).files.map(file => basename(file)),
+                   ['wasm-guest.test.mjs', 'wasm-wait.test.mjs'])
   assert.equal(source.TEYRA, './local tools/compiler')
   assert.equal(source.CARGO_NET_OFFLINE, 'false')
 })

@@ -940,6 +940,17 @@ fn guest_channels_have_distinct_read_write_types_and_return_unconsumed_payloads(
     assert!(code.contains(".takeWriter(self: &mut Self)"));
     assert_eq!(code.matches("export fn WitFuture.pipe()").count(), 1);
     assert_eq!(code.matches("export fn WitStream.pipe()").count(), 1);
+    for operation in [
+        "waitable-set-new",
+        "waitable-set-wait",
+        "waitable-join",
+        "waitable-set-drop",
+    ] {
+        assert_eq!(code.matches(&format!("=[{operation}]\n")).count(), 1);
+    }
+    for kind in 2..=5 {
+        assert!(code.contains(&format!("_waitForChannel(self.handle, u32({kind}))")));
+    }
     assert!(code.contains("CancelWrite(self.handle)"));
     assert!(code.contains("CancelRead(self.handle)"));
 }

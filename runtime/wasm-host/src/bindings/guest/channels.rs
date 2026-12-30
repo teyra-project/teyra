@@ -53,6 +53,9 @@ impl Guest<'_> {
                 Kind::Future(t) => (false, t),
                 _ => bail!("invalid WIT channel"),
             };
+            if self.channels.len() == 1 {
+                self.wait_helpers()?;
+            }
             let prefix = format!("pipe{}", self.channels.len());
             let io = if stream {
                 "handle: u32, p: u32, count: u32"
@@ -101,6 +104,55 @@ impl Guest<'_> {
             self.channel_api(id, &prefix, stream, payload)?;
         }
         Ok(())
+    }
+
+    // waitable-set.wait suspends the current guest invocation, keeping its
+    // stack alive. Only an async export can block. Poll-only programs retain
+    // no references to these intrinsics after dead code elimination.
+    fn wait_helpers(&mut self) -> Result<()> {
+        for (name, intrinsic, args, ret) in [
+            ("channelNewSet", "[waitable-set-new]", "", "u32"),
+            (
+                "channelWait",
+                "[waitable-set-wait]",
+                "setId: u32, at: u32",
+                "u32",
+            ),
+            (
+                "channelJoin",
+                "[waitable-join]",
+                "handle: u32, setId: u32",
+                "void",
+            ),
+            (
+                "channelDropSet",
+                "[waitable-set-drop]",
+                "setId: u32",
+                "void",
+            ),
+        ] {
+            self.imported(name, "$root", intrinsic)?;
+            let decl = format!(
+                "import native fn _{name}({args}): {ret} from \"wasm/teyra.wit\" as \"{name}\";\n"
+            );
+            self.g.reserve(decl.len())?;
+            self.foreign.push_str(&decl);
+        }
+        self.block(
+            r#"fn _waitForChannel(handle: u32, expected: u32): u32 {
+    const event = _allocate(8);
+    const setId = unsafe _channelNewSet();
+    unsafe _channelJoin(handle, setId);
+    const kind = unsafe _channelWait(setId, event);
+    unsafe _channelJoin(handle, u32(0));
+    unsafe _channelDropSet(setId);
+    if kind == 6 { return u32(4294967295); }
+    if kind != expected || _load32(event) != handle { _invalid(); }
+    return _load32(event + 4);
+}
+
+"#,
+        )
     }
 
     fn channel_api(
@@ -200,11 +252,31 @@ export fn {pair}.takeWriter(self: &mut Self): {writer} {{
     return new {writer} {{ handle: self.writable }};
 }}
 
-export fn {reader}.poll(self: &Self): {read} {{
+"#
+        ))?;
+        for wait in [false, true] {
+            let (read_method, write_method) = if wait {
+                ("read", "write")
+            } else {
+                ("poll", "tryWrite")
+            };
+            let suspend = |ordinal| {
+                if wait {
+                    format!(
+                        "    if code == 4294967295 {{ code = _waitForChannel(self.handle, u32({ordinal})); }}\n"
+                    )
+                } else {
+                    String::new()
+                }
+            };
+            let wait_read = suspend(if stream { 2 } else { 4 });
+            let wait_write = suspend(if stream { 3 } else { 5 });
+            self.block(&format!(
+                r#"export fn {reader}.{read_method}(self: &Self): {read} {{
     const saved = _mark();
     const p = _allocate({size});
     let code = unsafe _{raw}Read(self.handle, p{count});
-    if code == 4294967295 {{ code = unsafe _{raw}CancelRead(self.handle); }}
+{wait_read}    if code == 4294967295 {{ code = unsafe _{raw}CancelRead(self.handle); }}
     if {transferred} {{
 {load}        _rewind(saved);
 {final_read}        return {read}.Value{received};
@@ -214,11 +286,11 @@ export fn {reader}.poll(self: &Self): {read} {{
     return {read}.Pending;
 }}
 
-export fn {writer}.tryWrite(self: &Self{parameter}): {write} {{
+export fn {writer}.{write_method}(self: &Self{parameter}): {write} {{
     const saved = _mark();
     const p = _allocate({size});
 {store}    let code = unsafe _{raw}Write(self.handle, p{count});
-    if code == 4294967295 {{ code = unsafe _{raw}CancelWrite(self.handle); }}
+{wait_write}    if code == 4294967295 {{ code = unsafe _{raw}CancelWrite(self.handle); }}
     _rewind(saved);
     if {transferred} {{
 {final_write}        return {write}.Sent;
@@ -227,7 +299,11 @@ export fn {writer}.tryWrite(self: &Self{parameter}): {write} {{
     return {write}.Pending{retained};
 }}
 
-export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(self.handle);
+"#
+            ))?;
+        }
+        self.block(&format!(
+            r#"export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(self.handle);
 export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(self.handle);
 
 "#

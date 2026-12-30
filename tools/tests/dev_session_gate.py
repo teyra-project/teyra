@@ -99,6 +99,9 @@ def assert_exited(pid):
 
 def blocked_build(cli, root):
     env, calls = android_fixture(root)
+    scratch = root / "scratch"
+    scratch.mkdir()
+    env["TMPDIR"] = str(scratch)
     manifest = json.loads((root / "project.json").read_text())
     manifest["defaultTarget"] = "phone"
     (root / "project.json").write_text(json.dumps(manifest))
@@ -111,6 +114,7 @@ def blocked_build(cli, root):
     finally:
         term.finish()
     assert_exited(int(calls.read_text().strip()))
+    assert not list(scratch.glob("teyra-*")), list(scratch.iterdir())
 
 
 def check(cli, root):

@@ -35,7 +35,7 @@ def exercise(compiler, folder, supervised=False):
     main.write_text(SOURCE)
     command = [compiler, "run", "--dev"]
     if supervised:
-        command.extend(["--session-child", "--target", "host"])
+        command.extend(["--session-child", str(folder), "--target", "host"])
     env = {**os.environ, "NO_COLOR": "1", "TEYRA_BUILD_PROGRESS": "plain", "TEYRA_DEV_TRACE": "1"}
     proc = subprocess.Popen(command, cwd=folder, env=env, start_new_session=True,
                             stdin=subprocess.PIPE if supervised else subprocess.DEVNULL,

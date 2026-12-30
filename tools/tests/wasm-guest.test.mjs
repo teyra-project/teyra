@@ -1,0 +1,448 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import test from 'node:test'
+
+const cli = process.env.TEYRA || 'teyra'
+const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
+const guest = { skip: !env.TEYRA_WIT_BINDGEN && 'build the optional WIT tool and set TEYRA_WIT_BINDGEN' }
+
+function project(t) {
+  const cwd = mkdtempSync(join(tmpdir(), 'teyra guest '))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const write = (name, source) => writeFileSync(join(cwd, name), source + '\n')
+  const run = (...args) => {
+    const processEnv = { ...env }
+    if (args[0] === 'run') delete processEnv.TEYRA_CLANG
+    return spawnSync(cli, args, { cwd, env: processEnv, encoding: 'utf8', timeout: 180000 })
+  }
+  const ok = (...args) => {
+    const p = run(...args)
+    assert.equal(p.status, 0, p.error?.message ?? p.stdout + p.stderr)
+    return p.stdout.trim()
+  }
+  const fail = (pattern, ...args) => {
+    const p = run(...args)
+    assert.equal(p.status, 1, p.error?.message ?? p.stdout + p.stderr)
+    assert.match(p.stderr + p.stdout, pattern)
+  }
+  const build = (name, ...args) => ['build', name + '.te', '--lib', '--target', 'wasm32-unknown-unknown',
+                                   '--prod', '-o', name + '.wasm', ...args]
+  const core = name => {
+    ok(...build(name))
+    const binary = readFileSync(join(cwd, name + '.wasm'))
+    const module = new WebAssembly.Module(binary)
+    assert.deepEqual(WebAssembly.Module.imports(module), [])
+    return new WebAssembly.Instance(module).exports
+  }
+  const component = (...args) => ok('component', ...args)
+  const generate = (name = 'api', source = './main', ...world) => {
+    component('bindings', 'world.wit', '--guest', source, ...world, '-o', name + '.te')
+    component('build', name + '.te', '--wit', 'world.wit', ...world, '--guest', '--prod', '-o', name + '.wasm')
+    component('targets', name + '.wasm', '--wit', 'world.wit', ...world)
+  }
+  const invoke = (name, expr) => component('run', name + '.wasm', '--invoke', expr)
+  const web = async (name, imports = {}) => {
+    component('web', name + '.wasm', '-o', 'browser')
+    write('browser/package.json', '{"type":"module"}')
+    const { instantiate } = await import(pathToFileURL(join(cwd, 'browser/index.js')).href)
+    const instance = await instantiate(file => WebAssembly.compile(readFileSync(join(cwd, 'browser', file))), imports)
+    t.after(() => instance._util?.stop())
+    return instance
+  }
+  return { cwd, write, run, ok, fail, build, core, component, generate, invoke, web }
+}
+
+test('owned records and UTF-16 arrays round trip, including unpaired units and invalid indices', t => {
+  const { write, core } = project(t)
+  write('types.te', 'import { Packet } from "./units";\n' +
+    'export fn sample(item: Packet): u32 => item.steps[0] + u32(item.name.length);')
+  write('units.te', [
+    'import { fromCodeUnits, codeUnitAt } from "std/text";',
+    'import { sample } from "./types";',
+    'export struct Packet { name: string; steps: u32[]; }',
+    'export native fn unit(n: u32, index: i32): u32 {',
+    '    const chars = [u16(n), u16(0), u16(65)];',
+    '    const text = fromCodeUnits(chars);',
+    '    return match codeUnitAt(text, int(index)) {',
+    '        Ok(value) => sample(new Packet { name: text, steps: [u32(value)] }),',
+    '        Err(e) => u32(e.length)',
+    '    };',
+    '}'
+  ].join('\n'))
+  const { unit, memory } = core('units')
+  assert.equal(unit(10, 1), 3)
+  assert.equal(unit(10, 2), 68)
+  const size = memory.buffer.byteLength
+  for (let i = 0; i < 100000; i++) {
+    assert.equal(unit(i & 65535, 0), (i & 65535) + 3)
+    if (i % 64 === 0) assert.equal(unit(10, i % 128 === 0 ? -1 : 3), 'code unit index out of bounds'.length)
+  }
+  assert.equal(memory.buffer.byteLength, size)
+})
+
+test('the guest arena never grants access outside live call storage', t => {
+  const { write, core, build, fail } = project(t)
+  write('arena.te', [
+    'import native fn allocate(size: u32): u32 from "wasm/teyra.cabi" as "allocate";',
+    'import native fn get(offset: u32): u32 from "wasm/teyra.cabi" as "load32";',
+    'import native fn put(offset: u32, value: u32): void from "wasm/teyra.cabi" as "store32";',
+    'import native fn rewind(top: u32): void from "wasm/teyra.cabi" as "rewind";',
+    'import native fn resize(p: u32, old: u32, align: u32, n: u32): u32 from "wasm/teyra.cabi" as "resize";',
+    'export native fn alloc(n: u32): u32 => unsafe allocate(n);',
+    'export native fn read(p: u32): u32 => unsafe get(p);',
+    'export native fn write(p: u32, v: u32): void => unsafe put(p, v);',
+    'export native fn restore(n: u32): void => unsafe rewind(n);',
+    'export native fn grow(p: u32, n: u32, a: u32): u32 => unsafe resize(p, n, a, u32(12));',
+  ].join('\n'))
+  const api = core('arena')
+  const trap = f => assert.throws(f, WebAssembly.RuntimeError)
+  const p = api.alloc(4)
+  assert.equal(p % 8, 0)
+  api.write(p, 42)
+  trap(() => api.read(0))
+  trap(() => api.read(-1))
+  trap(() => api.read(p - 1))
+  trap(() => api.write(p + 1, 88))
+  trap(() => api.restore(5))
+  trap(() => api.grow(p, 5, 4))
+  trap(() => api.grow(p, 4, 3))
+  trap(() => api.alloc(-1))
+  const q = api.grow(p, 4, 4)
+  assert.equal(api.read(q), 42)
+  assert.equal(api.read(q + 4), 0)
+  api.restore(0)
+  trap(() => api.read(p))
+  assert.equal(api.read(api.alloc(4)), 0)
+  write('wrong.te', 'import native fn bad(p:u32):f32 from "wasm/teyra.cabi" as "load32";\n' +
+    'export native fn read(p:u32):f32 => unsafe bad(p);')
+  fail(/load32 requires/, ...build('wrong'))
+  fail(/require the LLVM backend/, ...build('arena', '--wasm-backend', 'direct'))
+})
+
+test('canonical guest calls return owned text, records and lists with post-return cleanup', guest, async t => {
+  const { write, generate, invoke, web, fail } = project(t)
+  write('world.wit', `package bench:wire;
+interface model {
+  record input { name: string, steps: list<u32> }
+}
+world app {
+  use model.{input};
+  export transform: func(value: input) -> input;
+  export echo: func(value: string) -> string;
+  export scalar: func(value: char) -> char;
+  export ping: func() -> u32;
+}`)
+  write('main.te', `import { Input } from "./api";
+
+export fn transform(value: Input): Input {
+    let output = value;
+    output.steps.push(u32(output.name.length));
+    return output;
+}
+
+export fn echo(value: string): string => value + "!";
+export fn scalar(value: string): string => value;
+export fn ping(): u32 => u32(42);`)
+  fail(/relative Teyra module/, 'component', 'bindings', 'world.wit', '--guest', './user";')
+  fail(/generated by/, 'component', 'build', 'main.te', '--wit', 'world.wit', '--guest', '-o', 'bad.wasm')
+  generate()
+  assert.equal(invoke('api', 'ping()'), '42')
+  assert.equal(invoke('api', 'echo("Тейра 🪐")'), '"Тейра 🪐!"')
+  const api = await web('api')
+  assert.equal(api.scalar('🪐'), '🪐')
+  assert.equal(api.scalar('Ж'), 'Ж')
+  assert.equal(api.echo('a\0b'), 'a\0b!')
+  for (let i = 0; i < 4096; i++) {
+    const name = 'Тейра 🪐\0' + i
+    const received = api.transform({ name, steps: new Uint32Array([i, 0xffffffff]) })
+    assert.equal(received.name, name)
+    assert.deepEqual([...received.steps], [i, 0xffffffff, name.length])
+  }
+})
+
+test('canonical sums, flags, signed subwords and records preserve payload bits across a joined lane', guest, async t => {
+  const { write, generate, web } = project(t)
+  write('world.wit', `package bench:sum;
+interface items {
+    enum color { red, green, blue }
+    flags modes { bold, italic, underline }
+    variant signal { empty, number(f64), label(string), count(u64), offset(s8) }
+    record input {
+        shade: color,
+        modes: modes,
+        pick: option<signal>,
+        pair: tuple<s32, f32>,
+        sequence: list<string>,
+    }
+}
+world app {
+    use items.{input,signal};
+    export echo: func(value: input) -> input;
+    export classify: func(value: signal) -> result<signal,string>;
+    export describe: func(value: list<input>) -> list<input>;
+    export scale: func(a: f64, b: f32, c: s8, d: u8, e: s16, f: u16, g: bool, h: s64) -> s8;
+}`)
+  write('main.te', `import { Input, Signal } from "./api";
+export fn echo(value: Input): Input => value;
+export fn classify(value: Signal): Result<Signal, string> => Ok(value);
+export fn describe(value: Input[]): Input[] => value;
+export fn scale(a: float, b: f32, c: i8, d: u8, e: i16, f: u16, g: bool, h: i64): i8 => c;`)
+  generate()
+  const api = await web('api')
+  assert.equal(api.scale(1, 2, -88, 222, -1000, 41000, true, -5n), -88)
+  const modes = { bold: true, italic: false, underline: true }
+  const values = [
+    { tag: 'empty' }, { tag: 'number', val: -0 }, { tag: 'offset', val: -99 },
+    { tag: 'count', val: (1n << 64n) - 1n }, { tag: 'label', val: '👍э' }
+  ]
+  const items = values.map(pick => ({ shade: 'blue', modes, pick, pair: [-33, 1.5], sequence: ['a', '', '🌑'] }))
+  for (const item of items) {
+    assert.deepEqual(api.echo(item), item)
+    assert.deepEqual(api.classify(item.pick), item.pick)
+  }
+  assert.deepEqual(api.describe(items), items)
+})
+
+test('a generated import can return an owned list, unused imports need no host implementation', guest, async t => {
+  const { write, generate, web } = project(t)
+  write('world.wit', `package bench:flow;
+interface case {
+    record entry { name: string, enabled: bool }
+    process: func(items: list<entry>) -> result<list<entry>,string>;
+    unused: func() -> string;
+}
+world app {
+    import case;
+    use case.{entry};
+    export flow: func(items: list<entry>) -> result<list<entry>,string>;
+}`)
+  write('main.te', `import { Entry, caseProcess } from "./api";
+export fn flow(items: Entry[]): Result<Entry[], string> => caseProcess(items);`)
+  generate()
+  const api = await web('api', {
+    'bench:flow/case': {
+      process(items) { return items.map(({ name, enabled }) => ({ name: name + '💡', enabled: !enabled })) }
+    }
+  })
+  for (let i = 0; i < 1024; i++) {
+    assert.deepEqual(api.flow([{ name: 'A', enabled: true }]), [{ name: 'A💡', enabled: false }])
+  }
+})
+
+test('a generated guest executes indirect parameters, fixed-size lists and maps', guest, t => {
+  const { write, generate, invoke, build, ok, cwd } = project(t)
+  write('world.wit', `package bench:indirect;
+interface records {
+    record big { n0: u32, n1: u32, n2: u32, n3: u32, n4: u32, n5: u32, n6: u32, n7: u32, n8: u32, n9: u32, n10: u32, n11: u32, n12: u32, n13: u32, n14: u32, n15: u32, n16: u32, n17: u32 }
+}
+world app {
+    use records.{big};
+    export large: func(recorded: big) -> big;
+    export check: func(v: list<u16, 3>) -> list<u16, 3>;
+    export dictionary: func(v: map<string, string>) -> map<string, string>;
+}`)
+  write('main.te', `import { Big, WitMapEntry } from "./api";
+export fn large(recorded: Big): Big => recorded;
+export fn check(v: u16[]): u16[] => v;
+export fn dictionary(v: WitMapEntry[]): WitMapEntry[] => v;`)
+  generate()
+  const record = '{' + Array.from({ length: 18 }, (_, i) => `n${i}: ${i}`).join(', ') + '}'
+  assert.equal(invoke('api', `large(${record})`), record)
+  assert.equal(invoke('api', 'dictionary({"a": "🪐"})'), '{"a": "🪐"}')
+  // The CLI WAVE parser does not yet accept fixed lists. Call the same
+  // adapter directly to check each lane and its alignment, including 0xffff.
+  ok(...build('api').slice(0, -1), 'flat.wasm')
+  const bytes = readFileSync(join(cwd, 'flat.wasm'))
+  const { memory, teyraGuest1, teyraPost1 } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports
+  const address = teyraGuest1(0, 65535, 257)
+  const data = new DataView(memory.buffer, address, 6)
+  assert.deepEqual([0, 2, 4].map(i => data.getUint16(i, true)), [0, 65535, 257])
+  teyraPost1(address)
+})
+
+test('resource identities survive transfer to a second Teyra guest, with nested borrowed handles', guest, async t => {
+  const { write, component, generate, invoke, web } = project(t)
+  write('world.wit', `package bench:handles;
+interface tickets {
+    resource ticket {
+        constructor(num: u32);
+        number: func() -> u32;
+    }
+    swap: func(t: ticket) -> ticket;
+    read: func(t: borrow<ticket>) -> u32;
+}
+world provider {
+    export tickets;
+}
+world client {
+    import tickets;
+    export get: func(n: u32) -> u32;
+}
+world borrows {
+    import tickets;
+    use tickets.{ticket};
+    export nested: func(a: list<borrow<ticket>>) -> u32;
+}`)
+  write('provider-impl.te', `import { Ticket, BorrowedTicket } from "./provider";
+
+export fn ticketsConstructorTicket(num: u32): Ticket => Ticket.fromRepresentation(num);
+export fn ticketsMethodTicketNumber(t: BorrowedTicket): u32 => t.representation();
+export fn ticketsRead(t: BorrowedTicket): u32 => t.representation();
+export fn ticketsSwap(t: Ticket): Ticket => t;
+export fn destroyTicket(representation: u32) {}`)
+  write('client-impl.te', `import { ticketsConstructorTicket, ticketsMethodTicketNumber, ticketsRead, ticketsSwap } from "./client";
+
+export fn get(n: u32): u32 {
+    const t = ticketsSwap(ticketsConstructorTicket(n));
+    const borrow = t.borrow();
+    const x = ticketsMethodTicketNumber(borrow);
+    const y = ticketsRead(borrow);
+    t.release();
+    return x + y;
+}`)
+  generate('provider', './provider-impl', '--world', 'provider')
+  generate('client', './client-impl', '--world', 'client')
+  component('plug', 'client.wasm', '--plug', 'provider.wasm', '-o', 'composed.wasm')
+  assert.equal(invoke('composed', 'get(21)'), '42')
+
+  write('borrows-impl.te', `import { BorrowedTicket, ticketsRead } from "./borrows";
+
+export fn nested(items: BorrowedTicket[]): u32 => ticketsRead(items[0]);`)
+  generate('borrows', './borrows-impl', '--world', 'borrows')
+  class Ticket {
+    constructor(n) { this.n = n }
+  }
+  const api = await web('borrows', { 'bench:handles/tickets': { Ticket, read: t => t.n, swap: t => t } })
+  const ticket = new Ticket(42)
+  for (let i = 0; i < 64; i++) assert.equal(api.nested([ticket]), 42)
+})
+
+test('embedded WIT generation and in-memory wrapping agree with the CLI', {
+  skip: guest.skip || (!env.TEYRA_WASM_PROVIDER && 'set TEYRA_WASM_PROVIDER')
+}, t => {
+  const { write, ok, component, build } = project(t)
+  write('world.wit', `package bench:wire;
+interface model {
+  record input { name: string, steps: list<u32> }
+}
+world app {
+  use model.{input};
+  export transform: func(value: input) -> input;
+  export echo: func(value: string) -> string;
+  export scalar: func(value: char) -> char;
+  export ping: func() -> u32;
+}`)
+  write('main.te', `import { Input } from "./api";
+
+export fn transform(value: Input): Input {
+    let output = value;
+    output.steps.push(u32(output.name.length));
+    return output;
+}
+
+export fn echo(value: string): string => value + "!";
+export fn scalar(value: string): string => value;
+export fn ping(): u32 => u32(42);`)
+  component('bindings', 'world.wit', '--guest', './main', '-o', 'api.te')
+  ok(...build('api'))
+  write('use.te', `import { openWasmHost, WitContract } from "std/interop/wasm/runtime";
+import { Json } from "std/json";
+import { args } from "std/process";
+import { readBytes, readText } from "std/fs";
+import { eprint } from "std/io";
+
+fn run(): Result<int, string> {
+    const input = args()?;
+    const host = unsafe openWasmHost(input[0])?;
+    defer { host.close(); }
+    const contract = new WitContract { source: readText("world.wit")?, guestModule: "./main" };
+    const generated = host.bindings(contract)?;
+    if generated != readText("api.te")? { return Err("guest code differs from the CLI"); }
+    const core = readBytes("api.wasm")?;
+    const component = host.component(core, contract)?;
+    const _ = host.targets(component, contract)?;
+    const module = host.load("reader", component)?;
+    for (let i = 0; i < 512; i += 1) {
+        const out = module.call("echo", [Json.String("Тейра 🪐")])?;
+        match &out[0] {
+            Json.String(value) => { if value != "Тейра 🪐!" { return Err("unexpected guest text"); } },
+            _ => { return Err("expected a string"); }
+        }
+    }
+    return Ok(0);
+}
+
+fn main(): int => match run() {
+    Ok(code) => code,
+    Err(error) => { eprint(error); 1 }
+};`)
+  ok('run', 'use.te', '--memory-check', '--', env.TEYRA_WASM_PROVIDER)
+})
+
+test('async exports preserve WIT and return immediate results including strings', guest, t => {
+  const { write, component, generate, invoke } = project(t)
+  write('world.wit', `package test:task;
+world operations {
+  export echo: async func(s: string) -> string;
+  export double: async func(n: u32) -> u32;
+}`)
+  write('main.te', `export fn echo(s: string): string => s;
+export fn double(n: u32): u32 => n * 2;`)
+  generate()
+  assert.match(component('wit', 'api.wasm'), /export double: async func/)
+  assert.equal(invoke('api', 'double(21)'), '42')
+  assert.equal(invoke('api', 'echo("Ю🪐")'), '"Ю🪐"')
+})
+
+test('guests create, inspect and release error contexts through the canonical ABI', guest, t => {
+  const { write, generate, invoke } = project(t)
+  write('world.wit', `package bench:debug;
+world service {
+    export inspect: func(message: string) -> string;
+    export expose: func(message: string) -> error-context;
+    export release: func(reason: error-context);
+}`)
+  write('main.te', `import { WitErrorContext } from "./api";
+
+export fn inspect(message: string): string {
+    const context = WitErrorContext.make(message);
+    const text = context.debugMessage();
+    context.release();
+    return text;
+}
+
+export fn expose(message: string): WitErrorContext => WitErrorContext.make(message);
+export fn release(reason: WitErrorContext) { reason.release(); }`)
+  generate()
+  assert.equal(invoke('api', 'inspect("résumé 🪐")'), '"résumé 🪐"')
+})
+
+test('bare Wasm evaluates scalar arguments and owned field defaults without leaking', t => {
+  const { write, core } = project(t)
+  write('defaults.te', `fn amount(a:i32,b:i32=10,c:i32=3):i32=>a+b*c;
+export native fn total(a:i32):i32=>amount(a);
+fn read(n:&i32):i32=>n;
+fn accept(n:&move i32):i32=>n;
+export native fn test(n:i32):i32=>accept(read(n));
+
+struct Person {
+    name: string = "Guest";
+    score: i32 = 3;
+}
+
+export native fn defaults(): i32 {
+    const person = new Person {};
+    return i32(person.name.length) * person.score;
+}`)
+  const { total, test, defaults, memory } = core('defaults')
+  assert.equal(total(12), 42)
+  assert.equal(test(42), 42)
+  assert.equal(defaults(), 15)
+  const before = memory.buffer.byteLength
+  for (let i = 0; i < 32768; i++) assert.equal(defaults(), 15)
+  assert.equal(memory.buffer.byteLength, before)
+})

@@ -139,6 +139,10 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         }
     }
 
+    if out.g.seen.contains_key(&Type::ErrorContext) {
+        out.g.ty(r, Type::String, 0)?;
+        out.error_context()?;
+    }
     let mut wires=out.g.seen.iter().filter(|(t,_)| {
         !matches!(t,Type::Id(id) if matches!(r.types[*id].kind,Kind::Type(_)|Kind::Handle(_)))
     }).map(|(t,v)|(v.stem.clone(),*t)).collect::<Vec<_>>();

@@ -132,7 +132,7 @@ impl Generator {
         let mut t = Ty::new(name);
         if self.guest {
             self.add_type(&format!(
-                "export struct {name} {{\n    handle: u32;\n}}\n\n"
+                "export struct {name} {{\n    private handle: u32;\n}}\n\n"
             ))?;
             t.handle = true;
             t.own = true;
@@ -141,7 +141,7 @@ impl Generator {
                 let mut mapped = Ty::new(&borrowed);
                 mapped.handle = true;
                 self.add_type(&format!(
-                    "export struct {borrowed} {{\n    handle: u32;\n}}\n\n"
+                    "export struct {borrowed} {{\n    private handle: u32;\n}}\n\n"
                 ))?;
                 self.guest_borrows.insert(t.stem.clone(), mapped);
             }

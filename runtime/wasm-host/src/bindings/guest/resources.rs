@@ -216,3 +216,52 @@ fn _end{borrowed}(p: u32) {{ unsafe _drop{name}(_load32(p)); }}
         self.block(&code)
     }
 }
+
+impl Guest<'_> {
+    pub(super) fn error_context(&mut self) -> Result<()> {
+        for (name, raw, args, ret) in [
+            (
+                "createContext",
+                "[error-context-new-utf16]",
+                "p: u32, size: u32",
+                "u32",
+            ),
+            (
+                "debugContext",
+                "[error-context-debug-message-utf16]",
+                "handle: u32, p: u32",
+                "void",
+            ),
+            ("dropContext", "[error-context-drop]", "handle: u32", "void"),
+        ] {
+            self.imported(name, "$root", raw)?;
+            writeln!(
+                self.foreign,
+                "import native fn _{name}({args}): {ret} from \"wasm/teyra.wit\" as \"{name}\";"
+            )?;
+        }
+        self.block(
+            r#"export fn WitErrorContext.make(message: &string): WitErrorContext {
+    const saved = _mark();
+    const p = _allocate(8);
+    _putString(p, message);
+    const handle = unsafe _createContext(_load32(p), _load32(p + 4));
+    _rewind(saved);
+    return new WitErrorContext { handle: handle };
+}
+
+export fn WitErrorContext.debugMessage(self: &Self): string {
+    const saved = _mark();
+    const p = _allocate(8);
+    unsafe _debugContext(self.handle, p);
+    const text = _getString(p);
+    _rewind(saved);
+    return text;
+}
+
+export fn WitErrorContext.release(self: &move Self): void => unsafe _dropContext(self.handle);
+
+"#,
+        )
+    }
+}

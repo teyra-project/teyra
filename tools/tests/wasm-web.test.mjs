@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 
@@ -86,9 +86,11 @@ test('browser load reuses compiled modules and isolates imports, instances and m
     core.push(instance.exports)
     return instance
   }
-  const direct = sync.instantiate(name => new WebAssembly.Module(readFileSync(file('counter/' + name))), {}, instantiate)
+  const resolve = name => new WebAssembly.Module(readFileSync(file('counter/' + name)))
+  const direct = sync.instantiate(resolve, {}, instantiate)
   assert.equal(direct.bump(2), 2)
   assert.throws(() => sync.instantiate(async () => {}, {}), /compiled WebAssembly.Module/)
+  assert.throws(() => sync.instantiate(resolve, {}, async () => {}), /synchronous instantiateCore/)
   assert.equal(seen.length, 2)
   const loaded = await sync.load(undefined, instantiate)
   assert.equal(direct.bump(3), 5)
@@ -189,4 +191,34 @@ test('the zero-offset fix leaves copied examples and ambiguous declarations unto
     await build(name, counter, [], { TEYRA_JCO: file('shim/dist/jco.js') })
     assert.equal(readFileSync(file(name + '/component.js'), 'utf8'), data + (expected ?? code) + tail)
   }
+})
+
+test('production browser assets omit source paths in plain text and encoded LLVM symbols', {
+  skip: !process.env.TEYRA_CLANG && !process.env.WASI_SDK_PATH && 'set WASI_SDK_PATH or TEYRA_CLANG for LLVM',
+}, t => {
+  const { file, write, run } = project(t)
+  // Recursion at -O0 keeps a private function and its source-qualified name
+  // alive until the final link. Exercise release stripping independently of DCE.
+  write('module.te', 'fn sum(n:i32):i32 { if n<1 { return 0; } return sum(n - 1)+n; }\n' +
+    'export native fn total(n:i32):i32 => sum(n);')
+  write('math.wit', 'package sample:math;\nworld lib { export total: func(n: s32) -> s32; }')
+  run(cli, ['component', 'build', 'module.te', '--wit', 'math.wit', '--world', 'lib', '--wasm-backend', 'llvm',
+    '--prod', '--wasm-opt', '0', '-o', 'module.wasm'])
+  run(cli, ['component', 'web', 'module.wasm', '-o', 'web'])
+  const assets = readdirSync(file('web'), { withFileTypes: true }).filter(f => f.isFile()).map(f => join('web', f.name))
+  assert.ok(assets.some(name => name.endsWith('.core.wasm')))
+  // The temporary directory's random basename survives path canonicalization.
+  const marker = basename(file('.'))
+  const leaks = []
+  for (const asset of ['module.wasm', ...assets]) {
+    const bytes = readFileSync(file(asset))
+    if (bytes.includes(marker)) leaks.push(asset + ' contains a source path')
+    if (bytes.includes(Buffer.from(marker, 'utf16le'))) leaks.push(asset + ' contains a UTF-16 path')
+    for (const [, hex] of bytes.toString('latin1').matchAll(/vf_([0-9a-f]+)/gi)) {
+      if (!Buffer.from(hex, 'hex').includes(marker)) continue
+      leaks.push(asset + ' contains a path in an LLVM symbol')
+      break
+    }
+  }
+  assert.deepEqual(leaks, [])
 })

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -36,11 +36,20 @@ function project(t) {
     assert.equal(p.status, 1, p.error?.message ?? p.stdout + p.stderr)
     assert.match(p.stderr + p.stdout, pattern)
   }
+  const checkRelease = name => {
+    const bytes = readFileSync(join(cwd, name + '.wasm'))
+    for (const value of new Set([cwd, realpathSync(cwd)])) {
+      assert.equal(bytes.includes(Buffer.from(value)), false, 'debug paths leaked into ' + name)
+      assert.equal(bytes.includes(Buffer.from(value).toString('hex')), false,
+                   'mangled build paths leaked into ' + name)
+    }
+    return bytes
+  }
   const build = (name, ...args) => ['build', name + '.te', '--lib', '--target', 'wasm32-unknown-unknown',
                                    '--prod', '-o', name + '.wasm', ...args]
   const core = name => {
     ok(...build(name))
-    const binary = readFileSync(join(cwd, name + '.wasm'))
+    const binary = checkRelease(name)
     const module = new WebAssembly.Module(binary)
     assert.deepEqual(WebAssembly.Module.imports(module), [])
     return new WebAssembly.Instance(module).exports
@@ -50,6 +59,7 @@ function project(t) {
     component('bindings', 'world.wit', '--guest', source, ...world, '-o', name + '.te')
     component('build', name + '.te', '--wit', 'world.wit', ...world, '--guest', '--prod', '-o', name + '.wasm')
     component('targets', name + '.wasm', '--wit', 'world.wit', ...world)
+    checkRelease(name)
   }
   const invoke = (name, expr) => component('run', name + '.wasm', '--invoke', expr)
   const web = async (name, imports = {}) => {
@@ -390,8 +400,8 @@ fn main(): int => match run() {
   ok('run', 'use.te', '--memory-check', '--', env.TEYRA_WASM_PROVIDER)
 })
 
-test('async exports preserve WIT and return immediate results including strings', guest, t => {
-  const { write, component, generate, invoke } = project(t)
+test('async exports use task.return, including strings in the browser bindings', guest, async t => {
+  const { cwd, write, component, generate, invoke, web } = project(t)
   write('world.wit', `package test:task;
 world operations {
   export echo: async func(s: string) -> string;
@@ -403,6 +413,14 @@ export fn double(n: u32): u32 => n * 2;`)
   assert.match(component('wit', 'api.wasm'), /export double: async func/)
   assert.equal(invoke('api', 'double(21)'), '42')
   assert.equal(invoke('api', 'echo("Ю🪐")'), '"Ю🪐"')
+  const printed = spawnSync(env.WASM_TOOLS || 'wasm-tools', ['print', 'api.wasm'],
+                            { cwd, env, encoding: 'utf8', timeout: 30000, maxBuffer: 8388608 })
+  assert.equal(printed.status, 0, printed.error?.message ?? printed.stderr)
+  assert.match(printed.stdout, /\(canon task\.return /)
+  assert.match(printed.stdout, /\(canon lift .* async \(callback /)
+  const api = await web('api')
+  assert.equal(await api.double(21), 42)
+  for (let i = 0; i < 128; i++) assert.equal(await api.echo('Ю🪐' + i), 'Ю🪐' + i)
 })
 
 test('guests create, inspect and release error contexts through the canonical ABI', guest, t => {
@@ -604,4 +622,30 @@ export fn verify(): u32 {
   generate()
   component('plug', 'api.wasm', '--plug', 'reader.wasm', '-o', 'composed.wasm')
   assert.equal(invoke('composed', 'verify()'), '42')
+})
+
+test('task.return supports an empty result, a joined sum, multiple lanes and an indirect record', guest, t => {
+  const { write, generate, invoke } = project(t)
+  write('world.wit', `package bench:indirect;
+interface records {
+    record big { n0: u32, n1: u32, n2: u32, n3: u32, n4: u32, n5: u32, n6: u32, n7: u32, n8: u32, n9: u32, n10: u32, n11: u32, n12: u32, n13: u32, n14: u32, n15: u32, n16: u32, n17: u32 }
+}
+world app {
+    use records.{big};
+    export large: async func(recorded: big) -> big;
+    export say: async func();
+    export word: async func(a: string) -> result<string,u64>;
+    export pair: async func(n: u32) -> tuple<u32, s32, f64, string>;
+}`)
+  write('main.te', `import { Big, WitTuple } from "./api";
+export fn large(recorded: Big): Big => recorded;
+export fn say() {}
+export fn word(a: string): Result<string,u64> => Ok(a);
+export fn pair(n: u32): WitTuple => new WitTuple { item0: n, item1: -7, item2: 4.25, item3: "Ю" };`)
+  generate()
+  const record = '{' + Array.from({ length: 18 }, (_, i) => `n${i}: ${i}`).join(', ') + '}'
+  assert.equal(invoke('api', 'say()'), '()')
+  assert.equal(invoke('api', 'word("Ю🪐")'), 'ok("Ю🪐")')
+  assert.equal(invoke('api', 'pair(42)'), '(42, -7, 4.25, "Ю")')
+  assert.equal(invoke('api', `large(${record})`), record)
 })

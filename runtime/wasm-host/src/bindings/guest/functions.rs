@@ -54,8 +54,14 @@ impl Guest<'_> {
             ret.as_ref().map_or("void", |t| t.text.as_str())
         );
         self.channels(f, interface, export)?;
+        let asynchronous = export && f.kind.is_async();
+        let abi = if asynchronous {
+            ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback)
+        } else {
+            ABI
+        };
         let variant = if export {
-            AbiVariant::GuestExport
+            abi.export_variant()
         } else {
             AbiVariant::GuestImport
         };
@@ -86,7 +92,7 @@ impl Guest<'_> {
         if export {
             let symbol = |kind| {
                 self.r.wasm_export_name(
-                    ABI,
+                    abi,
                     WasmExport::Func {
                         interface,
                         func: f,
@@ -95,18 +101,31 @@ impl Guest<'_> {
                 )
             };
             let normal = symbol(WasmExportKind::Normal);
-            let post = symbol(WasmExportKind::PostReturn);
+            let other = if asynchronous {
+                symbol(WasmExportKind::Callback)
+            } else {
+                symbol(WasmExportKind::PostReturn)
+            };
             self.exported(&format!("teyraGuest{i}"), &normal)?;
-            self.exported(&format!("teyraPost{i}"), &post)?;
             self.handlers.push(format!("{method} as _impl{i}"));
             self.g.reserve(typed.len())?;
             writeln!(self.signatures, "// {typed}")?;
             self.block(&format!("export native fn teyraGuest{i}{core} {{\n"))?;
-            self.handler(i, &layout, f.result)?;
-            let after = signature(&sig.results, None);
-            self.block(&format!(
-                "}}\n\nexport native fn teyraPost{i}{after} => _rewind(0);\n\n"
-            ))?;
+            if asynchronous {
+                self.exported(&format!("teyraCallback{i}"), &other)?;
+                let ret = self.task_return(i, interface, f)?;
+                self.handler(i, &layout, f.result, Some(&ret))?;
+                self.block(&format!(
+                    "}}\n\nexport native fn teyraCallback{i}(event: u32, index: u32, payload: u32): u32 {{\n    _invalid();\n    return u32(0);\n}}\n\n"
+                ))?;
+            } else {
+                self.exported(&format!("teyraPost{i}"), &other)?;
+                self.handler(i, &layout, f.result, None)?;
+                let after = signature(&sig.results, None);
+                self.block(&format!(
+                    "}}\n\nexport native fn teyraPost{i}{after} => _rewind(0);\n\n"
+                ))?;
+            }
         } else {
             let (module, field) = self
                 .r
@@ -124,7 +143,75 @@ impl Guest<'_> {
         Ok(())
     }
 
-    fn handler(&mut self, id: usize, layout: &Layout, result: Option<Type>) -> Result<()> {
+    // Canonical task.return takes the result as one lowered *parameter*.
+    // This permits more flat lanes than a synchronous function result.
+    fn task_return(
+        &mut self,
+        id: usize,
+        interface: Option<&WorldKey>,
+        f: &Function,
+    ) -> Result<String> {
+        let mut reply = f.clone();
+        reply.kind = wit_parser::FunctionKind::Freestanding;
+        reply.params.clear();
+        if let Some(ty) = reply.result.take() {
+            reply.params.push(wit_parser::Param {
+                name: "value".into(),
+                ty,
+                span: Default::default(),
+            });
+        }
+        let sig = self
+            .r
+            .wasm_signature(self.world, AbiVariant::GuestImport, &reply);
+        let module = match interface {
+            Some(key) => format!("[export]{}", self.r.name_world_key(key)),
+            None => "[export]$root".to_string(),
+        };
+        let raw = format!("taskReturn{id}");
+        self.imported(&raw, &module, &format!("[task-return]{}", f.name))?;
+        let decl = format!(
+            "import native fn _{raw}{} from \"wasm/teyra.wit\" as \"{raw}\";\n",
+            signature(&sig.params, None)
+        );
+        self.g.reserve(decl.len())?;
+        self.foreign.push_str(&decl);
+        let mut code = String::new();
+        let mut args = vec![];
+        if let Some(t) = f.result {
+            if sig.indirect_params {
+                args.push("_reply".to_owned());
+            } else if !sig.params.is_empty() {
+                writeln!(
+                    code,
+                    "    const _result = _allocate({});",
+                    sig.params.len() * 8
+                )?;
+                code.push_str(
+                    &self
+                        .transfer(&[(0, t)], sig.params.len(), false)?
+                        .replace("_area", "_reply")
+                        .replace("_slots", "_result"),
+                );
+                for (i, ty) in sig.params.iter().enumerate() {
+                    args.push(format!("_load{}(_result + {})", lane(*ty).1, i * 8));
+                }
+            }
+        }
+        writeln!(code, "    unsafe _{raw}({});", args.join(", "))?;
+        // An immediately completed callback has no outstanding borrows or
+        // buffers. All results were lifted before task.return came back.
+        code.push_str("    _rewind(0);\n    return u32(0);\n");
+        Ok(code)
+    }
+
+    fn handler(
+        &mut self,
+        id: usize,
+        layout: &Layout,
+        result: Option<Type>,
+        task_return: Option<&str>,
+    ) -> Result<()> {
         let mut body = String::new();
         if layout.indirect {
             writeln!(body, "    const _area = a0;")?;
@@ -163,7 +250,9 @@ impl Guest<'_> {
                 "    const _value = {call};\n{finish}    const _reply = _allocate({size});"
             )?;
             writeln!(body, "    _put{}(_reply, _value);", self.ty(t).stem)?;
-            if layout.retptr {
+            if let Some(ret) = task_return {
+                body.push_str(ret);
+            } else if layout.retptr {
                 writeln!(body, "    return _reply;")?;
             } else if let Some(ty) = layout.result {
                 writeln!(body, "    const _result = _allocate(8);")?;
@@ -172,6 +261,9 @@ impl Guest<'_> {
             }
         } else {
             writeln!(body, "    {call};\n{finish}")?;
+            if let Some(ret) = task_return {
+                body.push_str(ret);
+            }
         }
         self.block(&body)
     }

@@ -187,8 +187,10 @@ diagnostics, formatting and go to definition for symbols, imports and JSX compon
 With the compiler from `main`, run `teyra run --dev` in an app project with desktop or
 mobile targets. The session starts the default target. Press **d** for the desktop,
 **i** for a physical iPhone or iPad, **s** for the iOS simulator, **a** for Android
-or **m** to choose a device with the arrow keys and Enter. Each target keeps its own
-hot reload state. Press **r** to restart all active apps, **h** for shortcuts or
+or **m** to choose a device with the arrow keys and Enter. Press **Shift+I**,
+**Shift+S** or **Shift+A** to choose a device on a specific platform. You can add
+multiple devices. Each target keeps its own hot reload state. Press **r** to
+restart all active apps, **h** for shortcuts and active targets or
 **q** to end the session. A manual restart resets in-memory app state.
 
 ```sh

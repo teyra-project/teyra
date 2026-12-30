@@ -17,6 +17,7 @@ from device_picker_gate import android_fixture
 # Keep the real UI/HMR lowering and a live process. No window, simulator,
 # network connection, signing or real Android installation is needed.
 APP = '''import { eprint } from "std/io";
+import { toString } from "std/text";
 import { Column, Node } from "std/ui";
 import { UIApplication } from "std/ui/application";
 
@@ -31,7 +32,7 @@ fn main(): int {
         let app = new UIApplication { title: "probe", view: view };
         return app.start();
     }
-    eprint("desktop-start " + label());
+    eprint("desktop-start " + label() + " pid=" + toString(unsafe pid()) + ".");
     while true {
         const _ = unsafe pauseMicros(u32(50000));
     }
@@ -74,12 +75,42 @@ class Console:
             for attrs in (after, self.before):
                 attrs[3] &= ~getattr(termios, "PENDIN", 0)
             assert after == self.before, "session did not restore terminal"
+            for pid in set(re.findall(rb"desktop-start \w+ pid=(\d+)\.", self.log)):
+                assert_exited(int(pid))
         finally:
             if self.proc.poll() is None:
                 self.proc.kill()
                 self.proc.wait()
             os.close(self.master)
             os.close(self.slave)
+
+
+def assert_exited(pid):
+    # On Darwin a killed grandchild can briefly exist while launchd reaps it.
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(.025)
+    raise AssertionError(("test child survived session", pid))
+
+
+def blocked_build(cli, root):
+    env, calls = android_fixture(root)
+    manifest = json.loads((root / "project.json").read_text())
+    manifest["defaultTarget"] = "phone"
+    (root / "project.json").write_text(json.dumps(manifest))
+    (root / "android/gradlew").write_text(
+        'echo $$ > "$CALLS"\necho building-probe >&2\nexec /bin/sleep 12\n'
+    )
+    term = Console(cli, root, env, [])
+    try:
+        term.until(b"building-probe", 10)
+    finally:
+        term.finish()
+    assert_exited(int(calls.read_text().strip()))
 
 
 def check(cli, root):
@@ -101,7 +132,7 @@ def check(cli, root):
     try:
         term.until(b"reload all")
         term.until(b"ready from cache")
-        term.until(b"desktop-start first", 150)
+        term.until(rb"desktop-start first pid=\d+\.", 150)
         term.send(b"d")
         term.until(b"already running")
         term.send(b"m")
@@ -124,7 +155,7 @@ def check(cli, root):
         (root/"main.te").write_text(APP.replace('"first"', '"second"'))
         term.until(b"mobile dev .*restarted application")
         term.send(b"r")
-        term.until(b"desktop-start second", 90)
+        term.until(rb"desktop-start second pid=\d+\.", 90)
         assert calls.read_text().count("-s pixel-2 install -r") == 2
     finally:
         term.finish()
@@ -145,18 +176,22 @@ def check(cli, root):
         term.send(b"a")
         term.until(b"mobile rebuild .*watching")
         assert "-s emulator-5554 install -r" in calls.read_text()
-        term.send(b"m")
+        term.send(b"A")
         term.until(b"Enter select")
         term.send(b"\x1b[A\r")
         term.until(b"already running")
         assert calls.read_text().count("install -r") == 2
-        term.send(b"h")
+        term.send(b"?")
         term.until(b"reload all")
+        term.until(b"choose a device for one platform")
+        term.until(b"android .*Small Phone")
     finally:
         term.finish(b"\x03")
     print("verified interactive and explicit targets, selection, reload, recovery and cleanup")
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="teyra-blocked-session-") as tmp:
+        blocked_build(Path(sys.argv[1]).resolve(strict=True), Path(tmp))
     with tempfile.TemporaryDirectory(prefix="teyra-session-") as tmp:
         check(Path(sys.argv[1]).resolve(strict=True), Path(tmp))

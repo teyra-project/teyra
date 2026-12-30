@@ -38,7 +38,11 @@ pub(super) fn process(op: &str, request: &Value, bytes: &[u8]) -> Result<Reply> 
         .select_world(&[id], world)
         .map_err(|e| format_err!("{e:#}"))?;
     if op == "bindings" {
-        let source = crate::bindings::generate(&package, world)?;
+        let source = if let Some(guest) = request["guest"].as_str().filter(|s| !s.is_empty()) {
+            crate::bindings::guest::generate(&package, world, guest)?
+        } else {
+            crate::bindings::generate(&package, world)?
+        };
         return Ok(Reply::Bytes(source.into_bytes()));
     }
     if op == "targets" {
@@ -50,8 +54,14 @@ pub(super) fn process(op: &str, request: &Value, bytes: &[u8]) -> Result<Reply> 
         bytes.starts_with(b"\0asm\x01\0\0\0"),
         "expected a core module to wrap"
     );
-    let mut core = bytes.to_vec();
-    embed_component_metadata(&mut core, &package, world, StringEncoding::UTF8, false)
+    let (mut core, encoding) =
+        if let Some(guest) = request["guest"].as_str().filter(|s| !s.is_empty()) {
+            let source = crate::bindings::guest::generate(&package, world, guest)?;
+            (guest_core(bytes, &source)?, StringEncoding::UTF16)
+        } else {
+            (bytes.to_vec(), StringEncoding::UTF8)
+        };
+    embed_component_metadata(&mut core, &package, world, encoding, false)
         .map_err(|e| format_err!("{e:#}"))?;
     let result = ComponentEncoder::default()
         .module(&core)
@@ -66,4 +76,96 @@ pub(super) fn process(op: &str, request: &Value, bytes: &[u8]) -> Result<Reply> 
     targets(&package, world, &result, false)
         .map_err(|e| format_err!("wrapped interface: {e:#}"))?;
     Ok(Reply::Bytes(result))
+}
+
+// The same manifest drives 'component build --guest' and in-process wrapping.
+// In the latter case regenerate it in memory from the trusted contract. Only
+// rename functions, preserving sections, signatures, and all index spaces.
+fn guest_core(bytes: &[u8], source: &str) -> Result<Vec<u8>> {
+    use std::collections::{HashMap, HashSet};
+    use wasm_encoder::{EntityType, ExportKind, ExportSection, ImportSection, Module, RawSection};
+    use wasmparser::{ExternalKind, Parser, Payload, TypeRef};
+    let mut exports = HashMap::new();
+    let mut imports = HashMap::new();
+    for line in source.lines().skip(1).take_while(|l| *l != "// end") {
+        let (key, target) = line
+            .split_once('=')
+            .ok_or_else(|| format_err!("missing WIT name mapping"))?;
+        if let Some(symbol) = key.strip_prefix("// export ") {
+            ensure!(
+                exports.insert(symbol, target).is_none(),
+                "duplicate WIT alias"
+            );
+        } else {
+            let symbol = key
+                .strip_prefix("// import ")
+                .ok_or_else(|| format_err!("invalid WIT name mapping"))?;
+            ensure!(
+                imports.insert(symbol, target).is_none(),
+                "duplicate WIT import"
+            );
+        }
+    }
+    let mut module = Module::new();
+    let mut seen = HashSet::new();
+    for item in Parser::new(0).parse_all(bytes) {
+        let section = item?;
+        match section {
+            Payload::ImportSection(items) => {
+                let mut section = ImportSection::new();
+                for item in items.into_imports() {
+                    let item = item?;
+                    let TypeRef::Func(index) = item.ty else {
+                        return Err(format_err!("expected a function-only guest import section"));
+                    };
+                    let key = format!("{}.{}", item.module, item.name);
+                    let (owner, name) = if let Some(target) = imports.get(key.as_str()) {
+                        ensure!(seen.insert(key), "duplicate canonical guest import");
+                        target.split_once('#').unwrap_or(("$root", target))
+                    } else {
+                        (item.module, item.name)
+                    };
+                    section.import(owner, name, EntityType::Function(index));
+                }
+                module.section(&section);
+            }
+            Payload::ExportSection(items) => {
+                let mut section = ExportSection::new();
+                for entry in items {
+                    let item = entry?;
+                    let name = if let Some(target) = exports.remove(item.name) {
+                        ensure!(item.kind == ExternalKind::Func, "expected a guest function");
+                        target
+                    } else {
+                        item.name
+                    };
+                    let kind = match item.kind {
+                        ExternalKind::Func => ExportKind::Func,
+                        ExternalKind::Global => ExportKind::Global,
+                        ExternalKind::Table => ExportKind::Table,
+                        ExternalKind::Memory => ExportKind::Memory,
+                        ExternalKind::Tag => ExportKind::Tag,
+                        _ => return Err(format_err!("unsupported core export kind")),
+                    };
+                    section.export(name, kind, item.index);
+                }
+                module.section(&section);
+            }
+            _ => {
+                if let Some((id, range)) = section.as_section() {
+                    module.section(&RawSection {
+                        id,
+                        data: bytes
+                            .get(usize::try_from(range.start)?..usize::try_from(range.end)?)
+                            .ok_or_else(|| format_err!("invalid core section extent"))?,
+                    });
+                }
+            }
+        }
+    }
+    ensure!(
+        exports.is_empty(),
+        "core module does not match the generated guest interface"
+    );
+    Ok(module.finish())
 }

@@ -1,0 +1,173 @@
+//! Canonical-ABI adapter for a Teyra implementation of a WIT world.
+//! Layouts and core signatures always come from the same resolved world.
+//! The application only sees value types. No Teyra heap pointers cross the ABI.
+mod flat;
+mod functions;
+mod resources;
+mod support;
+mod values;
+
+use super::*;
+use std::fmt::Write;
+use wasmtime::format_err;
+use wit_parser::{
+    Int, LiftLowerAbi, ManglingAndAbi, SizeAlign, WasmExport, WasmExportKind, WasmImport, WorldKey,
+    abi::{AbiVariant, WasmType},
+};
+use wit_parser::{ResourceIntrinsic, TypeId};
+const ABI: ManglingAndAbi = ManglingAndAbi::Legacy(LiftLowerAbi::Sync);
+const MAX_ARENA: usize = 131072;
+
+struct Guest<'a> {
+    r: &'a Resolve,
+    world: WorldId,
+    sizes: SizeAlign,
+    g: Generator,
+    manifest: String,
+    foreign: String,
+    handlers: Vec<String>,
+    signatures: String,
+    adapters: String,
+    serial: usize,
+    aliases: usize,
+    resources: HashSet<TypeId>,
+    borrowed: HashMap<Type, bool>,
+}
+
+impl Guest<'_> {
+    fn exported(&mut self, name: &str, target: &str) -> Result<()> {
+        self.add_alias(false, name, target)
+    }
+    fn imported(&mut self, name: &str, module: &str, field: &str) -> Result<()> {
+        let target = if module == "$root" {
+            checked(field)?.to_owned()
+        } else {
+            format!("{}#{}", checked(module)?, checked(field)?)
+        };
+        self.add_alias(true, &format!("teyra.wit.{name}"), &target)
+    }
+    fn add_alias(&mut self, import: bool, name: &str, target: &str) -> Result<()> {
+        ensure!(self.aliases < 4096, "too many WIT guest aliases");
+        ensure!(
+            target.len() <= 1536 && target.split('#').all(|s| checked(s).is_ok()),
+            "unsupported canonical ABI symbol"
+        );
+        self.aliases += 1;
+        let kind = if import { "import" } else { "export" };
+        let line = format!("// {kind} {name}={target}\n");
+        self.g.reserve(line.len())?;
+        self.manifest.push_str(&line);
+        Ok(())
+    }
+
+    fn ty(&self, t: Type) -> &Ty {
+        &self.g.seen[&t]
+    }
+
+    fn layout(&self, ty: Type) -> Result<usize> {
+        let size = self.sizes.size(&ty).size_wasm32();
+        ensure!(size <= MAX_ARENA, "WIT value exceeds the guest arena");
+        Ok(size)
+    }
+
+    fn block(&mut self, s: &str) -> Result<()> {
+        self.g.reserve(s.len())?;
+        self.adapters.push_str(s);
+        Ok(())
+    }
+}
+
+pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
+    // The module is interpreted relative to the generated source. Only the
+    // caller may provide it. WIT names cannot select a local module.
+    ensure!(
+        module.len() <= 512
+            && (module.starts_with("./") || module.starts_with("../"))
+            && module.split('/').all(|p| !p.is_empty()
+                && p.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)))
+            && !matches!(module.rsplit('/').next(), Some("." | "..")),
+        "--guest expects a relative Teyra module such as ./main"
+    );
+    let mut sizes = SizeAlign::default();
+    sizes
+        .fill(r, world)
+        .map_err(|e| format_err!("WIT layout: {e:#}"))?;
+    let mut g = generator();
+    g.guest = true;
+    let mut out = Guest {
+        r,
+        world,
+        sizes,
+        g,
+        manifest: "// @teyra-wit-guest v1 utf16\n".into(),
+        foreign: String::new(),
+        handlers: vec![],
+        signatures: String::new(),
+        adapters: String::new(),
+        serial: 0,
+        aliases: 0,
+        resources: HashSet::new(),
+        borrowed: HashMap::new(),
+    };
+    let w = &r.worlds[world];
+    for (items, export) in [(&w.exports, true), (&w.imports, false)] {
+        for (key, item) in items {
+            match item {
+                WorldItem::Function(f) => out.function(f, None, "", export)?,
+                WorldItem::Interface { id, .. } => {
+                    let iface = &r.interfaces[*id];
+                    let path = r.name_world_key(key);
+                    let prefix = checked(iface.name.as_deref().unwrap_or(&path))?;
+                    for f in iface.functions.values() {
+                        out.function(f, Some(key), prefix, export)?;
+                    }
+                    for ty in iface.types.values() {
+                        out.g.ty(r, Type::Id(*ty), 0)?;
+                        if matches!(r.types[*ty].kind, Kind::Resource) {
+                            out.resource(*ty, Some(key), export)?;
+                        }
+                    }
+                }
+                WorldItem::Type { id, .. } => {
+                    out.g.ty(r, Type::Id(*id), 0)?;
+                    if matches!(r.types[*id].kind, Kind::Resource) {
+                        out.resource(*id, None, export)?;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut wires=out.g.seen.iter().filter(|(t,_)| {
+        !matches!(t,Type::Id(id) if matches!(r.types[*id].kind,Kind::Type(_)|Kind::Handle(_)))
+    }).map(|(t,v)|(v.stem.clone(),*t)).collect::<Vec<_>>();
+    wires.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, t) in wires {
+        out.values(t)?;
+        out.walk_borrows(t)?;
+    }
+    let mut source = out.manifest;
+    source.push_str("// end\n// Implement these functions in the selected module. Regenerate this file when the WIT changes.\n");
+    source.push_str(&out.signatures);
+    source.push('\n');
+    if !out.handlers.is_empty() {
+        writeln!(
+            source,
+            "import {{ {} }} from \"{module}\";",
+            out.handlers.join(", ")
+        )?;
+    }
+    if out.g.seen.contains_key(&Type::String) || out.g.seen.contains_key(&Type::Char) {
+        source.push_str("import { codeUnitAt, fromCodeUnits } from \"std/text\";\n");
+    }
+    source.push_str(&out.foreign);
+    source.push_str(&support::helpers());
+    if out.g.seen.contains_key(&Type::String) || out.g.seen.contains_key(&Type::Char) {
+        source.push_str(support::TEXT);
+    }
+    source.push_str(&out.g.types);
+    source.push_str(&out.adapters);
+    ensure!(source.len() <= MAX_CODE, "generated bindings exceed 4 MiB");
+    Ok(source)
+}

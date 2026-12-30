@@ -2,6 +2,7 @@
 //! Never interpolate comments, source text or arbitrary string literals.
 mod codecs;
 mod functions;
+pub mod guest;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use wasmtime::{Result, bail, ensure};
@@ -186,6 +187,8 @@ impl Ty {
 }
 #[derive(Default)]
 struct Generator {
+    guest: bool,
+    guest_borrows: HashMap<String, Ty>,
     names: Names,
     methods: [Names; 2],
     seen: HashMap<Type, Ty>,
@@ -212,6 +215,9 @@ impl Generator {
     }
 
     fn codec(&mut self, ty: &Ty, encode: &str, decode: &str) -> Result<()> {
+        if self.guest {
+            return Ok(());
+        }
         let name = &ty.stem;
         let te = &ty.text;
         let body = format!(
@@ -241,6 +247,13 @@ impl Generator {
                         Handle::Borrow(i) => (*i, false),
                     };
                     let mut target = self.ty(r, Type::Id(id), next)?;
+                    if self.guest && !own {
+                        target = self
+                            .guest_borrows
+                            .get(&target.stem)
+                            .ok_or_else(|| wasmtime::format_err!("missing borrowed resource type"))?
+                            .clone();
+                    }
                     target.own = own;
                     target
                 }
@@ -298,7 +311,7 @@ impl Generator {
     }
 }
 
-pub fn generate(r: &Resolve, id: WorldId) -> Result<String> {
+fn generator() -> Generator {
     let mut g = Generator::default();
     for name in [
         "Bindings",
@@ -336,6 +349,11 @@ pub fn generate(r: &Resolve, id: WorldId) -> Result<String> {
     g.methods[1].take("instance".into());
     g.methods[0].take("dispatch".into());
     g.methods[0].take("grants".into());
+    g
+}
+
+pub fn generate(r: &Resolve, id: WorldId) -> Result<String> {
+    let mut g = generator();
     let world = &r.worlds[id];
     for (items, export) in [(&world.exports, true), (&world.imports, false)] {
         for (key, item) in items {

@@ -130,6 +130,23 @@ impl Generator {
 
     fn handle(&mut self, name: &str, kind: &str, payload: Option<Option<Ty>>) -> Result<Ty> {
         let mut t = Ty::new(name);
+        if self.guest {
+            self.add_type(&format!(
+                "export struct {name} {{\n    handle: u32;\n}}\n\n"
+            ))?;
+            t.handle = true;
+            t.own = true;
+            if kind == "resource" {
+                let borrowed = self.names.take(format!("Borrowed{name}"));
+                let mut mapped = Ty::new(&borrowed);
+                mapped.handle = true;
+                self.add_type(&format!(
+                    "export struct {borrowed} {{\n    handle: u32;\n}}\n\n"
+                ))?;
+                self.guest_borrows.insert(t.stem.clone(), mapped);
+            }
+            return Ok(t);
+        }
         t.handle = true;
         t.own = true;
         self.uses
@@ -534,7 +551,8 @@ export fn {name}.poll(self: &Self, host: &WasmHost, limit: int): Result<{batch},
         );
         for key in items {
             let field = names.take(ident(key, false));
-            decl.push_str(&format!("    {field}: bool = false;\n"));
+            let initial = if self.guest { "" } else { " = false" };
+            decl.push_str(&format!("    {field}: bool{initial};\n"));
             encode.push_str(&format!(
                 "    if value.{field} {{ items.push(Json.String(\"{key}\")); }}\n"
             ));

@@ -839,3 +839,76 @@ fn named_host_grants_also_satisfy_async_imports() {
     h.store.data_mut().callback = Some(plus_one);
     assert_eq!(call(&mut h, "client", "answer", json!([41])), json!([44]));
 }
+
+#[test]
+fn generated_guest_accepts_only_local_modules_and_wraps_verified_canonical_signatures() {
+    let mut h = host();
+    let source = "package test:wire; world service { export add-one: func(n: u32) -> u32; }";
+    let mut query = json!({"op":"bindings","source":source,"guest":"./user"});
+    let Reply::Bytes(text) = h.run(&query, &[]).unwrap() else {
+        panic!("expected source")
+    };
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("// export teyraGuest0=add-one\n"));
+    assert!(text.contains("// export fn addOne(n: u32): u32"));
+    assert!(text.contains("addOne as _impl0"));
+    for invalid in [
+        "other",
+        "/private/app",
+        ".//evil",
+        "../",
+        "./x\";\nimport x",
+        "./x\\ignore",
+    ] {
+        query["guest"] = json!(invalid);
+        assert!(h.run(&query, &[]).is_err());
+    }
+    query["guest"] = json!("./user");
+    query["op"] = json!("wrap");
+    let missing = wat::parse_str(
+        r#"(module (func (export "add-one") (param i32) (result i32) local.get 0))"#,
+    )
+    .unwrap();
+    assert!(h.run(&query, &missing).is_err());
+    let raw = wat::parse_str(
+        r#"(module
+        (func (export "teyraGuest0") (param i32)(result i32) local.get 0 i32.const 1 i32.add)
+        (func (export "teyraPost0") (param i32)))"#,
+    )
+    .unwrap();
+    let Reply::Bytes(component) = h.run(&query, &raw).unwrap() else {
+        panic!("expected a component")
+    };
+    h.run(&json!({"op":"load","name":"calc"}), &component)
+        .unwrap();
+    assert_eq!(call(&mut h, "calc", "add-one", json!([41])), json!([42]));
+}
+
+#[test]
+fn guest_preserves_imported_borrows_and_separates_own_representation() {
+    let mut h = host();
+    let source = r#"package test:resources;
+        interface local { resource key; value: func(k: borrow<key>) -> u32; }
+        interface external { resource ticket; }
+        world service {
+            import external;
+            use external.{ticket};
+            export local;
+            export run: func(input: list<option<borrow<ticket>>>);
+        }"#;
+    let Reply::Bytes(text) = h
+        .run(
+            &json!({"op":"bindings","source":source,"guest":"./service"}),
+            &[],
+        )
+        .unwrap()
+    else {
+        panic!("source")
+    };
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("BorrowedKey.representation"));
+    assert!(!text.contains("BorrowedTicket.representation"));
+    assert!(text.contains("fn _endBorrowedTicket("));
+    assert!(text.contains("_endWitList(_area + 0);"));
+    assert!(text.contains("fn destroyKey("));
+}

@@ -1,0 +1,113 @@
+use super::*;
+
+/// Keep raw imports local to the generated file. The compiler supplies
+/// range-checked LLVM definitions for this namespace, not host imports.
+pub(super) fn helpers() -> String {
+    let mut source = String::from(
+        r#"import native fn _markRaw(): u32 from "wasm/teyra.cabi" as "mark";
+import native fn _rewindRaw(value: u32): void from "wasm/teyra.cabi" as "rewind";
+import native fn _allocateRaw(bytes: u32): u32 from "wasm/teyra.cabi" as "allocate";
+import native fn _resizeRaw(old: u32, oldSize: u32, alignment: u32, size: u32): u32 from "wasm/teyra.cabi" as "resize";
+import native fn _trapRaw(): void from "wasm/teyra.cabi" as "trap";
+"#,
+    );
+    let mut helpers = String::from(
+        r#"
+export native fn cabi_realloc(old: u32, oldSize: u32, alignment: u32, size: u32): u32 =>
+    unsafe _resizeRaw(old, oldSize, alignment, size);
+
+fn _mark(): u32 => unsafe _markRaw();
+fn _rewind(offset: u32): void => unsafe _rewindRaw(offset);
+fn _allocate(size: u32): u32 => unsafe _allocateRaw(size);
+fn _invalid(): void => unsafe _trapRaw();
+
+"#,
+    );
+    for (op, suffix, ty) in [
+        ("8", "8", "u32"),
+        ("16", "16", "u32"),
+        ("32", "32", "u32"),
+        ("64", "64", "u64"),
+        ("8", "I8", "i32"),
+        ("16", "I16", "i32"),
+        ("32", "I32", "i32"),
+        ("64", "I64", "i64"),
+        ("F32", "F32", "f32"),
+        ("F64", "F64", "f64"),
+    ] {
+        let signed = if matches!(suffix, "I8" | "I16") {
+            "s"
+        } else {
+            ""
+        };
+        writeln!(source,"import native fn _read{suffix}(at: u32): {ty} from \"wasm/teyra.cabi\" as \"load{op}{signed}\";").unwrap();
+        writeln!(source,"import native fn _write{suffix}(at: u32, n: {ty}): void from \"wasm/teyra.cabi\" as \"store{op}\";").unwrap();
+        writeln!(
+            helpers,
+            "fn _load{suffix}(at: u32): {ty} => unsafe _read{suffix}(at);"
+        )
+        .unwrap();
+        writeln!(
+            helpers,
+            "fn _store{suffix}(at: u32, n: {ty}): void => unsafe _write{suffix}(at, n);"
+        )
+        .unwrap();
+    }
+    source.push_str(&helpers);
+    source.push_str("\n");
+    source
+}
+
+pub(super) const TEXT: &str = r#"fn _code(text: &string, i: int): u32 {
+    return match codeUnitAt(text, i) {
+        Ok(unit) => u32(unit),
+        Err(_) => { _invalid(); return u32(0); }
+    };
+}
+
+"#;
+
+pub(super) const STRING: &str = r#"fn _getString(p: u32): string {
+    const addr = _load32(p);
+    const count = _load32(p + 4);
+    if count > 65536 { _invalid(); }
+    let units: u16[] = [];
+    for (let i = 0; i < int(count); i += 1) {
+        units.push(u16(_load16(addr + u32(i) * 2)));
+    }
+    return fromCodeUnits(units);
+}
+
+fn _putString(p: u32, value: &string) {
+    if value.length > 65536 { _invalid(); }
+    const size = u32(value.length);
+    const addr = _allocate(size * 2);
+    _store32(p, addr);
+    _store32(p + 4, size);
+    for (let i = 0; i < value.length; i += 1) {
+        _store16(addr + u32(i) * 2, _code(value, i));
+    }
+}
+
+"#;
+pub(super) const CHAR: &str = r#"fn _getChar(p: u32): string {
+    const scalar = _load32(p);
+    if scalar > 1114111 || (scalar >= 55296 && scalar <= 57343) { _invalid(); }
+    if scalar <= 65535 { return fromCodeUnits([u16(scalar)]); }
+    const pair = scalar - 65536;
+    return fromCodeUnits([u16(pair / 1024 + 55296), u16(pair % 1024 + 56320)]);
+}
+
+fn _putChar(p: u32, value: &string) {
+    const first = _code(value, 0);
+    if value.length == 1 && (first < 55296 || first > 57343) {
+        _store32(p, first);
+        return;
+    }
+    if value.length != 2 || first < 55296 || first > 56319 { _invalid(); }
+    const second = _code(value, 1);
+    if second < 56320 || second > 57343 { _invalid(); }
+    _store32(p, (first - 55296) * 1024 + (second - 56320) + 65536);
+}
+
+"#;

@@ -13,6 +13,7 @@ fn main() -> Result<()> {
             .ok_or_else(|| format_err!("expected a WIT file, package directory or component"))?,
     );
     let mut world = None;
+    let mut guest = None;
     let mut output = None;
     while let Some(flag) = args.next() {
         let arg = args
@@ -22,6 +23,11 @@ fn main() -> Result<()> {
             world = Some(
                 arg.into_string()
                     .map_err(|_| format_err!("the world must be UTF-8"))?,
+            );
+        } else if flag == "--guest" && guest.is_none() {
+            guest = Some(
+                arg.into_string()
+                    .map_err(|_| format_err!("the module path must be UTF-8"))?,
             );
         } else if flag == "-o" && output.is_none() {
             output = Some(PathBuf::from(arg));
@@ -50,7 +56,11 @@ fn main() -> Result<()> {
             .map_err(|e| format_err!("{e:#}"))?;
         (r, w)
     };
-    let source = bindings::generate(&r, selected)?;
+    let source = if let Some(module) = guest {
+        bindings::guest::generate(&r, selected, &module)?
+    } else {
+        bindings::generate(&r, selected)?
+    };
     if let Some(out) = output {
         let mut f = std::fs::File::create_new(out)?;
         f.write_all(source.as_bytes())?;

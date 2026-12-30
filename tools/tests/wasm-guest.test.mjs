@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 
 const cli = process.env.TEYRA || 'teyra'
@@ -445,4 +445,124 @@ export native fn defaults(): i32 {
   const before = memory.buffer.byteLength
   for (let i = 0; i < 32768; i++) assert.equal(defaults(), 15)
   assert.equal(memory.buffer.byteLength, before)
+})
+
+test('channel copies release scratch storage on cancellation and observe a dropped peer', guest, t => {
+  const { write, generate, invoke } = project(t)
+  write('world.wit', `package test:signals;
+world actions {
+    export packets: func(s: stream<u32>) -> stream<u32>;
+    export answer: func(f: future<string>) -> future<string>;
+    export no-value: func(s: stream, f: future);
+    export input: func(s: stream<u32>, f: future<string>) -> string;
+    export verify: func() -> u32;
+}`)
+  write('main.te', `import { WitStream, WitStreamRead, WitFuture, WitFutureRead, WitStream2, WitFuture2, WitStreamWrite, WitFutureWrite } from "./api";
+
+export fn packets(s: WitStream): WitStream => s;
+export fn answer(f: WitFuture): WitFuture => f;
+export fn noValue(s: WitStream2, f: WitFuture2) {
+    s.release();
+    f.release();
+}
+
+export fn input(s: WitStream, f: WitFuture): string {
+    s.release();
+    const read = f.poll();
+    f.release();
+    return match read {
+        WitFutureRead.Value(value) => value,
+        _ => ""
+    };
+}
+
+export fn verify(): u32 {
+    let stream = WitStream.pipe();
+    const sr = stream.takeReader();
+    const sw = stream.takeWriter();
+    for (let i = 0; i < 256; i += 1) {
+        match sr.poll() {
+            WitStreamRead.Pending => {},
+            _ => { return u32(1); }
+        }
+        match sw.tryWrite(7) {
+            WitStreamWrite.Pending => {},
+            _ => { return u32(2); }
+        }
+    }
+    sw.close();
+    match sr.poll() {
+        WitStreamRead.Closed => {},
+        _ => { return u32(3); }
+    }
+    sr.release();
+    let future = WitFuture.pipe();
+    const fr = future.takeReader();
+    const fw = future.takeWriter();
+    match fr.poll() {
+        WitFutureRead.Pending => {},
+        _ => { return u32(4); }
+    }
+    fr.release();
+    match fw.tryWrite("😀") {
+        WitFutureWrite.Closed => {},
+        _ => { return u32(5); }
+    }
+    fw.close();
+    return u32(42);
+}`)
+  generate()
+  assert.equal(invoke('api', 'verify()'), '42')
+})
+
+test('a Teyra guest reads transferred records from a stream and a future and acknowledges both', guest, t => {
+  const { cwd, write, generate, invoke, component } = project(t)
+  const source = fileURLToPath(new URL('../../runtime/wasm-host/tests/packets.wat', import.meta.url))
+  const result = spawnSync(env.WASM_TOOLS || 'wasm-tools', ['parse', source, '-o', 'sender.wasm'],
+                           { cwd, env, encoding: 'utf8', timeout: 30000 })
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+  write('world.wit', `package bench:channels;
+world reader {
+    import events: interface {
+        record packet { id: u32, name: string }
+        packets: func() -> stream<packet>;
+        next: func() -> future<packet>;
+    }
+    import ack-stream: func() -> u32;
+    import ack-future: func() -> u32;
+    import send: func(at:u32) -> u32;
+    import end: func();
+    import resolve: func() -> u32;
+    import finish: func();
+    export verify: func() -> string;
+}`)
+  write('main.te', `import { WitStreamRead, WitFutureRead, eventsPackets, eventsNext, ackStream, ackFuture, send, end, resolve, finish } from "./api";
+
+export fn verify(): string {
+    const events = eventsPackets();
+    const task = eventsNext();
+    let output = "";
+    const wait = send(16);
+    if wait != 4294967295 { return "immediate"; }
+    match events.poll() {
+        WitStreamRead.Value(packet) => { if packet.id == 42 { output = packet.name; } },
+        _ => { return "expected stream"; }
+    }
+    if ackStream() != 16 { return "missing stream ack"; }
+    end();
+    events.release();
+    const waiting = resolve();
+    if waiting != 4294967295 { return "resolved early"; }
+    match task.poll() {
+        WitFutureRead.Value(reply) => { output = output + reply.name; },
+        _ => { return "expected future"; }
+    }
+    if ackFuture() != 0 { return "missing future ack"; }
+    finish();
+    task.release();
+    return output;
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'sender.wasm', '-o', 'composed.wasm')
+  assert.equal(invoke('composed', 'verify()'), '"hello 🪐hello 🪐"')
 })

@@ -1,6 +1,7 @@
 //! Canonical-ABI adapter for a Teyra implementation of a WIT world.
 //! Layouts and core signatures always come from the same resolved world.
 //! The application only sees value types. No Teyra heap pointers cross the ABI.
+mod channels;
 mod flat;
 mod functions;
 mod resources;
@@ -31,6 +32,7 @@ struct Guest<'a> {
     serial: usize,
     aliases: usize,
     resources: HashSet<TypeId>,
+    channels: HashSet<TypeId>,
     borrowed: HashMap<Type, bool>,
 }
 
@@ -41,6 +43,8 @@ impl Guest<'_> {
     fn imported(&mut self, name: &str, module: &str, field: &str) -> Result<()> {
         let target = if module == "$root" {
             checked(field)?.to_owned()
+        } else if module == "[export]$root" {
+            format!("[export]$root#{}", checked(field)?)
         } else {
             format!("{}#{}", checked(module)?, checked(field)?)
         };
@@ -49,7 +53,12 @@ impl Guest<'_> {
     fn add_alias(&mut self, import: bool, name: &str, target: &str) -> Result<()> {
         ensure!(self.aliases < 4096, "too many WIT guest aliases");
         ensure!(
-            target.len() <= 1536 && target.split('#').all(|s| checked(s).is_ok()),
+            target.len() <= 1536
+                && target
+                    .strip_prefix("[export]$root#")
+                    .unwrap_or(target)
+                    .split('#')
+                    .all(|s| checked(s).is_ok()),
             "unsupported canonical ABI symbol"
         );
         self.aliases += 1;
@@ -108,6 +117,7 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         serial: 0,
         aliases: 0,
         resources: HashSet::new(),
+        channels: HashSet::new(),
         borrowed: HashMap::new(),
     };
     let w = &r.worlds[world];

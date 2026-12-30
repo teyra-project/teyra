@@ -53,6 +53,7 @@ impl Guest<'_> {
             params.join(", "),
             ret.as_ref().map_or("void", |t| t.text.as_str())
         );
+        self.channels(f, interface, export)?;
         let variant = if export {
             AbiVariant::GuestExport
         } else {

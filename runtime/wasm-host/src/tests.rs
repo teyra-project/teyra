@@ -912,3 +912,34 @@ fn guest_preserves_imported_borrows_and_separates_own_representation() {
     assert!(text.contains("_endWitList(_area + 0);"));
     assert!(text.contains("fn destroyKey("));
 }
+
+#[test]
+fn guest_channels_have_distinct_read_write_types_and_return_unconsumed_payloads() {
+    let mut h = host();
+    let source = r#"package tests:channels;
+        interface io {
+            resource file;
+            watch: func() -> stream<file>;
+            status: func() -> future;
+        }
+        world app {
+            import io;
+            export run: func(f: future<string>, s: stream<u32>) -> future<string>;
+        }"#;
+    let query = json!({"op":"bindings","source":source,"guest":"./handler"});
+    let Reply::Bytes(text) = h.run(&query, &[]).unwrap() else {
+        panic!("expected guest source");
+    };
+    let code = String::from_utf8(text).unwrap();
+    assert!(code.contains("[export]$root#[async-lower][future-read-0]run"));
+    assert!(code.contains("[export]$root#[async-lower][stream-write-1]run"));
+    assert!(code.contains("tests:channels/io#[future-drop-readable-0]status"));
+    assert!(code.contains("Pending(File)"));
+    assert!(code.contains("Closed(File)"));
+    assert!(code.contains(".takeReader(self: &mut Self)"));
+    assert!(code.contains(".takeWriter(self: &mut Self)"));
+    assert_eq!(code.matches("export fn WitFuture.pipe()").count(), 1);
+    assert_eq!(code.matches("export fn WitStream.pipe()").count(), 1);
+    assert!(code.contains("CancelWrite(self.handle)"));
+    assert!(code.contains("CancelRead(self.handle)"));
+}

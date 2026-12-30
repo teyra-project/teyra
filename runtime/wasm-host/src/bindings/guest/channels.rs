@@ -1,0 +1,236 @@
+//! A nonblocking read/write may leave a pointer in the canonical ABI. Resolve
+//! or synchronously cancel a blocked copy *before* releasing the scratch area.
+//! Even after cancellation, one item can have been transferred.
+use super::*;
+use wit_parser::{FutureIntrinsic, StreamIntrinsic};
+
+// The reference mangler numbers *occurrences* (including repeats) in
+// depth-first order. Bound the expanded walk before it allocates a Vec.
+// Counting only distinct definitions misses repeated list/record aliases.
+fn check_walk(r: &Resolve, ty: Type, remaining: &mut usize, depth: usize) -> Result<()> {
+    ensure!(
+        depth <= 48 && *remaining > 0,
+        "WIT channel type expansion exceeds the binding limit"
+    );
+    *remaining -= 1;
+    let Type::Id(id) = ty else { return Ok(()) };
+    let mut visit = |nested: Type| check_walk(r, nested, remaining, depth + 1);
+    match &r.types[id].kind {
+        Kind::Record(d) => d.fields.iter().try_for_each(|f| visit(f.ty)),
+        Kind::Tuple(d) => d.types.iter().copied().try_for_each(visit),
+        Kind::Variant(d) => d.cases.iter().filter_map(|c| c.ty).try_for_each(visit),
+        Kind::Type(t) | Kind::Option(t) | Kind::List(t) | Kind::FixedLengthList(t, _) => visit(*t),
+        Kind::Map(k, v) => {
+            visit(*k)?;
+            visit(*v)
+        }
+        Kind::Result(p) => p.ok.into_iter().chain(p.err).try_for_each(visit),
+        Kind::Future(t) | Kind::Stream(t) => t.iter().copied().try_for_each(visit),
+        _ => Ok(()),
+    }
+}
+
+impl Guest<'_> {
+    pub(super) fn channels(
+        &mut self,
+        func: &Function,
+        interface: Option<&WorldKey>,
+        exported: bool,
+    ) -> Result<()> {
+        if !func.parameter_and_result_types().any(|t| self.ty(t).own) {
+            return Ok(());
+        }
+        let mut budget = 16384;
+        for ty in func.parameter_and_result_types() {
+            check_walk(self.r, ty, &mut budget, 0)?;
+        }
+        for id in func.find_futures_and_streams(self.r) {
+            if !self.channels.insert(id) {
+                continue;
+            }
+            let (stream, payload) = match self.r.types[id].kind {
+                Kind::Stream(t) => (true, t),
+                Kind::Future(t) => (false, t),
+                _ => bail!("invalid WIT channel"),
+            };
+            let prefix = format!("pipe{}", self.channels.len());
+            let io = if stream {
+                "handle: u32, p: u32, count: u32"
+            } else {
+                "handle: u32, p: u32"
+            };
+            macro_rules! binding {
+                ($op:ident, $async:expr, $args:expr, $ret:expr) => {{
+                    let intrinsic = if stream {
+                        WasmImport::StreamIntrinsic {
+                            interface,
+                            func,
+                            ty: Some(id),
+                            intrinsic: StreamIntrinsic::$op,
+                            exported,
+                            async_: $async,
+                        }
+                    } else {
+                        WasmImport::FutureIntrinsic {
+                            interface,
+                            func,
+                            ty: Some(id),
+                            intrinsic: FutureIntrinsic::$op,
+                            exported,
+                            async_: $async,
+                        }
+                    };
+                    let (module, field) = self.r.wasm_import_name(ABI, intrinsic);
+                    let raw = format!("{prefix}{}", stringify!($op));
+                    self.imported(&raw, &module, &field)?;
+                    let line = format!(
+                        "import native fn _{raw}({}): {} from \"wasm/teyra.wit\" as \"{raw}\";\n",
+                        $args, $ret
+                    );
+                    self.g.reserve(line.len())?;
+                    self.foreign.push_str(&line);
+                }};
+            }
+            binding!(New, false, "", "u64");
+            binding!(Read, true, io, "u32");
+            binding!(Write, true, io, "u32");
+            binding!(CancelRead, false, "handle: u32", "u32");
+            binding!(CancelWrite, false, "handle: u32", "u32");
+            binding!(DropReadable, false, "handle: u32", "void");
+            binding!(DropWritable, false, "handle: u32", "void");
+            self.channel_api(id, &prefix, stream, payload)?;
+        }
+        Ok(())
+    }
+
+    fn channel_api(
+        &mut self,
+        id: TypeId,
+        raw: &str,
+        stream: bool,
+        payload: Option<Type>,
+    ) -> Result<()> {
+        let reader = self.ty(Type::Id(id)).text.clone();
+        let writer = self.g.names.take(format!("{reader}Writer"));
+        let pair = self.g.names.take(format!("{reader}Pair"));
+        let read = self.g.names.take(format!("{reader}Read"));
+        let write = self.g.names.take(format!("{reader}Write"));
+        let mut size = 0;
+        let mut parameter = String::new();
+        let mut item = String::new();
+        let mut received = String::new();
+        let mut load = String::new();
+        let mut store = String::new();
+        let mut retry = String::new();
+        let mut retained = "";
+        if let Some(t) = payload {
+            size = self.layout(t)?;
+            let ty = self.ty(t);
+            let stem = &ty.stem;
+            item = format!("({})", ty.text);
+            parameter = format!(", value: {}", ty.param());
+            load = format!("        const value = _get{stem}(p);\n");
+            store = format!("    _put{stem}(p, value);\n");
+            received = "(value)".into();
+            if ty.own {
+                retry = item.clone();
+                retained = "(value)";
+            }
+        }
+        let count = if stream { ", u32(1)" } else { "" };
+        let transferred = if stream {
+            "code >> 4 == 1"
+        } else {
+            "code == 0"
+        };
+        let mut final_item = String::new();
+        let mut final_send = String::new();
+        let mut final_read = String::new();
+        let mut final_write = String::new();
+        if stream {
+            final_item = format!(", Last{item}");
+            final_send = ", Last".into();
+            final_read =
+                format!("        if (code & 15) == 1 {{ return {read}.Last{received}; }}\n");
+            final_write = format!("        if (code & 15) == 1 {{ return {write}.Last; }}\n");
+        }
+        self.block(&format!(
+            r#"export struct {writer} {{
+    private handle: u32;
+}}
+
+export struct {pair} {{
+    private readable: u32;
+    private writable: u32;
+    private hasReader: bool;
+    private hasWriter: bool;
+}}
+
+export enum {read} {{
+    Pending,
+    Value{item}{final_item},
+    Closed
+}}
+
+export enum {write} {{
+    Pending{retry},
+    Sent{final_send},
+    Closed{retry}
+}}
+
+export fn {reader}.pipe(): {pair} {{
+    const handles = unsafe _{raw}New();
+    return new {pair} {{
+        readable: u32(handles & 4294967295),
+        writable: u32(handles >> 32),
+        hasReader: true,
+        hasWriter: true
+    }};
+}}
+
+export fn {pair}.takeReader(self: &mut Self): {reader} {{
+    if !self.hasReader {{ _invalid(); }}
+    self.hasReader = false;
+    return new {reader} {{ handle: self.readable }};
+}}
+
+export fn {pair}.takeWriter(self: &mut Self): {writer} {{
+    if !self.hasWriter {{ _invalid(); }}
+    self.hasWriter = false;
+    return new {writer} {{ handle: self.writable }};
+}}
+
+export fn {reader}.poll(self: &Self): {read} {{
+    const saved = _mark();
+    const p = _allocate({size});
+    let code = unsafe _{raw}Read(self.handle, p{count});
+    if code == 4294967295 {{ code = unsafe _{raw}CancelRead(self.handle); }}
+    if {transferred} {{
+{load}        _rewind(saved);
+{final_read}        return {read}.Value{received};
+    }}
+    _rewind(saved);
+    if code == 1 {{ return {read}.Closed; }}
+    return {read}.Pending;
+}}
+
+export fn {writer}.tryWrite(self: &Self{parameter}): {write} {{
+    const saved = _mark();
+    const p = _allocate({size});
+{store}    let code = unsafe _{raw}Write(self.handle, p{count});
+    if code == 4294967295 {{ code = unsafe _{raw}CancelWrite(self.handle); }}
+    _rewind(saved);
+    if {transferred} {{
+{final_write}        return {write}.Sent;
+    }}
+    if code == 1 {{ return {write}.Closed{retained}; }}
+    return {write}.Pending{retained};
+}}
+
+export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(self.handle);
+export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(self.handle);
+
+"#
+        ))
+    }
+}

@@ -2,7 +2,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync, renameSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync, renameSync, truncateSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -28,7 +28,14 @@ test('static FFI resolves real archive members and cannot reuse an old archive r
   for (const n of [7, 8]) {
     writeFileSync(join(cwd, 'math.c'), 'int teyra_test_add(int x) { return x + ' + n + '; }\n')
     execFileSync(cc, ['-c', 'math.c', '-o', 'math.o'], { cwd })
-    execFileSync(ar, ['rcs', archive, 'math.o'], { cwd })
+    // The referenced member of the second archive starts beyond a whole
+    // input chunk. Linking must not stop at the header or a chunk boundary.
+    if (n === 8) {
+      writeFileSync(join(cwd, 'pad.c'), 'const unsigned char padding[1049613] = { 1 };\n')
+      execFileSync(cc, ['-c', 'pad.c', '-o', 'pad.o'], { cwd })
+    }
+    const members = n === 8 ? ['pad.o', 'math.o'] : ['math.o']
+    execFileSync(ar, ['rcs', archive, ...members], { cwd })
     const result = compile('--link-archive', archive)
     assert.equal(result.status, 0, result.error?.message ?? result.stderr)
     for (const f of ['math.c', 'math.o', archive]) rmSync(join(cwd, f))
@@ -42,6 +49,13 @@ test('static FFI resolves real archive members and cannot reuse an old archive r
     assert.match(error.stderr, /regular ar or COFF/)
     assert.deepEqual(readFileSync(join(cwd, exe)), before)
   }
+  // A sparse file one byte over the limit must fail before staging its contents.
+  writeFileSync(join(cwd, archive), '!<arch>\n')
+  truncateSync(join(cwd, archive), 256 * 1024 * 1024 + 1)
+  const oversized = compile('--link-archive', archive)
+  assert.equal(oversized.status, 1)
+  assert.match(oversized.stderr, /byte limit/)
+  assert.deepEqual(readFileSync(join(cwd, exe)), before)
   writeFileSync(join(cwd, 'main.te'), source.replace('teyra_test_add', 'bad-symbol'))
   assert.match(compile().stderr, /identifier/)
   assert.match(compile('--link-archive', '-Wl,foo').stderr, /archive path/)

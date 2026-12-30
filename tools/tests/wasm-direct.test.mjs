@@ -65,6 +65,10 @@ for (const backend of backends) {
     assert.equal(e.triangular(8), 50)
     assert.equal(e.triangular(1000), 10094)
     assert.equal(e.factorial(5), 120)
+    assert.equal(e.checkedGate(13), 0)
+    assert.throws(() => e.checkedGate(12), WebAssembly.RuntimeError)
+    assert.throws(() => e.checkedGate(42), WebAssembly.RuntimeError)
+    assert.equal(e.checkedGate(18), 5)
     assert.deepEqual([-2, -1, 0, 2, 3, 4].map(e.selectValue), [-8, 0, 11, 21, 100, 0])
     assert.deepEqual([0, 4].map(e.selectBool), [-1, 5])
     assert.deepEqual([0, 1, -4].map(e.selectBorrowed), [1, 3, -2])
@@ -135,6 +139,7 @@ test('direct rejects unsupported code at check and build and preserves the previ
   for (const [input, diagnostic] of [
     ['export native fn demo(n: i32): i32 { const items = [n]; return items[0]; }', /direct/],
     ['fn bump(n: &mut i32) { n += 1; } export native fn demo(n: i32): i32 { let x = n; bump(x); return x; }', /mutable/],
+    ['export native fn demo(n: i32) { panic(n > 0 ? "positive" : "other"); }', /panic requires a string literal/],
     ['export native fn demo(n: i32): i32 => n + true;', /type|operator|numeric|integer/],
     ['export native fn demo(n: i32): i32 => n;', /LLVM backend/]
   ]) {

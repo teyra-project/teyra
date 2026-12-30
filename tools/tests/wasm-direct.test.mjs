@@ -33,6 +33,9 @@ function project(t) {
     const { exports } = new WebAssembly.Instance(module, { test: { mark: n => (order.push(n), n) } })
     assert.equal(exports.order(), 5)
     assert.deepEqual(order, [2, 7])
+    order.length = 0
+    assert.deepEqual([0, 7, 22, -3].map(exports.selectKey), [1, 2, 3, 4])
+    assert.deepEqual(order, [0, 7, 5, 10, 22, 5, 10, 22, -3, 5, 10, 22])
     assert.ok(!('memory' in exports))
     return exports
   }
@@ -62,6 +65,10 @@ for (const backend of backends) {
     assert.equal(e.triangular(8), 50)
     assert.equal(e.triangular(1000), 10094)
     assert.equal(e.factorial(5), 120)
+    assert.deepEqual([-2, -1, 0, 2, 3, 4].map(e.selectValue), [-8, 0, 11, 21, 100, 0])
+    assert.deepEqual([0, 4].map(e.selectBool), [-1, 5])
+    assert.deepEqual([0n, 3n, 4n, -1n].map(e.selectLane), [-1, 1, 0, 2])
+    assert.deepEqual([0, 4, 6, 8].map(e.selectLoop), [0, 9, 42, 9])
     assert.equal(e.gcd(270, 192), 6)
     assert.equal(e.branch(0), 10)
     assert.equal(e.branch(9), 20)

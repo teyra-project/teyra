@@ -26,6 +26,15 @@ function project(t) {
     const binary = readFileSync(join(cwd, 'out.wasm'))
     if (process.env.WASM_TOOLS) {
       execFileSync(process.env.WASM_TOOLS, ['validate', 'out.wasm'], { cwd })
+      if (backend === 'direct') {
+        const wat = execFileSync(process.env.WASM_TOOLS, ['print', 'out.wasm'], { cwd, encoding: 'utf8' })
+        // This fixture has only one real call, to the imported host function.
+        // Every named memory operation must be emitted directly in the caller.
+        assert.deepEqual([...wat.matchAll(/\bcall (\d+)/g)].map(m => m[1]), ['0'])
+        const signatures = [...wat.matchAll(/^\s*\(type \(;\d+;\) (\(func.*)$/gm)].map(m => m[1])
+        assert.ok(signatures.length > 1)
+        assert.equal(new Set(signatures).size, signatures.length)
+      }
     }
     const module = new WebAssembly.Module(binary)
     assert.deepEqual(WebAssembly.Module.imports(module), [{ module: 'env', name: 'twice', kind: 'function' }])

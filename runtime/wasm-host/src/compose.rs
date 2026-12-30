@@ -79,6 +79,12 @@ fn link(query: &Json, parts: &[Part]) -> Result<Vec<u8>> {
         .use_built_in_libdl(use_libdl);
     linker.encoder().validate(true);
     for part in parts {
+        // The built-in implementation is itself inserted as a library with
+        // this exact name. Keep the guest namespace unique before encoding.
+        ensure!(
+            !use_libdl || part.name != "libdl.so",
+            "libdl.so is reserved by the built-in libdl"
+        );
         ensure!(
             !part.dynamic || use_libdl,
             "dl-openable libraries require libdl"
@@ -229,4 +235,17 @@ pub(super) fn process(op: &str, query: &Json, bytes: &[u8]) -> Result<Reply> {
         "composed binary exceeds transfer limit"
     );
     Ok(Reply::Bytes(output))
+}
+
+#[test]
+fn built_in_libdl_cannot_shadow_an_explicit_guest_library() {
+    let parts = [Part {
+        name: "libdl.so",
+        bytes: b"\0asm\x01\0\0\0",
+        dynamic: false,
+    }];
+    let message = link(&serde_json::json!({ "libdl": true }), &parts)
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("libdl.so is reserved"), "{message}");
 }

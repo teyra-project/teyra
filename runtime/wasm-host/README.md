@@ -24,6 +24,56 @@ to `wasm-tools` if that tool is outside `PATH`.
 See the [host test](../../compiler/tests/fixtures/wasm/embedded_host.te) for a complete program and the
 [mod test](../../compiler/tests/fixtures/wasm/embedded_mods.te) for two stores with independent counters.
 
+## Typed bindings
+
+The same Cargo build produces `teyra-wit-bindgen`. Put it next to the compiler or on `PATH`,
+or set `TEYRA_WIT_BINDGEN` to the trusted executable. Choose an interface before loading a guest.
+
+```wit
+package demo:math;
+world client {
+  import twice: func(x: s32) -> s32;
+  export answer: func(x: s32) -> s32;
+}
+```
+
+```sh
+teyra component bindings demo.wit --world client -o call.te
+```
+
+A WIT package directory with `deps`, a binary WIT package and a compiled component are also accepted.
+Omit `--world` for a compiled component. An application can read the same source as a string with
+`host.bindings(contract)?`, `host.bindings(componentBytes)?` or `host.bindings(packageBytes, world)?`.
+These calls perform no file I/O. The compiler never executes a guest to infer its interface.
+
+```te
+import { Bindings, Imports } from "./call";
+import { openWasmHost, WasmHostOptions } from "std/interop/wasm/runtime";
+
+fn twice(x: i32): Result<i32, string> => Ok(x * i32(2));
+
+fn answer(path: &string, bytes: &u8[]): Result<i32, string> {
+    const imports = new Imports { twice: twice };
+    const options = new WasmHostOptions { onImport: call => imports.dispatch(call) };
+    const host = unsafe openWasmHost(path, options)?;
+    defer { host.close(); }
+    const api = new Bindings { instance: host.load("app", bytes, imports.grants())? };
+    return api.answer(i32(21));
+}
+```
+
+The outer `Result` reports a failed host call. A WIT `result` becomes a second, typed `Result`.
+Options use distinct `None` and `Some` cases at every level. Maps use arrays of key/value records.
+Flags are named booleans. Borrowed resources use a reference, owned arguments transfer the token.
+The runtime rejects stale tokens, including copies of a token that has already moved.
+A handle-bearing import must be provided by composition. It is omitted from the JSON callback table.
+When importing several generated modules, alias each `Bindings` type as in the
+[multi-component test](../../compiler/tests/fixtures/wasm/typed_components.te).
+
+Run `node --test tools/tests/wasm-bindings.test.mjs` with the same environment as the runtime test
+and `TEYRA_WIT_BINDGEN` set. The suite checks WIT, equivalent component binaries, generated imports,
+resource ownership, async channels and the canonical ABI.
+
 ## Calling a component
 
 ```te

@@ -37,6 +37,10 @@ pub(super) fn process(op: &str, request: &Value, bytes: &[u8]) -> Result<Reply> 
     let world = package
         .select_world(&[id], world)
         .map_err(|e| format_err!("{e:#}"))?;
+    if op == "bindings" {
+        let source = crate::bindings::generate(&package, world)?;
+        return Ok(Reply::Bytes(source.into_bytes()));
+    }
     if op == "targets" {
         targets(&package, world, bytes, false)
             .map_err(|e| format_err!("component does not implement the selected world: {e:#}"))?;

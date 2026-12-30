@@ -2,6 +2,7 @@
 //! the Teyra processes that don't explicitly load this shared library.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod bindings;
 mod channel;
 mod component;
 mod compose;
@@ -165,14 +166,19 @@ impl Host {
             self.cancel(&query["handle"])?;
             return Ok(Reply::Json(Json::Null));
         }
-        if matches!(op, "resolve" | "targets" | "wrap") {
+        if op == "binary-bindings" {
+            let world = query["world"].as_str().filter(|s| !s.is_empty());
+            let (r, id) = bindings::decode(bytes, world)?;
+            return Ok(Reply::Bytes(bindings::generate(&r, id)?.into_bytes()));
+        }
+        if matches!(op, "bindings" | "resolve" | "targets" | "wrap") {
             return wit::process(op, query, bytes);
         }
         if matches!(op, "compose" | "link") {
             return compose::process(op, query, bytes);
         }
         if op == "wit" {
-            let package = wit_component::decode(bytes).map_err(|e| format_err!("WIT: {e:#}"))?;
+            let package = bindings::package(bytes)?;
             let mut printer = wit_component::WitPrinter::default();
             printer
                 .print(package.resolve(), package.package(), &[])

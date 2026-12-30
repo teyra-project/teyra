@@ -418,3 +418,58 @@ fn polling_validates_before_consuming_and_bounds_pending_state() {
         0
     );
 }
+
+#[test]
+fn bindings_reject_source_injection_and_unknown_worlds() {
+    use wit_parser::{Resolve, WorldItem};
+    let mut r = Resolve::default();
+    let package = r
+        .push_str(
+            "example.wit",
+            r#"
+        package test:demo;
+        // This comment must not be copied into Teyra code.
+        world app { export foo: func(%true: bool, true-value: bool); }
+    "#,
+        )
+        .unwrap();
+    let id = r.select_world(&[package], None).unwrap();
+    let code = crate::bindings::generate(&r, id).unwrap();
+    assert!(!code.contains("This comment"));
+    assert!(code.contains("trueValue: bool, trueValue2: bool"));
+    // Model a non-WIT name encountered through an alternate binary decoder.
+    let WorldItem::Function(f) = r.worlds[id].exports.values_mut().next().unwrap() else {
+        panic!()
+    };
+    f.name = "x\");panic(\"unexpected".to_string();
+    assert!(crate::bindings::generate(&r, id).is_err());
+    let mut h = host();
+    let query = json!({"op":"bindings","source":"package demo:app; world a {} world b {}"});
+    assert!(h.run(&query, &[]).is_err());
+    let component = wat::parse_str(include_str!("../tests/tickets.wat")).unwrap();
+    let Reply::Bytes(bytes) = h.run(&json!({"op":"binary-bindings"}), &component).unwrap() else {
+        panic!()
+    };
+    let source = std::str::from_utf8(&bytes).unwrap();
+    assert!(source.contains("apiRead(self: &Self, key: &Ticket)"));
+    assert!(source.contains("apiTake(self: &Self, key: Ticket)"));
+    assert!(
+        h.run(&json!({"op":"binary-bindings","world":"bogus"}), &component)
+            .is_err()
+    );
+}
+
+#[test]
+fn bindings_bound_expansion_before_printing_types() {
+    let mut r = wit_parser::Resolve::default();
+    let mut source = "package test:max; interface a { type leaf = u8;".to_string();
+    let mut prev = String::from("leaf");
+    for i in 0..16 {
+        source.push_str(&format!("type pair{i} = result<{prev}, {prev}>;"));
+        prev = format!("pair{i}");
+    }
+    source.push_str("} world test { export a; }");
+    let package = r.push_str("nested.wit", &source).unwrap();
+    let id = r.select_world(&[package], None).unwrap();
+    assert!(crate::bindings::generate(&r, id).is_err());
+}

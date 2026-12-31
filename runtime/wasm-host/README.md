@@ -347,6 +347,44 @@ operations. Size workloads for the live arguments, results and any
 host-allocated payloads that remain pinned until outstanding copies finish.
 Browser engines and transpilers vary in their support for suspending imports.
 
+### Collect several pages in one guest call
+
+The [feed reader](tests/guest-feed.te) spawns a task per page, starts
+each `fetchPageAsync` import and consumes the futures in request order.
+Each task parses the response with `std/json`, skips drafts and validates
+the title. `withTasksResult` cancels unfinished siblings when a task returns
+an error. The example limits a batch to four pages. A production provider
+should also bound the size of each page.
+
+The [source](tests/guest-feed-source.te) uses local data so the example
+runs offline. Replace it with any component implementing the same
+[WIT contract](tests/guest-feed.wit). In an empty directory with
+`TEYRA_REPO` set to this checkout, run
+
+```sh
+cp "$TEYRA_REPO/runtime/wasm-host/tests/guest-feed.wit" world.wit
+cp "$TEYRA_REPO/runtime/wasm-host/tests/guest-feed-source.te" source.te
+cp "$TEYRA_REPO/runtime/wasm-host/tests/guest-feed.te" reader.te
+teyra component bindings world.wit --world source --guest ./source -o provider.te
+teyra component build provider.te --wit world.wit --world source --guest --prod -o provider.wasm
+teyra component bindings world.wit --world reader --guest ./reader -o api.te
+teyra component build api.te --wit world.wit --world reader --guest --prod -o api.wasm
+teyra component plug api.wasm --plug provider.wasm -o feed.wasm
+teyra component run feed.wasm --invoke 'headlines([1, 0])'
+teyra component run feed.wasm --invoke 'headlines([2, 1])'
+```
+
+The first call returns `ok(["🪐", "Возвращение", "Intro"])`. The second
+returns `err("missing title")`. Try page 3 for a JSON error with a UTF-16
+offset, or page 99 for an error from the provider.
+
+Recursive values such as `Json` and a record containing an array of
+children use an iterative queue for copying and destruction in the LLVM
+guest. Inline recursion and strong reference cycles remain invalid.
+Recursive application code still uses stack space. Reserve enough for
+its maximum depth with `--wasm-stack` and account for the shared 1 MiB
+limit on linear memory.
+
 ### Guest timers
 
 Freestanding Wasm acquires no clock by default. In `std/tasks`, `sleep(0)`

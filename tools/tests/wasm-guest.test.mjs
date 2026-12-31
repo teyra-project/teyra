@@ -83,6 +83,88 @@ test('a freestanding task can opt into WASI 0.3 monotonic clock waits', guest, t
   assert.equal(component('run', 'api.wasm', '--wasi', 'p3', '--invoke', 'verify(10)'), '10')
 })
 
+test('a feed guest fetches a batch, projects JSON in order and propagates errors', guest, t => {
+  const { write, generate, component, invoke } = project(t)
+  const fixture = suffix => readFileSync(
+    new URL('../../runtime/wasm-host/tests/guest-feed' + suffix, import.meta.url), 'utf8')
+  write('world.wit', fixture('.wit'))
+  write('source.te', fixture('-source.te'))
+  write('reader.te', fixture('.te'))
+  generate('provider', './source', '--world', 'source')
+  generate('api', './reader', '--world', 'reader')
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  const headlines = pages => invoke('linked', 'headlines([' + pages + '])')
+  assert.equal(headlines([1, 0, 1]), 'ok(["🪐", "Возвращение", "Intro", "🪐", "Возвращение"])')
+  assert.equal(headlines([]), 'ok([])')
+  assert.equal(headlines([0, 1, 2, 3, 4]), 'err("too many pages")')
+  assert.equal(headlines([2, 1, 0]), 'err("missing title")')
+  assert.equal(headlines([3, 0]), 'err("expected JSON value at UTF-16 offset 2")')
+  assert.equal(headlines([0, 99, 1]), 'err("page not found")')
+})
+
+test('a freestanding guest formats integer extrema and booleans without host imports', t => {
+  const { write, core } = project(t)
+  write('format.te', `import { toString } from "std/text";
+export native fn verify(n: int, low: i64, high: u64): int {
+    if toString(n) != "-2147483648" || toString(0) != "0" { return 1; }
+    if toString(low) != "-9223372036854775808" || toString(high) != "18446744073709551615" { return 2; }
+    if toString(i8(-128)) != "-128" || toString(u8(255)) != "255" { return 3; }
+    if toString(i16(-32768)) != "-32768" || toString(u16(65535)) != "65535" { return 4; }
+    if toString(i32(-1)) != "-1" || toString(u32(4294967295)) != "4294967295" { return 5; }
+    if toString(n < 0) != "true" || toString(n == 0) != "false" { return 6; }
+    return 0;
+}`)
+  const { verify } = core('format')
+  assert.equal(verify(-2147483648, -(1n << 63n), (1n << 64n) - 1n), 0)
+})
+
+test('recursive guest arrays clone and drop deeply without a growing call stack or heap', t => {
+  const { write, core } = project(t)
+  write('tree.te', `@wasm(stackBytes: 131072)
+import { clone, replace } from "std/memory";
+import { parse, stringify } from "std/json";
+import { repeat } from "std/text";
+
+struct Node { label: string; children: Node[]; }
+
+export native fn walk(depth: int): int {
+    let tree: Node[] = [];
+    for (let i = 0; i < depth; i += 1) {
+        const node = new Node { label: i == 0 ? "🪐" : "branch", children: replace(tree, []) };
+        tree.pushMove(node);
+    }
+    let snapshot = clone(tree);
+    tree.clear();
+    let seen = 0;
+    while snapshot.length > 0 {
+        if snapshot[0].label != (seen + 1 == depth ? "🪐" : "branch") { return -1; }
+        const children = replace(snapshot[0].children, []);
+        snapshot = children;
+        seen += 1;
+    }
+    return seen;
+}
+
+export native fn roundtrip(depth: int): int {
+    const text = repeat("[", depth) + "\\\"界\\\"" + repeat("]", depth);
+    const data = match parse(text) { Ok(value) => value, Err(_) => { return -1; } };
+    const copy = clone(data);
+    return match stringify(copy) { Ok(value) => value == text ? 1 : 0, Err(_) => -2 };
+}`)
+  const { walk, roundtrip, memory } = core('tree')
+  assert.equal(walk(0), 0)
+  assert.equal(walk(2048), 2048)
+  assert.equal(roundtrip(128), 1)
+  assert.equal(roundtrip(129), -1)
+  const bytes = memory.buffer.byteLength
+  for (let i = 0; i < 8; i++) {
+    assert.equal(walk(2048), 2048)
+    assert.equal(roundtrip(128), 1)
+    assert.equal(roundtrip(129), -1)
+  }
+  assert.equal(memory.buffer.byteLength, bytes)
+})
+
 test('owned records and UTF-16 arrays round trip, including unpaired units and invalid indices', t => {
   const { write, core } = project(t)
   write('types.te', 'import { Packet } from "./units";\n' +

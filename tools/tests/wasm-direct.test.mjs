@@ -383,8 +383,7 @@ function digest(text) {
   return result
 }
 
-if (backends.includes('direct')) {
-  const backend = 'direct'
+for (const backend of backends) {
   test(backend + ' formats signed minima, unsigned maxima and interpolated UTF-16 text', t => {
     const source = readFileSync(new URL('direct_format.te', valueFixtures), 'utf8')
     const e = localCalls(t, backend, source)
@@ -400,8 +399,8 @@ if (backends.includes('direct')) {
   })
 }
 
-function canonical(t, features = 'none') {
-  const source = readFileSync(new URL('direct_abi.te', valueFixtures), 'utf8')
+function canonical(t, features = 'none', file = 'direct_abi.te') {
+  const source = readFileSync(new URL(file, valueFixtures), 'utf8')
   const e = localCalls(t, 'direct', source, ['--wasm-features', features])
   const view = () => new DataView(e.memory.buffer)
   const read = address => view().getUint32(address, true)
@@ -429,7 +428,17 @@ function canonical(t, features = 'none') {
   function readRow(p) {
     return [view().getUint8(p), view().getBigInt64(p + 8, true), readText(p + 16), readNumbers(p + 24)]
   }
-  return { e, alloc, bytes, text, numbers, read, write, view, readText, readNumbers, row, readRow }
+  function list(values, allocate) {
+    const p = alloc(values.length * 8, 4)
+    for (let i = 0; i < values.length; ++i) {
+      const [base, length] = allocate(values[i])
+      write(p + 8 * i, base)
+      write(p + 8 * i + 4, length)
+    }
+    return [p, values.length]
+  }
+  const readStrings = p => Array.from({ length: read(p + 4) }, (_, i) => readText(read(p) + i * 8))
+  return { e, alloc, bytes, text, numbers, read, write, view, readText, readNumbers, row, readRow, list, readStrings }
 }
 
 if (backends.includes('direct')) {
@@ -523,6 +532,16 @@ if (backends.includes('direct')) {
     assert.equal(read(smaller), 0x44332211)
     assert.equal(e.cabi_realloc(smaller, 4, 4, 0), 0)
     trap(() => e.cabi_realloc(smaller, 4, 4, 0))
+    let expanding = alloc(16, 8)
+    write(expanding, 0x12345678)
+    for (let previous = 16; previous <= 262144; previous *= 2) {
+      const next = e.cabi_realloc(expanding, previous, 8, previous * 2)
+      assert.equal(next, expanding)
+      assert.equal(read(next), 0x12345678)
+      assert.equal(read(next + previous), 0)
+      expanding = next
+    }
+    assert.equal(e.cabi_realloc(expanding, 524288, 8, 0), 0)
     const [a] = text('a')
     const [b] = text('b')
     trap(() => e.units(a, b - a + 1))
@@ -592,6 +611,91 @@ if (backends.includes('direct')) {
       const value = execFileSync(env.TEYRA_WASMTIME, ['run', '-C', 'cache=n', '--invoke', input, 'component.wasm'],
         { cwd, env, encoding: 'utf8', timeout: 30000 })
       assert.equal(value.trim(), expected, input)
+    }
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct runs standard string and array algorithms alongside an independent named memory', t => {
+    const { e, text, numbers, readText, readNumbers, list, readStrings, view } =
+      canonical(t, 'bulk-memory', 'direct_std.te')
+    const journal = new Uint8Array(e.journal.buffer)
+    journal.fill(0xa5)
+    const returned = (name, read, ...args) => {
+      const p = e[name](...args)
+      try { return read(p) } finally { e['cabi_post_' + name](p) }
+    }
+    const large = 'a'.repeat(8192) + 'b'
+    for (const [input, pattern] of [
+      ['α🙂aba🙂', '🙂'], ['a\0b\0c', '\0'], ['α🙂', ''], ['', 'x'], ['', ''],
+      ['aaaa', 'aaaaa'], ['aaaaa', 'aa'], [large, 'a'.repeat(62) + 'b'], [large, 'z']
+    ]) {
+      for (const start of [-2147483648, -3, 0, 1, 2, input.length - 1, input.length, 2147483647]) {
+        const result = returned('search', readNumbers, ...text(input), ...text(pattern), start)
+        assert.deepEqual(result, [
+          input.indexOf(pattern, start), input.lastIndexOf(pattern, start), +input.includes(pattern, start),
+          +input.startsWith(pattern, start), +input.endsWith(pattern, start), input.indexOf(pattern), input.lastIndexOf(pattern)
+        ])
+      }
+    }
+    for (const input of ['', 'ab\0c', 'αβγδ']) {
+      for (const [a, b] of [[0, 0], [1, 3], [3, 1], [0, -1], [-2, 9], [-9, -12]]) {
+        const result = returned('ranges', readStrings, ...text(input), a, b)
+        assert.deepEqual(result, [input.slice(a, b), input.substring(a, b), input.slice(a), input.substring(b), input])
+      }
+    }
+    for (const input of ['  hi~x::β  ', '🚀\0🙂', 'a::b::c', '']) {
+      assert.equal(returned('clean', readText, ...text(input), ...text('::')),
+        input.trim().replaceAll('~', '·').split('::').join('|').padStart(12, '_').padEnd(16, '?'))
+      assert.equal(returned('recode', p => {
+        assert.equal(view().getUint8(p), 0)
+        return readText(p + 4)
+      }, ...text(input)), input)
+    }
+    for (const items of [[], ['a'], ['b', 'α', 'a', 'α', 'a', '🙂']]) {
+      for (const start of [-9, -1, 0, 1, 4, 99]) {
+        const needle = 'α'
+        const expected = ['^', '!', ...items, needle]
+        const message = [expected.indexOf(needle, start), expected.lastIndexOf(needle, start), expected.includes(needle, start)].join('/')
+        expected.push(...expected.slice(1, -1), message)
+        assert.deepEqual(returned('edits', readStrings, ...list(items, text), ...text(needle), start), expected)
+        assert.equal(returned('indexed', readText, ...list(items, text), start),
+          items.at(start) ?? '#' + start + '/' + items.length)
+      }
+    }
+    for (const values of [[], [1, 2, 3], [20, -42, 60, -75]]) {
+      const copy = [...values, 7, 1, 2, 3]
+      copy.push(copy.shift())
+      copy.reverse().copyWithin(1, 0, copy.length - 2).fill(7, 1, 3)
+      assert.deepEqual(returned('rearrange', readNumbers, ...numbers(values), 7),
+        copy.concat(values).map(n => n + 2))
+    }
+    assert.ok(journal.every(byte => byte === 0xa5))
+    const rows = [[], [1], [-7, -3, 4], [], [42]]
+    assert.deepEqual(returned('flatten', readNumbers, ...list(rows, numbers)), rows.flat())
+    assert.equal(e.journalCount(), 5)
+    assert.ok(journal.every((byte, at) => at >= 4 && at < 8 || byte === 0xa5))
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct validates canonical boundary types before generating code', t => {
+    const { source, command } = project(t)
+    for (const [body, flags, diagnostic] of [
+      ['export native fn echo(s:string):string=>s;', ['--wasm-primary', 'private'], /primary export/],
+      ['export native fn cabi_realloc(s:string):string=>s;', [], /cabi_realloc/],
+      ['export native fn cabi_post_echo(s:string):string=>s;', [], /cabi_post/],
+      ['struct Vault { private secret: string; } export native fn reveal(v: Vault): Vault => v;', [], /private record fields/],
+      ['export native fn tags(v:i32|bool|string):i32|bool|string=>v;', [], /nullable unions/],
+      ['import native fn take(v:string):i32 from "wasm/example" as "take"; ' +
+        'export native fn sample(v:string):i32=>unsafe take(v);', [], /host imports|scalar/],
+    ]) {
+      writeFileSync(source, '@wasm(backend:"direct")\n' + body)
+      for (const mode of ['check', 'build']) {
+        const result = command('direct', [mode, ...args, ...flags, ...(mode === 'build' ? ['-o', 'out.wasm'] : [])])
+        assert.equal(result.status, 1, body)
+        assert.match(result.stderr, diagnostic)
+      }
     }
   })
 }

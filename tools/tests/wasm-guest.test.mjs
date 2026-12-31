@@ -83,8 +83,8 @@ test('a freestanding task can opt into WASI 0.3 monotonic clock waits', guest, t
   assert.equal(component('run', 'api.wasm', '--wasi', 'p3', '--invoke', 'verify(10)'), '10')
 })
 
-test('a feed guest fetches a batch, projects JSON in order and propagates errors', guest, t => {
-  const { write, generate, component, invoke } = project(t)
+test('a feed guest fetches a batch, projects JSON in order and propagates errors', guest, async t => {
+  const { write, generate, component, invoke, web } = project(t)
   const fixture = suffix => readFileSync(
     new URL('../../runtime/wasm-host/tests/guest-feed' + suffix, import.meta.url), 'utf8')
   write('world.wit', fixture('.wit'))
@@ -100,6 +100,16 @@ test('a feed guest fetches a batch, projects JSON in order and propagates errors
   assert.equal(headlines([2, 1, 0]), 'err("missing title")')
   assert.equal(headlines([3, 0]), 'err("expected JSON value at UTF-16 offset 2")')
   assert.equal(headlines([0, 99, 1]), 'err("page not found")')
+
+  // The CLI uses a fresh instance for each invocation. Reuse one composed
+  // instance to verify that a cancelled batch never poisons the next call.
+  const app = await web('linked')
+  for (let i = 0; i < 32; i++) {
+    const invalid = i % 2 ? 2 : 99
+    const reason = invalid === 2 ? 'missing title' : 'page not found'
+    await assert.rejects(app.headlines(new Uint32Array([invalid, 1, 0])), { payload: reason })
+    assert.deepEqual(await app.headlines(new Uint32Array([0, 1])), ['Intro', '🪐', 'Возвращение'])
+  }
 })
 
 test('a freestanding guest formats integer extrema and booleans without host imports', t => {
@@ -120,8 +130,9 @@ export native fn verify(n: int, low: i64, high: u64): int {
 
 test('recursive guest arrays clone and drop deeply without a growing call stack or heap', t => {
   const { write, core } = project(t)
-  write('tree.te', `@wasm(stackBytes: 131072)
-import { clone, replace } from "std/memory";
+  // Keep the default stack. Result payload spills at every checked UTF-16
+  // read previously made the parser trap before its JSON depth limit.
+  write('tree.te', `import { clone, replace } from "std/memory";
 import { parse, stringify } from "std/json";
 import { repeat } from "std/text";
 
@@ -145,23 +156,26 @@ export native fn walk(depth: int): int {
     return seen;
 }
 
-export native fn roundtrip(depth: int): int {
-    const text = repeat("[", depth) + "\\\"界\\\"" + repeat("]", depth);
+export native fn roundtrip(depth: int, object: int): int {
+    const left = object == 1 ? "{\\\"key\\\":" : "[";
+    const right = object == 1 ? "}" : "]";
+    const text = repeat(left, depth) + "\\\"界\\\"" + repeat(right, depth);
     const data = match parse(text) { Ok(value) => value, Err(_) => { return -1; } };
     const copy = clone(data);
     return match stringify(copy) { Ok(value) => value == text ? 1 : 0, Err(_) => -2 };
 }`)
   const { walk, roundtrip, memory } = core('tree')
   assert.equal(walk(0), 0)
-  assert.equal(walk(2048), 2048)
-  assert.equal(roundtrip(128), 1)
-  assert.equal(roundtrip(129), -1)
-  const bytes = memory.buffer.byteLength
-  for (let i = 0; i < 8; i++) {
+  const check = () => {
     assert.equal(walk(2048), 2048)
-    assert.equal(roundtrip(128), 1)
-    assert.equal(roundtrip(129), -1)
+    for (const object of [0, 1]) {
+      assert.equal(roundtrip(128, object), 1)
+      assert.equal(roundtrip(129, object), -1)
+    }
   }
+  check()
+  const bytes = memory.buffer.byteLength
+  for (let i = 0; i < 8; i++) check()
   assert.equal(memory.buffer.byteLength, bytes)
 })
 

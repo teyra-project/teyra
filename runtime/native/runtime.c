@@ -2538,6 +2538,22 @@ void vr_text_c_utf8(VResult *out, const VStr *text) {
     *out = (VResult){.tag = 1, .payload.address = (uint64_t)(uintptr_t)encoded};
 }
 
+/* Foreign strings promise readable bytes only up to the first NUL or
+   the bound. Locate it before decoding so an unterminated invalid input
+   reports the same error as the checked std/ffi implementation. */
+__attribute__((visibility("hidden")))
+void vr_ffi_read_utf8(VResult *out, uint64_t address, int32_t limit) {
+    if (!address) { result_error(out, "null C string"); return; }
+    if (limit < 0) { result_error(out, "negative C string byte limit"); return; }
+    const unsigned char *data = (const unsigned char *)(uintptr_t)address;
+    int32_t length = 0;
+    while (length < limit && data[length] != 0) length++;
+    if (length == limit) { result_error(out, "C string has no NUL within byte limit"); return; }
+    VStr *text = decode_utf8(data, (size_t)length);
+    if (!text) { result_error(out, "invalid UTF-8 byte sequence"); return; }
+    *out = (VResult){.tag = 1, .payload.text = text};
+}
+
 /* Hosted u8 arrays have one native cell per element. A foreign byte
    buffer is packed. Conversion never aliases the input or adopts its owner. */
 __attribute__((visibility("hidden")))

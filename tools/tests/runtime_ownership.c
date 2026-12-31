@@ -177,8 +177,37 @@ static void context_lifetimes(void) {
     vr_shared_drop(first);vr_shared_drop(second);
 }
 
+/* In particular, passing a high bound does not grant permission to read
+   even one byte beyond an earlier terminator. Use exact heap sizes so
+   the sanitizer can detect either end of the buffer being crossed. */
+static void foreign_text(void) {
+    VResult result;
+    unsigned char *data = malloc(5);
+    assert(data != NULL);
+    memcpy(data, "\xf0\x9f\x99\x82", 5);
+    uint64_t address = (uint64_t)(uintptr_t)data;
+    vr_ffi_read_utf8(&result, address, INT32_MAX);
+    assert(result.tag == 1 && result.payload.text->len == 2);
+    assert(result.payload.text->data[0] == 0xd83d && result.payload.text->data[1] == 0xde42);
+    vr_str_drop(result.payload.text);
+    data[4] = 0x80;
+    vr_ffi_read_utf8(&result, address, 5);
+    assert(!result.tag);
+    vr_str_drop(result.payload.text);
+    data[3] = 0;
+    vr_ffi_read_utf8(&result, address, 4);
+    assert(!result.tag);
+    vr_str_drop(result.payload.text);
+    data[0] = 0;
+    vr_ffi_read_utf8(&result, address, 1);
+    assert(result.tag == 1 && result.payload.text->len == 0);
+    vr_str_drop(result.payload.text);
+    free(data);
+}
+
 int main(void) {
     vr_array_cache_enter();
+    foreign_text();
     context_lifetimes();
     vary_front(1);
     vary_front(8);

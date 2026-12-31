@@ -248,7 +248,6 @@ test('direct rejects unsupported code at check and build and preserves the previ
   build('direct')
   const good = readFileSync(path)
   for (const [input, diagnostic] of [
-    ['export native fn demo(n: i32): i32 { const f = (x: i32) => x + n; return f(1); }', /direct/],
     [
       'fn pair(a: &mut i32, b: &mut i32) { a += 1; b += 1; } ' +
       'export native fn bad(n: i32): i32 { let x = n; pair(x, x); return x; }',
@@ -702,5 +701,54 @@ if (backends.includes('direct')) {
         assert.match(result.stderr, diagnostic)
       }
     }
+  })
+}
+
+for (const backend of backends) {
+  test(backend + ' keeps lexical environments alive across returned callbacks and standard collection algorithms', t => {
+    const source = readFileSync(new URL('direct_callbacks.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source)
+    for (let seed = -128; seed <= 128; ++seed) {
+      assert.equal(e.call(seed), seed + 1)
+      assert.equal(e.composed(seed), 2 * seed + 15)
+      assert.equal(e.branch(seed), seed < 0 ? seed + 1 : seed * 2)
+      assert.equal(e.callbacks(seed), 4 * seed + 4)
+      assert.equal(e.indices(seed), 6 * seed + 16)
+      const sorted = [seed, -5, 9, 0].sort((a, b) => a - b)
+      assert.equal(e.sorted(seed), sorted[0] * 100 + sorted[1] * 10 + sorted[3])
+      assert.equal(e.rows(seed), seed + (seed <= 4 ? 128 : 238))
+      assert.equal(e.captured(seed), 11 * seed + 13)
+      assert.equal(e.snapshot(seed), 111 * seed + 2012)
+      assert.equal(e.update(seed), seed + 709)
+      assert.equal(e.factory(seed), seed + 13)
+      assert.equal(e.positions(seed), seed + 12)
+      assert.equal(e.sortedText(seed), seed + 321)
+    }
+    assert.equal(e.repeated(10000), 50005000)
+  })
+}
+
+for (const backend of backends) {
+  test(backend + ' preserves wrapped u64 arithmetic and SameValueZero key equality', t => {
+    const source = readFileSync(new URL('direct_keys.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source)
+    const words = [0n, 1n, -1n, -2n, 1n << 32n, 1n << 63n, (1n << 63n) + 1n]
+    for (const a of words) for (const b of words) {
+      assert.equal(e.addBits(a, b), BigInt.asIntN(64, a + b))
+      assert.equal(e.equalBits(a, b), +(a === b))
+    }
+    for (const a of [-128, -1, 0, 1, 127]) for (const b of [-128, -1, 0, 1, 127]) {
+      assert.equal(e.equalInteger(a, b), +(a === b))
+      assert.equal(e.equalByte(a, b), +(a === b))
+      assert.equal(e.equalBoolean(+(a > 0), +(b > 0)), +((a > 0) === (b > 0)))
+    }
+    const floats = [0, -0, NaN, Infinity, -Infinity, 1, 1 + 2 ** -32, -2, Number.MIN_VALUE]
+    const equal = (a, b) => +(a === b || (Number.isNaN(a) && Number.isNaN(b)))
+    for (const a of floats) for (const b of floats) {
+      assert.equal(e.equalDouble(a, b), equal(a, b))
+      assert.equal(e.equalFloat(a, b), equal(Math.fround(a), Math.fround(b)))
+    }
+    assert.equal(e.equalText(0), 1)
+    assert.equal(e.equalText(1), 0)
   })
 }

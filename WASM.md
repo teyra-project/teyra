@@ -297,6 +297,13 @@ up to 16 pages (1 MiB). Static literals, incoming buffers, live values and
 outgoing buffers must fit together. Out-of-bounds access and allocation
 failure trap. Named memories are independent of this allocator.
 
+Internal functions can return named functions and synchronous closures.
+A closure keeps a snapshot of its captures. Checked callbacks support
+mutable arguments under the same multivalue rules as ordinary calls.
+See the [callback examples](compiler/tests/fixtures/wasm/direct_callbacks.te)
+for `map`, `filter`, `reduce`, `find`, `sort` and `sortBy`. Function values
+stay inside the module.
+
 Use `export native fn` with by-value parameters. Host function imports still
 use scalars. Set `@wasm(backend: "direct", primary: "export")` when exporting
 aggregate values, especially alongside named memories. For a component,

@@ -70,19 +70,14 @@ pub(super) const PREPARE: &str = r#"fn _guestPrepare<T>(base: u32, started: Shar
 
 pub(super) const LOCAL: &str = r#"fn _guestEnter(): u64 => unsafe _guestTaskMark();
 fn _guestExit(mark: u64) { unsafe _guestTaskFinish(mark); }
-fn _guestSuspend(block: bool): u32 => u32(0);
-fn _guestSave(step: fn(u32, u32, u32): u32): void => _invalid();
-fn _guestSignal(kind: u32, handle: u32, payload: u32): void => _invalid();
-fn _guestResume(kind: u32, handle: u32, payload: u32): u32 => panic("unexpected WIT callback");
-fn _guestCancelled(): void => _invalid();
+fn _guestSuspend(block: bool): u32 => block ? u32(0) : u32(1);
+fn _guestSignal(kind: u32, handle: u32, payload: u32) {
+    if kind != 0 { _invalid(); }
+}
 
 "#;
 
-pub(super) const IMPORTS: &str = r#"import { Context as _GuestContext } from "std/context";
-import native fn _taskCancel(): void from "wasm/teyra.wit" as "taskCancel";
-import native fn _guestBlock(): void from "wasm/teyra.wit" as "guestBlock";
-import native fn _guestUnblock(): void from "wasm/teyra.wit" as "guestUnblock";
-import native fn _channelPoll(setId: u32, at: u32): u32 from "wasm/teyra.wit" as "channelPoll";
+pub(super) const IMPORTS: &str = r#"import native fn _channelPoll(setId: u32, at: u32): u32 from "wasm/teyra.wit" as "channelPoll";
 import {
     Deferred as _GuestDeferred, deferred as _guestDeferred,
     Task as _GuestTask, ownFuture as _guestOwn, currentTaskId as _guestCurrentTaskId
@@ -114,7 +109,6 @@ struct _GuestTransfer {
     delivered: bool;
 }
 fn _guestLoop(): _GuestContext<Shared<_GuestLoop>> => _GuestContext<Shared<_GuestLoop>>.typed();
-fn _guestCancelled(): void => unsafe _taskCancel();
 
 fn _guestEnter(): u64 {
     const mark = unsafe _guestTaskMark();
@@ -274,20 +268,6 @@ fn _guestRemove(loopState: &Shared<_GuestLoop>, handle: u32): _GuestWaiter | nul
     });
 }
 
-// WAIT and YIELD return control to the host. Backpressure keeps other
-// entries from overwriting the arena, but allows the callback itself.
-struct _GuestResume { step: fn(u32, u32, u32): u32; }
-fn _guestSaved(): _GuestContext<_GuestResume> => _GuestContext<_GuestResume>.typed();
-fn _guestSave(step: fn(u32, u32, u32): u32) {
-    if !_guestSaved().initDefault(new _GuestResume { step: step }, () => {}) { _invalid(); }
-    unsafe _guestBlock();
-}
-fn _guestResume(kind: u32, handle: u32, payload: u32): u32 {
-    const saved = _guestSaved().require();
-    if !_guestSaved().clearDefault() { _invalid(); }
-    unsafe _guestUnblock();
-    return saved.step(kind, handle, payload);
-}
 fn _guestSuspend(block: bool): u32 {
     const loopState = _guestLoop().require();
     const setId = _guestRead(loopState, state => state.waiting.length == 0 ? u32(0) : state.setId);

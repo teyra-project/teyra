@@ -518,6 +518,50 @@ export async fn probe(): u32 {
   assert.equal(invoke('linked', 'probe()'), '2')
 })
 
+test('a pure async guest yields to its caller and accepts cancellation between turns', guest, t => {
+  const { write, generate, component, invoke } = project(t)
+  write('world.wit', `package tests:turns;
+world service {
+    export many: async func() -> u32;
+    export count: func() -> u32;
+}`)
+  write('service.te', `import { Context } from "std/context";
+import { read, write, share } from "std/memory";
+
+fn counter(): Shared<u32> {
+    const key = Context<Shared<u32>>.typed();
+    if !key.has() { key.initDefault(share(u32(0)), () => {}); }
+    return key.require();
+}
+
+async fn tick(n: u32): u32 => n + 1;
+export async fn many(): u32 {
+    defer { write(counter(), value => { value += 1; }); }
+    let n = u32(0);
+    while n < 1024 { n = await tick(n); }
+    return n;
+}
+export fn count(): u32 => read(counter(), n => n);`)
+  generate('provider', './service')
+  write('world.wit', `package tests:driver;
+world app {
+    import many: async func() -> u32;
+    import count: func() -> u32;
+    export probe: async func() -> u32;
+}`)
+  write('main.te', `import { manyAsync, count } from "./api";
+async fn step(): u32 => u32(1);
+export async fn probe(): u32 {
+    const task = manyAsync();
+    const _ = await step();
+    if !task.cancel() || task.cancel() { return u32(0); }
+    return count();
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  assert.equal(invoke('linked', 'probe()'), '1')
+})
+
 test('guests create, inspect and release error contexts through the canonical ABI', guest, t => {
   const { write, generate, invoke } = project(t)
   write('world.wit', `package bench:debug;
@@ -551,6 +595,7 @@ world app {
   use model.{packet};
   export update: async func(input: packet) -> result<packet, string>;
   export echo: async func(s: string) -> string;
+  export turns: async func(n: u32) -> u32;
   export blocked: async func() -> u32;
 }`)
   write('main.te', `import { Packet } from "./api";
@@ -574,12 +619,20 @@ export async fn echo(s: string): string {
     return part + (await later("!"));
 }
 
+export async fn turns(n: u32): u32 {
+    let total = u32(0);
+    while total < n { total = await later(total + 1); }
+    return total;
+}
+
 export async fn blocked(): u32 => await deferred<u32>().future();`)
   generate()
   assert.equal(invoke('api', 'update({text: "界🪐", steps: [4, 5]})'), 'ok({text: "界🪐", steps: [4, 5, 3]})')
   assert.equal(invoke('api', 'update({text: "x", steps: []})'), 'err("empty 🪐")')
+  assert.equal(invoke('api', 'turns(128)'), '128')
   fail(/unreachable|trap/i, 'component', 'run', 'api.wasm', '--invoke', 'blocked()')
   const api = await web('api')
+  assert.equal(await api.turns(128), 128)
   for (let i = 0; i < 128; i++) assert.equal(await api.echo('Ю🪐' + i), 'Ю🪐' + i + '!')
 })
 

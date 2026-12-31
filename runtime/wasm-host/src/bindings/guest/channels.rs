@@ -115,9 +115,6 @@ impl Guest<'_> {
         }
         self.waits = true;
         if self.drives_tasks {
-            self.imported("taskCancel", "[export]$root", "[task-cancel]")?;
-            self.imported("guestBlock", "$root", "[backpressure-inc]")?;
-            self.imported("guestUnblock", "$root", "[backpressure-dec]")?;
             self.imported("channelPoll", "$root", "[waitable-set-poll]")?;
         }
         for (name, intrinsic, args, ret) in [

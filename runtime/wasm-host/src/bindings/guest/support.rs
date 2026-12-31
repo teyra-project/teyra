@@ -4,6 +4,10 @@ pub(super) const TASK_IMPORTS: &str = r#"import {
     Future as _GuestFuture, Poll as _GuestPoll, runReady as _guestRunReady
 } from "std/tasks";
 import { clone as _guestClone } from "std/memory";
+import { Context as _GuestContext } from "std/context";
+import native fn _taskCancel(): void from "wasm/teyra.wit" as "taskCancel";
+import native fn _guestBlock(): void from "wasm/teyra.wit" as "guestBlock";
+import native fn _guestUnblock(): void from "wasm/teyra.wit" as "guestUnblock";
 import native fn _guestTaskMark(): u64 from "wasm/teyra.cabi" as "taskMark";
 import native fn _guestTaskFinish(mark: u64): void from "wasm/teyra.cabi" as "taskFinish";
 "#;
@@ -12,6 +16,22 @@ import native fn _guestTaskFinish(mark: u64): void from "wasm/teyra.cabi" as "ta
 // without retaining a Wasm stack. A parked queue without an external wake
 // source is a deadlock, never a reason to spin.
 pub(super) const TASKS: &str = r#"enum _GuestOutcome<T> { Ready(T), Cancelled, Stalled }
+
+// WAIT and YIELD return control to the host. Backpressure keeps other
+// entries from overwriting the arena, but allows the callback itself.
+struct _GuestResume { step: fn(u32, u32, u32): u32; }
+fn _guestSaved(): _GuestContext<_GuestResume> => _GuestContext<_GuestResume>.typed();
+fn _guestCancelled(): void => unsafe _taskCancel();
+fn _guestSave(step: fn(u32, u32, u32): u32) {
+    if !_guestSaved().initDefault(new _GuestResume { step: step }, () => {}) { _invalid(); }
+    unsafe _guestBlock();
+}
+fn _guestResume(kind: u32, handle: u32, payload: u32): u32 {
+    const saved = _guestSaved().require();
+    if !_guestSaved().clearDefault() { _invalid(); }
+    unsafe _guestUnblock();
+    return saved.step(kind, handle, payload);
+}
 
 fn _guestWait<T>(pending: _GuestFuture<T>, mark: u64, area: u32,
     finish: fn(u32, _GuestOutcome<T>): u32): u32 {

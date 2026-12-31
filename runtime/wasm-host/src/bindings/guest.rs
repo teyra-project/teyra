@@ -136,6 +136,11 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         channels: HashSet::new(),
         borrowed: HashMap::new(),
     };
+    if out.drives_tasks {
+        out.imported("taskCancel", "[export]$root", "[task-cancel]")?;
+        out.imported("guestBlock", "$root", "[backpressure-inc]")?;
+        out.imported("guestUnblock", "$root", "[backpressure-dec]")?;
+    }
     for (items, export) in [(&w.exports, true), (&w.imports, false)] {
         for (key, item) in items {
             match item {

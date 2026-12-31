@@ -827,3 +827,24 @@ if (backends.includes('direct')) {
     }
   })
 }
+
+if (backends.includes('direct')) {
+  test('direct reborrows an exclusive Owned payload while rejecting aliasing and moved owners', t => {
+    const source = ownedFixture('owned-ref-mut', true) +
+      '\nexport native fn testValue(n: int): int => mutate(n);'
+    const e = localCalls(t, 'direct', source)
+    for (let n = -128; n <= 128; ++n) assert.equal(e.testValue(n), 2 * n + 13)
+    const bad = project(t)
+    for (const [name, message] of [
+      ['owned-ref-mut-readonly', /borrowed for reading/],
+      ['owned-ref-mut-live', /conflicting reference remains in use/],
+      ['owned-ref-mut-alias', /exclusive reference remains in use/],
+      ['owned-ref-mut-after-move', /moved and is no longer available/],
+    ]) {
+      writeFileSync(bad.source, ownedFixture(name, false))
+      const result = bad.command('direct', ['check', ...args])
+      assert.equal(result.status, 1, name)
+      assert.match(result.stderr, message)
+    }
+  })
+}

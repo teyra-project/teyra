@@ -3,28 +3,56 @@ use super::*;
 pub(super) const TASK_IMPORTS: &str = r#"import {
     Future as _GuestFuture, Poll as _GuestPoll, runReady as _guestRunReady
 } from "std/tasks";
+import { clone as _guestClone } from "std/memory";
 import native fn _guestTaskMark(): u64 from "wasm/teyra.cabi" as "taskMark";
 import native fn _guestTaskFinish(mark: u64): void from "wasm/teyra.cabi" as "taskFinish";
 "#;
 
-// One callback owns its tasks and its borrowed handles until task.return.
-// A host wait suspends the invocation with its Wasm stack intact. An empty
-// ready queue with no external wake source is a deadlock, never a spin loop.
-pub(super) const TASKS: &str = r#"fn _guestWait<T>(pending: _GuestFuture<T>, mark: u64): _GuestPoll<T> {
-    defer { _guestExit(mark); }
+// The WIT callback resumes the same Future and the same cleanup closure,
+// without retaining a Wasm stack. A parked queue without an external wake
+// source is a deadlock, never a reason to spin.
+pub(super) const TASKS: &str = r#"enum _GuestOutcome<T> { Ready(T), Cancelled, Stalled }
+
+fn _guestWait<T>(pending: _GuestFuture<T>, mark: u64, area: u32,
+    finish: fn(u32, _GuestOutcome<T>): u32): u32 {
+    let budget = 32;
     while true {
         match pending.poll() {
-            _GuestPoll.Ready(value) => { return _GuestPoll.Ready(value); },
-            _GuestPoll.Cancelled => { return _GuestPoll.Cancelled; },
+            _GuestPoll.Ready(value) => {
+                _guestExit(mark);
+                return finish(area, _GuestOutcome.Ready(value));
+            },
+            _GuestPoll.Cancelled => { break; },
             _GuestPoll.Pending => {}
         }
         match _guestRunReady(1) {
-            Ok(count) => { if count == 0 && !_guestWaitExternal() { break; } },
+            Ok(count) => {
+                // A yielding sibling must not starve a ready external event.
+                budget -= 1;
+                if count == 0 || budget == 0 {
+                    budget = 32;
+                    const code = _guestSuspend(count == 0);
+                    if code != 0 {
+                        _guestSave((kind: u32, handle: u32, payload: u32): u32 => {
+                            if kind == 6 {
+                                pending.cancel();
+                                _guestExit(mark);
+                                return finish(area, _GuestOutcome.Cancelled);
+                            }
+                            _guestSignal(kind, handle, payload);
+                            return _guestWait(_guestClone(pending), mark, area, _guestClone(finish));
+                        });
+                        return code;
+                    }
+                    if count == 0 { break; }
+                }
+            },
             Err(_) => { break; }
         }
     }
     pending.cancel();
-    return _GuestPoll.Cancelled;
+    _guestExit(mark);
+    return finish(area, _GuestOutcome.Stalled);
 }
 
 "#;

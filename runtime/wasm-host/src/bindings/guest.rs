@@ -205,9 +205,6 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
             source.push_str(tasks::IMPORTS);
         }
     }
-    if out.waits && out.drives_tasks {
-        source.push_str("import { clone as _guestClone } from \"std/memory\";\n");
-    }
     source.push_str(&out.foreign);
     source.push_str(&support::helpers());
     if out.drives_tasks {

@@ -114,11 +114,22 @@ impl Guest<'_> {
             return Ok(());
         }
         self.waits = true;
+        if self.drives_tasks {
+            self.imported("taskCancel", "[export]$root", "[task-cancel]")?;
+            self.imported("guestBlock", "$root", "[backpressure-inc]")?;
+            self.imported("guestUnblock", "$root", "[backpressure-dec]")?;
+        }
         for (name, intrinsic, args, ret) in [
             ("channelNewSet", "[waitable-set-new]", "", "u32"),
             (
                 "channelWait",
                 "[waitable-set-wait]",
+                "setId: u32, at: u32",
+                "u32",
+            ),
+            (
+                "channelPoll",
+                "[waitable-set-poll]",
                 "setId: u32, at: u32",
                 "u32",
             ),
@@ -327,53 +338,62 @@ export fn {writer}.{write_method}(self: &Self{parameter}): {write} {{
         let read_kind = if stream { 2 } else { 4 };
         let write_kind = if stream { 3 } else { 5 };
         let mut async_arg = String::new();
+        let async_value = if payload.is_some() { ", value" } else { "" };
         if let Some(t) = payload {
             async_arg = format!(", value: {}", self.ty(t).text);
         }
         self.block(&format!(
-            r#"export struct {read_done} {{ private handle: u32; status: {read}; }}
-export struct {write_done} {{ private handle: u32; status: {write}; }}
+            r#"export struct {read_done} {{ private ticket: u64; status: {read}; }}
+export struct {write_done} {{ private ticket: u64; status: {write}; }}
 
-export async fn {reader}.readAsync(self: Self): {read_done} {{
+fn _{raw}AbandonRead(handle: u32) {{
+    if _guestRemove(_guestLoop().require(), handle) != null {{ unsafe _{raw}CancelRead(handle); }}
+    unsafe _{raw}DropReadable(handle);
+}}
+
+fn _{raw}AbandonWrite(handle: u32) {{
+    if _guestRemove(_guestLoop().require(), handle) != null {{ unsafe _{raw}CancelWrite(handle); }}
+    unsafe _{raw}DropWritable(handle);
+}}
+
+export fn {reader}.readAsync(self: &move Self): _GuestFuture<{read_done}> {{
+    return _guestWatch(self.handle, _{raw}AbandonRead, _{raw}ReadAsync(self.handle));
+}}
+
+async fn _{raw}ReadAsync(handle: u32): {read_done} {{
     const loopState = _guestAcquire();
     defer {{ _guestRelease(loopState); }}
-    const handle = self.handle;
     const p = _allocate({size});
     let code = unsafe _{raw}Read(handle, p{count});
     if code == 4294967295 {{
-        const ready = _guestPark(loopState, handle, u32({read_kind}));
-        defer {{
-            if _guestRemove(loopState, handle) != null {{ unsafe _{raw}CancelRead(handle); }}
-        }}
-        code = await ready;
+        code = await _guestPark(loopState, handle, u32({read_kind}));
     }}
-    return new {read_done} {{ handle: handle, status: _{raw}ReadStatus(code, p) }};
+    return new {read_done} {{ ticket: _guestDelivered(), status: _{raw}ReadStatus(code, p) }};
 }}
 
-export async fn {writer}.writeAsync(self: Self{async_arg}): {write_done} {{
+export fn {writer}.writeAsync(self: &move Self{async_arg}): _GuestFuture<{write_done}> {{
+    return _guestWatch(self.handle, _{raw}AbandonWrite, _{raw}WriteAsync(self.handle{async_value}));
+}}
+
+async fn _{raw}WriteAsync(handle: u32{async_arg}): {write_done} {{
     const loopState = _guestAcquire();
     defer {{ _guestRelease(loopState); }}
-    const handle = self.handle;
     const p = _allocate({size});
 {store}    let code = unsafe _{raw}Write(handle, p{count});
     if code == 4294967295 {{
-        const ready = _guestPark(loopState, handle, u32({write_kind}));
-        defer {{
-            if _guestRemove(loopState, handle) != null {{ unsafe _{raw}CancelWrite(handle); }}
-        }}
-        code = await ready;
+        code = await _guestPark(loopState, handle, u32({write_kind}));
     }}
-    return new {write_done} {{ handle: handle, status: _{raw}WriteStatus(code{retained_arg}) }};
+    return new {write_done} {{ ticket: _guestDelivered(), status: _{raw}WriteStatus(code{retained_arg}) }};
 }}
 
-export fn {read_done}.takeReader(self: &move Self): {reader} => new {reader} {{ handle: self.handle }};
-export fn {write_done}.takeWriter(self: &move Self): {writer} => new {writer} {{ handle: self.handle }};
+export fn {read_done}.takeReader(self: &move Self): {reader} => new {reader} {{ handle: _guestTake(self.ticket) }};
+export fn {write_done}.takeWriter(self: &move Self): {writer} => new {writer} {{ handle: _guestTake(self.ticket) }};
 export fn {read_done}.release(self: &move Self): {read} {{
-    unsafe _{raw}DropReadable(self.handle);
+    unsafe _{raw}DropReadable(_guestTake(self.ticket));
     return _guestClone(self.status);
 }}
 export fn {write_done}.close(self: &move Self): {write} {{
-    unsafe _{raw}DropWritable(self.handle);
+    unsafe _{raw}DropWritable(_guestTake(self.ticket));
     return _guestClone(self.status);
 }}
 

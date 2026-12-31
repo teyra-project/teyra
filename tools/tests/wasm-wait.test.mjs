@@ -88,6 +88,32 @@ test('guest waits for channel peers and a nested async import without reusing a 
     run(tools, 'parse', fileURLToPath(source), '-o', name + '.wasm')
   }
 
+  write('provider.wit', `package tests:cancel;
+world provider {
+    export park: async func(input: future<u32>) -> u32;
+    export count: func() -> u32;
+}`)
+  write('service.te', `import { WitFuture } from "./provider";
+import { Context } from "std/context";
+import { read, write, share } from "std/memory";
+
+fn counter(): Shared<u32> {
+    const key = Context<Shared<u32>>.typed();
+    if !key.has() { key.initDefault(share(u32(0)), () => {}); }
+    return key.require();
+}
+
+export async fn park(input: WitFuture): u32 {
+    defer { write(counter(), n => { n += 1; }); }
+    const result = await input.readAsync();
+    result.release();
+    return u32(0);
+}
+
+export fn count(): u32 => read(counter(), n => n);`)
+  run(cli, 'component', 'bindings', 'provider.wit', '--guest', './service', '-o', 'provider.te')
+  run(cli, 'component', 'build', 'provider.te', '--wit', 'provider.wit', '--guest', '--prod', '-o', 'provider.wasm')
+
   write('world.wit', `package tests:pending;
 world app {
     import double: async func(input: future<u32>) -> u32;
@@ -99,6 +125,10 @@ world app {
     export immediate: async func();
     export parallel: async func(input: future<u32>) -> u32;
     export abort: async func(input: future<u32>, trigger: stream<u8>) -> u32;
+    export cancel-read: async func(input: future<u32>, delay: u32) -> u32;
+    export cancel-write: async func(delay: u32) -> u32;
+    export exchange: async func() -> u32;
+    export discard: async func(events: stream<u8>) -> u32;
     export receive: async func(events: stream<u8>, answer: future<u32>) -> u32;
     export send: async func(input: future<u32>) -> u32;
 }`)
@@ -129,6 +159,57 @@ export async fn abort(input: WitFuture, trigger: WitStream): u32 {
     release.release();
     if !parked.cancel() || parked.cancel() { return u32(0); }
     return count();
+}
+
+export async fn cancelRead(input: WitFuture, delay: u32): u32 {
+    const reader = input.readAsync();
+    if delay != 0 { const _ = await suffix("yield"); }
+    if !reader.cancel() || reader.cancel() { return u32(0); }
+    return u32(1);
+}
+
+export async fn cancelWrite(delay: u32): u32 {
+    let events = WitStream.pipe();
+    const reader = events.takeReader();
+    const writer = events.takeWriter();
+    const outgoing = writer.writeAsync(u8(42));
+    if delay != 0 { const _ = await suffix("yield"); }
+    if !outgoing.cancel() || outgoing.cancel() { return u32(0); }
+    const terminal = reader.poll();
+    reader.release();
+    return match terminal {
+        WitStreamRead.Closed => u32(1),
+        _ => u32(0)
+    };
+}
+
+export async fn exchange(): u32 {
+    let sum = u32(0);
+    for (let i = 1; i <= 24; i += 1) {
+        let events = WitStream.pipe();
+        const reader = events.takeReader();
+        const writer = events.takeWriter();
+        const outgoing = writer.writeAsync(u8(i));
+        const incoming = await reader.readAsync();
+        const sent = await outgoing;
+        match &incoming.status {
+            WitStreamRead.Value(n) => { sum += u32(n); },
+            _ => { return u32(0); }
+        }
+        const tx = sent.takeWriter();
+        const rx = incoming.takeReader();
+        tx.close();
+        rx.release();
+    }
+    return sum;
+}
+
+export async fn discard(events: WitStream): u32 {
+    const orphan = await events.readAsync();
+    return match &orphan.status {
+        WitStreamRead.Value(n) => u32(n) + 1,
+        _ => u32(0)
+    };
 }
 
 export async fn parallel(input: WitFuture): u32 {
@@ -191,6 +272,7 @@ export async fn send(input: WitFuture): u32 {
   // Direct composition allows the callee to receive the canonical cancelled
   // event. A dynamic provider uses a separate Wasmtime host call lifetime.
   run(cli, 'component', 'plug', 'app.wasm', '--plug', 'canceller.wasm', '-o', 'linked.wasm')
+  run(cli, 'component', 'plug', 'app.wasm', '--plug', 'provider.wasm', '-o', 'generated.wasm')
 
   write('host.te', `import { openWasmHost, WasmImports, WasmTask } from "std/interop/wasm/runtime";
 import { Json, integer, stringify } from "std/json";
@@ -210,9 +292,10 @@ fn pending(task: &WasmTask, phase: &string): Result<null, string> {
 
 fn finish(task: &WasmTask, expected: int): Result<null, string> {
     const out = task.poll()?;
-    if !out.done || out.values.length != 1 || stringify(out.values[0])? != toString(expected) {
-        return Err("unexpected guest completion");
-    }
+    if !out.done { return Err("still pending, expected " + toString(expected)); }
+    if out.values.length != 1 { return Err("missing guest result, expected " + toString(expected)); }
+    const actual = stringify(out.values[0])?;
+    if actual != toString(expected) { return Err("expected " + toString(expected) + ", got " + actual); }
     return Ok(null);
 }
 
@@ -224,7 +307,7 @@ fn run(): Result<null, string> {
     const peer = host.load("peer", readBytes("peer.wasm")?)?;
     const _ = host.load("waiter", readBytes("waiter.wasm")?)?;
     const links = new WasmImports { modules: ["peer", "waiter"] };
-    const guest = host.load("guest", readBytes("linked.wasm")?, links)?;
+    const guest = host.load("guest", readBytes(input[1])?, links)?;
     for (let n = 1; n <= 12; n += 1) {
         const bytes = source.call("bytes")?;
         const number = source.call("number")?;
@@ -302,6 +385,27 @@ fn run(): Result<null, string> {
         const closed = source.call("resolve", [integer(0)])?;
         if stringify(closed[0])? != "1" { return Err("cancelled import leaked its reader"); }
         source.call("finish")?;
+
+        for (let delay = 0; delay < 2; delay += 1) {
+            const reader = source.call("number")?;
+            const cancelled = guest.call("cancel-read", [clone(reader[0]), integer(delay)])?;
+            if stringify(cancelled[0])? != "1" { return Err("reader was not cancelled"); }
+            const dropped = source.call("resolve", [integer(42)])?;
+            if stringify(dropped[0])? != "1" { return Err("cancelled reader still live"); }
+            source.call("finish")?;
+            const sent = guest.call("cancel-write", [integer(delay)])?;
+            if stringify(sent[0])? != "1" { return Err("cancelled writer still live"); }
+        }
+        const total = guest.call("exchange")?;
+        if stringify(total[0])? != "300" { return Err("incorrect sibling stream transfers"); }
+
+        const discard = guest.startCall("discard", source.call("bytes")?)?;
+        pending(discard, "unclaimed completion")?;
+        source.call("emit")?;
+        finish(discard, 1)?;
+        const ended = source.call("emit")?;
+        if stringify(ended[0])? != "1" { return Err("unclaimed completion held its reader"); }
+        source.call("end")?;
     }
     return Ok(null);
 }
@@ -310,5 +414,7 @@ fn main(): int => match run() {
     Ok(_) => 0,
     Err(error) => { eprint(error); 1 }
 };`)
-  run(cli, 'run', 'host.te', '--memory-check', '--', provider)
+  for (const file of ['linked.wasm', 'generated.wasm']) {
+    run(cli, 'run', 'host.te', '--memory-check', '--', provider, file)
+  }
 })

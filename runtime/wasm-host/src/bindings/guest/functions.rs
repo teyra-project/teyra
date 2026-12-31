@@ -125,7 +125,7 @@ impl Guest<'_> {
                 let ret = self.task_return(i, interface, f)?;
                 self.handler(i, &layout, f.result, Some(&ret))?;
                 self.block(&format!(
-                    "}}\n\nexport native fn teyraCallback{i}(event: u32, index: u32, payload: u32): u32 {{\n    _invalid();\n    return u32(0);\n}}\n\n"
+                    "}}\n\nexport native fn teyraCallback{i}(event: u32, index: u32, payload: u32): u32 =>\n    _guestResume(event, index, payload);\n\n"
                 ))?;
             } else {
                 self.exported(&format!("teyraPost{i}"), &other)?;
@@ -212,24 +212,19 @@ impl Guest<'_> {
         let fields = types.join(", ");
         let result = output.unwrap_or("void");
         let payload = output.unwrap_or("null");
-        let returning = if output.is_some() { "return " } else { "" };
         let ready = if output.is_some() {
-            "return value;"
+            format!("return _finish{id}(area, _GuestOutcome.Ready(handler({args})));")
         } else {
-            "return;"
+            format!("handler({args});\n    return _finish{id}(area, _GuestOutcome.Ready(null));")
         };
-        let value = if output.is_some() { "value" } else { "_" };
         self.block(&format!(
-            r#"fn _invoke{id}(handler: fn({fields}): {result}{params}): {result} {{
-    {returning}handler({args});
+            r#"fn _invoke{id}(area: u32, handler: fn({fields}): {result}{params}): u32 {{
+    {ready}
 }}
 
-fn _invoke{id}(handler: fn({fields}): _GuestFuture<{payload}>{params}): {result} {{
+fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}): u32 {{
     const mark = _guestEnter();
-    match _guestWait(handler({args}), mark) {{
-        _GuestPoll.Ready({value}) => {{ {ready} }},
-        _ => {{ panic("WIT guest task cancelled or parked without a wake source"); }}
-    }}
+    return _guestWait(handler({args}), mark, area, _finish{id});
 }}
 
 "#
@@ -335,6 +330,15 @@ fn _invoke{id}(handler: fn({fields}): _GuestFuture<{payload}>{params}): {result}
             // types from both candidates, including the Future<null> one.
             writeln!(body, "    const _implementation = _impl{id};")?;
             args.insert(0, "_implementation".into());
+            args.insert(
+                0,
+                if layout.indirect || !layout.fields.is_empty() {
+                    "_area"
+                } else {
+                    "u32(0)"
+                }
+                .into(),
+            );
             format!("_invoke{id}({})", args.join(", "))
         } else {
             format!("_impl{id}({})", args.join(", "))
@@ -345,12 +349,33 @@ fn _invoke{id}(handler: fn({fields}): _GuestFuture<{payload}>{params}): {result}
                 writeln!(finish, "    _end{}(_area + {offset});", self.ty(*ty).stem)?;
             }
         }
-        if let Some(t) = result {
-            let size = self.layout(t)?;
+        if task_return.is_some() {
+            // The task scope and all borrowed parameters must be released
+            // before either terminal canonical operation, exactly once.
+            let payload = result.map_or("null", |ty| self.ty(ty).text.as_str());
             writeln!(
                 body,
-                "    const _value = {call};\n{finish}    const _reply = _allocate({size});"
+                "    return {call};\n}}\n\nfn _finish{id}(_area: u32, _completion: _GuestOutcome<{payload}>): u32 {{\n{finish}    const _value = match _completion {{"
             )?;
+            body.push_str(
+                r#"        _GuestOutcome.Ready(value) => value,
+        _GuestOutcome.Cancelled => {
+            _guestCancelled();
+            _rewind(0);
+            return u32(0);
+        },
+        _GuestOutcome.Stalled => panic("WIT guest task cancelled or parked without a wake source")
+    };
+"#,
+            );
+        } else if result.is_some() {
+            writeln!(body, "    const _value = {call};\n{finish}")?;
+        } else {
+            writeln!(body, "    {call};\n{finish}")?;
+        }
+        if let Some(t) = result {
+            let size = self.layout(t)?;
+            writeln!(body, "    const _reply = _allocate({size});")?;
             writeln!(body, "    _put{}(_reply, _value);", self.ty(t).stem)?;
             if let Some(ret) = task_return {
                 body.push_str(ret);
@@ -361,11 +386,8 @@ fn _invoke{id}(handler: fn({fields}): _GuestFuture<{payload}>{params}): {result}
                 body.push_str(&self.result_transfer(t, false)?);
                 writeln!(body, "    return _load{}(_result);", lane(ty).1)?;
             }
-        } else {
-            writeln!(body, "    {call};\n{finish}")?;
-            if let Some(ret) = task_return {
-                body.push_str(ret);
-            }
+        } else if let Some(ret) = task_return {
+            body.push_str(ret);
         }
         self.block(&body)
     }

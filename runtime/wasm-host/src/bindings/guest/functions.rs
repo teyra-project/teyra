@@ -38,9 +38,11 @@ impl Guest<'_> {
         let mut names = Names::default();
         let mut args = vec![];
         let mut params = vec![];
+        let mut types = vec![];
         for param in &f.params {
             let key = names.take(ident(checked(&param.name)?, false));
             let ty = self.g.ty(self.r, param.ty, 0)?;
+            types.push(ty.text.clone());
             params.push(format!(
                 "{key}: {}",
                 if export { ty.text } else { ty.param() }
@@ -48,10 +50,11 @@ impl Guest<'_> {
             args.push(key);
         }
         let ret = f.result.map(|t| self.g.ty(self.r, t, 0)).transpose()?;
+        let output = ret.as_ref().map(|t| t.text.as_str());
         let typed = format!(
             "export fn {method}({}): {}",
             params.join(", "),
-            ret.as_ref().map_or("void", |t| t.text.as_str())
+            output.unwrap_or("void")
         );
         self.channels(f, interface, export)?;
         let asynchronous = export && f.kind.is_async();
@@ -110,6 +113,13 @@ impl Guest<'_> {
             self.handlers.push(format!("{method} as _impl{i}"));
             self.g.reserve(typed.len())?;
             writeln!(self.signatures, "// {typed}")?;
+            if asynchronous {
+                self.drives_tasks = true;
+                let alternative = typed.replacen("export fn ", "export async fn ", 1);
+                self.g.reserve(alternative.len())?;
+                writeln!(self.signatures, "// or {alternative}")?;
+                self.task_handler(i, &types, output)?;
+            }
             self.block(&format!("export native fn teyraGuest{i}{core} {{\n"))?;
             if asynchronous {
                 self.exported(&format!("teyraCallback{i}"), &other)?;
@@ -139,8 +149,64 @@ impl Guest<'_> {
             self.block(&format!("{typed} {{\n"))?;
             self.caller(i, &layout, &args, f.result)?;
             self.block("}\n\n")?;
+            if f.kind.is_async() {
+                // Async parameters must be owned by the coroutine. The
+                // ordinary wrapper keeps its borrowed aggregate signature.
+                let parameters = args
+                    .iter()
+                    .zip(&types)
+                    .map(|(name, ty)| format!("{name}: {ty}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let returning = if output.is_some() { "return " } else { "" };
+                let body = format!(
+                    "({parameters}): {} {{\n    {returning}{method}({});\n}}\n\n",
+                    output.unwrap_or("void"),
+                    args.join(", ")
+                );
+                self.g.reserve(body.len())?;
+                self.async_imports.push((method, body));
+            }
         }
         Ok(())
+    }
+
+    // Resolve the implementation through the checked function type. Existing
+    // immediate handlers remain valid; an async fn returns Future<T> (or
+    // Future<null> for void) and gets its own bounded invocation lifetime.
+    fn task_handler(&mut self, id: usize, types: &[String], output: Option<&str>) -> Result<()> {
+        let mut params = String::new();
+        let mut args = vec![];
+        for (i, ty) in types.iter().enumerate() {
+            write!(params, ", p{i}: {ty}")?;
+            args.push(format!("p{i}"));
+        }
+        let args = args.join(", ");
+        let fields = types.join(", ");
+        let result = output.unwrap_or("void");
+        let payload = output.unwrap_or("null");
+        let returning = if output.is_some() { "return " } else { "" };
+        let ready = if output.is_some() {
+            "return value;"
+        } else {
+            "return;"
+        };
+        let value = if output.is_some() { "value" } else { "_" };
+        self.block(&format!(
+            r#"fn _invoke{id}(handler: fn({fields}): {result}{params}): {result} {{
+    {returning}handler({args});
+}}
+
+fn _invoke{id}(handler: fn({fields}): _GuestFuture<{payload}>{params}): {result} {{
+    const mark = unsafe _guestTaskMark();
+    match _guestWait(handler({args}), mark) {{
+        _GuestPoll.Ready({value}) => {{ {ready} }},
+        _ => {{ panic("WIT guest task cancelled or parked without a wake source"); }}
+    }}
+}}
+
+"#
+        ))
     }
 
     // Canonical task.return takes the result as one lowered *parameter*.
@@ -236,7 +302,16 @@ impl Guest<'_> {
             )?;
             args.push(format!("_arg{i}"));
         }
-        let call = format!("_impl{id}({})", args.join(", "));
+        let call = if task_return.is_some() {
+            // Infer an unannotated handler's return type before resolving
+            // overloads. A direct function literal would take contextual
+            // types from both candidates, including the Future<null> one.
+            writeln!(body, "    const _implementation = _impl{id};")?;
+            args.insert(0, "_implementation".into());
+            format!("_invoke{id}({})", args.join(", "))
+        } else {
+            format!("_impl{id}({})", args.join(", "))
+        };
         let mut finish = String::new();
         for (offset, ty) in &layout.fields {
             if self.borrows(*ty) {

@@ -12,10 +12,13 @@ const provider = process.env.TEYRA_WASM_PROVIDER
 
 function checkTaskModule() {
   const assert = require('node:assert/strict')
-  const bytes = require('node:fs').readFileSync(process.argv[1])
-  const module = new WebAssembly.Module(bytes)
-  assert.deepEqual(WebAssembly.Module.imports(module), [])
-  const tasks = new WebAssembly.Instance(module).exports
+  function instance(file) {
+    const module = new WebAssembly.Module(require('node:fs').readFileSync(file))
+    assert.deepEqual(WebAssembly.Module.imports(module), [])
+    return new WebAssembly.Instance(module).exports
+  }
+  const tasks = instance(process.argv[1])
+  const loans = instance(process.argv[2])
   function check() {
     assert.equal(tasks.exercise(2), 2)
     assert.equal(tasks.exercise(1), 3)
@@ -24,26 +27,34 @@ function checkTaskModule() {
     assert.equal(tasks.steps(), 3)
     assert.equal(tasks.fanout(), 213)
     assert.equal(tasks.groupCancel(), 22)
+    assert.equal(loans.scoped(5), 24)
+    assert.equal(loans.scoped(0), 0)
   }
   check()
   const size = tasks.memory.buffer.byteLength
+  const loanSize = loans.memory.buffer.byteLength
   for (let i = 0; i < 1000; i++) check()
   assert.equal(tasks.memory.buffer.byteLength, size)
+  assert.equal(loans.memory.buffer.byteLength, loanSize)
 }
 
 test('LLVM wasm32 tasks park, wake and release owned coroutine frames without host imports', t => {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'teyra guest tasks ')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
-  const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_tasks.te', import.meta.url)
-  copyFileSync(fixture, join(cwd, 'tasks.te'))
+  for (const name of ['tasks', 'loans']) {
+    const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_' + name + '.te', import.meta.url)
+    copyFileSync(fixture, join(cwd, name + '.te'))
+  }
   const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
   for (const flags of [['--prod'], ['--wasm-opt', '0']]) {
     const file = flags[0] === '--prod' ? 'release.wasm' : 'debug.wasm'
-    const build = spawnSync(cli, ['build', 'tasks.te', '--target', 'wasm32-unknown-unknown',
-      '--lib', ...flags, '-o', file], { cwd, env, encoding: 'utf8', timeout: 120000 })
-    assert.equal(build.status, 0, build.error?.message ?? build.stdout + build.stderr)
+    for (const name of ['tasks', 'loans']) {
+      const build = spawnSync(cli, ['build', name + '.te', '--target', 'wasm32-unknown-unknown',
+        '--lib', ...flags, '-o', name + file], { cwd, env, encoding: 'utf8', timeout: 120000 })
+      assert.equal(build.status, 0, build.error?.message ?? build.stdout + build.stderr)
+    }
     // An accidental spin on an empty queue must fail the test deterministically.
-    const run = spawnSync(process.execPath, ['--input-type=commonjs', '-e', '(' + checkTaskModule + ')()', file],
+    const run = spawnSync(process.execPath, ['--input-type=commonjs', '-e', '(' + checkTaskModule + ')()', 'tasks' + file, 'loans' + file],
       { cwd, env, encoding: 'utf8', timeout: 30000 })
     assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr)
   }
@@ -71,26 +82,40 @@ world app {
     import double: async func(input: future<u32>) -> u32;
     import listen: async func(events: stream<u8>, answer: future<u32>);
     export echo: async func(text: string) -> string;
+    export ready: async func();
+    export immediate: async func();
     export receive: async func(events: stream<u8>, answer: future<u32>) -> u32;
     export send: async func(input: future<u32>) -> u32;
 }`)
   write('main.te', `import {
     WitStream, WitFuture, WitStreamRead, WitFutureRead,
-    WitStreamWrite, WitFutureWrite, double, listen
+    WitStreamWrite, WitFutureWrite, doubleAsync, listenAsync
 } from "./api";
+import { deferred, hasPendingTasks } from "std/tasks";
 
-export fn echo(text: string): string => text + "!";
+async fn suffix(value: string): string => value + "!";
+async fn abandoned(): void { await deferred<int>().future(); }
+export async fn echo(text: string): string {
+    const parked = abandoned();
+    return await suffix(text);
+}
 
-export fn receive(events: WitStream, answer: WitFuture): u32 {
-    const reply = answer.read();
-    answer.release();
-    const value = match reply {
+export async fn ready(): void {
+    const _ = await suffix("ready");
+}
+
+export fn immediate(): void {
+    if hasPendingTasks() { panic("a task escaped its WIT invocation"); }
+}
+
+export async fn receive(events: WitStream, answer: WitFuture): u32 {
+    const reply = await answer.readAsync();
+    const value = match reply.release() {
         WitFutureRead.Value(n) => n,
         _ => u32(0)
     };
-    const event = events.read();
-    events.release();
-    return match event {
+    const event = await events.readAsync();
+    return match event.release() {
         WitStreamRead.Closed => value * 2,
         WitStreamRead.Value(byte) => value * 2 + u32(byte) + 1,
         WitStreamRead.Last(byte) => value * 2 + u32(byte) + 1,
@@ -98,23 +123,23 @@ export fn receive(events: WitStream, answer: WitFuture): u32 {
     };
 }
 
-export fn send(input: WitFuture): u32 {
-    const value = double(input);
+export async fn send(input: WitFuture): u32 {
+    const value = await doubleAsync(input);
     let events = WitStream.pipe();
     let answer = WitFuture.pipe();
     const stream = events.takeWriter();
     const future = answer.takeWriter();
-    listen(events.takeReader(), answer.takeReader());
-    const sent = stream.write(u8(value));
-    stream.close();
-    match sent {
+    await listenAsync(events.takeReader(), answer.takeReader());
+    const byte = u8(value);
+    const sent = await stream.writeAsync(byte);
+    match sent.close() {
         WitStreamWrite.Sent => {},
         WitStreamWrite.Last => {},
         _ => { return u32(0); }
     }
-    const done = future.write(value + 1);
-    future.close();
-    return match done {
+    const response = value + 1;
+    const done = await future.writeAsync(response);
+    return match done.close() {
         WitFutureWrite.Sent => value + 2,
         _ => u32(0)
     };
@@ -184,6 +209,9 @@ fn run(): Result<null, string> {
         match &echoed.values[0] {
             Json.String(text) => { if text != message + "!" { return Err("corrupt echo"); } },
             _ => { return Err("missing echo"); }
+        }
+        if guest.call("immediate")?.length != 0 || guest.call("ready")?.length != 0 {
+            return Err("unexpected payload from void task");
         }
 
         // The nested async WIT import must complete before either write.

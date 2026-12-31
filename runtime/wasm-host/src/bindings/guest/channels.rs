@@ -302,8 +302,40 @@ export fn {writer}.{write_method}(self: &Self{parameter}): {write} {{
 "#
             ))?;
         }
+        let read_done = self.g.names.take(format!("{read}Done"));
+        let write_done = self.g.names.take(format!("{write}Done"));
+        let mut async_arg = String::new();
+        let mut async_value = "";
+        if let Some(t) = payload {
+            async_arg = format!(", value: {}", self.ty(t).text);
+            async_value = "value";
+        }
         self.block(&format!(
-            r#"export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(self.handle);
+            r#"export struct {read_done} {{ private handle: u32; status: {read}; }}
+export struct {write_done} {{ private handle: u32; status: {write}; }}
+
+export async fn {reader}.readAsync(self: Self): {read_done} {{
+    const status = self.read();
+    return new {read_done} {{ handle: self.handle, status: status }};
+}}
+
+export async fn {writer}.writeAsync(self: Self{async_arg}): {write_done} {{
+    const status = self.write({async_value});
+    return new {write_done} {{ handle: self.handle, status: status }};
+}}
+
+export fn {read_done}.takeReader(self: &move Self): {reader} => new {reader} {{ handle: self.handle }};
+export fn {write_done}.takeWriter(self: &move Self): {writer} => new {writer} {{ handle: self.handle }};
+export fn {read_done}.release(self: &move Self): {read} {{
+    unsafe _{raw}DropReadable(self.handle);
+    return _guestClone(self.status);
+}}
+export fn {write_done}.close(self: &move Self): {write} {{
+    unsafe _{raw}DropWritable(self.handle);
+    return _guestClone(self.status);
+}}
+
+export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(self.handle);
 export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(self.handle);
 
 "#

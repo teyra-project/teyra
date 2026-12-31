@@ -1,5 +1,34 @@
 use super::*;
 
+pub(super) const TASK_IMPORTS: &str = r#"import {
+    Future as _GuestFuture, Poll as _GuestPoll, runReady as _guestRunReady
+} from "std/tasks";
+import native fn _guestTaskMark(): u64 from "wasm/teyra.cabi" as "taskMark";
+import native fn _guestTaskFinish(mark: u64): void from "wasm/teyra.cabi" as "taskFinish";
+"#;
+
+// One callback owns its tasks and its borrowed handles until task.return.
+// A host wait suspends the invocation with its Wasm stack intact. An empty
+// ready queue with no external wake source is a deadlock, never a spin loop.
+pub(super) const TASKS: &str = r#"fn _guestWait<T>(pending: _GuestFuture<T>, mark: u64): _GuestPoll<T> {
+    defer { unsafe _guestTaskFinish(mark); }
+    while true {
+        match pending.poll() {
+            _GuestPoll.Ready(value) => { return _GuestPoll.Ready(value); },
+            _GuestPoll.Cancelled => { return _GuestPoll.Cancelled; },
+            _GuestPoll.Pending => {}
+        }
+        match _guestRunReady(1) {
+            Ok(count) => { if count == 0 { break; } },
+            Err(_) => { break; }
+        }
+    }
+    pending.cancel();
+    return _GuestPoll.Cancelled;
+}
+
+"#;
+
 /// Keep raw imports local to the generated file. The compiler supplies
 /// range-checked LLVM definitions for this namespace, not host imports.
 pub(super) fn helpers() -> String {

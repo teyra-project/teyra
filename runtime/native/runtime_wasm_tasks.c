@@ -503,6 +503,26 @@ int32_t vr_task_run(int32_t limit) {
 extern Array *vr_arr_new(const void *, uint64_t, uint64_t, Clone, Drop);
 extern void vr_arr_reserve(Array *, int32_t);
 
+void vr_arr_swap(Array *array, int32_t a, int32_t b) {
+    if (a < 0 || b < 0 || (uint32_t)a >= array->len || (uint32_t)b >= array->len) vr_fail(3);
+    const size_t width = array->width;
+    unsigned char *left = array->data + (size_t)a * width;
+    unsigned char *right = array->data + (size_t)b * width;
+    for (size_t i = 0; i < width; i++) {
+        const unsigned char slot = left[i];
+        left[i] = right[i];
+        right[i] = slot;
+    }
+}
+void vr_arr_append_all(Array *array, Array *insert) {
+    if (array == insert || array->width != insert->width || insert->len > INT32_MAX - array->len) vr_fail(4);
+    const size_t next = array->len + insert->len;
+    vr_arr_reserve(array, (int32_t)next);
+    __builtin_memcpy(array->data + array->len * array->width, insert->data, insert->len * insert->width);
+    array->len = next;
+    free(insert->data);
+    free(insert);
+}
 void vr_arr_remove(void *output, Array *array, int32_t index) {
     if (index < 0 || (uint32_t)index >= array->len) vr_fail(3);
     const size_t width = array->width;

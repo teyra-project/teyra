@@ -69,6 +69,7 @@ test('backend tests include checked arithmetic, web checks its own declarations 
   for (const group of ['direct', 'llvm']) {
     const { files } = suites(group, environment({}, false))
     assert.ok(files.some(file => basename(file) === 'wasm-arithmetic.test.mjs'))
+    assert.ok(files.some(file => basename(file) === 'wasm-collections.test.mjs'))
   }
 })
 

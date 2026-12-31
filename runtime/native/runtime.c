@@ -845,13 +845,14 @@ void vr_hash_seed(void *output) {
 enum { HASH_RAW=0,HASH_F32=1,HASH_F64=2,HASH_STRING=3,HASH_BOOL=4,HASH_NULL=5,HASH_HANDLE=6 };
 int32_t vr_str_eq(const VStr *a, const VStr *b);
 static int hash_big_endian(void){const uint16_t one=1;return *(const unsigned char *)&one==0;}
-/* Retained as the fail-closed native fallback for a direct hashPrimitive call.
-   Ordinary string keys hash in std/hash and never reach this branch. */
+/* Both hashPrimitive and the exact bundled std/hash implementation borrow
+   the key's storage. String contents are hashed as little-endian UTF-16. */
 uint64_t vr_hash_key(const void *value,int32_t kind,int32_t width,uint64_t k0,uint64_t k1) {
     unsigned char boolean;uint32_t f32;uint64_t f64;uintptr_t handle;
     HashInput in={(const unsigned char *)value,1,0,hash_big_endian(),(size_t)width};
     if(kind==HASH_STRING){
-        const VStr *s=*(const VStr *const *)value;
+        const VStr *s;
+        memcpy(&s, value, sizeof(s));
         in=(HashInput){(const unsigned char *)s->data,1,1,0,s->len*2};
     }
     else if(kind==HASH_NULL)in.length=0;
@@ -2003,32 +2004,107 @@ VStr *vr_float32_string(double value){char text[64];float32_text(text,value);ret
 VStr *vr_float_string(double value) {char text[64];snprintf(text,sizeof(text),"%.17g",value);return ascii_string(text);}
 VStr *vr_bool_string(int32_t value) {return ascii_string(value?"true":"false");}
 
-/* Strict conversion for files: malformed UTF-8 or unpaired UTF-16 is an error. */
-static VStr *decode_utf8_strided(const unsigned char *bytes, size_t len, size_t stride) {
-    uint16_t *units=allocate(len,sizeof(uint16_t));size_t n=0;
-    for(size_t i=0;i<len;) {
-        uint32_t cp=bytes[i*stride],minimum=0;size_t extra=0;
-        i++;
-        if(cp<0x80) {}
-        else if(cp>=0xC2 && cp<=0xDF) {cp&=31;extra=1;minimum=0x80;}
-        else if(cp>=0xE0 && cp<=0xEF) {cp&=15;extra=2;minimum=0x800;}
-        else if(cp>=0xF0 && cp<=0xF4) {cp&=7;extra=3;minimum=0x10000;}
-        else {free(units);return NULL;}
-        if(extra>len-i) {free(units);return NULL;}
-        for(size_t j=0;j<extra;j++) {
-            uint32_t next=bytes[i*stride];
-            i++;
-            if((next&0xC0)!=0x80){free(units);return NULL;}
-            cp=(cp<<6)|(next&63);
-        }
-        if(cp<minimum || cp>0x10FFFF || (cp>=0xD800 && cp<=0xDFFF)) {free(units);return NULL;}
-        if(cp<0x10000) units[n++]=(uint16_t)cp;
-        else {cp-=0x10000;units[n++]=(uint16_t)(0xD800+(cp>>10));units[n++]=(uint16_t)(0xDC00+(cp&1023));}
+/* A bad prefix consumes only the bytes already accepted. This is important in
+   lossy mode: the byte that breaks a sequence must be considered again. */
+static uint32_t read_utf8_scalar(const unsigned char *src, size_t len, size_t stride, size_t *pos) {
+    uint32_t lead = src[(*pos)++ * stride], scalar;
+    unsigned left, lo = 0x80, hi = 0xbf;
+    if (lead < 0x80) return lead;
+    if (lead >= 0xc2 && lead <= 0xdf) {
+        left = 1; scalar = lead & 31;
+    } else if (lead >= 0xe0 && lead <= 0xef) {
+        left = 2; scalar = lead & 15;
+        if (lead == 0xe0) lo = 0xa0;
+        if (lead == 0xed) hi = 0x9f;
+    } else if (lead >= 0xf0 && lead <= 0xf4) {
+        left = 3; scalar = lead & 7;
+        if (lead == 0xf0) lo = 0x90;
+        if (lead == 0xf4) hi = 0x8f;
+    } else return UINT32_MAX;
+    while (left--) {
+        if (*pos == len) return UINT32_MAX;
+        unsigned next = src[*pos * stride];
+        if (next < lo || next > hi) return UINT32_MAX;
+        ++*pos;
+        scalar = (scalar << 6) | (next & 63);
+        lo = 0x80; hi = 0xbf;
     }
-    VStr *s=vr_str_new(units,n);free(units);return s;
+    return scalar;
+}
+
+/* The only byte belonging to a u8 value is at the start of its cell.
+   Never assume the remaining padding is initialized, even for ASCII. */
+static size_t decode_utf8_into(uint16_t *out, const unsigned char *src, size_t len,
+                               size_t stride, int lossy) {
+    size_t i = 0, n = 0;
+    while (i < len) {
+        if (src[i * stride] < 0x80) {
+            while (len - i >= 8) {
+                const unsigned char *p = src + i * stride;
+                unsigned bits = p[0] | p[stride] | p[2 * stride] | p[3 * stride]
+                    | p[4 * stride] | p[5 * stride] | p[6 * stride] | p[7 * stride];
+                if (bits & 128) break;
+                if (out) {
+                    for (size_t j = 0; j < 8; ++j) out[n + j] = p[j * stride];
+                }
+                i += 8;
+                n += 8;
+            }
+            if (i == len) break;
+        }
+        uint32_t cp = read_utf8_scalar(src, len, stride, &i);
+        if (cp == UINT32_MAX) {
+            if (!lossy) return SIZE_MAX;
+            cp = 0xfffd;
+        }
+        if (cp < 0x10000) {
+            if (out) out[n] = (uint16_t)cp;
+            ++n;
+        } else {
+            cp -= 0x10000;
+            if (out) {
+                out[n] = (uint16_t)(0xd800 + (cp >> 10));
+                out[n + 1] = (uint16_t)(0xdc00 + (cp & 1023));
+            }
+            n += 2;
+        }
+    }
+    return n;
+}
+
+static VStr *decode_utf8_mode(const unsigned char *src, size_t len, size_t stride, int lossy) {
+    /* One input byte contributes at most one UTF-16 unit. Fill the private
+       payload in place; the header publishes only the initialized prefix. */
+    VStr *text = str_new_with_length(len);
+    size_t n = stride == sizeof(uint64_t)
+        ? decode_utf8_into(text->data, src, len, sizeof(uint64_t), lossy)
+        : decode_utf8_into(text->data, src, len, stride, lossy);
+    if (n == SIZE_MAX) {
+        vr_str_drop(text);
+        return NULL;
+    }
+    text->len = n;
+    return text;
+}
+
+static VStr *decode_utf8_strided(const unsigned char *bytes, size_t len, size_t stride) {
+    return decode_utf8_mode(bytes, len, stride, 0);
 }
 static VStr *decode_utf8(const unsigned char *bytes, size_t len) {
     return decode_utf8_strided(bytes, len, 1);
+}
+
+__attribute__((visibility("hidden")))
+VStr *vr_text_from_utf8_lossy(const VArr *bytes) {
+    return decode_utf8_mode(bytes->data, bytes->len, bytes->width, 1);
+}
+
+__attribute__((visibility("hidden")))
+int32_t vr_text_is_valid_utf8(const VArr *bytes) {
+    size_t n = bytes->width == sizeof(uint64_t)
+        ? decode_utf8_into(NULL, bytes->data, bytes->len, sizeof(uint64_t), 0)
+        : decode_utf8_into(NULL, bytes->data, bytes->len, bytes->width, 0);
+    return n != SIZE_MAX;
 }
 static unsigned char *encode_utf8(const VStr *s,size_t *len) {
     if(s->len>(SIZE_MAX-1)/3) vr_fail(4);
@@ -2045,22 +2121,115 @@ static unsigned char *encode_utf8(const VStr *s,size_t *len) {
     bytes[n]=0;*len=n;return bytes;
 }
 
-/* Encode a checked text value into ordinary array cells. */
+/* Count in native words without reading past the end of a non-terminated
+   string. The byte mask is invariant under swapping the order of u16 lanes. */
+static size_t ascii_units(const uint16_t *units, size_t len) {
+    size_t n = 0;
+    while (len - n >= 16) {
+        uint64_t a, b, c, d;
+        memcpy(&a, units + n, 8);
+        memcpy(&b, units + n + 4, 8);
+        memcpy(&c, units + n + 8, 8);
+        memcpy(&d, units + n + 12, 8);
+        if ((a | b | c | d) & UINT64_C(0xff80ff80ff80ff80)) break;
+        n += 16;
+    }
+    while (n < len && units[n] < 0x80) ++n;
+    return n;
+}
+
+static uint32_t read_utf16_scalar(const VStr *s, size_t *pos) {
+    uint32_t cp = s->data[(*pos)++];
+    if (cp < 0xd800 || cp > 0xdfff) return cp;
+    if (cp > 0xdbff || *pos == s->len) return UINT32_MAX;
+    uint32_t low = s->data[*pos];
+    if (low < 0xdc00 || low > 0xdfff) return UINT32_MAX;
+    ++*pos;
+    return 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+}
+
+/* Negative codes distinguish the two observable failures of utf8Length.
+   Always stop at the first failure, in the same order as std/text. */
+static int32_t utf8_cell_count(const VStr *s, int lossy) {
+    size_t count = 0, i = 0;
+    while (i < s->len) {
+        if (s->data[i] < 0x80) {
+            size_t run = ascii_units(s->data + i, s->len - i);
+            if (run > INT32_MAX - count) return -2;
+            count += run;
+            i += run;
+        } else {
+            uint32_t cp = read_utf16_scalar(s, &i);
+            if (cp == UINT32_MAX) {
+                if (!lossy) return -1;
+                cp = 0xfffd;
+            }
+            count += cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+            if (count > INT32_MAX) return -2;
+        }
+    }
+    return (int32_t)count;
+}
+
+__attribute__((visibility("hidden")))
+void vr_text_utf8_length(VResult *out, const VStr *text) {
+    int32_t n = utf8_cell_count(text, 0);
+    if (n == -1) result_error(out, "unpaired UTF-16 surrogate");
+    else if (n < 0) result_error(out, "UTF-8 byte count exceeds int");
+    else *out = (VResult){.tag = 1, .payload.integer = n};
+}
+
+static inline void utf8_cell(unsigned char *dest, size_t i, unsigned char byte) {
+    uint64_t cell = 0;
+    memcpy(&cell, &byte, 1);
+    memcpy(dest + i * sizeof(cell), &cell, sizeof(cell));
+}
+
+/* A typed u8 array has a full native cell for each byte. Reserve the exact
+   length, then write into that storage without allocating a packed copy. */
+static VArr *utf8_cells(const VStr *s, int lossy) {
+    int32_t length = utf8_cell_count(s, lossy);
+    if (length == -1) return NULL;
+    if (length < 0) vr_fail(4);
+    VArr *out = vr_arr_new(NULL, (size_t)length, sizeof(uint64_t), NULL, NULL);
+    unsigned char *dest = out->data;
+    if ((size_t)length == s->len) {
+        for (size_t i = 0; i < s->len; ++i) utf8_cell(dest, i, (unsigned char)s->data[i]);
+        return out;
+    }
+    size_t i = 0, n = 0;
+    while (i < s->len) {
+        uint32_t cp = read_utf16_scalar(s, &i);
+        if (cp == UINT32_MAX) cp = 0xfffd;
+        if (cp < 0x80) {
+            utf8_cell(dest, n++, (unsigned char)cp);
+            continue;
+        }
+        if (cp < 0x800) {
+            utf8_cell(dest, n++, (unsigned char)(0xc0 | (cp >> 6)));
+        } else {
+            if (cp < 0x10000) {
+                utf8_cell(dest, n++, (unsigned char)(0xe0 | (cp >> 12)));
+            } else {
+                utf8_cell(dest, n++, (unsigned char)(0xf0 | (cp >> 18)));
+                utf8_cell(dest, n++, (unsigned char)(0x80 | ((cp >> 12) & 63)));
+            }
+            utf8_cell(dest, n++, (unsigned char)(0x80 | ((cp >> 6) & 63)));
+        }
+        utf8_cell(dest, n++, (unsigned char)(0x80 | (cp & 63)));
+    }
+    return out;
+}
+
+__attribute__((visibility("hidden")))
+VArr *vr_text_utf8_lossy(const VStr *text) {
+    return utf8_cells(text, 1);
+}
+
 void vr_text_utf8(VResult *out, const VStr *text) {
-    size_t length;
-    unsigned char *encoded = encode_utf8(text, &length);
-    if (!encoded) {
-        result_error(out, "unpaired UTF-16 surrogate");
-        return;
-    }
-    VArr *bytes = vr_arr_new(NULL, length, sizeof(uint64_t), NULL, NULL);
-    for (size_t index = 0; index < length; ++index) {
-        uint64_t cell = 0;
-        memcpy(&cell, encoded + index, 1);
-        memcpy(bytes->data + index * sizeof(cell), &cell, sizeof(cell));
-    }
-    free(encoded);
-    *out = (VResult){.tag = 1, .payload.items = bytes};
+    VArr *bytes = utf8_cells(text, 0);
+    if (!bytes) result_error(out, "unpaired UTF-16 surrogate");
+    else *out = (VResult){.tag = 1, .payload.items = bytes};
 }
 
 /* C strings own packed UTF-8 storage. They can use the encoder's allocation

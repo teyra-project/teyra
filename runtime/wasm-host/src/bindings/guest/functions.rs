@@ -38,9 +38,11 @@ impl Guest<'_> {
         let mut names = Names::default();
         let mut args = vec![];
         let mut params = vec![];
+        let mut types = vec![];
         for param in &f.params {
             let key = names.take(ident(checked(&param.name)?, false));
             let ty = self.g.ty(self.r, param.ty, 0)?;
+            types.push(ty.text.clone());
             params.push(format!(
                 "{key}: {}",
                 if export { ty.text } else { ty.param() }
@@ -48,10 +50,11 @@ impl Guest<'_> {
             args.push(key);
         }
         let ret = f.result.map(|t| self.g.ty(self.r, t, 0)).transpose()?;
+        let output = ret.as_ref().map(|t| t.text.as_str());
         let typed = format!(
             "export fn {method}({}): {}",
             params.join(", "),
-            ret.as_ref().map_or("void", |t| t.text.as_str())
+            output.unwrap_or("void")
         );
         self.channels(f, interface, export)?;
         let asynchronous = export && f.kind.is_async();
@@ -110,13 +113,19 @@ impl Guest<'_> {
             self.handlers.push(format!("{method} as _impl{i}"));
             self.g.reserve(typed.len())?;
             writeln!(self.signatures, "// {typed}")?;
+            if asynchronous {
+                let alternative = typed.replacen("export fn ", "export async fn ", 1);
+                self.g.reserve(alternative.len())?;
+                writeln!(self.signatures, "// or {alternative}")?;
+                self.task_handler(i, &types, output)?;
+            }
             self.block(&format!("export native fn teyraGuest{i}{core} {{\n"))?;
             if asynchronous {
                 self.exported(&format!("teyraCallback{i}"), &other)?;
                 let ret = self.task_return(i, interface, f)?;
                 self.handler(i, &layout, f.result, Some(&ret))?;
                 self.block(&format!(
-                    "}}\n\nexport native fn teyraCallback{i}(event: u32, index: u32, payload: u32): u32 {{\n    _invalid();\n    return u32(0);\n}}\n\n"
+                    "}}\n\nexport native fn teyraCallback{i}(event: u32, index: u32, payload: u32): u32 =>\n    _guestResume(event, index, payload);\n\n"
                 ))?;
             } else {
                 self.exported(&format!("teyraPost{i}"), &other)?;
@@ -137,10 +146,89 @@ impl Guest<'_> {
             self.g.reserve(decl.len())?;
             self.foreign.push_str(&decl);
             self.block(&format!("{typed} {{\n"))?;
-            self.caller(i, &layout, &args, f.result)?;
+            self.block(&self.caller(i, &layout, &args, f.result, false)?)?;
             self.block("}\n\n")?;
+            if f.kind.is_async() && self.drives_tasks {
+                self.wait_helpers()?;
+                if self.async_imports.is_empty() {
+                    self.imported("subtaskCancel", "$root", "[subtask-cancel]")?;
+                    self.imported("subtaskDrop", "$root", "[subtask-drop]")?;
+                    self.g.reserve(tasks::SUBTASK_IMPORTS.len())?;
+                    self.foreign.push_str(tasks::SUBTASK_IMPORTS);
+                }
+                let abi = ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback);
+                let (module, field) = self
+                    .r
+                    .wasm_import_name(abi, WasmImport::Func { interface, func: f });
+                let raw = format!("teyraAsyncHost{i}");
+                self.imported(&raw, &module, &field)?;
+                let sig = self
+                    .r
+                    .wasm_signature(self.world, AbiVariant::GuestImportAsync, f);
+                let core = signature(&sig.params, sig.results.first().copied());
+                let decl = format!(
+                    "import native fn _asyncCall{i}{core} from \"wasm/teyra.wit\" as \"{raw}\";\n"
+                );
+                self.g.reserve(decl.len())?;
+                self.foreign.push_str(&decl);
+                let lowering = Layout {
+                    params: sig.params,
+                    indirect: sig.indirect_params,
+                    retptr: sig.retptr,
+                    result: sig.results.first().copied(),
+                    ..layout
+                };
+                // Async parameters must be owned by the coroutine. The
+                // ordinary wrapper keeps its borrowed aggregate signature.
+                let parameters = args
+                    .iter()
+                    .zip(&types)
+                    .map(|(name, ty)| format!("{name}: {ty}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let call = self.caller(i, &lowering, &args, f.result, true)?;
+                let body = format!(
+                    "({parameters}): {} {{\n{call}}}\n\n",
+                    output.unwrap_or("void"),
+                );
+                self.g.reserve(body.len())?;
+                self.async_imports.push((method, body));
+            }
         }
         Ok(())
+    }
+
+    // Resolve the implementation through the checked function type. Existing
+    // immediate handlers remain valid; an async fn returns Future<T> (or
+    // Future<null> for void) and gets its own bounded invocation lifetime.
+    fn task_handler(&mut self, id: usize, types: &[String], output: Option<&str>) -> Result<()> {
+        let mut params = String::new();
+        let mut args = vec![];
+        for (i, ty) in types.iter().enumerate() {
+            write!(params, ", p{i}: {ty}")?;
+            args.push(format!("p{i}"));
+        }
+        let args = args.join(", ");
+        let fields = types.join(", ");
+        let result = output.unwrap_or("void");
+        let payload = output.unwrap_or("null");
+        let ready = if output.is_some() {
+            format!("return _finish{id}(area, _GuestOutcome.Ready(handler({args})));")
+        } else {
+            format!("handler({args});\n    return _finish{id}(area, _GuestOutcome.Ready(null));")
+        };
+        self.block(&format!(
+            r#"fn _invoke{id}(area: u32, handler: fn({fields}): {result}{params}): u32 {{
+    {ready}
+}}
+
+fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}): u32 {{
+    const mark = _guestEnter();
+    return _guestWait(handler({args}), mark, area, _finish{id});
+}}
+
+"#
+        ))
     }
 
     // Canonical task.return takes the result as one lowered *parameter*.
@@ -236,19 +324,58 @@ impl Guest<'_> {
             )?;
             args.push(format!("_arg{i}"));
         }
-        let call = format!("_impl{id}({})", args.join(", "));
+        let call = if task_return.is_some() {
+            // Infer an unannotated handler's return type before resolving
+            // overloads. A direct function literal would take contextual
+            // types from both candidates, including the Future<null> one.
+            writeln!(body, "    const _implementation = _impl{id};")?;
+            args.insert(0, "_implementation".into());
+            args.insert(
+                0,
+                if layout.indirect || !layout.fields.is_empty() {
+                    "_area"
+                } else {
+                    "u32(0)"
+                }
+                .into(),
+            );
+            format!("_invoke{id}({})", args.join(", "))
+        } else {
+            format!("_impl{id}({})", args.join(", "))
+        };
         let mut finish = String::new();
         for (offset, ty) in &layout.fields {
             if self.borrows(*ty) {
                 writeln!(finish, "    _end{}(_area + {offset});", self.ty(*ty).stem)?;
             }
         }
-        if let Some(t) = result {
-            let size = self.layout(t)?;
+        if task_return.is_some() {
+            // The task scope and all borrowed parameters must be released
+            // before either terminal canonical operation, exactly once.
+            let payload = result.map_or("null", |ty| self.ty(ty).text.as_str());
             writeln!(
                 body,
-                "    const _value = {call};\n{finish}    const _reply = _allocate({size});"
+                "    return {call};\n}}\n\nfn _finish{id}(_area: u32, _completion: _GuestOutcome<{payload}>): u32 {{\n{finish}    const _value = match _completion {{"
             )?;
+            body.push_str(
+                r#"        _GuestOutcome.Ready(value) => value,
+        _GuestOutcome.Cancelled => {
+            _guestCancelled();
+            _rewind(0);
+            return u32(0);
+        },
+        _GuestOutcome.Stalled => panic("WIT guest task cancelled or parked without a wake source")
+    };
+"#,
+            );
+        } else if result.is_some() {
+            writeln!(body, "    const _value = {call};\n{finish}")?;
+        } else {
+            writeln!(body, "    {call};\n{finish}")?;
+        }
+        if let Some(t) = result {
+            let size = self.layout(t)?;
+            writeln!(body, "    const _reply = _allocate({size});")?;
             writeln!(body, "    _put{}(_reply, _value);", self.ty(t).stem)?;
             if let Some(ret) = task_return {
                 body.push_str(ret);
@@ -259,11 +386,8 @@ impl Guest<'_> {
                 body.push_str(&self.result_transfer(t, false)?);
                 writeln!(body, "    return _load{}(_result);", lane(ty).1)?;
             }
-        } else {
-            writeln!(body, "    {call};\n{finish}")?;
-            if let Some(ret) = task_return {
-                body.push_str(ret);
-            }
+        } else if let Some(ret) = task_return {
+            body.push_str(ret);
         }
         self.block(&body)
     }
@@ -276,12 +400,13 @@ impl Guest<'_> {
     }
 
     fn caller(
-        &mut self,
+        &self,
         id: usize,
         layout: &Layout,
         args: &[String],
         result: Option<Type>,
-    ) -> Result<()> {
+        asynchronous: bool,
+    ) -> Result<String> {
         let mut body = String::from("    const _saved = _mark();\n");
         let mut values = vec![];
         if !layout.fields.is_empty() {
@@ -310,8 +435,15 @@ impl Guest<'_> {
                 values.push("_reply".into());
             }
         }
-        let call = format!("unsafe _call{id}({})", values.join(", "));
-        if let Some(ty) = layout.result {
+        let name = if asynchronous { "_asyncCall" } else { "_call" };
+        let call = format!("unsafe {name}{id}({})", values.join(", "));
+        if asynchronous {
+            body.push_str(
+                "    const _scope = _guestAcquire(_saved);\n    defer { _guestRelease(_scope); }\n",
+            );
+            writeln!(body, "    const _status = {call};")?;
+            body.push_str(tasks::AWAIT_SUBTASK);
+        } else if let Some(ty) = layout.result {
             writeln!(
                 body,
                 "    const _returned = {call};\n    const _result = _allocate(8);"
@@ -325,14 +457,14 @@ impl Guest<'_> {
             writeln!(body, "    {call};")?;
         }
         if let Some(t) = result {
-            writeln!(
-                body,
-                "    const _value = _get{}(_reply);\n    _rewind(_saved);\n    return _value;",
-                self.ty(t).stem
-            )?;
-        } else {
+            writeln!(body, "    const _value = _get{}(_reply);", self.ty(t).stem)?;
+        }
+        if !asynchronous {
             writeln!(body, "    _rewind(_saved);")?;
         }
-        self.block(&body)
+        if result.is_some() {
+            writeln!(body, "    return _value;")?;
+        }
+        Ok(body)
     }
 }

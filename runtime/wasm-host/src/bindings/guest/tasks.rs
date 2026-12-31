@@ -1,0 +1,271 @@
+//! Per-invocation async lowering shared by WIT channels and async imports.
+//! The executor polls runnable coroutines before yielding a WIT callback.
+//! Only canonical handles and offsets cross the guest boundary.
+
+pub(super) const SUBTASK_IMPORTS: &str = r#"import native fn _subtaskCancel(handle: u32): u32 from "wasm/teyra.wit" as "subtaskCancel";
+import native fn _subtaskDrop(handle: u32): void from "wasm/teyra.wit" as "subtaskDrop";
+"#;
+
+// GuestImportAsync returns a packed status. Only an immediate Returned
+// carries no handle. Otherwise the terminal event has to be received (or a
+// synchronous cancellation acknowledged) before dropping the handle.
+pub(super) const AWAIT_SUBTASK: &str = r#"    if _status != 2 {
+        const _subtask = _status >> 4;
+        if _subtask == 0 { _invalid(); }
+        defer {
+            if _guestRemove(_scope, _subtask) != null { unsafe _subtaskCancel(_subtask); }
+            unsafe _subtaskDrop(_subtask);
+        }
+        let _state = _status & 15;
+        if _state < 2 { _state = await _guestPark(_scope, _subtask, u32(1)); }
+        if _state != 2 {
+            const _cancelled = _guestDeferred<null>();
+            _cancelled.cancel();
+            await _cancelled.future();
+            _invalid();
+        }
+    }
+"#;
+
+pub(super) const LOCAL: &str = r#"fn _guestEnter(): u64 => unsafe _guestTaskMark();
+fn _guestExit(mark: u64) { unsafe _guestTaskFinish(mark); }
+fn _guestSuspend(block: bool): u32 => u32(0);
+fn _guestSave(step: fn(u32, u32, u32): u32): void => _invalid();
+fn _guestSignal(kind: u32, handle: u32, payload: u32): void => _invalid();
+fn _guestResume(kind: u32, handle: u32, payload: u32): u32 => panic("unexpected WIT callback");
+fn _guestCancelled(): void => _invalid();
+
+"#;
+
+pub(super) const IMPORTS: &str = r#"import { Context as _GuestContext } from "std/context";
+import native fn _taskCancel(): void from "wasm/teyra.wit" as "taskCancel";
+import native fn _guestBlock(): void from "wasm/teyra.wit" as "guestBlock";
+import native fn _guestUnblock(): void from "wasm/teyra.wit" as "guestUnblock";
+import {
+    Deferred as _GuestDeferred, deferred as _guestDeferred,
+    Task as _GuestTask, ownFuture as _guestOwn, currentTaskId as _guestCurrentTaskId
+} from "std/tasks";
+import { share as _guestShare, read as _guestRead, write as _guestWrite } from "std/memory";
+"#;
+
+pub(super) const WAITS: &str = r#"struct _GuestWaiter {
+    handle: u32;
+    expected: u32;
+    signal: _GuestDeferred<u32>;
+}
+struct _GuestLoop {
+    setId: u32;
+    event: u32;
+    regions: _GuestRegion[];
+    waiting: _GuestWaiter[];
+    owned: _GuestTransfer[];
+}
+struct _GuestRegion {
+    ticket: u64;
+    base: u32;
+    end: u32;
+}
+struct _GuestTransfer {
+    ticket: u64;
+    handle: u32;
+    drop: fn(u32): void;
+    delivered: bool;
+}
+fn _guestLoop(): _GuestContext<Shared<_GuestLoop>> => _GuestContext<Shared<_GuestLoop>>.typed();
+fn _guestCancelled(): void => unsafe _taskCancel();
+
+fn _guestEnter(): u64 {
+    const mark = unsafe _guestTaskMark();
+    const state = _guestShare(new _GuestLoop {
+        setId: u32(0), event: _allocate(8), regions: [], waiting: [], owned: []
+    });
+    if !_guestLoop().initDefault(state, () => {}) { _invalid(); }
+    return mark;
+}
+
+fn _guestExit(mark: u64) {
+    // Cancellation runs the active defer blocks, including the synchronous
+    // cancellation of every copy still holding a pointer into this arena.
+    unsafe _guestTaskFinish(mark);
+    const loopState = _guestLoop().require();
+    // A completed copy may have lost its consumer to a sibling cancellation.
+    // Its handle still belongs to this invocation until explicitly taken.
+    while true {
+        const tail = _guestWrite(loopState, state => state.owned.pop());
+        match tail {
+            item: _GuestTransfer => { item.drop(item.handle); },
+            null => { break; }
+        }
+    }
+    _guestRead(loopState, state => {
+        if state.regions.length != 0 || state.waiting.length != 0 { _invalid(); }
+        if state.setId != 0 { unsafe _channelDropSet(state.setId); }
+    });
+    if !_guestLoop().clearDefault() { _invalid(); }
+}
+
+// A unique task ID prevents stale completions from closing a reused handle,
+// even across invocations of this instance.
+fn _guestDelivered(): u64 {
+    const ticket = _guestCurrentTaskId() ?? u64(0);
+    _guestWrite(_guestLoop().require(), state => {
+        for (let i = 0; i < state.owned.length; i += 1) {
+            if state.owned[i].ticket == ticket {
+                state.owned[i].delivered = true;
+                return;
+            }
+        }
+        _invalid();
+    });
+    return ticket;
+}
+
+fn _guestDetach(ticket: u64, abort: bool): _GuestTransfer | null {
+    return _guestWrite(_guestLoop().require(), state => {
+        for (let i = 0; i < state.owned.length; i += 1) {
+            if state.owned[i].ticket == ticket {
+                if abort && state.owned[i].delivered { return null; }
+                const entry = _guestClone(state.owned[i]);
+                const last = state.owned.length - 1;
+                if i != last { state.owned[i] = _guestClone(state.owned[last]); }
+                state.owned.pop();
+                return entry;
+            }
+        }
+        _invalid();
+        return null;
+    });
+}
+
+fn _guestTake(ticket: u64): u32 => match _guestDetach(ticket, false) {
+    transfer: _GuestTransfer => transfer.handle,
+    null => panic("expired WIT transfer")
+};
+
+fn _guestAbort(ticket: u64) {
+    match _guestDetach(ticket, true) {
+        transfer: _GuestTransfer => { transfer.drop(transfer.handle); },
+        null => {}
+    }
+}
+
+fn _guestWatch<T>(handle: u32, close: fn(u32): void, pending: _GuestFuture<T>): _GuestFuture<T> {
+    match pending.task() {
+        task: _GuestTask => {
+            if task.pending() {
+                // Claim before the first poll, including pre-start cancellation.
+                const ticket = task.id();
+                _guestWrite(_guestLoop().require(), state => {
+                    state.owned.push(new _GuestTransfer {
+                        ticket: ticket, handle: handle, drop: _guestClone(close), delivered: false
+                    });
+                });
+                task.onFinish(() => { _guestAbort(ticket); });
+                return _guestOwn(pending);
+            }
+        },
+        null => {}
+    }
+    close(handle);
+    return pending;
+}
+
+// Seal the input and result slots before entering the host. An incoming
+// cabi_realloc may extend the arena on behalf of *any* suspended operation.
+// Reclaim a completed suffix only when its end still matches the cursor.
+fn _guestAcquire(base: u32): Shared<_GuestLoop> {
+    const loopState = _guestLoop().require();
+    const ticket = _guestCurrentTaskId() ?? u64(0);
+    if ticket == 0 { _invalid(); }
+    const end = _mark();
+    _guestWrite(loopState, state => {
+        state.regions.push(new _GuestRegion { ticket: ticket, base: base, end: end });
+    });
+    return loopState;
+}
+
+fn _guestRelease(loopState: &Shared<_GuestLoop>) {
+    const ticket = _guestCurrentTaskId() ?? u64(0);
+    _guestWrite(loopState, state => {
+        let i = state.regions.length - 1;
+        while i >= 0 && state.regions[i].ticket != ticket { i -= 1; }
+        if i < 0 || ticket == 0 { _invalid(); }
+        state.regions[i].ticket = u64(0);
+        while state.regions.length > 0 {
+            const last = state.regions.length - 1;
+            if state.regions[last].ticket != 0 { break; }
+            if last == 0 || state.regions[last].end == _mark() {
+                _rewind(state.regions[last].base);
+            }
+            state.regions.pop();
+        }
+    });
+}
+
+fn _guestPark(loopState: &Shared<_GuestLoop>, handle: u32, expected: u32): _GuestFuture<u32> {
+    const signal = _guestDeferred<u32>();
+    _guestWrite(loopState, state => {
+        if state.setId == 0 { state.setId = unsafe _channelNewSet(); }
+        unsafe _channelJoin(handle, state.setId);
+        state.waiting.push(new _GuestWaiter {
+            handle: handle, expected: expected, signal: _guestClone(signal)
+        });
+    });
+    return signal.future();
+}
+
+fn _guestRemove(loopState: &Shared<_GuestLoop>, handle: u32): _GuestWaiter | null {
+    return _guestWrite(loopState, state => {
+        for (let i = 0; i < state.waiting.length; i += 1) {
+            if state.waiting[i].handle == handle {
+                unsafe _channelJoin(handle, u32(0));
+                const entry = _guestClone(state.waiting[i]);
+                const last = state.waiting.length - 1;
+                if i != last { state.waiting[i] = _guestClone(state.waiting[last]); }
+                state.waiting.pop();
+                return entry;
+            }
+        }
+        return null;
+    });
+}
+
+// WAIT and YIELD return control to the host. Backpressure keeps other
+// entries from overwriting the arena, but allows the callback itself.
+struct _GuestResume { step: fn(u32, u32, u32): u32; }
+fn _guestSaved(): _GuestContext<_GuestResume> => _GuestContext<_GuestResume>.typed();
+fn _guestSave(step: fn(u32, u32, u32): u32) {
+    if !_guestSaved().initDefault(new _GuestResume { step: step }, () => {}) { _invalid(); }
+    unsafe _guestBlock();
+}
+fn _guestResume(kind: u32, handle: u32, payload: u32): u32 {
+    const saved = _guestSaved().require();
+    if !_guestSaved().clearDefault() { _invalid(); }
+    unsafe _guestUnblock();
+    return saved.step(kind, handle, payload);
+}
+fn _guestSuspend(block: bool): u32 {
+    const loopState = _guestLoop().require();
+    const setId = _guestRead(loopState, state => state.waiting.length == 0 ? u32(0) : state.setId);
+    if block { return setId == 0 ? u32(0) : (setId << 4) | 2; }
+    if setId != 0 {
+        const event = _guestRead(loopState, state => state.event);
+        const kind = unsafe _channelPoll(setId, event);
+        if kind != 0 { _guestSignal(kind, _load32(event), _load32(event + 4)); }
+    }
+    return u32(1);
+}
+fn _guestSignal(kind: u32, handle: u32, payload: u32) {
+    if kind == 0 { return; }
+    // The Started notification of a lowered subtask is not its result.
+    if kind == 1 && payload == 1 { return; }
+    const loopState = _guestLoop().require();
+    match _guestRemove(loopState, handle) {
+        pending: _GuestWaiter => {
+            if kind != pending.expected || !pending.signal.resolve(payload) { _invalid(); }
+        },
+        null => { _invalid(); }
+    }
+}
+
+"#;

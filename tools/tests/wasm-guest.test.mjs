@@ -73,6 +73,16 @@ function project(t) {
   return { cwd, write, run, ok, fail, build, core, component, generate, invoke, web }
 }
 
+test('a freestanding task can opt into WASI 0.3 monotonic clock waits', guest, t => {
+  const { write, generate, component } = project(t)
+  const fixture = suffix => readFileSync(
+    new URL('../../runtime/wasm-host/tests/guest-clock.' + suffix, import.meta.url), 'utf8')
+  write('world.wit', fixture('wit'))
+  write('main.te', fixture('te'))
+  generate()
+  assert.equal(component('run', 'api.wasm', '--wasi', 'p3', '--invoke', 'verify(10)'), '10')
+})
+
 test('owned records and UTF-16 arrays round trip, including unpaired units and invalid indices', t => {
   const { write, core } = project(t)
   write('types.te', 'import { Packet } from "./units";\n' +
@@ -423,6 +433,44 @@ export fn double(n: u32): u32 => n * 2;`)
   for (let i = 0; i < 128; i++) assert.equal(await api.echo('Ю🪐' + i), 'Ю🪐' + i)
 })
 
+test('a parked guest reader does not pin every subsequent short-lived transfer', guest, t => {
+  const { write, generate, invoke } = project(t)
+  write('world.wit', `package tests:overlap;
+world service {
+    export release: func(events: stream<string>);
+    export probe: async func() -> u32;
+}`)
+  write('main.te', `import { WitStream, WitStreamWrite } from "./api";
+import { repeat } from "std/text";
+import { clone } from "std/memory";
+export fn release(events: WitStream) { events.release(); }
+export async fn probe(): u32 {
+    let parked = WitStream.pipe();
+    const reader = parked.takeReader();
+    const writer = parked.takeWriter();
+    const pending = reader.readAsync();
+    const block = repeat("a🪐b", 512);
+    let sent = u32(0);
+    for (let i = 0; i < 40; i += 1) {
+        let channel = WitStream.pipe();
+        const tx = channel.takeWriter();
+        const rx = channel.takeReader();
+        rx.release();
+        const result = await tx.writeAsync(clone(block));
+        match result.close() {
+            WitStreamWrite.Closed => { sent += 1; },
+            _ => { return u32(0); }
+        }
+    }
+    if !pending.cancel() { return u32(0); }
+    writer.close();
+    return sent;
+}`)
+  generate()
+  // In aggregate 160 KiB exceeds the 128 KiB guest arena.
+  assert.equal(invoke('api', 'probe()'), '40')
+})
+
 test('guests create, inspect and release error contexts through the canonical ABI', guest, t => {
   const { write, generate, invoke } = project(t)
   write('world.wit', `package bench:debug;
@@ -444,6 +492,48 @@ export fn expose(message: string): WitErrorContext => WitErrorContext.make(messa
 export fn release(reason: WitErrorContext) { reason.release(); }`)
   generate()
   assert.equal(invoke('api', 'inspect("résumé 🪐")'), '"résumé 🪐"')
+})
+
+test('async guest handlers preserve records, errors and UTF-16 across await', guest, async t => {
+  const { write, generate, invoke, web, fail } = project(t)
+  write('world.wit', `package test:continuations;
+interface model {
+  record packet { text: string, steps: list<u32> }
+}
+world app {
+  use model.{packet};
+  export update: async func(input: packet) -> result<packet, string>;
+  export echo: async func(s: string) -> string;
+  export blocked: async func() -> u32;
+}`)
+  write('main.te', `import { Packet } from "./api";
+import { deferred } from "std/tasks";
+
+async fn later<T>(value: T): T => value;
+
+async fn validate(value: Packet): Result<Packet, string> {
+    if value.steps.length == 0 { return Err(await later("empty 🪐")); }
+    return Ok(await later(value));
+}
+
+export async fn update(input: Packet): Result<Packet, string> {
+    let packet = (await validate(input))?;
+    packet.steps.push(u32(packet.text.length));
+    return Ok(packet);
+}
+
+export async fn echo(s: string): string {
+    const part = await later(s);
+    return part + (await later("!"));
+}
+
+export async fn blocked(): u32 => await deferred<u32>().future();`)
+  generate()
+  assert.equal(invoke('api', 'update({text: "界🪐", steps: [4, 5]})'), 'ok({text: "界🪐", steps: [4, 5, 3]})')
+  assert.equal(invoke('api', 'update({text: "x", steps: []})'), 'err("empty 🪐")')
+  fail(/unreachable|trap/i, 'component', 'run', 'api.wasm', '--invoke', 'blocked()')
+  const api = await web('api')
+  for (let i = 0; i < 128; i++) assert.equal(await api.echo('Ю🪐' + i), 'Ю🪐' + i + '!')
 })
 
 test('bare Wasm evaluates scalar arguments and owned field defaults without leaking', t => {

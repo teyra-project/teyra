@@ -304,6 +304,12 @@ See the [callback examples](compiler/tests/fixtures/wasm/direct_callbacks.te)
 for `map`, `filter`, `reduce`, `find`, `sort` and `sortBy`. Function values
 stay inside the module.
 
+Records support `keys()`, `values()`, `entries()` and `for key in record` in
+the checked field order. `for key in map` snapshots live keys in insertion
+order. [Custom maps and sets](compiler/tests/fixtures/wasm/direct_maps.te)
+can supply separate hashing and equality callbacks with `makeBy` and need
+no host entropy.
+
 Use `export native fn` with by-value parameters. Host function imports still
 use scalars. Set `@wasm(backend: "direct", primary: "export")` when exporting
 aggregate values, especially alongside named memories. For a component,

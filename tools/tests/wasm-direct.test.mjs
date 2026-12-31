@@ -752,3 +752,30 @@ for (const backend of backends) {
     assert.equal(e.equalText(1), 0)
   })
 }
+
+for (const backend of backends) {
+  test(backend + ' iterates record views in checked key order and lowers terminal match expressions', t => {
+    const source = readFileSync(new URL('direct_views.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source)
+    const text = 'A🙂B'
+    for (let n = -128; n <= 128; ++n) {
+      assert.equal(e.text(n), n < 0 || n >= text.length ? -1 : text.charCodeAt(n))
+      assert.equal(e.views(n), 111 * n + 231)
+      assert.equal(e.names(n), n + 122)
+      assert.equal(e.mixed(n), 2 * n + 4)
+    }
+    assert.equal(e.loop(10000), 40000)
+  })
+
+  test(backend + ' preserves custom Map and Set semantics through collisions, removal, cloning and iteration', t => {
+    const source = readFileSync(new URL('direct_maps.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source)
+    for (let n = -32; n <= 32; ++n) {
+      assert.equal(e.collisions(n), 3 * n + 31110)
+      assert.equal(e.arrays(n), 4 * n + 13)
+      assert.equal(e.order(n), n + 132)
+      assert.equal(e.sets(n), 11 * n + 12)
+    }
+    assert.equal(e.repeat(5000), 20000)
+  })
+}

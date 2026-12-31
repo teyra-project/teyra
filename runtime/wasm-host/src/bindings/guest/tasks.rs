@@ -2,6 +2,31 @@
 //! The executor polls runnable coroutines before suspending the Wasm stack.
 //! Only canonical handles and offsets cross the guest boundary.
 
+pub(super) const SUBTASK_IMPORTS: &str = r#"import native fn _subtaskCancel(handle: u32): u32 from "wasm/teyra.wit" as "subtaskCancel";
+import native fn _subtaskDrop(handle: u32): void from "wasm/teyra.wit" as "subtaskDrop";
+"#;
+
+// GuestImportAsync returns a packed status. Only an immediate Returned
+// carries no handle. Otherwise the terminal event has to be received (or a
+// synchronous cancellation acknowledged) before dropping the handle.
+pub(super) const AWAIT_SUBTASK: &str = r#"    if _status != 2 {
+        const _subtask = _status >> 4;
+        if _subtask == 0 { _invalid(); }
+        defer {
+            if _guestRemove(_scope, _subtask) != null { unsafe _subtaskCancel(_subtask); }
+            unsafe _subtaskDrop(_subtask);
+        }
+        let _state = _status & 15;
+        if _state < 2 { _state = await _guestPark(_scope, _subtask, u32(1)); }
+        if _state != 2 {
+            const _cancelled = _guestDeferred<null>();
+            _cancelled.cancel();
+            await _cancelled.future();
+            _invalid();
+        }
+    }
+"#;
+
 pub(super) const LOCAL: &str = r#"fn _guestEnter(): u64 => unsafe _guestTaskMark();
 fn _guestExit(mark: u64) { unsafe _guestTaskFinish(mark); }
 fn _guestWaitExternal(): bool => false;

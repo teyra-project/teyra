@@ -72,7 +72,8 @@ test('guest waits for channel peers and a nested async import without reusing a 
     const p = spawnSync(command, args, { cwd, env, encoding: 'utf8', timeout: 120000 })
     assert.equal(p.status, 0, p.error?.message ?? p.stdout + p.stderr)
   }
-  for (const [fixture, name] of [['async', 'source'], ['wait-peer', 'peer'], ['wait-for-number', 'waiter']]) {
+  for (const [fixture, name] of [['async', 'source'], ['wait-peer', 'peer'],
+    ['wait-for-number', 'waiter'], ['wait-for-cancel', 'canceller']]) {
     const source = new URL('../../runtime/wasm-host/tests/' + fixture + '.wat', import.meta.url)
     run(tools, 'parse', fileURLToPath(source), '-o', name + '.wasm')
   }
@@ -81,15 +82,19 @@ test('guest waits for channel peers and a nested async import without reusing a 
 world app {
     import double: async func(input: future<u32>) -> u32;
     import listen: async func(events: stream<u8>, answer: future<u32>);
+    import park: async func(input: future<u32>) -> u32;
+    import count: func() -> u32;
     export echo: async func(text: string) -> string;
     export ready: async func();
     export immediate: async func();
+    export parallel: async func(input: future<u32>) -> u32;
+    export abort: async func(input: future<u32>, trigger: stream<u8>) -> u32;
     export receive: async func(events: stream<u8>, answer: future<u32>) -> u32;
     export send: async func(input: future<u32>) -> u32;
 }`)
   write('main.te', `import {
     WitStream, WitFuture, WitStreamRead, WitFutureRead,
-    WitStreamWrite, WitFutureWrite, doubleAsync, listenAsync
+    WitStreamWrite, WitFutureWrite, doubleAsync, listenAsync, parkAsync, count
 } from "./api";
 import { deferred, hasPendingTasks } from "std/tasks";
 
@@ -106,6 +111,29 @@ export async fn ready(): void {
 
 export fn immediate(): void {
     if hasPendingTasks() { panic("a task escaped its WIT invocation"); }
+}
+
+export async fn abort(input: WitFuture, trigger: WitStream): u32 {
+    const parked = parkAsync(input);
+    const release = await trigger.readAsync();
+    release.release();
+    if !parked.cancel() || parked.cancel() { return u32(0); }
+    return count();
+}
+
+export async fn parallel(input: WitFuture): u32 {
+    const doubled = doubleAsync(input);
+    let events = WitStream.pipe();
+    let answer = WitFuture.pipe();
+    const stream = events.takeWriter();
+    const future = answer.takeWriter();
+    await listenAsync(events.takeReader(), answer.takeReader());
+    const sent = await stream.writeAsync(u8(42));
+    sent.close();
+    const value = await doubled;
+    const done = await future.writeAsync(value);
+    done.close();
+    return value;
 }
 
 export async fn receive(events: WitStream, answer: WitFuture): u32 {
@@ -150,6 +178,9 @@ export async fn send(input: WitFuture): u32 {
   run(cli, 'component', 'bindings', 'world.wit', '--guest', './main', '-o', 'api.te')
   run(cli, 'component', 'build', 'api.te', '--wit', 'world.wit', '--guest', '--prod', '-o', 'app.wasm')
   run(cli, 'component', 'targets', 'app.wasm', '--wit', 'world.wit')
+  // Direct composition allows the callee to receive the canonical cancelled
+  // event. A dynamic provider uses a separate Wasmtime host call lifetime.
+  run(cli, 'component', 'plug', 'app.wasm', '--plug', 'canceller.wasm', '-o', 'linked.wasm')
 
   write('host.te', `import { openWasmHost, WasmImports, WasmTask } from "std/interop/wasm/runtime";
 import { Json, integer, stringify } from "std/json";
@@ -183,7 +214,7 @@ fn run(): Result<null, string> {
     const peer = host.load("peer", readBytes("peer.wasm")?)?;
     const _ = host.load("waiter", readBytes("waiter.wasm")?)?;
     const links = new WasmImports { modules: ["peer", "waiter"] };
-    const guest = host.load("guest", readBytes("app.wasm")?, links)?;
+    const guest = host.load("guest", readBytes("linked.wasm")?, links)?;
     for (let n = 1; n <= 12; n += 1) {
         const bytes = source.call("bytes")?;
         const number = source.call("number")?;
@@ -238,6 +269,29 @@ fn run(): Result<null, string> {
             if stringify(result[0])? != toString(n * 2 + 1) { return Err("wrong future result"); }
         }
         finish(sender, n * 2 + 2)?;
+
+        // A pending import must leave other coroutines able to enter the
+        // same guest's second import and write the independent stream.
+        const parallel = guest.startCall("parallel", source.call("number")?)?;
+        pending(parallel, "parallel import")?;
+        const independent = peer.call("next")?;
+        if stringify(independent[0])? != "42" { return Err("blocked sibling import"); }
+        pending(parallel, "unresolved imported task")?;
+        source.call("resolve", [integer(n)])?;
+        pending(parallel, "resumed imported result")?;
+        source.call("finish")?;
+        const product = peer.call("result")?;
+        if stringify(product[0])? != toString(n * 2) { return Err("wrong parallel result"); }
+        finish(parallel, n * 2)?;
+        const blocked = source.call("number")?;
+        const trigger = source.call("bytes")?;
+        const stopping = guest.startCall("abort", [clone(blocked[0]), clone(trigger[0])])?;
+        pending(stopping, "pending cancellable subtask")?;
+        source.call("end")?;
+        finish(stopping, n)?;
+        const closed = source.call("resolve", [integer(0)])?;
+        if stringify(closed[0])? != "1" { return Err("cancelled import leaked its reader"); }
+        source.call("finish")?;
     }
     return Ok(null);
 }

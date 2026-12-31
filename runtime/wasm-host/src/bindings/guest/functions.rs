@@ -146,9 +146,38 @@ impl Guest<'_> {
             self.g.reserve(decl.len())?;
             self.foreign.push_str(&decl);
             self.block(&format!("{typed} {{\n"))?;
-            self.caller(i, &layout, &args, f.result)?;
+            self.block(&self.caller(i, &layout, &args, f.result, false)?)?;
             self.block("}\n\n")?;
-            if f.kind.is_async() {
+            if f.kind.is_async() && self.drives_tasks {
+                self.wait_helpers()?;
+                if self.async_imports.is_empty() {
+                    self.imported("subtaskCancel", "$root", "[subtask-cancel]")?;
+                    self.imported("subtaskDrop", "$root", "[subtask-drop]")?;
+                    self.g.reserve(tasks::SUBTASK_IMPORTS.len())?;
+                    self.foreign.push_str(tasks::SUBTASK_IMPORTS);
+                }
+                let abi = ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback);
+                let (module, field) = self
+                    .r
+                    .wasm_import_name(abi, WasmImport::Func { interface, func: f });
+                let raw = format!("teyraAsyncHost{i}");
+                self.imported(&raw, &module, &field)?;
+                let sig = self
+                    .r
+                    .wasm_signature(self.world, AbiVariant::GuestImportAsync, f);
+                let core = signature(&sig.params, sig.results.first().copied());
+                let decl = format!(
+                    "import native fn _asyncCall{i}{core} from \"wasm/teyra.wit\" as \"{raw}\";\n"
+                );
+                self.g.reserve(decl.len())?;
+                self.foreign.push_str(&decl);
+                let lowering = Layout {
+                    params: sig.params,
+                    indirect: sig.indirect_params,
+                    retptr: sig.retptr,
+                    result: sig.results.first().copied(),
+                    ..layout
+                };
                 // Async parameters must be owned by the coroutine. The
                 // ordinary wrapper keeps its borrowed aggregate signature.
                 let parameters = args
@@ -157,11 +186,10 @@ impl Guest<'_> {
                     .map(|(name, ty)| format!("{name}: {ty}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let returning = if output.is_some() { "return " } else { "" };
+                let call = self.caller(i, &lowering, &args, f.result, true)?;
                 let body = format!(
-                    "({parameters}): {} {{\n    {returning}{method}({});\n}}\n\n",
+                    "({parameters}): {} {{\n{call}}}\n\n",
                     output.unwrap_or("void"),
-                    args.join(", ")
                 );
                 self.g.reserve(body.len())?;
                 self.async_imports.push((method, body));
@@ -350,13 +378,20 @@ fn _invoke{id}(handler: fn({fields}): _GuestFuture<{payload}>{params}): {result}
     }
 
     fn caller(
-        &mut self,
+        &self,
         id: usize,
         layout: &Layout,
         args: &[String],
         result: Option<Type>,
-    ) -> Result<()> {
-        let mut body = String::from("    const _saved = _mark();\n");
+        asynchronous: bool,
+    ) -> Result<String> {
+        let mut body = if asynchronous {
+            String::from(
+                "    const _scope = _guestAcquire();\n    defer { _guestRelease(_scope); }\n",
+            )
+        } else {
+            String::from("    const _saved = _mark();\n")
+        };
         let mut values = vec![];
         if !layout.fields.is_empty() {
             writeln!(body, "    const _area = _allocate({});", layout.size)?;
@@ -384,8 +419,12 @@ fn _invoke{id}(handler: fn({fields}): _GuestFuture<{payload}>{params}): {result}
                 values.push("_reply".into());
             }
         }
-        let call = format!("unsafe _call{id}({})", values.join(", "));
-        if let Some(ty) = layout.result {
+        let name = if asynchronous { "_asyncCall" } else { "_call" };
+        let call = format!("unsafe {name}{id}({})", values.join(", "));
+        if asynchronous {
+            writeln!(body, "    const _status = {call};")?;
+            body.push_str(tasks::AWAIT_SUBTASK);
+        } else if let Some(ty) = layout.result {
             writeln!(
                 body,
                 "    const _returned = {call};\n    const _result = _allocate(8);"
@@ -399,14 +438,14 @@ fn _invoke{id}(handler: fn({fields}): _GuestFuture<{payload}>{params}): {result}
             writeln!(body, "    {call};")?;
         }
         if let Some(t) = result {
-            writeln!(
-                body,
-                "    const _value = _get{}(_reply);\n    _rewind(_saved);\n    return _value;",
-                self.ty(t).stem
-            )?;
-        } else {
+            writeln!(body, "    const _value = _get{}(_reply);", self.ty(t).stem)?;
+        }
+        if !asynchronous {
             writeln!(body, "    _rewind(_saved);")?;
         }
-        self.block(&body)
+        if result.is_some() {
+            writeln!(body, "    return _value;")?;
+        }
+        Ok(body)
     }
 }

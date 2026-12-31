@@ -1255,7 +1255,28 @@ _Static_assert(sizeof(ContextFrame)==24 && _Alignof(ContextFrame)==8,"context fr
 #else
 #define VR_THREAD_LOCAL _Thread_local
 #endif
-static VR_THREAD_LOCAL ContextFrame *context_head;
+/* Frames stay in the stack that owns them. Cache a pointer (or an absent
+   binding), never a borrowed cell, so replacement observes the new cell.
+   Push/pop invalidate exactly one bucket; execution switches must invalidate
+   every borrowed frame before its original stack is released. */
+enum { CONTEXT_SLOTS = 64 };
+typedef struct { uint64_t id; ContextFrame *frame; } ContextSlot;
+typedef struct {
+    ContextFrame *head;
+    uint64_t present;
+    ContextSlot slots[CONTEXT_SLOTS];
+} ContextIndex;
+static VR_THREAD_LOCAL ContextIndex context_index;
+#define context_head (context_index.head)
+static ContextSlot *context_slot(uint64_t id){return &context_index.slots[id&(CONTEXT_SLOTS-1)];}
+_Static_assert(CONTEXT_SLOTS==64,"one bit per context index entry");
+static uint64_t context_bit(uint64_t id){return UINT64_C(1)<<(id&(CONTEXT_SLOTS-1));}
+static void context_switch(ContextFrame *head){
+    if(context_head!=head){
+        context_head=head;
+        context_index.present=0;
+    }
+}
 typedef struct {void (*code)(void *);void *environment;} ContextDefaultCleanup;
 typedef struct ContextDefault {ContextFrame frame;void *cleanup;struct ContextDefault *next;int closing;} ContextDefault;
 static VR_THREAD_LOCAL ContextDefault *context_defaults;
@@ -1265,7 +1286,11 @@ _Static_assert(sizeof(ContextDefaultCleanup)==16 && offsetof(ContextDefaultClean
 #define CONTEXT_SYNC (UINT64_C(1)<<62)
 static _Atomic uint64_t context_next=1;
 typedef struct ContextTypeKey {const VType *type;uint64_t id;int local;struct ContextTypeKey *next;} ContextTypeKey;
-static ContextTypeKey *context_keys;
+/* Keys stay immutable from publication until runtime shutdown. Shard the
+   read path by descriptor so lookups do not take a process-wide spin lock.
+   Misses serialize and recheck under the insertion lock. */
+enum { CONTEXT_KEY_BUCKETS = 256 };
+static _Atomic(ContextTypeKey *) context_keys[CONTEXT_KEY_BUCKETS];
 static atomic_flag context_key_lock=ATOMIC_FLAG_INIT;
 uint64_t vr_context_key(void) {
     uint64_t current=atomic_load_explicit(&context_next,memory_order_relaxed);
@@ -1276,11 +1301,21 @@ uint64_t vr_context_key(void) {
 }
 static uint64_t context_type_key(const VType *type,int local) {
     if(!type || !type->clone || !type->drop)vr_fail(14);
+    const uintptr_t slot=(((uintptr_t)type>>3)+(unsigned)local*89u)&(CONTEXT_KEY_BUCKETS-1);
+    ContextTypeKey *seen=atomic_load_explicit(&context_keys[slot],memory_order_acquire);
+    for(ContextTypeKey *key=seen;key;key=key->next)
+        if(key->type==type && key->local==local)return key->id;
     while(atomic_flag_test_and_set_explicit(&context_key_lock,memory_order_acquire)){}
-    for(ContextTypeKey *key=context_keys;key;key=key->next)if(key->type==type && key->local==local){
+    ContextTypeKey *head=atomic_load_explicit(&context_keys[slot],memory_order_relaxed);
+    for(ContextTypeKey *key=head;key!=seen;key=key->next)if(key->type==type && key->local==local){
         uint64_t id=key->id;atomic_flag_clear_explicit(&context_key_lock,memory_order_release);return id;
     }
-    ContextTypeKey *key=allocate(1,sizeof(ContextTypeKey));key->type=type;key->local=local;key->id=vr_context_key()|(local?CONTEXT_LOCAL:0)|(local==2?CONTEXT_SYNC:0);key->next=context_keys;context_keys=key;
+    ContextTypeKey *key=allocate(1,sizeof(ContextTypeKey));
+    key->type=type;
+    key->local=local;
+    key->id=vr_context_key()|(local?CONTEXT_LOCAL:0)|(local==2?CONTEXT_SYNC:0);
+    key->next=head;
+    atomic_store_explicit(&context_keys[slot],key,memory_order_release);
     uint64_t id=key->id;atomic_flag_clear_explicit(&context_key_lock,memory_order_release);return id;
 }
 uint64_t vr_context_type_key(const VType *type){return context_type_key(type,0);}
@@ -1289,9 +1324,12 @@ uint64_t vr_context_type_sync_key(const VType *type){return context_type_key(typ
 void vr_context_enter(ContextFrame *frame,uint64_t id,VShared *cell) {
     if(!frame || !id || (cell && !cell->strong))vr_fail(14);
     frame->previous=context_head;frame->id=id;frame->cell=vr_shared_clone(cell);context_head=frame;
+    *context_slot(id)=(ContextSlot){id,frame};
+    context_index.present|=context_bit(id);
 }
 void vr_context_leave(ContextFrame *frame) {
     if(!frame || context_head!=frame)vr_fail(14);
+    *context_slot(frame->id)=(ContextSlot){0};
     VShared *cell=frame->cell;context_head=frame->previous;frame->previous=NULL;frame->cell=NULL;frame->id=0;
     vr_shared_drop(cell);
 }
@@ -1304,7 +1342,8 @@ int32_t vr_context_init_default(uint64_t id,VShared *cell,const VType *type,void
     ContextDefault *entry=allocate(1,sizeof(ContextDefault));
     entry->next=context_defaults;entry->closing=0;
     entry->frame=(ContextFrame){context_defaults?&context_defaults->frame:NULL,id,vr_shared_clone(cell)};
-    entry->cleanup=vr_box_new(type);memcpy(entry->cleanup,body,type->width);context_defaults=entry;return 1;
+    entry->cleanup=vr_box_new(type);memcpy(entry->cleanup,body,type->width);context_defaults=entry;
+    *context_slot(id)=(ContextSlot){0};return 1;
 }
 int32_t vr_context_clear_default(uint64_t id) {
     if(!id)vr_fail(14);if(context_defaults_closing)return 0;
@@ -1317,13 +1356,23 @@ int32_t vr_context_clear_default(uint64_t id) {
     while(*link && *link!=entry){parent=*link;link=&(*link)->next;}
     if(!*link)vr_fail(14);*link=entry->next;
     if(parent)parent->frame.previous=entry->next?&entry->next->frame:NULL;
+    *context_slot(id)=(ContextSlot){0};
     vr_box_drop(entry->cleanup);vr_shared_drop(entry->frame.cell);free(entry);return 1;
 }
 static ContextFrame *context_find(uint64_t id) {
+    if(context_head && context_head->id==id)return context_head;
+    if(!context_head && !context_defaults)return NULL;
+    ContextSlot *slot=context_slot(id);
+    if((context_index.present&context_bit(id)) && slot->id==id)return slot->frame;
+    context_index.present|=context_bit(id);
     for(int chain=0;chain<2;chain++){
         ContextFrame *first=chain?(context_defaults?&context_defaults->frame:NULL):context_head;
-        for(ContextFrame *frame=first;frame;frame=frame->previous)if(frame->id==id)return frame;
+        for(ContextFrame *frame=first;frame;frame=frame->previous)if(frame->id==id){
+            *slot=(ContextSlot){id,frame};
+            return frame;
+        }
     }
+    *slot=(ContextSlot){id,NULL};
     return NULL;
 }
 void *vr_context_lookup(uint64_t id,const VType *type) {
@@ -1347,8 +1396,18 @@ static void context_finish(void) {
         ContextDefaultCleanup callback;memcpy(&callback,entry->cleanup,sizeof(callback));callback.code(callback.environment);
         if(context_head)vr_fail(14);
     }
-    while(context_defaults){ContextDefault *entry=context_defaults;context_defaults=entry->next;vr_box_drop(entry->cleanup);vr_shared_drop(entry->frame.cell);free(entry);}
-    while(context_keys){ContextTypeKey *key=context_keys;context_keys=key->next;free(key);}
+    while(context_defaults){
+        ContextDefault *entry=context_defaults;
+        context_defaults=entry->next;
+        *context_slot(entry->frame.id)=(ContextSlot){0};
+        vr_box_drop(entry->cleanup);vr_shared_drop(entry->frame.cell);free(entry);
+    }
+    context_index.present=0;
+    /* All workers have stopped before vr_runtime_end. */
+    for(size_t i=0;i<CONTEXT_KEY_BUCKETS;i++){
+        ContextTypeKey *key=atomic_exchange_explicit(&context_keys[i],NULL,memory_order_relaxed);
+        while(key){ContextTypeKey *next=key->next;free(key);key=next;}
+    }
 }
 /* The runtime installs task context at every continuation and lifecycle hook.
    Waiting tasks remain owned, but are absent from the runnable queue. */
@@ -1447,11 +1506,11 @@ void vr_execution_enter(ExecutionActivation *activation,const VArr *snapshot){
         if(!values[i].id || (values[i].id&CONTEXT_LOCAL))vr_fail(14);
         activation->frames[i]=(ContextFrame){i+1<snapshot->len?activation->frames+i+1:NULL,values[i].id,vr_shared_clone(values[i].cell)};
     }
-    context_head=activation->frames;
+    context_switch(activation->frames);
 }
 void vr_execution_leave(ExecutionActivation *activation){
     if(!activation || context_head!=activation->frames)vr_fail(14);
-    context_head=activation->previous;
+    context_switch(activation->previous);
     for(size_t i=0;i<activation->count;i++)vr_shared_drop(activation->frames[i].cell);
     free(activation->frames);activation->previous=NULL;activation->frames=NULL;activation->count=0;
 }
@@ -1505,10 +1564,10 @@ VStr *vr_dispatch_finish(const VType *type,void *work,VStr *first){
             dispatch_tail=NULL;break;
         }
         DispatchJob *job=dispatch_head;dispatch_head=job->next;if(!dispatch_head)dispatch_tail=NULL;
-        ContextFrame *previous=context_head;context_head=job->count?job->bindings:NULL;
+        ContextFrame *previous=context_head;context_switch(job->count?job->bindings:NULL);
         VStr *error=job->callback(job->work);
         if(context_head!=(job->count?job->bindings:NULL))vr_fail(19);
-        context_head=previous;
+        context_switch(previous);
         if(error){if(!first)first=error;else vr_str_drop(error);}
         dispatch_drop_job(job);
     }
@@ -1596,11 +1655,11 @@ static void task_unqueue(VTask *task) {
 typedef struct {ContextFrame *context;VTask *task;} TaskActivation;
 static TaskActivation task_before(VTask *task) {
     TaskActivation previous={context_head,task_current};
-    task_current=task;context_head=task->count?task->bindings:NULL;return previous;
+    task_current=task;context_switch(task->count?task->bindings:NULL);return previous;
 }
 static void task_after(VTask *task,TaskActivation previous) {
     if(task_current!=task || context_head!=(task->count?task->bindings:NULL))vr_fail(15);
-    context_head=previous.context;task_current=previous.task;
+    context_switch(previous.context);task_current=previous.task;
 }
 static void task_destroy(VTask *task) {
     timer_remove(task);

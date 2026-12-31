@@ -117,8 +117,69 @@ static void shifted_trees(void) {
     vr_arr_drop(copy);
 }
 
+/* Keys are stable across collisions, local modes and nested execution.
+   Reuse precisely the same frame addresses after leaving each scope. */
+static void cell_copy(void *out, const void *in, void *work) {
+    (void)work;
+    memcpy(out,in,sizeof(uint64_t));
+}
+static void cell_drop(void *in, void *work) { (void)in;(void)work; }
+static void binding_copy(void *out, const void *in, void *work) {
+    const ExecutionBinding *binding=in;
+    (void)work;
+    *(ExecutionBinding *)out=(ExecutionBinding){binding->id,vr_shared_clone(binding->cell)};
+}
+static void binding_drop(void *in, void *work) {
+    (void)work;
+    vr_shared_drop(((ExecutionBinding *)in)->cell);
+}
+static void context_lifetimes(void) {
+    static VType types[513];
+    uint64_t keys[513];
+    for(size_t i=0;i<513;i++){
+        types[i]=(VType){sizeof(uint64_t),cell_copy,cell_drop};
+        keys[i]=vr_context_type_key(&types[i]);
+        for(size_t j=0;j<i;j++)assert(keys[i]!=keys[j]);
+    }
+    for(size_t i=0;i<513;i++){
+        assert(keys[i]==vr_context_type_key(&types[i]));
+        assert(keys[i]!=vr_context_type_local_key(&types[i]));
+        assert(vr_context_type_sync_key(&types[i])!=vr_context_type_local_key(&types[i]));
+    }
+    VShared *first=vr_shared_new(types),*second=vr_shared_new(types+64);
+    ContextFrame bottom, upper, inner;
+    vr_context_enter(&bottom,keys[0],first);
+    vr_context_enter(&upper,keys[64],second);
+    VArr *snapshot=vr_execution_capture(binding_copy,binding_drop);
+    for(uint64_t i=1;i<=128;i++){
+        assert(vr_context_lookup(keys[0],types)==bottom.cell);
+        assert(vr_context_lookup(keys[64],types+64)==second);
+        assert(!vr_context_lookup(keys[128],types+128));
+        vr_context_assign(keys[0],types,&i);
+        assert(*(uint64_t *)vr_shared_data(vr_context_lookup(keys[0],types))==i);
+        vr_context_enter(&inner,keys[0],NULL);
+        assert(!vr_context_lookup(keys[0],types));
+        ExecutionActivation active;
+        vr_execution_enter(&active,snapshot);
+        assert(vr_context_lookup(keys[0],types)==first);
+        assert(vr_context_lookup(keys[64],types+64)==second);
+        vr_execution_leave(&active);
+        assert(!vr_context_lookup(keys[0],types));
+        vr_context_leave(&inner);
+        assert(vr_context_lookup(keys[0],types)==bottom.cell);
+    }
+    vr_context_leave(&upper);
+    vr_context_leave(&bottom);
+    assert(!vr_context_lookup(keys[0],types));
+    assert(!vr_context_lookup(keys[64],types+64));
+    vr_arr_drop(snapshot);
+    assert(first->strong==1 && second->strong==1);
+    vr_shared_drop(first);vr_shared_drop(second);
+}
+
 int main(void) {
     vr_array_cache_enter();
+    context_lifetimes();
     vary_front(1);
     vary_front(8);
     vary_front(24);

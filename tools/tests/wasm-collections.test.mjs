@@ -56,6 +56,38 @@ export native fn lookup(x: int): int {
 `
 
 for (const backend of backends) {
+  test(backend + ' reads aggregate map entries and array elements without losing ownership', t => {
+    const mod = build(t, backend, `
+import { Map } from "std/maps";
+import { clone } from "std/memory";
+
+struct Row { id: int; payload: int[]; }
+fn project(item: &Row): int => item.id + item.payload[0];
+fn matches(item: &Row): bool => item.payload[0] == 3;
+fn total(sum: int, item: &Row): int => sum + project(item);
+
+export native fn probe(x: int): int {
+    const values = [
+        new Row { id: x, payload: [2] }, new Row { id: x + 1, payload: [3] }
+    ];
+    const keys = values.map(project);
+    const inferred = values.map(item => item.id);
+    let chosen = values.filter(matches);
+    chosen[0].payload[0] = 42;
+    if values[1].payload[0] != 3 || inferred[1] != x + 1 { return -1; }
+    let index = Map<int, Row>.makeBy(k => u64(1), (a, b) => a == b);
+    index.set(1, clone(values[0]));
+    index.set(2, clone(values[1]));
+    const a = index.read(1, project) ?? 0;
+    const b = index.read(2, item => item.payload[0]) ?? 0;
+    if index.read(3, project) != null || a != keys[0] || b != 3 { return -2; }
+    return values.reduce(total, 0) + a + b;
+}`)
+    assert.deepEqual(WebAssembly.Module.imports(mod), [])
+    const { probe } = new WebAssembly.Instance(mod).exports
+    for (let i = 0; i < 2000; i++) assert.equal(probe(i), 3 * i + 11)
+  })
+
   for (const host of [false, true]) {
     test(backend + (host ? ' obtains map and set seeds from the WASI random interface'
                          : ' links explicitly seeded maps and sets with zero host imports'), t => {

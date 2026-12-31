@@ -1,0 +1,287 @@
+# WebAssembly with Teyra
+
+Use a core module for a numerical kernel or a byte-level ABI. A component
+describes the boundary in WIT, including strings, records, variants,
+resources and interfaces. Both formats run in the optional
+[in-process provider](runtime/wasm-host/README.md).
+
+Build the compiler and SDK from the same checkout. Component commands write
+to **new** files and directories. Use fresh output paths on subsequent runs.
+Check the local [toolkit](runtime/wasm-host/TOOLING.md) with
+`node tools/wasm-toolkit.mjs doctor` from the repository root.
+For native archives and shared libraries, see the [native FFI guide](FFI.md).
+
+## One program, two backends
+
+Save this as `pixels.te`. The host writes to `input`. Only the guest sees
+`buffer`. The two memories have independent bounds and page counts.
+
+```te
+@wasm(backend: "direct", features: "bulk-memory")
+@wasmMemory(name: "input", initial: 1, maximum: 2, visibility: "export")
+@wasmMemory(name: "buffer", initial: 1, maximum: 1)
+
+import native fn moveBytes(dst: i32, src: i32, n: i32): void from "wasm/memory.buffer.input" as "copy";
+import native fn read(at: i32): i32 from "wasm/memory.buffer" as "load8";
+
+export native fn sample(at: i32): i32 {
+    unsafe moveBytes(0, at, 1);
+    return unsafe read(0);
+}
+```
+
+```sh
+teyra build pixels.te --lib --target wasm32-unknown-unknown -o pixels.wasm
+teyra build pixels.te --lib --target wasm32-unknown-unknown \
+  --wasm-backend llvm --wasm-opt 3 --wasm-stack 65536 \
+  --wasm-memory input:2:4:export -o pixels-llvm.wasm
+```
+
+Both paths emit instructions with memory indices. The direct path emits
+the module without LLVM or a linker. The LLVM path resolves memory
+operations after linking. Ordinary pointers and the canonical ABI use
+memory zero. Run this example in Node with multi-memory support.
+
+```js
+import { readFile } from 'node:fs/promises'
+
+for (const name of ['pixels.wasm', 'pixels-llvm.wasm']) {
+  const { instance } = await WebAssembly.instantiate(await readFile(name))
+  const { input, sample } = instance.exports
+  new Uint8Array(input.buffer)[7] = 42
+  console.log(sample(7))
+}
+```
+
+## Configuration
+
+Place directives before imports in the entry file. CLI values override source
+values by key. Memory names identify individual overrides. Unknown flags,
+duplicates within a layer, invalid alignments and unsupported combinations
+produce diagnostics.
+
+| Entry directive | CLI | Values |
+| --- | --- | --- |
+| `@wasm(backend: "llvm")` | `--wasm-backend` | `llvm` or `direct` |
+| `@wasm(optimize: 2)` | `--wasm-opt` | `0` through `3`, `s`, `z` on LLVM |
+| `@wasm(stackBytes: 65536)` | `--wasm-stack` | 1024–524288, multiple of 16 on LLVM |
+| `@wasm(primary: "private")` | `--wasm-primary` | `private` or `export` |
+| `@wasm(features: "bulk-memory,simd128")` | `--wasm-features` | Comma-separated names or `none` |
+| `@wasmMemory(name: "input", initial: 1, maximum: 2)` | `--wasm-memory input:1:2:private` | Page counts and visibility |
+
+LLVM accepts `bulk-memory`, `simd128`, `relaxed-simd` with `simd128`, `sign-ext`,
+`nontrapping-fptoint`, `multivalue`, `mutable-globals` and `multimemory`.
+Direct generation accepts `bulk-memory`, `multimemory` and `multivalue`.
+No arbitrary command strings flow from source to the toolchain.
+
+For internal calls, the direct backend passes a mutable scalar local or
+parameter to a function such as `fn bump(n: &mut i32)` and writes the
+updated value back as a hidden result. A single update with a `void`
+return works with the default features. Use `--wasm-features multivalue`
+or add `multivalue` to the entry file feature list if a function also
+returns a value or updates multiple arguments. External scalars always
+cross the boundary by value.
+
+A page holds 64 KiB. Up to 15 extra memories can reserve a combined maximum
+of 2048 pages. Adding a memory enables multi-memory and makes the primary
+memory private by default. Use `primary: "export"` when the host expects
+`memory`. The freestanding primary memory has a separate 1 MiB limit.
+
+| `wasm/memory.NAME` operation | Arguments | Result |
+| --- | --- | --- |
+| `size`, `grow` | None or page delta | Pages, or −1 on failed growth |
+| `load8`, `load8s`, `load16`, `load16s`, `load32`, `load64`, `loadF32`, `loadF64` | Byte offset | Integer or float, signed extension for `s` |
+| `store8`, `store16`, `store32`, `store64`, `storeF32`, `storeF64` | Byte offset, value | `void` |
+| `fill` | Destination, value, byte count | `void` |
+| `copy` | Destination, source, byte count | `void` |
+
+Use `wasm/memory.DEST.SOURCE` for a cross-memory copy. Out-of-bounds
+instructions trap. See the [tested declarations](compiler/tests/fixtures/wasm/multi_memory.te).
+
+## Typed guest and client
+
+Create `world.wit`.
+
+```wit
+package example:greeting;
+
+world service {
+    export greet: func(name: string) -> string;
+}
+```
+
+Create `main.te` with the implementation.
+
+```te
+export fn greet(name: string): string => "Hello, " + name;
+```
+
+```sh
+teyra component bindings world.wit --guest ./main -o api.te
+teyra component build api.te --wit world.wit --guest --prod -o service.wasm
+teyra component targets service.wasm --wit world.wit
+teyra component run service.wasm --invoke 'greet("Ada")'
+teyra component bindings service.wasm -o client.te
+teyra component web service.wasm -o web
+```
+
+The first binding command generates a **guest** entry point. Its header
+lists the expected signatures. Import records and enums from `"./api"`
+in `main.te`. Regenerate after changing the contract. Select the same
+`--world` on both commands when there are multiple worlds.
+The second binding command produces a **host** client for an app using
+`std/interop/wasm/runtime`.
+
+Generated guest adapters target LLVM. They use a checked 128 KiB arena
+in memory zero for flattened arguments, return storage, UTF-16 code units
+and list payloads. Teyra copies owned fields out before a nested import
+reclaims its scratch space. Synchronous exports use a post-return hook.
+An `async func` export uses the callback ABI and calls `canon task.return`
+before reclaiming its result buffers. An oversized request traps. For an
+existing custom core ABI, omit `--guest` and map exported and imported
+functions explicitly.
+
+In an application, pass a `WitContract` with `guestModule: "./main"` to
+`host.bindings`. Compile the resulting source as a freestanding core library.
+Pass its bytes and that contract to `host.component` to wrap the core in
+memory. An empty `guestModule` selects client generation and the ordinary
+UTF-8 wrapping convention.
+
+## Transfer a message and a single result
+
+A `stream<T>` can transfer multiple items. A `future<T>` completes once.
+For this example use a fresh directory. Save this as `channel.wit`.
+
+```wit
+package bench:channels;
+world sender {
+    import listen: func(events: stream<u32>, answer: future<u32>);
+    import finish: func() -> u32;
+    export verify: func() -> u32;
+}
+```
+
+Save the following producer as `writer.te`. Each call to `pipe` creates a
+reader and a writer. Transfer one end to the other component before sending.
+The `listen` implementation starts both reads, so each write can complete immediately.
+
+```te
+import { WitStream, WitStreamWrite, WitFuture, WitFutureWrite, listen, finish } from "./api";
+
+export fn verify(): u32 {
+    let events = WitStream.pipe();
+    let answer = WitFuture.pipe();
+    const stream = events.takeWriter();
+    const future = answer.takeWriter();
+    listen(events.takeReader(), answer.takeReader());
+    match stream.tryWrite(17) {
+        WitStreamWrite.Sent => {},
+        _ => { return u32(1); }
+    }
+    match future.tryWrite(25) {
+        WitFutureWrite.Sent => {},
+        _ => { return u32(2); }
+    }
+    const result = finish();
+    stream.close();
+    future.close();
+    return result;
+}
+```
+
+From this directory, set `TEYRA_REPO` to the checkout root and run the
+following commands with `wasm-tools` and `wac` available. The
+[consumer](runtime/wasm-host/tests/channel-reader.wat) adds the two values.
+The final command prints `42`.
+
+```sh
+teyra component bindings channel.wit --guest ./writer -o api.te
+teyra component build api.te --wit channel.wit --guest --prod -o writer.wasm
+wasm-tools parse "$TEYRA_REPO/runtime/wasm-host/tests/channel-reader.wat" -o reader.wasm
+teyra component plug writer.wasm --plug reader.wasm -o pair.wasm
+teyra component run pair.wasm --invoke 'verify()'
+```
+
+In this example `listen` has already started both reads. In production,
+retain the writer on `Pending` and retry when the reader can progress.
+A future accepts one value. Closing its writer while the reader is live
+and the value is pending traps. Release the reader you still own. Read the
+[channel lifecycle](runtime/wasm-host/README.md#inside-a-generated-guest)
+for cancellation, ownership and the last element of a stream.
+
+When the peer might be late, declare the export as a WIT `async func`
+and use `reader.read()` or `writer.write(item)` in its Teyra `export fn`.
+Start the call using `startCall` from the host so the producer can proceed
+while the guest waits. See [waiting for a producer](runtime/wasm-host/README.md#waiting-for-a-producer).
+
+## Linking and running
+
+| Task | Command or API |
+| --- | --- |
+| Wrap a core | `teyra component new core.wasm --wit world.wit -o app.wasm` |
+| Inspect a binary | `teyra component validate app.wasm` and `teyra component wit app.wasm` |
+| Match an import to a provider | `teyra component plug client.wasm --plug provider.wasm -o app.wasm` |
+| Compose a graph | `teyra component compose app.wac --dep example:lib=lib.wasm -o app.wasm` |
+| Build and link Wasm shared libraries | `component shared` and `component link`, including `--library`, `--libdl` and `--dl-openable` |
+| Reuse running providers | `host.load` with `WasmImports.modules` |
+| Link or compose in process | `host.link` and `host.compose` |
+| Generate browser assets | `component web` with optional `--sync` or `--multi-memory` |
+
+For a guest linked against a required symbol use
+`teyra component link client.so --library math.so=provider.so --stack-size 65536 -o app.wasm`.
+Use `--libdl --dl-openable math.so=provider.so` to opt into a guest
+`dlopen("math.so", 2)` instead. These inputs must be Wasm shared libraries.
+Only the supplied names are available to the guest.
+
+Serve the web directory over HTTP. From the same origin, import `load`
+from `./web/index.js`, await `load(imports)` and call the exported functions.
+The generated `index.js` and `index.d.ts` expose
+`load(imports, instantiateCore?, options?)`. It caches compilation and
+creates a fresh instance with its own imports and internal state on each
+call. Retrying a failed fetch builds a fresh cache. For synchronous startup
+use `--sync` and `instantiate(resolveModule, imports)` with already compiled
+`WebAssembly.Module` objects. The resolver and any custom core factory
+must return synchronously. The `load` helper always returns a promise.
+
+To call a JavaScript function that returns a promise from a synchronous
+WIT world, enable JS Promise Integration (JSPI) on that path. For example,
+`teyra component web client.wasm --async-import twice --async-export answer -o web`
+allows the host to supply `{ twice: { default: async n => n * 2 } }`
+to `load` and use `await api.answer(21)`. Select every entry point that can
+reach the import. Repeat the options for other functions. Use
+`interface#function` for members. The names come from the WIT world.
+The generated entry point requires `WebAssembly.Suspending` and
+`WebAssembly.promising` only when JSPI is requested. Selecting `--sync`
+keeps instantiation synchronous. A selected export still returns a promise.
+
+When using jco 1.44.0 with asynchronous results, point `TEYRA_JCO` to its
+`dist/jco.js` or a symlink to that file. Only the recognized implementation
+receives the workaround for a valid result address of zero. A component
+runtime can directly load `service.wasm`.
+
+## Prerequisites and scope
+
+| Operation | Tool or configuration |
+| --- | --- |
+| Direct core build | Teyra alone for the supported scalar and memory operations |
+| LLVM with owned data | `WASI_SDK_PATH` pointing to the SDK root, or `TEYRA_CLANG` pointing to its Clang with matching libc and builtins |
+| WIT validation and wrapping | `wasm-tools` or `WASM_TOOLS` |
+| Bindings | `teyra-wit-bindgen` beside Teyra, on PATH or `TEYRA_WIT_BINDGEN` |
+| Inferred ABI and shared libraries | `WASI_SDK_PATH` or `--sdk` |
+| Run and compose | `wasmtime` and `wac`, overridable by `TEYRA_WASMTIME` and `TEYRA_WAC` |
+| Browser tooling | `jco` or `TEYRA_JCO` |
+| Native application host | [Build the optional provider](runtime/wasm-host/README.md) |
+
+`teyra component --help` lists commands. Choose `--wasi none`, `p2` or `p3` when
+running from the CLI. The embedded API grants no implicit WASI imports.
+Resource ownership, stream polling, cooperative asynchronous calls, quotas
+and linking restrictions are described in the [runtime guide](runtime/wasm-host/README.md).
+
+The direct emitter accepts checked scalar functions, branches, loops, matches,
+direct calls, scalar default arguments, read-only scalar references,
+mutable scalar arguments, literal panic traps and named memory operations.
+It diagnoses unsupported syntax. Use LLVM for generated guests,
+owned arrays, records and strings. Core multi-memory, the
+Component Model and WASI are independent capabilities. Browser support
+for optional proposals varies. See the [Component Model book](https://component-model.bytecodealliance.org/)
+and [canonical ABI](https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md).

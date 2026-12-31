@@ -170,6 +170,10 @@ Preview 7, update any affected imports and re-exports, then run `teyra check`.
 
 ## Developer tools
 
+[WebAssembly](WASM.md) covers core modules, multiple memories, WIT components and browser builds.
+The [optional runtime](runtime/wasm-host/README.md) runs those modules directly from a Teyra application.
+The [native FFI guide](FFI.md) shows how to link a static archive and load a shared library at runtime.
+
 | Command | What it does |
 | --- | --- |
 | `teyra check` | Check types and ownership without building an executable |

@@ -99,7 +99,7 @@ fn echo(provider: &string, file: &string): Result<Json[], string> {
 
 - `resolveWit` resolves a package and dependencies, supplied as WIT text in dependency order.
   Use `world` to disambiguate multiple worlds. `wit` decodes a binary's interface. `targets` checks the
-  whole world, including imports. `component` wraps a core module implementing the UTF-8 canonical ABI.
+  whole world, including imports. `component` wraps a core module using the contract's encoding.
 - `load` retains an instance until the store closes. Names are unique per store. Choose distinct stores for
   untrusted peers. Each mod receives a new store through `ModHostOptions.wasmHost` on POSIX.
   For core modules use `WasmImports.modules` to reference explicitly loaded providers by their namespace.
@@ -264,6 +264,65 @@ Generated bindings provide `reader.poll(host)` and `reader.poll(host, limit)` wi
 See the [stream and future example](../../compiler/tests/fixtures/wasm/typed_components.te).
 The host callback interface is synchronous.
 `call` drives the call to completion on the calling thread. Keep long-running work off a UI executor.
+
+## Inside a generated guest
+
+`teyra component bindings world.wit --guest ./main -o api.te` writes both
+the expected implementation signatures and the typed functions the guest
+can import. Set `guestModule` on `WitContract` for the same ABI in
+`host.bindings` and `host.component`. For example, `guestModule: "./main"`
+selects the checked UTF-16 adapter. Existing custom cores use UTF-8 by default.
+
+| Operation | Lifetime |
+| --- | --- |
+| `let pair = WitStream.pipe()` or `WitFuture.pipe()` | Create two ends. Call `takeReader()` and `takeWriter()` once each. |
+| `reader.poll()` | Return `Pending`, `Value(item)` or `Closed`. A stream can also yield `Last(item)` if the peer closed during transfer. Process that final item. |
+| `writer.tryWrite(item)` | `Sent` indicates one transfer. For a stream, `Last` also indicates a completed transfer and a closed peer. Retry `Pending` after the peer can make progress. Stop on `Closed`. |
+| `reader.read()` and `writer.write(item)` | Inside an `async func` export, wait for a peer. The result uses the same enum as `poll` or `tryWrite`. |
+| `reader.release()` | Release the reader unless ownership has already moved to another component. |
+| `writer.close()` | Close a stream, or release a future writer after sending its result or observing a closed reader. |
+
+The first type of each kind is called `WitStream` or `WitFuture` when
+those names are available. See the generated file for the exact names.
+Unit channels have no payload argument. If an item contains an owned
+handle, `Pending(item)` and `Closed(item)` give the unsent item back to you.
+A completed future is single-use. The canonical ABI traps on dropping
+a writable future before its result is transferred or its reader is gone.
+
+These calls operate on one item. The nonblocking forms synchronously
+cancel a blocked copy and collect its outcome before reusing scratch
+storage. For a nonblocking rendezvous, one side must already be waiting.
+Avoid a loop that repeatedly tries a write while the reader has no
+opportunity to run. The
+[producer and consumer](../../WASM.md#transfer-a-message-and-a-single-result)
+show how to hand both readers to a peer that starts the reads first.
+
+A guest can create an error context with `WitErrorContext.make(message)`,
+inspect `context.debugMessage()` and call `context.release()` or transfer it.
+Debug strings are for diagnostics. Hosts may redact details.
+
+### Waiting for a producer
+
+Declare the WIT export as `async func` and implement it as an ordinary
+Teyra `export fn`. Use `reader.read()` or `writer.write(item)` to suspend
+the invocation when a peer is late. The adapter registers the pending
+transfer with a canonical waitable set, checks the event and detaches the
+handle before freeing the set. A cancelled wait settles the in-flight
+transfer before the buffer is reused. A synchronous WIT export may trap
+if asked to suspend. Use `poll` and `tryWrite` there.
+
+On the application side, start the call with `startCall` (or the generated
+`start…` method). A pending `poll()` gives control back to the application.
+Let the producer act and poll again. Other callback exports on the same
+instance can queue behind a waiting one. Arrange for the producer to run
+in a different instance. The [integration test](../../tools/tests/wasm-wait.test.mjs)
+also covers an asynchronous import and a second queued string call.
+
+Results from the callback ABI flow through `canon task.return` before the
+adapter frees its temporary buffers. The adapter does not lower arbitrary
+Teyra `async fn` coroutines. The waiting path is tested with the embedded
+Wasmtime provider. Browser engines and transpilers vary in their support
+for suspending imports.
 
 ## Execution limits
 

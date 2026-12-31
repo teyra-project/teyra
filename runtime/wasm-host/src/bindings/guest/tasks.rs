@@ -56,10 +56,14 @@ pub(super) const WAITS: &str = r#"struct _GuestWaiter {
 struct _GuestLoop {
     setId: u32;
     event: u32;
-    base: u32;
-    active: int;
+    regions: _GuestRegion[];
     waiting: _GuestWaiter[];
     owned: _GuestTransfer[];
+}
+struct _GuestRegion {
+    ticket: u64;
+    base: u32;
+    end: u32;
 }
 struct _GuestTransfer {
     ticket: u64;
@@ -73,8 +77,7 @@ fn _guestCancelled(): void => unsafe _taskCancel();
 fn _guestEnter(): u64 {
     const mark = unsafe _guestTaskMark();
     const state = _guestShare(new _GuestLoop {
-        setId: u32(0), event: _allocate(8), base: u32(0), active: 0, waiting: [],
-        owned: []
+        setId: u32(0), event: _allocate(8), regions: [], waiting: [], owned: []
     });
     if !_guestLoop().initDefault(state, () => {}) { _invalid(); }
     return mark;
@@ -95,7 +98,7 @@ fn _guestExit(mark: u64) {
         }
     }
     _guestRead(loopState, state => {
-        if state.active != 0 || state.waiting.length != 0 { _invalid(); }
+        if state.regions.length != 0 || state.waiting.length != 0 { _invalid(); }
         if state.setId != 0 { unsafe _channelDropSet(state.setId); }
     });
     if !_guestLoop().clearDefault() { _invalid(); }
@@ -167,22 +170,35 @@ fn _guestWatch<T>(handle: u32, close: fn(u32): void, pending: _GuestFuture<T>): 
     return pending;
 }
 
-// Overlapping operations may finish out of order. Reclaim the common mark
-// only when every outstanding canonical transfer has released its storage.
-fn _guestAcquire(): Shared<_GuestLoop> {
+// Seal the input and result slots before entering the host. An incoming
+// cabi_realloc may extend the arena on behalf of *any* suspended operation.
+// Reclaim a completed suffix only when its end still matches the cursor.
+fn _guestAcquire(base: u32): Shared<_GuestLoop> {
     const loopState = _guestLoop().require();
+    const ticket = _guestCurrentTaskId() ?? u64(0);
+    if ticket == 0 { _invalid(); }
+    const end = _mark();
     _guestWrite(loopState, state => {
-        if state.active == 0 { state.base = _mark(); }
-        state.active += 1;
+        state.regions.push(new _GuestRegion { ticket: ticket, base: base, end: end });
     });
     return loopState;
 }
 
 fn _guestRelease(loopState: &Shared<_GuestLoop>) {
+    const ticket = _guestCurrentTaskId() ?? u64(0);
     _guestWrite(loopState, state => {
-        if state.active <= 0 { _invalid(); }
-        state.active -= 1;
-        if state.active == 0 { _rewind(state.base); }
+        let i = state.regions.length - 1;
+        while i >= 0 && state.regions[i].ticket != ticket { i -= 1; }
+        if i < 0 || ticket == 0 { _invalid(); }
+        state.regions[i].ticket = u64(0);
+        while state.regions.length > 0 {
+            const last = state.regions.length - 1;
+            if state.regions[last].ticket != 0 { break; }
+            if last == 0 || state.regions[last].end == _mark() {
+                _rewind(state.regions[last].base);
+            }
+            state.regions.pop();
+        }
     });
 }
 

@@ -361,9 +361,10 @@ export fn {reader}.readAsync(self: &move Self): _GuestFuture<{read_done}> {{
 }}
 
 async fn _{raw}ReadAsync(handle: u32): {read_done} {{
-    const loopState = _guestAcquire();
-    defer {{ _guestRelease(loopState); }}
+    const base = _mark();
     const p = _allocate({size});
+    const loopState = _guestAcquire(base);
+    defer {{ _guestRelease(loopState); }}
     let code = unsafe _{raw}Read(handle, p{count});
     if code == 4294967295 {{
         code = await _guestPark(loopState, handle, u32({read_kind}));
@@ -376,10 +377,11 @@ export fn {writer}.writeAsync(self: &move Self{async_arg}): _GuestFuture<{write_
 }}
 
 async fn _{raw}WriteAsync(handle: u32{async_arg}): {write_done} {{
-    const loopState = _guestAcquire();
-    defer {{ _guestRelease(loopState); }}
+    const base = _mark();
     const p = _allocate({size});
-{store}    let code = unsafe _{raw}Write(handle, p{count});
+{store}    const loopState = _guestAcquire(base);
+    defer {{ _guestRelease(loopState); }}
+    let code = unsafe _{raw}Write(handle, p{count});
     if code == 4294967295 {{
         code = await _guestPark(loopState, handle, u32({write_kind}));
     }}

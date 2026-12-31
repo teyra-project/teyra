@@ -407,13 +407,7 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
         result: Option<Type>,
         asynchronous: bool,
     ) -> Result<String> {
-        let mut body = if asynchronous {
-            String::from(
-                "    const _scope = _guestAcquire();\n    defer { _guestRelease(_scope); }\n",
-            )
-        } else {
-            String::from("    const _saved = _mark();\n")
-        };
+        let mut body = String::from("    const _saved = _mark();\n");
         let mut values = vec![];
         if !layout.fields.is_empty() {
             writeln!(body, "    const _area = _allocate({});", layout.size)?;
@@ -444,6 +438,9 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
         let name = if asynchronous { "_asyncCall" } else { "_call" };
         let call = format!("unsafe {name}{id}({})", values.join(", "));
         if asynchronous {
+            body.push_str(
+                "    const _scope = _guestAcquire(_saved);\n    defer { _guestRelease(_scope); }\n",
+            );
             writeln!(body, "    const _status = {call};")?;
             body.push_str(tasks::AWAIT_SUBTASK);
         } else if let Some(ty) = layout.result {

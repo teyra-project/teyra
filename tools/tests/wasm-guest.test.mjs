@@ -433,6 +433,44 @@ export fn double(n: u32): u32 => n * 2;`)
   for (let i = 0; i < 128; i++) assert.equal(await api.echo('Ю🪐' + i), 'Ю🪐' + i)
 })
 
+test('a parked guest reader does not pin every subsequent short-lived transfer', guest, t => {
+  const { write, generate, invoke } = project(t)
+  write('world.wit', `package tests:overlap;
+world service {
+    export release: func(events: stream<string>);
+    export probe: async func() -> u32;
+}`)
+  write('main.te', `import { WitStream, WitStreamWrite } from "./api";
+import { repeat } from "std/text";
+import { clone } from "std/memory";
+export fn release(events: WitStream) { events.release(); }
+export async fn probe(): u32 {
+    let parked = WitStream.pipe();
+    const reader = parked.takeReader();
+    const writer = parked.takeWriter();
+    const pending = reader.readAsync();
+    const block = repeat("a🪐b", 512);
+    let sent = u32(0);
+    for (let i = 0; i < 40; i += 1) {
+        let channel = WitStream.pipe();
+        const tx = channel.takeWriter();
+        const rx = channel.takeReader();
+        rx.release();
+        const result = await tx.writeAsync(clone(block));
+        match result.close() {
+            WitStreamWrite.Closed => { sent += 1; },
+            _ => { return u32(0); }
+        }
+    }
+    if !pending.cancel() { return u32(0); }
+    writer.close();
+    return sent;
+}`)
+  generate()
+  // In aggregate 160 KiB exceeds the 128 KiB guest arena.
+  assert.equal(invoke('api', 'probe()'), '40')
+})
+
 test('guests create, inspect and release error contexts through the canonical ABI', guest, t => {
   const { write, generate, invoke } = project(t)
   write('world.wit', `package bench:debug;

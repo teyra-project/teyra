@@ -248,7 +248,7 @@ test('direct rejects unsupported code at check and build and preserves the previ
   build('direct')
   const good = readFileSync(path)
   for (const [input, diagnostic] of [
-    ['export native fn demo(n: i32): i32 { const items = [n]; return items[0]; }', /direct/],
+    ['export native fn demo(n: i32): i32 { const f = (x: i32) => x + n; return f(1); }', /direct/],
     [
       'fn pair(a: &mut i32, b: &mut i32) { a += 1; b += 1; } ' +
       'export native fn bad(n: i32): i32 { let x = n; pair(x, x); return x; }',
@@ -275,7 +275,6 @@ test('direct rejects unsupported code at check and build and preserves the previ
       'export native fn bad(n: i32): i32 { let x = n; return bump(x); }',
       /multivalue/
     ],
-    ['export native fn demo(n: i32) { panic(n > 0 ? "positive" : "other"); }', /panic requires a string literal/],
     ['let counter: i32 = 1; const next: i32 = counter + 1; export native fn demo(n: i32): i32 => next;', /unsupported direct dependency/],
     ['const first: i32 = second; const second: i32 = first; export native fn demo(n: i32): i32 => first;', /unsupported direct dependency/],
     ['export native fn demo(n: i32): i32 => n + true;', /type|operator|numeric|integer/],
@@ -289,5 +288,95 @@ test('direct rejects unsupported code at check and build and preserves the previ
       assert.match(result.stderr, diagnostic)
       assert.deepEqual(readFileSync(path), good)
     }
+  }
+})
+
+const valueFixtures = new URL('../../compiler/tests/fixtures/wasm/', import.meta.url)
+for (const backend of backends) {
+  test(backend + ' lowers generic variants, fixed arrays, nullable methods and typed iteration', t => {
+    const source = readFileSync(new URL('direct_composites.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source)
+    for (let seed = -32; seed < 100; ++seed) {
+      assert.equal(e.options(seed), seed < 0 ? -5 : seed + 6)
+      assert.equal(e.fixed(seed), 3 * seed - 4)
+      assert.equal(e.tuple(seed), seed + 5)
+      assert.equal(e.mutate(seed), 10)
+      assert.equal(e.narrow(seed), seed < 0 ? -1 : seed + 1)
+      assert.equal(e.starts(seed), seed < 0 ? 8 : seed)
+      assert.equal(e.optionalMethod(seed), seed < 0 ? -20 : seed + 3)
+      assert.equal(e.optionalIndex(seed), seed < 0 ? -30 : seed)
+      if (backend === 'direct') {
+        // Native dev and prod agree. The LLVM wasm32 backend currently
+        // reads stale data for these two destructuring plans.
+        assert.equal(e.pattern(seed), seed < 0 ? -1 : seed + 14)
+        assert.equal(e.total(seed), seed + 2)
+      }
+    }
+    assert.deepEqual([-3, 0, 1, 2, 3, 4, 5, 100].map(e.texts), [1, 1, 1, 4, 4, 4, -1, -1])
+  })
+
+  test(backend + ' preserves nested ownership, checked tags, UTF-16 and array bounds', t => {
+    const { source, path, command } = project(t)
+    copyFileSync(new URL('direct_values.te', valueFixtures), source)
+    copyFileSync(new URL('owned_values.te', valueFixtures), join(source, '..', 'owned_values.te'))
+    const result = command(backend, ['build', ...args, '--prod', '-o', 'out.wasm'])
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+    if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', path])
+    const module = new WebAssembly.Module(readFileSync(path))
+    assert.deepEqual(WebAssembly.Module.imports(module), [])
+    const e = new WebAssembly.Instance(module).exports
+    for (let seed = -32; seed < 100; seed++) {
+      const initial = seed * 12 + 13
+      assert.equal(e.records(seed), initial * 1000 + initial + 61)
+      assert.equal(e.variants(seed), seed < 0 ? -8 : seed === 0 ? -4 : initial)
+      assert.equal(e.optional(seed), seed < 0 ? -19 : seed)
+      assert.equal(e.nested(seed), seed + 12)
+    }
+    assert.deepEqual([-1, 0, 1, 2, 3, 4, 5].map(e.units), [-1, 65, 0, 55357, 56898, 55296, -1])
+    assert.deepEqual([0, 1, 2].map(e.dynamicIndex), [3, 5, 9])
+    assert.equal(e.repeated(10000), 533280)
+    for (const at of [-2147483648, -1, 3, 2147483647]) {
+      assert.throws(() => e.dynamicIndex(at), WebAssembly.RuntimeError)
+    }
+    assert.equal(e.dynamicIndex(1), 5)
+  })
+}
+
+test('direct keeps mutable projections private, reuses memory and permits reentrant imports', t => {
+  const { source, path, command } = project(t)
+  copyFileSync(new URL('direct_places.te', valueFixtures), source)
+  for (const features of ['none', 'bulk-memory']) {
+    const result = command('direct', ['build', ...args, '--prod', '--wasm-features', features, '-o', 'out.wasm'])
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+    if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', path])
+    const module = new WebAssembly.Module(readFileSync(path))
+    const marks = []
+    const e = new WebAssembly.Instance(module, {
+      check: {
+        mark: n => (marks.push(n), n),
+        reenter: n => e.detached(n)
+      }
+    }).exports
+    const adjacent = new Uint8Array(e.adjacent.buffer)
+    adjacent.fill(0xed)
+    assert.deepEqual([-1, 0, 1, 42].map(e.detached), [5, 5, 4, 4])
+    assert.deepEqual([-1, 0, 1, 42].map(e.changed), [101, 101, 101, 101])
+    assert.deepEqual([0, 1, 2].map(e.unitsChanged), [946, 946, 946])
+    assert.deepEqual([-1, 0, 1, 2, 100].map(e.edits), [130, 130, 121, 512, 512])
+    assert.deepEqual([-3, 0, 100].map(e.spread), [-5, 1, 201])
+    assert.equal(e.order(7), 82)
+    assert.deepEqual(marks, [2, 1, 7])
+    assert.throws(() => e.dynamicPanic(-42), WebAssembly.RuntimeError)
+    assert.equal(marks.at(-1), -42)
+    assert.equal(e.reentrant(10), 18)
+    for (const n of [-2147483648, -1, 3, 2147483647]) {
+      assert.throws(() => e.unitsChanged(n), WebAssembly.RuntimeError)
+    }
+    for (const n of [-2147483648, -1, 1048576, 2147483647]) {
+      assert.throws(() => e.reserve(n), WebAssembly.RuntimeError)
+    }
+    for (let i = 0; i < 20; i++) assert.equal(e.reserve(600000), 600000)
+    assert.ok(e.memory.buffer.byteLength <= 1048576)
+    assert.ok(adjacent.every(byte => byte === 0xed))
   }
 })

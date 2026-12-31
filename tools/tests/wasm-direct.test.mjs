@@ -371,7 +371,12 @@ test('direct keeps mutable projections private, reuses memory and permits reentr
     for (const n of [-2147483648, -1, 1048576, 2147483647]) {
       assert.throws(() => e.reserve(n), WebAssembly.RuntimeError)
     }
-    for (let i = 0; i < 20; i++) assert.equal(e.reserve(600000), 600000)
+    for (let i = 0; i < 20; i++) {
+      assert.equal(e.reserve(600000), 600000)
+      assert.equal(e.transferred(600000), 14)
+    }
+    assert.equal(e.interrupted(40), 360)
+    for (const seed of [-9, 0, 11]) assert.equal(e.aliasAfterMove(seed), seed * 1010 + 102)
     assert.ok(e.memory.buffer.byteLength <= 1048576)
     assert.ok(adjacent.every(byte => byte === 0xed))
   }

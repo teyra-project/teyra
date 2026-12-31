@@ -73,6 +73,16 @@ function project(t) {
   return { cwd, write, run, ok, fail, build, core, component, generate, invoke, web }
 }
 
+test('a freestanding task can opt into WASI 0.3 monotonic clock waits', guest, t => {
+  const { write, generate, component } = project(t)
+  const fixture = suffix => readFileSync(
+    new URL('../../runtime/wasm-host/tests/guest-clock.' + suffix, import.meta.url), 'utf8')
+  write('world.wit', fixture('wit'))
+  write('main.te', fixture('te'))
+  generate()
+  assert.equal(component('run', 'api.wasm', '--wasi', 'p3', '--invoke', 'verify(10)'), '10')
+})
+
 test('owned records and UTF-16 arrays round trip, including unpaired units and invalid indices', t => {
   const { write, core } = project(t)
   write('types.te', 'import { Packet } from "./units";\n' +

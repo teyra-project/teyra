@@ -19,6 +19,7 @@ function checkTaskModule() {
   }
   const tasks = instance(process.argv[1])
   const loans = instance(process.argv[2])
+  const channels = instance(process.argv[3])
   function check() {
     assert.equal(tasks.exercise(2), 2)
     assert.equal(tasks.exercise(1), 3)
@@ -29,32 +30,41 @@ function checkTaskModule() {
     assert.equal(tasks.groupCancel(), 22)
     assert.equal(loans.scoped(5), 24)
     assert.equal(loans.scoped(0), 0)
+    assert.equal(channels.fifo(), 123456)
+    assert.equal(channels.cancelReceivers(), 1)
+    assert.equal(channels.selection(), 17)
+    assert.equal(channels.variants(), 42)
+    assert.equal(channels.bounded(), 42)
+    assert.equal(channels.timers(), 42)
   }
   check()
   const size = tasks.memory.buffer.byteLength
   const loanSize = loans.memory.buffer.byteLength
+  const channelSize = channels.memory.buffer.byteLength
   for (let i = 0; i < 1000; i++) check()
   assert.equal(tasks.memory.buffer.byteLength, size)
   assert.equal(loans.memory.buffer.byteLength, loanSize)
+  assert.equal(channels.memory.buffer.byteLength, channelSize)
 }
 
 test('LLVM wasm32 tasks park, wake and release owned coroutine frames without host imports', t => {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'teyra guest tasks ')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
-  for (const name of ['tasks', 'loans']) {
+  const modules = ['tasks', 'loans', 'channels']
+  for (const name of modules) {
     const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_' + name + '.te', import.meta.url)
     copyFileSync(fixture, join(cwd, name + '.te'))
   }
   const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
   for (const flags of [['--prod'], ['--wasm-opt', '0']]) {
     const file = flags[0] === '--prod' ? 'release.wasm' : 'debug.wasm'
-    for (const name of ['tasks', 'loans']) {
+    for (const name of modules) {
       const build = spawnSync(cli, ['build', name + '.te', '--target', 'wasm32-unknown-unknown',
         '--lib', ...flags, '-o', name + file], { cwd, env, encoding: 'utf8', timeout: 120000 })
       assert.equal(build.status, 0, build.error?.message ?? build.stdout + build.stderr)
     }
     // An accidental spin on an empty queue must fail the test deterministically.
-    const run = spawnSync(process.execPath, ['--input-type=commonjs', '-e', '(' + checkTaskModule + ')()', 'tasks' + file, 'loans' + file],
+    const run = spawnSync(process.execPath, ['--input-type=commonjs', '-e', '(' + checkTaskModule + ')()', ...modules.map(name => name + file)],
       { cwd, env, encoding: 'utf8', timeout: 30000 })
     assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr)
   }

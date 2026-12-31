@@ -434,16 +434,29 @@ export fn double(n: u32): u32 => n * 2;`)
 })
 
 test('a parked guest reader does not pin every subsequent short-lived transfer', guest, t => {
-  const { write, generate, invoke } = project(t)
+  const { write, generate, invoke, fail } = project(t)
   write('world.wit', `package tests:overlap;
 world service {
     export release: func(events: stream<string>);
     export probe: async func() -> u32;
+    export duplicate: async func() -> u32;
 }`)
   write('main.te', `import { WitStream, WitStreamWrite } from "./api";
 import { repeat } from "std/text";
 import { clone } from "std/memory";
 export fn release(events: WitStream) { events.release(); }
+export async fn duplicate(): u32 {
+    let events = WitStream.pipe();
+    const reader = events.takeReader();
+    const writer = events.takeWriter();
+    writer.close();
+    const pending = reader.readAsync();
+    const first = await clone(pending);
+    const second = await pending;
+    first.release();
+    second.release();
+    return u32(0);
+}
 export async fn probe(): u32 {
     let parked = WitStream.pipe();
     const reader = parked.takeReader();
@@ -469,6 +482,40 @@ export async fn probe(): u32 {
   generate()
   // In aggregate 160 KiB exceeds the 128 KiB guest arena.
   assert.equal(invoke('api', 'probe()'), '40')
+  // A second await may inspect the cached status, but the ticket is single-use.
+  fail(/unreachable|trap/i, 'component', 'run', 'api.wasm', '--invoke', 'duplicate()')
+})
+
+test('cancelling an unpolled import releases nested owned parameters', guest, t => {
+  const { write, generate, invoke, component } = project(t)
+  const signature = 'consume: async func(items: list<stream<u8>>, extra: option<stream<u8>>);'
+  write('world.wit', 'package tests:callee; world endpoint { export ' + signature + ' }')
+  write('service.te', `import { WitStream, WitOption } from "./provider";
+export fn consume(items: WitStream[], extra: WitOption) { panic("unexpected import"); }`)
+  generate('provider', './service')
+  write('world.wit', 'package tests:caller; world caller { import ' + signature +
+    ' export probe: async func() -> u32; }')
+  write('main.te', `import { WitStream, WitStreamWrite, WitOption, consumeAsync } from "./api";
+export async fn probe(): u32 {
+    let left = WitStream.pipe();
+    let right = WitStream.pipe();
+    const first = left.takeReader();
+    const second = right.takeReader();
+    const prepared = consumeAsync([first], WitOption.Some(second));
+    if !prepared.cancel() || prepared.cancel() { return u32(0); }
+    const a = left.takeWriter();
+    const b = right.takeWriter();
+    const firstStatus = a.tryWrite(u8(42));
+    const secondStatus = b.tryWrite(u8(42));
+    a.close();
+    b.close();
+    const x = match firstStatus { WitStreamWrite.Closed => 1, _ => 0 };
+    const y = match secondStatus { WitStreamWrite.Closed => 1, _ => 0 };
+    return u32(x + y);
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  assert.equal(invoke('linked', 'probe()'), '2')
 })
 
 test('guests create, inspect and release error contexts through the canonical ABI', guest, t => {

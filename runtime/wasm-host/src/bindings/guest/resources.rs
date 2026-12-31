@@ -144,21 +144,38 @@ fn _end{borrowed}(p: u32) {{ unsafe _drop{name}(_load32(p)); }}
         self.borrowed.insert(t, found);
         found
     }
-    pub(super) fn walk_borrows(&mut self, t: Type) -> Result<()> {
-        if !self.borrows(t) {
+    fn needs_cleanup(&mut self, t: Type, owned: bool) -> bool {
+        if owned {
+            self.ty(t).own
+        } else {
+            self.borrows(t)
+        }
+    }
+    // The same layout walker ends temporary borrows after a call and
+    // releases owned arguments if a queued import never accepts them.
+    pub(super) fn walk_handles(&mut self, t: Type, owned: bool) -> Result<()> {
+        if !self.needs_cleanup(t, owned) {
             return Ok(());
         }
+        let prefix = if owned { "_discard" } else { "_end" };
+        let stem = &self.ty(t).stem;
+        if owned
+            && (t == Type::ErrorContext
+                || matches!(t, Type::Id(id) if matches!(self.r.types[id].kind, Kind::Resource | Kind::Stream(_) | Kind::Future(_))))
+        {
+            return self.block(&format!("fn {prefix}{stem}(p: u32) {{\n    const value = _get{stem}(p);\n    value.release();\n}}\n\n"));
+        }
         let Type::Id(id) = t else { unreachable!() };
-        let mut code = format!("fn _end{}(p: u32) {{\n", self.ty(t).stem);
+        let mut code = format!("fn {prefix}{stem}(p: u32) {{\n");
         let children = self.children(t);
         let kind = &self.r.types[id].kind;
         match kind {
             Kind::Tuple(_) | Kind::Record(_) => {
                 for (offset, field) in self.sizes.field_offsets(&children) {
-                    if self.borrows(*field) {
+                    if self.needs_cleanup(*field, owned) {
                         writeln!(
                             code,
-                            "    _end{}(p + {});",
+                            "    {prefix}{}(p + {});",
                             self.ty(*field).stem,
                             offset.size_wasm32()
                         )?;
@@ -176,10 +193,10 @@ fn _end{borrowed}(p: u32) {{ unsafe _drop{name}(_load32(p)); }}
                 }
                 writeln!(code, "    for (let i = 0; i < n; i += 1) {{")?;
                 for (offset, field) in self.sizes.field_offsets(&children) {
-                    if self.borrows(*field) {
+                    if self.needs_cleanup(*field, owned) {
                         writeln!(
                             code,
-                            "        _end{}(base + u32(i) * {size} + {});",
+                            "        {prefix}{}(base + u32(i) * {size} + {});",
                             self.ty(*field).stem,
                             offset.size_wasm32()
                         )?;
@@ -192,7 +209,7 @@ fn _end{borrowed}(p: u32) {{ unsafe _drop{name}(_load32(p)); }}
                     Kind::Option(ty) => (Int::U8, vec![None, Some(*ty)]),
                     Kind::Result(d) => (Int::U8, vec![d.ok, d.err]),
                     Kind::Variant(d) => (d.tag(), d.cases.iter().map(|c| c.ty).collect()),
-                    _ => bail!("unsupported WIT borrow container"),
+                    _ => bail!("unsupported WIT handle container"),
                 };
                 let offset = self
                     .sizes
@@ -200,11 +217,11 @@ fn _end{borrowed}(p: u32) {{ unsafe _drop{name}(_load32(p)); }}
                     .size_wasm32();
                 for (i, item) in cases.into_iter().enumerate() {
                     if let Some(ty) = item
-                        && self.borrows(ty)
+                        && self.needs_cleanup(ty, owned)
                     {
                         writeln!(
                             code,
-                            "    if _load{}(p) == {i} {{ _end{}(p + {offset}); }}",
+                            "    if _load{}(p) == {i} {{ {prefix}{}(p + {offset}); }}",
                             flat::bits(tag),
                             self.ty(ty).stem
                         )?;

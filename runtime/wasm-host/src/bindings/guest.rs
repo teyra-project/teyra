@@ -30,7 +30,7 @@ struct Guest<'a> {
     handlers: Vec<String>,
     drives_tasks: bool,
     waits: bool,
-    async_imports: Vec<(String, String)>,
+    async_imports: Vec<(String, String, bool)>,
     signatures: String,
     adapters: String,
     serial: usize,
@@ -166,9 +166,11 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
 
     // Allocate companion names last, preserving every existing WIT name
     // (including a real import whose name already ends in "-async").
-    for (method, body) in std::mem::take(&mut out.async_imports) {
+    let prepared = out.async_imports.iter().any(|(_, _, owns)| *owns);
+    for (method, body, owns) in std::mem::take(&mut out.async_imports) {
         let name = out.g.methods[0].take(format!("{method}Async"));
-        let signature = format!("export async fn {name}");
+        let keyword = if owns { "fn" } else { "async fn" };
+        let signature = format!("export {keyword} {name}");
         out.g.reserve(signature.len())?;
         out.adapters.push_str(&signature);
         out.adapters.push_str(&body);
@@ -183,7 +185,10 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
     wires.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, t) in wires {
         out.values(t)?;
-        out.walk_borrows(t)?;
+        out.walk_handles(t, false)?;
+        if prepared {
+            out.walk_handles(t, true)?;
+        }
     }
     let mut source = out.manifest;
     source.push_str("// end\n// Implement these functions in the selected module. Regenerate this file when the WIT changes.\n");
@@ -214,6 +219,9 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
             tasks::LOCAL
         });
         source.push_str(support::TASKS);
+        if prepared {
+            source.push_str(tasks::PREPARE);
+        }
     }
     if out.g.seen.contains_key(&Type::String) || out.g.seen.contains_key(&Type::Char) {
         source.push_str(support::TEXT);

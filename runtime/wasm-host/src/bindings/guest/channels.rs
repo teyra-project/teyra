@@ -118,18 +118,13 @@ impl Guest<'_> {
             self.imported("taskCancel", "[export]$root", "[task-cancel]")?;
             self.imported("guestBlock", "$root", "[backpressure-inc]")?;
             self.imported("guestUnblock", "$root", "[backpressure-dec]")?;
+            self.imported("channelPoll", "$root", "[waitable-set-poll]")?;
         }
         for (name, intrinsic, args, ret) in [
             ("channelNewSet", "[waitable-set-new]", "", "u32"),
             (
                 "channelWait",
                 "[waitable-set-wait]",
-                "setId: u32, at: u32",
-                "u32",
-            ),
-            (
-                "channelPoll",
-                "[waitable-set-poll]",
                 "setId: u32, at: u32",
                 "u32",
             ),
@@ -221,8 +216,24 @@ impl Guest<'_> {
                 format!("        if (code & 15) == 1 {{ return {read}.Last{received}; }}\n");
             final_write = format!("        if (code & 15) == 1 {{ return {write}.Last; }}\n");
         }
-        let retained_param = if retry.is_empty() { "" } else { &parameter };
         let retained_arg = if retry.is_empty() { "" } else { ", value" };
+        let read_status = |hit: &str, miss: &str| {
+            format!(
+                r#"    if {transferred} {{
+{load}{hit}{final_read}        return {read}.Value{received};
+    }}
+{miss}    if code == 1 {{ return {read}.Closed; }}
+    return {read}.Pending;"#
+            )
+        };
+        let sync_read = read_status("        _rewind(saved);\n", "    _rewind(saved);\n");
+        let write_status = format!(
+            r#"    if {transferred} {{
+{final_write}        return {write}.Sent;
+    }}
+    if code == 1 {{ return {write}.Closed{retained}; }}
+    return {write}.Pending{retained};"#
+        );
         self.block(&format!(
             r#"export struct {writer} {{
     private handle: u32;
@@ -269,25 +280,6 @@ export fn {pair}.takeWriter(self: &mut Self): {writer} {{
     return new {writer} {{ handle: self.writable }};
 }}
 
-fn _{raw}ReadStatus(code: u32, p: u32): {read} {{
-    if {transferred} {{
-{load}{final_read}        return {read}.Value{received};
-    }}
-    if code == 1 {{ return {read}.Closed; }}
-    return {read}.Pending;
-}}
-
-fn _{raw}WriteStatus(code: u32{retained_param}): {write} {{
-    if {transferred} {{
-{final_write}        return {write}.Sent;
-    }}
-    if code == 1 {{ return {write}.Closed{retained}; }}
-    return {write}.Pending{retained};
-}}
-
-export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(self.handle);
-export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(self.handle);
-
 "#
         ))?;
         for wait in [false, true] {
@@ -313,9 +305,7 @@ export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(se
     const p = _allocate({size});
     let code = unsafe _{raw}Read(self.handle, p{count});
 {wait_read}    if code == 4294967295 {{ code = unsafe _{raw}CancelRead(self.handle); }}
-    const result = _{raw}ReadStatus(code, p);
-    _rewind(saved);
-    return result;
+{sync_read}
 }}
 
 export fn {writer}.{write_method}(self: &Self{parameter}): {write} {{
@@ -324,17 +314,25 @@ export fn {writer}.{write_method}(self: &Self{parameter}): {write} {{
 {store}    let code = unsafe _{raw}Write(self.handle, p{count});
 {wait_write}    if code == 4294967295 {{ code = unsafe _{raw}CancelWrite(self.handle); }}
     _rewind(saved);
-    return _{raw}WriteStatus(code{retained_arg});
+{write_status}
 }}
 
 "#
             ))?;
         }
+        self.block(&format!(
+            r#"export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(self.handle);
+export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(self.handle);
+
+"#
+        ))?;
         if !self.drives_tasks {
             return Ok(());
         }
         let read_done = self.g.names.take(format!("{read}Done"));
         let write_done = self.g.names.take(format!("{write}Done"));
+        let async_read = read_status("", "");
+        let retained_param = if retry.is_empty() { "" } else { &parameter };
         let read_kind = if stream { 2 } else { 4 };
         let write_kind = if stream { 3 } else { 5 };
         let mut async_arg = String::new();
@@ -345,6 +343,14 @@ export fn {writer}.{write_method}(self: &Self{parameter}): {write} {{
         self.block(&format!(
             r#"export struct {read_done} {{ private ticket: u64; status: {read}; }}
 export struct {write_done} {{ private ticket: u64; status: {write}; }}
+
+fn _{raw}ReadStatus(code: u32, p: u32): {read} {{
+{async_read}
+}}
+
+fn _{raw}WriteStatus(code: u32{retained_param}): {write} {{
+{write_status}
+}}
 
 fn _{raw}AbandonRead(handle: u32) {{
     if _guestRemove(_guestLoop().require(), handle) != null {{ unsafe _{raw}CancelRead(handle); }}

@@ -125,6 +125,9 @@ world app {
     export immediate: async func();
     export parallel: async func(input: future<u32>) -> u32;
     export abort: async func(input: future<u32>, trigger: stream<u8>) -> u32;
+    export before-start: async func(input: future<u32>) -> u32;
+    export queued-import: async func(first: future<u32>, second: future<u32>, trigger: stream<u8>) -> u32;
+    export repeated: async func(input: future<u32>) -> u32;
     export cancel-read: async func(input: future<u32>, delay: u32) -> u32;
     export cancel-write: async func(delay: u32) -> u32;
     export exchange: async func() -> u32;
@@ -137,6 +140,7 @@ world app {
     WitStreamWrite, WitFutureWrite, doubleAsync, listenAsync, parkAsync, count
 } from "./api";
 import { deferred, hasPendingTasks } from "std/tasks";
+import { clone } from "std/memory";
 
 async fn suffix(value: string): string => value + "!";
 async fn abandoned(): void { await deferred<int>().future(); }
@@ -159,6 +163,36 @@ export async fn abort(input: WitFuture, trigger: WitStream): u32 {
     release.release();
     if !parked.cancel() || parked.cancel() { return u32(0); }
     return count();
+}
+
+export async fn beforeStart(input: WitFuture): u32 {
+    const scheduled = parkAsync(input);
+    if !scheduled.cancel() || scheduled.cancel() { return u32(0); }
+    return count();
+}
+
+export async fn queuedImport(first: WitFuture, second: WitFuture, trigger: WitStream): u32 {
+    const running = parkAsync(first);
+    const waiting = parkAsync(second);
+    const release = await trigger.readAsync();
+    release.release();
+    if !waiting.cancel() || !running.cancel() { return u32(0); }
+    return count();
+}
+
+export async fn repeated(input: WitFuture): u32 {
+    const operation = input.readAsync();
+    const first = await clone(operation);
+    if operation.cancel() { return u32(0); }
+    const again = await operation;
+    const observed = match &first.status {
+        WitFutureRead.Value(value) => value,
+        _ => u32(0)
+    };
+    return match again.release() {
+        WitFutureRead.Value(value) => observed + value,
+        _ => u32(0)
+    };
 }
 
 export async fn cancelRead(input: WitFuture, delay: u32): u32 {
@@ -304,6 +338,7 @@ fn run(): Result<null, string> {
     const host = unsafe openWasmHost(input[0])?;
     defer { host.close(); }
     const source = host.load("source", readBytes("source.wasm")?)?;
+    const other = host.load("other", readBytes("source.wasm")?)?;
     const peer = host.load("peer", readBytes("peer.wasm")?)?;
     const _ = host.load("waiter", readBytes("waiter.wasm")?)?;
     const links = new WasmImports { modules: ["peer", "waiter"] };
@@ -386,6 +421,18 @@ fn run(): Result<null, string> {
         if stringify(closed[0])? != "1" { return Err("cancelled import leaked its reader"); }
         source.call("finish")?;
 
+        const cancelled = guest.call("before-start", source.call("number")?)?;
+        if stringify(cancelled[0])? != toString(n) { return Err("cancelled import ran before its first poll"); }
+        const neverStarted = source.call("resolve", [integer(42)])?;
+        if stringify(neverStarted[0])? != "1" { return Err("unstarted import held its input"); }
+        source.call("finish")?;
+
+        const twice = guest.startCall("repeated", source.call("number")?)?;
+        pending(twice, "first of two awaits")?;
+        source.call("resolve", [integer(n)])?;
+        finish(twice, n * 2)?;
+        source.call("finish")?;
+
         for (let delay = 0; delay < 2; delay += 1) {
             const reader = source.call("number")?;
             const cancelled = guest.call("cancel-read", [clone(reader[0]), integer(delay)])?;
@@ -406,6 +453,23 @@ fn run(): Result<null, string> {
         const ended = source.call("emit")?;
         if stringify(ended[0])? != "1" { return Err("unclaimed completion held its reader"); }
         source.call("end")?;
+    }
+    if input[1] == "generated.wasm" {
+        // The second call was polled, but the provider's backpressure
+        // prevents it from accepting any parameters before cancellation.
+        const x = source.call("number")?;
+        const y = other.call("number")?;
+        const gate = source.call("bytes")?;
+        const pair = guest.startCall("queued-import", [clone(x[0]), clone(y[0]), clone(gate[0])])?;
+        pending(pair, "provider backpressure")?;
+        source.call("end")?;
+        finish(pair, 13)?;
+        const lost = other.call("resolve", [integer(42)])?;
+        if stringify(lost[0])? != "1" { return Err("queued import did not release its reader"); }
+        other.call("finish")?;
+        const stopped = source.call("resolve", [integer(42)])?;
+        if stringify(stopped[0])? != "1" { return Err("running import did not release its reader"); }
+        source.call("finish")?;
     }
     return Ok(null);
 }

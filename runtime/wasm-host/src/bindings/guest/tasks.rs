@@ -9,22 +9,63 @@ import native fn _subtaskDrop(handle: u32): void from "wasm/teyra.wit" as "subta
 // GuestImportAsync returns a packed status. Only an immediate Returned
 // carries no handle. Otherwise the terminal event has to be received (or a
 // synchronous cancellation acknowledged) before dropping the handle.
-pub(super) const AWAIT_SUBTASK: &str = r#"    if _status != 2 {
+pub(super) fn await_subtask(id: usize, prepared: bool) -> String {
+    let on_cancel = if prepared {
+        format!("if (unsafe _subtaskCancel(_subtask)) == 3 {{ _guestDiscardArgs{id}(_area); }}")
+    } else {
+        "unsafe _subtaskCancel(_subtask);".to_owned()
+    };
+    let cancelled = if prepared {
+        format!("if _state == 3 {{ _guestDiscardArgs{id}(_area); }}\n            ")
+    } else {
+        String::new()
+    };
+    format!(
+        r#"    if _status != 2 {{
         const _subtask = _status >> 4;
-        if _subtask == 0 { _invalid(); }
-        defer {
-            if _guestRemove(_scope, _subtask) != null { unsafe _subtaskCancel(_subtask); }
+        if _subtask == 0 {{ _invalid(); }}
+        defer {{
+            if _guestRemove(_scope, _subtask) != null {{ {on_cancel} }}
             unsafe _subtaskDrop(_subtask);
-        }
+        }}
         let _state = _status & 15;
-        if _state < 2 { _state = await _guestPark(_scope, _subtask, u32(1)); }
-        if _state != 2 {
-            const _cancelled = _guestDeferred<null>();
+        if _state < 2 {{ _state = await _guestPark(_scope, _subtask, u32(1)); }}
+        if _state != 2 {{
+            {cancelled}const _cancelled = _guestDeferred<null>();
             _cancelled.cancel();
             await _cancelled.future();
             _invalid();
-        }
+        }}
+    }}
+"#
+    )
+}
+
+// Owned arguments are already encoded while the coroutine is queued.
+// A pre-poll cancellation runs no coroutine defer, so its task owns the
+// prepared region until the first poll transfers that duty to the body.
+pub(super) const PREPARE: &str = r#"fn _guestPrepare<T>(base: u32, started: Shared<bool>,
+    pending: _GuestFuture<T>, discard: fn(): void): _GuestFuture<T> {
+    match pending.task() {
+        task: _GuestTask => {
+            if task.pending() {
+                const scope = _guestReserve(base, task.id());
+                task.onFinish(() => {
+                    if !_guestRead(started, value => value) {
+                        discard();
+                        _guestRelease(scope);
+                    }
+                });
+                return _guestOwn(pending);
+            }
+        },
+        null => {}
     }
+    discard();
+    _rewind(base);
+    return pending;
+}
+
 "#;
 
 pub(super) const LOCAL: &str = r#"fn _guestEnter(): u64 => unsafe _guestTaskMark();
@@ -41,6 +82,7 @@ pub(super) const IMPORTS: &str = r#"import { Context as _GuestContext } from "st
 import native fn _taskCancel(): void from "wasm/teyra.wit" as "taskCancel";
 import native fn _guestBlock(): void from "wasm/teyra.wit" as "guestBlock";
 import native fn _guestUnblock(): void from "wasm/teyra.wit" as "guestUnblock";
+import native fn _channelPoll(setId: u32, at: u32): u32 from "wasm/teyra.wit" as "channelPoll";
 import {
     Deferred as _GuestDeferred, deferred as _guestDeferred,
     Task as _GuestTask, ownFuture as _guestOwn, currentTaskId as _guestCurrentTaskId
@@ -174,8 +216,10 @@ fn _guestWatch<T>(handle: u32, close: fn(u32): void, pending: _GuestFuture<T>): 
 // cabi_realloc may extend the arena on behalf of *any* suspended operation.
 // Reclaim a completed suffix only when its end still matches the cursor.
 fn _guestAcquire(base: u32): Shared<_GuestLoop> {
+    return _guestReserve(base, _guestCurrentTaskId() ?? u64(0));
+}
+fn _guestReserve(base: u32, ticket: u64): Shared<_GuestLoop> {
     const loopState = _guestLoop().require();
-    const ticket = _guestCurrentTaskId() ?? u64(0);
     if ticket == 0 { _invalid(); }
     const end = _mark();
     _guestWrite(loopState, state => {

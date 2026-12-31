@@ -376,3 +376,222 @@ test('direct keeps mutable projections private, reuses memory and permits reentr
     assert.ok(adjacent.every(byte => byte === 0xed))
   }
 })
+
+function digest(text) {
+  let result = text.length
+  for (let i = 0; i < text.length; ++i) result = (result * 31 + text.charCodeAt(i)) % 1000003
+  return result
+}
+
+if (backends.includes('direct')) {
+  const backend = 'direct'
+  test(backend + ' formats signed minima, unsigned maxima and interpolated UTF-16 text', t => {
+    const source = readFileSync(new URL('direct_format.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source)
+    for (const n of [0n, 1n, -1n, -10n, 4294967296n, -(1n << 63n), (1n << 63n) - 1n]) {
+      assert.equal(e.decimal(n), digest(String(n)))
+      assert.equal(e.positive(n), digest(String(BigInt.asUintN(64, n))))
+    }
+    for (const n of [-2147483648, -1000, -1, 0, 1, 10, 2147483647]) {
+      assert.equal(e.format(n), digest('🙂' + n + '=' + (n < 0) + ', ok=' + (n >= 0)))
+    }
+    assert.equal(e.repeated(0), digest(''))
+    assert.equal(e.repeated(10000), digest('#9999'))
+  })
+}
+
+function canonical(t, features = 'none') {
+  const source = readFileSync(new URL('direct_abi.te', valueFixtures), 'utf8')
+  const e = localCalls(t, 'direct', source, ['--wasm-features', features])
+  const view = () => new DataView(e.memory.buffer)
+  const read = address => view().getUint32(address, true)
+  const write = (address, n) => view().setUint32(address, n, true)
+  const alloc = (n, alignment = 1) => e.cabi_realloc(0, 0, alignment, n)
+  function bytes(data, alignment = 1) {
+    const p = alloc(data.byteLength, alignment)
+    new Uint8Array(e.memory.buffer, p, data.byteLength).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
+    return [p, data.length]
+  }
+  const text = value => bytes(new TextEncoder().encode(value))
+  const numbers = array => bytes(new Int32Array(array), 4)
+  const readText = p => new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(e.memory.buffer, read(p), read(p + 4)))
+  const readNumbers = p => Array.from(new Int32Array(e.memory.buffer, read(p), read(p + 4)))
+  function row(p, id, label, values) {
+    const [name, units] = text(label)
+    const [data, count] = numbers(values)
+    view().setUint8(p, 1)
+    view().setBigInt64(p + 8, id, true)
+    write(p + 16, name)
+    write(p + 20, units)
+    write(p + 24, data)
+    write(p + 28, count)
+  }
+  function readRow(p) {
+    return [view().getUint8(p), view().getBigInt64(p + 8, true), readText(p + 16), readNumbers(p + 24)]
+  }
+  return { e, alloc, bytes, text, numbers, read, write, view, readText, readNumbers, row, readRow }
+}
+
+if (backends.includes('direct')) {
+  test('direct canonical records, options, results, lists and joined variant lanes round trip', t => {
+    for (const features of ['none', 'bulk-memory']) {
+      const { e, alloc, text, numbers, read, view, readText, readNumbers, row, readRow } = canonical(t, features)
+      for (const source of ['', 'A\0B', 'α🙂1', '𐀀\u007f\u0080\u07ff\u0800\ud7ff\ue000\uffff\u{10ffff}', 'あ'.repeat(25000)]) {
+        assert.equal(e.units(...text(source)), source.length)
+        const p = e.echo(...text(source))
+        assert.equal(readText(p), source)
+        e.cabi_post_echo(p)
+      }
+      assert.equal(e.digest(1, 9007199254740993n, ...text('α🙂'), ...numbers([3, 4])), 9007199254740999n)
+      const batch = alloc(96, 8)
+      for (let i = 0; i < 3; ++i) row(batch + i * 32, BigInt(i), 'a', [1, 2])
+      assert.equal(e.batch(batch), 15n)
+      assert.equal(e.fixed(...numbers([1, 2, 7])), 10)
+      assert.deepEqual([0, 1, 2].map(e.state), [0, 1, 2])
+      const vector = e.numbers(...numbers([-1, 7, -10]))
+      assert.deepEqual(readNumbers(vector), [3, 7, -10, 42])
+      e.cabi_post_numbers(vector)
+      const absent = e.nullable(0, -1, 123)
+      assert.equal(view().getUint8(absent), 0)
+      e.cabi_post_nullable(absent)
+      const present = e.nullable(1, ...text('x🙂'))
+      assert.equal(view().getUint8(present), 1)
+      assert.equal(readText(present + 4), 'x🙂')
+      e.cabi_post_nullable(present)
+      for (const [tag, bits] of [[0, 0x3fc00000n], [1, -9n], [2, 0x3ff8000000000000n]]) {
+        const p = e.choice(tag, bits)
+        assert.equal(view().getUint8(p), tag)
+        if (tag === 0) assert.equal(view().getFloat32(p + 8, true), 1.5)
+        if (tag === 1) assert.equal(view().getBigInt64(p + 8, true), -9n)
+        if (tag === 2) assert.equal(view().getFloat64(p + 8, true), 1.5)
+        e.cabi_post_choice(p)
+      }
+      const idle = e.handle(0, 0, 0)
+      assert.equal(view().getUint8(idle), 1)
+      assert.equal(readText(idle + 4), 'idle')
+      e.cabi_post_handle(idle)
+      const string = e.handle(1, ...text('🪐'))
+      assert.equal(view().getUint8(string), 0)
+      assert.equal(view().getUint8(string + 4), 1)
+      assert.equal(readText(string + 8), '✓🪐')
+      e.cabi_post_handle(string)
+      for (let i = 0; i < 3000; ++i) {
+        const rows = alloc(64, 8)
+        row(rows, BigInt(i), 'α🙂', [i, -2])
+        row(rows + 32, -4n, 'b', [])
+        const result = e.handle(2, rows, 2)
+        assert.equal(view().getUint8(result), 0)
+        assert.equal(view().getUint8(result + 4), 2)
+        assert.equal(read(result + 12), 2)
+        const base = read(result + 8)
+        assert.deepEqual(readRow(base), [1, BigInt(i), 'α🙂!', [i, -2, 17]])
+        assert.deepEqual(readRow(base + 32), [1, -4n, 'b', []])
+        e.cabi_post_handle(result)
+      }
+      const error = e.relay(1, ...text('error'))
+      assert.equal(view().getUint8(error), 1)
+      assert.equal(readText(error + 4), 'error')
+      e.cabi_post_relay(error)
+      assert.ok(e.memory.buffer.byteLength < 524288)
+    }
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct rejects malformed canonical buffers, stale handles and double post-return', t => {
+    const { e, alloc, bytes, text, numbers, read, write, view, readText, row } = canonical(t)
+    const trap = fn => assert.throws(fn, WebAssembly.RuntimeError)
+    for (const [ptr, count] of [[-1, 1], [0, 1], [8, 7], [0, -1], [0, 0x7fffffff], [0x7fffffff, -2]]) {
+      trap(() => e.echo(ptr, count))
+    }
+    for (const invalid of [[0x80], [0xc0, 0x80], [0xe0, 0x80, 0x80], [0xed, 0xa0, 0x80],
+      [0xf4, 0x90, 0x80, 0x80], [0xf0, 0x90, 0x80], [0xe1, 0x41, 0x80], [0xf5, 0x80, 0x80, 0x80]]) {
+      trap(() => e.echo(...bytes(new Uint8Array(invalid))))
+    }
+    for (const units of [[0xd800], [0xdc00], [0xd800, 0x61], [0xd800, 0xdfff, 0xdfff]]) {
+      trap(() => e.text(...bytes(new Uint16Array(units), 2)))
+    }
+    for (const a of [0, 3, 6, 16, -1]) trap(() => alloc(8, a))
+    for (const n of [-1, 1048576, 2147483647]) trap(() => alloc(n))
+    const old = alloc(4, 4)
+    write(old, 0x44332211)
+    trap(() => e.cabi_realloc(old, 2, 4, 8))
+    const grown = e.cabi_realloc(old, 4, 4, 8)
+    assert.equal(read(grown), 0x44332211)
+    trap(() => e.cabi_realloc(old, 4, 4, 8))
+    const smaller = e.cabi_realloc(grown, 8, 4, 4)
+    assert.equal(read(smaller), 0x44332211)
+    assert.equal(e.cabi_realloc(smaller, 4, 4, 0), 0)
+    trap(() => e.cabi_realloc(smaller, 4, 4, 0))
+    const [a] = text('a')
+    const [b] = text('b')
+    trap(() => e.units(a, b - a + 1))
+    trap(() => e.units(a, 1))
+    trap(() => e.numbers(alloc(8, 4) + 1, 1))
+    trap(() => e.fixed(...numbers([1, 2])))
+    for (const tag of [-1, 3, 256, 0x7fffffff]) {
+      trap(() => e.state(tag))
+      trap(() => e.handle(tag, 0, 0))
+    }
+    trap(() => e.nullable(2, 0, 0))
+    const malformed = alloc(32, 8)
+    row(malformed, 1n, 'x', [1, 2])
+    view().setUint8(malformed, 2)
+    trap(() => e.handle(2, malformed, 1))
+    const nested = alloc(32, 8)
+    row(nested, 1n, 'x', [1, 2])
+    write(nested + 28, 0x40000001)
+    trap(() => e.handle(2, nested, 1))
+    const [s, l] = text('after traps')
+    assert.equal(e.scalar(10), 11)
+    const result = e.echo(s, l)
+    trap(() => e.cabi_post_text(result))
+    trap(() => e.cabi_post_echo(result + 8))
+    trap(() => e.echo(0, 0))
+    trap(() => alloc(16))
+    trap(() => e.scalar(1))
+    assert.equal(readText(result), 'after traps')
+    e.cabi_post_echo(result)
+    trap(() => e.cabi_post_echo(result))
+    assert.equal(e.units(...text('done')), 4)
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct core value exports lift into an executable WIT component without a native toolchain', {
+    skip: !(process.env.WASM_TOOLS && process.env.TEYRA_WASMTIME) && 'needs wasm-tools and Wasmtime'
+  }, t => {
+    const { source } = project(t)
+    const cwd = join(source, '..')
+    const env = { ...process.env, TEYRA_BUILD_WORKER: '0', TEYRA_CLANG: join(cwd, 'missing-clang') }
+    delete env.WASI_SDK_PATH
+    copyFileSync(new URL('direct_abi.te', valueFixtures), source)
+    copyFileSync(new URL('direct_abi.wit', valueFixtures), join(cwd, 'values.wit'))
+    execFileSync(compiler, ['component', 'build', 'main.te', '--wit', 'values.wit', '--world', 'api',
+      '--wasm-backend', 'direct', '--prod', '-o', 'component.wasm'], { cwd, env, timeout: 90000 })
+    execFileSync(env.WASM_TOOLS, ['validate', 'component.wasm'], { cwd, env })
+    for (const [input, expected] of [
+      ['echo("a🙂b")', '"a🙂b"'],
+      ['units("a🙂b")', '4'],
+      ['nullable(some("😎"))', 'some("😎")'],
+      ['nullable(none)', 'none'],
+      ['choice(small(1.5))', 'small(1.5)'],
+      ['choice(large(1.25))', 'large(1.25)'],
+      ['choice(integer(-5))', 'integer(-5)'],
+      ['state(waiting)', 'waiting'],
+      ['numbers([1,-5,9])', '[5, -5, 9, 42]'],
+      ['digest({active:true,id:2,name:"x",values:[1,2]})', '6'],
+      ['batch({a:{active:true,id:2,name:"b",values:[]},b:{active:false,id:3,name:"ß",values:[0]},' +
+        'c:{active:false,id:4,name:"🙂",values:[1,2]}})', '17'],
+      ['handle(idle)', 'err("idle")'],
+      ['handle(label("code"))', 'ok(label("✓code"))'],
+      ['handle(data([{active:true,id:3,name:"β",values:[4,5]}]))',
+        'ok(data([{active: true, id: 3, name: "β!", values: [4, 5, 17]}]))'],
+      ['relay(err("gone"))', 'err("gone")']
+    ]) {
+      const value = execFileSync(env.TEYRA_WASMTIME, ['run', '-C', 'cache=n', '--invoke', input, 'component.wasm'],
+        { cwd, env, encoding: 'utf8', timeout: 30000 })
+      assert.equal(value.trim(), expected, input)
+    }
+  })
+}

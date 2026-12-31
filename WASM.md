@@ -368,9 +368,9 @@ storage on mutation. Cloned shared handles address one cell. Scoped
 access. An expired weak handle stays expired even if a later allocation
 reuses the original address.
 
-Use `export native fn` with by-value parameters. Host function imports still
-use scalars. Set `@wasm(backend: "direct", primary: "export")` when exporting
-aggregate values, especially alongside named memories. For a component,
+Use `export native fn` with by-value parameters. Set
+`@wasm(backend: "direct", primary: "export")` when exchanging aggregate
+values with the host, especially alongside named memories. For a component,
 provide the corresponding WIT world explicitly. The example below needs
 `wasm-tools` to wrap the core module and Wasmtime to run it.
 
@@ -425,3 +425,55 @@ try {
   e.cabi_post_echo(result)
 }
 ```
+
+## Direct host imports
+
+Declare a synchronous host function in a `wasm/` namespace. Pass strings,
+arrays, records and variants by value. A WIT component provider and a raw
+core host can both implement this [guest](compiler/tests/fixtures/wasm/direct_service.te).
+
+```te
+@wasm(backend: "direct", primary: "export")
+
+import native fn echo(value: string): string from "wasm/test:strings/service" as "echo";
+
+export native fn greet(name: string): string {
+    const reply = unsafe echo(name);
+    return "Hello " + reply;
+}
+```
+
+For a component, supply the [WIT contract](compiler/tests/fixtures/wasm/direct_service.wit)
+with `--world guest` and link an implementation of `test:strings/service`.
+The adapter handles encoding and allocation. For the same guest as a raw
+core module, instantiate the compiled bytes with an import object.
+
+```js
+const { instance } = await WebAssembly.instantiate(bytes, {
+  "test:strings/service": {
+    echo(pointer, length, out) {
+      const { memory, cabi_realloc } = instance.exports
+      const reply = cabi_realloc(0, 0, 1, length)
+      new Uint8Array(memory.buffer).copyWithin(reply, pointer, pointer + length)
+      const view = new DataView(memory.buffer)
+      view.setUint32(out, reply, true)
+      view.setUint32(out + 4, length, true)
+    }
+  }
+})
+```
+
+The host receives up to sixteen flat arguments or one pointer to an input
+record. For a result with more than one lane the guest supplies an extra
+final pointer to a return area. Write the result there and return void.
+For a single lane return the scalar directly.
+
+Allocate nonempty result strings and list data with the guest's
+`cabi_realloc` during the current import. The guest checks the ranges,
+copies the result and reclaims the temporary buffers. Argument addresses
+expire when the call returns. Only `cabi_realloc` can reenter the guest
+during an aggregate import. Use `Result<T, E>` for recoverable host errors.
+If the host itself throws, discard the interrupted instance.
+
+See [the import examples](compiler/tests/fixtures/wasm/direct_imports.te)
+for nested lists, tagged replies and mixed scalar calls.

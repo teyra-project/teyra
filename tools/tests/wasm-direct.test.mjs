@@ -130,15 +130,15 @@ export native fn mixed(n: u8): f64 {
 }
 `
 
-function localCalls(t, backend, code, options = []) {
+function localCalls(t, backend, code, options = [], imports) {
   const { source, command, path } = project(t)
   writeFileSync(source, code)
   const result = command(backend, ['build', ...args, '--prod', ...options, '-o', 'out.wasm'])
   assert.equal(result.status, 0, result.error?.message ?? result.stderr)
   if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', path])
   const module = new WebAssembly.Module(readFileSync(path))
-  assert.deepEqual(WebAssembly.Module.imports(module), [])
-  return new WebAssembly.Instance(module).exports
+  if (!imports) assert.deepEqual(WebAssembly.Module.imports(module), [])
+  return new WebAssembly.Instance(module, imports).exports
 }
 
 for (const backend of backends) {
@@ -403,9 +403,9 @@ for (const backend of backends) {
   })
 }
 
-function canonical(t, features = 'none', file = 'direct_abi.te') {
+function canonical(t, features = 'none', file = 'direct_abi.te', imports) {
   const source = readFileSync(new URL(file, valueFixtures), 'utf8')
-  const e = localCalls(t, 'direct', source, ['--wasm-features', features])
+  const e = localCalls(t, 'direct', source, ['--wasm-features', features], imports)
   const view = () => new DataView(e.memory.buffer)
   const read = address => view().getUint32(address, true)
   const write = (address, n) => view().setUint32(address, n, true)
@@ -511,6 +511,161 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('direct')) {
+  test('direct host imports lower joined lanes and records, lift nested replies and reclaim scratch', t => {
+    for (const features of ['none', 'bulk-memory']) {
+      let selected = 0, seen = 0
+      const host = {
+        echo(ptr, n, out) {
+          const label = decode(ptr, n)
+          const [start, size] = text(label + '!')
+          write(out, start)
+          write(out + 4, size)
+        },
+        send(tag, ptr, n, out) {
+          assert.equal(out % 4, 0)
+          if (!tag) {
+            assert.deepEqual([ptr, n], [0, 0])
+            view().setUint8(out, 1)
+            const [start, size] = text('idle')
+            write(out + 4, start)
+            write(out + 8, size)
+            return
+          }
+          assert.equal(tag, 2)
+          assert.equal(n, 1)
+          assert.deepEqual(readRow(ptr), [1, -7n, 'in', [2, 4]])
+          const payload = alloc(32, 8)
+          row(payload, 42n, 'α🙂', [9, -8])
+          view().setUint8(out, 0)
+          view().setUint8(out + 4, 2)
+          write(out + 8, payload)
+          write(out + 12, 1)
+        },
+        choose(tag, bits) {
+          assert.equal(tag, selected)
+          assert.equal(bits, [0x00000000bf800000n, -17n, 0x3ff0000000000000n][tag])
+          return tag
+        },
+        first(input, out) {
+          assert.equal(input % 8, 0)
+          assert.equal(out % 8, 0)
+          for (let i = 0; i < 3; ++i) assert.deepEqual(readRow(input + i * 32), [1, BigInt(i), 'v' + i, [i]])
+          row(out, 3n, 'result', [1, 2, 3])
+        },
+        check(ptr, n) { return decode(ptr, n) === 'y' },
+        mark(n) { return n + 1 },
+        notify(ptr, n) {
+          assert.equal(n, 3)
+          assert.equal(read(ptr), ++seen)
+          write(ptr, 0) // modifying a wire copy cannot mutate the caller's array
+        }
+      }
+      const api = canonical(t, features, 'direct_imports.te', {test: host})
+      const { e, alloc, text, read, write, view, readText, row, readRow } = api
+      const decoder = new TextDecoder('utf8', { fatal: true })
+      const decode = (ptr, n) => decoder.decode(new Uint8Array(e.memory.buffer, ptr, n))
+      const input = '🙂'.repeat(17000)
+      const output = e.echo(...text(input))
+      assert.equal(readText(output), input + '!')
+      e.cabi_post_echo(output)
+      assert.equal(e.scalar(8), 9)
+      assert.equal(e.verify(...text('y')), 1)
+      assert.equal(e.verify(...text('n')), 0)
+      for (const bits of [0xbf800000n, -17n, 0x3ff0000000000000n]) {
+        assert.equal(e.state(selected, bits), selected)
+        ++selected
+      }
+      const error = e.transform(0, 0, 0)
+      assert.equal(view().getUint8(error), 1)
+      assert.equal(readText(error + 4), 'idle')
+      e.cabi_post_transform(error)
+      const payload = alloc(32, 8)
+      row(payload, -7n, 'in', [2, 4])
+      const ok = e.transform(2, payload, 1)
+      assert.equal(view().getUint8(ok), 0)
+      assert.equal(view().getUint8(ok + 4), 2)
+      assert.equal(read(ok + 12), 1)
+      assert.deepEqual(readRow(read(ok + 8)), [1, 42n, 'α🙂', [9, -8]])
+      e.cabi_post_transform(ok)
+      const batch = alloc(96, 8)
+      for (let i = 0; i < 3; ++i) row(batch + i * 32, BigInt(i), 'v' + i, [i])
+      const head = e.head(batch)
+      assert.deepEqual(readRow(head), [1, 3n, 'result', [1, 2, 3]])
+      e.cabi_post_head(head)
+      const saved = text('y')
+      assert.equal(e.repeat(10000), 40001)
+      assert.equal(seen, 10000)
+      assert.equal(e.verify(...saved), 1)
+    }
+  })
+
+  test('direct uses a host result area even when every public export is scalar', t => {
+    const code = `@wasm(backend: "direct", primary: "export")
+      import native fn fetch(n: i32): string from "wasm/test" as "fetch";
+      export native fn size(n: i32): i32 {
+        const value = unsafe fetch(n);
+        return value.length;
+      }`
+    const e = localCalls(t, 'direct', code, [], {test: {
+      fetch(n, out) {
+        const bytes = new TextEncoder().encode('🙂'.repeat(n))
+        const data = e.cabi_realloc(0, 0, 1, bytes.length)
+        new Uint8Array(e.memory.buffer, data, bytes.length).set(bytes)
+        const view = new DataView(e.memory.buffer)
+        view.setUint32(out, data, true)
+        view.setUint32(out + 4, bytes.length, true)
+      }
+    }})
+    assert.deepEqual(Object.keys(e).sort(), ['cabi_realloc', 'memory', 'size'])
+    for (const n of [0, 2, 10000, 1, 42000, 0]) assert.equal(e.size(n), n * 2)
+  })
+
+  test('direct validates host results before exposing them to the guest', t => {
+    let mode = 'valid', stale
+    const trap = fn => assert.throws(fn, WebAssembly.RuntimeError)
+    const host = {
+      echo(ptr, n, out) {
+        trap(() => e.scalar(7))
+        trap(() => e.echo(ptr, n))
+        trap(() => e.cabi_realloc(ptr, n, 1, n + 1))
+        if (mode === 'stale') return writePair(out, stale, 1)
+        if (mode === 'argument') return writePair(out, ptr, n)
+        if (mode === 'outside') return writePair(out, 0xfffffffc, 8)
+        if (mode === 'utf8') return writePair(out, ...bytes(new Uint8Array([0xed, 0xa0, 0x80])))
+        const initial = alloc(1)
+        view().setUint8(initial, 65)
+        const p = e.cabi_realloc(initial, 1, 1, 2)
+        view().setUint8(p + 1, 66)
+        stale = p
+        writePair(out, p, mode === 'length' ? 3 : 2)
+      },
+      send(tag, ptr, count, out) { view().setUint8(out, 3) },
+      choose() { return 256 },
+      check() { return 2 },
+      mark(n) { return n },
+      first() {},
+      notify() {}
+    }
+    const { e, text, alloc, view, write, bytes, readText } = canonical(t, 'none', 'direct_imports.te', {test: host})
+    const writePair = (out, ptr, n) => { write(out, ptr); write(out + 4, n) }
+    const valid = () => {
+      mode = 'valid'
+      const out = e.echo(...text('x'))
+      assert.equal(readText(out), 'AB')
+      e.cabi_post_echo(out)
+    }
+    valid()
+    for (const invalid of ['stale', 'argument', 'outside', 'length', 'utf8']) {
+      mode = invalid
+      trap(() => e.echo(...text('x')))
+      valid()
+    }
+    trap(() => e.state(1, 2n))
+    trap(() => e.verify(...text('x')))
+    trap(() => e.transform(0, 0, 0))
+    valid()
+  })
+
   test('direct rejects malformed canonical buffers, stale handles and double post-return', t => {
     const { e, alloc, bytes, text, numbers, read, write, view, readText, row } = canonical(t)
     const trap = fn => assert.throws(fn, WebAssembly.RuntimeError)
@@ -581,6 +736,41 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('direct')) {
+  test('direct composes a typed host import with a WIT provider without clang or WASI', {
+    skip: !(process.env.WASM_TOOLS && process.env.TEYRA_WASMTIME) && 'needs wasm-tools and Wasmtime'
+  }, t => {
+    const { source } = project(t)
+    const cwd = join(source, '..')
+    const env = { ...process.env, TEYRA_BUILD_WORKER: '0', TEYRA_CLANG: join(cwd, 'missing-clang') }
+    delete env.WASI_SDK_PATH
+    copyFileSync(new URL('direct_service.te', valueFixtures), source)
+    copyFileSync(new URL('direct_service.wit', valueFixtures), join(cwd, 'service.wit'))
+    execFileSync(compiler, ['component', 'build', 'main.te', '--wit', 'service.wit', '--world', 'guest',
+      '--wasm-backend', 'direct', '--prod', '-o', 'guest.wasm'], { cwd, env, timeout: 90000 })
+    // One small call suffices. The provider returns its input in its own
+    // memory, requiring the component adapter to allocate in guest memory.
+    writeFileSync(join(cwd, 'provider.wat'), `(module
+      (memory (export "memory") 1)
+      (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) i32.const 64)
+      (func (export "test:strings/service#echo") (param i32 i32) (result i32)
+        i32.const 0 local.get 0 i32.store
+        i32.const 4 local.get 1 i32.store
+        i32.const 0))`)
+    const tools = (...args) => execFileSync(env.WASM_TOOLS, args, { cwd, env, timeout: 30000 })
+    tools('component', 'embed', 'service.wit', 'provider.wat', '--world', 'provider', '-o', 'embedded.wasm')
+    tools('component', 'new', 'embedded.wasm', '-o', 'provider.wasm')
+    if (env.TEYRA_WAC) {
+      execFileSync(compiler, ['component', 'plug', 'guest.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm'],
+        { cwd, env, timeout: 30000 })
+    } else {
+      tools('compose', 'guest.wasm', '-d', 'provider.wasm', '-o', 'linked.wasm')
+    }
+    tools('validate', 'linked.wasm')
+    const value = execFileSync(env.TEYRA_WASMTIME, ['run', '-C', 'cache=n', '--invoke',
+      'greet("Ada🙂")', 'linked.wasm'], { cwd, env, encoding: 'utf8', timeout: 30000 })
+    assert.equal(value.trim(), '"Hello Ada🙂"')
+  })
+
   test('direct core value exports lift into an executable WIT component without a native toolchain', {
     skip: !(process.env.WASM_TOOLS && process.env.TEYRA_WASMTIME) && 'needs wasm-tools and Wasmtime'
   }, t => {
@@ -692,7 +882,14 @@ if (backends.includes('direct')) {
       ['struct Vault { private secret: string; } export native fn reveal(v: Vault): Vault => v;', [], /private record fields/],
       ['export native fn tags(v:i32|bool|string):i32|bool|string=>v;', [], /nullable unions/],
       ['import native fn take(v:string):i32 from "wasm/example" as "take"; ' +
-        'export native fn sample(v:string):i32=>unsafe take(v);', [], /host imports|scalar/],
+        'export native fn sample():i32=>unsafe take("a");', ['--wasm-primary', 'private'], /primary export/],
+      ['struct Vault { private secret:string; } ' +
+        'import native fn take(v:Vault):string from "wasm/example" as "take"; ' +
+        'export native fn sample():i32=>0;', [], /private record fields/],
+      ['import native fn take(v:&string):i32 from "wasm/example" as "take"; ' +
+        'export native fn sample():i32=>0;', [], /by-value/],
+      ['import native fn take(v:string):i32|bool|string from "wasm/example" as "take"; ' +
+        'export native fn sample():i32=>0;', [], /nullable unions/],
     ]) {
       writeFileSync(source, '@wasm(backend:"direct")\n' + body)
       for (const mode of ['check', 'build']) {

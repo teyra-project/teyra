@@ -305,12 +305,8 @@ for (const backend of backends) {
       assert.equal(e.starts(seed), seed < 0 ? 8 : seed)
       assert.equal(e.optionalMethod(seed), seed < 0 ? -20 : seed + 3)
       assert.equal(e.optionalIndex(seed), seed < 0 ? -30 : seed)
-      if (backend === 'direct') {
-        // Native dev and prod agree. The LLVM wasm32 backend currently
-        // reads stale data for these two destructuring plans.
-        assert.equal(e.pattern(seed), seed < 0 ? -1 : seed + 14)
-        assert.equal(e.total(seed), seed + 2)
-      }
+      assert.equal(e.pattern(seed), seed < 0 ? -1 : seed + 14)
+      assert.equal(e.total(seed), seed + 2)
     }
     assert.deepEqual([-3, 0, 1, 2, 3, 4, 5, 100].map(e.texts), [1, 1, 1, 4, 4, 4, -1, -1])
   })

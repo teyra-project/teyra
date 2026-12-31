@@ -80,7 +80,7 @@ for (const backend of backends) {
 
 if (backends.includes('llvm')) {
   for (const level of ['0', '3']) {
-    test('wasm32 formats narrow integers and mixed template parts at -O' + level, t => {
+    test('llvm wasm32 formats narrow integers and mixed template parts at -O' + level, t => {
       const cwd = mkdtempSync(join(tmpdir(), 'teyra-format-'))
       t.after(() => rmSync(cwd, { recursive: true, force: true }))
       const body = `
@@ -109,6 +109,42 @@ export native fn unsignedText(byte: i32, short: i32, word: u32): i32 {
       assert.equal(exports.narrow(0, 0), 0)
       assert.equal(exports.unsignedText(255, 65535, 4294967295), 1)
       assert.equal(exports.unsignedText(255, 65535, 0), 0)
+    })
+  }
+}
+
+for (const backend of backends) {
+  for (const level of backend === 'llvm' ? ['0', '3'] : ['0']) {
+    test(backend + ' compares unmodified UTF-16 units before prefix length, -O' + level, t => {
+      const cwd = mkdtempSync(join(tmpdir(), 'teyra-order-'))
+      t.after(() => rmSync(cwd, { recursive: true, force: true }))
+      const values = ['', '\0', 'a', 'aa', 'a\0', 'a\0b', '\u00ff', '\u0100', '\u7fff', '\u8000',
+        '\ud800', '😀', '\udc00', '\ue000', '\uffff', 'abc', 'a']
+      const literals = values.map(value => JSON.stringify(value))
+      const body = `
+export native fn order(i: i32, j: i32): i32 {
+    const values = [${literals.join(', ')}];
+    const x = values[int(i)];
+    const y = values[int(j)];
+    if x < y && x <= y { return -1; }
+    if x > y && x >= y { return 1; }
+    if x == y && x <= y && x >= y { return 0; }
+    return 42;
+}
+`
+      writeFileSync(join(cwd, 'main.te'), body)
+      const flags = backend === 'llvm' ? ['--wasm-opt', level] : []
+      const result = spawnSync(compiler, [
+        'build', 'main.te', '--target', 'wasm32-unknown-unknown', '--lib', '--prod',
+        '--wasm-backend', backend, ...flags, '-o', 'order.wasm'
+      ], { cwd, env: { ...process.env, TEYRA_BUILD_WORKER: '0' }, encoding: 'utf8', timeout: 90000 })
+      assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+      const module = new WebAssembly.Module(readFileSync(join(cwd, 'order.wasm')))
+      assert.deepEqual(WebAssembly.Module.imports(module), [])
+      const { order } = new WebAssembly.Instance(module).exports
+      values.forEach((x, i) => values.forEach((y, j) => {
+        assert.equal(order(i, j), x < y ? -1 : x > y ? 1 : 0, i + ' vs ' + j)
+      }))
     })
   }
 }

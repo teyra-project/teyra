@@ -801,3 +801,29 @@ if (backends.includes('direct')) {
     assert.equal(e.repeat(10000), 30000)
   })
 }
+
+function ownedFixture(name, positive) {
+  const group = positive ? 'positive' : 'negative'
+  const path = new URL('../ownership/' + group + '/' + name + '.te', valueFixtures)
+  const text = readFileSync(path, 'utf8')
+  return '@wasm(backend:"direct")\n' +
+    text.replace('fn main()', positive ? 'fn verify()' : 'export native fn probe()')
+}
+
+if (backends.includes('direct')) {
+  test('direct projects a nullable Owned payload only after flow narrowing', t => {
+    const source = ownedFixture('owned-narrowed', true) +
+      '\nexport native fn testValue(n: int): int => projected(n);'
+    const e = localCalls(t, 'direct', source)
+    for (let n = -128; n <= 128; ++n) {
+      assert.equal(e.testValue(n), n === 0 ? -1 : 4 * n + 5)
+    }
+    const bad = project(t)
+    for (const name of ['owned-unchecked-field', 'owned-unchecked-method']) {
+      writeFileSync(bad.source, ownedFixture(name, false))
+      const result = bad.command('direct', ['check', ...args])
+      assert.equal(result.status, 1, name)
+      assert.match(result.stderr, /not present in every union alternative/)
+    }
+  })
+}

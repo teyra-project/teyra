@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -9,6 +9,45 @@ import { fileURLToPath } from 'node:url'
 const cli = process.env.TEYRA || 'teyra'
 const tools = process.env.WASM_TOOLS || 'wasm-tools'
 const provider = process.env.TEYRA_WASM_PROVIDER
+
+function checkTaskModule() {
+  const assert = require('node:assert/strict')
+  const bytes = require('node:fs').readFileSync(process.argv[1])
+  const module = new WebAssembly.Module(bytes)
+  assert.deepEqual(WebAssembly.Module.imports(module), [])
+  const tasks = new WebAssembly.Instance(module).exports
+  function check() {
+    assert.equal(tasks.exercise(2), 2)
+    assert.equal(tasks.exercise(1), 3)
+    assert.equal(tasks.exercise(-7), -7)
+    assert.equal(tasks.exercise(0), 0)
+    assert.equal(tasks.steps(), 3)
+    assert.equal(tasks.fanout(), 213)
+    assert.equal(tasks.groupCancel(), 22)
+  }
+  check()
+  const size = tasks.memory.buffer.byteLength
+  for (let i = 0; i < 1000; i++) check()
+  assert.equal(tasks.memory.buffer.byteLength, size)
+}
+
+test('LLVM wasm32 tasks park, wake and release owned coroutine frames without host imports', t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'teyra guest tasks ')))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_tasks.te', import.meta.url)
+  copyFileSync(fixture, join(cwd, 'tasks.te'))
+  const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
+  for (const flags of [['--prod'], ['--wasm-opt', '0']]) {
+    const file = flags[0] === '--prod' ? 'release.wasm' : 'debug.wasm'
+    const build = spawnSync(cli, ['build', 'tasks.te', '--target', 'wasm32-unknown-unknown',
+      '--lib', ...flags, '-o', file], { cwd, env, encoding: 'utf8', timeout: 120000 })
+    assert.equal(build.status, 0, build.error?.message ?? build.stdout + build.stderr)
+    // An accidental spin on an empty queue must fail the test deterministically.
+    const run = spawnSync(process.execPath, ['--input-type=commonjs', '-e', '(' + checkTaskModule + ')()', file],
+      { cwd, env, encoding: 'utf8', timeout: 30000 })
+    assert.equal(run.status, 0, run.error?.message ?? run.stdout + run.stderr)
+  }
+})
 
 test('guest waits for channel peers and a nested async import without reusing a suspended arena', {
   skip: (!process.env.TEYRA_WIT_BINDGEN || !provider) && 'set TEYRA_WIT_BINDGEN and TEYRA_WASM_PROVIDER',

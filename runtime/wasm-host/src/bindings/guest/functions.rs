@@ -114,7 +114,6 @@ impl Guest<'_> {
             self.g.reserve(typed.len())?;
             writeln!(self.signatures, "// {typed}")?;
             if asynchronous {
-                self.drives_tasks = true;
                 let alternative = typed.replacen("export fn ", "export async fn ", 1);
                 self.g.reserve(alternative.len())?;
                 writeln!(self.signatures, "// or {alternative}")?;
@@ -198,7 +197,7 @@ impl Guest<'_> {
 }}
 
 fn _invoke{id}(handler: fn({fields}): _GuestFuture<{payload}>{params}): {result} {{
-    const mark = unsafe _guestTaskMark();
+    const mark = _guestEnter();
     match _guestWait(handler({args}), mark) {{
         _GuestPoll.Ready({value}) => {{ {ready} }},
         _ => {{ panic("WIT guest task cancelled or parked without a wake source"); }}

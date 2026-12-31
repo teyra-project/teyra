@@ -11,7 +11,7 @@ import native fn _guestTaskFinish(mark: u64): void from "wasm/teyra.cabi" as "ta
 // A host wait suspends the invocation with its Wasm stack intact. An empty
 // ready queue with no external wake source is a deadlock, never a spin loop.
 pub(super) const TASKS: &str = r#"fn _guestWait<T>(pending: _GuestFuture<T>, mark: u64): _GuestPoll<T> {
-    defer { unsafe _guestTaskFinish(mark); }
+    defer { _guestExit(mark); }
     while true {
         match pending.poll() {
             _GuestPoll.Ready(value) => { return _GuestPoll.Ready(value); },
@@ -19,7 +19,7 @@ pub(super) const TASKS: &str = r#"fn _guestWait<T>(pending: _GuestFuture<T>, mar
             _GuestPoll.Pending => {}
         }
         match _guestRunReady(1) {
-            Ok(count) => { if count == 0 { break; } },
+            Ok(count) => { if count == 0 && !_guestWaitExternal() { break; } },
             Err(_) => { break; }
         }
     }

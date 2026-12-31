@@ -109,7 +109,11 @@ impl Guest<'_> {
     // waitable-set.wait suspends the current guest invocation, keeping its
     // stack alive. Only an async export can block. Poll-only programs retain
     // no references to these intrinsics after dead code elimination.
-    fn wait_helpers(&mut self) -> Result<()> {
+    pub(super) fn wait_helpers(&mut self) -> Result<()> {
+        if self.waits {
+            return Ok(());
+        }
+        self.waits = true;
         for (name, intrinsic, args, ret) in [
             ("channelNewSet", "[waitable-set-new]", "", "u32"),
             (
@@ -206,6 +210,8 @@ impl Guest<'_> {
                 format!("        if (code & 15) == 1 {{ return {read}.Last{received}; }}\n");
             final_write = format!("        if (code & 15) == 1 {{ return {write}.Last; }}\n");
         }
+        let retained_param = if retry.is_empty() { "" } else { &parameter };
+        let retained_arg = if retry.is_empty() { "" } else { ", value" };
         self.block(&format!(
             r#"export struct {writer} {{
     private handle: u32;
@@ -252,6 +258,25 @@ export fn {pair}.takeWriter(self: &mut Self): {writer} {{
     return new {writer} {{ handle: self.writable }};
 }}
 
+fn _{raw}ReadStatus(code: u32, p: u32): {read} {{
+    if {transferred} {{
+{load}{final_read}        return {read}.Value{received};
+    }}
+    if code == 1 {{ return {read}.Closed; }}
+    return {read}.Pending;
+}}
+
+fn _{raw}WriteStatus(code: u32{retained_param}): {write} {{
+    if {transferred} {{
+{final_write}        return {write}.Sent;
+    }}
+    if code == 1 {{ return {write}.Closed{retained}; }}
+    return {write}.Pending{retained};
+}}
+
+export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(self.handle);
+export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(self.handle);
+
 "#
         ))?;
         for wait in [false, true] {
@@ -277,13 +302,9 @@ export fn {pair}.takeWriter(self: &mut Self): {writer} {{
     const p = _allocate({size});
     let code = unsafe _{raw}Read(self.handle, p{count});
 {wait_read}    if code == 4294967295 {{ code = unsafe _{raw}CancelRead(self.handle); }}
-    if {transferred} {{
-{load}        _rewind(saved);
-{final_read}        return {read}.Value{received};
-    }}
+    const result = _{raw}ReadStatus(code, p);
     _rewind(saved);
-    if code == 1 {{ return {read}.Closed; }}
-    return {read}.Pending;
+    return result;
 }}
 
 export fn {writer}.{write_method}(self: &Self{parameter}): {write} {{
@@ -292,36 +313,57 @@ export fn {writer}.{write_method}(self: &Self{parameter}): {write} {{
 {store}    let code = unsafe _{raw}Write(self.handle, p{count});
 {wait_write}    if code == 4294967295 {{ code = unsafe _{raw}CancelWrite(self.handle); }}
     _rewind(saved);
-    if {transferred} {{
-{final_write}        return {write}.Sent;
-    }}
-    if code == 1 {{ return {write}.Closed{retained}; }}
-    return {write}.Pending{retained};
+    return _{raw}WriteStatus(code{retained_arg});
 }}
 
 "#
             ))?;
         }
+        if !self.drives_tasks {
+            return Ok(());
+        }
         let read_done = self.g.names.take(format!("{read}Done"));
         let write_done = self.g.names.take(format!("{write}Done"));
+        let read_kind = if stream { 2 } else { 4 };
+        let write_kind = if stream { 3 } else { 5 };
         let mut async_arg = String::new();
-        let mut async_value = "";
         if let Some(t) = payload {
             async_arg = format!(", value: {}", self.ty(t).text);
-            async_value = "value";
         }
         self.block(&format!(
             r#"export struct {read_done} {{ private handle: u32; status: {read}; }}
 export struct {write_done} {{ private handle: u32; status: {write}; }}
 
 export async fn {reader}.readAsync(self: Self): {read_done} {{
-    const status = self.read();
-    return new {read_done} {{ handle: self.handle, status: status }};
+    const loopState = _guestAcquire();
+    defer {{ _guestRelease(loopState); }}
+    const handle = self.handle;
+    const p = _allocate({size});
+    let code = unsafe _{raw}Read(handle, p{count});
+    if code == 4294967295 {{
+        const ready = _guestPark(loopState, handle, u32({read_kind}));
+        defer {{
+            if _guestRemove(loopState, handle) != null {{ unsafe _{raw}CancelRead(handle); }}
+        }}
+        code = await ready;
+    }}
+    return new {read_done} {{ handle: handle, status: _{raw}ReadStatus(code, p) }};
 }}
 
 export async fn {writer}.writeAsync(self: Self{async_arg}): {write_done} {{
-    const status = self.write({async_value});
-    return new {write_done} {{ handle: self.handle, status: status }};
+    const loopState = _guestAcquire();
+    defer {{ _guestRelease(loopState); }}
+    const handle = self.handle;
+    const p = _allocate({size});
+{store}    let code = unsafe _{raw}Write(handle, p{count});
+    if code == 4294967295 {{
+        const ready = _guestPark(loopState, handle, u32({write_kind}));
+        defer {{
+            if _guestRemove(loopState, handle) != null {{ unsafe _{raw}CancelWrite(handle); }}
+        }}
+        code = await ready;
+    }}
+    return new {write_done} {{ handle: handle, status: _{raw}WriteStatus(code{retained_arg}) }};
 }}
 
 export fn {read_done}.takeReader(self: &move Self): {reader} => new {reader} {{ handle: self.handle }};
@@ -334,9 +376,6 @@ export fn {write_done}.close(self: &move Self): {write} {{
     unsafe _{raw}DropWritable(self.handle);
     return _guestClone(self.status);
 }}
-
-export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(self.handle);
-export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(self.handle);
 
 "#
         ))

@@ -446,6 +446,48 @@ export fn release(reason: WitErrorContext) { reason.release(); }`)
   assert.equal(invoke('api', 'inspect("résumé 🪐")'), '"résumé 🪐"')
 })
 
+test('async guest handlers preserve records, errors and UTF-16 across await', guest, async t => {
+  const { write, generate, invoke, web, fail } = project(t)
+  write('world.wit', `package test:continuations;
+interface model {
+  record packet { text: string, steps: list<u32> }
+}
+world app {
+  use model.{packet};
+  export update: async func(input: packet) -> result<packet, string>;
+  export echo: async func(s: string) -> string;
+  export blocked: async func() -> u32;
+}`)
+  write('main.te', `import { Packet } from "./api";
+import { deferred } from "std/tasks";
+
+async fn later<T>(value: T): T => value;
+
+async fn validate(value: Packet): Result<Packet, string> {
+    if value.steps.length == 0 { return Err(await later("empty 🪐")); }
+    return Ok(await later(value));
+}
+
+export async fn update(input: Packet): Result<Packet, string> {
+    let packet = (await validate(input))?;
+    packet.steps.push(u32(packet.text.length));
+    return Ok(packet);
+}
+
+export async fn echo(s: string): string {
+    const part = await later(s);
+    return part + (await later("!"));
+}
+
+export async fn blocked(): u32 => await deferred<u32>().future();`)
+  generate()
+  assert.equal(invoke('api', 'update({text: "界🪐", steps: [4, 5]})'), 'ok({text: "界🪐", steps: [4, 5, 3]})')
+  assert.equal(invoke('api', 'update({text: "x", steps: []})'), 'err("empty 🪐")')
+  fail(/unreachable|trap/i, 'component', 'run', 'api.wasm', '--invoke', 'blocked()')
+  const api = await web('api')
+  for (let i = 0; i < 128; i++) assert.equal(await api.echo('Ю🪐' + i), 'Ю🪐' + i + '!')
+})
+
 test('bare Wasm evaluates scalar arguments and owned field defaults without leaking', t => {
   const { write, core } = project(t)
   write('defaults.te', `fn amount(a:i32,b:i32=10,c:i32=3):i32=>a+b*c;

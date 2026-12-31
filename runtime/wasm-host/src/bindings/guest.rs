@@ -6,6 +6,7 @@ mod flat;
 mod functions;
 mod resources;
 mod support;
+mod tasks;
 mod values;
 
 use super::*;
@@ -28,6 +29,7 @@ struct Guest<'a> {
     foreign: String,
     handlers: Vec<String>,
     drives_tasks: bool,
+    waits: bool,
     async_imports: Vec<(String, String)>,
     signatures: String,
     adapters: String,
@@ -106,6 +108,15 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         .map_err(|e| format_err!("WIT layout: {e:#}"))?;
     let mut g = generator();
     g.guest = true;
+    let w = &r.worlds[world];
+    let drives_tasks = w.exports.values().any(|item| match item {
+        WorldItem::Function(f) => f.kind.is_async(),
+        WorldItem::Interface { id, .. } => r.interfaces[*id]
+            .functions
+            .values()
+            .any(|f| f.kind.is_async()),
+        _ => false,
+    });
     let mut out = Guest {
         r,
         world,
@@ -114,7 +125,8 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         manifest: "// @teyra-wit-guest v1 utf16\n".into(),
         foreign: String::new(),
         handlers: vec![],
-        drives_tasks: false,
+        drives_tasks,
+        waits: false,
         async_imports: vec![],
         signatures: String::new(),
         adapters: String::new(),
@@ -124,7 +136,6 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         channels: HashSet::new(),
         borrowed: HashMap::new(),
     };
-    let w = &r.worlds[world];
     for (items, export) in [(&w.exports, true), (&w.imports, false)] {
         for (key, item) in items {
             match item {
@@ -190,13 +201,21 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
     }
     if out.drives_tasks {
         source.push_str(support::TASK_IMPORTS);
+        if out.waits {
+            source.push_str(tasks::IMPORTS);
+        }
     }
-    if !out.channels.is_empty() {
+    if out.waits && out.drives_tasks {
         source.push_str("import { clone as _guestClone } from \"std/memory\";\n");
     }
     source.push_str(&out.foreign);
     source.push_str(&support::helpers());
     if out.drives_tasks {
+        source.push_str(if out.waits {
+            tasks::WAITS
+        } else {
+            tasks::LOCAL
+        });
         source.push_str(support::TASKS);
     }
     if out.g.seen.contains_key(&Type::String) || out.g.seen.contains_key(&Type::Char) {

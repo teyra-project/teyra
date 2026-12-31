@@ -109,12 +109,13 @@ export fn immediate(): void {
 }
 
 export async fn receive(events: WitStream, answer: WitFuture): u32 {
+    const incoming = events.readAsync();
     const reply = await answer.readAsync();
     const value = match reply.release() {
         WitFutureRead.Value(n) => n,
         _ => u32(0)
     };
-    const event = await events.readAsync();
+    const event = await incoming;
     return match event.release() {
         WitStreamRead.Closed => value * 2,
         WitStreamRead.Value(byte) => value * 2 + u32(byte) + 1,
@@ -131,14 +132,16 @@ export async fn send(input: WitFuture): u32 {
     const future = answer.takeWriter();
     await listenAsync(events.takeReader(), answer.takeReader());
     const byte = u8(value);
-    const sent = await stream.writeAsync(byte);
+    const response = value + 1;
+    const writing = stream.writeAsync(byte);
+    const answering = future.writeAsync(response);
+    const sent = await writing;
     match sent.close() {
         WitStreamWrite.Sent => {},
         WitStreamWrite.Last => {},
         _ => { return u32(0); }
     }
-    const response = value + 1;
-    const done = await future.writeAsync(response);
+    const done = await answering;
     return match done.close() {
         WitFutureWrite.Sent => value + 2,
         _ => u32(0)
@@ -220,11 +223,20 @@ fn run(): Result<null, string> {
         source.call("resolve", [integer(n)])?;
         pending(sender, "stream.write")?;
         source.call("finish")?;
+        // The peer requires its copies to be pending already. Completing the
+        // second one first proves a parked writer leaves its sibling runnable.
+        if n % 3 == 0 {
+            const first = peer.call("result")?;
+            if stringify(first[0])? != toString(n * 2 + 1) { return Err("wrong early future result"); }
+            pending(sender, "stream.write after future.write")?;
+        }
         const event = peer.call("next")?;
         if stringify(event[0])? != toString(n * 2) { return Err("wrong stream byte"); }
-        pending(sender, "future.write")?;
-        const result = peer.call("result")?;
-        if stringify(result[0])? != toString(n * 2 + 1) { return Err("wrong future result"); }
+        if n % 3 != 0 {
+            pending(sender, "future.write")?;
+            const result = peer.call("result")?;
+            if stringify(result[0])? != toString(n * 2 + 1) { return Err("wrong future result"); }
+        }
         finish(sender, n * 2 + 2)?;
     }
     return Ok(null);

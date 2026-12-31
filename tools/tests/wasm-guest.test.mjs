@@ -486,6 +486,76 @@ export async fn probe(): u32 {
   fail(/unreachable|trap/i, 'component', 'run', 'api.wasm', '--invoke', 'duplicate()')
 })
 
+test('overlapping guests release nested host allocations while a dynamic reader is parked', guest, t => {
+  const { write, generate, component, invoke } = project(t)
+  const signature = ': async func(index: u32) -> result<list<string>, string>;'
+  write('world.wit', 'package tests:batch; world source { export batch' + signature +
+    ' export delayed' + signature + ' }')
+  write('source.te', `import { repeat } from "std/text";
+async fn turn(n: int): int => n + 1;
+export async fn delayed(index: u32): Result<string[], string> {
+    if index % 2 == 0 {
+        let n = 0;
+        while n < 32 { n = await turn(n); }
+    }
+    return batch(index);
+}
+export fn batch(index: u32): Result<string[], string> {
+    if index % 2 == 0 { return Err(repeat("🪐x", 720)); }
+    return Ok([repeat("a🪐b", 256), repeat("界", 1024)]);
+}`)
+  generate('provider', './source')
+  write('world.wit', 'package tests:overlap; world service { import batch' + signature +
+    ' import delayed' + signature +
+    ' export drop: func(s: stream<list<string>>); export verify: async func(wait: bool) -> u32; }')
+  write('main.te', `import { WitStream, batchAsync, delayedAsync } from "./api";
+export fn drop(s: WitStream) { s.release(); }
+async fn tick(): u32 => u32(1);
+export async fn verify(wait: bool): u32 {
+    let queued = WitStream.pipe();
+    const reader = queued.takeReader();
+    const writer = queued.takeWriter();
+    const blocked = reader.readAsync();
+    let total = u32(0);
+    const count = wait ? 24 : 40;
+    for (let i = 0; i < count; i += 1) {
+        if wait && i % 4 == 0 {
+            const firstCancel = delayedAsync(u32(2));
+            const secondCancel = delayedAsync(u32(3));
+            const _ = await tick();
+            if !secondCancel.cancel() || !firstCancel.cancel() { return u32(0); }
+        }
+        const a = wait ? delayedAsync(u32(i)) : batchAsync(u32(i));
+        const b = wait ? delayedAsync(u32(i + 1)) : batchAsync(u32(i + 1));
+        const second = await b;
+        const first = await a;
+        for (const item of [first, second]) {
+            match &item {
+                Ok(values) => {
+                    if values.length != 2 || values[0].length != 1024 || values[1].length != 1024 {
+                        return u32(0);
+                    }
+                    total += 1;
+                },
+                Err(message) => {
+                    if message.length != 2160 { return u32(0); }
+                    total += 2;
+                }
+            }
+        }
+    }
+    if !blocked.cancel() { return u32(0); }
+    writer.close();
+    return total;
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  // Each request exceeds the 128 KiB arena in aggregate and stays under
+  // the default CLI fuel limit, including cancellation and callback turns.
+  assert.equal(invoke('linked', 'verify(false)'), '120')
+  assert.equal(invoke('linked', 'verify(true)'), '72')
+})
+
 test('cancelling an unpolled import releases nested owned parameters', guest, t => {
   const { write, generate, invoke, component } = project(t)
   const signature = 'consume: async func(items: list<stream<u8>>, extra: option<stream<u8>>);'
@@ -560,6 +630,65 @@ export async fn probe(): u32 {
   generate()
   component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
   assert.equal(invoke('linked', 'probe()'), '1')
+})
+
+test('late subtask cancellation releases a returned reader before the caller resumes', guest, t => {
+  const { write, generate, component, invoke } = project(t)
+  write('world.wit', `package tests:late;
+world service {
+    export fresh: async func() -> stream<u8>;
+    export state: func() -> u32;
+}`)
+  write('service.te', `import { WitStream, WitStreamWriter, WitStreamWrite } from "./provider";
+import { Context } from "std/context";
+
+async fn tick(n: u32): u32 => n + 1;
+export async fn fresh(): WitStream {
+    let n = u32(0);
+    while n < 17 { n = await tick(n); }
+    let pair = WitStream.pipe();
+    Context<WitStreamWriter>.typed().initDefault(pair.takeWriter(), () => {});
+    return pair.takeReader();
+}
+export fn state(): u32 {
+    const key = Context<WitStreamWriter>.typed();
+    if !key.has() { return u32(0); }
+    const writer = key.require();
+    key.clearDefault();
+    const status = writer.tryWrite(u8(9));
+    writer.close();
+    return match status { WitStreamWrite.Closed => u32(1), _ => u32(2) };
+}`)
+  generate('provider', './service')
+  write('world.wit', `package tests:driver;
+world app {
+    import fresh: async func() -> stream<u8>;
+    import state: func() -> u32;
+    export probe: async func(turns: u32) -> u32;
+}`)
+  write('main.te', `import { freshAsync, state } from "./api";
+async fn step(n: u32): u32 => n + 1;
+export async fn probe(turns: u32): u32 {
+    const task = freshAsync();
+    let n = u32(0);
+    while n < turns { n = await step(n); }
+    if task.cancel() { return state(); }
+    const item = await task;
+    item.release();
+    return state() + 10;
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  // Include each scheduling window without pinning the exact turn at
+  // which the cooperative scheduler delivers a subtask completion.
+  const phases = new Set()
+  for (const n of [1, 8, 14, 15, 16, 17, 20, 24, 30, 31, 32, 48, 80]) {
+    const status = invoke('linked', 'probe(' + n + ')')
+    assert.ok(['0', '1', '11'].includes(status), 'reader still open at turn ' + n + ': ' + status)
+    phases.add(status)
+  }
+  // No reader created, returned reader discarded, reader explicitly consumed.
+  assert.deepEqual(phases, new Set(['0', '1', '11']))
 })
 
 test('nested stream handles transfer once across cancellation races', guest, t => {

@@ -329,6 +329,7 @@ export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(se
             return Ok(());
         }
         let read_done = self.g.names.take(format!("{read}Done"));
+        let keeps = self.keep_payload(payload, "p");
         let write_done = self.g.names.take(format!("{write}Done"));
         let async_read = read_status("", "");
         // A sent item's handles have already moved. Lift its value only
@@ -383,7 +384,7 @@ export fn {reader}.readAsync(self: &move Self): _GuestFuture<{read_done}> {{
     const base = _mark();
     const p = _allocate({size});
     const drop = (h: u32, status: u32) => {{ _{raw}AbandonRead(h, p, status); }};
-    return _guestWatch(self.handle, drop, _{raw}ReadAsync(self.handle, p), true, base);
+    return _guestWatch(self.handle, drop, _{raw}ReadAsync(self.handle, p), true, base, {keeps});
 }}
 
 async fn _{raw}ReadAsync(handle: u32, p: u32): {read_done} {{
@@ -398,7 +399,7 @@ export fn {writer}.writeAsync(self: &move Self{async_arg}): _GuestFuture<{write_
     const base = _mark();
     const p = _allocate({size});
 {store}    const drop = (h: u32, status: u32) => {{ _{raw}AbandonWrite(h, p, status); }};
-    return _guestWatch(self.handle, drop, _{raw}WriteAsync(self.handle, p), true, base);
+    return _guestWatch(self.handle, drop, _{raw}WriteAsync(self.handle, p), true, base, _guestNoRefs);
 }}
 
 async fn _{raw}WriteAsync(handle: u32, p: u32): {write_done} {{
@@ -424,13 +425,13 @@ fn _{raw}AbandonWrite(handle: u32, status: u32) {{
 }}
 
 export fn {reader}.readAsync(self: &move Self): _GuestFuture<{read_done}> {{
-    return _guestWatch(self.handle, _{raw}AbandonRead, _{raw}ReadAsync(self.handle), false, u32(0));
+    return _guestWatch(self.handle, _{raw}AbandonRead, _{raw}ReadAsync(self.handle), false, u32(0), _guestNoRefs);
 }}
 
 async fn _{raw}ReadAsync(handle: u32): {read_done} {{
     const base = _mark();
     const p = _allocate({size});
-    const loopState = _guestAcquire(base);
+    const loopState = _guestAcquire(base, {keeps});
     defer {{ _guestRelease(loopState); }}
     let code = unsafe _{raw}Read(handle, p{count});
     if code == 4294967295 {{
@@ -440,13 +441,13 @@ async fn _{raw}ReadAsync(handle: u32): {read_done} {{
 }}
 
 export fn {writer}.writeAsync(self: &move Self{async_arg}): _GuestFuture<{write_done}> {{
-    return _guestWatch(self.handle, _{raw}AbandonWrite, _{raw}WriteAsync(self.handle{async_value}), false, u32(0));
+    return _guestWatch(self.handle, _{raw}AbandonWrite, _{raw}WriteAsync(self.handle{async_value}), false, u32(0), _guestNoRefs);
 }}
 
 async fn _{raw}WriteAsync(handle: u32{async_arg}): {write_done} {{
     const base = _mark();
     const p = _allocate({size});
-{store}    const loopState = _guestAcquire(base);
+{store}    const loopState = _guestAcquire(base, _guestNoRefs);
     defer {{ _guestRelease(loopState); }}
     let code = unsafe _{raw}Write(handle, p{count});
     if code == 4294967295 {{

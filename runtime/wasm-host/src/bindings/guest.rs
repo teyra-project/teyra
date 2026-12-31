@@ -38,6 +38,7 @@ struct Guest<'a> {
     resources: HashSet<TypeId>,
     channels: HashSet<TypeId>,
     borrowed: HashMap<Type, bool>,
+    dynamic: HashMap<Type, bool>,
 }
 
 impl Guest<'_> {
@@ -135,6 +136,7 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         resources: HashSet::new(),
         channels: HashSet::new(),
         borrowed: HashMap::new(),
+        dynamic: HashMap::new(),
     };
     if out.drives_tasks {
         out.imported("taskCancel", "[export]$root", "[task-cancel]")?;
@@ -171,6 +173,7 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
 
     // Allocate companion names last, preserving every existing WIT name
     // (including a real import whose name already ends in "-async").
+    let subtasks = !out.async_imports.is_empty();
     let prepared = out.async_imports.iter().any(|(_, _, owns)| *owns);
     for (method, body, owns) in std::mem::take(&mut out.async_imports) {
         let name = out.g.methods[0].take(format!("{method}Async"));
@@ -191,7 +194,8 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
     for (_, t) in wires {
         out.values(t)?;
         out.walk_handles(t, false)?;
-        if prepared || (out.drives_tasks && !out.channels.is_empty()) {
+        out.walk_pointers(t)?;
+        if subtasks || (out.drives_tasks && !out.channels.is_empty()) {
             out.walk_handles(t, true)?;
         }
     }

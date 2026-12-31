@@ -2172,19 +2172,45 @@ static size_t decode_utf8_into(uint16_t *out, const unsigned char *src, size_t l
                                size_t stride, int lossy) {
     size_t i = 0, n = 0;
     while (i < len) {
-        if (src[i * stride] < 0x80) {
-            while (len - i >= 8) {
-                const unsigned char *p = src + i * stride;
-                unsigned bits = p[0] | p[stride] | p[2 * stride] | p[3 * stride]
-                    | p[4 * stride] | p[5 * stride] | p[6 * stride] | p[7 * stride];
-                if (bits & 128) break;
+        const unsigned char *p = src + i * stride;
+        unsigned first = p[0];
+        if (first < 128) {
+            if (len - i >= 4 && (p[stride] | p[2 * stride] | p[3 * stride]) < 128) {
                 if (out) {
-                    for (size_t j = 0; j < 8; ++j) out[n + j] = p[j * stride];
+                    out[n] = (uint16_t)first;
+                    out[n + 1] = p[stride];
+                    out[n + 2] = p[2 * stride];
+                    out[n + 3] = p[3 * stride];
                 }
-                i += 8;
-                n += 8;
+                i += 4;
+                n += 4;
+            } else {
+                if (out) out[n] = (uint16_t)first;
+                ++i;
+                ++n;
             }
-            if (i == len) break;
+            continue;
+        }
+        if (first - 0xc2u <= 0x1du && len - i >= 2 && (p[stride] & 0xc0) == 0x80) {
+            if (out) out[n] = (uint16_t)(((first & 31) << 6) | (p[stride] & 63));
+            ++n;
+            i += 2;
+            continue;
+        }
+        if (first - 0xf0u <= 4 && len - i >= 4) {
+            unsigned b = p[stride], c = p[2 * stride], d = p[3 * stride];
+            unsigned lead = (first << 8) | b;
+            if (lead >= 0xf090 && lead <= 0xf48f && (b & 0xc0) == 0x80
+                && (c & 0xc0) == 0x80 && (d & 0xc0) == 0x80) {
+                if (out) {
+                    unsigned cp = (((first & 7) << 18) | ((b & 63) << 12) | ((c & 63) << 6) | (d & 63)) - 0x10000;
+                    out[n] = (uint16_t)(0xd800 + (cp >> 10));
+                    out[n + 1] = (uint16_t)(0xdc00 + (cp & 1023));
+                }
+                i += 4;
+                n += 2;
+                continue;
+            }
         }
         uint32_t cp = read_utf8_scalar(src, len, stride, &i);
         if (cp == UINT32_MAX) {
@@ -2292,15 +2318,43 @@ static int32_t utf8_cell_count(const VStr *s, int lossy) {
             if (run > INT32_MAX - count) return -2;
             count += run;
             i += run;
-        } else {
+            if (i == s->len) break;
+        }
+        /* A block without surrogates needs one, two or three bytes per
+           unit. Let the host vectorize this fixed-size reduction. */
+        while (s->len - i >= 16 && count <= INT32_MAX - 48) {
+            if ((unsigned)s->data[i] - 0xd800u < 0x800u) {
+                unsigned mismatch = 0;
+                for (size_t j = 0; j < 16; j += 2) {
+                    mismatch |= (s->data[i + j] ^ 0xd800u) | (s->data[i + j + 1] ^ 0xdc00u);
+                }
+                if (mismatch >= 0x400u) break;
+                i += 16;
+                count += 32;
+                continue;
+            }
+            unsigned bad = 0, extra = 0;
+            for (size_t j = 0; j < 16; ++j) {
+                unsigned u = s->data[i + j];
+                bad |= u - 0xd800u < 0x800u;
+                extra += (u >= 0x80) + (u >= 0x800);
+            }
+            if (bad) break;
+            i += 16;
+            count += 16 + extra;
+        }
+        if (i == s->len) break;
+        /* On mixed blocks scan each scalar only once. */
+        size_t stop = s->len - i < 16 ? s->len : i + 16;
+        do {
             uint32_t cp = read_utf16_scalar(s, &i);
             if (cp == UINT32_MAX) {
                 if (!lossy) return -1;
                 cp = 0xfffd;
             }
-            count += cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+            count += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
             if (count > INT32_MAX) return -2;
-        }
+        } while (i < stop);
     }
     return (int32_t)count;
 }

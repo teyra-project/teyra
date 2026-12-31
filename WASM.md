@@ -305,8 +305,17 @@ for `map`, `filter`, `reduce`, `find`, `sort` and `sortBy`. Function values
 stay inside the module.
 
 Records support `keys()`, `values()`, `entries()` and `for key in record` in
-the checked field order. `for key in map` snapshots live keys in insertion
-order. [Custom maps and sets](compiler/tests/fixtures/wasm/direct_maps.te)
+the checked field order. [Record transforms](compiler/tests/fixtures/wasm/direct_field_maps.te)
+use `mapFields` for a single borrowed callback over like-typed fields.
+Use `mapRecord` for a mapper with a specialized method per field type.
+`zipRecord` matches two inputs by field name, even if the declarations
+are in different orders.
+
+[User-defined operators](compiler/tests/fixtures/wasm/direct_operators.te)
+call their checked overloads. A compound assignment evaluates its target
+once. `key in map` and `key not in set` use the container's own `has` method.
+`for key in map` snapshots live keys in insertion order.
+[Custom maps and sets](compiler/tests/fixtures/wasm/direct_maps.te)
 can supply separate hashing and equality callbacks with `makeBy` and need
 no host entropy.
 

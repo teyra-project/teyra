@@ -754,6 +754,26 @@ for (const backend of backends) {
 }
 
 for (const backend of backends) {
+  test(backend + ' dispatches generic operators, compound writes and membership like checked calls', t => {
+    const source = readFileSync(new URL('direct_operators.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source)
+    for (let n = -32; n <= 32; ++n) {
+      assert.equal(e.ordered(n), n * 9 - 5)
+      assert.equal(e.membership(n), n + 9)
+    }
+    assert.equal(e.compound(500), 502)
+  })
+
+  test(backend + ' maps fields through closures and typed record methods in checked field order', t => {
+    const source = readFileSync(new URL('direct_field_maps.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source)
+    for (let n = -32; n <= 32; ++n) {
+      assert.equal(e.mixed(n), n + 3)
+      assert.equal(e.mapped(n), 11 * n + 34)
+    }
+    assert.equal(e.repeat(5000), 5000 * 37)
+  })
+
   test(backend + ' iterates record views in checked key order and lowers terminal match expressions', t => {
     const source = readFileSync(new URL('direct_views.te', valueFixtures), 'utf8')
     const e = localCalls(t, backend, source)

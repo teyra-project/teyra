@@ -31,6 +31,40 @@ static void *allocate(size_t count, size_t width) {
     return value;
 }
 
+/* Diagnostics (including std/json offsets) and application data use the
+ * guest's owned UTF-16 strings. Format without importing a host locale. */
+extern void *vr_str_new(const uint16_t *, uint64_t);
+
+static void *integer_text(uint64_t magnitude, int negative) {
+    uint16_t digits[20];
+    size_t at = 20;
+    do {
+        digits[--at] = (uint16_t)('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude);
+    if (negative) digits[--at] = '-';
+    return vr_str_new(digits + at, 20 - at);
+}
+
+void *vr_int_string(int32_t value) {
+    return integer_text(value < 0 ? 0u - (uint32_t)value : (uint32_t)value, value < 0);
+}
+void *vr_integer_string(const uint8_t *bytes, int32_t bits, int32_t is_signed) {
+    if ((bits != 8 && bits != 16 && bits != 32 && bits != 64) ||
+        (is_signed != 0 && is_signed != 1)) vr_fail(5);
+    uint64_t value = 0;
+    for (int i = 0; i < bits; i += 8) value |= (uint64_t)bytes[i / 8] << i;
+    const uint64_t sign = (uint64_t)1 << (bits - 1);
+    const int negative = is_signed && (value & sign);
+    const uint64_t mask = sign | (sign - 1);
+    return integer_text(negative ? (0 - value) & mask : value, negative);
+}
+void *vr_bool_string(int32_t value) {
+    static const uint16_t yes[] = {'t', 'r', 'u', 'e'};
+    static const uint16_t no[] = {'f', 'a', 'l', 's', 'e'};
+    return value ? vr_str_new(yes, 4) : vr_str_new(no, 5);
+}
+
 void *vr_coro_alloc(uint64_t bytes) {
     if (bytes > SIZE_MAX) vr_fail(4);
     return allocate(1, (size_t)bytes);
@@ -502,6 +536,91 @@ int32_t vr_task_run(int32_t limit) {
  * and splicing transfer whole padded slots, including any owned values. */
 extern Array *vr_arr_new(const void *, uint64_t, uint64_t, Clone, Drop);
 extern void vr_arr_reserve(Array *, int32_t);
+
+/* The compiler selects these helpers only for a guest with a recursive
+ * array type. Element callbacks operate on one inline value and forward
+ * their context. Nested arrays become jobs instead of growing the Wasm
+ * call stack. Drain after each element so wide lists use constant space. */
+typedef struct {
+    const Array *source; /* NULL for a drop */
+    Array *target;
+    size_t offset;
+} ArrayJob;
+typedef struct {
+    ArrayJob *items;
+    size_t len, cap;
+    ArrayJob local[8];
+} ArrayQueue;
+
+/* Aggregate wrappers pass a zeroed context or NULL. Only the descriptor
+ * callbacks inside walk_array pass a context with a live first slot. */
+typedef struct { ArrayQueue *queue; } ArrayContext;
+
+static void enqueue_array(ArrayQueue *work, ArrayJob job) {
+    if (work->len == work->cap) {
+        if (work->cap > SIZE_MAX / sizeof(ArrayJob) / 2) vr_fail(4);
+        ArrayJob *items = allocate(work->cap * 2, sizeof(ArrayJob));
+        __builtin_memcpy(items, work->items, work->len * sizeof(ArrayJob));
+        if (work->items != work->local) free(work->items);
+        work->items = items;
+        work->cap *= 2;
+    }
+    work->items[work->len++] = job;
+}
+
+static void release_array(Array *array) {
+    free(array->data);
+    free(array);
+}
+
+static void walk_array(ArrayJob root) {
+    ArrayQueue work = {0};
+    work.items = work.local;
+    work.cap = sizeof(work.local) / sizeof(work.local[0]);
+    ArrayContext context = {&work};
+    enqueue_array(&work, root);
+    while (work.len) {
+        ArrayJob *job = &work.items[work.len - 1];
+        Array *array = job->target;
+        const size_t offset = job->offset;
+        if (offset == array->width * array->len) {
+            if (!job->source) release_array(array);
+            work.len--;
+            continue;
+        }
+        /* A callback can reallocate the queue. Finish updating job first. */
+        job->offset += array->width;
+        void *slot = array->data + offset;
+        if (job->source) array->clone(slot, job->source->data + offset, &context);
+        else array->drop(slot, &context);
+    }
+    if (work.items != work.local) free(work.items);
+}
+
+Array *vr_arr_clone_in(const Array *source, ArrayContext *context) {
+    if (!source) return NULL;
+    Array *copy = vr_arr_new(source->clone ? NULL : source->data, source->len,
+                             source->width, source->clone, source->drop);
+    if (source->len && source->clone) {
+        ArrayJob job = {source, copy, 0};
+        if (context && context->queue) enqueue_array(context->queue, job);
+        else walk_array(job);
+    }
+    return copy;
+}
+Array *vr_arr_clone(const Array *source) { return vr_arr_clone_in(source, NULL); }
+
+void vr_arr_drop_in(Array *array, ArrayContext *context) {
+    if (!array) return;
+    if (!array->len || !array->drop) {
+        release_array(array);
+        return;
+    }
+    ArrayJob job = {NULL, array, 0};
+    if (context && context->queue) enqueue_array(context->queue, job);
+    else walk_array(job);
+}
+void vr_arr_drop(Array *array) { vr_arr_drop_in(array, NULL); }
 
 void vr_arr_swap(Array *array, int32_t a, int32_t b) {
     if (a < 0 || b < 0 || (uint32_t)a >= array->len || (uint32_t)b >= array->len) vr_fail(3);

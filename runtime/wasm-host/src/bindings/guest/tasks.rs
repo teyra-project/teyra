@@ -9,38 +9,75 @@ import native fn _subtaskDrop(handle: u32): void from "wasm/teyra.wit" as "subta
 // GuestImportAsync returns a packed status. Only an immediate Returned
 // carries no handle. Otherwise the terminal event has to be received (or a
 // synchronous cancellation acknowledged) before dropping the handle.
-pub(super) const AWAIT_SUBTASK: &str = r#"    if _status != 2 {
+pub(super) fn await_subtask(id: usize, prepared: bool) -> String {
+    let on_cancel = if prepared {
+        format!("if (unsafe _subtaskCancel(_subtask)) == 3 {{ _guestDiscardArgs{id}(_area); }}")
+    } else {
+        "unsafe _subtaskCancel(_subtask);".to_owned()
+    };
+    let cancelled = if prepared {
+        format!("if _state == 3 {{ _guestDiscardArgs{id}(_area); }}\n            ")
+    } else {
+        String::new()
+    };
+    format!(
+        r#"    if _status != 2 {{
         const _subtask = _status >> 4;
-        if _subtask == 0 { _invalid(); }
-        defer {
-            if _guestRemove(_scope, _subtask) != null { unsafe _subtaskCancel(_subtask); }
+        if _subtask == 0 {{ _invalid(); }}
+        defer {{
+            if _guestRemove(_scope, _subtask) != null {{ {on_cancel} }}
             unsafe _subtaskDrop(_subtask);
-        }
+        }}
         let _state = _status & 15;
-        if _state < 2 { _state = await _guestPark(_scope, _subtask, u32(1)); }
-        if _state != 2 {
-            const _cancelled = _guestDeferred<null>();
+        if _state < 2 {{ _state = await _guestPark(_scope, _subtask, u32(1)); }}
+        if _state != 2 {{
+            {cancelled}const _cancelled = _guestDeferred<null>();
             _cancelled.cancel();
             await _cancelled.future();
             _invalid();
-        }
+        }}
+    }}
+"#
+    )
+}
+
+// Owned arguments are already encoded while the coroutine is queued.
+// A pre-poll cancellation runs no coroutine defer, so its task owns the
+// prepared region until the first poll transfers that duty to the body.
+pub(super) const PREPARE: &str = r#"fn _guestPrepare<T>(base: u32, started: Shared<bool>,
+    pending: _GuestFuture<T>, discard: fn(): void): _GuestFuture<T> {
+    match pending.task() {
+        task: _GuestTask => {
+            if task.pending() {
+                const scope = _guestReserve(base, task.id());
+                task.onFinish(() => {
+                    if !_guestRead(started, value => value) {
+                        discard();
+                        _guestRelease(scope);
+                    }
+                });
+                return _guestOwn(pending);
+            }
+        },
+        null => {}
     }
+    discard();
+    _rewind(base);
+    return pending;
+}
+
 "#;
 
 pub(super) const LOCAL: &str = r#"fn _guestEnter(): u64 => unsafe _guestTaskMark();
 fn _guestExit(mark: u64) { unsafe _guestTaskFinish(mark); }
-fn _guestSuspend(block: bool): u32 => u32(0);
-fn _guestSave(step: fn(u32, u32, u32): u32): void => _invalid();
-fn _guestSignal(kind: u32, handle: u32, payload: u32): void => _invalid();
-fn _guestResume(kind: u32, handle: u32, payload: u32): u32 => panic("unexpected WIT callback");
-fn _guestCancelled(): void => _invalid();
+fn _guestSuspend(block: bool): u32 => block ? u32(0) : u32(1);
+fn _guestSignal(kind: u32, handle: u32, payload: u32) {
+    if kind != 0 { _invalid(); }
+}
 
 "#;
 
-pub(super) const IMPORTS: &str = r#"import { Context as _GuestContext } from "std/context";
-import native fn _taskCancel(): void from "wasm/teyra.wit" as "taskCancel";
-import native fn _guestBlock(): void from "wasm/teyra.wit" as "guestBlock";
-import native fn _guestUnblock(): void from "wasm/teyra.wit" as "guestUnblock";
+pub(super) const IMPORTS: &str = r#"import native fn _channelPoll(setId: u32, at: u32): u32 from "wasm/teyra.wit" as "channelPoll";
 import {
     Deferred as _GuestDeferred, deferred as _guestDeferred,
     Task as _GuestTask, ownFuture as _guestOwn, currentTaskId as _guestCurrentTaskId
@@ -56,6 +93,7 @@ pub(super) const WAITS: &str = r#"struct _GuestWaiter {
 struct _GuestLoop {
     setId: u32;
     event: u32;
+    hostEnd: u32;
     regions: _GuestRegion[];
     waiting: _GuestWaiter[];
     owned: _GuestTransfer[];
@@ -68,16 +106,17 @@ struct _GuestRegion {
 struct _GuestTransfer {
     ticket: u64;
     handle: u32;
-    drop: fn(u32): void;
+    drop: fn(u32, u32): void;
     delivered: bool;
+    pinned: bool;
+    code: u32;
 }
 fn _guestLoop(): _GuestContext<Shared<_GuestLoop>> => _GuestContext<Shared<_GuestLoop>>.typed();
-fn _guestCancelled(): void => unsafe _taskCancel();
 
 fn _guestEnter(): u64 {
     const mark = unsafe _guestTaskMark();
     const state = _guestShare(new _GuestLoop {
-        setId: u32(0), event: _allocate(8), regions: [], waiting: [], owned: []
+        setId: u32(0), event: _allocate(8), hostEnd: u32(0), regions: [], waiting: [], owned: []
     });
     if !_guestLoop().initDefault(state, () => {}) { _invalid(); }
     return mark;
@@ -93,7 +132,7 @@ fn _guestExit(mark: u64) {
     while true {
         const tail = _guestWrite(loopState, state => state.owned.pop());
         match tail {
-            item: _GuestTransfer => { item.drop(item.handle); },
+            item: _GuestTransfer => { _guestFinishTransfer(item, true); },
             null => { break; }
         }
     }
@@ -106,18 +145,39 @@ fn _guestExit(mark: u64) {
 
 // A unique task ID prevents stale completions from closing a reused handle,
 // even across invocations of this instance.
-fn _guestDelivered(): u64 {
+fn _guestDelivered(code: u32): u64 {
     const ticket = _guestCurrentTaskId() ?? u64(0);
     _guestWrite(_guestLoop().require(), state => {
         for (let i = 0; i < state.owned.length; i += 1) {
             if state.owned[i].ticket == ticket {
                 state.owned[i].delivered = true;
+                state.owned[i].code = code;
                 return;
             }
         }
         _invalid();
     });
     return ticket;
+}
+
+// The event may have transferred an owned item even if the coroutine is
+// cancelled before it can consume its wakeup. Record the code immediately.
+fn _guestCopyEvent(loopState: &Shared<_GuestLoop>, handle: u32, code: u32) {
+    _guestWrite(loopState, state => {
+        for (let i = 0; i < state.owned.length; i += 1) {
+            if state.owned[i].handle == handle {
+                state.owned[i].code = code;
+                return;
+            }
+        }
+        _invalid();
+    });
+}
+
+fn _guestFinishTransfer(transfer: &_GuestTransfer, abort: bool): u32 {
+    if abort { transfer.drop(transfer.handle, transfer.code); }
+    if transfer.pinned { _guestReleaseTicket(_guestLoop().require(), transfer.ticket); }
+    return transfer.handle;
 }
 
 fn _guestDetach(ticket: u64, abort: bool): _GuestTransfer | null {
@@ -138,26 +198,29 @@ fn _guestDetach(ticket: u64, abort: bool): _GuestTransfer | null {
 }
 
 fn _guestTake(ticket: u64): u32 => match _guestDetach(ticket, false) {
-    transfer: _GuestTransfer => transfer.handle,
+    transfer: _GuestTransfer => _guestFinishTransfer(transfer, false),
     null => panic("expired WIT transfer")
 };
 
 fn _guestAbort(ticket: u64) {
     match _guestDetach(ticket, true) {
-        transfer: _GuestTransfer => { transfer.drop(transfer.handle); },
+        transfer: _GuestTransfer => { _guestFinishTransfer(transfer, true); },
         null => {}
     }
 }
 
-fn _guestWatch<T>(handle: u32, close: fn(u32): void, pending: _GuestFuture<T>): _GuestFuture<T> {
+fn _guestWatch<T>(handle: u32, close: fn(u32, u32): void, pending: _GuestFuture<T>,
+    pinned: bool, base: u32): _GuestFuture<T> {
     match pending.task() {
         task: _GuestTask => {
             if task.pending() {
                 // Claim before the first poll, including pre-start cancellation.
                 const ticket = task.id();
+                if pinned { _guestReserve(base, ticket); }
                 _guestWrite(_guestLoop().require(), state => {
                     state.owned.push(new _GuestTransfer {
-                        ticket: ticket, handle: handle, drop: _guestClone(close), delivered: false
+                        ticket: ticket, handle: handle, drop: _guestClone(close),
+                        delivered: false, pinned: pinned, code: u32(4294967295)
                     });
                 });
                 task.onFinish(() => { _guestAbort(ticket); });
@@ -166,16 +229,38 @@ fn _guestWatch<T>(handle: u32, close: fn(u32): void, pending: _GuestFuture<T>): 
         },
         null => {}
     }
-    close(handle);
+    close(handle, u32(4294967295));
+    if pinned { _rewind(base); }
     return pending;
 }
+
+// A synchronous nested import may wake a suspended sibling whose result
+// needs fresh storage. Never rewind past such an allocation while the
+// sibling can still read it, even if it arrived during the nested call.
+fn _guestHostAllocation() {
+    match _guestLoop().get() {
+        loopState: Shared<_GuestLoop> => {
+            _guestWrite(loopState, state => {
+                if state.regions.length > 0 { state.hostEnd = _mark(); }
+            });
+        },
+        null => {}
+    }
+}
+
+fn _guestMayRewind(offset: u32): bool => match _guestLoop().get() {
+    loopState: Shared<_GuestLoop> => _guestRead(loopState, state => state.hostEnd <= offset),
+    null => true
+};
 
 // Seal the input and result slots before entering the host. An incoming
 // cabi_realloc may extend the arena on behalf of *any* suspended operation.
 // Reclaim a completed suffix only when its end still matches the cursor.
 fn _guestAcquire(base: u32): Shared<_GuestLoop> {
+    return _guestReserve(base, _guestCurrentTaskId() ?? u64(0));
+}
+fn _guestReserve(base: u32, ticket: u64): Shared<_GuestLoop> {
     const loopState = _guestLoop().require();
-    const ticket = _guestCurrentTaskId() ?? u64(0);
     if ticket == 0 { _invalid(); }
     const end = _mark();
     _guestWrite(loopState, state => {
@@ -185,7 +270,9 @@ fn _guestAcquire(base: u32): Shared<_GuestLoop> {
 }
 
 fn _guestRelease(loopState: &Shared<_GuestLoop>) {
-    const ticket = _guestCurrentTaskId() ?? u64(0);
+    _guestReleaseTicket(loopState, _guestCurrentTaskId() ?? u64(0));
+}
+fn _guestReleaseTicket(loopState: &Shared<_GuestLoop>, ticket: u64) {
     _guestWrite(loopState, state => {
         let i = state.regions.length - 1;
         while i >= 0 && state.regions[i].ticket != ticket { i -= 1; }
@@ -194,8 +281,9 @@ fn _guestRelease(loopState: &Shared<_GuestLoop>) {
         while state.regions.length > 0 {
             const last = state.regions.length - 1;
             if state.regions[last].ticket != 0 { break; }
-            if last == 0 || state.regions[last].end == _mark() {
-                _rewind(state.regions[last].base);
+            if last == 0 { state.hostEnd = u32(0); }
+            if last == 0 || (state.regions[last].end == _mark() && state.regions[last].base >= state.hostEnd) {
+                unsafe _rewindRaw(state.regions[last].base);
             }
             state.regions.pop();
         }
@@ -230,20 +318,6 @@ fn _guestRemove(loopState: &Shared<_GuestLoop>, handle: u32): _GuestWaiter | nul
     });
 }
 
-// WAIT and YIELD return control to the host. Backpressure keeps other
-// entries from overwriting the arena, but allows the callback itself.
-struct _GuestResume { step: fn(u32, u32, u32): u32; }
-fn _guestSaved(): _GuestContext<_GuestResume> => _GuestContext<_GuestResume>.typed();
-fn _guestSave(step: fn(u32, u32, u32): u32) {
-    if !_guestSaved().initDefault(new _GuestResume { step: step }, () => {}) { _invalid(); }
-    unsafe _guestBlock();
-}
-fn _guestResume(kind: u32, handle: u32, payload: u32): u32 {
-    const saved = _guestSaved().require();
-    if !_guestSaved().clearDefault() { _invalid(); }
-    unsafe _guestUnblock();
-    return saved.step(kind, handle, payload);
-}
 fn _guestSuspend(block: bool): u32 {
     const loopState = _guestLoop().require();
     const setId = _guestRead(loopState, state => state.waiting.length == 0 ? u32(0) : state.setId);
@@ -262,7 +336,9 @@ fn _guestSignal(kind: u32, handle: u32, payload: u32) {
     const loopState = _guestLoop().require();
     match _guestRemove(loopState, handle) {
         pending: _GuestWaiter => {
-            if kind != pending.expected || !pending.signal.resolve(payload) { _invalid(); }
+            if kind != pending.expected { _invalid(); }
+            if kind != 1 { _guestCopyEvent(loopState, handle, payload); }
+            if !pending.signal.resolve(payload) { _invalid(); }
         },
         null => { _invalid(); }
     }

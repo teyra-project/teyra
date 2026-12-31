@@ -9,6 +9,11 @@ struct Layout {
     retptr: bool,
     result: Option<WasmType>,
 }
+impl Layout {
+    fn owned_args(&self, guest: &Guest<'_>) -> bool {
+        self.fields.iter().any(|(_, ty)| guest.ty(*ty).own)
+    }
+}
 
 fn signature(lanes: &[WasmType], result: Option<WasmType>) -> String {
     let params = lanes
@@ -187,12 +192,15 @@ impl Guest<'_> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let call = self.caller(i, &lowering, &args, f.result, true)?;
-                let body = format!(
-                    "({parameters}): {} {{\n{call}}}\n\n",
-                    output.unwrap_or("void"),
-                );
+                let owns = lowering.owned_args(self);
+                let returns = if owns {
+                    format!("_GuestFuture<{}>", output.unwrap_or("null"))
+                } else {
+                    output.unwrap_or("void").to_owned()
+                };
+                let body = format!("({parameters}): {returns} {{\n{call}}}\n\n");
                 self.g.reserve(body.len())?;
-                self.async_imports.push((method, body));
+                self.async_imports.push((method, body, owns));
             }
         }
         Ok(())
@@ -369,7 +377,7 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
 "#,
             );
         } else if result.is_some() {
-            writeln!(body, "    const _value = {call};\n{finish}")?;
+            write!(body, "    const _value = {call};\n{finish}")?;
         } else {
             writeln!(body, "    {call};\n{finish}")?;
         }
@@ -397,6 +405,42 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
             .transfer(&[(0, t)], 1, lift)?
             .replace("_area", "_reply")
             .replace("_slots", "_result"))
+    }
+
+    // Schedule only the canonical call. The wrapper owns its parameter
+    // region even before the coroutine's first poll. Its early cancellation
+    // path visits only the active owned fields of the encoded arguments.
+    fn prepare_import(
+        &self,
+        body: &mut String,
+        layout: &Layout,
+        id: usize,
+        result: Option<Type>,
+    ) -> Result<()> {
+        let mut addresses = vec!["_area"];
+        if !layout.indirect {
+            addresses.push("_slots");
+        }
+        if result.is_some() {
+            addresses.push("_reply");
+        }
+        let arguments = addresses.join(", ");
+        let parameters = addresses.join(": u32, ");
+        let output = result.map_or("void", |ty| self.ty(ty).text.as_str());
+        writeln!(
+            body,
+            "    const _started = _guestShare(false);\n    const _pending = _scheduled{id}(_guestClone(_started), {arguments});\n    return _guestPrepare(_saved, _started, _pending, () => {{ _guestDiscardArgs{id}(_area); }});\n}}\n\nfn _guestDiscardArgs{id}(_area: u32) {{"
+        )?;
+        for (offset, ty) in &layout.fields {
+            if self.ty(*ty).own {
+                writeln!(body, "    _discard{}(_area + {offset});", self.ty(*ty).stem)?;
+            }
+        }
+        writeln!(
+            body,
+            "}}\n\nasync fn _scheduled{id}(_started: Shared<bool>, {parameters}: u32): {output} {{\n    _guestWrite(_started, started => {{ started = true; }});\n    const _scope = _guestLoop().require();"
+        )?;
+        Ok(())
     }
 
     fn caller(
@@ -438,11 +482,15 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
         let name = if asynchronous { "_asyncCall" } else { "_call" };
         let call = format!("unsafe {name}{id}({})", values.join(", "));
         if asynchronous {
-            body.push_str(
-                "    const _scope = _guestAcquire(_saved);\n    defer { _guestRelease(_scope); }\n",
-            );
+            let prepared = layout.owned_args(self);
+            if prepared {
+                self.prepare_import(&mut body, layout, id, result)?;
+            } else {
+                body.push_str("    const _scope = _guestAcquire(_saved);\n");
+            }
+            body.push_str("    defer { _guestRelease(_scope); }\n");
             writeln!(body, "    const _status = {call};")?;
-            body.push_str(tasks::AWAIT_SUBTASK);
+            body.push_str(&tasks::await_subtask(id, prepared));
         } else if let Some(ty) = layout.result {
             writeln!(
                 body,

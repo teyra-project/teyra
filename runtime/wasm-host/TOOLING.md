@@ -93,12 +93,12 @@ example runs on macOS and Linux.
 | --- | --- | --- |
 | `direct` | Scalar control flow, checked arithmetic and multi-memory without LLVM | Node with multi-memory and Teyra |
 | `llvm` | Checked 64-bit arithmetic at `--wasm-opt 0`, `1`, `2`, `3`, `s`, `z`, scalar execution and multi-memory | Clang with a wasm32 target and linker |
-| `web` | Browser ESM bindings in Node and TypeScript declarations | wasm-tools, jco and tsc |
+| `web` | Browser ESM bindings, delayed JavaScript imports and TypeScript declarations | Node with JSPI, wasm-tools, jco and tsc |
 | `component` | WIT checks, WAC, guest libraries, WASI profiles and browser ESM in Node | WASI SDK, wasm-tools, wasmtime, wac and jco. A configured provider also exercises embedded linking. |
 | `link` | PIC import checks, guest aliases, stack limits and `dlopen` | WASI SDK, wasm-tools and wasmtime. Set a provider for the in-process path. |
 | `runtime` | Native host, linked instances and async calls | Native compiler, provider and wasm-tools |
 | `bindings` | Host code generation and calls with resources and streams | Runtime dependencies and WIT generator |
-| `guest` | Guest adapter, generated host, composition and browser ESM | Host and generator, WASI SDK Clang, wasm-tools, wasmtime, wac and jco |
+| `guest` | Guest adapter, generated host, composition, suspended transfers and browser ESM | Host and generator, WASI SDK Clang, wasm-tools, wasmtime, wac and jco |
 | `rust` | Provider library unit tests | Local Rust, Cargo and cached dependencies |
 
 ```sh
@@ -134,7 +134,9 @@ listed in the package's `bin.jco` entry, such as
 `node_modules/@bytecodealliance/jco/dist/jco.js`. Teyra runs `.js`, `.mjs` and
 `.cjs` entries with Node directly. Shell launchers such as `jco.cmd` are unnecessary.
 
-The `web` tests run offline in Node. They do not launch a browser. Set `TEYRA_TSC`
+The `web` tests run offline in Node. They do not launch a browser. JSPI is a
+requirement for the delayed import tests. Ordinary browser packages built
+without the asynchronous selectors do not require JSPI. Set `TEYRA_TSC`
 to your TypeScript executable or `node_modules/typescript/lib/tsc.js`. If omitted,
 the helper looks beside a local `TEYRA_JCO` installation in `node_modules` before
 trying `tsc` on the search path.

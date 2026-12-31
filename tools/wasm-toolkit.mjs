@@ -105,6 +105,8 @@ function check(selected, { env, clang, output }) {
     node() {
       // (module (memory 0) (memory 0))
       if (!WebAssembly.validate(Buffer.from('0061736d0100000005050200000000', 'hex'))) fail('Node needs multi-memory')
+      if (selected.includes('web') && (typeof WebAssembly.Suspending !== 'function' ||
+          typeof WebAssembly.promising !== 'function')) fail('the full web tests need Node with WebAssembly JSPI')
       return process.version
     },
     teyra() {
@@ -116,7 +118,7 @@ function check(selected, { env, clang, output }) {
         const commands = inspect(env.TEYRA, 'component', '--help')
         if (needed.has('generator')) features(commands, 'bindings', '--guest')
         if (selected.includes('component')) features(commands, 'shared', 'web')
-        if (selected.includes('web')) features(commands, 'web', '--sync', '--multi-memory')
+        if (selected.includes('web')) features(commands, 'web', '--sync', '--multi-memory', '--async-import', '--async-export')
         if (selected.includes('link')) features(commands, '--stack-size')
       }
       return info
@@ -146,7 +148,9 @@ function check(selected, { env, clang, output }) {
       const tool = env.TEYRA_JCO || 'jco'
       const cmd = /\.[cm]?js$/.test(tool) ? [env.TEYRA_NODE, tool] : [tool]
       const info = version(...cmd)
-      features(inspect(...cmd, 'transpile', '--help'), '--instantiation', '--no-wasi-shim', '--no-nodejs-compat', '--multi-memory')
+      const flags = inspect(...cmd, 'transpile', '--help')
+      features(flags, '--instantiation', '--no-wasi-shim', '--no-nodejs-compat', '--multi-memory')
+      if (selected.includes('web')) features(flags, '--async-mode', 'jspi', '--async-imports', '--async-exports')
       return info
     },
     tsc() {

@@ -80,7 +80,8 @@ updated value back as a hidden result. A single update with a `void`
 return works with the default features. Use `--wasm-features multivalue`
 or add `multivalue` to the entry file feature list if a function also
 returns a value or updates multiple arguments. External scalars always
-cross the boundary by value.
+cross the boundary by value. See [direct value exports](#direct-value-exports)
+for records, strings, lists, options, variants and results.
 
 A page holds 64 KiB. Up to 15 extra memories can reserve a combined maximum
 of 2048 pages. Adding a memory enables multi-memory and makes the primary
@@ -263,7 +264,7 @@ runtime can directly load `service.wasm`.
 
 | Operation | Tool or configuration |
 | --- | --- |
-| Direct core build | Teyra alone for the supported scalar and memory operations |
+| Direct core build | Teyra alone, including direct value exports |
 | LLVM with owned data | `WASI_SDK_PATH` pointing to the SDK root, or `TEYRA_CLANG` pointing to its Clang with matching libc and builtins |
 | WIT validation and wrapping | `wasm-tools` or `WASM_TOOLS` |
 | Bindings | `teyra-wit-bindgen` beside Teyra, on PATH or `TEYRA_WIT_BINDGEN` |
@@ -277,11 +278,79 @@ running from the CLI. The embedded API grants no implicit WASI imports.
 Resource ownership, stream polling, cooperative asynchronous calls, quotas
 and linking restrictions are described in the [runtime guide](runtime/wasm-host/README.md).
 
-The direct emitter accepts checked scalar functions, branches, loops, matches,
-direct calls, scalar default arguments, read-only scalar references,
-mutable scalar arguments, literal panic traps and named memory operations.
-It diagnoses unsupported syntax. Use LLVM for generated guests,
-owned arrays, records and strings. Core multi-memory, the
-Component Model and WASI are independent capabilities. Browser support
+The direct emitter supports branches, loops, checked matches, static calls,
+default arguments, scalar and aggregate borrows, panic traps and named
+memory operations. It diagnoses unsupported syntax. Generated guest
+adapters and inferred component builds still use LLVM. Core multi-memory,
+the Component Model and WASI are independent capabilities. Browser support
 for optional proposals varies. See the [Component Model book](https://component-model.bytecodealliance.org/)
 and [canonical ABI](https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md).
+
+## Direct value exports
+
+Direct functions can work with records, generic structs, tuples, fixed and
+dynamic arrays, UTF-16 strings, nullable values, data-carrying enums and
+`Result`. Nested copies share storage until a write detaches the affected
+path. The module owns its allocator and releases temporary values at scope
+boundaries, including loop exits and early returns. Its primary memory grows
+up to 16 pages (1 MiB). Static literals, incoming buffers, live values and
+outgoing buffers must fit together. Out-of-bounds access and allocation
+failure trap. Named memories are independent of this allocator.
+
+Use `export native fn` with by-value parameters. Host function imports still
+use scalars. Set `@wasm(backend: "direct", primary: "export")` when exporting
+aggregate values, especially alongside named memories. For a component,
+provide the corresponding WIT world explicitly. The example below needs
+`wasm-tools` to wrap the core module and Wasmtime to run it.
+
+```sh
+teyra component build compiler/tests/fixtures/wasm/direct_abi.te \
+  --wit compiler/tests/fixtures/wasm/direct_abi.wit --world api \
+  --wasm-backend direct --prod -o values.wasm
+teyra component run values.wasm --invoke 'handle(label("hello"))'
+# ok(label("✓hello"))
+```
+
+The [source](compiler/tests/fixtures/wasm/direct_abi.te) and
+[WIT world](compiler/tests/fixtures/wasm/direct_abi.wit) also show a
+`result` containing a variant whose payload is a list of records. A
+component runtime handles allocation, encoding and post-return.
+
+For a raw core caller, follow the wasm32 canonical ABI.
+
+* Flatten up to 16 argument lanes. Larger parameter lists use a pointer
+  to an aligned record. A result with multiple lanes returns a pointer.
+  Records preserve field order. Arrays use a pointer and an element
+  count. Fixed arrays also check the exact length.
+* Strings cross the boundary as a pointer and UTF-8 byte count. Invalid
+  UTF-8 and unpaired UTF-16 surrogates cannot cross this boundary.
+  Internal string offsets count UTF-16 units.
+* Enum cases use zero-based declaration order. Nullable unions map to
+  `option`, with `none` at zero. For `result`, zero means `ok` and one means
+  `err`. Other unions and recursive public layouts are unsupported.
+* Allocate each input buffer with `cabi_realloc(0, 0, alignment, bytes)`.
+  A nonempty range must fit in one live allocation. Input buffers are
+  consumed by the next aggregate call, including calls that trap while
+  lifting. Reacquire views of `memory.buffer` after possible growth.
+* Copy an indirect result before calling `cabi_post_<export>(pointer)`
+  exactly once. A pending result blocks other calls and allocations.
+  The wrong pointer, wrong export or a second post-return traps.
+  Aggregate calls cannot reenter from a suspended host import.
+
+For example, given the core instance exports `e` and the `echo` function
+in the source above, a JavaScript caller can round-trip a string as follows.
+
+```js
+const data = new TextEncoder().encode("α🙂")
+const input = e.cabi_realloc(0, 0, 1, data.length)
+new Uint8Array(e.memory.buffer, input, data.length).set(data)
+const result = e.echo(input, data.length)
+try {
+  const view = new DataView(e.memory.buffer)
+  const start = view.getUint32(result, true)
+  const length = view.getUint32(result + 4, true)
+  console.log(new TextDecoder().decode(new Uint8Array(e.memory.buffer, start, length)))
+} finally {
+  e.cabi_post_echo(result)
+}
+```

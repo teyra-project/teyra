@@ -632,6 +632,65 @@ export async fn probe(): u32 {
   assert.equal(invoke('linked', 'probe()'), '1')
 })
 
+test('late subtask cancellation releases a returned reader before the caller resumes', guest, t => {
+  const { write, generate, component, invoke } = project(t)
+  write('world.wit', `package tests:late;
+world service {
+    export fresh: async func() -> stream<u8>;
+    export state: func() -> u32;
+}`)
+  write('service.te', `import { WitStream, WitStreamWriter, WitStreamWrite } from "./provider";
+import { Context } from "std/context";
+
+async fn tick(n: u32): u32 => n + 1;
+export async fn fresh(): WitStream {
+    let n = u32(0);
+    while n < 17 { n = await tick(n); }
+    let pair = WitStream.pipe();
+    Context<WitStreamWriter>.typed().initDefault(pair.takeWriter(), () => {});
+    return pair.takeReader();
+}
+export fn state(): u32 {
+    const key = Context<WitStreamWriter>.typed();
+    if !key.has() { return u32(0); }
+    const writer = key.require();
+    key.clearDefault();
+    const status = writer.tryWrite(u8(9));
+    writer.close();
+    return match status { WitStreamWrite.Closed => u32(1), _ => u32(2) };
+}`)
+  generate('provider', './service')
+  write('world.wit', `package tests:driver;
+world app {
+    import fresh: async func() -> stream<u8>;
+    import state: func() -> u32;
+    export probe: async func(turns: u32) -> u32;
+}`)
+  write('main.te', `import { freshAsync, state } from "./api";
+async fn step(n: u32): u32 => n + 1;
+export async fn probe(turns: u32): u32 {
+    const task = freshAsync();
+    let n = u32(0);
+    while n < turns { n = await step(n); }
+    if task.cancel() { return state(); }
+    const item = await task;
+    item.release();
+    return state() + 10;
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  // Include each scheduling window without pinning the exact turn at
+  // which the cooperative scheduler delivers a subtask completion.
+  const phases = new Set()
+  for (const n of [1, 8, 14, 15, 16, 17, 20, 24, 30, 31, 32, 48, 80]) {
+    const status = invoke('linked', 'probe(' + n + ')')
+    assert.ok(['0', '1', '11'].includes(status), 'reader still open at turn ' + n + ': ' + status)
+    phases.add(status)
+  }
+  // No reader created, returned reader discarded, reader explicitly consumed.
+  assert.deepEqual(phases, new Set(['0', '1', '11']))
+})
+
 test('nested stream handles transfer once across cancellation races', guest, t => {
   const { write, generate, invoke, component } = project(t)
   // Wasmtime transfers non-numeric payloads between separate components.

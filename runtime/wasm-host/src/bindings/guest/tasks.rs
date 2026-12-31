@@ -9,27 +9,62 @@ import native fn _subtaskDrop(handle: u32): void from "wasm/teyra.wit" as "subta
 // GuestImportAsync returns a packed status. Only an immediate Returned
 // carries no handle. Otherwise the terminal event has to be received (or a
 // synchronous cancellation acknowledged) before dropping the handle.
-pub(super) fn await_subtask(id: usize, prepared: bool) -> String {
-    let on_cancel = if prepared {
-        format!("if (unsafe _subtaskCancel(_subtask)) == 3 {{ _guestDiscardArgs{id}(_area); }}")
-    } else {
-        "unsafe _subtaskCancel(_subtask);".to_owned()
-    };
+pub(super) fn await_subtask(id: usize, prepared: bool, owned_result: Option<&str>) -> String {
     let cancelled = if prepared {
         format!("if _state == 3 {{ _guestDiscardArgs{id}(_area); }}\n            ")
     } else {
         String::new()
     };
+    // Cancellation may race with a Returned result or a StartCancelled
+    // notification. Both may already be in the wakeup queue. Reclaim the
+    // correct side of the transfer before dropping the subtask and region.
+    let waiting = if prepared || owned_result.is_some() {
+        let mut cleanup = String::new();
+        if prepared {
+            cleanup.push_str(&format!(
+                "\n                    if _terminal == 3 {{ _guestDiscardArgs{id}(_area); }}"
+            ));
+        }
+        if let Some(stem) = owned_result {
+            cleanup.push_str(&format!(
+                "\n                    if _terminal == 2 {{ _discard{stem}(_reply); }}"
+            ));
+        }
+        format!(
+            r#"const _resumed = _guestShare(false);
+            const _wake = _guestPark(_scope, _subtask, u32(1));
+            defer {{
+                if !_guestRead(_resumed, value => value) {{
+                    let _terminal = u32(0);
+                    if _guestRemove(_scope, _subtask) != null {{
+                        _terminal = unsafe _subtaskCancel(_subtask);
+                    }} else {{
+                        _terminal = match _wake.poll() {{
+                            _GuestPoll.Ready(status) => status,
+                            _ => u32(0)
+                        }};
+                    }}{cleanup}
+                }}
+            }}
+            _state = await _guestClone(_wake);
+            _guestWrite(_resumed, value => {{ value = true; }});"#
+        )
+    } else {
+        r#"defer {
+                if _guestRemove(_scope, _subtask) != null { unsafe _subtaskCancel(_subtask); }
+            }
+            _state = await _guestPark(_scope, _subtask, u32(1));"#
+            .to_owned()
+    };
     format!(
         r#"    if _status != 2 {{
         const _subtask = _status >> 4;
         if _subtask == 0 {{ _invalid(); }}
-        defer {{
-            if _guestRemove(_scope, _subtask) != null {{ {on_cancel} }}
-            unsafe _subtaskDrop(_subtask);
-        }}
+        defer {{ unsafe _subtaskDrop(_subtask); }}
         let _state = _status & 15;
-        if _state < 2 {{ _state = await _guestPark(_scope, _subtask, u32(1)); }}
+        if _state < 2 {{
+            {waiting}
+        }}
         if _state != 2 {{
             {cancelled}const _cancelled = _guestDeferred<null>();
             _cancelled.cancel();

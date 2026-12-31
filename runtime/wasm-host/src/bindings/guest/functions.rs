@@ -496,7 +496,10 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
             }
             body.push_str("    defer { _guestRelease(_scope); }\n");
             writeln!(body, "    const _status = {call};")?;
-            body.push_str(&tasks::await_subtask(id, prepared));
+            let owned_result = result
+                .filter(|ty| self.ty(*ty).own)
+                .map(|ty| self.ty(ty).stem.as_str());
+            body.push_str(&tasks::await_subtask(id, prepared, owned_result));
         } else if let Some(ty) = layout.result {
             writeln!(
                 body,

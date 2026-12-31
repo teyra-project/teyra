@@ -779,3 +779,25 @@ for (const backend of backends) {
     assert.equal(e.repeat(5000), 20000)
   })
 }
+
+if (backends.includes('direct')) {
+  test('direct separates owned copies and keeps scoped shared access and weak lifetimes sound', t => {
+    const source = readFileSync(new URL('direct_memory.te', valueFixtures), 'utf8')
+    const e = localCalls(t, 'direct', source)
+    for (let n = -128; n <= 128; ++n) {
+      assert.equal(e.box(n), 2 * n + 36)
+      assert.equal(e.optional(n), 2 * n + 11)
+      assert.equal(e.shared(n), 3 * n + 4)
+      assert.equal(e.handles(n), n + 1)
+      assert.equal(e.reuse(n), n + 2)
+      assert.equal(e.other(n), 7 * n + 14)
+      assert.equal(e.moved(n), 2 * n + 5)
+      assert.equal(e.wide(n + 0.5), 2 * n + 1.25)
+    }
+    assert.equal(e.held(20000), 20000)
+    assert.equal(e.repeat(10000), 30000)
+    assert.throws(() => e.conflict(1), WebAssembly.RuntimeError)
+    assert.throws(() => e.writer(1), WebAssembly.RuntimeError)
+    assert.equal(e.repeat(10000), 30000)
+  })
+}

@@ -73,8 +73,21 @@ static unsigned char *array_inline_data(VArr *a) {
 static int array_is_inline(const VArr *a) {
     return a && a->data==(const unsigned char *)a+array_inline_offset();
 }
+/* The six-word public header is unchanged. When a hosted array leaves
+   inline storage, the unused inline slot records how many cells precede
+   data. cap is the contiguous capacity at data, including live cells.
+   The drop queue can reuse cap without losing the allocation's base. */
+static size_t array_front(const VArr *a) {
+    if (array_is_inline(a)) return 0;
+    size_t cells;
+    memcpy(&cells, (const unsigned char *)a + array_inline_offset(), sizeof(cells));
+    return cells;
+}
+static void array_set_front(VArr *a, size_t cells) {
+    memcpy(array_inline_data(a), &cells, sizeof(cells));
+}
 static void array_release_data(VArr *a) {
-    if(!array_is_inline(a))free(a->data);
+    if (a->data && !array_is_inline(a)) free(a->data - array_front(a) * a->width);
 }
 
 /* Hosted entrypoints enable this cache on threads whose teardown drains it.
@@ -1007,12 +1020,13 @@ VArr *vr_arr_new(const void *data, size_t len, size_t width, VClone clone, VDrop
     if(len && len>SIZE_MAX/width)vr_fail(4);
     size_t bytes=len*width,offset=array_inline_offset();
     int inline_data=bytes<=VR_INLINE_ARRAY_LIMIT;
-    size_t tail=inline_data?(bytes?bytes:1):1;
+    size_t tail=inline_data && bytes>sizeof(size_t)?bytes:sizeof(size_t);
     if(offset>SIZE_MAX-tail)vr_fail(4);
     VArr *a=take_array(inline_data?bytes:0);
     if(!a)a=allocate(1,offset+tail);
     a->len=a->cap=len;a->width=width;a->clone=clone;a->drop=drop;
     a->data=inline_data?array_inline_data(a):allocate(len,width);
+    if(!inline_data)array_set_front(a,0);
     if(len && data)memcpy(a->data,data,bytes);
     return a;
 }
@@ -1719,7 +1733,9 @@ void *vr_arr_at(VArr *a,int32_t i) {if(i<0 || (size_t)i>=a->len) vr_fail(3);retu
 static void array_reserve(VArr *a,size_t capacity) {
     if(capacity > INT32_MAX) vr_fail(4);
     if(capacity <= a->cap) return;
-    size_t next=a->cap ? a->cap : 4;
+    const size_t front = array_front(a);
+    const size_t total = a->cap + front;
+    size_t next=total ? total : 4;
     while(next < capacity) next=next > INT32_MAX/2 ? INT32_MAX : next*2;
     if(next > SIZE_MAX/a->width) vr_fail(4);
     unsigned char *data;
@@ -1727,8 +1743,14 @@ static void array_reserve(VArr *a,size_t capacity) {
         data=allocate(next,a->width);
         if(a->len)memcpy(data,a->data,a->len*a->width);
     } else {
-        data=realloc(a->data,next*a->width);if(!data)vr_fail(4);
+        data = a->data - front * a->width;
+        if (next > total) {
+            data = realloc(data, next * a->width);
+            if (!data) vr_fail(4);
+        }
+        if (front && a->len) memmove(data, data + front * a->width, a->len * a->width);
     }
+    array_set_front(a, 0);
     a->data=data;a->cap=next;
 }
 /* Array elements use ordinary eight-byte native cells. */
@@ -1737,11 +1759,12 @@ void vr_arr_append_all(VArr *a,VArr *insert) {
     size_t length=a->len+insert->len;
     /* The input is consumed. Move its buffer if the destination would
        otherwise have to allocate and copy all those same elements. */
-    if(!a->len && insert->len>a->cap && !array_is_inline(insert)) {
+    if(!a->len && insert->len>a->cap + array_front(a) && !array_is_inline(insert)) {
         array_release_data(a);
         a->data=insert->data;
         a->len=insert->len;
         a->cap=insert->cap;
+        array_set_front(a, array_front(insert));
         insert->data=NULL;
         array_release(insert);
         return;
@@ -1755,7 +1778,7 @@ void vr_arr_reserve(VArr *a,int32_t capacity) {
     if(capacity < 0) vr_fail(4);
     array_reserve(a,(size_t)capacity);
 }
-int32_t vr_arr_capacity(const VArr *a) {return (int32_t)a->cap;}
+int32_t vr_arr_capacity(const VArr *a) { return (int32_t)(a->cap + array_front(a)); }
 void vr_arr_append(VArr *a,const void *value) {
     array_reserve(a,a->len+1);
     memcpy(a->data+a->len*a->width,value,a->width);a->len++;
@@ -1765,35 +1788,121 @@ void vr_arr_push(VArr *a,const void *value) {
     if(!a->clone){memcpy(a->data+a->len*a->width,value,a->width);a->len++;return;}
     ArrayWork work={0};a->clone(a->data+a->len*a->width,value,&work);vr_clone_finish(&work);a->len++;
 }
+/* Recover the entire allocation when the last live element leaves. */
+static void array_rewind(VArr *a) {
+    size_t front = array_front(a);
+    if (!front) return;
+    a->data -= front * a->width;
+    a->cap += front;
+    array_set_front(a, 0);
+}
 void vr_arr_clear(VArr *a) {
     ArrayWork work={0};
     drop_array_elements(a,&work);
     vr_drop_finish(&work);a->len=0;
+    array_rewind(a);
 }
 void vr_arr_swap(VArr *a,int32_t first,int32_t second) {
     unsigned char *left=vr_arr_at(a,first),*right=vr_arr_at(a,second);
     for(size_t i=0;i<a->width;i++) {unsigned char value=left[i];left[i]=right[i];right[i]=value;}
 }
+/* Keep the suffix contiguous after consuming a prefix. Inline arrays have
+   at most 128 bytes, so only external buffers need a movable start. */
+static void array_consume_front(VArr *a, size_t count) {
+    size_t front = array_front(a);
+    memset(a->data, 0, count * a->width);
+    a->data += count * a->width;
+    a->len -= count;
+    a->cap -= count;
+    array_set_front(a, front + count);
+    if (!a->len) array_rewind(a);
+}
+
 /* Transfer one complete element into caller-owned, padded storage. */
 void vr_arr_remove(void *output,VArr *a,int32_t index) {
     unsigned char *slot=vr_arr_at(a,index);
     memcpy(output,slot,a->width);
+    if (index == 0 && !array_is_inline(a)) {
+        array_consume_front(a, 1);
+        return;
+    }
     memmove(slot,slot+a->width,(a->len-(size_t)index-1)*a->width);
     a->len--;
     memset(a->data+a->len*a->width,0,a->width);
 }
 static size_t slice_index(int32_t i,size_t len);
+
+/* Copying a range must keep the source independent, including when a row
+   contains strings, arrays or nested boxes. Scalar ranges need no callback. */
+static void array_extend_range(VArr *dst, const VArr *src, size_t at, size_t count) {
+    if (src->width != dst->width || at > src->len || count > src->len - at ||
+        count > INT32_MAX - dst->len) vr_fail(4);
+    if (!count) return;
+    array_reserve(dst, dst->len + count);
+    unsigned char *out = dst->data + dst->len * dst->width;
+    const unsigned char *in = src->data + at * src->width;
+    if (!src->clone) {
+        memcpy(out, in, count * src->width);
+    } else {
+        ArrayWork work = {0};
+        for (size_t i = 0; i < count; ++i) {
+            src->clone(out + i * dst->width, in + i * src->width, &work);
+        }
+        vr_clone_finish(&work);
+    }
+    dst->len += count;
+}
+
+__attribute__((visibility("hidden")))
+void vr_arr_extend(VArr *dst, const VArr *src) {
+    array_extend_range(dst, src, 0, src->len);
+}
+
+__attribute__((visibility("hidden")))
+VArr *vr_arr_slice(const VArr *src, int32_t start, int32_t end) {
+    size_t first = slice_index(start, src->len);
+    size_t last = slice_index(end, src->len);
+    VArr *out = vr_arr_new(NULL, 0, src->width, src->clone, src->drop);
+    if (first < last) array_extend_range(out, src, first, last - first);
+    return out;
+}
+
 /* The caller transfers the insertion array. Removed values transfer to result;
    both directions preserve unique ownership without invoking clone callbacks. */
 VArr *vr_arr_splice(VArr *a,int32_t start,int32_t count,VArr *insert) {
+    if (a == insert || a->width != insert->width) vr_fail(4);
     size_t at=slice_index(start,a->len);
     size_t removed=count < 0 ? 0 : (size_t)count;
     if(removed > a->len-at) removed=a->len-at;
     if(insert->len > INT32_MAX-(a->len-removed)) vr_fail(4);
     size_t length=a->len-removed+insert->len;
     VArr *result=vr_arr_new(a->data+at*a->width,removed,a->width,a->clone,a->drop);
-    array_reserve(a,length);
-    memmove(a->data+(at+insert->len)*a->width,a->data+(at+removed)*a->width,(a->len-at-removed)*a->width);
+    if (!at && removed > insert->len && !array_is_inline(a)) {
+        array_consume_front(a, removed - insert->len);
+    } else if (!at && insert->len > removed) {
+        size_t add = insert->len - removed;
+        size_t front = array_front(a);
+        if (front >= add) {
+            a->data -= add * a->width;
+            a->cap += add;
+            array_set_front(a, front - add);
+        } else {
+            array_reserve(a, length);
+            /* Split spare capacity between both ends to keep alternating
+               inserts from shifting the entire array on each operation. */
+            size_t head = array_is_inline(a) ? 0 : (a->cap - length) / 2;
+            memmove(a->data + (head + insert->len) * a->width,
+                    a->data + removed * a->width, (a->len - removed) * a->width);
+            if (head) {
+                array_set_front(a, array_front(a) + head);
+                a->data += head * a->width;
+                a->cap -= head;
+            }
+        }
+    } else {
+        array_reserve(a,length);
+        memmove(a->data+(at+insert->len)*a->width,a->data+(at+removed)*a->width,(a->len-at-removed)*a->width);
+    }
     if(insert->len) memcpy(a->data+at*a->width,insert->data,insert->len*a->width);
     array_release(insert);
     if(length < a->len) memset(a->data+length*a->width,0,(a->len-length)*a->width);
@@ -1888,6 +1997,31 @@ static VStr *ascii_string(const char *text) {
     for(size_t i=0;i<len;i++) units[i]=(unsigned char)text[i];
     VStr *s=vr_str_new(units,len);if(units!=small)free(units);return s;
 }
+/* A move transfers ownership. It must never clone or drop a row, including
+   when the row is wider than the bounded scratch space. */
+__attribute__((visibility("hidden")))
+void vr_arr_move(VArr *a, int32_t from, int32_t to) {
+    if (from < 0 || to < 0 || (size_t)from >= a->len || (size_t)to >= a->len)
+        vr_panic(ascii_string("array move index out of bounds"));
+    if (from == to) return;
+    unsigned char scratch[128];
+    if (a->width > sizeof(scratch)) {
+        int step = from < to ? 1 : -1;
+        while (from != to) {
+            vr_arr_swap(a, from, from + step);
+            from += step;
+        }
+        return;
+    }
+    size_t width = a->width;
+    unsigned char *src = a->data + (size_t)from * width;
+    unsigned char *dst = a->data + (size_t)to * width;
+    memcpy(scratch, src, width);
+    if (from < to) memmove(src, src + width, (size_t)(to - from) * width);
+    else memmove(dst + width, dst, (size_t)(from - to) * width);
+    memcpy(dst, scratch, width);
+}
+
 static void result_error(VResult *out,const char *message) {memset(out,0,sizeof(*out));out->payload.text=ascii_string(message);}
 /* Numeric conversion uses an explicit C locale, without changing the process
    locale. POSIX uselocale is thread-local and restored before returning. */

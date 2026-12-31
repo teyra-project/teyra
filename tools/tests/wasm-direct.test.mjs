@@ -754,6 +754,26 @@ for (const backend of backends) {
 }
 
 for (const backend of backends) {
+  test(backend + ' dispatches generic operators, compound writes and membership like checked calls', t => {
+    const source = readFileSync(new URL('direct_operators.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source)
+    for (let n = -32; n <= 32; ++n) {
+      assert.equal(e.ordered(n), n * 9 - 5)
+      assert.equal(e.membership(n), n + 9)
+    }
+    assert.equal(e.compound(500), 502)
+  })
+
+  test(backend + ' maps fields through closures and typed record methods in checked field order', t => {
+    const source = readFileSync(new URL('direct_field_maps.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source)
+    for (let n = -32; n <= 32; ++n) {
+      assert.equal(e.mixed(n), n + 3)
+      assert.equal(e.mapped(n), 11 * n + 34)
+    }
+    assert.equal(e.repeat(5000), 5000 * 37)
+  })
+
   test(backend + ' iterates record views in checked key order and lowers terminal match expressions', t => {
     const source = readFileSync(new URL('direct_views.te', valueFixtures), 'utf8')
     const e = localCalls(t, backend, source)
@@ -799,5 +819,52 @@ if (backends.includes('direct')) {
     assert.throws(() => e.conflict(1), WebAssembly.RuntimeError)
     assert.throws(() => e.writer(1), WebAssembly.RuntimeError)
     assert.equal(e.repeat(10000), 30000)
+  })
+}
+
+function ownedFixture(name, positive) {
+  const group = positive ? 'positive' : 'negative'
+  const path = new URL('../ownership/' + group + '/' + name + '.te', valueFixtures)
+  const text = readFileSync(path, 'utf8')
+  return '@wasm(backend:"direct")\n' +
+    text.replace('fn main()', positive ? 'fn verify()' : 'export native fn probe()')
+}
+
+if (backends.includes('direct')) {
+  test('direct projects a nullable Owned payload only after flow narrowing', t => {
+    const source = ownedFixture('owned-narrowed', true) +
+      '\nexport native fn testValue(n: int): int => projected(n);'
+    const e = localCalls(t, 'direct', source)
+    for (let n = -128; n <= 128; ++n) {
+      assert.equal(e.testValue(n), n === 0 ? -1 : 4 * n + 5)
+    }
+    const bad = project(t)
+    for (const name of ['owned-unchecked-field', 'owned-unchecked-method']) {
+      writeFileSync(bad.source, ownedFixture(name, false))
+      const result = bad.command('direct', ['check', ...args])
+      assert.equal(result.status, 1, name)
+      assert.match(result.stderr, /not present in every union alternative/)
+    }
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct reborrows an exclusive Owned payload while rejecting aliasing and moved owners', t => {
+    const source = ownedFixture('owned-ref-mut', true) +
+      '\nexport native fn testValue(n: int): int => mutate(n);'
+    const e = localCalls(t, 'direct', source)
+    for (let n = -128; n <= 128; ++n) assert.equal(e.testValue(n), 2 * n + 13)
+    const bad = project(t)
+    for (const [name, message] of [
+      ['owned-ref-mut-readonly', /borrowed for reading/],
+      ['owned-ref-mut-live', /conflicting reference remains in use/],
+      ['owned-ref-mut-alias', /exclusive reference remains in use/],
+      ['owned-ref-mut-after-move', /moved and is no longer available/],
+    ]) {
+      writeFileSync(bad.source, ownedFixture(name, false))
+      const result = bad.command('direct', ['check', ...args])
+      assert.equal(result.status, 1, name)
+      assert.match(result.stderr, message)
+    }
   })
 }

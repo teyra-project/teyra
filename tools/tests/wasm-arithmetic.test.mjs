@@ -77,3 +77,38 @@ for (const backend of backends) {
     })
   }
 }
+
+if (backends.includes('llvm')) {
+  for (const level of ['0', '3']) {
+    test('wasm32 formats narrow integers and mixed template parts at -O' + level, t => {
+      const cwd = mkdtempSync(join(tmpdir(), 'teyra-format-'))
+      t.after(() => rmSync(cwd, { recursive: true, force: true }))
+      const body = `
+import { toString } from "std/text";
+
+export native fn narrow(num: i32, small: int): i32 {
+    const text = \`А🙂\${i8(num)}|\${i16(num)}|\${small}|\${small < 0}\`;
+    return text == "А🙂-128|-128|-2147483648|true" ? 1 : 0;
+}
+
+export native fn unsignedText(byte: i32, short: i32, word: u32): i32 {
+    const text = toString(u8(byte)) + "/" + toString(u16(short)) + "/" + toString(word);
+    return text == "255/65535/4294967295" ? 1 : 0;
+}
+`
+      writeFileSync(join(cwd, 'main.te'), body)
+      const result = spawnSync(compiler, [
+        'build', 'main.te', '--target', 'wasm32-unknown-unknown', '--lib', '--prod',
+        '--wasm-backend', 'llvm', '--wasm-opt', level, '-o', 'format.wasm'
+      ], { cwd, env: { ...process.env, TEYRA_BUILD_WORKER: '0' }, encoding: 'utf8', timeout: 90000 })
+      assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+      const module = new WebAssembly.Module(readFileSync(join(cwd, 'format.wasm')))
+      assert.deepEqual(WebAssembly.Module.imports(module), [])
+      const { exports } = new WebAssembly.Instance(module)
+      assert.equal(exports.narrow(-128, -2147483648), 1)
+      assert.equal(exports.narrow(0, 0), 0)
+      assert.equal(exports.unsignedText(255, 65535, 4294967295), 1)
+      assert.equal(exports.unsignedText(255, 65535, 0), 0)
+    })
+  }
+}

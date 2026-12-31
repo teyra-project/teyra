@@ -93,6 +93,7 @@ pub(super) const WAITS: &str = r#"struct _GuestWaiter {
 struct _GuestLoop {
     setId: u32;
     event: u32;
+    hostEnd: u32;
     regions: _GuestRegion[];
     waiting: _GuestWaiter[];
     owned: _GuestTransfer[];
@@ -105,15 +106,17 @@ struct _GuestRegion {
 struct _GuestTransfer {
     ticket: u64;
     handle: u32;
-    drop: fn(u32): void;
+    drop: fn(u32, u32): void;
     delivered: bool;
+    pinned: bool;
+    code: u32;
 }
 fn _guestLoop(): _GuestContext<Shared<_GuestLoop>> => _GuestContext<Shared<_GuestLoop>>.typed();
 
 fn _guestEnter(): u64 {
     const mark = unsafe _guestTaskMark();
     const state = _guestShare(new _GuestLoop {
-        setId: u32(0), event: _allocate(8), regions: [], waiting: [], owned: []
+        setId: u32(0), event: _allocate(8), hostEnd: u32(0), regions: [], waiting: [], owned: []
     });
     if !_guestLoop().initDefault(state, () => {}) { _invalid(); }
     return mark;
@@ -129,7 +132,7 @@ fn _guestExit(mark: u64) {
     while true {
         const tail = _guestWrite(loopState, state => state.owned.pop());
         match tail {
-            item: _GuestTransfer => { item.drop(item.handle); },
+            item: _GuestTransfer => { _guestFinishTransfer(item, true); },
             null => { break; }
         }
     }
@@ -142,18 +145,39 @@ fn _guestExit(mark: u64) {
 
 // A unique task ID prevents stale completions from closing a reused handle,
 // even across invocations of this instance.
-fn _guestDelivered(): u64 {
+fn _guestDelivered(code: u32): u64 {
     const ticket = _guestCurrentTaskId() ?? u64(0);
     _guestWrite(_guestLoop().require(), state => {
         for (let i = 0; i < state.owned.length; i += 1) {
             if state.owned[i].ticket == ticket {
                 state.owned[i].delivered = true;
+                state.owned[i].code = code;
                 return;
             }
         }
         _invalid();
     });
     return ticket;
+}
+
+// The event may have transferred an owned item even if the coroutine is
+// cancelled before it can consume its wakeup. Record the code immediately.
+fn _guestCopyEvent(loopState: &Shared<_GuestLoop>, handle: u32, code: u32) {
+    _guestWrite(loopState, state => {
+        for (let i = 0; i < state.owned.length; i += 1) {
+            if state.owned[i].handle == handle {
+                state.owned[i].code = code;
+                return;
+            }
+        }
+        _invalid();
+    });
+}
+
+fn _guestFinishTransfer(transfer: &_GuestTransfer, abort: bool): u32 {
+    if abort { transfer.drop(transfer.handle, transfer.code); }
+    if transfer.pinned { _guestReleaseTicket(_guestLoop().require(), transfer.ticket); }
+    return transfer.handle;
 }
 
 fn _guestDetach(ticket: u64, abort: bool): _GuestTransfer | null {
@@ -174,26 +198,29 @@ fn _guestDetach(ticket: u64, abort: bool): _GuestTransfer | null {
 }
 
 fn _guestTake(ticket: u64): u32 => match _guestDetach(ticket, false) {
-    transfer: _GuestTransfer => transfer.handle,
+    transfer: _GuestTransfer => _guestFinishTransfer(transfer, false),
     null => panic("expired WIT transfer")
 };
 
 fn _guestAbort(ticket: u64) {
     match _guestDetach(ticket, true) {
-        transfer: _GuestTransfer => { transfer.drop(transfer.handle); },
+        transfer: _GuestTransfer => { _guestFinishTransfer(transfer, true); },
         null => {}
     }
 }
 
-fn _guestWatch<T>(handle: u32, close: fn(u32): void, pending: _GuestFuture<T>): _GuestFuture<T> {
+fn _guestWatch<T>(handle: u32, close: fn(u32, u32): void, pending: _GuestFuture<T>,
+    pinned: bool, base: u32): _GuestFuture<T> {
     match pending.task() {
         task: _GuestTask => {
             if task.pending() {
                 // Claim before the first poll, including pre-start cancellation.
                 const ticket = task.id();
+                if pinned { _guestReserve(base, ticket); }
                 _guestWrite(_guestLoop().require(), state => {
                     state.owned.push(new _GuestTransfer {
-                        ticket: ticket, handle: handle, drop: _guestClone(close), delivered: false
+                        ticket: ticket, handle: handle, drop: _guestClone(close),
+                        delivered: false, pinned: pinned, code: u32(4294967295)
                     });
                 });
                 task.onFinish(() => { _guestAbort(ticket); });
@@ -202,9 +229,29 @@ fn _guestWatch<T>(handle: u32, close: fn(u32): void, pending: _GuestFuture<T>): 
         },
         null => {}
     }
-    close(handle);
+    close(handle, u32(4294967295));
+    if pinned { _rewind(base); }
     return pending;
 }
+
+// A synchronous nested import may wake a suspended sibling whose result
+// needs fresh storage. Never rewind past such an allocation while the
+// sibling can still read it, even if it arrived during the nested call.
+fn _guestHostAllocation() {
+    match _guestLoop().get() {
+        loopState: Shared<_GuestLoop> => {
+            _guestWrite(loopState, state => {
+                if state.regions.length > 0 { state.hostEnd = _mark(); }
+            });
+        },
+        null => {}
+    }
+}
+
+fn _guestMayRewind(offset: u32): bool => match _guestLoop().get() {
+    loopState: Shared<_GuestLoop> => _guestRead(loopState, state => state.hostEnd <= offset),
+    null => true
+};
 
 // Seal the input and result slots before entering the host. An incoming
 // cabi_realloc may extend the arena on behalf of *any* suspended operation.
@@ -223,7 +270,9 @@ fn _guestReserve(base: u32, ticket: u64): Shared<_GuestLoop> {
 }
 
 fn _guestRelease(loopState: &Shared<_GuestLoop>) {
-    const ticket = _guestCurrentTaskId() ?? u64(0);
+    _guestReleaseTicket(loopState, _guestCurrentTaskId() ?? u64(0));
+}
+fn _guestReleaseTicket(loopState: &Shared<_GuestLoop>, ticket: u64) {
     _guestWrite(loopState, state => {
         let i = state.regions.length - 1;
         while i >= 0 && state.regions[i].ticket != ticket { i -= 1; }
@@ -232,8 +281,9 @@ fn _guestRelease(loopState: &Shared<_GuestLoop>) {
         while state.regions.length > 0 {
             const last = state.regions.length - 1;
             if state.regions[last].ticket != 0 { break; }
-            if last == 0 || state.regions[last].end == _mark() {
-                _rewind(state.regions[last].base);
+            if last == 0 { state.hostEnd = u32(0); }
+            if last == 0 || (state.regions[last].end == _mark() && state.regions[last].base >= state.hostEnd) {
+                unsafe _rewindRaw(state.regions[last].base);
             }
             state.regions.pop();
         }
@@ -286,7 +336,9 @@ fn _guestSignal(kind: u32, handle: u32, payload: u32) {
     const loopState = _guestLoop().require();
     match _guestRemove(loopState, handle) {
         pending: _GuestWaiter => {
-            if kind != pending.expected || !pending.signal.resolve(payload) { _invalid(); }
+            if kind != pending.expected { _invalid(); }
+            if kind != 1 { _guestCopyEvent(loopState, handle, payload); }
+            if !pending.signal.resolve(payload) { _invalid(); }
         },
         null => { _invalid(); }
     }

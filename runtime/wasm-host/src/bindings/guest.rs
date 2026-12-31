@@ -191,7 +191,7 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
     for (_, t) in wires {
         out.values(t)?;
         out.walk_handles(t, false)?;
-        if prepared {
+        if prepared || (out.drives_tasks && !out.channels.is_empty()) {
             out.walk_handles(t, true)?;
         }
     }
@@ -216,7 +216,7 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         }
     }
     source.push_str(&out.foreign);
-    source.push_str(&support::helpers());
+    source.push_str(&support::helpers(out.drives_tasks && out.waits));
     if out.drives_tasks {
         source.push_str(if out.waits {
             tasks::WAITS

@@ -79,7 +79,7 @@ fn _guestWait<T>(pending: _GuestFuture<T>, mark: u64, area: u32,
 
 /// Keep raw imports local to the generated file. The compiler supplies
 /// range-checked LLVM definitions for this namespace, not host imports.
-pub(super) fn helpers() -> String {
+pub(super) fn helpers(track_allocations: bool) -> String {
     let mut source = String::from(
         r#"import native fn _markRaw(): u32 from "wasm/teyra.cabi" as "mark";
 import native fn _rewindRaw(value: u32): void from "wasm/teyra.cabi" as "rewind";
@@ -88,14 +88,30 @@ import native fn _resizeRaw(old: u32, oldSize: u32, alignment: u32, size: u32): 
 import native fn _trapRaw(): void from "wasm/teyra.cabi" as "trap";
 "#,
     );
-    let mut helpers = String::from(
+    let mut helpers = String::from(if track_allocations {
+        r#"
+export native fn cabi_realloc(old: u32, oldSize: u32, alignment: u32, size: u32): u32 {
+    const result = unsafe _resizeRaw(old, oldSize, alignment, size);
+    _guestHostAllocation();
+    return result;
+}
+
+fn _mark(): u32 => unsafe _markRaw();
+fn _rewind(offset: u32) {
+    if _guestMayRewind(offset) { unsafe _rewindRaw(offset); }
+}
+"#
+    } else {
         r#"
 export native fn cabi_realloc(old: u32, oldSize: u32, alignment: u32, size: u32): u32 =>
     unsafe _resizeRaw(old, oldSize, alignment, size);
 
 fn _mark(): u32 => unsafe _markRaw();
 fn _rewind(offset: u32): void => unsafe _rewindRaw(offset);
-fn _allocate(size: u32): u32 => unsafe _allocateRaw(size);
+"#
+    });
+    helpers.push_str(
+        r#"fn _allocate(size: u32): u32 => unsafe _allocateRaw(size);
 fn _invalid(): void => unsafe _trapRaw();
 
 "#,

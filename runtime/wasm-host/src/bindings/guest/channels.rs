@@ -213,7 +213,6 @@ impl Guest<'_> {
                 format!("        if (code & 15) == 1 {{ return {read}.Last{received}; }}\n");
             final_write = format!("        if (code & 15) == 1 {{ return {write}.Last; }}\n");
         }
-        let retained_arg = if retry.is_empty() { "" } else { ", value" };
         let read_status = |hit: &str, miss: &str| {
             format!(
                 r#"    if {transferred} {{
@@ -224,13 +223,16 @@ impl Guest<'_> {
             )
         };
         let sync_read = read_status("        _rewind(saved);\n", "    _rewind(saved);\n");
-        let write_status = format!(
-            r#"    if {transferred} {{
+        let write_result = |restore: &str| {
+            format!(
+                r#"    if {transferred} {{
 {final_write}        return {write}.Sent;
     }}
-    if code == 1 {{ return {write}.Closed{retained}; }}
+{restore}    if code == 1 {{ return {write}.Closed{retained}; }}
     return {write}.Pending{retained};"#
-        );
+            )
+        };
+        let write_status = write_result("");
         self.block(&format!(
             r#"export struct {writer} {{
     private handle: u32;
@@ -329,7 +331,13 @@ export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(se
         let read_done = self.g.names.take(format!("{read}Done"));
         let write_done = self.g.names.take(format!("{write}Done"));
         let async_read = read_status("", "");
-        let retained_param = if retry.is_empty() { "" } else { &parameter };
+        // A sent item's handles have already moved. Lift its value only
+        // on a retryable or closed write that still owns the item.
+        let async_write = if let Some(t) = payload.filter(|t| self.ty(*t).own) {
+            write_result(&format!("    const value = _get{}(p);\n", self.ty(t).stem))
+        } else {
+            write_status
+        };
         let read_kind = if stream { 2 } else { 4 };
         let write_kind = if stream { 3 } else { 5 };
         let mut async_arg = String::new();
@@ -345,22 +353,78 @@ fn _{raw}ReadStatus(code: u32, p: u32): {read} {{
 {async_read}
 }}
 
-fn _{raw}WriteStatus(code: u32{retained_param}): {write} {{
-{write_status}
+fn _{raw}WriteStatus(code: u32, p: u32): {write} {{
+{async_write}
 }}
 
-fn _{raw}AbandonRead(handle: u32) {{
+"#
+        ))?;
+        if let Some(t) = payload.filter(|t| self.ty(*t).own) {
+            // Retain the encoded item until the completion is taken. A
+            // cancellation can win before scheduling, during a blocked copy
+            // or after delivery. Only the side owning the item may drop it.
+            let stem = &self.ty(t).stem;
+            self.block(&format!(
+                r#"fn _{raw}AbandonRead(handle: u32, p: u32, status: u32) {{
+    let code = status;
+    if _guestRemove(_guestLoop().require(), handle) != null {{ code = unsafe _{raw}CancelRead(handle); }}
+    if {transferred} {{ _discard{stem}(p); }}
+    unsafe _{raw}DropReadable(handle);
+}}
+
+fn _{raw}AbandonWrite(handle: u32, p: u32, status: u32) {{
+    let code = status;
+    if _guestRemove(_guestLoop().require(), handle) != null {{ code = unsafe _{raw}CancelWrite(handle); }}
+    if !({transferred}) {{ _discard{stem}(p); }}
+    unsafe _{raw}DropWritable(handle);
+}}
+
+export fn {reader}.readAsync(self: &move Self): _GuestFuture<{read_done}> {{
+    const base = _mark();
+    const p = _allocate({size});
+    const drop = (h: u32, status: u32) => {{ _{raw}AbandonRead(h, p, status); }};
+    return _guestWatch(self.handle, drop, _{raw}ReadAsync(self.handle, p), true, base);
+}}
+
+async fn _{raw}ReadAsync(handle: u32, p: u32): {read_done} {{
+    let code = unsafe _{raw}Read(handle, p{count});
+    if code == 4294967295 {{
+        code = await _guestPark(_guestLoop().require(), handle, u32({read_kind}));
+    }}
+    return new {read_done} {{ ticket: _guestDelivered(code), status: _{raw}ReadStatus(code, p) }};
+}}
+
+export fn {writer}.writeAsync(self: &move Self{async_arg}): _GuestFuture<{write_done}> {{
+    const base = _mark();
+    const p = _allocate({size});
+{store}    const drop = (h: u32, status: u32) => {{ _{raw}AbandonWrite(h, p, status); }};
+    return _guestWatch(self.handle, drop, _{raw}WriteAsync(self.handle, p), true, base);
+}}
+
+async fn _{raw}WriteAsync(handle: u32, p: u32): {write_done} {{
+    let code = unsafe _{raw}Write(handle, p{count});
+    if code == 4294967295 {{
+        code = await _guestPark(_guestLoop().require(), handle, u32({write_kind}));
+    }}
+    return new {write_done} {{ ticket: _guestDelivered(code), status: _{raw}WriteStatus(code, p) }};
+}}
+
+"#
+            ))?;
+        } else {
+            self.block(&format!(
+                r#"fn _{raw}AbandonRead(handle: u32, status: u32) {{
     if _guestRemove(_guestLoop().require(), handle) != null {{ unsafe _{raw}CancelRead(handle); }}
     unsafe _{raw}DropReadable(handle);
 }}
 
-fn _{raw}AbandonWrite(handle: u32) {{
+fn _{raw}AbandonWrite(handle: u32, status: u32) {{
     if _guestRemove(_guestLoop().require(), handle) != null {{ unsafe _{raw}CancelWrite(handle); }}
     unsafe _{raw}DropWritable(handle);
 }}
 
 export fn {reader}.readAsync(self: &move Self): _GuestFuture<{read_done}> {{
-    return _guestWatch(self.handle, _{raw}AbandonRead, _{raw}ReadAsync(self.handle));
+    return _guestWatch(self.handle, _{raw}AbandonRead, _{raw}ReadAsync(self.handle), false, u32(0));
 }}
 
 async fn _{raw}ReadAsync(handle: u32): {read_done} {{
@@ -372,11 +436,11 @@ async fn _{raw}ReadAsync(handle: u32): {read_done} {{
     if code == 4294967295 {{
         code = await _guestPark(loopState, handle, u32({read_kind}));
     }}
-    return new {read_done} {{ ticket: _guestDelivered(), status: _{raw}ReadStatus(code, p) }};
+    return new {read_done} {{ ticket: _guestDelivered(code), status: _{raw}ReadStatus(code, p) }};
 }}
 
 export fn {writer}.writeAsync(self: &move Self{async_arg}): _GuestFuture<{write_done}> {{
-    return _guestWatch(self.handle, _{raw}AbandonWrite, _{raw}WriteAsync(self.handle{async_value}));
+    return _guestWatch(self.handle, _{raw}AbandonWrite, _{raw}WriteAsync(self.handle{async_value}), false, u32(0));
 }}
 
 async fn _{raw}WriteAsync(handle: u32{async_arg}): {write_done} {{
@@ -388,10 +452,14 @@ async fn _{raw}WriteAsync(handle: u32{async_arg}): {write_done} {{
     if code == 4294967295 {{
         code = await _guestPark(loopState, handle, u32({write_kind}));
     }}
-    return new {write_done} {{ ticket: _guestDelivered(), status: _{raw}WriteStatus(code{retained_arg}) }};
+    return new {write_done} {{ ticket: _guestDelivered(code), status: _{raw}WriteStatus(code, p) }};
 }}
 
-export fn {read_done}.takeReader(self: &move Self): {reader} => new {reader} {{ handle: _guestTake(self.ticket) }};
+"#
+            ))?;
+        }
+        self.block(&format!(
+            r#"export fn {read_done}.takeReader(self: &move Self): {reader} => new {reader} {{ handle: _guestTake(self.ticket) }};
 export fn {write_done}.takeWriter(self: &move Self): {writer} => new {writer} {{ handle: _guestTake(self.ticket) }};
 export fn {read_done}.release(self: &move Self): {read} {{
     unsafe _{raw}DropReadable(_guestTake(self.ticket));

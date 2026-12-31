@@ -34,6 +34,17 @@ function project(t) {
   return { file, write, run, build }
 }
 
+function checkTypes(t, run, input) {
+  const bin = executable(jco)
+  const local = bin && join(dirname(bin), '..', 'typescript', 'lib', 'tsc.js')
+  const tsc = process.env.TEYRA_TSC || (local && existsSync(local) ? local : executable('tsc'))
+  return t.test('TypeScript preserves imports, results and callbacks', { skip: !tsc && 'set TEYRA_TSC' }, () => {
+    const args = ['--strict', '--noEmit', '--target', 'ESNext', '--module', 'NodeNext', input]
+    if (/\.[cm]?js$/i.test(tsc)) run(process.execPath, [tsc, ...args])
+    else run(tsc, args)
+  })
+}
+
 const counter = `(component
   (core module $store
     (memory $first (export "first") 1)
@@ -118,11 +129,7 @@ test('browser load reuses compiled modules and isolates imports, instances and m
     }
   }
 
-  const bin = executable(jco)
-  const local = bin && join(dirname(bin), '..', 'typescript', 'lib', 'tsc.js')
-  const tsc = process.env.TEYRA_TSC || (local && existsSync(local) ? local : executable('tsc'))
-  await t.test('TypeScript preserves imports, results and synchronous callbacks', { skip: !tsc && 'set TEYRA_TSC' }, () => {
-    write('client.ts', `import { load, instantiate, type ImportObject, type Root } from './consumer/index.js'
+  write('client.ts', `import { load, instantiate, type ImportObject, type Root } from './consumer/index.js'
 import { load as loadCounter, instantiate as sync } from './counter/index.js'
 import { load as loadAsync } from './async-client/index.js'
 
@@ -148,10 +155,7 @@ const pending: Promise<unknown> = sync(() => module, {})
 // @ts-expect-error --sync must instantiate synchronously
 await loadCounter(undefined, async (m, im) => new WebAssembly.Instance(m, im))
 `)
-    const args = ['--strict', '--noEmit', '--target', 'ESNext', '--module', 'NodeNext', 'client.ts']
-    if (/\.[cm]?js$/i.test(tsc)) run(process.execPath, [tsc, ...args])
-    else run(tsc, args)
-  })
+  await checkTypes(t, run, 'client.ts')
 })
 
 test('the zero-offset fix leaves copied examples and ambiguous declarations untouched', async t => {
@@ -221,4 +225,139 @@ test('production browser assets omit source paths in plain text and encoded LLVM
     }
   }
   assert.deepEqual(leaks, [])
+})
+
+// The guest traps on an immediate result. Returning 42 requires actually
+// suspending in waitable-set.wait and receiving the expected subtask event.
+const waiting = `(component
+  (import "twice" (func $twice async (param "n" u32) (result u32)))
+  (type $task (func async (param "n" u32) (result u32)))
+  (core module $heap (memory (export "m") 1))
+  (core instance $heap (instantiate $heap))
+  (alias core export $heap "m" (core memory $m))
+  (core func $run (canon lower (func $twice) (memory $m) async))
+  (core func $return (canon task.return (result u32)))
+  (core func $new (canon waitable-set.new))
+  (core func $join (canon waitable.join))
+  (core func $wait (canon waitable-set.wait (memory $m)))
+  (core func $free (canon waitable-set.drop))
+  (core func $drop (canon subtask.drop))
+  (core module $client
+    (import "h" "m" (memory 1))
+    (import "h" "run" (func $run (param i32 i32) (result i32)))
+    (import "h" "return" (func $return (param i32)))
+    (import "h" "new" (func $new (result i32)))
+    (import "h" "join" (func $join (param i32 i32)))
+    (import "h" "wait" (func $wait (param i32 i32) (result i32)))
+    (import "h" "free" (func $free (param i32)))
+    (import "h" "drop" (func $drop (param i32)))
+    (func (export "start") (param i32) (result i32) (local $id i32) (local $set i32)
+      local.get 0 i32.const 4 call $run local.tee $id i32.const 2 i32.eq if unreachable end
+      local.get $id i32.const 4 i32.shr_u local.set $id
+      local.get $id call $new local.tee $set call $join
+      (loop $resume
+        local.get $set i32.const 8 call $wait i32.const 1 i32.ne if unreachable end
+        i32.const 8 i32.load local.get $id i32.ne if unreachable end
+        i32.const 12 i32.load i32.const 2 i32.lt_u br_if $resume)
+      i32.const 12 i32.load i32.const 2 i32.ne if unreachable end
+      local.get $id i32.const 0 call $join
+      local.get $set call $free
+      local.get $id call $drop
+      i32.const 4 i32.load i32.const 2 i32.add call $return i32.const 0)
+    (func (export "resume") (param i32 i32 i32) (result i32) unreachable))
+  (core instance $i (instantiate $client
+    (with "h" (instance (export "m" (memory $m)) (export "run" (func $run))
+      (export "return" (func $return)) (export "new" (func $new))
+      (export "join" (func $join)) (export "wait" (func $wait))
+      (export "free" (func $free)) (export "drop" (func $drop))))))
+  (alias core export $i "resume" (core func $resume))
+  (func (export "answer") (type $task) (canon lift (core func $i "start") async (callback $resume))))`
+
+test('JSPI suspends only selected WIT calls and rejects unknown names and unsupported engines', async t => {
+  const { file, write, run, build } = project(t)
+  const flags = ['--async-import', 'twice', '--async-export', 'answer']
+  const simple = build('delayed', readFileSync(fixture('consumer')), flags)
+  const supportsJSPI = typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function'
+  if (!supportsJSPI) await assert.rejects(simple, /requires WebAssembly JSPI/)
+  const other = build('mixed', `(component
+  (import "twice" (func $twice (param "n" u32) (result u32)))
+  (import "math" (instance $math (export "add-one" (func (param "n" u32) (result u32)))))
+  (alias export $math "add-one" (func $inc))
+  (core func $double (canon lower (func $twice)))
+  (core func $add (canon lower (func $inc)))
+  (core module $main
+    (import "h" "double" (func $double (param i32) (result i32)))
+    (import "h" "inc" (func $inc (param i32) (result i32)))
+    (func (export "answer") (param i32) (result i32) local.get 0 call $double)
+    (func (export "plus") (param i32) (result i32) local.get 0 call $inc)
+    (func (export "plain") (param i32) (result i32) local.get 0))
+  (core instance $i (instantiate $main
+    (with "h" (instance (export "double" (func $double)) (export "inc" (func $add))))))
+  (func (export "answer") (param "n" u32) (result u32) (canon lift (core func $i "answer")))
+  (func (export "plain") (param "n" u32) (result u32) (canon lift (core func $i "plain")))
+  (func $plus (param "n" u32) (result u32) (canon lift (core func $i "plus")))
+  (instance $result (export "add-one" (func $plus)))
+  (export "reply" (instance $result)))`, [
+    ...flags, '--async-import', 'math#add-one', '--async-export', 'reply#add-one', '--sync',
+  ])
+  if (!supportsJSPI) await assert.rejects(other, /requires WebAssembly JSPI/)
+
+  for (const [name, pattern] of [['missing', /unknown WIT export/], ['math#add-one', /unknown WIT export/]]) {
+    assert.throws(() => run(cli, ['component', 'web', 'mixed.wasm', '--async-export', name, '-o', 'bad']), pattern)
+  }
+  assert.throws(() => run(cli, ['component', 'web', 'mixed.wasm', '--async-import', 'answer',
+    '--async-export', 'answer', '-o', 'bad']), /unknown WIT import/)
+  assert.equal(existsSync(file('bad')), false)
+  run(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict'
+    Object.defineProperty(WebAssembly, 'Suspending', { value: undefined })
+    await assert.rejects(import('./delayed/index.js'), /requires WebAssembly JSPI/)
+    await assert.rejects(import('./mixed/index.js'), /requires WebAssembly JSPI/)
+  `])
+
+  await t.test('a delayed host import resolves before the guest continues',
+    { skip: !supportsJSPI && 'requires WebAssembly JSPI' }, async t => {
+      const original = globalThis.fetch
+      t.after(() => { globalThis.fetch = original })
+      globalThis.fetch = async url => new Response(readFileSync(url))
+      const twice = { default: async n => {
+        await new Promise(resolve => setImmediate(resolve))
+        return n * 2
+      } }
+      const api = await (await simple).load({ twice })
+      t.after(() => api._util.stop())
+      const result = api.answer(20)
+      assert.ok(result instanceof Promise)
+      assert.equal(await result, 42)
+      const blocked = await (await build('waiting', waiting, flags)).load({ twice })
+      t.after(() => blocked._util.stop())
+      assert.equal(await blocked.answer(20), 42)
+      const mixed = (await other).instantiate(name => new WebAssembly.Module(readFileSync(file('mixed/' + name))),
+        { twice, math: { addOne: async n => n + 1 } })
+      t.after(() => mixed._util.stop())
+      assert.equal(mixed.plain(9), 9)
+      assert.equal(await mixed.answer(21), 42)
+      const increment = mixed.reply.addOne(41)
+      assert.ok(increment instanceof Promise)
+      assert.equal(await increment, 42)
+    })
+
+  write('promises.ts', `import { load, instantiate, type ImportObject, type Root } from './delayed/index.js'
+import { load as mixed, instantiate as sync } from './mixed/index.js'
+const host: ImportObject = { twice: { default: async n => n * 2 } }
+const guest: Root = await load(host)
+const result: Promise<number> = guest.answer(20)
+const module = new WebAssembly.Module(new Uint8Array())
+const direct: Root = instantiate(() => module, host)
+const imports = { ...host, math: { addOne: async (n: number) => n + 1 } }
+const a: Promise<number> = sync(() => module, imports).reply.addOne(41)
+const b: number = (await mixed(imports)).plain(9)
+// @ts-expect-error a JSPI export returns a promise
+const missingAwait: number = guest.answer(20)
+// @ts-expect-error imported promises must resolve to the WIT type
+await load({ twice: { default: async () => 'wrong' } })
+// @ts-expect-error synchronous instantiation still requires an already compiled module
+sync(async () => module, imports)
+`)
+  await checkTypes(t, run, 'promises.ts')
 })

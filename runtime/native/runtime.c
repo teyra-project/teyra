@@ -2308,6 +2308,43 @@ static uint32_t read_utf16_scalar(const VStr *s, size_t *pos) {
     return 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
 }
 
+/* String-backed std/bytes.byteAt looks up a byte without constructing an
+   encoded buffer. Each UTF-16 unit costs 1..3 bytes. A valid surrogate
+   pair costs four instead of six. Consume a pair crossing a block boundary
+   together so a block always starts at a scalar boundary. */
+__attribute__((visibility("hidden")))
+int32_t vr_text_utf8_byte(const VStr *s, int32_t index) {
+    if (index < 0 || (size_t)index / 3 >= s->len) return -1;
+    size_t i = 0, skip = (size_t)index;
+    while (skip >= 48 && s->len - i >= 17) {
+        const uint16_t *p = s->data + i;
+        unsigned extra = 0, pairs = 0;
+        for (size_t j = 0; j < 16; ++j) {
+            unsigned u = p[j];
+            extra += (u >= 0x80) + (u >= 0x800);
+            pairs += (u >> 10 == 0x36) & (p[j+1] >> 10 == 0x37);
+        }
+        unsigned carry = (p[15] >> 10 == 0x36) & (p[16] >> 10 == 0x37);
+        size_t width = 16 + extra - pairs * 2 + carry * 3;
+        if (skip < width) break;
+        skip -= width;
+        i += 16 + carry;
+    }
+    while (i < s->len) {
+        uint32_t cp = read_utf16_scalar(s, &i);
+        if (cp == UINT32_MAX) cp = 0xfffd;
+        unsigned width = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (skip < width) {
+            if (width == 1) return (int32_t)cp;
+            unsigned bits = cp >> (6 * (width - 1 - (unsigned)skip));
+            if (skip) return (int32_t)(0x80 | (bits & 63));
+            return (int32_t)((256u - (256u >> width)) | bits);
+        }
+        skip -= width;
+    }
+    return -1;
+}
+
 /* Negative codes distinguish the two observable failures of utf8Length.
    Always stop at the first failure, in the same order as std/text. */
 static int32_t utf8_cell_count(const VStr *s, int lossy) {

@@ -209,10 +209,52 @@ and the value is pending traps. Release the reader you still own. Read the
 [channel lifecycle](runtime/wasm-host/README.md#inside-a-generated-guest)
 for cancellation, ownership and the last element of a stream.
 
-When the peer might be late, declare the export as a WIT `async func`
-and use `reader.read()` or `writer.write(item)` in its Teyra `export fn`.
-Start the call using `startCall` from the host so the producer can proceed
-while the guest waits. See [waiting for a producer](runtime/wasm-host/README.md#waiting-for-a-producer).
+### Await a producer
+
+For a producer that may be late, declare a WIT `async func`. For example,
+use this `world.wit` with the same guest generation and build commands.
+
+```wit
+package demo:reader;
+world consumer {
+    export receive: async func(input: future<u32>) -> result<u32, string>;
+}
+```
+
+In `main.te`, an `async fn` can await both generated operations and
+ordinary Teyra functions. Use `release()` to consume the completed read
+and close the reader. A stream can also continue with `takeReader()`.
+
+```te
+import { WitFuture, WitFutureRead } from "./api";
+
+async fn receiveOne(input: WitFuture): Result<u32, string> {
+    const done = await input.readAsync();
+    return match done.release() {
+        WitFutureRead.Value(n) => Ok(n),
+        _ => Err("no value")
+    };
+}
+
+export async fn receive(input: WitFuture): Result<u32, string> =>
+    await receiveOne(input);
+```
+
+Start the call with `startCall` so the producer can proceed while the
+guest waits. For an async WIT import named `fetch`, the generated
+`fetchAsync` companion lets other tasks run while the call is outstanding.
+An ordinary `export fn` can still use `reader.read()` and
+`writer.write(item)` inside a WIT `async func`.
+
+LLVM also supports internal `async fn`, closures, `std/tasks` and
+`std/channel` in freestanding `wasm32-unknown-unknown` libraries. At a
+raw core boundary use a synchronous `export native fn` and drive the
+ready queue explicitly. A core can yield to its host by returning when
+`runReady(limit)` reports zero. Resume after providing a wake source.
+The direct backend and WASI Preview 1 executable path do not support
+these coroutines. See the [core example](compiler/tests/fixtures/wasm/guest_tasks.te),
+[waiting and cancellation](runtime/wasm-host/README.md#waiting-for-a-producer)
+and [explicit timers](runtime/wasm-host/README.md#guest-timers).
 
 ## Linking and running
 

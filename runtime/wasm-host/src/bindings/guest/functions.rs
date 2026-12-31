@@ -151,7 +151,7 @@ impl Guest<'_> {
             self.g.reserve(decl.len())?;
             self.foreign.push_str(&decl);
             self.block(&format!("{typed} {{\n"))?;
-            self.block(&self.caller(i, &layout, &args, f.result, false)?)?;
+            self.block(&self.caller(i, &layout, &args, f.result, None)?)?;
             self.block("}\n\n")?;
             if f.kind.is_async() && self.drives_tasks {
                 self.wait_helpers()?;
@@ -191,7 +191,8 @@ impl Guest<'_> {
                     .map(|(name, ty)| format!("{name}: {ty}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let call = self.caller(i, &lowering, &args, f.result, true)?;
+                let keeps = self.keep_payload(f.result, "_reply");
+                let call = self.caller(i, &lowering, &args, f.result, Some(&keeps))?;
                 let owns = lowering.owned_args(self);
                 let returns = if owns {
                     format!("_GuestFuture<{}>", output.unwrap_or("null"))
@@ -416,6 +417,7 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
         layout: &Layout,
         id: usize,
         result: Option<Type>,
+        keeps: &str,
     ) -> Result<()> {
         let mut addresses = vec!["_area"];
         if !layout.indirect {
@@ -429,7 +431,7 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
         let output = result.map_or("void", |ty| self.ty(ty).text.as_str());
         writeln!(
             body,
-            "    const _started = _guestShare(false);\n    const _pending = _scheduled{id}(_guestClone(_started), {arguments});\n    return _guestPrepare(_saved, _started, _pending, () => {{ _guestDiscardArgs{id}(_area); }});\n}}\n\nfn _guestDiscardArgs{id}(_area: u32) {{"
+            "    const _started = _guestShare(false);\n    const _pending = _scheduled{id}(_guestClone(_started), {arguments});\n    return _guestPrepare(_saved, _started, _pending, {keeps}, () => {{ _guestDiscardArgs{id}(_area); }});\n}}\n\nfn _guestDiscardArgs{id}(_area: u32) {{"
         )?;
         for (offset, ty) in &layout.fields {
             if self.ty(*ty).own {
@@ -449,7 +451,7 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
         layout: &Layout,
         args: &[String],
         result: Option<Type>,
-        asynchronous: bool,
+        result_guard: Option<&str>,
     ) -> Result<String> {
         let mut body = String::from("    const _saved = _mark();\n");
         let mut values = vec![];
@@ -479,14 +481,18 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
                 values.push("_reply".into());
             }
         }
-        let name = if asynchronous { "_asyncCall" } else { "_call" };
+        let name = if result_guard.is_some() {
+            "_asyncCall"
+        } else {
+            "_call"
+        };
         let call = format!("unsafe {name}{id}({})", values.join(", "));
-        if asynchronous {
+        if let Some(keeps) = result_guard {
             let prepared = layout.owned_args(self);
             if prepared {
-                self.prepare_import(&mut body, layout, id, result)?;
+                self.prepare_import(&mut body, layout, id, result, keeps)?;
             } else {
-                body.push_str("    const _scope = _guestAcquire(_saved);\n");
+                writeln!(body, "    const _scope = _guestAcquire(_saved, {keeps});")?;
             }
             body.push_str("    defer { _guestRelease(_scope); }\n");
             writeln!(body, "    const _status = {call};")?;
@@ -507,7 +513,7 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
         if let Some(t) = result {
             writeln!(body, "    const _value = _get{}(_reply);", self.ty(t).stem)?;
         }
-        if !asynchronous {
+        if result_guard.is_none() {
             writeln!(body, "    _rewind(_saved);")?;
         }
         if result.is_some() {

@@ -486,6 +486,76 @@ export async fn probe(): u32 {
   fail(/unreachable|trap/i, 'component', 'run', 'api.wasm', '--invoke', 'duplicate()')
 })
 
+test('overlapping guests release nested host allocations while a dynamic reader is parked', guest, t => {
+  const { write, generate, component, invoke } = project(t)
+  const signature = ': async func(index: u32) -> result<list<string>, string>;'
+  write('world.wit', 'package tests:batch; world source { export batch' + signature +
+    ' export delayed' + signature + ' }')
+  write('source.te', `import { repeat } from "std/text";
+async fn turn(n: int): int => n + 1;
+export async fn delayed(index: u32): Result<string[], string> {
+    if index % 2 == 0 {
+        let n = 0;
+        while n < 32 { n = await turn(n); }
+    }
+    return batch(index);
+}
+export fn batch(index: u32): Result<string[], string> {
+    if index % 2 == 0 { return Err(repeat("🪐x", 720)); }
+    return Ok([repeat("a🪐b", 256), repeat("界", 1024)]);
+}`)
+  generate('provider', './source')
+  write('world.wit', 'package tests:overlap; world service { import batch' + signature +
+    ' import delayed' + signature +
+    ' export drop: func(s: stream<list<string>>); export verify: async func(wait: bool) -> u32; }')
+  write('main.te', `import { WitStream, batchAsync, delayedAsync } from "./api";
+export fn drop(s: WitStream) { s.release(); }
+async fn tick(): u32 => u32(1);
+export async fn verify(wait: bool): u32 {
+    let queued = WitStream.pipe();
+    const reader = queued.takeReader();
+    const writer = queued.takeWriter();
+    const blocked = reader.readAsync();
+    let total = u32(0);
+    const count = wait ? 24 : 40;
+    for (let i = 0; i < count; i += 1) {
+        if wait && i % 4 == 0 {
+            const firstCancel = delayedAsync(u32(2));
+            const secondCancel = delayedAsync(u32(3));
+            const _ = await tick();
+            if !secondCancel.cancel() || !firstCancel.cancel() { return u32(0); }
+        }
+        const a = wait ? delayedAsync(u32(i)) : batchAsync(u32(i));
+        const b = wait ? delayedAsync(u32(i + 1)) : batchAsync(u32(i + 1));
+        const second = await b;
+        const first = await a;
+        for (const item of [first, second]) {
+            match &item {
+                Ok(values) => {
+                    if values.length != 2 || values[0].length != 1024 || values[1].length != 1024 {
+                        return u32(0);
+                    }
+                    total += 1;
+                },
+                Err(message) => {
+                    if message.length != 2160 { return u32(0); }
+                    total += 2;
+                }
+            }
+        }
+    }
+    if !blocked.cancel() { return u32(0); }
+    writer.close();
+    return total;
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  // Each request exceeds the 128 KiB arena in aggregate and stays under
+  // the default CLI fuel limit, including cancellation and callback turns.
+  assert.equal(invoke('linked', 'verify(false)'), '120')
+  assert.equal(invoke('linked', 'verify(true)'), '72')
+})
+
 test('cancelling an unpolled import releases nested owned parameters', guest, t => {
   const { write, generate, invoke, component } = project(t)
   const signature = 'consume: async func(items: list<stream<u8>>, extra: option<stream<u8>>);'

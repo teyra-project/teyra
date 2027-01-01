@@ -220,7 +220,8 @@ export function suites(group, { env, clang }) {
   const child = { ...env }
   if (groups[group].includes('clang')) child.TEYRA_CLANG = clang
   if (group === 'direct' || group === 'llvm') child.TEST_WASM_BACKEND = group
-  const names = child.TEST_WASM_BACKEND ? ['direct', 'memory', 'arithmetic', 'collections']
+  const names = child.TEST_WASM_BACKEND
+    ? ['direct', 'memory', 'arithmetic', 'collections', 'direct-tasks', 'globals']
     : group === 'guest' ? ['guest', 'wait'] : [group]
   return { child, files: names.map(name => join(root, 'tools', 'tests', 'wasm-' + name + '.test.mjs')) }
 }

@@ -36,6 +36,11 @@ test('test children receive absolute overrides and cannot reuse a Wasm compiler 
   assert.equal(suites('llvm', config).child.TEST_WASM_BACKEND, 'llvm')
   assert.equal(suites('direct', config).child.TEST_WASM_BACKEND, 'direct')
   assert.equal(suites('runtime', config).child.TEST_WASM_BACKEND, undefined)
+  for (const backend of ['direct', 'llvm']) {
+    const files = suites(backend, config).files.map(file => basename(file))
+    assert.ok(files.includes('wasm-direct-tasks.test.mjs'))
+    assert.ok(files.includes('wasm-globals.test.mjs'))
+  }
   assert.deepEqual(suites('guest', config).files.map(file => basename(file)),
                    ['wasm-guest.test.mjs', 'wasm-wait.test.mjs'])
   assert.equal(source.TEYRA, './local tools/compiler')

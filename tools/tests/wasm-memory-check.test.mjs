@@ -363,6 +363,27 @@ if (backends.includes('direct')) {
 }
 
 for (const backend of backends) {
+  test(backend + ' refuses local and synchronous defaults and releases rejected captures', t => {
+    const source = `
+    import { Context } from "std/context";
+    import { liveAllocationCount } from "std/testing";
+    fn reject(ctx: Context<string>, value: string): bool {
+        if ctx.initDefault(value, () => { panic(value); }) { return false; }
+        if ctx.has() || ctx.clearDefault() { return false; }
+        return ctx.with(value, () => ctx.require() == value) && !ctx.has();
+    }
+    export native fn probe(): bool => reject(Context<string>.makeLocal(), "local")
+        && reject(Context<string>.makeSync(), "sync") && reject(Context<string>.typedLocal(), "typed")
+        && reject(Context<string>.typedSync(), "typedSync");
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, backend, source, true).build(true).fresh()
+    for (let i = 0; i < 100; i++) {
+      assert.equal(e.probe(), 1)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
   test(backend + ' checks open memory guards only at final guest shutdown', t => {
     const source = `
     import { beginNoAllocations, endNoAllocations, beginNoArrayClones, endNoArrayClones,

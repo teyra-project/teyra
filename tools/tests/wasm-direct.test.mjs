@@ -867,6 +867,9 @@ if (backends.includes('direct')) {
       const fit = n => signed ? BigInt.asIntN(128, n) : BigInt.asUintN(128, n)
       const cases = [min, min + 1n, 0n, 1n, 3n, word - 1n, word, word + 1n, max - 1n, max]
       if (signed) cases.push(-1n, -3n, -word - 1n)
+      for (const n of [0x10203040n, 0x123456789abcdeffn, 0xfedcba98765432100123456789abcdefn]) {
+        cases.push(fit(n), fit(n << 32n))
+      }
       for (const a of cases) {
         const input = pair(a)
         const check = (op, b, result) => {
@@ -909,6 +912,13 @@ if (backends.includes('direct')) {
     }
     assert.equal(string('signedAsUnsigned', ...pair(top - 1n)), String(top - 1n))
     assert.equal(string('unsignedAsSigned', ...pair(top - 1n)), String(top - 1n))
+    // Rounding via f64 would lose the final bit in this f32 halfway case.
+    const large = 1n << 100n
+    assert.equal(e.toSingle(...pair(large + (1n << 76n))), 2 ** 100)
+    assert.equal(e.toSingle(...pair(large + (1n << 76n) + 1n)), 2 ** 100 + 2 ** 77)
+    assert.equal(e.toDouble(...pair(-large - (1n << 47n) - 1n)), -(2 ** 100 + 2 ** 48))
+    assert.equal(string('fromSingle', -(2 ** 127)), String(-top))
+    assert.throws(() => e.fromSingle(2 ** 127), WebAssembly.RuntimeError)
     for (const value of [0, -0.7, -2.5, 2 ** 63, 2 ** 76 + 2 ** 25, -(2 ** 127), 2 ** 127, 2 ** 128, NaN, Infinity]) {
       for (const signed of [true, false]) {
         const call = () => string(signed ? 'fromDouble' : 'fromPositive', value)
@@ -1361,6 +1371,10 @@ if (backends.includes('direct')) {
       ['export native fn echo(s:string):string=>s;', ['--wasm-primary', 'private'], /primary export/],
       ['export native fn cabi_realloc(s:string):string=>s;', [], /cabi_realloc/],
       ['export native fn cabi_post_echo(s:string):string=>s;', [], /cabi_post/],
+      ['export native fn echo(n:i128):i128=>n;', [], /unsupported direct WebAssembly parameter/],
+      ['struct Pair { value:u128; } export native fn echo(n:Pair):Pair=>n;', [], /unsupported direct WebAssembly boundary/],
+      ['import native fn take(v:i128):i32 from "wasm/example" as "take"; ' +
+        'export native fn sample():i32=>0;', [], /unsupported direct WebAssembly boundary/],
       ['struct Vault { private secret: string; } export native fn reveal(v: Vault): Vault => v;', [], /private record fields/],
       ['export native fn tags(v:i32|bool|string):i32|bool|string=>v;', [], /nullable unions/],
       ['import native fn take(v:string):i32 from "wasm/example" as "take"; ' +

@@ -727,3 +727,41 @@ if (backends.includes('direct')) {
     })
   }
 }
+
+for (const backend of backends) {
+  for (const mvp of [true, false]) {
+    test(backend + ' keeps mutable references across fields and calls ' + (mvp ? 'MVP' : 'default'), t => {
+      const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_exclusive_refs.te', import.meta.url), 'utf8')
+      const e = project(t, backend, source, mvp).build(true).fresh()
+      const size = e.memory.buffer.byteLength
+      for (let i = 0; i < 2000; ++i) {
+        assert.equal(e.runCase(i), 1)
+        assert.equal(e.live(), 0n)
+      }
+      assert.equal(e.memory.buffer.byteLength, size)
+    })
+  }
+}
+
+if (backends.includes('direct')) {
+  test('direct detaches an owned payload before writing through its mutable view', t => {
+    const source = `
+    import { clone, owned, ownedRefMut } from "std/memory";
+    import { liveAllocationCount } from "std/testing";
+    export native fn runCase(n: int): int {
+        let box = owned([n]);
+        const backup = clone(box);
+        const b = ownedRefMut(box);
+        b[0] += 9;
+        if backup[0] != n || box[0] != n + 9 { return -1; }
+        return 1;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'direct', source, true).build(true).fresh()
+    for (let i = 0; i < 1000; ++i) {
+      assert.equal(e.runCase(i), 1)
+      assert.equal(e.live(), 0n)
+    }
+  })
+}

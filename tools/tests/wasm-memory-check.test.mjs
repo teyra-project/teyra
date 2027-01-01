@@ -363,6 +363,59 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('llvm')) {
+  test('llvm passes computed tuple lengths by value and preserves record field addresses', t => {
+    const source = `
+    import { liveAllocationCount } from "std/testing";
+    struct Counts { length: int; count: int; }
+    fn read(value: &int): int => value;
+    fn bump(value: &mut int) { value += 1; }
+    fn optional(item: Counts | null): int => item?.length ?? -1;
+    fn tupleOptional(item: [string, int] | null): int => item?.length ?? -1;
+    fn mixed(item: [string, int] | Counts): int => read(item.length);
+    fn either(item: [] | [string, int]): int => read(item.length);
+    fn choose(visits: &mut int): [string, int] {
+        visits += 1;
+        return ("side", visits);
+    }
+    export native fn dimensions(n: int): int {
+        let text = "🌕";
+        let items = [1, 2, 3];
+        let fixed: int[4] = [1, 2, 3, 4];
+        let sizes = new Counts { length: n, count: 5 };
+        bump(sizes.length);
+        bump(sizes.count);
+        let empty: [] = ();
+        let pair = ("tuple", 1);
+        if read(empty.length) != 0 || read(pair.length) != 2 { return -1; }
+        if read(text.length) != 2 || read(items.length) != 3 || read(fixed.length) != 4 { return -2; }
+        if read(sizes.length) != n + 1 || read(sizes.count) != 6 { return -3; }
+        if optional(sizes) != n + 1 || optional(null) != -1 { return -4; }
+        if tupleOptional(("a", 1)) != 2 || tupleOptional(null) != -1 { return -5; }
+        if mixed(new Counts { length: 13, count: 8 }) != 13 || mixed(("b", 1)) != 2 { return -6; }
+        if either(()) != 0 || either(("c", 1)) != 2 { return -7; }
+        let visits = 0;
+        if read(choose(visits).length) != 2 || visits != 1 { return -8; }
+        return 1;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (let i = 0; i < 1001; ++i) {
+      assert.equal(e.dimensions(i), 1)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
+  test('llvm rejects references and writes to computed tuple lengths', t => {
+    const { build, main, path } = project(t, 'llvm',
+      'export native fn probe(): int { let p = (1, 2); const r = &p.length; return r; }', true)
+    build(true, /a reference needs stored source data/)
+    assert.ok(!existsSync(path))
+    writeFileSync(main, 'export native fn probe(): int { let p = (1, 2); p.length += 1; return p.length; }')
+    build(true, /assignment requires a mutable variable, stored field or array element/)
+    assert.ok(!existsSync(path))
+  })
+
   test('llvm drops deep Owned lists without allocations after clone, take and into', t => {
     const source = `
     import { owned, into, take, clone, ownedRefMut } from "std/memory";

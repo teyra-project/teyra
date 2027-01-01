@@ -85,10 +85,12 @@ const wasi = { skip: !env.WASI_SDK_PATH && 'needs WASI SDK' }
 
 function wasiProgram(t) {
   const { cwd, write, ok, component, fail } = project(t)
-  const build = (source, release = true) => {
+  const build = (source, release = true, baseline = false) => {
     write('main.te', source)
-    ok('build', 'main.te', '--target', 'wasm32-wasip1', ...(release ? ['--prod'] : []), '-o', 'main.wasm')
-    const valid = spawnSync(env.WASM_TOOLS || 'wasm-tools', ['validate', 'main.wasm'], { cwd, env, encoding: 'utf8' })
+    const features = baseline ? ['--wasm-features', 'none'] : []
+    ok('build', 'main.te', '--target', 'wasm32-wasip1', ...features, ...(release ? ['--prod'] : []), '-o', 'main.wasm')
+    const validate = ['validate', ...(baseline ? ['--features=mvp'] : []), 'main.wasm']
+    const valid = spawnSync(env.WASM_TOOLS || 'wasm-tools', validate, { cwd, env, encoding: 'utf8' })
     assert.equal(valid.status, 0, valid.error?.message ?? valid.stderr)
     return new WebAssembly.Module(readFileSync(join(cwd, 'main.wasm')))
   }
@@ -119,7 +121,7 @@ test('WASI drives borrowed async frames, including early errors and cancellation
   const { build, imports, run, component, write, fail } = wasiProgram(t)
   const fixture = file => readFileSync(
     new URL('../../tests/fixtures/asynchronous/scoped_async_' + file + '.te', import.meta.url), 'utf8')
-  const module = build(fixture('owned_arguments'))
+  const module = build(fixture('owned_arguments'), true, true)
   assert.deepEqual(imports(module), ['clock_time_get', 'poll_oneoff', 'proc_exit'])
   run(0)
   component('build', 'main.te', '--wasi-command', '--prod', '-o', 'command.wasm')

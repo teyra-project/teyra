@@ -135,13 +135,36 @@ function localCalls(t, backend, code, options = [], imports) {
   writeFileSync(source, code)
   const result = command(backend, ['build', ...args, '--prod', ...options, '-o', 'out.wasm'])
   assert.equal(result.status, 0, result.error?.message ?? result.stderr)
-  if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', path])
+  if (process.env.WASM_TOOLS) {
+    const mvp = options.includes('none') ? ['--features=mvp'] : []
+    execFileSync(process.env.WASM_TOOLS, ['validate', ...mvp, path])
+  }
   const module = new WebAssembly.Module(readFileSync(path))
   if (!imports) assert.deepEqual(WebAssembly.Module.imports(module), [])
   return new WebAssembly.Instance(module, imports).exports
 }
 
 for (const backend of backends) {
+  test(backend + ' honors a baseline override through array growth and overlapping moves', t => {
+    const source = `@wasm(backend: "direct", features: "bulk-memory")
+import { shift, unshift } from "std/collections";
+import { clone } from "std/memory";
+struct Item { title: string; n: int; }
+export native fn verify(n: int): int {
+    let values: Item[] = [];
+    for (let i = 0; i < n; i += 1) {
+        values.push(new Item { title: "a🙂", n: i });
+    }
+    let copy = clone(values);
+    copy.unshift(new Item { title: "", n: -1 });
+    copy[1].title = "b";
+    const _ = copy.shift();
+    return values[0].title.length + copy[0].title.length + copy[n - 1].n;
+}`
+    const e = localCalls(t, backend, source, ['--wasm-features', 'none'])
+    for (const n of [1, 3, 17, 100, 1025]) assert.equal(e.verify(n), n + 3)
+  })
+
   test(backend + ' writes back one mutable scalar across returns and recursion without multivalue', t => {
     const e = localCalls(t, backend, singleUpdate)
     assert.deepEqual(Object.keys(e), ['update'])

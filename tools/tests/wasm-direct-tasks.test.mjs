@@ -55,7 +55,10 @@ export native fn run(): int {
   const result = spawnSync(cli, ['build', 'main.te', '--lib', '--prod', '--target', 'wasm32-unknown-unknown',
     '--wasm-backend', backend, ...options, '-o', 'guest.wasm'], { cwd, encoding: 'utf8', env, timeout: 120000 })
   assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr)
-  if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', 'guest.wasm'], { cwd })
+  if (process.env.WASM_TOOLS) {
+    const mvp = options.includes('none') ? ['--features=mvp'] : []
+    execFileSync(process.env.WASM_TOOLS, ['validate', ...mvp, 'guest.wasm'], { cwd })
+  }
   const module = new WebAssembly.Module(readFileSync(join(cwd, 'guest.wasm')))
   assert.deepEqual(WebAssembly.Module.imports(module), [])
   return new WebAssembly.Instance(module).exports
@@ -106,9 +109,9 @@ for (const backend of backends) {
   })
 }
 
-if (backends.includes('direct')) {
-  test('direct infers owned async results and keeps checked read captures live across suspension', t => {
-    const e = build(t, 'direct', 'captures', ['--wasm-features', 'none'])
+for (const backend of backends) {
+  test(backend + ' infers owned async results and keeps checked read captures live across suspension', t => {
+    const e = build(t, backend, 'captures', ['--wasm-features', 'none'])
     repeat(e, () => {
       assert.equal(e.observe(), 42)
       assert.equal(e.implicit(), 42)
@@ -120,8 +123,8 @@ if (backends.includes('direct')) {
     })
   })
 
-  test('direct returns and forwards checked exclusive captures through calls, suspension and break', t => {
-    const e = build(t, 'direct', 'exclusive', ['--wasm-features', 'none'])
+  test(backend + ' returns and forwards checked exclusive captures through calls, suspension and break', t => {
+    const e = build(t, backend, 'exclusive', ['--wasm-features', 'none'])
     repeat(e, () => {
       assert.equal(e.stored(5), 10)
       assert.equal(e.projected(), 8)
@@ -131,8 +134,8 @@ if (backends.includes('direct')) {
     })
   })
 
-  test('direct dispatches checked witnesses and retires dynamic payloads after cancellation', t => {
-    const e = build(t, 'direct', 'dynamic')
+  test(backend + ' dispatches checked witnesses and retires dynamic payloads after cancellation', t => {
+    const e = build(t, backend, 'dynamic', ['--wasm-features', 'none'])
     repeat(e, () => {
       assert.equal(e.dispatch(false), 7)
       assert.equal(e.dispatch(true), 20)
@@ -145,6 +148,9 @@ if (backends.includes('direct')) {
     })
   })
 
+}
+
+if (backends.includes('direct')) {
   test('direct runs suspended closures, cancellation, groups and task-local context', t => {
     const e = build(t, 'direct', 'tasks', ['--wasm-features', 'multivalue'])
     repeat(e, () => {

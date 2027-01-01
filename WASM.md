@@ -72,6 +72,12 @@ produce diagnostics.
 LLVM accepts `bulk-memory`, `simd128`, `relaxed-simd` with `simd128`, `sign-ext`,
 `nontrapping-fptoint`, `multivalue`, `mutable-globals` and `multimemory`.
 Direct generation accepts `bulk-memory`, `multimemory` and `multivalue`.
+Omitting the list lets LLVM select the SDK defaults. For a baseline
+wasm32 core without named memories, select `--wasm-features none`.
+This also compiles the heap copy and fill routines for the MVP instruction
+set. Test the resulting core with `wasm-tools validate --features=mvp`.
+Named memories require multi-memory. Component wrappers and dynamically
+linked libraries can have separate requirements.
 No arbitrary command strings flow from source to the toolchain.
 
 For internal calls, the direct backend passes a mutable scalar local or

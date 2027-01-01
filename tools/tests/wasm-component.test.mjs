@@ -131,7 +131,8 @@ for (const [name, code, profile, call, expected] of typed) {
   test('inferred ' + name + ' component validates and executes', { skip: !env.WASI_SDK_PATH && 'needs WASI SDK' }, t => {
     const { write, ok, answer } = project(t)
     write('main.te', '@wasm(optimize: 1, stackBytes: 65536)\n' + code)
-    ok('build', 'main.te', ...profile, '--wasm-opt', '2', '--prod', '-o', 'main.wasm')
+    const features = name === 'both' ? ['--wasm-features', 'none'] : []
+    ok('build', 'main.te', ...profile, ...features, '--wasm-opt', '2', '--prod', '-o', 'main.wasm')
     ok('validate', 'main.wasm')
     assert.equal(call ? answer('main.wasm', call) : ok('run', 'main.wasm'), expected)
   })

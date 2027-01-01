@@ -400,6 +400,19 @@ for (const backend of backends) {
     }
     assert.equal(e.repeated(0), digest(''))
     assert.equal(e.repeated(10000), digest('#9999'))
+    for (const [value, spelling] of [
+      [0, '0'], [-0, '-0'], [0.1, '0.10000000000000001'], [Number.MIN_VALUE, '4.9406564584124654e-324'],
+      [Number.MAX_VALUE, '1.7976931348623157e+308'], [NaN, 'nan'], [Infinity, 'inf'], [-Infinity, '-inf']
+    ]) assert.equal(e.wide(value), digest(spelling))
+    for (const [value, spelling] of [
+      [0, '0'], [-0, '-0'], [0.1, '0.1'], [2 ** -149, '1e-45'], [2 ** -126, '1.1754944e-38'],
+      [100000, '1e+05'], [3.4028234663852886e38, '3.4028235e+38'], [NaN, 'nan'],
+      [Infinity, 'inf'], [-Infinity, '-inf']
+    ]) assert.equal(e.narrow(value), digest(spelling))
+    assert.equal(e.interpolated(0.1, 0.1), digest('[0.1|0.10000000000000001|local]'))
+    for (const [tag, text] of ['label', '0.10000000000000001', '-9007199254740993', 'false'].entries()) {
+      assert.equal(e.selected(tag, 0.1), digest(text + '/' + text))
+    }
   })
 }
 
@@ -1062,6 +1075,65 @@ if (backends.includes('direct')) {
       const result = bad.command('direct', ['check', ...args])
       assert.equal(result.status, 1, name)
       assert.match(result.stderr, message)
+    }
+  })
+}
+
+for (const backend of backends) {
+  test(backend + ' round-trips JSON numbers through owned records and UTF-16 text without a host', t => {
+    const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/direct_json.te', import.meta.url), 'utf8')
+    const e = localCalls(t, backend, source)
+    const bytes = new Uint8Array(e.data.buffer)
+    function input(text) {
+      bytes.set(Buffer.from(text, 'ascii'))
+      return text.length
+    }
+    function output(length) {
+      assert.ok(length > 0 && length <= 25)
+      return Buffer.from(bytes.subarray(0, length)).toString('ascii')
+    }
+    const decode = text => e.decode(input(text), NaN)
+    for (const [value, spelling] of [
+      [0, '0'], [-0, '-0'], [0.1, '0.10000000000000001'], [1e-4, '0.0001'],
+      [1e-5, '1.0000000000000001e-05'], [1e16, '10000000000000000'], [1e17, '1e+17'],
+      [123456789012345.125, '123456789012345.12'], [123456789012345.875, '123456789012345.88'],
+      [Number.MIN_VALUE, '4.9406564584124654e-324'], [2 ** -1022, '2.2250738585072014e-308'],
+      [-Number.MAX_VALUE, '-1.7976931348623157e+308']
+    ]) {
+      assert.equal(output(e.encode(value)), spelling)
+      assert.equal(decode(spelling), value)
+    }
+    for (const value of [Infinity, -Infinity, NaN]) assert.equal(e.encode(value), -1)
+    for (const text of ['01', '.5', '1.', '1e+', 'NaN', 'null', '1\0', '1e99999999999', '1.7976931348623159e308']) {
+      assert.ok(Number.isNaN(decode(text)), text)
+    }
+    assert.equal(decode('-1e-99999999999'), -0)
+    assert.equal(decode('-0e99999999999'), -0)
+    assert.equal(decode('0.' + '0'.repeat(1100) + '125e1100'), 0.125)
+    // Put the deciding digit beyond the entire stored significand. Exercise
+    // the first subnormal, the normal transition, ties of opposite parity
+    // around one, and the midpoint where rounding overflows binary64.
+    for (const [odd, power] of [[1n, -1075], [2n ** 53n - 1n, -1075],
+      [2n ** 53n + 1n, -53], [2n ** 53n + 3n, -53], [2n ** 54n - 1n, 970]]) {
+      const digits = power < 0 ? odd * 5n ** BigInt(-power) : odd << BigInt(power)
+      for (const delta of [-1n, 0n, 1n]) {
+        const text = String(digits * 10n ** 900n + delta) + 'e-' + (900 + Math.max(0, -power))
+        for (const signed of [text, '-' + text]) {
+          const want = Number(signed)
+          assert.equal(decode(signed), Number.isFinite(want) ? want : NaN)
+        }
+      }
+    }
+    for (let exponent = -1074; exponent <= 1023; exponent += 7) {
+      const value = 1.2345678901234567 * 2 ** exponent
+      assert.equal(decode(output(e.encode(value))), value)
+    }
+    const fields = '"name":"\\u03b2","values":[1.25e-1]'
+    for (const id of [9007199254740993n, -(1n << 63n), (1n << 63n) - 1n]) {
+      assert.equal(e.record(input('{"id":' + id + ',' + fields + '}'), 0n), id)
+    }
+    for (const bad of ['"id":1,"id":2', '"id":4,"extra":true', '"id":9223372036854775808']) {
+      assert.equal(e.record(input('{' + bad + ',' + fields + '}'), 0n), 0n)
     }
   })
 }

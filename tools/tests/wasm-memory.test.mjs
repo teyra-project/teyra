@@ -45,6 +45,27 @@ function project(t) {
 }
 
 for (const backend of backends) {
+  test(backend + ' enforces the declared primary cap and a CLI override independently of named memories', t => {
+    const { cwd, build } = project(t)
+    const file = join(cwd, 'main.te')
+    function check(expectedPages, extra = []) {
+      const e = build(backend, ['--wasm-primary', 'export', ...extra])
+      const start = e.memory.buffer.byteLength / 65536
+      assert.ok(start >= 1 && start <= expectedPages)
+      assert.equal(e.memory.grow(expectedPages - start), start)
+      assert.throws(() => e.memory.grow(1), RangeError)
+      assert.equal(e.pages(), 1)
+      assert.equal(e.extend(2), 1)
+      assert.equal(e.extend(1), -1)
+      assert.equal(e.exchange(4, 120, 121), 120)
+    }
+    check(16)
+    writeFileSync(file, '@wasm(primaryBytes: 2097152)\n' + readFileSync(file, 'utf8'))
+    check(32)
+    check(48, ['--wasm-primary-bytes', '3145728'])
+    check(32)
+  })
+
   test(backend + ' shares only the requested memory and keeps host function indexes', t => {
     const { build } = project(t)
     const e = build(backend)
@@ -94,6 +115,8 @@ test('reject configuration mistakes, incompatible signatures and foreign headers
     [before.replace('memory.frame"', 'memory.missing"'), /undeclared WebAssembly memory/],
     [before.replace('value: i32', 'value: i64').replace('put(at, b)', 'put(at, i64(b))'), /memory parameter/],
     [before.replace('maximum: 3', 'maximum: 0'), /memory maximum/],
+    ['@wasm(primaryBytes: 1048577)\n' + before, /aligned to 65536/],
+    ['@wasm(primaryBytes: 134283264)\n' + before, /exceeds 134217728/],
     [before.replace('bulk-memory', '-Wl,--allow-undefined'), /unsupported WebAssembly target feature/]
   ]) {
     writeFileSync(probe, input)

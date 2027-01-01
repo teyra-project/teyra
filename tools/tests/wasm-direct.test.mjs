@@ -383,6 +383,58 @@ function mvpModule(t, input, flags = ['--wasm-features', 'none']) {
   return new WebAssembly.Module(readFileSync(path))
 }
 
+const recursiveValue = `@wasm(backend: "direct", primary: "export")
+
+import { clone } from "std/memory";
+struct Link<T> { value: T; children: Link<T>[]; }
+fn parent<T>(child: &move Link<T>, value: T): Link<T> {
+    let node: Link<T> = new Link { value, children: [] };
+    node.children.pushMove(child);
+    return node;
+}
+fn buildTree(depth: int): int {
+    let tree: Link<int> = new Link { value: -1, children: [] };
+    for (let i = 0; i < depth; i += 1) {
+        tree = parent(tree, i);
+    }
+    let copy = clone(tree);
+    tree.children.clear();
+    return copy.value + copy.children.length;
+}
+export native fn walk(depth: int): int {
+    // Reuse storage inside a single export. Entry arena resets cannot
+    // disguise a lost child, a stale free-list cursor, or a leaked tree.
+    let answer = 0;
+    for (let i = 0; i < 4; i += 1) {
+        const found = buildTree(depth);
+        if found != (depth == 0 ? -1 : depth) { return -2; }
+        answer = found;
+    }
+    return answer;
+}`
+
+test('direct drops deeply shared children without consuming the host call stack', t => {
+  const guest = new WebAssembly.Instance(mvpModule(t, recursiveValue)).exports
+  assert.equal(guest.walk(8000), 8000)
+  const bytes = guest.memory.buffer.byteLength
+  for (let i = 0; i < 8; i++) {
+    assert.equal(guest.walk(8000), 8000)
+    assert.equal(guest.walk(0), -1)
+    assert.equal(guest.memory.buffer.byteLength, bytes)
+  }
+  assert.throws(() => guest.walk(100000), WebAssembly.RuntimeError)
+})
+
+test('direct reuses a larger primary memory for repeated 100000-node drops', t => {
+  const guest = new WebAssembly.Instance(mvpModule(t, recursiveValue,
+    ['--wasm-features', 'none', '--wasm-primary-bytes', '16777216'])).exports
+  assert.equal(guest.walk(100000), 100000)
+  const bytes = guest.memory.buffer.byteLength
+  assert.ok(bytes > 1048576 && bytes <= 16777216)
+  assert.equal(guest.walk(100000), 100000)
+  assert.equal(guest.memory.buffer.byteLength, bytes)
+})
+
 test('direct honors CLI overrides for hidden multivalue results', t => {
   const input = multipleUpdates.replace(', features: "multivalue"', '')
   const e = localCalls(t, 'direct', input, ['--wasm-features', 'multivalue'])

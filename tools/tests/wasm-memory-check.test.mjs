@@ -135,6 +135,15 @@ export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
     assert.equal(guest.close(), 0n)
   })
 
+  test(backend + ' inherits file capabilities across suspension without ambient IO', t => {
+    const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_files.te', import.meta.url), 'utf8')
+    const { fresh } = project(t, backend, source, true).build(true)
+    const guest = fresh()
+    assert.equal(guest.run(), 7)
+    assert.equal(guest.run(), 7)
+    assert.equal(guest.close(), 0n)
+  })
+
   test(backend + ' shares function imports by namespace, field and checked signature', t => {
     const source = `
 import native fn first(): u64 from "wasm/wasi:clocks/monotonic-clock@0.2.0" as "now";

@@ -14,7 +14,8 @@ function build(t, backend, name, options = []) {
   if (name === 'pressure') {
     // The prefix creates far more local temporaries than the private heap
     // can hold for 256 parked frames. Only the sum and Future cross await.
-    const prefix = '    value += 1;\n'.repeat(512)
+    const prefix = Array.from({ length: 512 }, (_, i) =>
+      '    const step' + i + ' = value + 1; value = step' + i + ';').join('\n')
     writeFileSync(join(cwd, 'main.te'), `
 import { Future, Poll, deferred, runReady, hasPendingTasks } from "std/tasks";
 async fn park(gate: Future<int>, n: int): int {
@@ -97,6 +98,7 @@ for (const backend of backends) {
     repeat(e, () => {
       assert.equal(e.resume(1), 35)
       assert.equal(e.resume(0), 41)
+      assert.equal(e.settledBeforeDefer(), 5)
     })
     assert.equal(e.waiting(), 0)
     assert.equal(e.launch(), 1)

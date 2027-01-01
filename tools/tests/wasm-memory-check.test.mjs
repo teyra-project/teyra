@@ -1059,6 +1059,32 @@ if (backends.includes('llvm')) {
     assert.ok(!existsSync(path))
   })
 
+  test('llvm drains nested property ownership walks on errors, cancellation and completion', t => {
+    const properties = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_properties.te', import.meta.url), 'utf8')
+    const source = `
+    import { liveAllocationCount } from "std/testing";
+    ${properties}
+    export native fn live(): u64 => liveAllocationCount();
+    export native fn initialize() { reset(); readPath = u64(0); writePath = u64(0); }
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    // Initialize all five persistent globals before creating any nested values.
+    e.initialize()
+    const baseline = e.live()
+    assert.equal(e.deepProjection(), 7)
+    assert.equal(e.live(), baseline)
+    for (let i = 0; i <= 1000; ++i) {
+      assert.equal(e.projection(), 42)
+      assert.equal(e.savedHandle(), 1103)
+      assert.equal(e.early(), 3)
+      assert.equal(e.live(), baseline)
+      assert.equal(e.suspend(true), 3)
+      assert.equal(e.live(), baseline)
+      assert.equal(e.suspend(false), 13)
+      assert.equal(e.live(), baseline)
+    }
+  })
+
   test('llvm preserves zero-size fixed values across async, shared and erased storage', t => {
     const source = `
     import { liveAllocationCount } from "std/testing";

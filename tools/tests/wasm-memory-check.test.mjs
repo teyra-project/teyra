@@ -1314,3 +1314,19 @@ if (backends.includes('direct')) {
     })
   }
 }
+
+for (const backend of backends) {
+  test(backend + ' reuses mutable call slots in each running coroutine on MVP', t => {
+    const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_mutable_calls.te', import.meta.url), 'utf8')
+    const e = project(t, backend, source, true).build(true).fresh()
+    const live = e.live()
+    const size = e.memory.buffer.byteLength
+    for (let i = 0; i < 200; ++i) {
+      assert.equal(e.probe(0), 289)
+      assert.equal(e.probe(1), 148)
+      assert.equal(e.probe(2), 148)
+      assert.equal(e.live(), live)
+    }
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+}

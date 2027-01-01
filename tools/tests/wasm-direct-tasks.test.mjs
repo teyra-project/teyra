@@ -137,6 +137,8 @@ if (backends.includes('direct')) {
       assert.equal(e.suspend(false), 42)
       assert.equal(e.suspend(true), 0)
       assert.equal(e.loop(), 29)
+      assert.equal(e.pattern(), 44)
+      assert.equal(e.wholeCapture(), 42)
     })
   })
 

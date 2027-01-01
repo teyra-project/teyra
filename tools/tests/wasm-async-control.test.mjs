@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+const cli = process.env.TEYRA || 'teyra'
+const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
+const fixtures = new URL('../../compiler/tests/fixtures/wasm/', import.meta.url)
+
+function project(t, name, backend, main = '') {
+  const cwd = mkdtempSync(join(tmpdir(), 'teyra-async-control-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const source = readFileSync(new URL(name + '.te', fixtures), 'utf8')
+  writeFileSync(join(cwd, 'main.te'), source + '\n' + main)
+  const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
+  if (backend === 'direct') env.TEYRA_CLANG = join(cwd, 'no-clang')
+  const args = backend === 'native' ? ['run', 'main.te', '--memory-check'] :
+    ['build', 'main.te', '--target', 'wasm32-unknown-unknown', '--lib', '--prod',
+      '--wasm-backend', backend, '-o', 'guest.wasm']
+  const result = spawnSync(cli, args, { cwd, env, encoding: 'utf8', timeout: 120000 })
+  assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr)
+  if (backend === 'native') return
+  const file = join(cwd, 'guest.wasm')
+  if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', file])
+  const mod = new WebAssembly.Module(readFileSync(file))
+  assert.deepEqual(WebAssembly.Module.imports(mod), [])
+  return new WebAssembly.Instance(mod).exports
+}
+
+function repeat(memory, check) {
+  check()
+  const initial = memory.buffer.byteLength
+  for (let i = 0; i < 128; ++i) check()
+  assert.equal(memory.buffer.byteLength, initial)
+}
+
+if (backends.includes('llvm')) {
+  test('native async control paths release all allocations', t => {
+    project(t, 'guest_async_control', 'native', `fn main() {
+    for (let mode = 0; mode < 3; mode += 1) {
+        if exercise(mode) != 1 { panic("nested async control failed"); }
+    }
+}`)
+    project(t, 'guest_channel_control', 'native', `fn main() {
+    if choices() != 1 || rejected() != 1 || zero() != 1 { panic("channel observer failed"); }
+}`)
+  })
+}
+
+for (const backend of backends) {
+  test(backend + ' keeps nested generic awaits, callbacks and loop defers across Err and cancellation', t => {
+    const guest = project(t, 'guest_async_control', backend)
+    repeat(guest.memory, () => {
+      for (const mode of [0, 1, 2]) assert.equal(guest.exercise(mode), 1)
+    })
+  })
+
+  test(backend + ' cancels owned channel inputs on rejected races and missing or cancelled timers', t => {
+    const guest = project(t, 'guest_channel_control', backend)
+    repeat(guest.memory, () => {
+      assert.equal(guest.choices(), 1)
+      assert.equal(guest.rejected(), 1)
+      assert.equal(guest.zero(), 1)
+      assert.equal(guest.unavailable(), 1)
+      assert.equal(guest.simultaneous(), 1)
+      for (const mode of [0, 1, 2, 3]) assert.equal(guest.timer(mode), 1)
+    })
+  })
+}

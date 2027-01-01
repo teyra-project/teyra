@@ -404,7 +404,9 @@ Freestanding Wasm acquires no clock by default. In `std/tasks`, `sleep(0)`
 yields once. For a positive duration, `trySleep(ms)` returns an error when
 there is no timer and `sleep(ms)` traps. Provide a function of type
 `fn(int): Future<null>` to `withSleepProvider(timer, body)`. Tasks spawned
-inside `body` inherit the timer. This also enables `std/channel.withTimeout`.
+inside `body` inherit the timer. For a positive deadline without a provider,
+`std/channel.withTimeout` cancels its input and returns a ready `Err` with
+the same message as `trySleep`. A ready input wins a zero deadline.
 
 The [WIT contract](tests/guest-clock.wit) and [guest](tests/guest-clock.te)
 use the WASI 0.3 monotonic clock. In an empty directory with `TEYRA_REPO`

@@ -262,6 +262,34 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('llvm')) {
+  test('llvm matches native clone accounting, detaches UTF-16 on mutation and recycles spilled headers', t => {
+    const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_string_cow.te', import.meta.url), 'utf8')
+    const cwd = mkdtempSync(join(tmpdir(), 'teyra-native-strings-'))
+    t.after(() => rmSync(cwd, { recursive: true, force: true }))
+    writeFileSync(join(cwd, 'main.te'), source + `
+    fn main() {
+        if probe() != 1 { panic("unexpected clone or allocation"); }
+        if aliases(128) != 1 { panic("string aliases"); }
+    }
+    `)
+    const native = spawnSync(compiler, ['run', 'main.te', '--memory-check'], {
+      cwd, env: { ...process.env, TEYRA_BUILD_WORKER: '0' }, encoding: 'utf8', timeout: 90000
+    })
+    assert.equal(native.status, 0, native.error?.message ?? native.stdout + native.stderr)
+    const { fresh } = project(t, 'llvm', source, true).build(true)
+    const e = fresh()
+    assert.equal(e.probe(), 1)
+    assert.equal(e.aliases(128), 1)
+    const bytes = e.memory.buffer.byteLength
+    for (let i = 0; i < 128; ++i) {
+      for (const count of [1, 62, 63, 64, 65, 128]) assert.equal(e.aliases(count), 1)
+      assert.equal(e.probe(), 1)
+      assert.equal(e.live(), 0n)
+    }
+    assert.equal(e.memory.buffer.byteLength, bytes)
+    assert.equal(fresh().probe(), 1)
+  })
+
   test('llvm checks recursive array copies in the guest work queue and excludes literal creation from clone counts', t => {
     const source = `
     import { allocationCount, liveAllocationCount, stringCloneCount, arrayCloneCount,

@@ -1038,6 +1038,58 @@ if (backends.includes('llvm')) {
     }
   })
 
+  test('llvm traps direct and indirect stack exhaustion before writing through a wrapped address', t => {
+    const values = ['depth', ...Array.from({ length: 31 }, (_, i) => i + 1)].join(', ')
+    const source = `
+    import { share, readWith } from "std/memory";
+    import { liveAllocationCount } from "std/testing";
+
+    fn descend(depth: int): int {
+        if depth == 0 { return 1; }
+        const input: int[32] = [${values}];
+        const cell = share(depth);
+        return readWith(cell, input, (value, n) => descend(n[0] - 1) + n[value % 32]);
+    }
+
+    fn indirect(depth: int, next: fn(int): int): int {
+        if depth == 0 { return 1; }
+        const input: int[32] = [${values}];
+        const cell = share(depth);
+        return readWith(cell, input, (value, n) => next(n[0] - 1) + n[value % 32]);
+    }
+
+    fn again(depth: int): int => indirect(depth, again);
+    export native fn probe(n: int, useCallback: bool): int => useCallback ? again(n) : descend(n);
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const { fresh } = project(t, 'llvm', source, true, ['--wasm-stack', '32768']).build(true)
+    for (const useCallback of [0, 1]) {
+      const e = fresh()
+      assert.equal(e.probe(8, useCallback), 37)
+      assert.equal(e.live(), 0n)
+      const reserved = new Uint8Array(e.memory.buffer, 0, 16384).slice()
+      assert.throws(() => e.probe(5000, useCallback), { name: 'RuntimeError', message: /unreachable/ })
+      assert.deepEqual(new Uint8Array(e.memory.buffer, 0, reserved.length), reserved)
+    }
+
+    // With optimization disabled the entry's two fixed buffers already
+    // exceed the entire 1 KiB stack. Check the guard, not an OOB store.
+    const wide = ['depth', ...Array.from({ length: 255 }, (_, i) => i + 1)].join(', ')
+    const entry = `
+    import { share, readWith } from "std/memory";
+    export native fn blocked(depth: int): int {
+        const input: int[256] = [${wide}];
+        const cell = share(depth);
+        return readWith(cell, input, (value, rows) => rows[value % 256]);
+    }
+    `
+    const tiny = project(t, 'llvm', entry, true, ['--wasm-stack', '1024', '--wasm-opt', '0']).build(true)
+    const e = tiny.fresh()
+    const before = new Uint8Array(e.memory.buffer).slice()
+    assert.throws(() => e.blocked(8), { name: 'RuntimeError', message: /unreachable/ })
+    assert.deepEqual(new Uint8Array(e.memory.buffer), before)
+  })
+
   test('llvm rejects a genuinely oversized stack frame and preserves the last good guest', t => {
     const { build, main, path } = project(t, 'llvm', 'export native fn probe(): int => 42;', true)
     const { bytes } = build(true)

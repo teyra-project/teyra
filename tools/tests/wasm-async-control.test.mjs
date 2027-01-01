@@ -9,11 +9,12 @@ const cli = process.env.TEYRA || 'teyra'
 const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
 const fixtures = new URL('../../compiler/tests/fixtures/wasm/', import.meta.url)
 
-function project(t, name, backend, main = '', { mvp = false } = {}) {
+function project(t, name, backend, main = '', { mvp = false, modules = [] } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra-async-control-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const source = readFileSync(new URL(name + '.te', fixtures), 'utf8')
   writeFileSync(join(cwd, 'main.te'), source + '\n' + main)
+  for (const file of modules) writeFileSync(join(cwd, file), readFileSync(new URL(file, fixtures)))
   const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
   if (backend === 'direct') env.TEYRA_CLANG = join(cwd, 'no-clang')
   const args = backend === 'native' ? ['run', 'main.te', '--memory-check'] :
@@ -40,6 +41,14 @@ function repeat(memory, check) {
 }
 
 if (backends.includes('llvm')) {
+  test('native entity metadata keeps module visibility and exact type identity', t => {
+    project(t, 'guest_entity', 'native', `fn main() {
+    for (let i = 0; i < 30; i += 1) {
+        if probe() != 1 { panic("entity schema"); }
+    }
+}`, { modules: ['guest_entity_owner.te'] })
+  })
+
   test('native typed JSON releases nested payloads across errors and cancellation', t => {
     project(t, 'guest_typed_json', 'native', `fn main() {
     for (let i = 0; i < 30; i += 1) {
@@ -103,6 +112,11 @@ if (backends.includes('llvm')) {
 }
 
 for (const backend of backends) {
+  test(backend + ' preserves module visibility and exact entity specializations on MVP', t => {
+    const guest = project(t, 'guest_entity', backend, '', { mvp: true, modules: ['guest_entity_owner.te'] })
+    repeat(guest.memory, () => assert.equal(guest.probe(), 1))
+  })
+
   test(backend + ' preserves typed JSON fields, projection, error paths and async ownership on MVP', t => {
     const guest = project(t, 'guest_typed_json', backend, '', { mvp: true })
     repeat(guest.memory, () => {

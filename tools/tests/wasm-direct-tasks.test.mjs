@@ -203,14 +203,29 @@ for (const backend of backends) {
     })
   })
 
+  test(backend + ' preserves 128-bit values through suspension, cancellation and formatting', t => {
+    const e = build(t, backend, 'wide', ['--wasm-features', 'none'])
+    repeat(e, () => assert.deepEqual([0, 1, 2].map(e.exercise), [0, 1, 2]))
+    const values = [0n, 1n, -1n, 10n ** 32n, -123456789012345678901234567890n]
+    for (const width of [32n, 63n, 64n, 95n, 96n, 127n, 128n]) {
+      const bit = 1n << width
+      values.push(bit - 1n, bit, bit + 1n, -bit)
+    }
+    for (const value of values) {
+      const hi = BigInt.asIntN(64, value >> 64n)
+      const lo = BigInt.asIntN(64, value)
+      for (const [fn, convert] of [[e.decimal, BigInt.asIntN], [e.positive, BigInt.asUintN]]) {
+        const text = String(convert(128, value))
+        for (let i = 0; i < text.length; i++) {
+          assert.equal(fn(hi, lo, i), text.charCodeAt(i))
+        }
+        assert.equal(fn(hi, lo, text.length), -1)
+      }
+    }
+  })
 }
 
 if (backends.includes('direct')) {
-  test('direct preserves 128-bit arguments and results through suspension and cancellation', t => {
-    const e = build(t, 'direct', 'wide', ['--wasm-features', 'none'])
-    repeat(e, () => assert.deepEqual([0, 1, 2].map(e.exercise), [0, 1, 2]))
-  })
-
   test('direct runs suspended closures, cancellation, groups and task-local context', t => {
     const e = build(t, 'direct', 'tasks', ['--wasm-features', 'multivalue'])
     repeat(e, () => {

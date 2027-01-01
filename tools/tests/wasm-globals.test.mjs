@@ -30,9 +30,11 @@ function guest(t, backend, name, dependencies = []) {
 for (const backend of backends) {
   test(backend + ' evaluates property receivers and indices once and preserves grouped setters', t => {
     const e = guest(t, backend, 'properties')()
+    assert.equal(e.deepProjection(), 7)
     let size
     for (let i = 0; i <= 1000; i++) {
       assert.equal(e.projection(), 42)
+      assert.equal(e.savedHandle(), 1103)
       assert.equal(e.early(), 3)
       assert.equal(e.suspend(true), 3)
       assert.equal(e.suspend(false), 13)

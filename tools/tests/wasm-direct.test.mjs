@@ -145,6 +145,32 @@ function localCalls(t, backend, code, options = [], imports) {
 }
 
 for (const backend of backends) {
+  test(backend + ' keeps empty-prefix and empty-suffix text joins independent across indexed writes', t => {
+    const e = localCalls(t, backend, `@wasm(backend: "direct")
+import { fromCodeUnits } from "std/text";
+fn joined(prefix: bool, text: &string, empty: &string): string {
+    return prefix ? empty + text : text + empty;
+}
+export native fn probe(): int {
+    const empty = fromCodeUnits([]);
+    let value = fromCodeUnits([u16(65), u16(0), u16(0xd888)]);
+    let left = joined(true, value, empty);
+    let right = joined(false, value, empty);
+    if left != value || right != left || left < right || value > left { return -1; }
+    left[0] = "X";
+    value[1] = "Z";
+    right[2] = "R";
+    if value != fromCodeUnits([u16(65), u16(90), u16(0xd888)]) { return -2; }
+    if left != fromCodeUnits([u16(88), u16(0), u16(0xd888)]) { return -3; }
+    if right != fromCodeUnits([u16(65), u16(0), u16(82)]) { return -4; }
+    return joined(true, empty, empty) == "" ? 1 : -5;
+}`, ['--wasm-features', 'none'])
+    assert.equal(e.probe(), 1)
+    const bytes = e.memory.buffer.byteLength
+    for (let i = 0; i < 1000; ++i) assert.equal(e.probe(), 1)
+    assert.equal(e.memory.buffer.byteLength, bytes)
+  })
+
   test(backend + ' keeps empty arrays independent when repeated mutable calls grow every element width', t => {
     const e = localCalls(t, backend, `@wasm(backend: "direct")
 import { clone } from "std/memory";

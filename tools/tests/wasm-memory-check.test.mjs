@@ -363,6 +363,36 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('llvm')) {
+  test('llvm drops deep Owned lists without allocations after clone, take and into', t => {
+    const source = `
+    import { owned, into, take, clone, ownedRefMut } from "std/memory";
+    import { liveAllocationCount, beginNoAllocations, endNoAllocations } from "std/testing";
+    struct Node { value: int; owns next: Owned<Node> | null = null; }
+    export native fn probe(depth: int): int {
+        {
+            let head = owned(new Node { value: 0 });
+            for(let i = 1; i < depth; i += 1) { head = owned(new Node { value: i, next: head }); }
+            let copy = clone(head);
+            const target = ownedRefMut(copy);
+            target.value = -1;
+            if head.value != depth - 1 || copy.value != -1 { return -1; }
+            let detached = into(copy);
+            const tail = take(detached.next);
+            if detached.next != null || tail == null || tail.value != depth - 2 { return -2; }
+            beginNoAllocations();
+        }
+        endNoAllocations();
+        return 1;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (const depth of [2, 10000]) {
+      assert.equal(e.probe(depth), 1)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
   test('llvm preserves proven immutable dynamic payload loans through copies, await and cancellation', t => {
     const source = `
     import { clone } from "std/memory";

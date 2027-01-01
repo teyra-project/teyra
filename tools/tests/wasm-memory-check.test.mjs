@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import test from 'node:test'
 
 const compiler = process.env.TEYRA || 'teyra'
 const fixture = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_memory_check.te', import.meta.url), 'utf8')
 const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
 
-function project(t, backend, source, mvp, flags = []) {
+function project(t, backend, source, mvp, flags = [], std) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra-wasm-checks-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
+  if (std) {
+    env.TEYRA_STD_SOURCE_DIR = std
+    delete env.TEYRA_STD_BUNDLE
+    delete env.TEYRA_STD_MANIFEST
+  }
   if (backend === 'direct') env.TEYRA_CLANG = join(cwd, 'clang-is-absent')
   const main = join(cwd, 'main.te')
   writeFileSync(main, source)
@@ -1109,6 +1114,69 @@ if (backends.includes('llvm')) {
     unlinkSync(path)
     build(true, tooLarge)
     assert.ok(!existsSync(path))
+  })
+
+  test('llvm copies checked UTF-16 ranges and preserves owned code unit errors', t => {
+    const source = `
+    import { liveAllocationCount } from "std/testing";
+    import { codeUnitAt, fromCodeUnits, slice } from "std/text";
+    export native fn live(): u64 => liveAllocationCount();
+    export native fn unit(start: int, end: int, index: int): int {
+        let text = fromCodeUnits([u16(55296), u16(0), u16(56320), u16(65), u16(65535)]);
+        const part = slice(text, start, end);
+        text[0] = "x";
+        return match codeUnitAt(part, index) {
+            Ok(value) => value,
+            Err(error) => error == "code unit index out of bounds" ? -1 : -2
+        };
+    }`
+    const { fresh } = project(t, 'llvm', source, true).build(true)
+    const e = fresh()
+    const text = String.fromCharCode(0xd800, 0, 0xdc00, 65, 0xffff)
+    const bytes = e.memory.buffer.byteLength
+    for (let i = 0; i <= 1000; ++i) {
+      const start = (i % 15) - 7
+      const end = (Math.floor(i / 15) % 15) - 7
+      const part = text.slice(start, end)
+      for (const index of [-2147483648, -1, 0, 1, part.length - 1, part.length, 2147483647]) {
+        assert.equal(e.unit(start, end, index), index < 0 || index >= part.length ? -1 : part.charCodeAt(index))
+      }
+      assert.equal(e.live(), 0n)
+    }
+    assert.equal(e.unit(-2147483647, 2147483647, 4), 0xffff)
+    assert.equal(e.live(), 0n)
+    assert.equal(e.memory.buffer.byteLength, bytes)
+    assert.throws(() => fresh().unit(-2147483648, 1, 0), WebAssembly.RuntimeError)
+    assert.throws(() => fresh().unit(0, -2147483648, 0), WebAssembly.RuntimeError)
+  })
+
+  test('llvm respects replacements of the text and internal unit reader modules', t => {
+    const root = mkdtempSync(join(tmpdir(), 'teyra-check-text-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const std = join(root, 'std')
+    cpSync(new URL('../../std', import.meta.url), std, {
+      recursive: true, filter: path => !['.teyra', 'dist'].includes(basename(path))
+    })
+    const source = `
+    import { codeUnitAt, slice } from "std/text";
+    export native fn probe(): int {
+        const s = slice("abc", 1, 2);
+        return match codeUnitAt(s, 0) { Ok(n) => n + 1000 * s.length, Err(_) => -1 };
+    }`
+    const { build } = project(t, 'llvm', source, true, [], std)
+    const run = () => build(true).fresh().probe()
+    assert.equal(run(), 1098)
+    const path = join(std, 'text', 'index.te')
+    const text = readFileSync(path, 'utf8')
+    writeFileSync(path, text
+      .replace('const first=_sliceIndex(start,text.length);', 'if start==1{return "xy";}const first=_sliceIndex(start,text.length);')
+      .replace('=> codeUnit(text,index);', '{if index==0{return Ok(91);}return codeUnit(text,index);}'))
+    assert.equal(run(), 2091)
+    writeFileSync(path, text)
+    const reader = join(std, 'internal', 'text_access.te')
+    writeFileSync(reader, readFileSync(reader, 'utf8').replace('=>textCodeUnitPrimitive(text,index);',
+      '{if index==0{return Ok(92);}return textCodeUnitPrimitive(text,index);}'))
+    assert.equal(run(), 1092)
   })
 
   test('llvm drains nested property ownership walks on errors, cancellation and completion', t => {

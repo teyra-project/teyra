@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -11,8 +11,21 @@ const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND]
 function build(t, backend, name, options = []) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra guest continuations '))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
-  const source = new URL('../../compiler/tests/fixtures/wasm/guest_' + name + '.te', import.meta.url)
-  copyFileSync(source, join(cwd, 'main.te'))
+  if (name === 'arguments') {
+    // Use the checked native regression with a synchronous core entrypoint.
+    const source = new URL('../../tests/fixtures/asynchronous/scoped_async_owned_arguments.te', import.meta.url)
+    const body = readFileSync(source, 'utf8').replace('    sleep', '    runReady, Poll, sleep')
+      .replace('async fn main(): int => int(await verify());', `
+export native fn run(): int {
+    const job = verify();
+    match runReady(512) { Err(_) => {return -1;}, Ok(_) => {} }
+    return match job.poll() { Poll.Ready(value) => int(value), _ => -2 };
+}`)
+    writeFileSync(join(cwd, 'main.te'), body)
+  } else {
+    const source = new URL('../../compiler/tests/fixtures/wasm/guest_' + name + '.te', import.meta.url)
+    copyFileSync(source, join(cwd, 'main.te'))
+  }
   const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
   if (backend === 'direct') env.TEYRA_CLANG = join(cwd, 'missing-clang')
   const result = spawnSync(cli, ['build', 'main.te', '--lib', '--prod', '--target', 'wasm32-unknown-unknown',
@@ -32,6 +45,29 @@ function repeat(e, check) {
 }
 
 for (const backend of backends) {
+  test(backend + ' retires a mutable child before its suspended owner', t => {
+    const e = build(t, backend, 'loans')
+    repeat(e, () => {
+      assert.equal(e.scoped(5), 24)
+      assert.equal(e.scoped(0), 0)
+    })
+  })
+
+  test(backend + ' pins projected borrowed fields and rejects stale handles', t => {
+    const e = build(t, backend, 'borrow')
+    repeat(e, () => {
+      assert.equal(e.nested(5), 19)
+      assert.equal(e.nested(0), 0)
+      assert.equal(e.nested(-1), 0)
+      assert.equal(e.nested(10), 24)
+    })
+  })
+
+  test(backend + ' finishes evaluating owned arguments before activating a loan', t => {
+    const e = build(t, backend, 'arguments')
+    repeat(e, () => assert.equal(e.run(), 0))
+  })
+
   test(backend + ' resumes nested branches, loops and partially built records once', t => {
     const e = build(t, backend, 'resume')
     repeat(e, () => {

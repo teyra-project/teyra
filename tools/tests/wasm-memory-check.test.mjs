@@ -668,3 +668,18 @@ if (backends.includes('direct')) {
     })
   }
 }
+
+if (backends.includes('direct')) {
+  for (const mvp of [true, false]) {
+    test('direct reuses read views and weak promotions while preserving overlapping views ' + (mvp ? 'MVP' : 'default'), t => {
+      const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_view_frames.te', import.meta.url), 'utf8')
+      const e = project(t, 'direct', source, mvp).build(true).fresh()
+      const size = e.memory.buffer.byteLength
+      for (let i = 0; i < 2000; ++i) {
+        assert.equal(e.runCase(i), 1)
+        assert.equal(e.live(), 0n)
+      }
+      assert.equal(e.memory.buffer.byteLength, size)
+    })
+  }
+}

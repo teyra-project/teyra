@@ -1870,6 +1870,41 @@ if (backends.includes('llvm')) {
     }
   })
 
+  test('llvm validates and decodes checked UTF-8 including maximal invalid prefixes', t => {
+    const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_text_decode.te', import.meta.url)
+    const source = readFileSync(fixture, 'utf8')
+    const strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    const lossy = new TextDecoder('utf-8', { ignoreBOM: true })
+    const inputs = [[], ...Array.from({ length: 256 }, (_, b) => [b]),
+      [0, 127, 1, 65], [194, 128], [223, 191], [192, 128], [193, 190], [224, 159, 128],
+      [224, 160, 128], [237, 159, 191], [237, 160, 128], [239, 187, 191], [239, 191, 191],
+      [240, 143, 191, 191], [240, 144, 128, 128], [244, 143, 191, 191], [244, 144, 128, 128],
+      [245, 128, 128, 128], [225, 128], [225, 65], [225, 128, 65], [240, 144, 128],
+      [240, 144, 65], [240, 144, 128, 65], [225, 128, 194, 128], [239, 191, 189]]
+    for (const mvp of [true, false]) {
+      const e = project(t, 'llvm', source, mvp).build(true).fresh()
+      for (const input of inputs) {
+        for (const prefix of input.length === 1 ? [0] : [0, 1, 3, 4, 5]) {
+          const bytes = Uint8Array.from([...Array.from({ length: prefix }, (_, k) => 65 + k), ...input])
+          let valid = true
+          try { strict.decode(bytes) } catch { valid = false }
+          const expected = lossy.decode(bytes)
+          const [a = -1, b = -1, c = -1, d = -1] = input
+          const probe = (mode, index) => e.probe(a, b, c, d, prefix, mode, index)
+          assert.equal(probe(0, 0), Number(valid))
+          for (let i = -1; i <= expected.length; ++i) {
+            const value = i < 0 ? expected.length : i === expected.length ? -2 : expected.charCodeAt(i)
+            assert.equal(probe(1, i), valid ? value : -1)
+            assert.equal(probe(2, i), value)
+          }
+          assert.equal(e.live(), 0n)
+        }
+      }
+      assert.equal(e.independent(), 1)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
   test('llvm respects replacements of the text and internal unit reader modules', t => {
     const root = mkdtempSync(join(tmpdir(), 'teyra-check-text-'))
     t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -1878,7 +1913,12 @@ if (backends.includes('llvm')) {
       recursive: true, filter: path => !['.teyra', 'dist'].includes(basename(path))
     })
     const source = `
-    import { TextBuilder, codeUnitAt, replaceAll, slice, utf8, utf8Length } from "std/text";
+    import { TextBuilder, codeUnitAt, replaceAll, slice, utf8, utf8Length, fromUtf8, isValidUtf8 } from "std/text";
+    export native fn decoded(): int {
+        const bytes: u8[] = [65];
+        const length = match fromUtf8(bytes) { Ok(text) => text.length, Err(_) => -1 };
+        return length * 10 + (isValidUtf8(bytes) ? 1 : 0);
+    }
     export native fn encoded(): int {
         const length = match utf8Length("A") { Ok(n) => n, Err(_) => -1 };
         return match utf8("A") {
@@ -1904,12 +1944,16 @@ if (backends.includes('llvm')) {
     const { build } = project(t, 'llvm', source, true, [], std)
     const run = () => {
       const e = build(true).fresh()
-      return [e.probe(), e.matches(), e.append(), e.replaced(), e.encoded()]
+      return [e.probe(), e.matches(), e.append(), e.replaced(), e.encoded(), e.decoded()]
     }
-    assert.deepEqual(run(), [1098, 2200, 97, 1, 1165])
+    assert.deepEqual(run(), [1098, 2200, 97, 1, 1165, 11])
     const path = join(std, 'text', 'index.te')
     const text = readFileSync(path, 'utf8')
     writeFileSync(path, text
+      .replace('fn _fromUtf8(bytes:&u8[],lossy:bool):Result<string,string>{',
+        '$& if bytes.length == 1 { return Ok("changed"); }')
+      .replace('fn isValidUtf8(bytes: &u8[]): bool {',
+        '$& if bytes.length == 1 { return false; }')
       .replace('fn _utf8(text:&string,lossy:bool):Result<u8[],string>{',
         '$& if text.length == 1 { return Ok([u8(1), u8(2)]); }')
       .replace('fn utf8Length(text: &string): Result<int, string> {',
@@ -1919,12 +1963,12 @@ if (backends.includes('llvm')) {
       .replace('fn _unit(text:&string,index:int):int {', '$& if index==0{return 91;}')
       .replace('const first=_sliceIndex(start,text.length);', 'if start==1{return "xy";}const first=_sliceIndex(start,text.length);')
       .replace('=> codeUnit(text,index);', '{if index==0{return Ok(91);}return codeUnit(text,index);}'))
-    assert.deepEqual(run(), [2091, 1111, 91, 7, 2401])
+    assert.deepEqual(run(), [2091, 1111, 91, 7, 2401, 70])
     writeFileSync(path, text)
     const reader = join(std, 'internal', 'text_access.te')
     writeFileSync(reader, readFileSync(reader, 'utf8').replace('=>textCodeUnitPrimitive(text,index);',
       '{if index==0{return Ok(92);}return textCodeUnitPrimitive(text,index);}'))
-    assert.deepEqual(run(), [1092, 1111, 92, 1, 1192])
+    assert.deepEqual(run(), [1092, 1111, 92, 1, 1192, 11])
   })
 
   test('llvm drains nested property ownership walks on errors, cancellation and completion', t => {

@@ -262,72 +262,98 @@ static std::uint64_t compactCost(const llvm::Function &function, bool large) {
     return cost;
 }
 
-static PartitionPlan planCompactBySource(llvm::Module &module, unsigned count) {
-    auto owners = planPartitions(module, count);
-    const bool large = module.getInstructionCount() / count >= 32 * 1024;
+// Text and in-memory modules use the same source grouping and balancing.
+template <typename Handle, typename File>
+class CompactGroups {
+    struct Entry {
+        Handle handle;
+        std::uint64_t cost;
+    };
     struct Group {
-        std::vector<WeightedFunction> functions;
+        std::vector<Entry> functions;
         std::uint64_t weight = 0;
     };
-    llvm::DenseMap<const llvm::DIFile *, unsigned> sourceGroups;
+    llvm::DenseMap<File, unsigned> sourceGroups;
     std::vector<Group> groups;
-    std::vector<std::uint64_t> weights(count, 0);
+    std::vector<std::uint64_t> weights;
     std::uint64_t total = 0;
-    for (auto &function : module) {
-        if (function.isDeclaration())
-            continue;
-        const auto cost = compactCost(function, large);
+
+public:
+    explicit CompactGroups(unsigned count) : weights(count, 0) {}
+
+    void fixed(unsigned part, std::uint64_t cost) {
+        weights[part] += cost;
         total += cost;
-        if (!function.hasExternalLinkage()) {
-            weights[owners.lookup(&function)] += cost;
-            continue;
-        }
-        const auto *subprogram = function.getSubprogram();
-        const auto *file = subprogram ? subprogram->getFile() : nullptr;
+    }
+
+    void add(Handle fn, File file, std::uint64_t cost) {
+        total += cost;
         if (!file) {
-            groups.push_back(Group{{WeightedFunction{&function, cost}}, cost});
-            continue;
+            groups.push_back(Group{{Entry{fn, cost}}, cost});
+            return;
         }
         const auto group = sourceGroups.try_emplace(file, groups.size());
         if (group.second)
             groups.emplace_back();
         auto &entry = groups[group.first->second];
-        entry.functions.push_back({&function, cost});
+        entry.functions.push_back({fn, cost});
         entry.weight += cost;
     }
-    // Keep small source files together for local inlining. On large inputs
-    // a few long specializations from one file can dominate the optimizer,
-    // even when instruction counts are balanced. Give the planner several
-    // independent groups per worker without fragmenting small builds.
-    const auto sourceLimit = std::max<std::uint64_t>(1, total * 2 / count / 3);
-    const auto cap = large ? total / count / 8 : sourceLimit;
-    std::vector<Group> chunks;
-    for (auto &group : groups) {
-        if (group.weight <= cap || group.functions.size() == 1) {
-            chunks.push_back(std::move(group));
+
+    void balance(bool large, llvm::function_ref<void(Handle, unsigned)> assign) {
+        const auto count = weights.size();
+        // Keep small source files together for local inlining. On large inputs
+        // a few long specializations from one file can dominate the optimizer,
+        // even when instruction counts are balanced. Give the planner several
+        // independent groups per worker without fragmenting small builds.
+        const auto sourceLimit = std::max<std::uint64_t>(1, total * 2 / count / 3);
+        const auto cap = large ? total / count / 8 : sourceLimit;
+        std::vector<Group> chunks;
+        for (auto &group : groups) {
+            if (group.weight <= cap || group.functions.size() == 1) {
+                chunks.push_back(std::move(group));
+                continue;
+            }
+            Group chunk;
+            for (const auto &function : group.functions) {
+                if (!chunk.functions.empty() && chunk.weight + function.cost > cap) {
+                    chunks.push_back(std::move(chunk));
+                    chunk = Group{};
+                }
+                chunk.functions.push_back(function);
+                chunk.weight += function.cost;
+            }
+            if (!chunk.functions.empty())
+                chunks.push_back(std::move(chunk));
+        }
+        std::stable_sort(chunks.begin(), chunks.end(), [](const auto &left, const auto &right) {
+            return left.weight > right.weight;
+        });
+        for (const auto &group : chunks) {
+            const auto part = std::min_element(weights.begin(), weights.end()) - weights.begin();
+            for (const auto &function : group.functions)
+                assign(function.handle, static_cast<unsigned>(part));
+            weights[part] += group.weight;
+        }
+    }
+};
+
+static PartitionPlan planCompactBySource(llvm::Module &module, unsigned count) {
+    auto owners = planPartitions(module, count);
+    const bool large = module.getInstructionCount() / count >= 32 * 1024;
+    CompactGroups<llvm::Function *, const llvm::DIFile *> groups(count);
+    for (auto &function : module) {
+        if (function.isDeclaration())
+            continue;
+        const auto cost = compactCost(function, large);
+        if (!function.hasExternalLinkage()) {
+            groups.fixed(owners.lookup(&function), cost);
             continue;
         }
-        Group chunk;
-        for (const auto &function : group.functions) {
-            if (!chunk.functions.empty() && chunk.weight + function.cost > cap) {
-                chunks.push_back(std::move(chunk));
-                chunk = Group{};
-            }
-            chunk.functions.push_back(function);
-            chunk.weight += function.cost;
-        }
-        if (!chunk.functions.empty())
-            chunks.push_back(std::move(chunk));
+        const auto *subprogram = function.getSubprogram();
+        groups.add(&function, subprogram ? subprogram->getFile() : nullptr, cost);
     }
-    std::stable_sort(chunks.begin(), chunks.end(), [](const auto &left, const auto &right) {
-        return left.weight > right.weight;
-    });
-    for (const auto &group : chunks) {
-        const auto part = std::min_element(weights.begin(), weights.end()) - weights.begin();
-        for (const auto &function : group.functions)
-            owners[function.function] = static_cast<unsigned>(part);
-        weights[part] += group.weight;
-    }
+    groups.balance(large, [&](llvm::Function *fn, unsigned part) { owners[fn] = part; });
     return owners;
 }
 
@@ -555,6 +581,8 @@ static bool writeIndependentPartitions(llvm::Module &module, const PartitionPlan
         return true;
     });
 }
+
+#include "llvm_parallel_read.h"
 #endif
 
 // Write a distributed ThinLTO index for each part of this one verified module.
@@ -705,6 +733,10 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+#ifdef __APPLE__
+    if (compact && readTextPartitions(argv[2], argv[3], argv[5], partitions))
+        llvm::sys::Process::Exit(finishPartitions(argv[3], partitions, checked), true);
+#endif
     llvm::LLVMContext context;
     auto module = readModule(argv[2], context);
     if (!module || (thin && !lowerCoroutines(*module, argv[5])))

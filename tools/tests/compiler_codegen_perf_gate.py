@@ -379,6 +379,123 @@ def compact_threshold(helper, llvm, root):
     print("checked compact activation per worker and explicit partition counts", flush=True)
 
 
+def parallel_read(helper, llvm, root):
+    if (os.cpu_count() or 1) < 4:
+        return
+    probe, target = root / "target.c", root / "target.bc"
+    probe.write_text("void __teyra_release_target(void) {}\n")
+    run(root, llvm / "clang", "-c", "-O0", "-g0", "-emit-llvm", probe, "-o", target)
+    source = root / "parallel.ll"
+    with source.open("w", encoding="ascii") as stream:
+        stream.write("""; Teyra native LLVM module
+source_filename = "parallel.te"
+%Inner = type { [2 x i32] }
+%Outer = type { %Inner, i64 }
+@message = private unnamed_addr constant [5 x i8] c"!123@", align 1
+@payload = private global { [1 x ptr], i32 } { [1 x ptr] [ptr @message], i32 7 }, align 8
+@linked = linkonce_odr constant ptr @payload, align 8
+""")
+        # Cross the text reader's 64 MiB threshold without a large Python string.
+        stream.write('@padding = private constant [67108864 x i8] c"')
+        chunk = "x" * (1 << 20)
+        for _ in range(64):
+            stream.write(chunk)
+        stream.write('", align 1\n')
+        stream.write("""define linkonce_odr i32 @adjust(%Outer %input) noinline {
+entry:
+  %value = extractvalue %Outer %input, 0, 0, 0
+  %record = load ptr, ptr @linked, align 8
+  %data = load ptr, ptr %record, align 8
+  %byte = load volatile i8, ptr %data, align 1
+  %delta = zext i8 %byte to i32
+  %sum = add i32 %value, %delta
+  ret i32 %sum
+}
+""")
+        for i in range(64):
+            stream.write(f"define internal i32 @step{i}(i32 %x) noinline {{\nentry:\n")
+            if i == 1:
+                stream.write("  %wide = alloca [32768 x i8], align 8\n")
+            # The large-code cutoff is 32K instructions per part. These
+            # unused adds are parsed by LLVM and disappear at optimization.
+            stream.write("  add i32 %x, 1\n" * 2048)
+            stream.write("  %y = add i32 %x, 1\n")
+            if i:
+                stream.write(f"  %z = call i32 @step{i-1}(i32 %y)\n  ret i32 %z\n")
+            else:
+                stream.write("  ret i32 %y\n")
+            stream.write("}\n")
+        stream.write("""define i32 @main() !dbg !4 {
+entry:
+  %arg = insertvalue %Outer zeroinitializer, i32 9, 0, 0, 0, !dbg !5
+  %a = call i32 @adjust(%Outer %arg), !dbg !5
+  %b = call i32 @step63(i32 %a), !dbg !5
+  %status = sub i32 %b, 106, !dbg !5
+  ret i32 %status, !dbg !5
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: "Teyra", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!1 = !DIFile(filename: "parallel!123@.te", directory: "")
+!2 = !{i32 2, !"Debug Info Version", i32 3}
+!3 = !DISubroutineType(types: !{null})
+!4 = distinct !DISubprogram(name: "main", scope: !1, file: !1, line: 1, type: !3, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DILocation(line: 2, column: 1, scope: !4)
+""")
+
+    def check(directory):
+        prefix = directory / "part-"
+        run(directory, helper, "thin-checked-compact", source, prefix, "4", target)
+        owners, objects = {}, []
+        for i in range(4):
+            bitcode = directory / f"part-{i}.o"
+            index = bitcode.with_suffix(".o.thinlto.bc")
+            assert index.stat().st_size
+            ir = run(directory, llvm / "llvm-dis", bitcode, "-o", "-")
+            assert "@llvm.compiler.used" not in ir
+            for name in re.findall(r"(?m)^define [^@\n]*@(\w+)\(", ir):
+                assert name not in owners, name
+                owners[name] = i
+            for name in re.findall(r"(?m)^@(message|payload|linked) = (?!external )", ir):
+                assert name not in owners, name
+                owners[name] = i
+            if owners.get("main") == i:
+                assert re.search(r"define .*i32 @main\(\).* !dbg !\d+", ir)
+                assert "parallel!123@.te" in ir and "!DILocation(line: 2," in ir
+            if owners.get("adjust") == i:
+                assert re.search(r"define linkonce_odr .*i32 @adjust\(%Outer ", ir)
+            if owners.get("linked") == i:
+                assert re.search(r"@linked = linkonce_odr .*constant ptr @payload", ir)
+            obj = directory / f"part-{i}.native.o"
+            run(directory, llvm / "clang", "-x", "ir", "-c", "-O3", "-g",
+                f"-fthinlto-index={index}", bitcode, "-o", obj)
+            objects.append(obj)
+        steps = [owners[f"step{i}"] for i in range(64)]
+        assert len(set(steps)) > 1 and "main" in owners and "adjust" in owners
+        assert len({owners[name] for name in ("linked", "payload", "message")}) > 1
+        run(directory, "clang", *objects, "-o", directory / "probe")
+        run(directory, directory / "probe")  # 9 + ASCII '!' + 64 increments = 106
+        return owners
+
+    # Only the initial comment changes. Keep the same owners as the whole
+    # module reader when both paths use the large-project cost model.
+    with tempfile.TemporaryDirectory(dir=root) as directory:
+        fast = check(Path(directory))
+    with source.open("r+b") as stream:
+        stream.write(b"; Other")
+    with tempfile.TemporaryDirectory(dir=root) as directory:
+        control = check(Path(directory))
+    assert fast == control, (fast, control)
+    # An orphan debug node must still be parsed and diagnosed.
+    with source.open("r+b") as stream:
+        stream.write(b"; Teyra")
+        stream.seek(0, 2)
+        stream.write(b"!123456 = !{!123457}\n")
+    error = run(root, helper, "thin-checked-compact", source, root / "bad-", "4", target, status=1)
+    assert "123457" in error, error
+    print("checked parallel LLVM reading, cross-partition references and fallback", flush=True)
+
+
 def with_llvm_tools(cli, root):
     # A selfhost generation normally has no sibling LLVM tools. Stage the
     # helper built from this checkout without changing the seed installation.
@@ -483,6 +600,8 @@ def checked_partitions(cli, root):
     helper = cli.parent / "teyra-llvm-release"
     checked_guards(helper, cli.parent / "llvm" / "llvm-dis", root)
     compact_threshold(helper, cli.parent / "llvm", root / "compact-threshold")
+    with tempfile.TemporaryDirectory(dir=root) as directory:
+        parallel_read(helper, cli.parent / "llvm", Path(directory))
     dev_partitions(cli, root / "development")
 
     # Cross the 16 MiB IR threshold without relying on a project or the UI SDK.

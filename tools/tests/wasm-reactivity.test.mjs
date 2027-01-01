@@ -312,7 +312,7 @@ struct Cycle {
 export native fn probe(): int {
     const item: dyn Label = new Cycle { name: "test", links: [] };
     return item.name.length;
-}`, { reject: /unsupported owned storage/ })
+}`, { reject: /unsupported owned storage in (?:Cycle|Link)\. .*Shared.*Weak.*Owned/ })
   })
 }
 

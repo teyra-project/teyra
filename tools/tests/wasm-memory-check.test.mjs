@@ -963,7 +963,7 @@ if (backends.includes('llvm')) {
     }
     `
     const { build, path } = project(t, 'llvm', source, true)
-    build(true, /unsupported owned storage/)
+    build(true, /unsupported owned storage in Family\. .*Shared.*Weak.*Owned/)
     assert.ok(!existsSync(path))
   })
 

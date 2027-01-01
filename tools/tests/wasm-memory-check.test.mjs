@@ -1605,6 +1605,37 @@ if (backends.includes('llvm')) {
     }
   })
 
+  test('llvm appends exact UTF-16 ranges into growing and reused core guest arrays', t => {
+    const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_text_append.te', import.meta.url)
+    const source = readFileSync(fixture, 'utf8')
+    const text = String.fromCharCode(65, 0, 55296, 65377, 56320, 65535, 0, 66)
+    for (const mvp of [true, false]) {
+      const { fresh } = project(t, 'llvm', source, mvp).build(true)
+      const e = fresh()
+      for (let start = 0; start <= text.length; ++start) {
+        for (let end = start; end <= text.length; ++end) {
+          const expected = 'prefix' + text.slice(start, end)
+          for (let index = -1; index <= expected.length; ++index) {
+            const want = index < 0 || index >= expected.length ? -1 : expected.charCodeAt(index)
+            assert.equal(e.unit(start, end, index), want)
+          }
+          assert.equal(e.live(), 0n)
+        }
+      }
+      for (const size of [0, 1, 2, 3, 7, 8, 9, 63, 64, 65, 4097]) {
+        for (const count of [1, 4, 17]) {
+          const at = size - 1 + ((count - 1) & 1)
+          assert.equal(e.repeated(size, count), size ? text.charCodeAt(at % text.length) : 42)
+          assert.equal(e.live(), 0n)
+        }
+      }
+      for (const [start, end] of [[-1, 0], [2, 1], [8, 9], [9, 9], [0, -1],
+        [-2147483648, -2147483648], [0, 2147483647]]) {
+        assert.throws(() => fresh().unit(start, end, 0), WebAssembly.RuntimeError)
+      }
+    }
+  })
+
   test('llvm respects replacements of the text and internal unit reader modules', t => {
     const root = mkdtempSync(join(tmpdir(), 'teyra-check-text-'))
     t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -1613,7 +1644,12 @@ if (backends.includes('llvm')) {
       recursive: true, filter: path => !['.teyra', 'dist'].includes(basename(path))
     })
     const source = `
-    import { codeUnitAt, slice } from "std/text";
+    import { TextBuilder, codeUnitAt, slice } from "std/text";
+    export native fn append(): int {
+        let result = TextBuilder.make();
+        result.appendRange("abc", 0, 1);
+        return match codeUnitAt("!" + result.finish(), 1) { Ok(n) => n, Err(_) => -1 };
+    }
     export native fn probe(): int {
         const s = slice("abc", 1, 2);
         return match codeUnitAt(s, 0) { Ok(n) => n + 1000 * s.length, Err(_) => -1 };
@@ -1626,21 +1662,21 @@ if (backends.includes('llvm')) {
     const { build } = project(t, 'llvm', source, true, [], std)
     const run = () => {
       const e = build(true).fresh()
-      return [e.probe(), e.matches()]
+      return [e.probe(), e.matches(), e.append()]
     }
-    assert.deepEqual(run(), [1098, 2200])
+    assert.deepEqual(run(), [1098, 2200, 97])
     const path = join(std, 'text', 'index.te')
     const text = readFileSync(path, 'utf8')
     writeFileSync(path, text
       .replace('fn _unit(text:&string,index:int):int {', '$& if index==0{return 91;}')
       .replace('const first=_sliceIndex(start,text.length);', 'if start==1{return "xy";}const first=_sliceIndex(start,text.length);')
       .replace('=> codeUnit(text,index);', '{if index==0{return Ok(91);}return codeUnit(text,index);}'))
-    assert.deepEqual(run(), [2091, 1111])
+    assert.deepEqual(run(), [2091, 1111, 91])
     writeFileSync(path, text)
     const reader = join(std, 'internal', 'text_access.te')
     writeFileSync(reader, readFileSync(reader, 'utf8').replace('=>textCodeUnitPrimitive(text,index);',
       '{if index==0{return Ok(92);}return textCodeUnitPrimitive(text,index);}'))
-    assert.deepEqual(run(), [1092, 1111])
+    assert.deepEqual(run(), [1092, 1111, 92])
   })
 
   test('llvm drains nested property ownership walks on errors, cancellation and completion', t => {

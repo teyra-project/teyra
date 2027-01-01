@@ -837,6 +837,20 @@ void vr_box_drop_in(void *data, ValueContext *context) {
     if (data) walk_drop((uintptr_t)box_header(data) | 1, context);
 }
 
+/* Only Owned handles carry their own descriptor. Erased borrows keep
+ * using vr_box_clone_in with the descriptor from their checked vtable. */
+void *vr_box_clone_self_in(const void *data, ValueContext *context) {
+    if (!data) return NULL;
+    const Box *box = (const Box *)((const unsigned char *)data - offsetof(Box, data));
+    return vr_box_clone_in(data, box->type, context);
+}
+void *vr_box_clone_self(const void *data) {
+    return vr_box_clone_self_in(data, NULL);
+}
+void vr_box_drop(void *data) {
+    vr_box_drop_in(data, NULL);
+}
+
 /* The outer callback runs inline. Nested submissions own their moved
  * payload and capture inheritable cells at submission, not at delivery. */
 typedef void *(*DispatchCallback)(void *);

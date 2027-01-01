@@ -1,0 +1,303 @@
+// The terminal core-Wasm link owns the whole IR module. In particular no
+// other object can refer to a private value helper or an unexported Teyra
+// function by its LLVM name. Run after validation and stack guard selection.
+import { Map } from "std/maps";
+import { clone } from "std/memory";
+import { TextBuilder, codeUnitAt, endsWith, includes, indexOf, slice, startsWith, toString } from "std/text";
+
+struct Definition {
+    name: string;
+    start: int;
+    symbol: int;
+    end: int;
+    addressed: bool = false;
+    first: int = 0;
+    limit: int = 0;
+    shape: int = -1;
+}
+struct Call { start: int; end: int; target: int; }
+
+fn identifier(unit: int): bool =>
+    unit >= 48 && unit <= 57 || unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 ||
+    unit == 95 || unit == 46 || unit == 36 || unit == 45;
+
+fn nameEnd(ir: &string, start: int): Result<int, string> {
+    let end = start;
+    while end < ir.length && identifier(codeUnitAt(ir, end)?) { end += 1; }
+    return Ok(end);
+}
+
+// Only accept the spelling produced by the guest emitters. A symbol can
+// also be spelled with hex escapes inside a quoted identifier. Never count
+// textual occurrences in comments or the contents of quoted strings as uses.
+fn plainModule(ir: &string): bool {
+    if includes(ir, "@\"") || includes(ir, "%\"") || includes(ir, " asm ") ||
+        includes(ir, "blockaddress(") || includes(ir, "@#") { return false; }
+    let quote = indexOf(ir, "\"", 0);
+    let comment = indexOf(ir, ";", 0);
+    while quote >= 0 || comment >= 0 {
+        const quoted = quote >= 0 && (comment < 0 || quote < comment);
+        const start = quoted ? quote : comment;
+        const end = indexOf(ir, quoted ? "\"" : "\n", start + 1);
+        if end < 0 { return false; }
+        const text = slice(ir, start + 1, end);
+        if includes(text, "@vf_") || includes(text, "@vobj_") || includes(text, "%vr_local_type_") ||
+            quoted && includes(text, "\n") { return false; }
+        if quote >= 0 && quote <= end { quote = indexOf(ir, "\"", end + 1); }
+        if comment >= 0 && comment <= end { comment = indexOf(ir, ";", end + 1); }
+    }
+    return true;
+}
+
+fn digits(value: &string, start: int, end: int): Result<bool, string> {
+    if start >= end { return Ok(false); }
+    for (let i = start; i < end; i += 1) {
+        const unit = codeUnitAt(value, i)?;
+        if unit < 48 || unit > 57 { return Ok(false); }
+    }
+    return Ok(true);
+}
+
+// Local aggregate names carry no ABI identity: the descriptor, vtable,
+// element callbacks and all tag checks keep their original identities.
+// Match the complete storage declaration, never just its byte count.
+fn sharedLayouts(ir: &string): Result<string, string> {
+    const prefix = "%vr_local_type_";
+    let layouts = Map<string, string>.make();
+    let names = Map<string, string>.make();
+    let result = TextBuilder.make();
+    let cursor = 0;
+    let at = indexOf(ir, prefix, 0);
+    while at >= 0 {
+        const start = at + prefix.length;
+        const end = nameEnd(ir, start)?;
+        const id = slice(ir, start, end);
+        if startsWith(ir, " = type ", end) {
+            if at > 0 && !startsWith(ir, "\n", at - 1) || names.has(id) || !digits(id, 0, id.length)? {
+                return Err("unexpected guest type declaration");
+            }
+            const limit = indexOf(ir, "\n", end);
+            if limit < 0 { return Err("unterminated guest type declaration"); }
+            const layout = slice(ir, end + " = type ".length, limit);
+            const tagged = layout.startsWith("{ i64, [");
+            const count = tagged ? "{ i64, [".length : "{ [".length;
+            if !tagged && !layout.startsWith("{ [") || !endsWith(layout, " x i64] }") ||
+                !digits(layout, count, layout.length - " x i64] }".length)? { return Err("unsupported guest storage"); }
+            const first = layouts.get(layout) ?? id;
+            if first == id { layouts.set(layout, id); }
+            names.set(id, first);
+        } else {
+            const first = names.get(id) ?? "";
+            if first.length == 0 || startsWith(ir, " =", end) { return Err("unrecognized guest type use"); }
+            if first != id {
+                if cursor == 0 { result.reserve(ir.length); }
+                result.appendRange(ir, cursor, start);
+                result.append(first);
+                cursor = end;
+            }
+        }
+        at = indexOf(ir, prefix, end);
+    }
+    if cursor == 0 { return Ok(ir); }
+    result.appendRange(ir, cursor, ir.length);
+    return Ok(result.finish());
+}
+
+fn byValue(name: &string): Result<bool, string> {
+    const drop = name.startsWith("vobj_drop_");
+    if !drop && !name.startsWith("vobj_clone_") { return Ok(false); }
+    const start = drop ? "vobj_drop_".length : "vobj_clone_".length;
+    const end = start + 32;
+    if end > name.length { return Ok(false); }
+    for (let i = start; i < end; i += 1) {
+        const unit = codeUnitAt(name, i)?;
+        if !(unit >= 48 && unit <= 57 || unit >= 97 && unit <= 102) { return Ok(false); }
+    }
+    const suffix = slice(name, end, name.length);
+    return Ok(suffix == "" || suffix == "_in" || drop && (suffix == "_slot" || suffix == "_slot_in"));
+}
+
+fn definitions(ir: &string, checked: &Map<string, bool>, items: &mut Definition[],
+    ids: &mut Map<string, int>): Result<bool, string> {
+    let line = ir.startsWith("define ") ? 0 : indexOf(ir, "\ndefine ", 0) + 1;
+    if line == 0 && !ir.startsWith("define ") { return Ok(false); }
+    while true {
+        const next = indexOf(ir, "\ndefine ", line + 1) + 1;
+        const symbol = indexOf(ir, "@", line);
+        const header = indexOf(ir, "\n", line);
+        if header < 0 || symbol < 0 || symbol >= header { return Ok(false); }
+        const open = indexOf(ir, "(", symbol);
+        if open < 0 || open >= header { return Ok(false); }
+        const name = slice(ir, symbol + 1, open);
+        const ownership = startsWith(ir, "define linkonce_odr ", line) || startsWith(ir, "define internal ", line);
+        if (name.startsWith("vf_") && checked.has(name)) || ownership && byValue(name)? {
+            const close = indexOf(ir, "\n}\n", header);
+            if close < 0 || (next != 0 && close >= next) || ids.has(name) || !startsWith(ir, " {", header - 2) {
+                return Ok(false);
+            }
+            ids.set(name, items.length);
+            items.push(new Definition { name, start: line, symbol: symbol + 1, end: close + 3 });
+        }
+        if next == 0 { break; }
+        line = next;
+    }
+    return Ok(true);
+}
+
+// A checked direct call is the only use that may be retargeted. A global,
+// descriptor, alias, table, callback argument, or unknown syntax disqualifies
+// that symbol both as a duplicate and as another definition's representative.
+fn directCall(ir: &string, at: int, end: int): Result<bool, string> {
+    if !startsWith(ir, "(", end) { return Ok(false); }
+    let i = at - 1;
+    while i >= 0 {
+        const unit = codeUnitAt(ir, i)?;
+        if unit == 10 || unit == 64 || unit == 40 { return Ok(false); }
+        if unit == 32 && i >= 5 && startsWith(ir, " call ", i - 5) { return Ok(true); }
+        i -= 1;
+    }
+    return Ok(false);
+}
+
+fn uses(ir: &string, items: &mut Definition[], ids: &Map<string, int>): Result<Call[], string> {
+    let calls: Call[] = [];
+    let at = indexOf(ir, "@v", 0);
+    while at >= 0 {
+        const start = at + 1;
+        if startsWith(ir, "vf_", start) || startsWith(ir, "vobj_", start) {
+            const end = nameEnd(ir, start)?;
+            const target = ids.get(slice(ir, start, end)) ?? -1;
+            if target >= 0 && start != items[target].symbol {
+                if directCall(ir, at, end)? { calls.push(new Call { start, end, target }); }
+                else { items[target].addressed = true; }
+            }
+        }
+        at = indexOf(ir, "@v", start);
+    }
+    return Ok(calls);
+}
+
+// Intern the full definition, including linkage, signature, attributes,
+// alignments, metadata, constants and guards. Only the definition's own name
+// and proven direct callees occupy holes. "@#" is not an LLVM identifier.
+fn classify(ir: &string, items: &mut Definition[], calls: &Call[]): int[] {
+    let keys = Map<string, int>.make();
+    let counts: int[] = [];
+    let call = 0;
+    for (let i = 0; i < items.length; i += 1) {
+        const item = &mut items[i];
+        if item.addressed { continue; }
+        while call < calls.length && calls[call].start < item.start { call += 1; }
+        item.first = call;
+        let key = TextBuilder.make();
+        key.reserve(item.end - item.start);
+        key.appendRange(ir, item.start, item.symbol);
+        let cursor = item.symbol + item.name.length;
+        while call < calls.length && calls[call].start < item.end {
+            key.appendRange(ir, cursor, calls[call].start);
+            key.append("#");
+            cursor = calls[call].end;
+            call += 1;
+        }
+        key.appendRange(ir, cursor, item.end);
+        item.limit = call;
+        const text = key.finish();
+        const shape = keys.get(text) ?? counts.length;
+        if shape == counts.length {
+            keys.set(text, shape);
+            counts.push(0);
+        }
+        counts[shape] += 1;
+        item.shape = shape;
+    }
+    return counts;
+}
+
+// Start with distinct targets. Only a previous round's exact matches can
+// justify an additional match, so recursion never assumes its own equality.
+// Short names win ties to keep repeated calls small. The cap bounds work
+// on deep chains, leaving any remaining definitions alone.
+fn representatives(items: &Definition[], calls: &Call[], counts: &int[]): int[] {
+    let roots: int[] = [];
+    for (let i = 0; i < items.length; i += 1) { roots.push(i); }
+    for (let round = 0; round < 16; round += 1) {
+        let seen = Map<string, int>.make();
+        let next = clone(roots);
+        let changed = false;
+        for (let i = 0; i < items.length; i += 1) {
+            const item = &items[i];
+            if roots[i] != i || item.shape < 0 || counts[item.shape] == 1 { continue; }
+            let key = TextBuilder.make();
+            key.append(toString(item.shape));
+            for (let j = item.first; j < item.limit; j += 1) {
+                key.append(":");
+                key.append(toString(roots[calls[j].target]));
+            }
+            const text = key.finish();
+            const first = seen.get(text) ?? -1;
+            if first < 0 {
+                seen.set(text, i);
+            } else {
+                changed = true;
+                if item.name.length < items[first].name.length {
+                    seen.set(text, i);
+                    next[first] = i;
+                } else {
+                    next[i] = first;
+                }
+            }
+        }
+        if !changed { break; }
+        for (let i = 0; i < next.length; i += 1) {
+            let at = next[i];
+            while next[at] != at {
+                const parent = next[next[at]];
+                next[at] = parent;
+                at = parent;
+            }
+            next[i] = at;
+        }
+        roots = next;
+    }
+    return roots;
+}
+
+fn render(ir: &string, original: &string, items: &Definition[], calls: &Call[], roots: &int[]): string {
+    let output = TextBuilder.make();
+    let cursor = 0;
+    let call = 0;
+    for (let i = 0; i <= items.length; i += 1) {
+        if i < items.length && i == roots[i] { continue; }
+        if cursor == 0 && i == items.length { return original; }
+        if cursor == 0 { output.reserve(ir.length); }
+        const limit = i < items.length ? items[i].start : ir.length;
+        while call < calls.length && calls[call].start < limit {
+            const use = &calls[call];
+            const root = roots[use.target];
+            if use.start >= cursor && use.target != root {
+                output.appendRange(ir, cursor, use.start);
+                output.append(items[root].name);
+                cursor = use.end;
+            }
+            call += 1;
+        }
+        output.appendRange(ir, cursor, limit);
+        if i < items.length { cursor = items[i].end; }
+    }
+    return output.finish();
+}
+
+export fn shareGuestFunctions(original: &string, checked: &Map<string, bool>): Result<string, string> {
+    if !plainModule(original) { return Ok(original); }
+    const ir = match sharedLayouts(original) {
+        Ok(value) => value,
+        Err(_) => { return Ok(original); },
+    };
+    let items: Definition[] = [];
+    let ids = Map<string, int>.make();
+    if !definitions(ir, checked, items, ids)? || items.length < 2 { return Ok(original); }
+    const calls = uses(ir, items, ids)?;
+    const counts = classify(ir, items, calls);
+    const roots = representatives(items, calls, counts);
+    return Ok(render(ir, original, items, calls, roots));
+}

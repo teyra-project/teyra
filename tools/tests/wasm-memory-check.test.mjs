@@ -2041,6 +2041,57 @@ if (backends.includes('llvm')) {
     }
   })
 
+  test('llvm shares only direct calls across aliases and preserves callback tables and host boundaries', t => {
+    const source = `
+    import { direct as first, indirect as left } from "./left";
+    import { direct as second, indirect as right } from "./right";
+    import { liveAllocationCount } from "std/testing";
+    import native fn low(n: i32): i32 from "wasm/probe" as "low";
+    import native fn high(n: i32): i32 from "wasm/probe" as "high";
+
+    fn chooseLow(n: i32): i32 => unsafe low(n);
+    fn chooseHigh(n: i32): i32 => unsafe high(n);
+    export native fn addLeft(n: i32): i32 => n + 1;
+    export native fn addRight(n: i32): i32 => n + 1;
+    export native fn probe(n: i32): i32 {
+        const actions: (fn(i32): i32)[] = [left, right, chooseLow, chooseHigh];
+        let result = first(n) + second(n);
+        for (const action of actions) { result += action(n); }
+        return result;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const { main, build } = project(t, 'llvm', source, true)
+    const cwd = dirname(main)
+    const library = `
+    export fn direct(n: i32): i32 => n + 1;
+    export fn indirect(n: i32): i32 => n + 1;
+    `
+    for (const mod of ['left', 'right']) writeFileSync(join(cwd, mod + '.te'), library)
+    const trace = []
+    const providers = { probe: {
+      low(n) { trace.push('low'); return n + 3 },
+      high(n) { trace.push('high'); return n + 7 }
+    } }
+    const { fresh } = build(true, false, providers)
+    const e = fresh()
+    for (let i = 0; i < 1001; i++) {
+      assert.equal(e.addLeft(i), i + 1)
+      assert.equal(e.addRight(i), i + 1)
+      assert.equal(e.probe(i), 6 * i + 14)
+      assert.deepEqual(trace.splice(0), ['low', 'high'])
+      assert.equal(e.live(), 0n)
+    }
+    const cache = join(cwd, '.teyra', 'build')
+    const entry = readFileSync(join(cache, '.last-recipe-entry'), 'utf8').trim()
+    const ir = readFileSync(join(cache, entry, 'native', 'program.ll'), 'utf8')
+    const symbols = [...ir.matchAll(/^define [^@\n]+@vf_([0-9a-f]+)\(/gmi)]
+      .map(([, hex]) => Buffer.from(hex, 'hex').toString().split('@specialization:')[0].split(':').at(-1))
+    for (const name of ['addLeft', 'addRight', 'chooseLow', 'chooseHigh']) assert.ok(symbols.includes(name))
+    assert.equal(symbols.filter(name => name === 'indirect').length, 2)
+    assert.equal(symbols.filter(name => name === 'direct').length, 1)
+  })
+
   test('llvm checks cached core IR and keeps standalone closure objects separate', t => {
     const fixture = new URL('../../compiler/tests/fixtures/build01/mobile_library.te', import.meta.url)
     // Include checked leaf functions of different lengths. Stripping the

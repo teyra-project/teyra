@@ -238,6 +238,76 @@ export native fn transfer() {
 }`, true).build(true, /Send|sendable|Shared/)
   })
 
+  test(backend + ' snapshots nested record fields only when construction completes', t => {
+    // The many constructors fit in a single local buffer. They must not
+    // overwrite live arguments, captured strings or a pending outer field.
+    const steps = Array.from({ length: 50 }, (_, i) =>
+      `n += diff(new Sample { pos: ${i}, left: new Lane { a: ${i}, b: 5, c: 6, d: 7, e: 8 },
+        right: new Lane { a: 11, b: 12, c: 13, d: 14, e: ${i + 3} } });`).join('\n    ')
+    const source = `
+import { sleep, runReady, Poll } from "std/tasks";
+import { liveAllocationCount } from "std/testing";
+import { toString } from "std/text";
+import native fn end(): void from "wasm/teyra.cabi" as "runtimeEnd";
+
+struct Lane { a: int; b: int; c: int; d: int; e: int; }
+struct Sample { pos: int; left: Lane; right: Lane; }
+struct Pair { first: string; second: string; }
+struct Row { prefix: string; columns: Pair; suffix: string; }
+
+fn diff(value: Sample): int {
+    if value.pos != value.left.a || value.left.e != 8 || value.right.a != 11 {
+        panic("overlapping record storage");
+    }
+    return value.right.e - value.left.a;
+}
+
+export native fn many(): int {
+    let n = 0;
+    ${steps}
+    return n;
+}
+
+async fn second(id: int): Result<string, string> {
+    await sleep(0);
+    if id < 0 { return Err(toString(id)); }
+    return Ok(toString(id + 2));
+}
+
+async fn read(id: int): Result<int, string> {
+    const row = new Row {
+        prefix: toString(id),
+        columns: new Pair { first: toString(id + 1), second: (await second(id))? },
+        suffix: toString(id + 3)
+    };
+    if row.prefix != toString(id) || row.columns.first != toString(id + 1) ||
+        row.columns.second != toString(id + 2) || row.suffix != toString(id + 3) {
+        panic("corrupted suspended record");
+    }
+    return Ok(id);
+}
+
+export native fn check(id: int): int {
+    const job = read(id);
+    const _ = runReady(64);
+    return match job.poll() {
+        Poll.Ready(data) => match data {
+            Ok(value) => value,
+            Err(message) => message == toString(id) ? -2 : -3
+        },
+        _ => -1
+    };
+}
+export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
+    const { fresh } = project(t, backend, source, true).build(true)
+    const a = fresh()
+    for (const id of [8, -8, 0, -7, 50]) {
+      assert.equal(a.many(), 150)
+      assert.equal(a.check(id), id < 0 ? -2 : id)
+    }
+    assert.equal(a.close(), 0n)
+  })
+
   test(backend + ' retires wide guest temporaries across repeated results and suspension', t => {
     const steps = Array.from({ length: 72 }, (_, i) =>
       (i % 9 === 6 ? 'await sleep(0);\n    ' : '') + `sum += read(entry(${i}, fail)?);`).join('\n    ')

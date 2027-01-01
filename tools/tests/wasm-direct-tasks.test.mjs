@@ -94,3 +94,59 @@ if (backends.includes('direct')) {
     })
   })
 }
+
+if (backends.includes('direct')) {
+  test('direct isolates incoming and returned canonical buffers from parked tasks', t => {
+    const e = build(t, 'direct', 'transfer')
+    const alloc = (size, alignment = 1) => e.cabi_realloc(0, 0, alignment, size)
+    const view = () => new DataView(e.memory.buffer)
+    const read = p => view().getUint32(p, true)
+    const write = (p, n) => view().setUint32(p, n, true)
+    function text(value) {
+      const bytes = new TextEncoder().encode(value)
+      const ptr = alloc(bytes.length)
+      new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes)
+      return [ptr, bytes.length]
+    }
+    function unpack(p) {
+      const bytes = new Uint8Array(e.memory.buffer, read(p), read(p + 4))
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    }
+    const trap = fn => assert.throws(fn, WebAssembly.RuntimeError)
+    repeat(e, () => {
+      assert.equal(e.start(...text('🪐prefix')), 1)
+      assert.equal(e.waiting(), 1)
+      const bad = alloc(1)
+      view().setUint8(bad, 0xff)
+      trap(() => e.echo(bad, 1))
+      trap(() => e.echo(bad, 1))
+      trap(() => e.broken())
+      const [ptr, n] = text('α')
+      assert.equal(e.waiting(), 1)
+      const grown = e.cabi_realloc(ptr, n, 1, n + 1)
+      view().setUint8(grown + n, 98)
+      const reply = e.echo(grown, n + 1)
+      assert.equal(unpack(reply), 'αb!')
+      trap(() => e.waiting())
+      trap(() => e.cabi_realloc(0, 0, 1, 8))
+      trap(() => e.cabi_post_finish(reply))
+      e.cabi_post_echo(reply)
+      trap(() => e.cabi_post_echo(reply))
+      const array = alloc(16, 4)
+      const values = ['🐙', 'β']
+      for (let i = 0; i < values.length; i++) {
+        const [p, size] = text(values[i])
+        write(array + 8 * i, p)
+        write(array + 8 * i + 4, size)
+      }
+      const items = e.items(array, 2)
+      assert.equal(read(items + 4), 2)
+      assert.deepEqual([unpack(read(items)), unpack(read(items) + 8)], values)
+      e.cabi_post_items(items)
+      const result = e.finish(...text('尾'))
+      assert.equal(unpack(result), '🪐prefix|尾')
+      e.cabi_post_finish(result)
+      assert.equal(e.waiting(), 0)
+    })
+  })
+}

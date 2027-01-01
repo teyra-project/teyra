@@ -71,6 +71,56 @@ function repeat(e, check) {
   assert.equal(e.memory.buffer.byteLength, size)
 }
 
+// The same arguments and expected results drive all three code generators.
+// Keep the native run on the LLVM lane so the direct lane works without clang.
+const exclusiveCases = [
+  ['stored', [5], 10],
+  ['stored', [-9], -4],
+  ['projected', [], 8],
+  ['suspend', [false], 42],
+  ['suspend', [true], 0],
+  ['loop', [], 29],
+  ['pattern', [], 44],
+  ['wholeCapture', [], 42]
+]
+
+if (backends.includes('direct')) {
+  test('direct dispatches inherited context in FIFO order and recovers after feedback limits', t => {
+    const e = build(t, 'direct', 'dispatch', ['--wasm-features', 'none'])
+    assert.equal(e.open(), 1)
+    repeat(e, () => {
+      for (let mode = 0; mode <= 2; mode++) {
+        assert.equal(e.sequence(mode), 1)
+        assert.equal(e.suspended(mode), 1)
+      }
+      assert.equal(e.synchronous(), 1)
+    })
+    assert.deepEqual([9999, 10000, 2].map(e.feedback), [0, 1, 0])
+    assert.equal(e.close(), 1)
+  })
+}
+
+if (backends.includes('llvm')) {
+  test('native exclusive captures preserve caller storage and release every allocation', t => {
+    const cwd = mkdtempSync(join(tmpdir(), 'teyra native captures '))
+    t.after(() => rmSync(cwd, { recursive: true, force: true }))
+    const source = new URL('../../compiler/tests/fixtures/wasm/guest_exclusive.te', import.meta.url)
+    const checks = exclusiveCases.map(([name, args, expected]) => {
+      const call = name + '(' + args.join(', ') + ')'
+      return '        if ' + call + ' != ' + expected + ' { panic("' + call + '"); }'
+    })
+    writeFileSync(join(cwd, 'main.te'), readFileSync(source, 'utf8') + `
+fn main() {
+    for (let i = 0; i < 1001; i += 1) {
+${checks.join('\n')}
+    }
+}`)
+    const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
+    const result = spawnSync(cli, ['run', 'main.te', '--memory-check'], { cwd, env, encoding: 'utf8', timeout: 120000 })
+    assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr)
+  })
+}
+
 for (const backend of backends) {
   test(backend + ' dispatches asynchronous map values and reduces returned closures across cancellation', t => {
     const e = build(t, backend, 'routes', ['--wasm-features', 'none'])
@@ -135,13 +185,9 @@ for (const backend of backends) {
   test(backend + ' returns and forwards checked exclusive captures through calls, suspension and break', t => {
     const e = build(t, backend, 'exclusive', ['--wasm-features', 'none'])
     repeat(e, () => {
-      assert.equal(e.stored(5), 10)
-      assert.equal(e.projected(), 8)
-      assert.equal(e.suspend(false), 42)
-      assert.equal(e.suspend(true), 0)
-      assert.equal(e.loop(), 29)
-      assert.equal(e.pattern(), 44)
-      assert.equal(e.wholeCapture(), 42)
+      for (const [name, args, expected] of exclusiveCases) {
+        assert.equal(e[name](...args), expected, name + '(' + args.join(', ') + ')')
+      }
     })
   })
 

@@ -460,6 +460,45 @@ guestBackends('the guest arena never grants access outside live call storage', {
   fail(/unknown wasm\/teyra\.cabi operation/, ...build('bad'))
 })
 
+guestBackends('guest UTF-8 does not expand an invalid result slot or publish partial bytes', {}, (t, backend) => {
+  const { write, core } = project(t, backend)
+  write('slot.te', `
+import { readGuestUtf8, lowerGuestUtf8 } from "std/interop/wasm/guest";
+import { fromCodeUnits } from "std/text";
+import native fn allocate(size: u32): u32 from "wasm/teyra.cabi" as "allocate";
+import native fn mark(): u32 from "wasm/teyra.cabi" as "mark";
+export native fn alloc(n: u32): u32 => unsafe allocate(n);
+export native fn used(): u32 => unsafe mark();
+export native fn get(p: u32, n: u32): u32 {
+    const value = unsafe readGuestUtf8(p, n);
+    return u32(value.length);
+}
+export native fn put(record: u32, bad: bool) {
+    const value = bad ? fromCodeUnits([u16(97), u16(0xd800)]) : "a🪐界";
+    unsafe lowerGuestUtf8(record, &value);
+}`)
+  const { alloc, get, put, used, memory } = core('slot')
+  const start = alloc(9)
+  const record = start + 1
+  const data = () => new DataView(memory.buffer)
+  data().setBigUint64(record, 0xaabbccdd11223344n, true)
+  const before = used()
+  assert.equal(get(-1, 0), 0)
+  for (const action of [
+    () => get(start, 10), () => get(start, 0xffffffff), () => get(-1, 2),
+    () => put(record, 1), () => put(record + 1, 0), () => put(-4, 0)
+  ]) {
+    assert.throws(action, WebAssembly.RuntimeError)
+    assert.equal(used(), before)
+    assert.equal(data().getBigUint64(record, true), 0xaabbccdd11223344n)
+  }
+  put(record, 0)
+  const address = data().getUint32(record, true)
+  assert.equal(data().getUint32(record + 4, true), 8)
+  assert.deepEqual(new Uint8Array(memory.buffer, address, 8), new TextEncoder().encode('a🪐界'))
+  assert.equal(get(address, 8), 4)
+})
+
 guestBackends('guest UTF-16 copies validate both ends before accessing the transfer arena', {}, (t, backend) => {
   const { cwd, ok, write, build } = project(t, backend)
   write('text.te', `
@@ -1132,8 +1171,8 @@ export fn invalid(): string => fromCodeUnits([u16(55296)]);`)
   assert.throws(() => teyraGuest1(), WebAssembly.RuntimeError)
 })
 
-test('a parked guest reader does not pin every subsequent short-lived transfer', guest, t => {
-  const { write, generate, invoke, fail } = project(t)
+guestBackends('a parked guest reader does not pin every subsequent short-lived transfer', guest, (t, backend) => {
+  const { write, generate, invoke, fail } = project(t, backend)
   write('world.wit', `package tests:overlap;
 world service {
     export release: func(events: stream<string>);
@@ -1185,8 +1224,8 @@ export async fn probe(): u32 {
   fail(/unreachable|trap/i, 'component', 'run', 'api.wasm', '--invoke', 'duplicate()')
 })
 
-test('overlapping guests release nested host allocations while a dynamic reader is parked', guest, t => {
-  const { write, generate, component, invoke } = project(t)
+guestBackends('overlapping guests release nested host allocations while a dynamic reader is parked', guest, (t, backend) => {
+  const { write, generate, component, invoke } = project(t, backend)
   const signature = ': async func(index: u32) -> result<list<string>, string>;'
   write('world.wit', 'package tests:batch; world source { export batch' + signature +
     ' export delayed' + signature + ' }')

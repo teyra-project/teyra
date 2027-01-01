@@ -214,14 +214,17 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<(String, St
             out.handlers.join(", ")
         )?;
     }
-    let strings = out.g.seen.contains_key(&Type::String);
-    let code_units =
-        out.g.seen.contains_key(&Type::Char) || (strings && out.encoding == StringEncoding::UTF8);
-    if strings && out.encoding == StringEncoding::UTF16 {
-        source.push_str("import { readGuestUtf16 as _readGuestUtf16, writeGuestUtf16 as _writeGuestUtf16 } from \"std/interop/wasm/guest\";\n");
-    }
-    if out.encoding == StringEncoding::UTF8 {
-        source.push_str("import { utf8 as _encodeUtf8 } from \"std/text\";\n");
+    let code_units = out.g.seen.contains_key(&Type::Char);
+    if out.g.seen.contains_key(&Type::String) {
+        let helpers = if out.encoding == StringEncoding::UTF8 {
+            "readGuestUtf8 as _readGuestUtf8, lowerGuestUtf8 as _lowerGuestUtf8"
+        } else {
+            "readGuestUtf16 as _readGuestUtf16, writeGuestUtf16 as _writeGuestUtf16"
+        };
+        writeln!(
+            source,
+            "import {{ {helpers} }} from \"std/interop/wasm/guest\";"
+        )?;
     }
     if code_units {
         source.push_str("import { codeUnitAt, fromCodeUnits } from \"std/text\";\n");

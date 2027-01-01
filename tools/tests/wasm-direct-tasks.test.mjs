@@ -35,6 +35,69 @@ export native fn pressure(): int {
     }
     return total;
 }`)
+  } else if (name === 'intervals') {
+    // Each discarded Packet is dead before the next await. Extending
+    // every temporary through the loop exceeds the activation budget.
+    const steps = '            await packet(0);\n'.repeat(420)
+    writeFileSync(join(cwd, 'main.te'), `
+import { clone, read, share, write } from "std/memory";
+import { Future, Poll, deferred, runReady, hasPendingTasks } from "std/tasks";
+import { liveAllocationCount } from "std/testing";
+import native fn runtimeEnd(): void from "wasm/teyra.cabi" as "runtimeEnd";
+
+struct Packet {
+    label: string;
+    values: int[];
+}
+
+async fn packet(n: int): Packet => new Packet { label: "ready", values: [n] };
+
+async fn collect(gate: Future<int>, drops: Shared<int>): int {
+    defer { write(drops, n => { n += 10; }); }
+    let owner = new Packet { label: "start", values: [3] };
+    const rounds = [0, 1];
+    for (const round of rounds) {
+        let left = 2;
+        while left > 0 {
+            defer { write(drops, n => { n += 1; }); }
+            left -= 1;
+            if left == 1 {
+                owner = await packet(owner.values[0] + 1);
+                if round == 1 { owner.values[0] += await clone(gate); }
+            } else {
+                if owner.label != "ready" { return -1; }
+                owner.label = "done";
+                owner.values[0] += 1;
+            }
+${steps}
+            if owner.label == "ready" { continue; }
+            if round == 1 { return owner.values[0]; }
+            break;
+        }
+    }
+    return -7;
+}
+
+fn drive(): int => match runReady(4096) { Ok(n) => n, Err(_) => -1 };
+
+export native fn exercise(cancel: bool): int {
+    const drops = share(0);
+    const gate = deferred<int>();
+    const job = collect(gate.future(), clone(drops));
+    if drive() < 1 || drive() != 0 || read(drops, n => n) != 2 { return -2; }
+    if cancel && !job.cancel() { return -3; }
+    if !gate.resolve(35) || drive() < 0 || hasPendingTasks() { return -4; }
+    if read(drops, n => n) != (cancel ? 13 : 14) { return -5; }
+    return match job.poll() {
+        Poll.Ready(value) => value,
+        Poll.Cancelled => 0,
+        Poll.Pending => -6
+    };
+}
+
+export native fn live(): u64 => liveAllocationCount();
+export native fn close() { unsafe runtimeEnd(); }
+`)
   } else if (name === 'arguments') {
     // Use the checked native regression with a synchronous core entrypoint.
     const source = new URL('../../tests/fixtures/asynchronous/scoped_async_owned_arguments.te', import.meta.url)
@@ -270,6 +333,17 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('direct')) {
+  test('direct saves loop-carried values across many awaits and drops active owners on cancellation', t => {
+    const e = build(t, 'direct', 'intervals', ['--wasm-features', 'none', '--memory-check'])
+    assert.equal(e.exercise(false), 42)
+    const live = e.live()
+    for (const cancel of [true, false, true]) {
+      assert.equal(e.exercise(cancel), cancel ? 0 : 42)
+      assert.equal(e.live(), live)
+    }
+    e.close()
+  })
+
   test('direct keeps only live values in 256 simultaneous continuations', t => {
     const e = build(t, 'direct', 'pressure')
     assert.equal(e.pressure(), 256 * 513 + (255 * 256) / 2)

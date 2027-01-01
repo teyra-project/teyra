@@ -252,15 +252,17 @@ def memory_checked_test(cli, root):
 
     # A large aggregate switches desktop tests to the split development
     # backend. Instrument the whole program first, including the exit hook.
-    program = nested(60, 1).replace("export native fn", "fn")
+    # Reusing aggregate temporaries lets 60 children fit below the 16 KiB
+    # split threshold. Reach it with a wider tree, keeping the guard intact.
+    program = nested(100, 1).replace("export native fn", "fn")
     program = 'import { expect, beginNoAllocations, endNoAllocations } from "std/testing";\n' + program
     program += """
-test "wide tree" { expect(layer0(0)).toBe(i32(60)); }
+test "wide tree" { expect(layer0(0)).toBe(i32(100)); }
 test "allocation guard" {
     beginNoAllocations();
     const n = layer0(0);
     endNoAllocations();
-    expect(n).toBe(i32(60));
+    expect(n).toBe(i32(100));
 }
 """
     (root / "wide_test.te").write_text(program, encoding="utf-8")

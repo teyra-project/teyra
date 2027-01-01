@@ -115,6 +115,8 @@ for (const backend of backends) {
         assert.equal(probe(mode), mode, label)
         assert.equal(live(), idle, label)
       }
+      assert.equal(probe(7), 7, 'borrowed handlers and text')
+      assert.equal(live(), idle)
     }
     assert.equal(probe(6), 6)
     assert.ok(live() > idle)

@@ -8,7 +8,7 @@ import test from 'node:test'
 const cli = process.env.TEYRA || 'teyra'
 const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['direct', 'llvm']
 
-function build(t, backend, name, options = [], trace = null) {
+function compile(t, backend, name, options) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra guest continuations '))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   if (name === 'pressure') {
@@ -52,7 +52,7 @@ struct Packet {
 
 async fn packet(n: int): Packet => new Packet { label: "ready", values: [n] };
 
-async fn collect(gate: Future<int>, drops: Shared<int>): int {
+async fn collect(gate: Future<int>, drops: Shared<int>, rebuild: bool): int {
     defer { write(drops, n => { n += 10; }); }
     let owner = new Packet { label: "start", values: [3] };
     const rounds = [0, 1];
@@ -61,16 +61,26 @@ async fn collect(gate: Future<int>, drops: Shared<int>): int {
         while left > 0 {
             defer { write(drops, n => { n += 1; }); }
             left -= 1;
+            const expected = rebuild && round == 1 ? "ready!" : "ready";
             if left == 1 {
                 owner = await packet(owner.values[0] + 1);
-                if round == 1 { owner.values[0] += await clone(gate); }
+                if round == 1 {
+                    if rebuild {
+                        owner = new Packet {
+                            label: owner.label + "!",
+                            values: [owner.values[0] + (await clone(gate))]
+                        };
+                    } else {
+                        owner.values[0] += await clone(gate);
+                    }
+                }
             } else {
-                if owner.label != "ready" { return -1; }
+                if owner.label != expected { return -1; }
                 owner.label = "done";
                 owner.values[0] += 1;
             }
 ${steps}
-            if owner.label == "ready" { continue; }
+            if owner.label == expected { continue; }
             if round == 1 { return owner.values[0]; }
             break;
         }
@@ -80,10 +90,10 @@ ${steps}
 
 fn drive(): int => match runReady(4096) { Ok(n) => n, Err(_) => -1 };
 
-export native fn exercise(cancel: bool): int {
+export native fn exercise(cancel: bool, rebuild: bool): int {
     const drops = share(0);
     const gate = deferred<int>();
-    const job = collect(gate.future(), clone(drops));
+    const job = collect(gate.future(), clone(drops), rebuild);
     if drive() < 1 || drive() != 0 || read(drops, n => n) != 2 { return -2; }
     if cancel && !job.cancel() { return -3; }
     if !gate.resolve(35) || drive() < 0 || hasPendingTasks() { return -4; }
@@ -97,6 +107,27 @@ export native fn exercise(cancel: bool): int {
 
 export native fn live(): u64 => liveAllocationCount();
 export native fn close() { unsafe runtimeEnd(); }
+`)
+  } else if (name === 'liveIntervals') {
+    // All bindings are read after 512 suspensions in the same iteration.
+    // These 512 x 512 intervals alone exhaust the activation budget.
+    const names = Array.from({ length: 512 }, (_, i) => 'v' + i)
+    writeFileSync(join(cwd, 'main.te'), `
+import { runReady } from "std/tasks";
+async fn step(n: int): int => n;
+async fn collect(seed: int): int {
+    let total = 0;
+    for (let i = 0; i < 2; i += 1) {
+${names.map((name, i) => '        const ' + name + ' = seed + i + ' + i + ';').join('\n')}
+${'        await step(i);\n'.repeat(512)}
+${names.map(name => '        total += ' + name + ';').join('\n')}
+    }
+    return total;
+}
+export native fn start(seed: int) {
+    const _ = collect(seed);
+    const _ = runReady(4096);
+}
 `)
   } else if (name === 'arguments') {
     // Use the checked native regression with a synchronous core entrypoint.
@@ -117,6 +148,11 @@ export native fn run(): int {
   if (backend === 'direct') env.TEYRA_CLANG = join(cwd, 'missing-clang')
   const result = spawnSync(cli, ['build', 'main.te', '--lib', '--prod', '--target', 'wasm32-unknown-unknown',
     '--wasm-backend', backend, ...options, '-o', 'guest.wasm'], { cwd, encoding: 'utf8', env, timeout: 120000 })
+  return { result, cwd }
+}
+
+function build(t, backend, name, options = [], trace = null) {
+  const { result, cwd } = compile(t, backend, name, options)
   assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr)
   if (process.env.WASM_TOOLS) {
     const mvp = options.includes('none') ? ['--features=mvp'] : []
@@ -333,13 +369,21 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('direct')) {
+  test('direct retains the activation budget for values live through every await', t => {
+    const { result } = compile(t, 'direct', 'liveIntervals', ['--wasm-features', 'none'])
+    assert.equal(result.status, 1, result.error?.message ?? result.stdout + result.stderr)
+    assert.match(result.stdout + result.stderr, /direct async activation exceeds the code budget/)
+  })
+
   test('direct saves loop-carried values across many awaits and drops active owners on cancellation', t => {
     const e = build(t, 'direct', 'intervals', ['--wasm-features', 'none', '--memory-check'])
-    assert.equal(e.exercise(false), 42)
+    assert.equal(e.exercise(false, false), 42)
     const live = e.live()
-    for (const cancel of [true, false, true]) {
-      assert.equal(e.exercise(cancel), cancel ? 0 : 42)
-      assert.equal(e.live(), live)
+    for (const rebuild of [true, false]) {
+      for (const cancel of [true, false, true]) {
+        assert.equal(e.exercise(cancel, rebuild), cancel ? 0 : 42)
+        assert.equal(e.live(), live)
+      }
     }
     e.close()
   })

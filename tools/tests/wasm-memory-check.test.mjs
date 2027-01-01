@@ -183,6 +183,29 @@ if (backends.includes('direct')) {
     })
   }
 
+  for (const mvp of [true, false]) {
+    test('direct keeps local fixed arrays inline and spills overlapping frames ' + (mvp ? 'MVP' : 'default'), t => {
+      const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_fixed_frames.te', import.meta.url), 'utf8')
+      const e = project(t, 'direct', source, mvp).build(true).fresh()
+      assert.equal(e.repeated(1000), 1021000)
+      assert.equal(e.total(), 0n)
+      assert.equal(e.copies(), 1000n)
+      assert.equal(e.recursive(0), 11)
+      assert.equal(e.total(), 0n)
+      assert.equal(e.recursive(32), 891)
+      assert.ok(e.total() > 0n)
+      assert.equal(e.live(), 0n)
+      for (let i = 0; i < 128; i++) {
+        assert.equal(e.escaped(i), 209 + i)
+        assert.equal(e.overlap(i % 2), i % 2 ? 83 : 112)
+        assert.equal(e.live(), 0n)
+        const before = e.total()
+        assert.equal(e.repeated(3), 72)
+        assert.equal(e.total(), before)
+      }
+    })
+  }
+
   test('direct gives required literal storage priority over cached tag words', t => {
     const size = (1048576 - 8 - 24) / 2
     const source = `

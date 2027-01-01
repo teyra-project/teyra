@@ -315,8 +315,8 @@ Debug strings are for diagnostics. Hosts may redact details.
 ### Waiting for a producer
 
 For an `async func` export, implement the generated signature with
-`export async fn`. LLVM saves local variables, owned values and cleanup
-actions in the suspended coroutine. A generated import such as
+`export async fn`. Both the direct and LLVM backends retain the live
+operands, owned values and pending cleanup of a suspended coroutine. A generated import such as
 `doubleAsync(input)` starts an async WIT subtask when scheduled. Save its
 future before awaiting another operation to overlap them. The generated
 header lists both the immediate and asynchronous forms of each export.
@@ -377,11 +377,15 @@ cp "$TEYRA_REPO/runtime/wasm-host/tests/guest-feed.te" reader.te
 teyra component bindings world.wit --world source --guest ./source -o provider.te
 teyra component build provider.te --wit world.wit --world source --guest --prod -o provider.wasm
 teyra component bindings world.wit --world reader --guest ./reader -o api.te
-teyra component build api.te --wit world.wit --world reader --guest --prod -o api.wasm
+teyra component build api.te --wit world.wit --world reader --guest --wasm-backend direct --prod -o api.wasm
 teyra component plug api.wasm --plug provider.wasm -o feed.wasm
 teyra component run feed.wasm --invoke 'headlines([1, 0])'
 teyra component run feed.wasm --invoke 'headlines([2, 1])'
 ```
+
+This example links an LLVM provider to a direct reader. Add
+`--wasm-backend direct` to the provider build to run both sides without
+Clang, or select LLVM for both. Use matching SDK and generator revisions.
 
 The first call returns `ok(["🪐", "Возвращение", "Intro"])`. The second
 returns `err("missing title")`. Try page 3 for a JSON error with a UTF-16

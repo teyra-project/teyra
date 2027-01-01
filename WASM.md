@@ -119,7 +119,7 @@ export fn greet(name: string): string => "Hello, " + name;
 
 ```sh
 teyra component bindings world.wit --guest ./main -o api.te
-teyra component build api.te --wit world.wit --guest --prod -o service.wasm
+teyra component build api.te --wit world.wit --guest --wasm-backend direct --prod -o service.wasm
 teyra component targets service.wasm --wit world.wit
 teyra component run service.wasm --invoke 'greet("Ada")'
 teyra component bindings service.wasm -o client.te
@@ -133,7 +133,12 @@ in `main.te`. Regenerate after changing the contract. Select the same
 The second binding command produces a **host** client for an app using
 `std/interop/wasm/runtime`.
 
-Generated guest adapters target LLVM. They use a checked 128 KiB arena
+Both backends compile the generated guest. Use `--wasm-backend direct`
+to emit the core without Clang, or `--wasm-backend llvm` to use the
+default backend. The binding generator, WIT tools and runner are separate
+steps. Keep the compiler, SDK and generator at the same revision.
+
+Both adapters use a checked 128 KiB arena
 in memory zero for flattened arguments, return storage, encoded strings
 and list payloads. Teyra copies owned fields out before a nested import
 reclaims its scratch space. Synchronous exports use a post-return hook.
@@ -149,6 +154,10 @@ This includes nested strings, ordinary calls and interfaces sharing the same
 types. Worlds with such channels only inside interfaces keep the UTF-16 default.
 Regenerate the guest and rebuild the core together when the contract changes.
 Teyra string lengths and offsets still count UTF-16 code units.
+The generated code imports the checked transfer routines in
+`std/interop/wasm/guest`. UTF-8 validates complete Unicode scalar values.
+A call cannot use a result slot outside the live arena. Keep an owned
+string across an await or a nested call. A wire address expires on rewind.
 
 In an application, pass a `WitContract` with `guestModule: "./main"` to
 `host.bindings`. Compile the resulting source as a freestanding core library.
@@ -255,8 +264,12 @@ guest waits. For an async WIT import named `fetch`, the generated
 An ordinary `export fn` can still use `reader.read()` and
 `writer.write(item)` inside a WIT `async func`.
 
-LLVM also supports internal `async fn`, closures, `std/tasks` and
-`std/channel` in freestanding `wasm32-unknown-unknown` libraries. At a
+Both backends support internal `async fn`, closures, `std/tasks` and
+`std/channel` in freestanding `wasm32-unknown-unknown` libraries.
+A [suspended expression](compiler/tests/fixtures/wasm/guest_resume.te)
+retains its live operands and pending cleanup. The
+[feed reader](runtime/wasm-host/README.md#collect-several-pages-in-one-guest-call)
+shows concurrent imports, nested JSON values and cancellation. At a
 raw core boundary use a synchronous `export native fn` and drive the
 ready queue explicitly. A core can yield to its host by returning when
 `runReady(limit)` reports zero. Resume after providing a wake source.
@@ -378,8 +391,8 @@ and linking restrictions are described in the [runtime guide](runtime/wasm-host/
 
 The direct emitter supports branches, loops, checked matches, static calls,
 default arguments, scalar and aggregate borrows, panic traps and named
-memory operations. It diagnoses unsupported syntax. Generated guest
-adapters and inferred component builds still use LLVM. Core multi-memory,
+memory operations. Use `--wit` to supply the world for a direct component.
+Inferred component builds and shared Wasm libraries use LLVM. Core multi-memory,
 the Component Model and WASI are independent capabilities. Browser support
 for optional proposals varies. See the [Component Model book](https://component-model.bytecodealliance.org/)
 and [canonical ABI](https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md).
@@ -401,6 +414,12 @@ mutable arguments under the same multivalue rules as ordinary calls.
 See the [callback examples](compiler/tests/fixtures/wasm/direct_callbacks.te)
 for `map`, `filter`, `reduce`, `find`, `sort` and `sortBy`. Function values
 stay inside the module.
+
+Inside a module, [dynamic interfaces](compiler/tests/fixtures/wasm/guest_dynamic.te)
+dispatch to checked implementations. [Properties](compiler/tests/fixtures/wasm/guest_properties.te)
+support nested writes, compound assignments and grouped setters.
+[Global state](compiler/tests/fixtures/wasm/guest_globals.te) belongs to one
+module instance. Create a new instance when persistent state should start over.
 
 Records support `keys()`, `values()`, `entries()` and `for key in record` in
 the checked field order. [Record transforms](compiler/tests/fixtures/wasm/direct_field_maps.te)

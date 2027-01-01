@@ -1054,6 +1054,75 @@ VStr *vr_text_repeat_to(const VStr *fill,int32_t requested) {
     }
     return result;
 }
+/* replaceAll performs its first search in the normal SDK path. For patterns
+   of zero or one UTF-16 unit we know all matches are independent. Count
+   expansion before allocating; no partially initialized string escapes. */
+VStr *vr_text_replace_units(const VStr *text, const VStr *needle,
+                            const VStr *replacement, int32_t first) {
+    const size_t n = text->len, width = replacement->len;
+    if (n > INT32_MAX || width > INT32_MAX || needle->len > 1 ||
+        first < 0 || (size_t)first > n) vr_fail(1);
+    const uint16_t *input = text->data, *insert = replacement->data;
+    if (!needle->len) {
+        if (first) vr_fail(1);
+        if (!width) return str_share(text);
+        if (width > (INT32_MAX - n) / (n + 1)) vr_fail(1);
+        VStr *result = str_new_with_length(n + (n + 1) * width);
+        uint16_t *out = result->data;
+        if (width == 1) {
+            for (size_t i = 0; i < n; ++i) {
+                out[2 * i] = insert[0];
+                out[2 * i + 1] = input[i];
+            }
+            out[2 * n] = insert[0];
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                memcpy(out, insert, width * sizeof *out);
+                out += width;
+                *out++ = input[i];
+            }
+            memcpy(out, insert, width * sizeof *out);
+        }
+        return result;
+    }
+
+    const size_t start = (size_t)first;
+    const uint16_t target = needle->data[0];
+    if (start == n || input[start] != target) vr_fail(1);
+    if (width == 1) {
+        const uint16_t value = insert[0];
+        if (target == value) return str_share(text);
+        VStr *result = str_new_with_length(n);
+        uint16_t *out = result->data;
+        if (start) memcpy(out, input, start * sizeof *out);
+        for (size_t i = start; i < n; ++i) out[i] = input[i] == target ? value : input[i];
+        return result;
+    }
+
+    size_t hits = 0;
+    for (size_t i = start; i < n; ++i) hits += input[i] == target;
+    const size_t kept = n - hits;
+    if (width && hits > (INT32_MAX - kept) / width) vr_fail(1);
+    VStr *result = str_new_with_length(kept + hits * width);
+    uint16_t *out = result->data;
+    if (start) memcpy(out, input, start * sizeof *out);
+    size_t at = start;
+    if (!width) {
+        for (size_t i = start; i < n; ++i) {
+            if (input[i] != target) out[at++] = input[i];
+        }
+    } else {
+        for (size_t i = start; i < n; ++i) {
+            if (input[i] != target) {
+                out[at++] = input[i];
+            } else {
+                memcpy(out + at, insert, width * sizeof *out);
+                at += width;
+            }
+        }
+    }
+    return result;
+}
 VStr *vr_str_concat(const VStr *a, const VStr *b) {
     if (a->len > SIZE_MAX - b->len) vr_fail(4);
     VStr *s=str_new_with_length(a->len+b->len);

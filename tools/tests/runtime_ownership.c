@@ -355,6 +355,42 @@ static void concurrent_ranges(void) {
 }
 #endif
 
+static void replace_units(void) {
+    const uint16_t atoms[] = {0, 'x', 0xd800, 0xdfff, 0xffff, '5', 0x200d, '7'};
+    uint16_t text[130], expected[1200];
+    for (size_t n = 0; n <= 130; ++n) {
+        for (size_t i = 0; i < n; ++i) text[i] = atoms[(i * 3 + i / 7 + n) % 8];
+        VStr *source = vr_str_new(text, n);
+        for (int mode = -1; mode < 8; ++mode) {
+            size_t first = 0;
+            if (mode >= 0) {
+                while (first < n && text[first] != atoms[mode]) ++first;
+                if (first == n) continue;
+            }
+            VStr *pat = vr_str_new(mode < 0 ? NULL : atoms + mode, mode < 0 ? 0 : 1);
+            for (size_t w = 0; w <= 8; ++w) {
+                VStr *rep = vr_str_new(atoms, w);
+                size_t at = 0;
+                for (size_t j = 0; j <= n; ++j) {
+                    if (mode < 0 || (j < n && text[j] == atoms[mode])) {
+                        for (size_t k = 0; k < w; ++k) expected[at++] = atoms[k];
+                    }
+                    if (j < n && (mode < 0 || text[j] != atoms[mode])) expected[at++] = text[j];
+                }
+                VStr *out = vr_text_replace_units(source, pat, rep, (int32_t)first);
+                assert(out->len == at && (!at || !memcmp(out->data, expected, at * 2)));
+                if (at) vr_str_set_code_unit(out, 0, '!');
+                assert(!n || !memcmp(source->data, text, n * 2));
+                assert(!w || !memcmp(rep->data, atoms, w * 2));
+                vr_str_drop(out);
+                vr_str_drop(rep);
+            }
+            vr_str_drop(pat);
+        }
+        vr_str_drop(source);
+    }
+}
+
 static void repeated_units(void) {
     const uint16_t units[]={0,0xdfff,'a',0xdbff,0x2026,42,0xffff};
     for(size_t width=1;width<=sizeof(units)/sizeof(*units);width++) {
@@ -489,6 +525,7 @@ int main(void) {
     short_arrays();
     scalar_slices();
     repeated_units();
+    replace_units();
     long_search_ranges();
 #ifndef _WIN32
     concurrent_ranges();

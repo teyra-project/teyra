@@ -3,13 +3,18 @@
 // responsibility of the checked-syntax adapter.
 import { combinedBodyLimit } from "../project/body_limits";
 import { Map } from "std/maps";
+import { eprint } from "std/io";
+import { WireReader, WireWriter } from "../checked/wire";
+import { readReferenceLeafGraph, writeReferenceLeafGraph, readReferenceLeafAnswers, writeReferenceLeafAnswers } from "../project/sdk_wire";
+import { componentPacket, packetLimit, maximumComponentMembers, maximumComponentTargets, validateComponentResult,
+    componentSnapshot, componentLatest, takeComponentSummary, readComponentResult, writeComponentResult } from "./component_wire";
 import { toString } from "std/text";
 import { Span } from "../source";
 import { ReferenceGraph, ReferenceOperation, ReferenceRoot, ReferenceOrigin, ReferenceWrite, ReferenceCall, sameReferenceOrigin } from "./graph";
 import { ReferenceOrigins, ReferenceEffects, referenceWork } from "./state";
 import { ReferenceAnalysis, ReferenceAnalysisPlan, ReferenceCallSummary, prepareReferenceAnalysis } from "./analyze";
-import { ReferenceLeafResult, referenceLeafGraph, referenceLeafResult } from "./leaf_data";
-import { ReferenceExecution, ReferenceCandidate, minimumWorkerNodes, referenceWorkerLimit, prepareReferenceLeafWork, publishReferenceLeafWork } from "./workers";
+import { ReferenceLeafResult, ReferenceLeafAnswer, ReferenceLeafAnswers, referenceLeafGraph, referenceLeafResult, restoreReferenceGraph } from "./leaf_data";
+import { ReferenceExecution, ReferenceCandidate, minimumWorkerNodes, referenceWorkerLimit, startReferenceBatch, prepareReferenceLeafWork, publishReferenceLeafWork } from "./workers";
 import { clone, replace } from "std/memory";
 
 export struct ReferenceUnit {
@@ -267,9 +272,301 @@ fn independentReferenceUnits(units: &ReferenceUnit[], dependencyIndex: &Dependen
     }
     return output;
 }
+// The same queue and merge routine runs for a local or isolated component.
+// Plans are bounded independently of graph size and discarded at each
+// component boundary, before another component can acquire the budget.
+const planCapacity = 2621440;
+struct ReferenceSolver {
+    summaries: SummaryState[] = [];
+    published: ReferenceCallSummary[] = [];
+    latest: (ReferenceAnalysis | null)[] = [];
+    queue: int[] = [];
+    queued: int[] = [];
+    plans: ReferenceAnalysisPlan[] = [];
+    cached: Map<int, int>;
+    remaining: int;
+    considered: bool[] = [];
+    work: int = 0;
+    polls: int = 0;
+}
+fn ReferenceSolver.make(count: int): Self {
+    let solver = new Self { cached: Map<int, int>.make(), remaining: planCapacity };
+    solver.summaries.reserve(count);
+    solver.published.reserve(count);
+    solver.latest.reserve(count);
+    for (let i = 0; i < count; i += 1) {
+        solver.summaries.pushMove(new SummaryState { returns: ReferenceOrigins.make(), writes: ReferenceEffects.make(), escapes: ReferenceOrigins.make() });
+        solver.published.pushMove(new ReferenceCallSummary { returns: [], writes: [] });
+        solver.considered.push(false);
+        solver.latest.push(null);
+        solver.queue.push(0);
+        solver.queued.push(0);
+    }
+    return solver;
+}
+fn solveComponent(solver: &mut ReferenceSolver, units: &ReferenceUnit[], dependents: &DependencyIndex, groups: &Components,
+    group: int, answers: &Map<int, ReferenceLeafResult>, execution: &ReferenceExecution): Result<bool, string> {
+    // A completed component cannot be queued again. Retaining its
+    // plans would crowd out live recursive units in later components.
+    if solver.plans.length != 0 {
+        solver.cached = Map<int, int>.make();
+        solver.plans.clear();
+        solver.remaining = planCapacity;
+    }
+    let head = 0; let tail = 0; let pending = 0; let index = groups.starts[group];
+    while index < groups.starts[group + 1] {
+        const unit = groups.order[index]; solver.queue[tail] = unit; tail = (tail + 1) % units.length; pending += 1; solver.queued[unit] = 1; index += 1;
+    }
+    while pending > 0 {
+        if solver.polls % 64 == 0 && execution.cancelled() { return Err("request cancelled"); }
+        solver.polls += 1;
+        const current = solver.queue[head]; head = (head + 1) % units.length; pending -= 1; solver.queued[current] = 0;
+        const analysis: Result<ReferenceAnalysis, string> = match answers.get(current) {
+            value: ReferenceLeafResult => Ok(referenceLeafResult(value)),
+            null => summarize(units, solver.plans, solver.cached, solver.remaining, solver.considered, current, groups.recursive[group], dependents, solver.published),
+        };
+        const result = match analysis {
+            Ok(value) => { value },
+            Err(error) => { return Err("reference analysis of " + units[current].name + " failed: " + error); },
+        };
+        const changed = match merge(solver.summaries[current], result.returns, result.writes, result.escapes, groups.recursive[group], solver.work) {
+            Ok(value) => { value },
+            Err(error) => { return Err("reference summary for " + units[current].name + " failed: " + error); },
+        };
+        solver.latest[current] = result;
+        if changed {
+            solver.published[current] = new ReferenceCallSummary { returns: solver.summaries[current].returns.values(), writes: solver.summaries[current].writes.values(), escapes: solver.summaries[current].escapes.values() };
+            let edge = dependents.offsets[current]; const end = dependents.offsets[current + 1];
+            while edge < end {
+                const caller = dependents.callers[edge];
+                if groups.component[caller] == group && solver.queued[caller] == 0 {
+                    solver.queue[tail] = caller; tail = (tail + 1) % units.length; pending += 1; solver.queued[caller] = 1;
+                }
+                edge += 1;
+            }
+        }
+    }
+    return Ok(true);
+}
+
+struct ComponentPair { first: int; last: int; blocked: bool[]; }
+const minimumBatchNodes = 20000;
+const maximumBatchNodes = 262144;
+
+// Pick the two largest eligible components. Walk the original topological
+// order once. An intervening component must wait iff one of its dependencies
+// has to wait. This also rules out indirect paths between the two candidates.
+fn componentPair(units: &ReferenceUnit[], edges: &DependencyIndex, groups: &Components): ComponentPair | null {
+    let best = -1;
+    let second = -1;
+    let bestSize = 0;
+    let nextSize = 0;
+    for (let g = 0; g < groups.recursive.length; g += 1) {
+        if !groups.recursive[g] { continue; }
+        const count = groups.starts[g + 1] - groups.starts[g];
+        if count < 2 || count > maximumComponentMembers { continue; }
+        let size = 0;
+        for (let i = groups.starts[g]; i < groups.starts[g + 1]; i += 1) {
+            const u = &units[groups.order[i]];
+            if u.retained != null { size = 0; break; }
+            size += u.graph.nodeView().length;
+            if size > maximumBatchNodes { break; }
+        }
+        if size < minimumBatchNodes || size > maximumBatchNodes { continue; }
+        if size > bestSize { second = best; nextSize = bestSize; best = g; bestSize = size; }
+        else if size > nextSize { second = g; nextSize = size; }
+    }
+    if second < 0 { return null; }
+    const first = best < second ? best : second;
+    const last = best > second ? best : second;
+    let blocked = [true];
+    for (let g = first + 1; g <= last; g += 1) {
+        let wait = false;
+        for (let i = groups.starts[g]; !wait && i < groups.starts[g + 1]; i += 1) {
+            const u = groups.order[i];
+            for (let e = edges.calleeOffsets[u]; e < edges.calleeOffsets[u + 1]; e += 1) {
+                const target = groups.component[edges.callees[e]];
+                if target >= first && target != g && blocked[target - first] { wait = true; break; }
+            }
+        }
+        blocked.push(wait);
+    }
+    if blocked[last - first] { return null; }
+    return new ComponentPair { first: first, last: last, blocked: blocked };
+}
+
+// Preserve both orders. The local index order determines the order of
+// callers on a changed summary. Tarjan finishing order seeds the queue.
+fn componentPacketFor(units: &ReferenceUnit[], edges: &DependencyIndex, groups: &Components, group: int,
+    members: &int[], published: &ReferenceCallSummary[]): Result<u8[], string> {
+    let output = new WireWriter { compact: true };
+    output.integer(componentPacket);
+    output.integer(members.length);
+    let seen = Map<int, bool>.make();
+    let targets: int[] = [];
+    for (let i = 0; i < members.length; i += 1) {
+        const id = members[i];
+        output.integer(id);
+        output.text(units[id].name);
+        writeReferenceLeafGraph(output, referenceLeafGraph(units[id].graph));
+        if output.bytes.length > packetLimit { return Err("reference component exceeds packet limit"); }
+        for (let e = edges.calleeOffsets[id]; e < edges.calleeOffsets[id + 1]; e += 1) {
+            const target = edges.callees[e];
+            if groups.component[target] != group && !seen.has(target) {
+                if targets.length >= maximumComponentTargets { return Err("too many external component targets"); }
+                seen.set(target, true);
+                targets.push(target);
+            }
+        }
+    }
+    for (let i = groups.starts[group]; i < groups.starts[group + 1]; i += 1) { output.integer(groups.order[i]); }
+    output.integer(targets.length);
+    let entries: ReferenceLeafAnswer[] = [];
+    for (let i = 0; i < targets.length; i += 1) {
+        const id = targets[i];
+        output.text(units[id].name);
+        entries.pushMove(componentSnapshot(i, published[id]));
+    }
+    writeReferenceLeafAnswers(output, new ReferenceLeafAnswers { entries: entries });
+    if output.bytes.length > packetLimit { return Err("reference component exceeds packet limit"); }
+    return Ok(replace(output.bytes, []));
+}
+
+fn solvePair(solver: &mut ReferenceSolver, units: &ReferenceUnit[], edges: &DependencyIndex, groups: &Components,
+    pair: &ComponentPair, answers: &Map<int, ReferenceLeafResult>, execution: &ReferenceExecution): Result<bool, string> {
+    let members: int[] = [];
+    for (let i = groups.starts[pair.first]; i < groups.starts[pair.first + 1]; i += 1) { members.push(groups.order[i]); }
+    members.sort((a, b) => a - b);
+    const packet = componentPacketFor(units, edges, groups, pair.first, members, solver.published)?;
+    const batch = startReferenceBatch(packet)?;
+    defer { batch.cleanup(); }
+    for (let g = pair.first + 1; g <= pair.last; g += 1) {
+        if !pair.blocked[g - pair.first] { solveComponent(solver, units, edges, groups, g, answers, execution)?; }
+    }
+    const bytes = batch.finish()?;
+    let reply = readComponentResult(packet, bytes, members)?;
+    referenceWork(solver.work, reply.work)?;
+    solver.polls += reply.visits;
+    for (let i = 0; i < members.length; i += 1) {
+        const id = members[i];
+        solver.latest[id] = referenceLeafResult(reply.entries[i * 2].result);
+        solver.published[id] = takeComponentSummary(reply.entries[i * 2 + 1].result);
+    }
+    if execution.report {
+        eprint("references: " + toString(members.length) + " recursive bodies checked by worker, " +
+            toString(packet.length) + " input bytes, " + toString(bytes.length) + " output bytes");
+    }
+    for (let g = pair.first + 1; g < pair.last; g += 1) {
+        if pair.blocked[g - pair.first] { solveComponent(solver, units, edges, groups, g, answers, execution)?; }
+    }
+    return Ok(true);
+}
+
+fn solveProject(units: &ReferenceUnit[], edges: &DependencyIndex, groups: &Components,
+    answers: &Map<int, ReferenceLeafResult>, execution: &ReferenceExecution,
+    pair: &ComponentPair | null): Result<(ReferenceAnalysis | null)[], string> {
+    let solver = ReferenceSolver.make(units.length);
+    let next = 0;
+    match &pair {
+        selected: ComponentPair => {
+            while next < selected.first {
+                solveComponent(solver, units, edges, groups, next, answers, execution)?;
+                next += 1;
+            }
+            solvePair(solver, units, edges, groups, selected, answers, execution)?;
+            next = selected.last + 1;
+        },
+        null => {},
+    }
+    while next < groups.recursive.length {
+        solveComponent(solver, units, edges, groups, next, answers, execution)?;
+        next += 1;
+    }
+    return Ok(replace(solver.latest, []));
+}
+
 fn finalAnalysis(latest: &mut (ReferenceAnalysis | null)[], index: int): Result<ReferenceAnalysis, string> {
     match replace(latest[index], null) { found: ReferenceAnalysis => { return Ok(found); }, null => { return Err( "reference unit has no final analysis"); } }
 }
+
+// The worker receives exactly one recursive component plus immutable summaries
+// for its external targets. Rebuild the normal dependency index, verify the
+// topology and restore the parent's original worklist order.
+export fn runReferenceComponent(bytes: &u8[]): Result<u8[], string> {
+    if bytes.length > packetLimit { return Err("reference component packet too large"); }
+    let input = new WireReader { bytes: bytes, compact: true };
+    if input.integer()? != componentPacket { return Err("invalid reference component packet"); }
+    const count = input.count()?;
+    if count < 2 || count > maximumComponentMembers { return Err("invalid reference component size"); }
+    let names = Map<string, int>.make();
+    let indices = Map<int, int>.make();
+    let ids: int[] = [];
+    let units: ReferenceUnit[] = [];
+    const span = new Span { start: 0, end: 0, line: 1, column: 1 };
+    let size = 0;
+    for (let i = 0; i < count; i += 1) {
+        const id = input.integer()?;
+        const name = input.text()?;
+        if id < 0 || id >= combinedBodyLimit || (i > 0 && id <= ids[i - 1]) || name.length == 0 || names.has(name) {
+            return Err("invalid reference component member");
+        }
+        const data = readReferenceLeafGraph(input)?;
+        size += data.nodes.length;
+        if size > maximumBatchNodes { return Err("reference component too large"); }
+        const graph = restoreReferenceGraph(data)?;
+        names.set(name, i);
+        units.pushMove(new ReferenceUnit { name: name, span: clone(span), graph: graph });
+        ids.push(id);
+        indices.set(id, i);
+    }
+    let order: int[] = [];
+    for (let i = 0; i < count; i += 1) {
+        const original = input.integer()?;
+        const slot = indices.get(original) ?? -1;
+        if slot < 0 { return Err("invalid reference component order"); }
+        indices.delete(original);
+        order.push(slot);
+    }
+    const targets = input.count()?;
+    if targets > maximumComponentTargets { return Err("invalid reference component targets"); }
+    for (let i = 0; i < targets; i += 1) {
+        const name = input.text()?;
+        if name.length == 0 || names.has(name) { return Err("invalid external reference identity"); }
+        names.set(name, units.length);
+        units.pushMove(new ReferenceUnit { name: name, span: clone(span), graph: ReferenceGraph.make(false), requiresAnalysis: false });
+    }
+    let snapshots = readReferenceLeafAnswers(input)?;
+    if !input.finished() || snapshots.entries.length != targets { return Err("invalid reference component dependencies"); }
+    const edges = dependencies(units, names)?;
+    let groups = components(units.length, edges)?;
+    const group = groups.component[0];
+    if !groups.recursive[group] || groups.starts[group + 1] - groups.starts[group] != count {
+        return Err("reference worker did not receive one component");
+    }
+    for (let i = 0; i < count; i += 1) {
+        if groups.component[i] != group { return Err("reference component partition changed"); }
+        groups.order[groups.starts[group] + i] = order[i];
+    }
+    let solver = ReferenceSolver.make(units.length);
+    for (let i = 0; i < targets; i += 1) {
+        const id = i + count;
+        if snapshots.entries[i].index != i || edges.offsets[id] == edges.offsets[id + 1] {
+            return Err("invalid external reference target");
+        }
+        validateComponentResult(snapshots.entries[i].result)?;
+        solver.published[id] = takeComponentSummary(snapshots.entries[i].result);
+    }
+    const answers = Map<int, ReferenceLeafResult>.make();
+    solveComponent(solver, units, edges, groups, group, answers, new ReferenceExecution {})?;
+    let output: ReferenceLeafAnswer[] = [];
+    for (let i = 0; i < count; i += 1) {
+        let latest = finalAnalysis(solver.latest, i)?;
+        output.pushMove(componentLatest(ids[i] * 2, latest)?);
+        output.pushMove(componentSnapshot(ids[i] * 2 + 1, solver.published[i]));
+    }
+    return writeComponentResult(bytes, solver.work, solver.polls, output);
+}
+
 export fn analyzeReferenceProject(units: &ReferenceUnit[]): Result<ReferenceProjectResult, string> {
     return analyzeReferenceProject(units, new ReferenceExecution {});
 }
@@ -278,76 +575,37 @@ export fn analyzeReferenceProject(units: &ReferenceUnit[], execution: &Reference
         return Err("reference project has " + toString(units.length)
             + " functions, closures and field defaults (limit " + toString(combinedBodyLimit) + ")");
     }
-    let names = Map<string, int>.make(); let summaries: SummaryState[] = []; let published: ReferenceCallSummary[] = []; let index = 0;
-    names.reserve(units.length); summaries.reserve(units.length); published.reserve(units.length);
+    let names = Map<string, int>.make(); let index = 0;
+    names.reserve(units.length);
     while index < units.length {
         if units[index].name.length == 0 || names.has(units[index].name) { return Err( "invalid or duplicate reference function identity"); }
-        names.set(units[index].name, index); summaries.pushMove(new SummaryState { returns: ReferenceOrigins.make(), writes: ReferenceEffects.make(), escapes: ReferenceOrigins.make() });
-        published.pushMove(new ReferenceCallSummary { returns: [], writes: [] }); index += 1;
+        names.set(units[index].name, index); index += 1;
     }
     if execution.cancelled() { return Err("request cancelled"); }
     const dependents = dependencies(units, names)?; const groups = components(units.length, dependents)?;
     const workers = referenceWorkerLimit(execution);
     const independent = independentReferenceUnits(units, dependents, workers, execution.cache != null);
     let leafWork = prepareReferenceLeafWork(independent, execution, workers);
-    const capacity = 2621440;
-    let plans: ReferenceAnalysisPlan[] = []; let cached = Map<int, int>.make(); let remaining = capacity; let considered: bool[] = [];
-    // Callee components are final before their callers are analyzed. Inside
-    // a component a unit is queued again whenever a member it calls grows its
-    // summary, so every last result was computed from the final summaries.
-    let latest: (ReferenceAnalysis | null)[] = [];
-    let queue: int[] = []; let queued: int[] = []; index = 0;
-    while index < units.length { considered.push(false); latest.push(null); queue.push(0); queued.push(0); index += 1; }
-    let work = 0; let group = 0;
-    let polls = 0;
-    while group + 1 < groups.starts.length {
-        // A completed component cannot be queued again. Retaining its
-        // plans would crowd out live recursive units in later components.
-        if plans.length != 0 {
-            cached = Map<int, int>.make();
-            plans.clear();
-            remaining = capacity;
-        }
-        let head = 0; let tail = 0; let pending = 0; index = groups.starts[group];
-        while index < groups.starts[group + 1] {
-            const unit = groups.order[index]; queue[tail] = unit; tail = (tail + 1) % units.length; pending += 1; queued[unit] = 1; index += 1;
-        }
-        while pending > 0 {
-            if polls % 64 == 0 && execution.cancelled() { return Err("request cancelled"); }
-            polls += 1;
-            const current = queue[head]; head = (head + 1) % units.length; pending -= 1; queued[current] = 0;
-            const analysis: Result<ReferenceAnalysis, string> = match leafWork.answers.get(current) {
-                value: ReferenceLeafResult => Ok(referenceLeafResult(value)),
-                null => summarize(units, plans, cached, remaining, considered, current, groups.recursive[group], dependents, published),
-            };
-            const result = match analysis {
-                Ok(value) => { value },
-                Err(error) => { return Err("reference analysis of " + units[current].name + " failed: " + error); },
-            };
-            const changed = match merge(summaries[current], result.returns, result.writes, result.escapes, groups.recursive[group], work) {
-                Ok(value) => { value },
-                Err(error) => { return Err("reference summary for " + units[current].name + " failed: " + error); },
-            };
-            latest[current] = result;
-            if changed {
-                published[current] = new ReferenceCallSummary { returns: summaries[current].returns.values(), writes: summaries[current].writes.values(), escapes: summaries[current].escapes.values() };
-                let edge = dependents.offsets[current]; const end = dependents.offsets[current + 1];
-                while edge < end {
-                    const caller = dependents.callers[edge];
-                    if groups.component[caller] == group && queued[caller] == 0 {
-                        queue[tail] = caller; tail = (tail + 1) % units.length; pending += 1; queued[caller] = 1;
-                    }
-                    edge += 1;
-                }
-            }
-        }
-        group += 1;
-    }
+    let pair: ComponentPair | null = null;
+    if workers > 1 && execution.cancel == null { pair = componentPair(units, dependents, groups); }
+    // A different topological ordering preserves successful nonnegative
+    // work charges. If anything fails, replay the normal serial queue from
+    // scratch. It alone determines the first error and exact budget boundary.
+    let publish = execution.write;
+    let latest = match solveProject(units, dependents, groups, leafWork.answers, execution, pair) {
+        Ok(result) => result,
+        Err(error) => {
+            if pair == null { return Err(error); }
+            publish = false;
+            if execution.report { eprint("references: retrying components serially"); }
+            solveProject(units, dependents, groups, leafWork.answers, execution, null)?
+        },
+    };
     let output: ReferenceSummary[] = []; let errors: ReferenceDiagnostic[] = []; index = 0;
     output.reserve(units.length);
     while index < units.length {
         let result = finalAnalysis(latest, index)?; const nodes = units[index].graph.nodeView();
-        if execution.write && result.failures.length == 0 {
+        if publish && result.failures.length == 0 {
             match leafWork.keys.get(index) {
                 key: string => { leafWork.receipts.set(key, new ReferenceLeafResult { returns: clone(result.returns),
                     writes: clone(result.writes), escapes: clone(result.escapes), failures: [] }); },
@@ -394,7 +652,7 @@ export fn analyzeReferenceProject(units: &ReferenceUnit[], execution: &Reference
     }
     const validated = errors.length == 0;
     if !validated { index = 0; while index < output.length { output[index].validated = false; index += 1; } }
-    if validated && execution.write {
+    if validated && publish {
         match &execution.cache { path: string => { const _ = publishReferenceLeafWork(path, execution.sdkKey, leafWork.receipts); }, null => {} }
     }
     return Ok(new ReferenceProjectResult { summaries: output, errors: errors, validated: validated, _summaryIndex: names });

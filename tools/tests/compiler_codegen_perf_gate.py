@@ -458,13 +458,18 @@ def dev_partitions(cli, root):
     # Also fail after successful lowering. A cached fallback executable or
     # stale per-unit object must not hide a change of companion identity.
     marker = fallback / "selector"
-    (tools / "opt").write_text('#!/bin/sh\nexec ' + shlex.quote(str(cli.parent / "llvm/opt")) + ' "$@"\n')
+    lowering = fallback / "lowering"
+    passes = "-passes=default<O0>,function(sroa,simplifycfg,early-cse,instcombine<max-iterations=8>,simplifycfg,dce)"
+    (tools / "opt").write_text(
+        '#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = ' + shlex.quote(passes) + ' ]; then touch '
+        + shlex.quote(str(lowering)) + '; fi\ndone\nexec ' + shlex.quote(str(cli.parent / "llvm/opt"))
+        + ' "$@"\n')
     (tools / "clang").write_text(
         '#!/bin/sh\ncase " $* " in *" -global-isel -mllvm -global-isel-abort=0 "*) touch '
         + shlex.quote(str(marker)) + '; exit 2;; esac\nexec ' + shlex.quote(str(cli.parent / "llvm/clang"))
         + ' "$@"\n')
     log = run(root, other, *args)
-    assert marker.exists() and "compile dev objects" in log, log
+    assert lowering.exists() and marker.exists() and "compile dev objects" in log, log
     assert "retrying with Clang" in log and "check native stack" in log, log
     run(root, root / "probe")
 

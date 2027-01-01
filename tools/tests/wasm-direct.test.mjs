@@ -1538,6 +1538,33 @@ if (backends.includes('direct')) {
 }
 
 for (const backend of backends) {
+  test(backend + ' projects any checked KeyOf literal tag to a retained string', t => {
+    const e = localCalls(t, backend, `@wasm(backend: "direct")
+    import { KeyOf } from "std/types";
+    import { liveAllocationCount } from "std/testing";
+
+    struct Entry { label: string; count: int; id: int; }
+    fn key<T>(input: KeyOf<T>): KeyOf<T> => input;
+    fn select(index: int): string {
+        if index == 0 { return key<Entry>("count"); }
+        if index == 1 { return key<Entry>("label"); }
+        return key<Entry>("id");
+    }
+    export native fn compare(n: int): int {
+        const value = select(n);
+        if value == "count" { return 0; }
+        if value == "label" { return 1; }
+        if value == "id" { return 2; }
+        return -1;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `, ['--memory-check', '--wasm-features', 'none'])
+    for (let n = 0; n < 1002; n++) {
+      assert.equal(e.compare(n % 3), n % 3)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
   test(backend + ' dispatches generic operators, compound writes and membership like checked calls', t => {
     const source = readFileSync(new URL('direct_operators.te', valueFixtures), 'utf8')
     const e = localCalls(t, backend, source)

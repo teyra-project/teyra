@@ -267,4 +267,87 @@ if (backends.includes('llvm')) {
     assert.deepEqual([e.strings(), e.arrays()], [2n, 2n])
     assert.throws(() => fresh().copyTree(1), WebAssembly.RuntimeError)
   })
+
+  test('llvm drops deep arrays and erased owners without growing a cleanup queue', t => {
+    const source = `
+    import { clone } from "std/memory";
+    import { beginNoAllocations, endNoAllocations, liveAllocationCount } from "std/testing";
+    interface Tree {}
+    struct Node { children: Node[1][]; value: string[2]; }
+    struct Link { nodes: dyn Tree[]; }
+    fn take<T>(value: &move T): T => value;
+    fn next(child: &move dyn Tree): dyn Tree {
+        let row = new Link { nodes: [] };
+        row.nodes.pushMove(child);
+        return row;
+    }
+    export native fn dropChain(depth: int): int {
+        const before = liveAllocationCount();
+        {
+            let nodes: Node[1][] = [];
+            let boxed: dyn Tree = new Link { nodes: [] };
+            for (let i = 0; i < depth; i += 1) {
+                let item: Node[1] = [new Node { children: take(nodes), value: ["a", "b"] }];
+                nodes = [];
+                nodes.pushMove(item);
+                boxed = next(boxed);
+            }
+            const tree = clone(nodes);
+            const other = clone(boxed);
+            if tree[0][0].value[1] != "b" { return -1; }
+            beginNoAllocations();
+        }
+        endNoAllocations();
+        return liveAllocationCount() == before ? 1 : -2;
+    }
+    `
+    const { fresh } = project(t, 'llvm', source, true).build(true)
+    const e = fresh()
+    for (const depth of [1, 7, 8, 9, 32, 512, 1024]) assert.equal(e.dropChain(depth), 1)
+  })
+
+  test('llvm preserves zero-size fixed values across async, shared and erased storage', t => {
+    const source = `
+    import { liveAllocationCount } from "std/testing";
+    import { share, read } from "std/memory";
+    import { isType, tryCast } from "std/types";
+    import { Future, Poll, runReady, hasPendingTasks } from "std/tasks";
+    struct Empty {}
+    interface Sized { readonly length: int; }
+    async fn echo<T>(value: &move T): T {
+        await Future<null>.ready(null);
+        return value;
+    }
+    async fn sample(): int {
+        let empty: string[0] = [];
+        const result = await echo(empty);
+        let records: Empty[2] = [new Empty {}, new Empty {}];
+        const items = await echo(records);
+        let matrix: int[0][2] = [[], []];
+        if items.length != 2 || matrix[1].length != 0 { return -1; }
+        const operation = async () => result.length;
+        const step = await operation();
+        const erased: dyn Sized = result;
+        if !isType<string[0]>(erased) || isType<int[0]>(erased) { return -2; }
+        const cell = share<string[0]>([]);
+        const size = read(cell, values => values.length);
+        return match tryCast<string[0]>(erased) {
+            Ok(values) => items.length + values.length + size + step,
+            Err(_) => -3
+        };
+    }
+    export native fn probe(): int {
+        const job = sample();
+        const _ = runReady(128);
+        if hasPendingTasks() { return -4; }
+        return match job.poll() { Poll.Ready(value) => value, _ => -5 };
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (let i = 0; i < 1001; i++) {
+      assert.equal(e.probe(), 2)
+      assert.equal(e.live(), 0n)
+    }
+  })
 }

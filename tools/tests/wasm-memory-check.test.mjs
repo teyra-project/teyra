@@ -50,6 +50,127 @@ function project(t, backend, source, mvp, flags = [], std) {
 const counts = e => [e.total(), e.live(), e.strings(), e.arrays()]
 
 for (const backend of backends) {
+  test(backend + ' retires wide guest temporaries across repeated results and suspension', t => {
+    const steps = Array.from({ length: 72 }, (_, i) =>
+      (i % 9 === 6 ? 'await sleep(0);\n    ' : '') + `sum += read(entry(${i}, fail)?);`).join('\n    ')
+    const source = `
+import { sleep, runReady, Poll } from "std/tasks";
+import { liveAllocationCount } from "std/testing";
+import { toString } from "std/text";
+
+import native fn end(): void from "wasm/teyra.cabi" as "runtimeEnd";
+
+struct Entry {
+    serial: int;
+    text: string;
+    fields: int[];
+    label: string;
+    indexes: int[];
+    codes: int[];
+}
+
+fn entry(i: int, fail: int): Result<Entry, string> {
+    if i == fail { return Err(toString(i)); }
+    return Ok(new Entry {
+        serial: i, text: toString(i), fields: [i, i + 1], label: "copy",
+        indexes: [i + 2], codes: [i + 3]
+    });
+}
+
+fn read(e: &Entry): int {
+    if e.text != toString(e.serial) || e.label != "copy" || e.fields[0] != e.serial ||
+        e.indexes[0] != e.serial + 2 || e.codes[0] != e.serial + 3 {
+        panic("corrupted owner");
+    }
+    return e.serial;
+}
+
+async fn group(fail: int): Result<int, string> {
+    await sleep(0);
+    let sum = 0;
+    ${steps}
+    return Ok(sum);
+}
+
+export native fn execute(fail: int): int {
+    const job = group(fail);
+    const _ = runReady(1024);
+    return match job.poll() {
+        Poll.Ready(data) => match data {
+            Ok(value) => value,
+            Err(message) => message == toString(fail) ? -2 : -3
+        },
+        _ => -1
+    };
+}
+
+export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
+    const { fresh } = project(t, backend, source, true).build(true)
+    const a = fresh()
+    for (const i of [7, 71, -1, 0, -1]) assert.equal(a.execute(i), i < 0 ? 2556 : -2)
+    assert.equal(a.close(), 0n)
+  })
+
+  test(backend + ' widens each spread item before copying fixed, dynamic and temporary arrays', t => {
+    const source = `
+import { sleep, runReady, Poll } from "std/tasks";
+import { expect, liveAllocationCount } from "std/testing";
+import { share, read, write } from "std/memory";
+import native fn end(): void from "wasm/teyra.cabi" as "runtimeEnd";
+
+struct Page { title: string; visits: Shared<int>; }
+struct Section { pages: Page[]; }
+type Entry = Page | Section;
+
+fn labels(calls: &Shared<int>): string[] {
+    write(calls, count => { count += 1; });
+    return ["first", "second"];
+}
+
+async fn merge(): int {
+    const visits = share(1);
+    const pages = [new Page { title: "home", visits: visits }];
+    const fixed: string[2] = ["a", "b"];
+    const empty: int[] = [];
+    const ints = [9, 11];
+    const calls = share(0);
+    const all: Entry[] = [...pages, new Section { pages: [...pages] }, ...pages];
+    const names: (string | null)[] = [null, ...fixed, ...labels(calls), null];
+    const numbers: (int | null)[] = [...empty, null, ...ints, null];
+    await sleep(0);
+    expect(all.length).toBe(3);
+    match &all[2] {
+        page: Page => { write(page.visits, n => { n += 1; }); },
+        _ => { panic("wrong page tag"); }
+    }
+    match &all[1] {
+        section: Section => { expect(section.pages[0].title).toBe("home"); },
+        _ => { panic("wrong section tag"); }
+    }
+    expect(read(pages[0].visits, n => n)).toBe(2);
+    expect(names[0] == null).toBeTrue();
+    expect(names[1] ?? "").toBe("a");
+    expect(names[4] ?? "").toBe("second");
+    expect(names[5] == null).toBeTrue();
+    expect(fixed[1]).toBe("b");
+    expect(numbers.length).toBe(4);
+    expect(numbers[2] ?? 0).toBe(11);
+    return read(calls, n => n);
+}
+
+export native fn run(): int {
+    const task = merge();
+    const _ = runReady(32);
+    return match task.poll() { Poll.Ready(n) => n, _ => -1 };
+}
+
+export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
+    const { fresh } = project(t, backend, source, true).build(true)
+    const a = fresh()
+    for (let i = 0; i < 50; ++i) assert.equal(a.run(), 1)
+    assert.equal(a.close(), 0n)
+  })
+
   test(backend + ' owns each suspended array element until the final allocation or early error', t => {
     const calls = Array.from({ length: 35 }, (_, i) => `(await item(${i}, fail))?`).join(',\n        ')
     const source = `

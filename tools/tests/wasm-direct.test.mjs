@@ -1104,6 +1104,35 @@ if (backends.includes('direct')) {
     }
   })
 
+  test('direct canonical import aliases share one checked adapter', t => {
+    const code = `@wasm(backend: "direct", primary: "export")
+import native fn countA(s: string): i32 from "wasm/text" as "count";
+import native fn countB(s: string): i32 from "wasm/text" as "count";
+
+export native fn total(): i32 {
+    const a = unsafe countA("été");
+    const b = unsafe countB("🚀");
+    return a + b;
+}`
+    const seen = []
+    let lookups = 0
+    const guest = localCalls(t, 'direct', code, ['--memory-check', '--wasm-features', 'none'], {
+      text: {
+        get count() {
+          lookups++
+          return (ptr, length) => {
+            seen.push(new TextDecoder().decode(new Uint8Array(guest.memory.buffer, ptr, length)))
+            return length
+          }
+        }
+      }
+    })
+    assert.equal(lookups, 1)
+    assert.equal(guest.total(), 9)
+    assert.equal(guest.total(), 9)
+    assert.deepEqual(seen, ['été', '🚀', 'été', '🚀'])
+  })
+
   test('direct uses a host result area even when every public export is scalar', t => {
     const code = `@wasm(backend: "direct", primary: "export")
       import native fn fetch(n: i32): string from "wasm/test" as "fetch";

@@ -135,6 +135,61 @@ export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
     assert.equal(guest.close(), 0n)
   })
 
+  test(backend + ' shares function imports by namespace, field and checked signature', t => {
+    const source = `
+import native fn first(): u64 from "wasm/wasi:clocks/monotonic-clock@0.2.0" as "now";
+import native fn duplicate(): u64 from "wasm/wasi:clocks/monotonic-clock@0.2.0" as "now";
+import native fn other(): u64 from "wasm/device" as "now";
+export native fn run(): u64 {
+    const a = unsafe first();
+    const b = unsafe other();
+    return a + b + unsafe duplicate();
+}`
+    let tick = 0n
+    const providers = {
+      'wasi:clocks/monotonic-clock@0.2.0': { now: () => ++tick },
+      device: { now: () => 77n }
+    }
+    const { fresh } = project(t, backend, source, true).build(true, false, providers)
+    const guest = fresh()
+    assert.equal(guest.run(), 80n)
+    assert.equal(guest.run(), 84n)
+    assert.equal(tick, 4n)
+  })
+
+  test(backend + ' checks transfer capabilities without a thread runtime', t => {
+    const source = `
+import { Send, Sync, assertSend, assertSync } from "std/tasks/workers";
+import { sleep, runReady, Poll } from "std/tasks";
+import { liveAllocationCount } from "std/testing";
+import native fn end(): void from "wasm/teyra.cabi" as "runtimeEnd";
+
+async fn counted(): int {
+    const pages = assertSend([["first"], ["second", "third"]]);
+    const ready = assertSync("read only");
+    await sleep(0);
+    if !ready || pages[0][0] != "first" { return -2; }
+    return pages[1][1].length;
+}
+
+export native fn run(): int {
+    const job = counted();
+    const _ = runReady(32);
+    return match job.poll() { Poll.Ready(n) => n, _ => -1 };
+}
+export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
+    const { fresh } = project(t, backend, source, true).build(true)
+    const guest = fresh()
+    assert.equal(guest.run(), 5)
+    assert.equal(guest.close(), 0n)
+    project(t, backend, `
+import { assertSend } from "std/tasks/workers";
+import { share } from "std/memory";
+export native fn transfer() {
+    const handle = assertSend(share(5));
+}`, true).build(true, /Send|sendable|Shared/)
+  })
+
   test(backend + ' retires wide guest temporaries across repeated results and suspension', t => {
     const steps = Array.from({ length: 72 }, (_, i) =>
       (i % 9 === 6 ? 'await sleep(0);\n    ' : '') + `sum += read(entry(${i}, fail)?);`).join('\n    ')

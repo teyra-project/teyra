@@ -355,6 +355,33 @@ static void concurrent_ranges(void) {
 }
 #endif
 
+static void splice_units(void) {
+    const uint16_t input[] = {'x', 0, 0xd800, 0xdfff, '5', 0xffff, 0, 0xdc00};
+    const size_t n = sizeof input / sizeof *input;
+    for (size_t count = 0; count <= n; ++count) {
+        VStr *text = vr_str_new(input, count);
+        for (size_t start = 0; start <= count; ++start) {
+            for (size_t end = start; end <= count; ++end) {
+                for (size_t width = 0; width <= n; ++width) {
+                    VStr *insert = width == count ? text : vr_str_new(input, width);
+                    VStr *out = vr_text_splice(text, (int32_t)start, (int32_t)end, insert);
+                    assert(out->len == start + width + count - end);
+                    assert(!start || !memcmp(out->data, input, start * sizeof *input));
+                    assert(!width || !memcmp(out->data + start, input, width * sizeof *input));
+                    assert(end == count || !memcmp(out->data + start + width, input + end,
+                                                   (count - end) * sizeof *input));
+                    if (out->len) vr_str_set_code_unit(out, 0, '!');
+                    assert(!count || !memcmp(text->data, input, count * sizeof *input));
+                    assert(!width || !memcmp(insert->data, input, width * sizeof *input));
+                    vr_str_drop(out);
+                    if (insert != text) vr_str_drop(insert);
+                }
+            }
+        }
+        vr_str_drop(text);
+    }
+}
+
 static void replace_units(void) {
     const uint16_t atoms[] = {0, 'x', 0xd800, 0xdfff, 0xffff, '5', 0x200d, '7'};
     uint16_t text[130], expected[1200];
@@ -525,6 +552,7 @@ int main(void) {
     short_arrays();
     scalar_slices();
     repeated_units();
+    splice_units();
     replace_units();
     long_search_ranges();
 #ifndef _WIN32

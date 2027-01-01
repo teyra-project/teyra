@@ -1054,6 +1054,21 @@ VStr *vr_text_repeat_to(const VStr *fill,int32_t requested) {
     }
     return result;
 }
+/* A range already selected by the checked SDK. Write into the final
+   UTF-16 payload, including for edits with an aliased source or insert. */
+VStr *vr_text_splice(const VStr *text, int32_t start, int32_t end, const VStr *insert) {
+    if (start < 0 || end < start || (size_t)end > text->len ||
+        text->len > INT32_MAX || insert->len > INT32_MAX) vr_fail(1);
+    const size_t prefix = (size_t)start, suffix = text->len - (size_t)end;
+    if (insert->len > INT32_MAX - (prefix + suffix)) vr_fail(1);
+    if (prefix + suffix == 0) return str_share(insert);
+    if (start == end && !insert->len) return str_share(text);
+    VStr *out = str_new_with_length(prefix + insert->len + suffix);
+    if (prefix) memcpy(out->data, text->data, prefix * sizeof(uint16_t));
+    if (insert->len) memcpy(out->data + prefix, insert->data, insert->len * sizeof(uint16_t));
+    if (suffix) memcpy(out->data + prefix + insert->len, text->data + end, suffix * sizeof(uint16_t));
+    return out;
+}
 /* replaceAll performs its first search in the normal SDK path. For patterns
    of zero or one UTF-16 unit we know all matches are independent. Count
    expansion before allocating; no partially initialized string escapes. */

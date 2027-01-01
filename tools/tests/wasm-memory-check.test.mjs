@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import test from 'node:test'
 
 const compiler = process.env.TEYRA || 'teyra'
@@ -1868,6 +1868,61 @@ if (backends.includes('llvm')) {
         assert.throws(() => e.large(2796203, 1), WebAssembly.RuntimeError)
       }
     }
+  })
+
+  test('llvm checks cached core IR and keeps standalone closure objects separate', t => {
+    const fixture = new URL('../../compiler/tests/fixtures/build01/mobile_library.te', import.meta.url)
+    const source = readFileSync(fixture, 'utf8')
+    const { main, path } = project(t, 'llvm', source, true)
+    const cwd = dirname(main)
+    const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
+    delete env.TEYRA_CACHE
+    const run = (command, output, ...flags) => {
+      const p = spawnSync(compiler, [command, 'main.te', '--lib', '--target', 'wasm32-unknown-unknown',
+        '--wasm-backend', 'llvm', '--wasm-features', 'none', ...flags, '-o', output], { cwd, env, encoding: 'utf8', timeout: 90000 })
+      assert.equal(p.status, 0, p.error?.message ?? p.stdout + p.stderr)
+      return p.stderr
+    }
+    const build = (...flags) => {
+      const log = run('build', 'guest.wasm', ...flags)
+      const module = new WebAssembly.Module(readFileSync(path))
+      assert.deepEqual(WebAssembly.Module.imports(module), [])
+      assert.equal(new WebAssembly.Instance(module).exports.mobile_increment(7), 8)
+      return log
+    }
+    const cache = join(cwd, '.teyra', 'build')
+    const entry = () => join(cache, readFileSync(join(cache, '.last-recipe-entry'), 'utf8').trim())
+    const receipt = 'teyra-native-link-receipt-1\n'
+    assert.match(build('--prod'), /built /)
+    const linked = entry()
+    const program = join(linked, 'native', 'program.ll')
+    assert.ok(readFileSync(join(linked, 'native-object'), 'utf8').startsWith(receipt))
+    const ir = readFileSync(program, 'utf8')
+    assert.match(ir, /__teyra_closure_drop/)
+    assert.match(build('--prod'), /cached /)
+    run('emit-ir', 'standalone.ll')
+    const separate = readFileSync(join(cwd, 'standalone.ll'), 'utf8')
+    assert.doesNotMatch(separate, /__teyra_closure_drop/)
+    assert.match(separate, /vobj_drop_/)
+    assert.match(build('--dev'), /built /)
+    const published = entry()
+    assert.notEqual(published, linked)
+    assert.match(readFileSync(join(published, 'native-object'), 'utf8'), /^teyra-native-object-1\n/)
+    assert.equal(readFileSync(join(published, 'native', 'program.ll'), 'utf8'), separate)
+    assert.match(build('--dev'), /cached /)
+    assert.match(build('--prod'), /cached /)
+    writeFileSync(program, ir + '; changed\n')
+    assert.match(build('--prod'), /built /)
+    assert.equal(readFileSync(join(entry(), 'native', 'program.ll'), 'utf8'), ir)
+    assert.match(build('--prod'), /cached /)
+    assert.match(build('--prod', '--memory-check'), /built /)
+    const checked = join(entry(), 'native', 'program.ll')
+    const instrumented = readFileSync(checked, 'utf8')
+    assert.notEqual(instrumented, ir)
+    assert.match(build('--prod', '--memory-check'), /cached /)
+    writeFileSync(checked, ir)
+    assert.match(build('--prod', '--memory-check'), /built /)
+    assert.equal(readFileSync(join(entry(), 'native', 'program.ll'), 'utf8'), instrumented)
   })
 
   test('llvm validates and decodes checked UTF-8 including maximal invalid prefixes', t => {

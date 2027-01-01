@@ -59,6 +59,14 @@ if [[ $phase == clang-use ]]; then
     cmp "$root/clang-gen.parts/ir.sha256" "$work/ir.sha256"
 fi
 "$bin/llvm/opt" -passes=mem2reg "$input" -o "$work/input.bc"
+# Only the parallel CLI build creates this marker. Its parent publishes
+# the merged profile by rename after every training process has succeeded.
+if [[ $phase == clang-use && -f $root/await-profile ]]; then
+    until [[ -s $root/compiler.profdata ]]; do
+        if (( SECONDS > 1800 )); then echo 'timed out waiting for the compiler profile' >&2; exit 1; fi
+        sleep 0.2
+    done
+fi
 "$cc" -isysroot "$sdk" "${args[@]}" -emit-llvm "${flags[@]}" "$work/input.bc" -o "$work/optimized.bc"
 parts=$(getconf _NPROCESSORS_ONLN || echo 12)
 helper=$bin/teyra-llvm-release

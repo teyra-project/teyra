@@ -2,8 +2,12 @@
 # Optional LLVM profile-guided build of the self-hosted compiler.
 set -euo pipefail
 
+# --parallel overlaps the second seed build with training. It needs space for
+# two working trees and enough memory for two compiler front ends at once.
+profile_parallel=0
+if [[ ${1:-} == --parallel ]]; then profile_parallel=1; shift; fi
 if [[ $# -lt 2 || $# -gt 3 ]]; then
-    printf '%s\n' 'usage: build_profiled_compiler.sh <seed compiler> <new output directory> [source checkout]' >&2
+    printf '%s\n' 'usage: build_profiled_compiler.sh [--parallel] <seed compiler> <new output directory> [source checkout]' >&2
     exit 2
 fi
 if [[ $(uname -s) != Darwin || $(uname -m) != arm64 ]]; then
@@ -30,7 +34,20 @@ done
 mkdir "$profile_output"
 profile_work=
 profile_published=0
+profile_jobs=()
 cleanup_profile_build() {
+    if (( ${#profile_jobs[@]} )); then
+        trap '' INT TERM HUP USR1
+        local pid
+        for pid in "${!profile_jobs[@]}"; do
+            kill -TERM -- "-$pid" 2>/dev/null || true
+        done
+        sleep 1
+        for pid in "${!profile_jobs[@]}"; do
+            kill -KILL -- "-$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        done
+    fi
     if [[ -n $profile_work ]]; then
         # Finder can create .DS_Store while the temporary tree is being
         # removed. Retry once, only for this invocation's private directory.
@@ -43,6 +60,36 @@ cleanup_profile_build() {
 trap cleanup_profile_build EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+if (( profile_parallel )); then
+    trap 'exit 129' HUP
+    trap 'exit 1' USR1
+fi
+
+# Give each background job its own process group, including the seed's
+# compiler and Clang descendants. A failure must interrupt a wait on a
+# different job even on macOS Bash 3.2, which has no wait -n.
+profile_start() {
+    local group=$1
+    shift
+    if (( !profile_parallel )); then "$@"; return; fi
+    set -m
+    (
+        set +m
+        trap 'if (( $? != 0 )); then kill -USR1 "$$" 2>/dev/null || true; fi' EXIT
+        "$@"
+    ) &
+    profile_jobs[$!]=$group
+    set +m
+}
+profile_wait() {
+    local pid
+    for pid in "${!profile_jobs[@]}"; do
+        if [[ ${profile_jobs[pid]} == "$1" ]]; then
+            wait "$pid"
+            unset 'profile_jobs[pid]'
+        fi
+    done
+}
 
 profile_work=$(mktemp -d "$profile_output/.profile.XXXXXXXX")
 profile_source=$profile_work/source
@@ -58,10 +105,21 @@ git -C "$profile_root" ls-files --cached --others --exclude-standard -z -- compi
         if [[ -f "$profile_root/$path" || -L "$profile_root/$path" ]]; then printf '%s\0' "$path"; fi
     done | tar -C "$profile_root" --null -T - -cf "$profile_work/sources.tar"
 tar -xf "$profile_work/sources.tar" -C "$profile_source"
+profile_cases=$profile_source
+profile_driver=$profile_source/tools/profile_compiler_clang.sh
+if (( profile_parallel )); then
+    # Keep both seed invocations on the same absolute paths for the IR
+    # comparison. Training takes a separate compiler/.teyra build lock.
+    profile_cases=$profile_work/cases
+    mkdir "$profile_cases"
+    tar -xf "$profile_work/sources.tar" -C "$profile_cases"
+    # A separate source checkout may predate the wait for the merged profile.
+    profile_driver=$(dirname "$0")/profile_compiler_clang.sh
+fi
 rm -- "$profile_work/sources.tar"
 ln -s "$profile_companions" "$profile_work/companions"
 for phase in clang-gen clang-use; do
-    install -m 755 "$profile_source/tools/profile_compiler_clang.sh" "$profile_work/$phase"
+    install -m 755 "$profile_driver" "$profile_work/$phase"
 done
 cd "$profile_source"
 unset LLVM_PROFILE_FILE TEYRA_SDK_PRECOMPUTE TEYRA_CLANG
@@ -73,7 +131,8 @@ build_profile_stage() {
     [[ -s "$profile_work/$driver.parts/count" ]]
 }
 printf '%s\n' 'Building the instrumented compiler'
-build_profile_stage clang-gen "$profile_training/teyra"
+profile_start instrument build_profile_stage clang-gen "$profile_training/teyra"
+profile_wait instrument
 # The use phase compares the IR digests, but does not consume any generated
 # objects or bitcode. Reclaim the temporary build before training on itself.
 profile_gen_parts=$profile_work/clang-gen.parts
@@ -96,17 +155,19 @@ run_profile_case() {
     local profile_files=("$profile_raw/$profile_case-"*.profraw)
     [[ -s ${profile_files[0]} ]]
 }
-TEYRA_SDK_PRECOMPUTE=1 run_profile_case declarations check compiler/main.te
-run_profile_case self build compiler/main.te --prod -o "$profile_work/trained-self"
-rm -rf -- "$profile_source/compiler/.teyra" "$profile_work/trained-self" "$profile_work/trained-self.dSYM"
-run_profile_case jsx emit-ir tests/fixtures/native_jsx/main.te -o "$profile_work/jsx.ll"
-run_profile_case ui emit-ir tests/fixtures/compiler_profile/platform-ui/main.te -o "$profile_work/ui.ll"
-run_profile_case dev build tests/fixtures/compiler_profile/modules/main.te --dev -o "$profile_work/modules"
-# Exercise the CLI's second-process path, including a checked dependency
-# through a closure and an argument supplied by the declaration.
-mkdir "$profile_work/revision"
-profile_revision=$profile_work/revision/main.te
-cat > "$profile_revision" <<'EOF'
+train_self() {
+    run_profile_case self build compiler/main.te --prod -o "$profile_work/trained-self"
+    rm -rf -- "$profile_cases/compiler/.teyra" "$profile_work/trained-self" "$profile_work/trained-self.dSYM"
+}
+train_examples() {
+    run_profile_case jsx emit-ir tests/fixtures/native_jsx/main.te -o "$profile_work/jsx.ll"
+    run_profile_case ui emit-ir tests/fixtures/compiler_profile/platform-ui/main.te -o "$profile_work/ui.ll"
+    run_profile_case dev build tests/fixtures/compiler_profile/modules/main.te --dev -o "$profile_work/modules"
+    # Exercise the CLI's second-process path, including a checked dependency
+    # through a closure and an argument supplied by the declaration.
+    mkdir "$profile_work/revision"
+    local profile_revision=$profile_work/revision/main.te
+    cat > "$profile_revision" <<'EOF'
 import { print } from "std/io";
 
 fn calculate(value: int, extra: int = 1): int => value * 2 + extra;
@@ -118,23 +179,42 @@ fn main(): int {
     return 0;
 }
 EOF
-run_profile_case dev-base build "$profile_revision" --dev -o "$profile_work/revision/probe"
-sed 's/extra: int = 1/extra: int = 2/' "$profile_revision" > "$profile_revision.next"
-mv "$profile_revision.next" "$profile_revision"
-run_profile_case dev-edit build "$profile_revision" --dev -o "$profile_work/revision/probe"
-[[ "$("$profile_work/revision/probe")" == 42 ]]
-run_profile_case references check compiler/tests/global_field_writeback_reference_selftest.te
-run_profile_case predicate emit-ir \
-    tests/fixtures/predicate_types/imported_guards_and_explicit_generic_contracts_keep_parameter_indices_project/main.te \
-    -o "$profile_work/predicate.ll"
-"$profile_llvm/llvm-profdata" merge "$profile_raw/"*.profraw -o "$profile_work/compiler.profdata"
+    run_profile_case dev-base build "$profile_revision" --dev -o "$profile_work/revision/probe"
+    sed 's/extra: int = 1/extra: int = 2/' "$profile_revision" > "$profile_revision.next"
+    mv "$profile_revision.next" "$profile_revision"
+    run_profile_case dev-edit build "$profile_revision" --dev -o "$profile_work/revision/probe"
+    [[ "$("$profile_work/revision/probe")" == 42 ]]
+    run_profile_case references check compiler/tests/global_field_writeback_reference_selftest.te
+    run_profile_case predicate emit-ir \
+        tests/fixtures/predicate_types/imported_guards_and_explicit_generic_contracts_keep_parameter_indices_project/main.te \
+        -o "$profile_work/predicate.ll"
+}
+
+profile_release=$profile_work/release
+mkdir "$profile_release"
+if (( profile_parallel )); then
+    printf '%s\n' 'Preparing the profiled compiler during training'
+    : > "$profile_work/await-profile"
+    profile_start release build_profile_stage clang-use "$profile_release/teyra"
+    cd "$profile_cases"
+fi
+TEYRA_SDK_PRECOMPUTE=1 profile_start sdk run_profile_case declarations check compiler/main.te
+profile_wait sdk
+profile_start training train_self
+profile_start training train_examples
+profile_wait training
+"$profile_llvm/llvm-profdata" merge "$profile_raw/"*.profraw -o "$profile_work/merged.profdata"
+[[ -s "$profile_work/merged.profdata" ]]
+mv "$profile_work/merged.profdata" "$profile_work/compiler.profdata"
 
 # The merged profile is the only training input required from now on.
 rm -rf -- "$profile_training" "$profile_raw" "$profile_sdk_cache"
-printf '%s\n' 'Building the profiled compiler'
-profile_release=$profile_work/release
-mkdir "$profile_release"
-build_profile_stage clang-use "$profile_release/teyra"
+if (( profile_parallel )); then
+    profile_wait release
+else
+    printf '%s\n' 'Building the profiled compiler'
+    build_profile_stage clang-use "$profile_release/teyra"
+fi
 codesign --verify --strict "$profile_release/teyra"
 "$profile_release/teyra" --version
 

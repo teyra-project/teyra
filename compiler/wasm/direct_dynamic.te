@@ -1,0 +1,396 @@
+// Dynamic values have one private, reference-counted box. Its tag is the
+// concrete TypeStore identity, independent of the interface used to read it.
+// A checked upcast preserves that identity and the owned payload. The normal
+// child count gives cancellation and lexical cleanup the same release path.
+import { clone } from "std/memory";
+import { Map } from "std/maps";
+import { ModuleGraph } from "../modules";
+import { TypeStore, SemanticType, CallableType } from "../semantic/types";
+import { SemanticWorld, SemanticWorldExtension } from "../semantic/world";
+import { CheckedFunctionBody } from "../semantic/function_body";
+import { CheckedLambda, CheckedFieldDefault } from "../semantic/project_checker";
+import { FunctionBodyState } from "../semantic/body_state";
+import {
+    CheckedTypeQuery,
+    CheckedTypeQueryKind,
+    CheckedFieldAccess
+} from "../semantic/expression_facts";
+import { NativeDynamicPlan, DynamicRequestPlan } from "../llvm/vtable_plan";
+import { BodyReachability, ReachableBodyIndices } from "../project/reachability";
+import { selectReachableDynamicProject } from "../project/dynamic_erasure";
+import { DirectData, header, lengthAt, heapRetain, heapRelease } from "./direct_heap";
+import { DirectTypes } from "./direct_types";
+import { Instructions, Lane, laneType } from "./direct_numbers";
+import { Place, convertValue, payload, tagged, tagIs, valueOperator } from "./direct_values";
+
+export struct DynamicCalls {
+    private plan: NativeDynamicPlan = NativeDynamicPlan.make();
+    private indices: Map<string, int> = Map<string, int>.make();
+    order: DynamicRequestPlan[] = [];
+    first: int = -1;
+}
+
+export fn DynamicCalls.include(self: &mut Self, state: &FunctionBodyState): bool {
+    const requests = state.checked.dynamicRequestsView();
+    for (let i = 0; i < requests.length; i += 1) {
+        const request = &requests[i];
+        if self.indices.insert(request.id, self.order.length) {
+            self.order.push(new DynamicRequestPlan {
+                id: clone(request.id),
+                contract: request.contract,
+                signature: request.signature
+            });
+        }
+    }
+
+    return requests.length != 0 || state.dynamicConversions.size() != 0;
+}
+
+// A witness may introduce another erasure, upcast, task or method request.
+// Select only implementations reachable from this guest, always using the
+// sealed semantic plan rather than looking up methods by source spelling.
+export fn DynamicCalls.select<External: SemanticWorldExtension>(
+    self: &mut Self,
+    store: &mut TypeStore,
+    world: &mut SemanticWorld<External>,
+    graph: &ModuleGraph,
+    checked: &NativeDynamicPlan,
+    functions: &CheckedFunctionBody[],
+    lambdas: &CheckedLambda[],
+    defaults: &CheckedFieldDefault[],
+    defined: &int[]
+): Result<string[], string> {
+    const bodies = BodyReachability.make(functions, lambdas, defaults)?;
+    let selected = new ReachableBodyIndices { functions: [], lambdas: [], defaults: [] };
+    for (let i = 0; i < defined.length; i += 1) {
+        const index = defined[i];
+        if index < functions.length {
+            selected.functions.push(index);
+        } else if index < functions.length + defaults.length {
+            selected.defaults.push(index - functions.length);
+        } else {
+            selected.lambdas.push(index - functions.length - defaults.length);
+        }
+    }
+
+    self.plan = selectReachableDynamicProject(store, world, graph, checked, bodies, selected)?;
+    return Ok(self.plan.witnessTargets());
+}
+
+export fn DynamicCalls.index(self: &Self, request: &string, signature: int): Result<int, string> {
+    const slot = self.indices.get(request) ?? -1;
+    if slot < 0 || self.order[slot].signature != signature {
+        return Err("missing checked direct dynamic request");
+    }
+
+    return Ok(self.first + slot);
+}
+
+fn contract(store: &TypeStore, root: int): Result<int, string> {
+    match store.getType(root)? {
+        SemanticType.Dynamic(value) => { return Ok(value); },
+        _ => { return Err("expected a checked direct dynamic receiver"); }
+    }
+}
+
+export struct DynamicCast { source: int; target: int; }
+
+export fn dynamicCasts(state: &FunctionBodyState): Map<u64, DynamicCast> {
+    let casts = Map<u64, DynamicCast>.make();
+    if state.dynamicConversions.size() > 0 {
+        const ids = state.dynamicConversions.keys();
+        for (let i = 0; i < ids.length; i += 1) {
+            casts.set(ids[i], new DynamicCast {
+                source: state.dynamicSources.get(ids[i]) ?? -1,
+                target: state.dynamicConversions.get(ids[i]) ?? -1
+            });
+        }
+    }
+
+    return casts;
+}
+
+// Project the concrete type before erasure. A nullable dyn may have another
+// enclosing union tag, distinct from the descriptor of a whole erased union.
+export fn finishDynamic(
+    w: &mut Instructions,
+    store: &TypeStore,
+    casts: &Map<u64, DynamicCast>,
+    expression: u64,
+    original: int,
+    result: int
+): Result<null, string> {
+    if casts.size() == 0 { return convertValue(w, store, original, result); }
+    const item = match casts.get(expression) {
+        cast: DynamicCast => cast,
+        null => { return convertValue(w, store, original, result); }
+    };
+    const source = item.source;
+    if source < 0 || item.target < 0 { return Err("missing direct dynamic erasure source"); }
+    convertValue(w, store, original, source)?;
+    match store.getType(source)? {
+        SemanticType.Dynamic(_) => {},
+        _ => { tagged(w, source + 1, laneType(store, source)?); }
+    }
+
+    return convertValue(w, store, item.target, result);
+}
+
+// A writable field needs a private descriptor AND a private record. Retain
+// the concrete record in the descriptor while the projected address is live.
+export fn DynamicCalls.field(
+    self: &Self,
+    w: &mut Instructions,
+    store: &TypeStore,
+    types: &DirectTypes,
+    owner: int,
+    field: &CheckedFieldAccess,
+    writable: bool
+): Result<Place, string> {
+    const shape = contract(store, field.baseType)?;
+    const slot = self.plan.fieldSlot(shape, field.name)?;
+    if slot.typeId != field.typeId || writable && (slot.readonly || field.readonly) {
+        return Err("incompatible direct dynamic field");
+    }
+
+    const choices = self.plan.implementationsFor(shape);
+    w.block(2, 127);
+    for (let i = 0; i < choices.length; i += 1) {
+        const actual = choices[i].actual;
+        tagIs(w, owner, actual + 1);
+        w.block(4, 64);
+        let offset = -1;
+        if !writable && field.name == "length" {
+            match store.getType(actual)? {
+                SemanticType.Array(_) => { offset = lengthAt; },
+                SemanticType.FixedArray(_) => { offset = lengthAt; },
+                SemanticType.Text => { offset = lengthAt; },
+                SemanticType.StringLiteral(_) => { offset = lengthAt; },
+                _ => {}
+            }
+        }
+
+        if offset < 0 {
+            const info = types.field(actual, field.name)?;
+            if info.typeId != field.typeId { return Err("direct dynamic field type changed"); }
+            offset = info.offset;
+        }
+
+        if writable {
+            const parent = new Place { slot: owner, root: actual, address: true, offset: header };
+            const object = parent.detach(w, -1);
+            w.get(object);
+        } else {
+            w.get(owner);
+            w.word(header);
+        }
+
+        w.i32(offset);
+        w.op(106);
+        w.indexed(12, 1);
+        w.op(11);
+    }
+
+    w.op(0);
+    w.op(11);
+    return Ok(new Place { slot: w.save(127), root: field.typeId, address: true });
+}
+
+// Mutable concrete receivers can use a scalar write-back while the erased
+// receiver uses an address. Preserve the other results in declaration order.
+fn adaptResults(
+    w: &mut Instructions,
+    store: &TypeStore,
+    signature: &CallableType,
+    target: &CallableType,
+    owner: int,
+    actual: int,
+    lane: &Lane
+): Result<null, string> {
+    const scalar = signature.parameters[0].mode == 2 && !lane.managed;
+    if !scalar && signature.result == target.result { return Ok(null); }
+    let saved: int[] = [];
+    for (let i = target.parameters.length; i > 1; i -= 1) {
+        const param = &target.parameters[i - 1];
+        if param.mode == 2 {
+            const value = laneType(store, param.typeId)?;
+            if !value.managed { saved.push(w.save(value.code)); }
+        }
+    }
+
+    if scalar {
+        const value = w.save(lane.code);
+        w.get(owner);
+        w.get(value);
+        w.store(lane, header);
+    }
+
+    if target.result != signature.result {
+        if target.result != actual || signature.result != signature.parameters[0].typeId {
+            return Err("invalid direct dynamic Self result");
+        }
+
+        tagged(w, actual + 1, lane);
+    }
+
+    for (let i = saved.length; i > 0; i -= 1) {
+        w.get(saved[i - 1]);
+    }
+
+    return Ok(null);
+}
+
+// Each request shares one typed internal dispatcher. No table, host callback
+// or indirect call signature is taken from guest data.
+export fn DynamicCalls.body(
+    self: &Self,
+    store: &TypeStore,
+    functions: &Map<string, int>,
+    request: &DynamicRequestPlan,
+    signature: &CallableType,
+    runtime: int
+): Result<u8[], string> {
+    let w = new Instructions { parameters: signature.parameters.length, runtime };
+    const first = &signature.parameters[0];
+    const shape = contract(store, first.typeId)?;
+    if shape != request.contract { return Err("direct dynamic contract changed"); }
+    const choices = self.plan.implementationsFor(shape);
+    let owner = 0;
+    if first.mode == 2 {
+        const handle = new Place { slot: 0, root: first.typeId, address: true };
+        owner = handle.detach(w, -1);
+    }
+
+    for (let i = 0; i < choices.length; i += 1) {
+        const choice = &choices[i];
+        const witness = self.plan.witness(choice, request.id)?;
+        const id = functions.get(witness.target) ?? -1;
+        if id < 0 { return Err("missing direct dynamic witness " + witness.target); }
+        const target = match store.getType(witness.signature)? {
+            SemanticType.Function(value) => value,
+            _ => { return Err("invalid direct dynamic witness signature"); }
+        };
+        const actual = choice.actual;
+        const lane = laneType(store, actual)?;
+        tagIs(w, owner, actual + 1);
+        w.block(4, 64);
+        if first.mode == 2 && lane.managed {
+            w.get(owner);
+            w.i32(header);
+            w.op(106);
+        } else if first.mode == 1 || first.mode == 2 {
+            w.get(owner);
+            w.load(lane, header);
+        } else {
+            payload(w, owner, lane);
+            w.get(owner);
+            w.helper(heapRelease);
+        }
+
+        for (let j = 1; j < signature.parameters.length; j += 1) {
+            w.get(j);
+        }
+
+        w.indexed(16, id);
+        adaptResults(w, store, signature, target, owner, actual, lane)?;
+        w.op(15);
+        w.op(11);
+    }
+
+    w.op(0);
+    w.op(11);
+    return w.finish();
+}
+
+export fn descriptorTest(
+    w: &mut Instructions,
+    store: &TypeStore,
+    object: int,
+    target: int,
+    exact: bool
+): Result<null, string> {
+    if !exact {
+        match store.getType(target)? {
+            SemanticType.Union(items) => {
+                if items.length == 0 { return Err("empty direct descriptor test"); }
+                for (let i = 0; i < items.length; i += 1) {
+                    tagIs(w, object, items[i] + 1);
+                    if i > 0 { w.op(114); }
+                }
+
+                return Ok(null);
+            },
+            _ => {}
+        }
+    }
+
+    tagIs(w, object, target + 1);
+    return Ok(null);
+}
+
+fn copySlot(w: &mut Instructions, store: &TypeStore, slot: int, root: int): Result<Lane, string> {
+    const lane = laneType(store, root)?;
+    w.get(slot);
+    if lane.managed { w.helper(heapRetain); }
+    return Ok(lane);
+}
+
+export fn typeQuery(
+    w: &mut Instructions,
+    data: &mut DirectData,
+    store: &TypeStore,
+    query: &CheckedTypeQuery,
+    input: int
+): Result<null, string> {
+    const test = query.kind == CheckedTypeQueryKind.Is;
+    const source = store.getType(query.source)?;
+    const dynamic = match &source { SemanticType.Dynamic(_) => true, _ => false };
+    if dynamic {
+        descriptorTest(w, store, input, query.target, !test)?;
+    } else if query.source == query.target {
+        w.i32(1);
+    } else {
+        let compared = false;
+        if test {
+            match store.getType(query.target)? {
+                SemanticType.StringLiteral(text) => {
+                    const lane = laneType(store, query.source)?;
+                    if lane.text {
+                        w.get(input);
+                        w.i32(data.literal(text)?);
+                        valueOperator(w, lane, lane, "==")?;
+                        compared = true;
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        if !compared { w.i32(0); }
+    }
+
+    if test { return Ok(null); }
+    w.block(4, 127);
+    const lane = laneType(store, query.target)?;
+    if dynamic {
+        payload(w, input, lane);
+    } else if query.source == query.target {
+        copySlot(w, store, input, query.source)?;
+    } else {
+        // A statically incompatible query still evaluates its operand once.
+        w.op(0);
+    }
+
+    tagged(w, 1, lane);
+    w.op(5);
+    if query.kind == CheckedTypeQueryKind.Take {
+        const original = copySlot(w, store, input, query.source)?;
+        tagged(w, 0, original);
+    } else {
+        w.i32(data.literal("native type mismatch")?);
+        tagged(w, 0, new Lane { code: 127, bits: 32, text: true, managed: true });
+    }
+
+    w.op(11);
+    return Ok(null);
+}

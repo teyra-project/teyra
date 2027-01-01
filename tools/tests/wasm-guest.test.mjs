@@ -17,13 +17,21 @@ function compileFixture(cwd, input, output) {
   assert.equal(result.status, 0, result.error?.message ?? result.stderr)
 }
 
-function project(t) {
+function guestBackends(description, options, run) {
+  for (const backend of ['llvm', 'direct']) {
+    test(backend + ' ' + description, options, t => run(t, backend))
+  }
+}
+
+function project(t, backend) {
+  const flags = backend ? ['--wasm-backend', backend] : []
   const cwd = mkdtempSync(join(tmpdir(), 'teyra guest '))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const write = (name, source) => writeFileSync(join(cwd, name), source + '\n')
   const run = (...args) => {
     const processEnv = { ...env }
     if (args[0] === 'run') delete processEnv.TEYRA_CLANG
+    if (backend === 'direct') processEnv.TEYRA_CLANG = join(cwd, 'no-llvm-toolchain')
     return spawnSync(cli, args, { cwd, env: processEnv, encoding: 'utf8', timeout: 180000 })
   }
   const ok = (...args) => {
@@ -46,7 +54,7 @@ function project(t) {
     return bytes
   }
   const build = (name, ...args) => ['build', name + '.te', '--lib', '--target', 'wasm32-unknown-unknown',
-                                   '--prod', '-o', name + '.wasm', ...args]
+                                   '--prod', ...flags, '-o', name + '.wasm', ...args]
   const core = name => {
     ok(...build(name))
     const binary = checkRelease(name)
@@ -57,7 +65,7 @@ function project(t) {
   const component = (...args) => ok('component', ...args)
   const generate = (name = 'api', source = './main', ...world) => {
     component('bindings', 'world.wit', '--guest', source, ...world, '-o', name + '.te')
-    component('build', name + '.te', '--wit', 'world.wit', ...world, '--guest', '--prod', '-o', name + '.wasm')
+    component('build', name + '.te', '--wit', 'world.wit', ...world, '--guest', '--prod', ...flags, '-o', name + '.wasm')
     component('targets', name + '.wasm', '--wit', 'world.wit', ...world)
     checkRelease(name)
   }
@@ -207,8 +215,8 @@ test('owned records and UTF-16 arrays round trip, including unpaired units and i
   assert.equal(memory.buffer.byteLength, size)
 })
 
-test('the guest arena never grants access outside live call storage', t => {
-  const { write, core, build, fail } = project(t)
+guestBackends('the guest arena never grants access outside live call storage', {}, (t, backend) => {
+  const { write, core, build, fail } = project(t, backend)
   write('arena.te', [
     'import native fn allocate(size: u32): u32 from "wasm/teyra.cabi" as "allocate";',
     'import native fn get(offset: u32): u32 from "wasm/teyra.cabi" as "load32";',
@@ -243,11 +251,73 @@ test('the guest arena never grants access outside live call storage', t => {
   write('wrong.te', 'import native fn bad(p:u32):f32 from "wasm/teyra.cabi" as "load32";\n' +
     'export native fn read(p:u32):f32 => unsafe bad(p);')
   fail(/load32 requires/, ...build('wrong'))
-  fail(/require the LLVM backend/, ...build('arena', '--wasm-backend', 'direct'))
+  write('bad.te', 'import native fn bad(n:u32):u32 from "wasm/teyra.cabi" as "load99";\n' +
+    'export native fn read(n:u32):u32 => unsafe bad(n);')
+  fail(/unknown wasm\/teyra\.cabi operation/, ...build('bad'))
 })
 
-test('canonical guest calls return owned text, records and lists with post-return cleanup', guest, async t => {
-  const { write, generate, invoke, web, fail } = project(t)
+test('direct guest allocation keeps live bytes separate from values and clears rewound storage', t => {
+  const { cwd, ok, write, build } = project(t, 'direct')
+  write('memory.te', `
+import native fn allocate(n: u32): u32 from "wasm/teyra.cabi" as "allocate";
+import native fn resize(p: u32, old: u32, alignment: u32, n: u32): u32 from "wasm/teyra.cabi" as "resize";
+import native fn rewind(p: u32): void from "wasm/teyra.cabi" as "rewind";
+import native fn mark(): u32 from "wasm/teyra.cabi" as "mark";
+import native fn put(p: u32, v: u64): void from "wasm/teyra.cabi" as "store64";
+import native fn get(p: u32): u64 from "wasm/teyra.cabi" as "load64";
+export native fn alloc(n: u32): u32 => unsafe allocate(n);
+export native fn change(p: u32, old: u32, a: u32, n: u32): u32 => unsafe resize(p, old, a, n);
+export native fn rewindTo(p: u32): void => unsafe rewind(p);
+export native fn used(): u32 => unsafe mark();
+export native fn read(p: u32): u64 => unsafe get(p);
+export native fn write(p: u32, v: u64): void => unsafe put(p, v);
+export native fn verify(): bool {
+    let labels = ["🪐", "Привет"];
+    const combined = labels[0] + labels[1];
+    labels.push(combined);
+    return labels[2] == "🪐Привет";
+}`)
+  for (const features of ['none', 'bulk-memory']) {
+    ok(...build('memory', '--wasm-features', features))
+    const module = new WebAssembly.Module(readFileSync(join(cwd, 'memory.wasm')))
+    assert.deepEqual(WebAssembly.Module.imports(module), [])
+    const api = new WebAssembly.Instance(module).exports
+    const trap = f => assert.throws(f, WebAssembly.RuntimeError)
+    assert.equal(api.used(), 0)
+    const limit = 131072
+    const p = api.alloc(limit)
+    assert.equal(api.used(), limit)
+    api.write(p, 41n)
+    api.write(p + limit - 8, 77n)
+    trap(() => api.alloc(1))
+    trap(() => api.read(p + limit - 7))
+    trap(() => api.change(p, -1, 1, 8))
+    trap(() => api.change(p, 8, 0, 1))
+    trap(() => api.change(p, 8, 16, 1))
+    assert.equal(api.used(), limit)
+    assert.equal(api.verify(), 1)
+    assert.equal(api.read(p), 41n)
+    assert.equal(api.read(p + limit - 8), 77n)
+    api.rewindTo(0)
+    assert.equal(api.change(0, 0, 8, 9), p)
+    assert.equal(api.used(), 9)
+    assert.equal(api.read(p), 0n)
+    api.write(p + 1, 0x7f00665544332211n)
+    assert.equal(api.change(p, 9, 8, 4), p)
+    const q = api.change(p, 9, 8, 17)
+    assert.equal(q, p + 16)
+    assert.equal(api.read(q + 1), 0x7f00665544332211n)
+    assert.equal(api.read(q + 9), 0n)
+    api.rewindTo(9)
+    trap(() => api.read(q))
+    assert.equal(api.alloc(17), q)
+    assert.equal(api.read(q + 1), 0n)
+    assert.equal(api.read(p + 1), 0x7f00665544332211n)
+  }
+})
+
+guestBackends('canonical guest calls return owned text, records and lists with post-return cleanup', guest, async (t, backend) => {
+  const { write, generate, invoke, web, fail } = project(t, backend)
   write('world.wit', `package bench:wire;
 interface model {
   record input { name: string, steps: list<u32> }
@@ -287,8 +357,8 @@ export fn ping(): u32 => u32(42);`)
   }
 })
 
-test('canonical sums, flags, signed subwords and records preserve payload bits across a joined lane', guest, async t => {
-  const { write, generate, web } = project(t)
+guestBackends('canonical sums, flags, signed subwords and records preserve payload bits across a joined lane', guest, async (t, backend) => {
+  const { write, generate, web } = project(t, backend)
   write('world.wit', `package bench:sum;
 interface items {
     enum color { red, green, blue }
@@ -330,8 +400,8 @@ export fn scale(a: float, b: f32, c: i8, d: u8, e: i16, f: u16, g: bool, h: i64)
   assert.deepEqual(api.describe(items), items)
 })
 
-test('a generated import can return an owned list, unused imports need no host implementation', guest, async t => {
-  const { write, generate, web } = project(t)
+guestBackends('a generated import can return an owned list, unused imports need no host implementation', guest, async (t, backend) => {
+  const { write, generate, web } = project(t, backend)
   write('world.wit', `package bench:flow;
 interface case {
     record entry { name: string, enabled: bool }
@@ -356,8 +426,8 @@ export fn flow(items: Entry[]): Result<Entry[], string> => caseProcess(items);`)
   }
 })
 
-test('a generated guest executes indirect parameters, fixed-size lists and maps', guest, t => {
-  const { write, generate, invoke, build, ok, cwd } = project(t)
+guestBackends('a generated guest executes indirect parameters, fixed-size lists and maps', guest, (t, backend) => {
+  const { write, generate, invoke, build, ok, cwd } = project(t, backend)
   write('world.wit', `package bench:indirect;
 interface records {
     record big { n0: u32, n1: u32, n2: u32, n3: u32, n4: u32, n5: u32, n6: u32, n7: u32, n8: u32, n9: u32, n10: u32, n11: u32, n12: u32, n13: u32, n14: u32, n15: u32, n16: u32, n17: u32 }
@@ -387,8 +457,8 @@ export fn dictionary(v: WitMapEntry[]): WitMapEntry[] => v;`)
   teyraPost1(address)
 })
 
-test('resource identities survive transfer to a second Teyra guest, with nested borrowed handles', guest, async t => {
-  const { write, component, generate, invoke, web } = project(t)
+guestBackends('resource identities survive transfer to a second Teyra guest, with nested borrowed handles', guest, async (t, backend) => {
+  const { write, component, generate, invoke, web } = project(t, backend)
   write('world.wit', `package bench:handles;
 interface tickets {
     resource ticket {

@@ -40,6 +40,7 @@ test('test children receive absolute overrides and cannot reuse a Wasm compiler 
     const files = suites(backend, config).files.map(file => basename(file))
     assert.ok(files.includes('wasm-direct-tasks.test.mjs'))
     assert.ok(files.includes('wasm-globals.test.mjs'))
+    assert.ok(files.includes('wasm-reactivity.test.mjs'))
   }
   assert.deepEqual(suites('guest', config).files.map(file => basename(file)),
                    ['wasm-guest.test.mjs', 'wasm-wait.test.mjs'])

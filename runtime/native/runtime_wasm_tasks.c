@@ -37,6 +37,34 @@ void *vr_coro_alloc(uint64_t bytes) {
 }
 void vr_coro_free(void *frame) { free(frame); }
 
+/* std/hash handles ordinary Wasm scalars in the SDK. Only Shared and Weak
+ * identity falls back to hashPrimitive. Its canonical input is a little-
+ * endian eight-byte word even though a guest pointer occupies four bytes.
+ * Read just the pointer slot. A weak key may outlive its payload. */
+static uint64_t rotate64(uint64_t x, unsigned n) { return (x << n) | (x >> (64 - n)); }
+static void sip_round(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d) {
+    *a += *b; *c += *d;
+    *b = rotate64(*b, 13) ^ *a; *d = rotate64(*d, 16) ^ *c; *a = rotate64(*a, 32);
+    *c += *b; *a += *d;
+    *b = rotate64(*b, 17) ^ *c; *d = rotate64(*d, 21) ^ *a; *c = rotate64(*c, 32);
+}
+uint64_t vr_hash_key(const void *slot, int32_t kind, int32_t width, uint64_t k0, uint64_t k1) {
+    if (!slot || kind != 6 || width != 8) vr_fail(5);
+    uintptr_t handle;
+    __builtin_memcpy(&handle, slot, sizeof(handle));
+    uint64_t a = UINT64_C(0x736f6d6570736575) ^ k0, b = UINT64_C(0x646f72616e646f6d) ^ k1;
+    uint64_t c = UINT64_C(0x6c7967656e657261) ^ k0, d = UINT64_C(0x7465646279746573) ^ k1;
+    const uint64_t words[] = {handle, UINT64_C(8) << 56};
+    for (unsigned i = 0; i < 2; ++i) {
+        d ^= words[i];
+        for (unsigned j = 0; j < 2; ++j) sip_round(&a, &b, &c, &d);
+        a ^= words[i];
+    }
+    c ^= 255;
+    for (unsigned i = 0; i < 4; ++i) sip_round(&a, &b, &c, &d);
+    return a ^ b ^ c ^ d;
+}
+
 /* A cell keeps its implicit weak reference until its payload is destroyed.
  * Drain cascading releases iteratively, even when a descriptor drops the
  * last reference to a second cell through an array or closure. */
@@ -616,30 +644,51 @@ int32_t vr_task_run(int32_t limit) {
 extern Array *vr_arr_new(const void *, uint64_t, uint64_t, Clone, Drop);
 extern void vr_arr_reserve(Array *, int32_t);
 
-/* The compiler selects these helpers only for a guest with a recursive
- * array type. Element callbacks operate on one inline value and forward
- * their context. Nested arrays become jobs instead of growing the Wasm
- * call stack. Drain after each element so wide lists use constant space. */
+/* Dynamic interfaces store their implementation separately from the
+ * vtable. Only owned data has a header: cloning a borrowed interface must
+ * use the descriptor supplied by the vtable, never probe before the data. */
 typedef struct {
-    const Array *source; /* NULL for a drop */
-    Array *target;
+    const Type *type;
+    _Alignas(8) unsigned char data[];
+} Box;
+
+static Box *box_header(void *data) {
+    return (Box *)((unsigned char *)data - offsetof(Box, data));
+}
+void *vr_box_new(const Type *type) {
+    if (!type || !type->clone || !type->drop || type->width > SIZE_MAX - sizeof(Box)) vr_fail(4);
+    Box *box = allocate(1, sizeof(Box) + (size_t)type->width);
+    box->type = type;
+    return box->data;
+}
+void vr_box_forget(void *data) {
+    if (data) free(box_header(data));
+}
+
+/* Arrays and erased implementations can contain each other. Drain their
+ * jobs together so nested values never recurse through the wasm stack.
+ * Process one array element per turn to bound work space on wide lists. */
+typedef struct {
+    const void *source; /* NULL for a drop */
+    void *target;
+    const Type *boxed; /* NULL for an array */
     size_t offset;
-} ArrayJob;
+} ValueJob;
 typedef struct {
-    ArrayJob *items;
+    ValueJob *items;
     size_t len, cap;
-    ArrayJob local[8];
-} ArrayQueue;
+    ValueJob local[8];
+} ValueQueue;
 
 /* Aggregate wrappers pass a zeroed context or NULL. Only the descriptor
- * callbacks inside walk_array pass a context with a live first slot. */
-typedef struct { ArrayQueue *queue; } ArrayContext;
+ * callbacks inside walk_value pass a context with a live first slot. */
+typedef struct { ValueQueue *queue; } ValueContext;
 
-static void enqueue_array(ArrayQueue *work, ArrayJob job) {
+static void enqueue_value(ValueQueue *work, ValueJob job) {
     if (work->len == work->cap) {
-        if (work->cap > SIZE_MAX / sizeof(ArrayJob) / 2) vr_fail(4);
-        ArrayJob *items = allocate(work->cap * 2, sizeof(ArrayJob));
-        __builtin_memcpy(items, work->items, work->len * sizeof(ArrayJob));
+        if (work->cap > SIZE_MAX / sizeof(ValueJob) / 2) vr_fail(4);
+        ValueJob *items = allocate(work->cap * 2, sizeof(ValueJob));
+        __builtin_memcpy(items, work->items, work->len * sizeof(ValueJob));
         if (work->items != work->local) free(work->items);
         work->items = items;
         work->cap *= 2;
@@ -652,52 +701,70 @@ static void release_array(Array *array) {
     free(array);
 }
 
-static void walk_array(ArrayJob root) {
-    ArrayQueue work = {0};
+static void walk_value(ValueJob root, ValueContext *parent) {
+    if (parent && parent->queue) {
+        enqueue_value(parent->queue, root);
+        return;
+    }
+    ValueQueue work = {0};
     work.items = work.local;
     work.cap = sizeof(work.local) / sizeof(work.local[0]);
-    ArrayContext context = {&work};
-    enqueue_array(&work, root);
+    ValueContext context = {&work};
+    enqueue_value(&work, root);
     while (work.len) {
-        ArrayJob *job = &work.items[work.len - 1];
-        Array *array = job->target;
-        const size_t offset = job->offset;
-        if (offset == array->width * array->len) {
-            if (!job->source) release_array(array);
-            work.len--;
+        // A callback can reallocate the queue. Keep the active job by value.
+        ValueJob job = work.items[--work.len];
+        if (job.boxed) {
+            if (job.source) job.boxed->clone(job.target, job.source, &context);
+            else {
+                job.boxed->drop(job.target, &context);
+                vr_box_forget(job.target);
+            }
             continue;
         }
-        /* A callback can reallocate the queue. Finish updating job first. */
-        job->offset += array->width;
+        Array *array = job.target;
+        const Array *source = job.source;
+        const size_t offset = job.offset;
+        if (offset == array->width * array->len) {
+            if (!source) release_array(array);
+            continue;
+        }
+        job.offset += array->width;
+        enqueue_value(&work, job);
         void *slot = array->data + offset;
-        if (job->source) array->clone(slot, job->source->data + offset, &context);
+        if (source) array->clone(slot, source->data + offset, &context);
         else array->drop(slot, &context);
     }
     if (work.items != work.local) free(work.items);
 }
 
-Array *vr_arr_clone_in(const Array *source, ArrayContext *context) {
+void *vr_box_clone_in(const void *data, const Type *type, ValueContext *context) {
+    if (!data) return NULL;
+    void *copy = vr_box_new(type);
+    walk_value((ValueJob){data, copy, type, 0}, context);
+    return copy;
+}
+void vr_box_drop_in(void *data, ValueContext *context) {
+    if (data) walk_value((ValueJob){NULL, data, box_header(data)->type, 0}, context);
+}
+
+Array *vr_arr_clone_in(const Array *source, ValueContext *context) {
     if (!source) return NULL;
     Array *copy = vr_arr_new(source->clone ? NULL : source->data, source->len,
                              source->width, source->clone, source->drop);
-    if (source->len && source->clone) {
-        ArrayJob job = {source, copy, 0};
-        if (context && context->queue) enqueue_array(context->queue, job);
-        else walk_array(job);
-    }
+    if (source->len && source->clone)
+        walk_value((ValueJob){source, copy, NULL, 0}, context);
     return copy;
 }
 Array *vr_arr_clone(const Array *source) { return vr_arr_clone_in(source, NULL); }
 
-void vr_arr_drop_in(Array *array, ArrayContext *context) {
+void vr_arr_drop_in(Array *array, ValueContext *context) {
     if (!array) return;
     if (!array->len || !array->drop) {
         release_array(array);
         return;
     }
-    ArrayJob job = {NULL, array, 0};
-    if (context && context->queue) enqueue_array(context->queue, job);
-    else walk_array(job);
+    walk_value((ValueJob){NULL, array, NULL, 0}, context);
 }
 void vr_arr_drop(Array *array) { vr_arr_drop_in(array, NULL); }
 

@@ -1,0 +1,242 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+const cli = process.env.TEYRA || 'teyra'
+const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
+const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_reactivity.te', import.meta.url)
+const random = 'wasi:random/random@0.2.0'
+const clock = 'wasi:clocks/monotonic-clock@0.2.0'
+
+function build(t, backend, source, reject) {
+  const cwd = mkdtempSync(join(tmpdir(), 'teyra-reactivity-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  writeFileSync(join(cwd, 'main.te'), source)
+  const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
+  if (backend === 'direct') env.TEYRA_CLANG = join(cwd, 'no-clang')
+  const result = spawnSync(cli, ['build', 'main.te', '--lib', '--prod', '--target',
+    'wasm32-unknown-unknown', '--wasm-backend', backend, '-o', 'guest.wasm'],
+    { cwd, env, encoding: 'utf8', timeout: 120000 })
+  if (reject) {
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, reject)
+    return
+  }
+  assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr)
+  const file = join(cwd, 'guest.wasm')
+  if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', file])
+  return new WebAssembly.Module(readFileSync(file))
+}
+
+function repeat(memory, count, check) {
+  check()
+  const bytes = memory.buffer.byteLength
+  for (let i = 0; i < count; ++i) check()
+  assert.equal(memory.buffer.byteLength, bytes)
+}
+
+for (const backend of backends) {
+  test(backend + ' updates and disposes an isolated reactive model on each guest call', t => {
+    const mod = build(t, backend, readFileSync(fixture))
+    assert.deepEqual(WebAssembly.Module.imports(mod), [
+      { module: random, name: 'get-random-u64', kind: 'function' }
+    ])
+    assert.throws(() => new WebAssembly.Instance(mod))
+    let draws = 0n
+    const { probe, memory } = new WebAssembly.Instance(mod, {
+      [random]: { 'get-random-u64': () => ++draws }
+    }).exports
+    repeat(memory, 1000, () => assert.equal(probe(), 13))
+    assert.ok(draws > 0n)
+  })
+
+  test(backend + ' prunes dead models in the default scope across guest calls', t => {
+    const mod = build(t, backend, `import { store } from "std/reactivity";
+struct Model { count: int; name: string; }
+export native fn probe(): int {
+    const item = store(new Model { count: 9, name: "left" });
+    item.value.count += 4;
+    item.value.name = "ready";
+    return item.value.name == "ready" ? item.value.count : -1;
+}`)
+    assert.deepEqual(WebAssembly.Module.imports(mod), [
+      { module: random, name: 'get-random-u64', kind: 'function' }
+    ])
+    const { probe, memory } = new WebAssembly.Instance(mod, {
+      [random]: { 'get-random-u64': () => 521n }
+    }).exports
+    // The default scope prunes dead keys in batches of 64. Fill and reuse
+    // its table before checking that further batches stay within the heap.
+    for (let i = 0; i < 512; ++i) assert.equal(probe(), 13)
+    repeat(memory, 2048, () => assert.equal(probe(), 13))
+  })
+
+  test(backend + ' imports a monotonic clock only for an active reactive inspector', t => {
+    const mod = build(t, backend, `import { createScope, inspectReactivity, scoped, store } from "std/reactivity";
+
+export native fn probe(): int {
+    const scope = createScope();
+    const inspector = scoped(scope, () => inspectReactivity(8));
+    scoped(scope, () => {
+        const count = store(9);
+        count.value += 4;
+        count.value += 2;
+    });
+    const records = inspector.records();
+    inspector.stop();
+    match scope.dispose() { Ok(_) => {}, Err(_) => { return -1; } }
+    if inspector.active() || records.length != 2 { return -2; }
+    if records[0].timeNanos != 7 || records[1].timeNanos != 14 { return -3; }
+    return 1;
+}`)
+    const imports = WebAssembly.Module.imports(mod).sort((a, b) => a.module.localeCompare(b.module))
+    assert.deepEqual(imports, [
+      { module: clock, name: 'now', kind: 'function' },
+      { module: random, name: 'get-random-u64', kind: 'function' }
+    ])
+    assert.throws(() => new WebAssembly.Instance(mod, {
+      [random]: { 'get-random-u64': () => 521n }
+    }))
+    let now = 0n
+    const { probe, memory } = new WebAssembly.Instance(mod, {
+      [random]: { 'get-random-u64': () => 521n },
+      [clock]: { now: () => (now += 7n) }
+    }).exports
+    repeat(memory, 128, () => assert.equal(probe(), 1))
+    assert.equal(now, 129n * 3n * 7n)
+  })
+
+  test(backend + ' drops nested erased values and handles early errors without host imports', t => {
+    const mod = build(t, backend, `import { clone, replace } from "std/memory";
+
+interface Label {
+    name: string;
+    consume(self: &move Self): int;
+}
+struct Branch {
+    name: string;
+    children: (dyn Label)[];
+}
+fn Branch.consume(self: &move Self): int => self.name.length + self.children.length;
+
+fn snapshot(value: &dyn Label): dyn Label => clone(value);
+fn tail(fail: bool): Result<string, string> {
+    if fail { return Err("cancel"); }
+    return Ok("tail");
+}
+fn early(value: dyn Label, fail: bool): Result<int, string> {
+    const suffix = tail(fail)?;
+    return Ok(value.consume() + suffix.length);
+}
+
+export native fn walk(depth: int): int {
+    let tree: (dyn Label)[] = [];
+    for (let i = 0; i < depth; i += 1) {
+        const node: dyn Label = new Branch { name: "🪐", children: replace(tree, []) };
+        tree.pushMove(node);
+    }
+    let copy = clone(tree);
+    tree.clear();
+    if copy.length == 0 { return 0; }
+    copy[0].name = "test";
+    match early(snapshot(copy[0]), true) {
+        Ok(_) => { return -1; },
+        Err(reason) => { if reason != "cancel" { return -2; } }
+    }
+    return match early(snapshot(copy[0]), false) { Ok(value) => value, Err(_) => -3 };
+}
+
+export native fn probe(): int {
+    const leaf = new Branch { name: "🪐", children: [] };
+    const boxed = snapshot(leaf);
+    return boxed.consume();
+}`)
+    assert.deepEqual(WebAssembly.Module.imports(mod), [])
+    const { probe, walk, memory } = new WebAssembly.Instance(mod).exports
+    repeat(memory, 8, () => {
+      assert.equal(probe(), 2)
+      assert.equal(walk(0), 0)
+      assert.equal(walk(1), 8)
+      assert.equal(walk(2048), 9)
+    })
+  })
+
+  test(backend + ' releases a deep owner tree and runs each cleanup once', t => {
+    const mod = build(t, backend, `import { owner } from "std/reactivity";
+import { clone, read, share, write } from "std/memory";
+
+export native fn probe(): int {
+    const root = owner();
+    let leaf = clone(root);
+    const count = share(0);
+    for (let i = 0; i < 1024; i += 1) {
+        leaf = leaf.child();
+        const _ = leaf.onCleanup(() => { write(count, value => { value += 1; }); });
+    }
+    match root.dispose() { Ok(_) => {}, Err(_) => { return -1; } }
+    if !leaf.disposed() { return -2; }
+    return read(count, value => value);
+}`)
+    assert.deepEqual(WebAssembly.Module.imports(mod), [])
+    const { probe, memory } = new WebAssembly.Instance(mod).exports
+    repeat(memory, 4, () => assert.equal(probe(), 1024))
+  })
+
+  test(backend + ' hashes live and expired weak keys by identity without reading the payload', t => {
+    const mod = build(t, backend, `import { clone, downgrade, share, upgrade } from "std/memory";
+import { HashSeed, hash } from "std/hash";
+import { Map } from "std/maps";
+
+fn stale(): Weak<int> {
+    const cell = share(17);
+    return downgrade(cell);
+}
+
+export native fn probe(): int {
+    const seed = new HashSeed { k0: 31, k1: 71 };
+    const a = share(17);
+    const b = share(17);
+    const weak = downgrade(a);
+    if hash(a, seed) != hash(weak, seed) { return -1; }
+    const expired = stale();
+    if upgrade(expired) != null { return -2; }
+    let table = Map<Weak<int>, int>.makeSeeded(clone(seed));
+    table.set(clone(weak), 3);
+    table.set(downgrade(b), 4);
+    table.set(clone(expired), 6);
+    return (table.get(weak) ?? 0) + (table.get(downgrade(b)) ?? 0) + (table.get(expired) ?? 0);
+}`)
+    assert.deepEqual(WebAssembly.Module.imports(mod), [])
+    const { probe, memory } = new WebAssembly.Instance(mod).exports
+    repeat(memory, 128, () => assert.equal(probe(), 13))
+  })
+
+  test(backend + ' rejects returning a borrowed interface as owned storage', t => {
+    build(t, backend, `interface Label { name: string; }
+struct Model { name: string; }
+fn alias(value: &dyn Label): dyn Label => value;
+export native fn probe(): int {
+    const item = new Model { name: "owned" };
+    const illegal = alias(item);
+    return illegal.name.length;
+}`, /cannot move 'value' because this parameter is borrowed/)
+  })
+}
+
+if (backends.includes('llvm')) {
+  test('llvm rejects a strong reference cycle behind an erased interface', t => {
+    build(t, 'llvm', `interface Label { name: string; }
+struct Link { target: Shared<Cycle>; }
+struct Cycle {
+    name: string;
+    links: Link[];
+}
+export native fn probe(): int {
+    const item: dyn Label = new Cycle { name: "test", links: [] };
+    return item.name.length;
+}`, /unsupported owned storage/)
+  })
+}

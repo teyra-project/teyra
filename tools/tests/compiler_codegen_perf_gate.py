@@ -332,6 +332,51 @@ b:
     print("checked post-inline stack guards", flush=True)
 
 
+def compact_threshold(helper, llvm, root):
+    # Each defined function has exactly 1024 instructions except for the
+    # one-instruction adjustment in the final body. No DIFile grouping,
+    # inlining or differing basic block counts can mask the width estimate.
+    root.mkdir()
+    probe = root / "target.c"
+    target = root / "target.bc"
+    probe.write_text("void __teyra_release_target(void) {}\n")
+    run(root, llvm / "clang", "-x", "c", "-c", "-O0", "-g0", "-emit-llvm", probe, "-o", target)
+
+    def layout(parts, below, wide):
+        kind = "[65536 x i8]" if wide else "i8"
+        ir = [f"@slot = external global {kind}\ndeclare void @touch()\n"]
+        for index in range(64):
+            calls = 1023 - int(index == 1) - int(index == 63 and below)
+            ir.append(f"define void @body{index}() {{\n")
+            ir.append("  call void @touch()\n" * calls)
+            if index == 1:
+                ir.append(f"  store {kind} zeroinitializer, ptr @slot\n")
+            ir.append("  ret void\n}\n")
+        source = root / "input.ll"
+        source.write_text("".join(ir))
+        prefix = root / f"part-{parts}-{int(below)}-{int(wide)}-"
+        run(root, helper, "thin-checked-compact", source, prefix, str(parts), target)
+        files = sorted(root.glob(prefix.name + "*.o"))
+        assert len(files) == parts
+        assignment = {}
+        instructions = 0
+        for part, path in enumerate(files):
+            assert path.with_suffix(".o.thinlto.bc").stat().st_size
+            text = run(root, llvm / "llvm-dis", path, "-o", "-")
+            instructions += text.count("call void @touch()") + text.count("  store ") + text.count("  ret void")
+            for index in re.findall(r"(?m)^define [^@\n]*@body(\d+)\(", text):
+                assert int(index) not in assignment
+                assignment[int(index)] = part
+        assert instructions == 65536 - int(below)
+        assert set(assignment) == set(range(64)) and set(assignment.values()) == set(range(parts))
+        return assignment
+
+    assert layout(2, True, False) == layout(2, True, True)
+    assert layout(2, False, False) != layout(2, False, True)
+    assert layout(4, False, False) == layout(4, False, True)
+    print("checked compact activation per worker and explicit partition counts", flush=True)
+
+
 def with_llvm_tools(cli, root):
     # A selfhost generation normally has no sibling LLVM tools. Stage the
     # helper built from this checkout without changing the seed installation.
@@ -408,6 +453,7 @@ def checked_partitions(cli, root):
 
     helper = cli.parent / "teyra-llvm-release"
     checked_guards(helper, cli.parent / "llvm" / "llvm-dis", root)
+    compact_threshold(helper, cli.parent / "llvm", root / "compact-threshold")
     dev_partitions(cli, root / "development")
 
     # Cross the 16 MiB IR threshold without relying on a project or the UI SDK.
@@ -444,11 +490,17 @@ def checked_partitions(cli, root):
     # A large debug program keeps the original checked object and symbols,
     # even when aggregate pressure requires measured optimization.
     from ios_stack_gate import nested
-    # Exercise the optimized debug path without exceeding the 256 KiB
-    # machine frame limit. The split O2 test above has a smaller frame.
-    width = 36
-    wide = nested(width, 1).replace("export native fn", "fn")
-    with_tree = source.replace("    let v = 0;", f"    let v = int(layer0(0)) - {width};")
+    # The optional buffer crosses the 16 KiB retained-storage threshold
+    # independently of UI layout. Keep all 36 children live across two
+    # calls to stay within the 256 KiB machine frame limit at -Og.
+    width = 18
+    wide = nested(width, 2).replace("export native fn", "fn")
+    wide += """
+fn offset(buffer: int[4608] | null, fallback: int): int {
+    return match &buffer { row: int[4608] => row[0], null => fallback };
+}
+"""
+    with_tree = source.replace("    let v = 0;", f"    let v = offset(null, int(layer1(0))) - {2 * width};")
     (root / "main.te").write_text(wide + with_tree, encoding="utf-8")
     log = run(root, cli, "build", "main.te", "--memory-check", "-o", "debug-tree")
     assert "optimize and generate ThinLTO machine code" in log and "check native stack" in log, log

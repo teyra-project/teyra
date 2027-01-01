@@ -236,8 +236,35 @@ static PartitionPlan planPartitions(llvm::Module &module, unsigned count) {
     return owners;
 }
 
+static std::uint64_t compactCost(const llvm::Function &function, bool large) {
+    auto cost = static_cast<std::uint64_t>(function.getInstructionCount()) +
+                static_cast<std::uint64_t>(function.size()) * 8;
+    if (!large)
+        return cost;
+    // A single aggregate operation can expand into many scalar operations
+    // during promotion and dead-store elimination. Charge fixed transfers
+    // in 64-byte units, with a ceiling for sparse aggregates.
+    const auto &layout = function.getDataLayout();
+    for (const auto &block : function) {
+        for (const auto &inst : block) {
+            auto *type = inst.getType();
+            if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst))
+                type = store->getValueOperand()->getType();
+            else if (const auto *allocation = llvm::dyn_cast<llvm::AllocaInst>(&inst))
+                type = allocation->getAllocatedType();
+            if (!type->isAggregateType() || !type->isSized())
+                continue;
+            const auto bytes = layout.getTypeAllocSize(type);
+            if (!bytes.isScalable())
+                cost += std::min<std::uint64_t>(1024, bytes.getFixedValue() / 64);
+        }
+    }
+    return cost;
+}
+
 static PartitionPlan planCompactBySource(llvm::Module &module, unsigned count) {
     auto owners = planPartitions(module, count);
+    const bool large = module.getInstructionCount() / count >= 32 * 1024;
     struct Group {
         std::vector<WeightedFunction> functions;
         std::uint64_t weight = 0;
@@ -249,8 +276,7 @@ static PartitionPlan planCompactBySource(llvm::Module &module, unsigned count) {
     for (auto &function : module) {
         if (function.isDeclaration())
             continue;
-        const auto cost = static_cast<std::uint64_t>(function.getInstructionCount()) +
-                          static_cast<std::uint64_t>(function.size()) * 8;
+        const auto cost = compactCost(function, large);
         total += cost;
         if (!function.hasExternalLinkage()) {
             weights[owners.lookup(&function)] += cost;
@@ -269,9 +295,12 @@ static PartitionPlan planCompactBySource(llvm::Module &module, unsigned count) {
         entry.functions.push_back({&function, cost});
         entry.weight += cost;
     }
-    // Keep functions from the same source together when their combined work
-    // fits a shard. Large sources must still use several workers.
-    const auto cap = std::max<std::uint64_t>(1, total * 2 / count / 3);
+    // Keep small source files together for local inlining. On large inputs
+    // a few long specializations from one file can dominate the optimizer,
+    // even when instruction counts are balanced. Give the planner several
+    // independent groups per worker without fragmenting small builds.
+    const auto sourceLimit = std::max<std::uint64_t>(1, total * 2 / count / 3);
+    const auto cap = large ? total / count / 8 : sourceLimit;
     std::vector<Group> chunks;
     for (auto &group : groups) {
         if (group.weight <= cap || group.functions.size() == 1) {

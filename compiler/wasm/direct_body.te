@@ -17,7 +17,8 @@ import {
     CallExpr,
     IndexExpr,
     MemberExpr,
-    ForInStatement
+    ForInStatement,
+    Assignment
 } from "../ast";
 import { ConstValue } from "../const_eval";
 import {
@@ -30,6 +31,9 @@ import { CheckedFunctionBody } from "../semantic/function_body";
 import { CheckedFieldDefault, CheckedLambda } from "../semantic/project_checker";
 import {
     CheckedBodyFacts,
+    CheckedAssignment,
+    CheckedGlobalWriteback,
+    CheckedGlobalBorrow,
     CheckedCall,
     CheckedFunctionValue,
     CheckedBorrow,
@@ -61,7 +65,7 @@ import {
     mapKeys,
     mapFields
 } from "./direct_views";
-import { memoryOperation as checkedMemory } from "./direct_memory";
+import { memoryOperation as checkedMemory, acquireGlobal, releaseGlobal } from "./direct_memory";
 import { keyEqual } from "./direct_keys";
 import { MemoryKind } from "../semantic/memory_intrinsics";
 import { containsNative } from "../semantic/relations";
@@ -117,6 +121,10 @@ export struct DirectCalls {
     functions: Map<string, int> = Map<string, int>.make();
     memory: Map<string, MemoryOp> = Map<string, MemoryOp>.make();
 }
+
+// Defers normally name a Wasm function. Negative indices cannot conflict
+// with function indices, so a global guard follows the same exit paths.
+const globalGuard = -1;
 
 struct Frame {
     out: Instructions;
@@ -216,8 +224,12 @@ fn Frame.release(self: &mut Self, mark: int) {
         if self.defers.size() > 0 {
             match self.defers.get(slot) {
                 target: int => {
-                    self.out.get(slot);
-                    self.out.indexed(16, target);
+                    if target == globalGuard {
+                        releaseGlobal(self.out, slot);
+                    } else {
+                        self.out.get(slot);
+                        self.out.indexed(16, target);
+                    }
                 },
                 null => {}
             }
@@ -539,6 +551,16 @@ fn Frame.lower(
                     self.constant(t, constant.value)?;
                 },
                 null => {
+                    if facts.hasCall(node.id) {
+                        const getter = facts.call(node.id)?;
+                        self.checkedCall(
+                            store, module, facts, ids, getter, [], info.original,
+                            branches, depth, new CallSite {}
+                        )?;
+                        convertValue(self.out, store, info.original, info.result)?;
+                        return laneType(store, info.result);
+                    }
+
                     const local = self.lookup(facts, node.id)?;
                     const stored = laneType(store, local.root)?;
                     const move = facts.valueTransfer(node.id) && facts.borrow(node.id) == null
@@ -799,7 +821,21 @@ fn Frame.lower(
             payload(self.out, object, t);
         },
         ExprKind.Member(member) => {
-            self.member(store, module, facts, ids, index, member, branches, depth)?;
+            match facts.findScalarConstant(node.id) {
+                constant: CheckedScalarConstant => {
+                    self.constant(t, constant.value)?;
+                },
+                null => {
+                    if facts.hasCall(node.id) {
+                        self.checkedCall(
+                            store, module, facts, ids, facts.call(node.id)?, [],
+                            info.original, branches, depth, new CallSite { receiver: member.value }
+                        )?;
+                    } else {
+                        self.member(store, module, facts, ids, index, member, branches, depth)?;
+                    }
+                }
+            }
         },
         ExprKind.Index(item) => {
             self.indexedValue(store, module, facts, ids, index, item, branches, depth)?;
@@ -1264,8 +1300,27 @@ fn Frame.statements(
                 const binding = facts.binding("local", index, 0)?;
                 match store.getType(binding.typeId)? {
                     SemanticType.Reference(reference) => {
-                        const child = argumentNode(module, facts, decl.value)?;
                         if reference.mutable {
+                            const id = module.syntax.expressions[decl.value].id;
+                            match facts.findGlobalBorrow(id) {
+                                loan: CheckedGlobalBorrow => {
+                                    const helper = ids.functions.get(loan.helper.function) ?? -1;
+                                    if helper < 0 || reference.target != loan.target {
+                                        return Err("invalid checked global cell accessor");
+                                    }
+
+                                    self.out.indexed(16, helper);
+                                    const cell = self.out.save(127);
+                                    const place = acquireGlobal(self.out, cell, loan.target, laneType(store, loan.target)?);
+                                    self.owners.push(cell);
+                                    self.defers.set(cell, globalGuard);
+                                    self.locals.set(binding.binding, place);
+                                    continue;
+                                },
+                                null => {}
+                            }
+
+                            const child = argumentNode(module, facts, decl.value)?;
                             const owner = self.place(
                                 store,
                                 module,
@@ -1307,11 +1362,13 @@ fn Frame.statements(
             },
             StmtKind.Assign(assign) => {
                 const fact = facts.assignment(index)?;
+                const mark = self.owners.length;
                 if fact.globalSetter != null || fact.globalWriteback != null {
-                    return Err("direct WebAssembly assignment requires a stored place");
+                    self.assignGlobal(store, module, facts, ids, assign, fact, branches, depth)?;
+                    self.cleanup(mark);
+                    continue;
                 }
 
-                const mark = self.owners.length;
                 if fact.textIndex {
                     self.writeText(
                         store,
@@ -2216,6 +2273,167 @@ fn boxPayload(w: &mut Instructions, store: &TypeStore, place: &Place, inner: int
     return Err("invalid checked direct WebAssembly owned place");
 }
 
+// A global binding has a lazy getter and a consuming setter. Keep a projected
+// assignment in the same order as the checked native path: RHS, each index,
+// then the latest snapshot. No live borrow crosses an await in the RHS.
+fn Frame.assignGlobal(
+    self: &mut Self,
+    store: &TypeStore,
+    module: &LoadedModule,
+    facts: &CheckedBodyFacts,
+    ids: &DirectCalls,
+    assign: &Assignment,
+    fact: &CheckedAssignment,
+    branches: &Branches,
+    depth: int
+): Result<null, string> {
+    match &fact.globalSetter {
+        setter: CheckedCall => {
+            match &fact.operatorCall {
+                call: CheckedCall => {
+                    self.checkedCall(
+                        store, module, facts, ids, call, [assign.target, assign.value],
+                        fact.resultType, branches, depth + 1, new CallSite {}
+                    )?;
+                    convertValue(self.out, store, fact.resultType, fact.typeId)?;
+                },
+                null => {
+                    if fact.operation == "=" {
+                        self.transfer(store, module, facts, ids, assign.value, branches, depth + 1)?;
+                        convertValue(self.out, store, facts.expressionType(fact.value)?.result, fact.typeId)?;
+                    } else {
+                        const lhs = self.expression(store, module, facts, ids, assign.target, branches, depth + 1)?;
+                        const old = self.out.save(lhs.code);
+                        const rhs = self.expression(store, module, facts, ids, assign.value, branches, depth + 1)?;
+                        const right = self.out.save(rhs.code);
+                        self.out.get(old);
+                        self.out.get(right);
+                        valueOperator(self.out, lhs, rhs, substring(fact.operation, 0, fact.operation.length - 1))?;
+                        convertValue(self.out, store, fact.resultType, fact.typeId)?;
+                    }
+                }
+            }
+
+            return self.invoke(ids, setter);
+        },
+        null => {}
+    }
+
+    const writeback = match clone(fact.globalWriteback) {
+        update: CheckedGlobalWriteback => update,
+        null => { return Err("missing checked global writeback"); }
+    };
+    if writeback.receiver >= 0 || fact.operation != "=" || writeback.path.length == 0 {
+        return Err("expected a checked global assignment");
+    }
+
+    self.transfer(store, module, facts, ids, assign.value, branches, depth + 1)?;
+    convertValue(self.out, store, facts.expressionType(fact.value)?.result, writeback.fieldType)?;
+    const value = laneType(store, writeback.fieldType)?;
+    const saved = self.out.save(value.code);
+    if value.managed {
+        self.owners.push(saved);
+    }
+
+    let indices: int[] = [];
+    for (let i = writeback.path.length; i > 0; i -= 1) {
+        const step = &module.syntax.expressions[writeback.path[i - 1]];
+        match &step.kind {
+            ExprKind.Index(item) => {
+                const input = self.expression(store, module, facts, ids, item.index, branches, depth + 1)?;
+                indices.push(self.out.save(input.code));
+            },
+            ExprKind.Member(_) => {},
+            _ => { return Err("unexpected direct global projection"); }
+        }
+    }
+
+    self.transfer(store, module, facts, ids, writeback.rootExpression, branches, depth + 1)?;
+    const slot = self.out.save(127);
+    let field = new Place { slot, root: writeback.rootType };
+    let subscript = 0;
+    for (let i = writeback.path.length; i > 0; i -= 1) {
+        const step = &module.syntax.expressions[writeback.path[i - 1]];
+        match &step.kind {
+            ExprKind.Index(_) => {
+                field = self.projectIndex(store, facts, ids, field, step.id, indices[subscript])?;
+                subscript += 1;
+            },
+            ExprKind.Member(_) => {
+                field = self.projectField(facts, ids, field, step.id)?;
+            },
+            _ => { return Err("unexpected direct global projection"); }
+        }
+    }
+
+    if field.root != writeback.fieldType {
+        return Err("direct global writeback field differs from its checked type");
+    }
+
+    self.out.get(saved);
+    if value.managed {
+        self.out.i32(0);
+        self.out.set(saved);
+    }
+
+    field.write(self.out, value);
+    self.out.get(slot);
+    return self.invoke(ids, writeback.setter);
+}
+
+fn Frame.projectField(
+    self: &mut Self, facts: &CheckedBodyFacts, ids: &DirectCalls, parent: &Place, id: u64
+): Result<Place, string> {
+    const field = facts.field(id)?;
+    if field.dynamic || field.optional || field.alternatives.length > 0 || field.baseType != parent.root {
+        return Err("expected a stored direct WebAssembly field");
+    }
+
+    const object = parent.detach(self.out, -1);
+    const info = ids.types.field(field.baseType, field.name)?;
+    return Ok(new Place {
+        slot: object,
+        root: info.typeId,
+        address: true,
+        offset: info.offset
+    });
+}
+
+fn Frame.projectIndex(
+    self: &mut Self, store: &TypeStore, facts: &CheckedBodyFacts, ids: &DirectCalls,
+    parent: &Place, id: u64, at: int
+): Result<Place, string> {
+    const access = facts.index(id)?;
+    if access.optional || access.text || access.recordUnion || access.baseType != parent.root {
+        return Err("expected a writable direct WebAssembly array or record index");
+    }
+
+    const object = parent.detach(self.out, -1);
+    if access.tupleIndex != null || access.recordKeys.length == 1 {
+        const key = access.recordKeys.length == 1
+            ? clone(access.recordKeys[0])
+            : toString(access.tupleIndex ?? -1);
+        const info = ids.types.field(access.baseType, key)?;
+        return Ok(new Place {
+            slot: object,
+            root: info.typeId,
+            address: true,
+            offset: info.offset
+        });
+    }
+
+    const element = laneType(store, access.typeId)?;
+    checkIndex(self.out, object, at);
+    elementAddress(self.out, object, at, element.width());
+    const slot = self.out.save(127);
+    return Ok(new Place {
+        slot,
+        root: access.typeId,
+        address: true,
+        offset: header
+    });
+}
+
 fn Frame.storedPlace(
     self: &mut Self,
     store: &TypeStore,
@@ -2267,62 +2485,14 @@ fn Frame.storedPlace(
             return Ok(local);
         },
         ExprKind.Member(member) => {
-            const field = facts.field(node.id)?;
-            if field.dynamic || field.optional || field.alternatives.length > 0 {
-                return Err("expected a stored direct WebAssembly field");
-            }
-
-            const parent = self.place(
-                store,
-                module,
-                facts,
-                ids,
-                member.value,
-                branches,
-                depth + 1
-            )?;
-            const object = parent.detach(self.out, -1);
-            const info = ids.types.field(field.baseType, field.name)?;
-            return Ok(new Place {
-                slot: object,
-                root: info.typeId,
-                address: true,
-                offset: info.offset
-            });
+            const parent = self.place(store, module, facts, ids, member.value, branches, depth + 1)?;
+            return self.projectField(facts, ids, parent, node.id);
         },
         ExprKind.Index(item) => {
-            const access = facts.index(node.id)?;
-            if access.optional || access.text || access.recordUnion {
-                return Err("expected a writable direct WebAssembly array or record index");
-            }
-
             const parent = self.place(store, module, facts, ids, item.value, branches, depth + 1)?;
             self.expression(store, module, facts, ids, item.index, branches, depth + 1)?;
             const at = self.out.save(127);
-            const object = parent.detach(self.out, -1);
-            if access.tupleIndex != null || access.recordKeys.length == 1 {
-                const key = access.recordKeys.length == 1
-                    ? clone(access.recordKeys[0])
-                    : toString(access.tupleIndex ?? -1);
-                const info = ids.types.field(access.baseType, key)?;
-                return Ok(new Place {
-                    slot: object,
-                    root: info.typeId,
-                    address: true,
-                    offset: info.offset
-                });
-            }
-
-            const element = laneType(store, access.typeId)?;
-            checkIndex(self.out, object, at);
-            elementAddress(self.out, object, at, element.width());
-            const slot = self.out.save(127);
-            return Ok(new Place {
-                slot,
-                root: access.typeId,
-                address: true,
-                offset: header
-            });
+            return self.projectIndex(store, facts, ids, parent, node.id, at);
         },
         _ => {}
     }

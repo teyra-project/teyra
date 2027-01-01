@@ -69,6 +69,15 @@ function repeat(e, check) {
 }
 
 for (const backend of backends) {
+  test(backend + ' dispatches asynchronous map values and reduces returned closures across cancellation', t => {
+    const e = build(t, backend, 'routes', ['--wasm-features', 'none'])
+    repeat(e, () => {
+      assert.equal(e.run(0), 41)
+      assert.equal(e.run(1), 1)
+      assert.equal(e.run(2), 2)
+    })
+  })
+
   test(backend + ' retires a mutable child before its suspended owner', t => {
     const e = build(t, backend, 'loans')
     repeat(e, () => {

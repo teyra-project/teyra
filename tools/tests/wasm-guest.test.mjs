@@ -73,6 +73,112 @@ function project(t) {
   return { cwd, write, run, ok, fail, build, core, component, generate, invoke, web }
 }
 
+test('a freestanding task can opt into WASI 0.3 monotonic clock waits', guest, t => {
+  const { write, generate, component } = project(t)
+  const fixture = suffix => readFileSync(
+    new URL('../../runtime/wasm-host/tests/guest-clock.' + suffix, import.meta.url), 'utf8')
+  write('world.wit', fixture('wit'))
+  write('main.te', fixture('te'))
+  generate()
+  assert.equal(component('run', 'api.wasm', '--wasi', 'p3', '--invoke', 'verify(10)'), '10')
+})
+
+test('a feed guest fetches a batch, projects JSON in order and propagates errors', guest, async t => {
+  const { write, generate, component, invoke, web } = project(t)
+  const fixture = suffix => readFileSync(
+    new URL('../../runtime/wasm-host/tests/guest-feed' + suffix, import.meta.url), 'utf8')
+  write('world.wit', fixture('.wit'))
+  write('source.te', fixture('-source.te'))
+  write('reader.te', fixture('.te'))
+  generate('provider', './source', '--world', 'source')
+  generate('api', './reader', '--world', 'reader')
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  const headlines = pages => invoke('linked', 'headlines([' + pages + '])')
+  assert.equal(headlines([1, 0, 1]), 'ok(["🪐", "Возвращение", "Intro", "🪐", "Возвращение"])')
+  assert.equal(headlines([]), 'ok([])')
+  assert.equal(headlines([0, 1, 2, 3, 4]), 'err("too many pages")')
+  assert.equal(headlines([2, 1, 0]), 'err("missing title")')
+  assert.equal(headlines([3, 0]), 'err("expected JSON value at UTF-16 offset 2")')
+  assert.equal(headlines([0, 99, 1]), 'err("page not found")')
+
+  // The CLI uses a fresh instance for each invocation. Reuse one composed
+  // instance to verify that a cancelled batch never poisons the next call.
+  const app = await web('linked')
+  for (let i = 0; i < 32; i++) {
+    const invalid = i % 2 ? 2 : 99
+    const reason = invalid === 2 ? 'missing title' : 'page not found'
+    await assert.rejects(app.headlines(new Uint32Array([invalid, 1, 0])), { payload: reason })
+    assert.deepEqual(await app.headlines(new Uint32Array([0, 1])), ['Intro', '🪐', 'Возвращение'])
+  }
+})
+
+test('a freestanding guest formats integer extrema and booleans without host imports', t => {
+  const { write, core } = project(t)
+  write('format.te', `import { toString } from "std/text";
+export native fn verify(n: int, low: i64, high: u64): int {
+    if toString(n) != "-2147483648" || toString(0) != "0" { return 1; }
+    if toString(low) != "-9223372036854775808" || toString(high) != "18446744073709551615" { return 2; }
+    if toString(i8(-128)) != "-128" || toString(u8(255)) != "255" { return 3; }
+    if toString(i16(-32768)) != "-32768" || toString(u16(65535)) != "65535" { return 4; }
+    if toString(i32(-1)) != "-1" || toString(u32(4294967295)) != "4294967295" { return 5; }
+    if toString(n < 0) != "true" || toString(n == 0) != "false" { return 6; }
+    return 0;
+}`)
+  const { verify } = core('format')
+  assert.equal(verify(-2147483648, -(1n << 63n), (1n << 64n) - 1n), 0)
+})
+
+test('recursive guest arrays clone and drop deeply without a growing call stack or heap', t => {
+  const { write, core } = project(t)
+  // Keep the default stack. Result payload spills at every checked UTF-16
+  // read previously made the parser trap before its JSON depth limit.
+  write('tree.te', `import { clone, replace } from "std/memory";
+import { parse, stringify } from "std/json";
+import { repeat } from "std/text";
+
+struct Node { label: string; children: Node[]; }
+
+export native fn walk(depth: int): int {
+    let tree: Node[] = [];
+    for (let i = 0; i < depth; i += 1) {
+        const node = new Node { label: i == 0 ? "🪐" : "branch", children: replace(tree, []) };
+        tree.pushMove(node);
+    }
+    let snapshot = clone(tree);
+    tree.clear();
+    let seen = 0;
+    while snapshot.length > 0 {
+        if snapshot[0].label != (seen + 1 == depth ? "🪐" : "branch") { return -1; }
+        const children = replace(snapshot[0].children, []);
+        snapshot = children;
+        seen += 1;
+    }
+    return seen;
+}
+
+export native fn roundtrip(depth: int, object: int): int {
+    const left = object == 1 ? "{\\\"key\\\":" : "[";
+    const right = object == 1 ? "}" : "]";
+    const text = repeat(left, depth) + "\\\"界\\\"" + repeat(right, depth);
+    const data = match parse(text) { Ok(value) => value, Err(_) => { return -1; } };
+    const copy = clone(data);
+    return match stringify(copy) { Ok(value) => value == text ? 1 : 0, Err(_) => -2 };
+}`)
+  const { walk, roundtrip, memory } = core('tree')
+  assert.equal(walk(0), 0)
+  const check = () => {
+    assert.equal(walk(2048), 2048)
+    for (const object of [0, 1]) {
+      assert.equal(roundtrip(128, object), 1)
+      assert.equal(roundtrip(129, object), -1)
+    }
+  }
+  check()
+  const bytes = memory.buffer.byteLength
+  for (let i = 0; i < 8; i++) check()
+  assert.equal(memory.buffer.byteLength, bytes)
+})
+
 test('owned records and UTF-16 arrays round trip, including unpaired units and invalid indices', t => {
   const { write, core } = project(t)
   write('types.te', 'import { Packet } from "./units";\n' +
@@ -423,6 +529,414 @@ export fn double(n: u32): u32 => n * 2;`)
   for (let i = 0; i < 128; i++) assert.equal(await api.echo('Ю🪐' + i), 'Ю🪐' + i)
 })
 
+test('a parked guest reader does not pin every subsequent short-lived transfer', guest, t => {
+  const { write, generate, invoke, fail } = project(t)
+  write('world.wit', `package tests:overlap;
+world service {
+    export release: func(events: stream<string>);
+    export probe: async func() -> u32;
+    export duplicate: async func() -> u32;
+}`)
+  write('main.te', `import { WitStream, WitStreamWrite } from "./api";
+import { repeat } from "std/text";
+import { clone } from "std/memory";
+export fn release(events: WitStream) { events.release(); }
+export async fn duplicate(): u32 {
+    let events = WitStream.pipe();
+    const reader = events.takeReader();
+    const writer = events.takeWriter();
+    writer.close();
+    const pending = reader.readAsync();
+    const first = await clone(pending);
+    const second = await pending;
+    first.release();
+    second.release();
+    return u32(0);
+}
+export async fn probe(): u32 {
+    let parked = WitStream.pipe();
+    const reader = parked.takeReader();
+    const writer = parked.takeWriter();
+    const pending = reader.readAsync();
+    const block = repeat("a🪐b", 512);
+    let sent = u32(0);
+    for (let i = 0; i < 40; i += 1) {
+        let channel = WitStream.pipe();
+        const tx = channel.takeWriter();
+        const rx = channel.takeReader();
+        rx.release();
+        const result = await tx.writeAsync(clone(block));
+        match result.close() {
+            WitStreamWrite.Closed => { sent += 1; },
+            _ => { return u32(0); }
+        }
+    }
+    if !pending.cancel() { return u32(0); }
+    writer.close();
+    return sent;
+}`)
+  generate()
+  // In aggregate 160 KiB exceeds the 128 KiB guest arena.
+  assert.equal(invoke('api', 'probe()'), '40')
+  // A second await may inspect the cached status, but the ticket is single-use.
+  fail(/unreachable|trap/i, 'component', 'run', 'api.wasm', '--invoke', 'duplicate()')
+})
+
+test('overlapping guests release nested host allocations while a dynamic reader is parked', guest, t => {
+  const { write, generate, component, invoke } = project(t)
+  const signature = ': async func(index: u32) -> result<list<string>, string>;'
+  write('world.wit', 'package tests:batch; world source { export batch' + signature +
+    ' export delayed' + signature + ' }')
+  write('source.te', `import { repeat } from "std/text";
+async fn turn(n: int): int => n + 1;
+export async fn delayed(index: u32): Result<string[], string> {
+    if index % 2 == 0 {
+        let n = 0;
+        while n < 32 { n = await turn(n); }
+    }
+    return batch(index);
+}
+export fn batch(index: u32): Result<string[], string> {
+    if index % 2 == 0 { return Err(repeat("🪐x", 720)); }
+    return Ok([repeat("a🪐b", 256), repeat("界", 1024)]);
+}`)
+  generate('provider', './source')
+  write('world.wit', 'package tests:overlap; world service { import batch' + signature +
+    ' import delayed' + signature +
+    ' export drop: func(s: stream<list<string>>); export verify: async func(wait: bool) -> u32; }')
+  write('main.te', `import { WitStream, batchAsync, delayedAsync } from "./api";
+export fn drop(s: WitStream) { s.release(); }
+async fn tick(): u32 => u32(1);
+export async fn verify(wait: bool): u32 {
+    let queued = WitStream.pipe();
+    const reader = queued.takeReader();
+    const writer = queued.takeWriter();
+    const blocked = reader.readAsync();
+    let total = u32(0);
+    const count = wait ? 24 : 40;
+    for (let i = 0; i < count; i += 1) {
+        if wait && i % 4 == 0 {
+            const firstCancel = delayedAsync(u32(2));
+            const secondCancel = delayedAsync(u32(3));
+            const _ = await tick();
+            if !secondCancel.cancel() || !firstCancel.cancel() { return u32(0); }
+        }
+        const a = wait ? delayedAsync(u32(i)) : batchAsync(u32(i));
+        const b = wait ? delayedAsync(u32(i + 1)) : batchAsync(u32(i + 1));
+        const second = await b;
+        const first = await a;
+        for (const item of [first, second]) {
+            match &item {
+                Ok(values) => {
+                    if values.length != 2 || values[0].length != 1024 || values[1].length != 1024 {
+                        return u32(0);
+                    }
+                    total += 1;
+                },
+                Err(message) => {
+                    if message.length != 2160 { return u32(0); }
+                    total += 2;
+                }
+            }
+        }
+    }
+    if !blocked.cancel() { return u32(0); }
+    writer.close();
+    return total;
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  // Each request exceeds the 128 KiB arena in aggregate and stays under
+  // the default CLI fuel limit, including cancellation and callback turns.
+  assert.equal(invoke('linked', 'verify(false)'), '120')
+  assert.equal(invoke('linked', 'verify(true)'), '72')
+})
+
+test('cancelling an unpolled import releases nested owned parameters', guest, t => {
+  const { write, generate, invoke, component } = project(t)
+  const signature = 'consume: async func(items: list<stream<u8>>, extra: option<stream<u8>>);'
+  write('world.wit', 'package tests:callee; world endpoint { export ' + signature + ' }')
+  write('service.te', `import { WitStream, WitOption } from "./provider";
+export fn consume(items: WitStream[], extra: WitOption) { panic("unexpected import"); }`)
+  generate('provider', './service')
+  write('world.wit', 'package tests:caller; world caller { import ' + signature +
+    ' export probe: async func() -> u32; }')
+  write('main.te', `import { WitStream, WitStreamWrite, WitOption, consumeAsync } from "./api";
+export async fn probe(): u32 {
+    let left = WitStream.pipe();
+    let right = WitStream.pipe();
+    const first = left.takeReader();
+    const second = right.takeReader();
+    const prepared = consumeAsync([first], WitOption.Some(second));
+    if !prepared.cancel() || prepared.cancel() { return u32(0); }
+    const a = left.takeWriter();
+    const b = right.takeWriter();
+    const firstStatus = a.tryWrite(u8(42));
+    const secondStatus = b.tryWrite(u8(42));
+    a.close();
+    b.close();
+    const x = match firstStatus { WitStreamWrite.Closed => 1, _ => 0 };
+    const y = match secondStatus { WitStreamWrite.Closed => 1, _ => 0 };
+    return u32(x + y);
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  assert.equal(invoke('linked', 'probe()'), '2')
+})
+
+test('a pure async guest yields to its caller and accepts cancellation between turns', guest, t => {
+  const { write, generate, component, invoke } = project(t)
+  write('world.wit', `package tests:turns;
+world service {
+    export many: async func() -> u32;
+    export count: func() -> u32;
+}`)
+  write('service.te', `import { Context } from "std/context";
+import { read, write, share } from "std/memory";
+
+fn counter(): Shared<u32> {
+    const key = Context<Shared<u32>>.typed();
+    if !key.has() { key.initDefault(share(u32(0)), () => {}); }
+    return key.require();
+}
+
+async fn tick(n: u32): u32 => n + 1;
+export async fn many(): u32 {
+    defer { write(counter(), value => { value += 1; }); }
+    let n = u32(0);
+    while n < 1024 { n = await tick(n); }
+    return n;
+}
+export fn count(): u32 => read(counter(), n => n);`)
+  generate('provider', './service')
+  write('world.wit', `package tests:driver;
+world app {
+    import many: async func() -> u32;
+    import count: func() -> u32;
+    export probe: async func() -> u32;
+}`)
+  write('main.te', `import { manyAsync, count } from "./api";
+async fn step(): u32 => u32(1);
+export async fn probe(): u32 {
+    const task = manyAsync();
+    const _ = await step();
+    if !task.cancel() || task.cancel() { return u32(0); }
+    return count();
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  assert.equal(invoke('linked', 'probe()'), '1')
+})
+
+test('late subtask cancellation releases a returned reader before the caller resumes', guest, t => {
+  const { write, generate, component, invoke } = project(t)
+  write('world.wit', `package tests:late;
+world service {
+    export fresh: async func() -> stream<u8>;
+    export state: func() -> u32;
+}`)
+  write('service.te', `import { WitStream, WitStreamWriter, WitStreamWrite } from "./provider";
+import { Context } from "std/context";
+
+async fn tick(n: u32): u32 => n + 1;
+export async fn fresh(): WitStream {
+    let n = u32(0);
+    while n < 17 { n = await tick(n); }
+    let pair = WitStream.pipe();
+    Context<WitStreamWriter>.typed().initDefault(pair.takeWriter(), () => {});
+    return pair.takeReader();
+}
+export fn state(): u32 {
+    const key = Context<WitStreamWriter>.typed();
+    if !key.has() { return u32(0); }
+    const writer = key.require();
+    key.clearDefault();
+    const status = writer.tryWrite(u8(9));
+    writer.close();
+    return match status { WitStreamWrite.Closed => u32(1), _ => u32(2) };
+}`)
+  generate('provider', './service')
+  write('world.wit', `package tests:driver;
+world app {
+    import fresh: async func() -> stream<u8>;
+    import state: func() -> u32;
+    export probe: async func(turns: u32) -> u32;
+}`)
+  write('main.te', `import { freshAsync, state } from "./api";
+async fn step(n: u32): u32 => n + 1;
+export async fn probe(turns: u32): u32 {
+    const task = freshAsync();
+    let n = u32(0);
+    while n < turns { n = await step(n); }
+    if task.cancel() { return state(); }
+    const item = await task;
+    item.release();
+    return state() + 10;
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  // Include each scheduling window without pinning the exact turn at
+  // which the cooperative scheduler delivers a subtask completion.
+  const phases = new Set()
+  for (const n of [1, 8, 14, 15, 16, 17, 20, 24, 30, 31, 32, 48, 80]) {
+    const status = invoke('linked', 'probe(' + n + ')')
+    assert.ok(['0', '1', '11'].includes(status), 'reader still open at turn ' + n + ': ' + status)
+    phases.add(status)
+  }
+  // No reader created, returned reader discarded, reader explicitly consumed.
+  assert.deepEqual(phases, new Set(['0', '1', '11']))
+})
+
+test('nested stream handles transfer once across cancellation races', guest, t => {
+  const { write, generate, invoke, component } = project(t)
+  // Wasmtime transfers non-numeric payloads between separate components.
+  // Keep the peer's copy live until we test the losing cancellation.
+  const operations = [
+    'accept: func(input: stream<list<stream<u8>>>) -> u32;',
+    'release-item: func();',
+    'produce: func() -> stream<list<stream<u8>>>;',
+    'deliver: func() -> u32;',
+    'closed: func() -> u32;',
+  ]
+  write('world.wit', `package tests:peer;
+world peer {
+    export ignore: func(item: stream<u8>);
+    ${operations.map(op => 'export ' + op).join('\n    ')}
+}`)
+  write('peer.te', `import {
+    WitStream, WitStreamWriter, WitStreamWrite,
+    WitStream2, WitStream2Writer, WitStream2Read, WitStream2Write
+} from "./provider";
+import { Context } from "std/context";
+import { clone } from "std/memory";
+
+export fn ignore(item: WitStream) { item.release(); }
+export fn accept(input: WitStream2): u32 {
+    const result = input.poll();
+    input.release();
+    return match result {
+        WitStream2Read.Value(items) => {
+            Context<WitStream>.typed().initDefault(clone(items[0]), () => {});
+            u32(1)
+        },
+        _ => u32(0)
+    };
+}
+export fn releaseItem() {
+    const slot = Context<WitStream>.typed();
+    const reader = slot.require();
+    slot.clearDefault();
+    reader.release();
+}
+export fn produce(): WitStream2 {
+    let batch = WitStream2.pipe();
+    Context<WitStream2Writer>.typed().initDefault(batch.takeWriter(), () => {});
+    return batch.takeReader();
+}
+export fn deliver(): u32 {
+    const slot = Context<WitStream2Writer>.typed();
+    const writer = slot.require();
+    slot.clearDefault();
+    let payload = WitStream.pipe();
+    Context<WitStreamWriter>.typed().initDefault(payload.takeWriter(), () => {});
+    const item = payload.takeReader();
+    const status = writer.tryWrite([item]);
+    writer.close();
+    return match status { WitStream2Write.Sent => u32(1), _ => u32(0) };
+}
+export fn closed(): u32 {
+    const slot = Context<WitStreamWriter>.typed();
+    const writer = slot.require();
+    slot.clearDefault();
+    const status = writer.tryWrite(u8(9));
+    writer.close();
+    return match status { WitStreamWrite.Closed => u32(1), _ => u32(0) };
+}`)
+  generate('provider', './peer')
+  write('world.wit', `package tests:transfers;
+world service {
+    ${operations.map(op => 'import ' + op).join('\n    ')}
+    export release: func(item: stream<u8>, batch: stream<list<stream<u8>>>);
+    export probe: async func(mode: u32) -> u32;
+}`)
+  write('main.te', `import {
+    WitStream, WitStream2, WitStreamWrite, WitStream2Read, WitStream2Write,
+    accept, releaseItem, produce, deliver, closed
+} from "./api";
+import { clone } from "std/memory";
+export fn release(item: WitStream, batch: WitStream2) {
+    item.release();
+    batch.release();
+}
+async fn step(): u32 => u32(1);
+
+export async fn probe(mode: u32): u32 {
+    if mode == 3 || mode == 4 {
+        const input = produce();
+        const reading = input.readAsync();
+        const _ = await step();
+        if deliver() != 1 { return u32(10); }
+        if mode == 3 {
+            if !reading.cancel() { return u32(11); }
+        } else {
+            const received = await reading;
+            match received.release() {
+                WitStream2Read.Value(items) => { const accepted = clone(items[0]); accepted.release(); },
+                WitStream2Read.Last(items) => { const accepted = clone(items[0]); accepted.release(); },
+                _ => { return u32(16); }
+            }
+        }
+        return closed();
+    }
+    let payload = WitStream.pipe();
+    let batch = WitStream2.pipe();
+    const item = payload.takeReader();
+    const writer = payload.takeWriter();
+    const tx = batch.takeWriter();
+    const rx = batch.takeReader();
+    const writing = tx.writeAsync([item]);
+    if mode != 0 { const _ = await step(); }
+    if mode == 2 || mode == 5 {
+        if accept(rx) != 1 { return u32(14); }
+        if mode == 2 {
+            if !writing.cancel() { return u32(12); }
+        } else {
+            const sent = await writing;
+            match sent.close() {
+                WitStream2Write.Sent => {},
+                WitStream2Write.Last => {},
+                _ => { return u32(17); }
+            }
+        }
+        match writer.tryWrite(u8(9)) {
+            WitStreamWrite.Pending => {},
+            _ => { return u32(13); }
+        }
+        releaseItem();
+    } else if mode == 6 {
+        rx.release();
+        const reply = await writing;
+        match reply.close() {
+            WitStream2Write.Closed(items) => { const retained = clone(items[0]); retained.release(); },
+            _ => { return u32(18); }
+        }
+    } else {
+        if !writing.cancel() { return u32(15); }
+        rx.release();
+    }
+    const status = writer.tryWrite(u8(9));
+    writer.close();
+    return match status { WitStreamWrite.Closed => u32(1), _ => u32(0) };
+}`)
+  generate()
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  // Before polling, parked, accepted write/read races, ordinary delivery,
+  // and a closed peer returning an unsent owned item to the sender.
+  for (let mode = 0; mode < 7; mode++) {
+    assert.equal(invoke('linked', 'probe(' + mode + ')'), '1', 'transfer phase ' + mode)
+  }
+})
+
 test('guests create, inspect and release error contexts through the canonical ABI', guest, t => {
   const { write, generate, invoke } = project(t)
   write('world.wit', `package bench:debug;
@@ -444,6 +958,57 @@ export fn expose(message: string): WitErrorContext => WitErrorContext.make(messa
 export fn release(reason: WitErrorContext) { reason.release(); }`)
   generate()
   assert.equal(invoke('api', 'inspect("résumé 🪐")'), '"résumé 🪐"')
+})
+
+test('async guest handlers preserve records, errors and UTF-16 across await', guest, async t => {
+  const { write, generate, invoke, web, fail } = project(t)
+  write('world.wit', `package test:continuations;
+interface model {
+  record packet { text: string, steps: list<u32> }
+}
+world app {
+  use model.{packet};
+  export update: async func(input: packet) -> result<packet, string>;
+  export echo: async func(s: string) -> string;
+  export turns: async func(n: u32) -> u32;
+  export blocked: async func() -> u32;
+}`)
+  write('main.te', `import { Packet } from "./api";
+import { deferred } from "std/tasks";
+
+async fn later<T>(value: T): T => value;
+
+async fn validate(value: Packet): Result<Packet, string> {
+    if value.steps.length == 0 { return Err(await later("empty 🪐")); }
+    return Ok(await later(value));
+}
+
+export async fn update(input: Packet): Result<Packet, string> {
+    let packet = (await validate(input))?;
+    packet.steps.push(u32(packet.text.length));
+    return Ok(packet);
+}
+
+export async fn echo(s: string): string {
+    const part = await later(s);
+    return part + (await later("!"));
+}
+
+export async fn turns(n: u32): u32 {
+    let total = u32(0);
+    while total < n { total = await later(total + 1); }
+    return total;
+}
+
+export async fn blocked(): u32 => await deferred<u32>().future();`)
+  generate()
+  assert.equal(invoke('api', 'update({text: "界🪐", steps: [4, 5]})'), 'ok({text: "界🪐", steps: [4, 5, 3]})')
+  assert.equal(invoke('api', 'update({text: "x", steps: []})'), 'err("empty 🪐")')
+  assert.equal(invoke('api', 'turns(128)'), '128')
+  fail(/unreachable|trap/i, 'component', 'run', 'api.wasm', '--invoke', 'blocked()')
+  const api = await web('api')
+  assert.equal(await api.turns(128), 128)
+  for (let i = 0; i < 128; i++) assert.equal(await api.echo('Ю🪐' + i), 'Ю🪐' + i + '!')
 })
 
 test('bare Wasm evaluates scalar arguments and owned field defaults without leaking', t => {

@@ -1,8 +1,85 @@
 use super::*;
 
+pub(super) const TASK_IMPORTS: &str = r#"import {
+    Future as _GuestFuture, Poll as _GuestPoll, runReady as _guestRunReady
+} from "std/tasks";
+import { clone as _guestClone } from "std/memory";
+import { Context as _GuestContext } from "std/context";
+import native fn _taskCancel(): void from "wasm/teyra.wit" as "taskCancel";
+import native fn _guestBlock(): void from "wasm/teyra.wit" as "guestBlock";
+import native fn _guestUnblock(): void from "wasm/teyra.wit" as "guestUnblock";
+import native fn _guestTaskMark(): u64 from "wasm/teyra.cabi" as "taskMark";
+import native fn _guestTaskFinish(mark: u64): void from "wasm/teyra.cabi" as "taskFinish";
+"#;
+
+// The WIT callback resumes the same Future and the same cleanup closure,
+// without retaining a Wasm stack. A parked queue without an external wake
+// source is a deadlock, never a reason to spin.
+pub(super) const TASKS: &str = r#"enum _GuestOutcome<T> { Ready(T), Cancelled, Stalled }
+
+// WAIT and YIELD return control to the host. Backpressure keeps other
+// entries from overwriting the arena, but allows the callback itself.
+struct _GuestResume { step: fn(u32, u32, u32): u32; }
+fn _guestSaved(): _GuestContext<_GuestResume> => _GuestContext<_GuestResume>.typed();
+fn _guestCancelled(): void => unsafe _taskCancel();
+fn _guestSave(step: fn(u32, u32, u32): u32) {
+    if !_guestSaved().initDefault(new _GuestResume { step: step }, () => {}) { _invalid(); }
+    unsafe _guestBlock();
+}
+fn _guestResume(kind: u32, handle: u32, payload: u32): u32 {
+    const saved = _guestSaved().require();
+    if !_guestSaved().clearDefault() { _invalid(); }
+    unsafe _guestUnblock();
+    return saved.step(kind, handle, payload);
+}
+
+fn _guestWait<T>(pending: _GuestFuture<T>, mark: u64, area: u32,
+    finish: fn(u32, _GuestOutcome<T>): u32): u32 {
+    let budget = 32;
+    while true {
+        match pending.poll() {
+            _GuestPoll.Ready(value) => {
+                _guestExit(mark);
+                return finish(area, _GuestOutcome.Ready(value));
+            },
+            _GuestPoll.Cancelled => { break; },
+            _GuestPoll.Pending => {}
+        }
+        match _guestRunReady(1) {
+            Ok(count) => {
+                // A yielding sibling must not starve a ready external event.
+                budget -= 1;
+                if count == 0 || budget == 0 {
+                    budget = 32;
+                    const code = _guestSuspend(count == 0);
+                    if code != 0 {
+                        _guestSave((kind: u32, handle: u32, payload: u32): u32 => {
+                            if kind == 6 {
+                                pending.cancel();
+                                _guestExit(mark);
+                                return finish(area, _GuestOutcome.Cancelled);
+                            }
+                            _guestSignal(kind, handle, payload);
+                            return _guestWait(_guestClone(pending), mark, area, _guestClone(finish));
+                        });
+                        return code;
+                    }
+                    if count == 0 { break; }
+                }
+            },
+            Err(_) => { break; }
+        }
+    }
+    pending.cancel();
+    _guestExit(mark);
+    return finish(area, _GuestOutcome.Stalled);
+}
+
+"#;
+
 /// Keep raw imports local to the generated file. The compiler supplies
 /// range-checked LLVM definitions for this namespace, not host imports.
-pub(super) fn helpers() -> String {
+pub(super) fn helpers(track_allocations: bool) -> String {
     let mut source = String::from(
         r#"import native fn _markRaw(): u32 from "wasm/teyra.cabi" as "mark";
 import native fn _rewindRaw(value: u32): void from "wasm/teyra.cabi" as "rewind";
@@ -11,14 +88,30 @@ import native fn _resizeRaw(old: u32, oldSize: u32, alignment: u32, size: u32): 
 import native fn _trapRaw(): void from "wasm/teyra.cabi" as "trap";
 "#,
     );
-    let mut helpers = String::from(
+    let mut helpers = String::from(if track_allocations {
+        r#"
+export native fn cabi_realloc(old: u32, oldSize: u32, alignment: u32, size: u32): u32 {
+    const result = unsafe _resizeRaw(old, oldSize, alignment, size);
+    _guestHostAllocation();
+    return result;
+}
+
+fn _mark(): u32 => unsafe _markRaw();
+fn _rewind(offset: u32) {
+    if _guestMayRewind(offset) { unsafe _rewindRaw(offset); }
+}
+"#
+    } else {
         r#"
 export native fn cabi_realloc(old: u32, oldSize: u32, alignment: u32, size: u32): u32 =>
     unsafe _resizeRaw(old, oldSize, alignment, size);
 
 fn _mark(): u32 => unsafe _markRaw();
 fn _rewind(offset: u32): void => unsafe _rewindRaw(offset);
-fn _allocate(size: u32): u32 => unsafe _allocateRaw(size);
+"#
+    });
+    helpers.push_str(
+        r#"fn _allocate(size: u32): u32 => unsafe _allocateRaw(size);
 fn _invalid(): void => unsafe _trapRaw();
 
 "#,

@@ -73,8 +73,21 @@ static unsigned char *array_inline_data(VArr *a) {
 static int array_is_inline(const VArr *a) {
     return a && a->data==(const unsigned char *)a+array_inline_offset();
 }
+/* The six-word public header is unchanged. When a hosted array leaves
+   inline storage, the unused inline slot records how many cells precede
+   data. cap is the contiguous capacity at data, including live cells.
+   The drop queue can reuse cap without losing the allocation's base. */
+static size_t array_front(const VArr *a) {
+    if (array_is_inline(a)) return 0;
+    size_t cells;
+    memcpy(&cells, (const unsigned char *)a + array_inline_offset(), sizeof(cells));
+    return cells;
+}
+static void array_set_front(VArr *a, size_t cells) {
+    memcpy(array_inline_data(a), &cells, sizeof(cells));
+}
 static void array_release_data(VArr *a) {
-    if(!array_is_inline(a))free(a->data);
+    if (a->data && !array_is_inline(a)) free(a->data - array_front(a) * a->width);
 }
 
 /* Hosted entrypoints enable this cache on threads whose teardown drains it.
@@ -845,13 +858,14 @@ void vr_hash_seed(void *output) {
 enum { HASH_RAW=0,HASH_F32=1,HASH_F64=2,HASH_STRING=3,HASH_BOOL=4,HASH_NULL=5,HASH_HANDLE=6 };
 int32_t vr_str_eq(const VStr *a, const VStr *b);
 static int hash_big_endian(void){const uint16_t one=1;return *(const unsigned char *)&one==0;}
-/* Retained as the fail-closed native fallback for a direct hashPrimitive call.
-   Ordinary string keys hash in std/hash and never reach this branch. */
+/* Both hashPrimitive and the exact bundled std/hash implementation borrow
+   the key's storage. String contents are hashed as little-endian UTF-16. */
 uint64_t vr_hash_key(const void *value,int32_t kind,int32_t width,uint64_t k0,uint64_t k1) {
     unsigned char boolean;uint32_t f32;uint64_t f64;uintptr_t handle;
     HashInput in={(const unsigned char *)value,1,0,hash_big_endian(),(size_t)width};
     if(kind==HASH_STRING){
-        const VStr *s=*(const VStr *const *)value;
+        const VStr *s;
+        memcpy(&s, value, sizeof(s));
         in=(HashInput){(const unsigned char *)s->data,1,1,0,s->len*2};
     }
     else if(kind==HASH_NULL)in.length=0;
@@ -1006,12 +1020,13 @@ VArr *vr_arr_new(const void *data, size_t len, size_t width, VClone clone, VDrop
     if(len && len>SIZE_MAX/width)vr_fail(4);
     size_t bytes=len*width,offset=array_inline_offset();
     int inline_data=bytes<=VR_INLINE_ARRAY_LIMIT;
-    size_t tail=inline_data?(bytes?bytes:1):1;
+    size_t tail=inline_data && bytes>sizeof(size_t)?bytes:sizeof(size_t);
     if(offset>SIZE_MAX-tail)vr_fail(4);
     VArr *a=take_array(inline_data?bytes:0);
     if(!a)a=allocate(1,offset+tail);
     a->len=a->cap=len;a->width=width;a->clone=clone;a->drop=drop;
     a->data=inline_data?array_inline_data(a):allocate(len,width);
+    if(!inline_data)array_set_front(a,0);
     if(len && data)memcpy(a->data,data,bytes);
     return a;
 }
@@ -1240,7 +1255,28 @@ _Static_assert(sizeof(ContextFrame)==24 && _Alignof(ContextFrame)==8,"context fr
 #else
 #define VR_THREAD_LOCAL _Thread_local
 #endif
-static VR_THREAD_LOCAL ContextFrame *context_head;
+/* Frames stay in the stack that owns them. Cache a pointer (or an absent
+   binding), never a borrowed cell, so replacement observes the new cell.
+   Push/pop invalidate exactly one bucket; execution switches must invalidate
+   every borrowed frame before its original stack is released. */
+enum { CONTEXT_SLOTS = 64 };
+typedef struct { uint64_t id; ContextFrame *frame; } ContextSlot;
+typedef struct {
+    ContextFrame *head;
+    uint64_t present;
+    ContextSlot slots[CONTEXT_SLOTS];
+} ContextIndex;
+static VR_THREAD_LOCAL ContextIndex context_index;
+#define context_head (context_index.head)
+static ContextSlot *context_slot(uint64_t id){return &context_index.slots[id&(CONTEXT_SLOTS-1)];}
+_Static_assert(CONTEXT_SLOTS==64,"one bit per context index entry");
+static uint64_t context_bit(uint64_t id){return UINT64_C(1)<<(id&(CONTEXT_SLOTS-1));}
+static void context_switch(ContextFrame *head){
+    if(context_head!=head){
+        context_head=head;
+        context_index.present=0;
+    }
+}
 typedef struct {void (*code)(void *);void *environment;} ContextDefaultCleanup;
 typedef struct ContextDefault {ContextFrame frame;void *cleanup;struct ContextDefault *next;int closing;} ContextDefault;
 static VR_THREAD_LOCAL ContextDefault *context_defaults;
@@ -1250,7 +1286,11 @@ _Static_assert(sizeof(ContextDefaultCleanup)==16 && offsetof(ContextDefaultClean
 #define CONTEXT_SYNC (UINT64_C(1)<<62)
 static _Atomic uint64_t context_next=1;
 typedef struct ContextTypeKey {const VType *type;uint64_t id;int local;struct ContextTypeKey *next;} ContextTypeKey;
-static ContextTypeKey *context_keys;
+/* Keys stay immutable from publication until runtime shutdown. Shard the
+   read path by descriptor so lookups do not take a process-wide spin lock.
+   Misses serialize and recheck under the insertion lock. */
+enum { CONTEXT_KEY_BUCKETS = 256 };
+static _Atomic(ContextTypeKey *) context_keys[CONTEXT_KEY_BUCKETS];
 static atomic_flag context_key_lock=ATOMIC_FLAG_INIT;
 uint64_t vr_context_key(void) {
     uint64_t current=atomic_load_explicit(&context_next,memory_order_relaxed);
@@ -1261,11 +1301,21 @@ uint64_t vr_context_key(void) {
 }
 static uint64_t context_type_key(const VType *type,int local) {
     if(!type || !type->clone || !type->drop)vr_fail(14);
+    const uintptr_t slot=(((uintptr_t)type>>3)+(unsigned)local*89u)&(CONTEXT_KEY_BUCKETS-1);
+    ContextTypeKey *seen=atomic_load_explicit(&context_keys[slot],memory_order_acquire);
+    for(ContextTypeKey *key=seen;key;key=key->next)
+        if(key->type==type && key->local==local)return key->id;
     while(atomic_flag_test_and_set_explicit(&context_key_lock,memory_order_acquire)){}
-    for(ContextTypeKey *key=context_keys;key;key=key->next)if(key->type==type && key->local==local){
+    ContextTypeKey *head=atomic_load_explicit(&context_keys[slot],memory_order_relaxed);
+    for(ContextTypeKey *key=head;key!=seen;key=key->next)if(key->type==type && key->local==local){
         uint64_t id=key->id;atomic_flag_clear_explicit(&context_key_lock,memory_order_release);return id;
     }
-    ContextTypeKey *key=allocate(1,sizeof(ContextTypeKey));key->type=type;key->local=local;key->id=vr_context_key()|(local?CONTEXT_LOCAL:0)|(local==2?CONTEXT_SYNC:0);key->next=context_keys;context_keys=key;
+    ContextTypeKey *key=allocate(1,sizeof(ContextTypeKey));
+    key->type=type;
+    key->local=local;
+    key->id=vr_context_key()|(local?CONTEXT_LOCAL:0)|(local==2?CONTEXT_SYNC:0);
+    key->next=head;
+    atomic_store_explicit(&context_keys[slot],key,memory_order_release);
     uint64_t id=key->id;atomic_flag_clear_explicit(&context_key_lock,memory_order_release);return id;
 }
 uint64_t vr_context_type_key(const VType *type){return context_type_key(type,0);}
@@ -1274,9 +1324,12 @@ uint64_t vr_context_type_sync_key(const VType *type){return context_type_key(typ
 void vr_context_enter(ContextFrame *frame,uint64_t id,VShared *cell) {
     if(!frame || !id || (cell && !cell->strong))vr_fail(14);
     frame->previous=context_head;frame->id=id;frame->cell=vr_shared_clone(cell);context_head=frame;
+    *context_slot(id)=(ContextSlot){id,frame};
+    context_index.present|=context_bit(id);
 }
 void vr_context_leave(ContextFrame *frame) {
     if(!frame || context_head!=frame)vr_fail(14);
+    *context_slot(frame->id)=(ContextSlot){0};
     VShared *cell=frame->cell;context_head=frame->previous;frame->previous=NULL;frame->cell=NULL;frame->id=0;
     vr_shared_drop(cell);
 }
@@ -1289,7 +1342,8 @@ int32_t vr_context_init_default(uint64_t id,VShared *cell,const VType *type,void
     ContextDefault *entry=allocate(1,sizeof(ContextDefault));
     entry->next=context_defaults;entry->closing=0;
     entry->frame=(ContextFrame){context_defaults?&context_defaults->frame:NULL,id,vr_shared_clone(cell)};
-    entry->cleanup=vr_box_new(type);memcpy(entry->cleanup,body,type->width);context_defaults=entry;return 1;
+    entry->cleanup=vr_box_new(type);memcpy(entry->cleanup,body,type->width);context_defaults=entry;
+    *context_slot(id)=(ContextSlot){0};return 1;
 }
 int32_t vr_context_clear_default(uint64_t id) {
     if(!id)vr_fail(14);if(context_defaults_closing)return 0;
@@ -1302,13 +1356,23 @@ int32_t vr_context_clear_default(uint64_t id) {
     while(*link && *link!=entry){parent=*link;link=&(*link)->next;}
     if(!*link)vr_fail(14);*link=entry->next;
     if(parent)parent->frame.previous=entry->next?&entry->next->frame:NULL;
+    *context_slot(id)=(ContextSlot){0};
     vr_box_drop(entry->cleanup);vr_shared_drop(entry->frame.cell);free(entry);return 1;
 }
 static ContextFrame *context_find(uint64_t id) {
+    if(context_head && context_head->id==id)return context_head;
+    if(!context_head && !context_defaults)return NULL;
+    ContextSlot *slot=context_slot(id);
+    if((context_index.present&context_bit(id)) && slot->id==id)return slot->frame;
+    context_index.present|=context_bit(id);
     for(int chain=0;chain<2;chain++){
         ContextFrame *first=chain?(context_defaults?&context_defaults->frame:NULL):context_head;
-        for(ContextFrame *frame=first;frame;frame=frame->previous)if(frame->id==id)return frame;
+        for(ContextFrame *frame=first;frame;frame=frame->previous)if(frame->id==id){
+            *slot=(ContextSlot){id,frame};
+            return frame;
+        }
     }
+    *slot=(ContextSlot){id,NULL};
     return NULL;
 }
 void *vr_context_lookup(uint64_t id,const VType *type) {
@@ -1332,8 +1396,18 @@ static void context_finish(void) {
         ContextDefaultCleanup callback;memcpy(&callback,entry->cleanup,sizeof(callback));callback.code(callback.environment);
         if(context_head)vr_fail(14);
     }
-    while(context_defaults){ContextDefault *entry=context_defaults;context_defaults=entry->next;vr_box_drop(entry->cleanup);vr_shared_drop(entry->frame.cell);free(entry);}
-    while(context_keys){ContextTypeKey *key=context_keys;context_keys=key->next;free(key);}
+    while(context_defaults){
+        ContextDefault *entry=context_defaults;
+        context_defaults=entry->next;
+        *context_slot(entry->frame.id)=(ContextSlot){0};
+        vr_box_drop(entry->cleanup);vr_shared_drop(entry->frame.cell);free(entry);
+    }
+    context_index.present=0;
+    /* All workers have stopped before vr_runtime_end. */
+    for(size_t i=0;i<CONTEXT_KEY_BUCKETS;i++){
+        ContextTypeKey *key=atomic_exchange_explicit(&context_keys[i],NULL,memory_order_relaxed);
+        while(key){ContextTypeKey *next=key->next;free(key);key=next;}
+    }
 }
 /* The runtime installs task context at every continuation and lifecycle hook.
    Waiting tasks remain owned, but are absent from the runnable queue. */
@@ -1432,11 +1506,11 @@ void vr_execution_enter(ExecutionActivation *activation,const VArr *snapshot){
         if(!values[i].id || (values[i].id&CONTEXT_LOCAL))vr_fail(14);
         activation->frames[i]=(ContextFrame){i+1<snapshot->len?activation->frames+i+1:NULL,values[i].id,vr_shared_clone(values[i].cell)};
     }
-    context_head=activation->frames;
+    context_switch(activation->frames);
 }
 void vr_execution_leave(ExecutionActivation *activation){
     if(!activation || context_head!=activation->frames)vr_fail(14);
-    context_head=activation->previous;
+    context_switch(activation->previous);
     for(size_t i=0;i<activation->count;i++)vr_shared_drop(activation->frames[i].cell);
     free(activation->frames);activation->previous=NULL;activation->frames=NULL;activation->count=0;
 }
@@ -1490,10 +1564,10 @@ VStr *vr_dispatch_finish(const VType *type,void *work,VStr *first){
             dispatch_tail=NULL;break;
         }
         DispatchJob *job=dispatch_head;dispatch_head=job->next;if(!dispatch_head)dispatch_tail=NULL;
-        ContextFrame *previous=context_head;context_head=job->count?job->bindings:NULL;
+        ContextFrame *previous=context_head;context_switch(job->count?job->bindings:NULL);
         VStr *error=job->callback(job->work);
         if(context_head!=(job->count?job->bindings:NULL))vr_fail(19);
-        context_head=previous;
+        context_switch(previous);
         if(error){if(!first)first=error;else vr_str_drop(error);}
         dispatch_drop_job(job);
     }
@@ -1581,11 +1655,11 @@ static void task_unqueue(VTask *task) {
 typedef struct {ContextFrame *context;VTask *task;} TaskActivation;
 static TaskActivation task_before(VTask *task) {
     TaskActivation previous={context_head,task_current};
-    task_current=task;context_head=task->count?task->bindings:NULL;return previous;
+    task_current=task;context_switch(task->count?task->bindings:NULL);return previous;
 }
 static void task_after(VTask *task,TaskActivation previous) {
     if(task_current!=task || context_head!=(task->count?task->bindings:NULL))vr_fail(15);
-    context_head=previous.context;task_current=previous.task;
+    context_switch(previous.context);task_current=previous.task;
 }
 static void task_destroy(VTask *task) {
     timer_remove(task);
@@ -1718,7 +1792,9 @@ void *vr_arr_at(VArr *a,int32_t i) {if(i<0 || (size_t)i>=a->len) vr_fail(3);retu
 static void array_reserve(VArr *a,size_t capacity) {
     if(capacity > INT32_MAX) vr_fail(4);
     if(capacity <= a->cap) return;
-    size_t next=a->cap ? a->cap : 4;
+    const size_t front = array_front(a);
+    const size_t total = a->cap + front;
+    size_t next=total ? total : 4;
     while(next < capacity) next=next > INT32_MAX/2 ? INT32_MAX : next*2;
     if(next > SIZE_MAX/a->width) vr_fail(4);
     unsigned char *data;
@@ -1726,8 +1802,14 @@ static void array_reserve(VArr *a,size_t capacity) {
         data=allocate(next,a->width);
         if(a->len)memcpy(data,a->data,a->len*a->width);
     } else {
-        data=realloc(a->data,next*a->width);if(!data)vr_fail(4);
+        data = a->data - front * a->width;
+        if (next > total) {
+            data = realloc(data, next * a->width);
+            if (!data) vr_fail(4);
+        }
+        if (front && a->len) memmove(data, data + front * a->width, a->len * a->width);
     }
+    array_set_front(a, 0);
     a->data=data;a->cap=next;
 }
 /* Array elements use ordinary eight-byte native cells. */
@@ -1736,11 +1818,12 @@ void vr_arr_append_all(VArr *a,VArr *insert) {
     size_t length=a->len+insert->len;
     /* The input is consumed. Move its buffer if the destination would
        otherwise have to allocate and copy all those same elements. */
-    if(!a->len && insert->len>a->cap && !array_is_inline(insert)) {
+    if(!a->len && insert->len>a->cap + array_front(a) && !array_is_inline(insert)) {
         array_release_data(a);
         a->data=insert->data;
         a->len=insert->len;
         a->cap=insert->cap;
+        array_set_front(a, array_front(insert));
         insert->data=NULL;
         array_release(insert);
         return;
@@ -1754,7 +1837,7 @@ void vr_arr_reserve(VArr *a,int32_t capacity) {
     if(capacity < 0) vr_fail(4);
     array_reserve(a,(size_t)capacity);
 }
-int32_t vr_arr_capacity(const VArr *a) {return (int32_t)a->cap;}
+int32_t vr_arr_capacity(const VArr *a) { return (int32_t)(a->cap + array_front(a)); }
 void vr_arr_append(VArr *a,const void *value) {
     array_reserve(a,a->len+1);
     memcpy(a->data+a->len*a->width,value,a->width);a->len++;
@@ -1764,35 +1847,121 @@ void vr_arr_push(VArr *a,const void *value) {
     if(!a->clone){memcpy(a->data+a->len*a->width,value,a->width);a->len++;return;}
     ArrayWork work={0};a->clone(a->data+a->len*a->width,value,&work);vr_clone_finish(&work);a->len++;
 }
+/* Recover the entire allocation when the last live element leaves. */
+static void array_rewind(VArr *a) {
+    size_t front = array_front(a);
+    if (!front) return;
+    a->data -= front * a->width;
+    a->cap += front;
+    array_set_front(a, 0);
+}
 void vr_arr_clear(VArr *a) {
     ArrayWork work={0};
     drop_array_elements(a,&work);
     vr_drop_finish(&work);a->len=0;
+    array_rewind(a);
 }
 void vr_arr_swap(VArr *a,int32_t first,int32_t second) {
     unsigned char *left=vr_arr_at(a,first),*right=vr_arr_at(a,second);
     for(size_t i=0;i<a->width;i++) {unsigned char value=left[i];left[i]=right[i];right[i]=value;}
 }
+/* Keep the suffix contiguous after consuming a prefix. Inline arrays have
+   at most 128 bytes, so only external buffers need a movable start. */
+static void array_consume_front(VArr *a, size_t count) {
+    size_t front = array_front(a);
+    memset(a->data, 0, count * a->width);
+    a->data += count * a->width;
+    a->len -= count;
+    a->cap -= count;
+    array_set_front(a, front + count);
+    if (!a->len) array_rewind(a);
+}
+
 /* Transfer one complete element into caller-owned, padded storage. */
 void vr_arr_remove(void *output,VArr *a,int32_t index) {
     unsigned char *slot=vr_arr_at(a,index);
     memcpy(output,slot,a->width);
+    if (index == 0 && !array_is_inline(a)) {
+        array_consume_front(a, 1);
+        return;
+    }
     memmove(slot,slot+a->width,(a->len-(size_t)index-1)*a->width);
     a->len--;
     memset(a->data+a->len*a->width,0,a->width);
 }
 static size_t slice_index(int32_t i,size_t len);
+
+/* Copying a range must keep the source independent, including when a row
+   contains strings, arrays or nested boxes. Scalar ranges need no callback. */
+static void array_extend_range(VArr *dst, const VArr *src, size_t at, size_t count) {
+    if (src->width != dst->width || at > src->len || count > src->len - at ||
+        count > INT32_MAX - dst->len) vr_fail(4);
+    if (!count) return;
+    array_reserve(dst, dst->len + count);
+    unsigned char *out = dst->data + dst->len * dst->width;
+    const unsigned char *in = src->data + at * src->width;
+    if (!src->clone) {
+        memcpy(out, in, count * src->width);
+    } else {
+        ArrayWork work = {0};
+        for (size_t i = 0; i < count; ++i) {
+            src->clone(out + i * dst->width, in + i * src->width, &work);
+        }
+        vr_clone_finish(&work);
+    }
+    dst->len += count;
+}
+
+__attribute__((visibility("hidden")))
+void vr_arr_extend(VArr *dst, const VArr *src) {
+    array_extend_range(dst, src, 0, src->len);
+}
+
+__attribute__((visibility("hidden")))
+VArr *vr_arr_slice(const VArr *src, int32_t start, int32_t end) {
+    size_t first = slice_index(start, src->len);
+    size_t last = slice_index(end, src->len);
+    VArr *out = vr_arr_new(NULL, 0, src->width, src->clone, src->drop);
+    if (first < last) array_extend_range(out, src, first, last - first);
+    return out;
+}
+
 /* The caller transfers the insertion array. Removed values transfer to result;
    both directions preserve unique ownership without invoking clone callbacks. */
 VArr *vr_arr_splice(VArr *a,int32_t start,int32_t count,VArr *insert) {
+    if (a == insert || a->width != insert->width) vr_fail(4);
     size_t at=slice_index(start,a->len);
     size_t removed=count < 0 ? 0 : (size_t)count;
     if(removed > a->len-at) removed=a->len-at;
     if(insert->len > INT32_MAX-(a->len-removed)) vr_fail(4);
     size_t length=a->len-removed+insert->len;
     VArr *result=vr_arr_new(a->data+at*a->width,removed,a->width,a->clone,a->drop);
-    array_reserve(a,length);
-    memmove(a->data+(at+insert->len)*a->width,a->data+(at+removed)*a->width,(a->len-at-removed)*a->width);
+    if (!at && removed > insert->len && !array_is_inline(a)) {
+        array_consume_front(a, removed - insert->len);
+    } else if (!at && insert->len > removed) {
+        size_t add = insert->len - removed;
+        size_t front = array_front(a);
+        if (front >= add) {
+            a->data -= add * a->width;
+            a->cap += add;
+            array_set_front(a, front - add);
+        } else {
+            array_reserve(a, length);
+            /* Split spare capacity between both ends to keep alternating
+               inserts from shifting the entire array on each operation. */
+            size_t head = array_is_inline(a) ? 0 : (a->cap - length) / 2;
+            memmove(a->data + (head + insert->len) * a->width,
+                    a->data + removed * a->width, (a->len - removed) * a->width);
+            if (head) {
+                array_set_front(a, array_front(a) + head);
+                a->data += head * a->width;
+                a->cap -= head;
+            }
+        }
+    } else {
+        array_reserve(a,length);
+        memmove(a->data+(at+insert->len)*a->width,a->data+(at+removed)*a->width,(a->len-at-removed)*a->width);
+    }
     if(insert->len) memcpy(a->data+at*a->width,insert->data,insert->len*a->width);
     array_release(insert);
     if(length < a->len) memset(a->data+length*a->width,0,(a->len-length)*a->width);
@@ -1887,6 +2056,31 @@ static VStr *ascii_string(const char *text) {
     for(size_t i=0;i<len;i++) units[i]=(unsigned char)text[i];
     VStr *s=vr_str_new(units,len);if(units!=small)free(units);return s;
 }
+/* A move transfers ownership. It must never clone or drop a row, including
+   when the row is wider than the bounded scratch space. */
+__attribute__((visibility("hidden")))
+void vr_arr_move(VArr *a, int32_t from, int32_t to) {
+    if (from < 0 || to < 0 || (size_t)from >= a->len || (size_t)to >= a->len)
+        vr_panic(ascii_string("array move index out of bounds"));
+    if (from == to) return;
+    unsigned char scratch[128];
+    if (a->width > sizeof(scratch)) {
+        int step = from < to ? 1 : -1;
+        while (from != to) {
+            vr_arr_swap(a, from, from + step);
+            from += step;
+        }
+        return;
+    }
+    size_t width = a->width;
+    unsigned char *src = a->data + (size_t)from * width;
+    unsigned char *dst = a->data + (size_t)to * width;
+    memcpy(scratch, src, width);
+    if (from < to) memmove(src, src + width, (size_t)(to - from) * width);
+    else memmove(dst + width, dst, (size_t)(from - to) * width);
+    memcpy(dst, scratch, width);
+}
+
 static void result_error(VResult *out,const char *message) {memset(out,0,sizeof(*out));out->payload.text=ascii_string(message);}
 /* Numeric conversion uses an explicit C locale, without changing the process
    locale. POSIX uselocale is thread-local and restored before returning. */
@@ -2003,32 +2197,133 @@ VStr *vr_float32_string(double value){char text[64];float32_text(text,value);ret
 VStr *vr_float_string(double value) {char text[64];snprintf(text,sizeof(text),"%.17g",value);return ascii_string(text);}
 VStr *vr_bool_string(int32_t value) {return ascii_string(value?"true":"false");}
 
-/* Strict conversion for files: malformed UTF-8 or unpaired UTF-16 is an error. */
-static VStr *decode_utf8_strided(const unsigned char *bytes, size_t len, size_t stride) {
-    uint16_t *units=allocate(len,sizeof(uint16_t));size_t n=0;
-    for(size_t i=0;i<len;) {
-        uint32_t cp=bytes[i*stride],minimum=0;size_t extra=0;
-        i++;
-        if(cp<0x80) {}
-        else if(cp>=0xC2 && cp<=0xDF) {cp&=31;extra=1;minimum=0x80;}
-        else if(cp>=0xE0 && cp<=0xEF) {cp&=15;extra=2;minimum=0x800;}
-        else if(cp>=0xF0 && cp<=0xF4) {cp&=7;extra=3;minimum=0x10000;}
-        else {free(units);return NULL;}
-        if(extra>len-i) {free(units);return NULL;}
-        for(size_t j=0;j<extra;j++) {
-            uint32_t next=bytes[i*stride];
-            i++;
-            if((next&0xC0)!=0x80){free(units);return NULL;}
-            cp=(cp<<6)|(next&63);
-        }
-        if(cp<minimum || cp>0x10FFFF || (cp>=0xD800 && cp<=0xDFFF)) {free(units);return NULL;}
-        if(cp<0x10000) units[n++]=(uint16_t)cp;
-        else {cp-=0x10000;units[n++]=(uint16_t)(0xD800+(cp>>10));units[n++]=(uint16_t)(0xDC00+(cp&1023));}
+/* A bad prefix consumes only the bytes already accepted. This is important in
+   lossy mode: the byte that breaks a sequence must be considered again. */
+static uint32_t read_utf8_scalar(const unsigned char *src, size_t len, size_t stride, size_t *pos) {
+    uint32_t lead = src[(*pos)++ * stride], scalar;
+    unsigned left, lo = 0x80, hi = 0xbf;
+    if (lead < 0x80) return lead;
+    if (lead >= 0xc2 && lead <= 0xdf) {
+        left = 1; scalar = lead & 31;
+    } else if (lead >= 0xe0 && lead <= 0xef) {
+        left = 2; scalar = lead & 15;
+        if (lead == 0xe0) lo = 0xa0;
+        if (lead == 0xed) hi = 0x9f;
+    } else if (lead >= 0xf0 && lead <= 0xf4) {
+        left = 3; scalar = lead & 7;
+        if (lead == 0xf0) lo = 0x90;
+        if (lead == 0xf4) hi = 0x8f;
+    } else return UINT32_MAX;
+    while (left--) {
+        if (*pos == len) return UINT32_MAX;
+        unsigned next = src[*pos * stride];
+        if (next < lo || next > hi) return UINT32_MAX;
+        ++*pos;
+        scalar = (scalar << 6) | (next & 63);
+        lo = 0x80; hi = 0xbf;
     }
-    VStr *s=vr_str_new(units,n);free(units);return s;
+    return scalar;
+}
+
+/* The only byte belonging to a u8 value is at the start of its cell.
+   Never assume the remaining padding is initialized, even for ASCII. */
+static size_t decode_utf8_into(uint16_t *out, const unsigned char *src, size_t len,
+                               size_t stride, int lossy) {
+    size_t i = 0, n = 0;
+    while (i < len) {
+        const unsigned char *p = src + i * stride;
+        unsigned first = p[0];
+        if (first < 128) {
+            if (len - i >= 4 && (p[stride] | p[2 * stride] | p[3 * stride]) < 128) {
+                if (out) {
+                    out[n] = (uint16_t)first;
+                    out[n + 1] = p[stride];
+                    out[n + 2] = p[2 * stride];
+                    out[n + 3] = p[3 * stride];
+                }
+                i += 4;
+                n += 4;
+            } else {
+                if (out) out[n] = (uint16_t)first;
+                ++i;
+                ++n;
+            }
+            continue;
+        }
+        if (first - 0xc2u <= 0x1du && len - i >= 2 && (p[stride] & 0xc0) == 0x80) {
+            if (out) out[n] = (uint16_t)(((first & 31) << 6) | (p[stride] & 63));
+            ++n;
+            i += 2;
+            continue;
+        }
+        if (first - 0xf0u <= 4 && len - i >= 4) {
+            unsigned b = p[stride], c = p[2 * stride], d = p[3 * stride];
+            unsigned lead = (first << 8) | b;
+            if (lead >= 0xf090 && lead <= 0xf48f && (b & 0xc0) == 0x80
+                && (c & 0xc0) == 0x80 && (d & 0xc0) == 0x80) {
+                if (out) {
+                    unsigned cp = (((first & 7) << 18) | ((b & 63) << 12) | ((c & 63) << 6) | (d & 63)) - 0x10000;
+                    out[n] = (uint16_t)(0xd800 + (cp >> 10));
+                    out[n + 1] = (uint16_t)(0xdc00 + (cp & 1023));
+                }
+                i += 4;
+                n += 2;
+                continue;
+            }
+        }
+        uint32_t cp = read_utf8_scalar(src, len, stride, &i);
+        if (cp == UINT32_MAX) {
+            if (!lossy) return SIZE_MAX;
+            cp = 0xfffd;
+        }
+        if (cp < 0x10000) {
+            if (out) out[n] = (uint16_t)cp;
+            ++n;
+        } else {
+            cp -= 0x10000;
+            if (out) {
+                out[n] = (uint16_t)(0xd800 + (cp >> 10));
+                out[n + 1] = (uint16_t)(0xdc00 + (cp & 1023));
+            }
+            n += 2;
+        }
+    }
+    return n;
+}
+
+static VStr *decode_utf8_mode(const unsigned char *src, size_t len, size_t stride, int lossy) {
+    /* One input byte contributes at most one UTF-16 unit. Fill the private
+       payload in place; the header publishes only the initialized prefix. */
+    VStr *text = str_new_with_length(len);
+    size_t n = stride == sizeof(uint64_t)
+        ? decode_utf8_into(text->data, src, len, sizeof(uint64_t), lossy)
+        : decode_utf8_into(text->data, src, len, stride, lossy);
+    if (n == SIZE_MAX) {
+        vr_str_drop(text);
+        return NULL;
+    }
+    text->len = n;
+    return text;
+}
+
+static VStr *decode_utf8_strided(const unsigned char *bytes, size_t len, size_t stride) {
+    return decode_utf8_mode(bytes, len, stride, 0);
 }
 static VStr *decode_utf8(const unsigned char *bytes, size_t len) {
     return decode_utf8_strided(bytes, len, 1);
+}
+
+__attribute__((visibility("hidden")))
+VStr *vr_text_from_utf8_lossy(const VArr *bytes) {
+    return decode_utf8_mode(bytes->data, bytes->len, bytes->width, 1);
+}
+
+__attribute__((visibility("hidden")))
+int32_t vr_text_is_valid_utf8(const VArr *bytes) {
+    size_t n = bytes->width == sizeof(uint64_t)
+        ? decode_utf8_into(NULL, bytes->data, bytes->len, sizeof(uint64_t), 0)
+        : decode_utf8_into(NULL, bytes->data, bytes->len, bytes->width, 0);
+    return n != SIZE_MAX;
 }
 static unsigned char *encode_utf8(const VStr *s,size_t *len) {
     if(s->len>(SIZE_MAX-1)/3) vr_fail(4);
@@ -2045,22 +2340,180 @@ static unsigned char *encode_utf8(const VStr *s,size_t *len) {
     bytes[n]=0;*len=n;return bytes;
 }
 
-/* Encode a checked text value into ordinary array cells. */
+/* Count in native words without reading past the end of a non-terminated
+   string. The byte mask is invariant under swapping the order of u16 lanes. */
+static size_t ascii_units(const uint16_t *units, size_t len) {
+    size_t n = 0;
+    while (len - n >= 16) {
+        uint64_t a, b, c, d;
+        memcpy(&a, units + n, 8);
+        memcpy(&b, units + n + 4, 8);
+        memcpy(&c, units + n + 8, 8);
+        memcpy(&d, units + n + 12, 8);
+        if ((a | b | c | d) & UINT64_C(0xff80ff80ff80ff80)) break;
+        n += 16;
+    }
+    while (n < len && units[n] < 0x80) ++n;
+    return n;
+}
+
+static uint32_t read_utf16_scalar(const VStr *s, size_t *pos) {
+    uint32_t cp = s->data[(*pos)++];
+    if (cp < 0xd800 || cp > 0xdfff) return cp;
+    if (cp > 0xdbff || *pos == s->len) return UINT32_MAX;
+    uint32_t low = s->data[*pos];
+    if (low < 0xdc00 || low > 0xdfff) return UINT32_MAX;
+    ++*pos;
+    return 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+}
+
+/* String-backed std/bytes.byteAt looks up a byte without constructing an
+   encoded buffer. Each UTF-16 unit costs 1..3 bytes. A valid surrogate
+   pair costs four instead of six. Consume a pair crossing a block boundary
+   together so a block always starts at a scalar boundary. */
+__attribute__((visibility("hidden")))
+int32_t vr_text_utf8_byte(const VStr *s, int32_t index) {
+    if (index < 0 || (size_t)index / 3 >= s->len) return -1;
+    size_t i = 0, skip = (size_t)index;
+    while (skip >= 48 && s->len - i >= 17) {
+        const uint16_t *p = s->data + i;
+        unsigned extra = 0, pairs = 0;
+        for (size_t j = 0; j < 16; ++j) {
+            unsigned u = p[j];
+            extra += (u >= 0x80) + (u >= 0x800);
+            pairs += (u >> 10 == 0x36) & (p[j+1] >> 10 == 0x37);
+        }
+        unsigned carry = (p[15] >> 10 == 0x36) & (p[16] >> 10 == 0x37);
+        size_t width = 16 + extra - pairs * 2 + carry * 3;
+        if (skip < width) break;
+        skip -= width;
+        i += 16 + carry;
+    }
+    while (i < s->len) {
+        uint32_t cp = read_utf16_scalar(s, &i);
+        if (cp == UINT32_MAX) cp = 0xfffd;
+        unsigned width = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (skip < width) {
+            if (width == 1) return (int32_t)cp;
+            unsigned bits = cp >> (6 * (width - 1 - (unsigned)skip));
+            if (skip) return (int32_t)(0x80 | (bits & 63));
+            return (int32_t)((256u - (256u >> width)) | bits);
+        }
+        skip -= width;
+    }
+    return -1;
+}
+
+/* Negative codes distinguish the two observable failures of utf8Length.
+   Always stop at the first failure, in the same order as std/text. */
+static int32_t utf8_cell_count(const VStr *s, int lossy) {
+    size_t count = 0, i = 0;
+    while (i < s->len) {
+        if (s->data[i] < 0x80) {
+            size_t run = ascii_units(s->data + i, s->len - i);
+            if (run > INT32_MAX - count) return -2;
+            count += run;
+            i += run;
+            if (i == s->len) break;
+        }
+        /* A block without surrogates needs one, two or three bytes per
+           unit. Let the host vectorize this fixed-size reduction. */
+        while (s->len - i >= 16 && count <= INT32_MAX - 48) {
+            if ((unsigned)s->data[i] - 0xd800u < 0x800u) {
+                unsigned mismatch = 0;
+                for (size_t j = 0; j < 16; j += 2) {
+                    mismatch |= (s->data[i + j] ^ 0xd800u) | (s->data[i + j + 1] ^ 0xdc00u);
+                }
+                if (mismatch >= 0x400u) break;
+                i += 16;
+                count += 32;
+                continue;
+            }
+            unsigned bad = 0, extra = 0;
+            for (size_t j = 0; j < 16; ++j) {
+                unsigned u = s->data[i + j];
+                bad |= u - 0xd800u < 0x800u;
+                extra += (u >= 0x80) + (u >= 0x800);
+            }
+            if (bad) break;
+            i += 16;
+            count += 16 + extra;
+        }
+        if (i == s->len) break;
+        /* On mixed blocks scan each scalar only once. */
+        size_t stop = s->len - i < 16 ? s->len : i + 16;
+        do {
+            uint32_t cp = read_utf16_scalar(s, &i);
+            if (cp == UINT32_MAX) {
+                if (!lossy) return -1;
+                cp = 0xfffd;
+            }
+            count += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+            if (count > INT32_MAX) return -2;
+        } while (i < stop);
+    }
+    return (int32_t)count;
+}
+
+__attribute__((visibility("hidden")))
+void vr_text_utf8_length(VResult *out, const VStr *text) {
+    int32_t n = utf8_cell_count(text, 0);
+    if (n == -1) result_error(out, "unpaired UTF-16 surrogate");
+    else if (n < 0) result_error(out, "UTF-8 byte count exceeds int");
+    else *out = (VResult){.tag = 1, .payload.integer = n};
+}
+
+static inline void utf8_cell(unsigned char *dest, size_t i, unsigned char byte) {
+    uint64_t cell = 0;
+    memcpy(&cell, &byte, 1);
+    memcpy(dest + i * sizeof(cell), &cell, sizeof(cell));
+}
+
+/* A typed u8 array has a full native cell for each byte. Reserve the exact
+   length, then write into that storage without allocating a packed copy. */
+static VArr *utf8_cells(const VStr *s, int lossy) {
+    int32_t length = utf8_cell_count(s, lossy);
+    if (length == -1) return NULL;
+    if (length < 0) vr_fail(4);
+    VArr *out = vr_arr_new(NULL, (size_t)length, sizeof(uint64_t), NULL, NULL);
+    unsigned char *dest = out->data;
+    if ((size_t)length == s->len) {
+        for (size_t i = 0; i < s->len; ++i) utf8_cell(dest, i, (unsigned char)s->data[i]);
+        return out;
+    }
+    size_t i = 0, n = 0;
+    while (i < s->len) {
+        uint32_t cp = read_utf16_scalar(s, &i);
+        if (cp == UINT32_MAX) cp = 0xfffd;
+        if (cp < 0x80) {
+            utf8_cell(dest, n++, (unsigned char)cp);
+            continue;
+        }
+        if (cp < 0x800) {
+            utf8_cell(dest, n++, (unsigned char)(0xc0 | (cp >> 6)));
+        } else {
+            if (cp < 0x10000) {
+                utf8_cell(dest, n++, (unsigned char)(0xe0 | (cp >> 12)));
+            } else {
+                utf8_cell(dest, n++, (unsigned char)(0xf0 | (cp >> 18)));
+                utf8_cell(dest, n++, (unsigned char)(0x80 | ((cp >> 12) & 63)));
+            }
+            utf8_cell(dest, n++, (unsigned char)(0x80 | ((cp >> 6) & 63)));
+        }
+        utf8_cell(dest, n++, (unsigned char)(0x80 | (cp & 63)));
+    }
+    return out;
+}
+
+__attribute__((visibility("hidden")))
+VArr *vr_text_utf8_lossy(const VStr *text) {
+    return utf8_cells(text, 1);
+}
+
 void vr_text_utf8(VResult *out, const VStr *text) {
-    size_t length;
-    unsigned char *encoded = encode_utf8(text, &length);
-    if (!encoded) {
-        result_error(out, "unpaired UTF-16 surrogate");
-        return;
-    }
-    VArr *bytes = vr_arr_new(NULL, length, sizeof(uint64_t), NULL, NULL);
-    for (size_t index = 0; index < length; ++index) {
-        uint64_t cell = 0;
-        memcpy(&cell, encoded + index, 1);
-        memcpy(bytes->data + index * sizeof(cell), &cell, sizeof(cell));
-    }
-    free(encoded);
-    *out = (VResult){.tag = 1, .payload.items = bytes};
+    VArr *bytes = utf8_cells(text, 0);
+    if (!bytes) result_error(out, "unpaired UTF-16 surrogate");
+    else *out = (VResult){.tag = 1, .payload.items = bytes};
 }
 
 /* C strings own packed UTF-8 storage. They can use the encoder's allocation
@@ -2083,6 +2536,22 @@ void vr_text_c_utf8(VResult *out, const VStr *text) {
         return;
     }
     *out = (VResult){.tag = 1, .payload.address = (uint64_t)(uintptr_t)encoded};
+}
+
+/* Foreign strings promise readable bytes only up to the first NUL or
+   the bound. Locate it before decoding so an unterminated invalid input
+   reports the same error as the checked std/ffi implementation. */
+__attribute__((visibility("hidden")))
+void vr_ffi_read_utf8(VResult *out, uint64_t address, int32_t limit) {
+    if (!address) { result_error(out, "null C string"); return; }
+    if (limit < 0) { result_error(out, "negative C string byte limit"); return; }
+    const unsigned char *data = (const unsigned char *)(uintptr_t)address;
+    int32_t length = 0;
+    while (length < limit && data[length] != 0) length++;
+    if (length == limit) { result_error(out, "C string has no NUL within byte limit"); return; }
+    VStr *text = decode_utf8(data, (size_t)length);
+    if (!text) { result_error(out, "invalid UTF-8 byte sequence"); return; }
+    *out = (VResult){.tag = 1, .payload.text = text};
 }
 
 /* Hosted u8 arrays have one native cell per element. A foreign byte

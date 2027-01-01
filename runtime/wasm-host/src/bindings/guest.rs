@@ -6,6 +6,7 @@ mod flat;
 mod functions;
 mod resources;
 mod support;
+mod tasks;
 mod values;
 
 use super::*;
@@ -27,6 +28,9 @@ struct Guest<'a> {
     manifest: String,
     foreign: String,
     handlers: Vec<String>,
+    drives_tasks: bool,
+    waits: bool,
+    async_imports: Vec<(String, String, bool)>,
     signatures: String,
     adapters: String,
     serial: usize,
@@ -34,6 +38,7 @@ struct Guest<'a> {
     resources: HashSet<TypeId>,
     channels: HashSet<TypeId>,
     borrowed: HashMap<Type, bool>,
+    dynamic: HashMap<Type, bool>,
 }
 
 impl Guest<'_> {
@@ -104,6 +109,15 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         .map_err(|e| format_err!("WIT layout: {e:#}"))?;
     let mut g = generator();
     g.guest = true;
+    let w = &r.worlds[world];
+    let drives_tasks = w.exports.values().any(|item| match item {
+        WorldItem::Function(f) => f.kind.is_async(),
+        WorldItem::Interface { id, .. } => r.interfaces[*id]
+            .functions
+            .values()
+            .any(|f| f.kind.is_async()),
+        _ => false,
+    });
     let mut out = Guest {
         r,
         world,
@@ -112,6 +126,9 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         manifest: "// @teyra-wit-guest v1 utf16\n".into(),
         foreign: String::new(),
         handlers: vec![],
+        drives_tasks,
+        waits: false,
+        async_imports: vec![],
         signatures: String::new(),
         adapters: String::new(),
         serial: 0,
@@ -119,8 +136,13 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         resources: HashSet::new(),
         channels: HashSet::new(),
         borrowed: HashMap::new(),
+        dynamic: HashMap::new(),
     };
-    let w = &r.worlds[world];
+    if out.drives_tasks {
+        out.imported("taskCancel", "[export]$root", "[task-cancel]")?;
+        out.imported("guestBlock", "$root", "[backpressure-inc]")?;
+        out.imported("guestUnblock", "$root", "[backpressure-dec]")?;
+    }
     for (items, export) in [(&w.exports, true), (&w.imports, false)] {
         for (key, item) in items {
             match item {
@@ -149,6 +171,18 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         }
     }
 
+    // Allocate companion names last, preserving every existing WIT name
+    // (including a real import whose name already ends in "-async").
+    let subtasks = !out.async_imports.is_empty();
+    let prepared = out.async_imports.iter().any(|(_, _, owns)| *owns);
+    for (method, body, owns) in std::mem::take(&mut out.async_imports) {
+        let name = out.g.methods[0].take(format!("{method}Async"));
+        let keyword = if owns { "fn" } else { "async fn" };
+        let signature = format!("export {keyword} {name}");
+        out.g.reserve(signature.len())?;
+        out.adapters.push_str(&signature);
+        out.adapters.push_str(&body);
+    }
     if out.g.seen.contains_key(&Type::ErrorContext) {
         out.g.ty(r, Type::String, 0)?;
         out.error_context()?;
@@ -159,7 +193,11 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
     wires.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, t) in wires {
         out.values(t)?;
-        out.walk_borrows(t)?;
+        out.walk_handles(t, false)?;
+        out.walk_pointers(t)?;
+        if subtasks || (out.drives_tasks && !out.channels.is_empty()) {
+            out.walk_handles(t, true)?;
+        }
     }
     let mut source = out.manifest;
     source.push_str("// end\n// Implement these functions in the selected module. Regenerate this file when the WIT changes.\n");
@@ -175,8 +213,25 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
     if out.g.seen.contains_key(&Type::String) || out.g.seen.contains_key(&Type::Char) {
         source.push_str("import { codeUnitAt, fromCodeUnits } from \"std/text\";\n");
     }
+    if out.drives_tasks {
+        source.push_str(support::TASK_IMPORTS);
+        if out.waits {
+            source.push_str(tasks::IMPORTS);
+        }
+    }
     source.push_str(&out.foreign);
-    source.push_str(&support::helpers());
+    source.push_str(&support::helpers(out.drives_tasks && out.waits));
+    if out.drives_tasks {
+        source.push_str(if out.waits {
+            tasks::WAITS
+        } else {
+            tasks::LOCAL
+        });
+        source.push_str(support::TASKS);
+        if prepared {
+            source.push_str(tasks::PREPARE);
+        }
+    }
     if out.g.seen.contains_key(&Type::String) || out.g.seen.contains_key(&Type::Char) {
         source.push_str(support::TEXT);
     }

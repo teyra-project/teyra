@@ -9,6 +9,11 @@ struct Layout {
     retptr: bool,
     result: Option<WasmType>,
 }
+impl Layout {
+    fn owned_args(&self, guest: &Guest<'_>) -> bool {
+        self.fields.iter().any(|(_, ty)| guest.ty(*ty).own)
+    }
+}
 
 fn signature(lanes: &[WasmType], result: Option<WasmType>) -> String {
     let params = lanes
@@ -38,9 +43,11 @@ impl Guest<'_> {
         let mut names = Names::default();
         let mut args = vec![];
         let mut params = vec![];
+        let mut types = vec![];
         for param in &f.params {
             let key = names.take(ident(checked(&param.name)?, false));
             let ty = self.g.ty(self.r, param.ty, 0)?;
+            types.push(ty.text.clone());
             params.push(format!(
                 "{key}: {}",
                 if export { ty.text } else { ty.param() }
@@ -48,10 +55,11 @@ impl Guest<'_> {
             args.push(key);
         }
         let ret = f.result.map(|t| self.g.ty(self.r, t, 0)).transpose()?;
+        let output = ret.as_ref().map(|t| t.text.as_str());
         let typed = format!(
             "export fn {method}({}): {}",
             params.join(", "),
-            ret.as_ref().map_or("void", |t| t.text.as_str())
+            output.unwrap_or("void")
         );
         self.channels(f, interface, export)?;
         let asynchronous = export && f.kind.is_async();
@@ -110,13 +118,19 @@ impl Guest<'_> {
             self.handlers.push(format!("{method} as _impl{i}"));
             self.g.reserve(typed.len())?;
             writeln!(self.signatures, "// {typed}")?;
+            if asynchronous {
+                let alternative = typed.replacen("export fn ", "export async fn ", 1);
+                self.g.reserve(alternative.len())?;
+                writeln!(self.signatures, "// or {alternative}")?;
+                self.task_handler(i, &types, output)?;
+            }
             self.block(&format!("export native fn teyraGuest{i}{core} {{\n"))?;
             if asynchronous {
                 self.exported(&format!("teyraCallback{i}"), &other)?;
                 let ret = self.task_return(i, interface, f)?;
                 self.handler(i, &layout, f.result, Some(&ret))?;
                 self.block(&format!(
-                    "}}\n\nexport native fn teyraCallback{i}(event: u32, index: u32, payload: u32): u32 {{\n    _invalid();\n    return u32(0);\n}}\n\n"
+                    "}}\n\nexport native fn teyraCallback{i}(event: u32, index: u32, payload: u32): u32 =>\n    _guestResume(event, index, payload);\n\n"
                 ))?;
             } else {
                 self.exported(&format!("teyraPost{i}"), &other)?;
@@ -137,10 +151,93 @@ impl Guest<'_> {
             self.g.reserve(decl.len())?;
             self.foreign.push_str(&decl);
             self.block(&format!("{typed} {{\n"))?;
-            self.caller(i, &layout, &args, f.result)?;
+            self.block(&self.caller(i, &layout, &args, f.result, None)?)?;
             self.block("}\n\n")?;
+            if f.kind.is_async() && self.drives_tasks {
+                self.wait_helpers()?;
+                if self.async_imports.is_empty() {
+                    self.imported("subtaskCancel", "$root", "[subtask-cancel]")?;
+                    self.imported("subtaskDrop", "$root", "[subtask-drop]")?;
+                    self.g.reserve(tasks::SUBTASK_IMPORTS.len())?;
+                    self.foreign.push_str(tasks::SUBTASK_IMPORTS);
+                }
+                let abi = ManglingAndAbi::Legacy(LiftLowerAbi::AsyncCallback);
+                let (module, field) = self
+                    .r
+                    .wasm_import_name(abi, WasmImport::Func { interface, func: f });
+                let raw = format!("teyraAsyncHost{i}");
+                self.imported(&raw, &module, &field)?;
+                let sig = self
+                    .r
+                    .wasm_signature(self.world, AbiVariant::GuestImportAsync, f);
+                let core = signature(&sig.params, sig.results.first().copied());
+                let decl = format!(
+                    "import native fn _asyncCall{i}{core} from \"wasm/teyra.wit\" as \"{raw}\";\n"
+                );
+                self.g.reserve(decl.len())?;
+                self.foreign.push_str(&decl);
+                let lowering = Layout {
+                    params: sig.params,
+                    indirect: sig.indirect_params,
+                    retptr: sig.retptr,
+                    result: sig.results.first().copied(),
+                    ..layout
+                };
+                // Async parameters must be owned by the coroutine. The
+                // ordinary wrapper keeps its borrowed aggregate signature.
+                let parameters = args
+                    .iter()
+                    .zip(&types)
+                    .map(|(name, ty)| format!("{name}: {ty}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let keeps = self.keep_payload(f.result, "_reply");
+                let call = self.caller(i, &lowering, &args, f.result, Some(&keeps))?;
+                let owns = lowering.owned_args(self);
+                let returns = if owns {
+                    format!("_GuestFuture<{}>", output.unwrap_or("null"))
+                } else {
+                    output.unwrap_or("void").to_owned()
+                };
+                let body = format!("({parameters}): {returns} {{\n{call}}}\n\n");
+                self.g.reserve(body.len())?;
+                self.async_imports.push((method, body, owns));
+            }
         }
         Ok(())
+    }
+
+    // Resolve the implementation through the checked function type. Existing
+    // immediate handlers remain valid; an async fn returns Future<T> (or
+    // Future<null> for void) and gets its own bounded invocation lifetime.
+    fn task_handler(&mut self, id: usize, types: &[String], output: Option<&str>) -> Result<()> {
+        let mut params = String::new();
+        let mut args = vec![];
+        for (i, ty) in types.iter().enumerate() {
+            write!(params, ", p{i}: {ty}")?;
+            args.push(format!("p{i}"));
+        }
+        let args = args.join(", ");
+        let fields = types.join(", ");
+        let result = output.unwrap_or("void");
+        let payload = output.unwrap_or("null");
+        let ready = if output.is_some() {
+            format!("return _finish{id}(area, _GuestOutcome.Ready(handler({args})));")
+        } else {
+            format!("handler({args});\n    return _finish{id}(area, _GuestOutcome.Ready(null));")
+        };
+        self.block(&format!(
+            r#"fn _invoke{id}(area: u32, handler: fn({fields}): {result}{params}): u32 {{
+    {ready}
+}}
+
+fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}): u32 {{
+    const mark = _guestEnter();
+    return _guestWait(handler({args}), mark, area, _finish{id});
+}}
+
+"#
+        ))
     }
 
     // Canonical task.return takes the result as one lowered *parameter*.
@@ -236,19 +333,58 @@ impl Guest<'_> {
             )?;
             args.push(format!("_arg{i}"));
         }
-        let call = format!("_impl{id}({})", args.join(", "));
+        let call = if task_return.is_some() {
+            // Infer an unannotated handler's return type before resolving
+            // overloads. A direct function literal would take contextual
+            // types from both candidates, including the Future<null> one.
+            writeln!(body, "    const _implementation = _impl{id};")?;
+            args.insert(0, "_implementation".into());
+            args.insert(
+                0,
+                if layout.indirect || !layout.fields.is_empty() {
+                    "_area"
+                } else {
+                    "u32(0)"
+                }
+                .into(),
+            );
+            format!("_invoke{id}({})", args.join(", "))
+        } else {
+            format!("_impl{id}({})", args.join(", "))
+        };
         let mut finish = String::new();
         for (offset, ty) in &layout.fields {
             if self.borrows(*ty) {
                 writeln!(finish, "    _end{}(_area + {offset});", self.ty(*ty).stem)?;
             }
         }
-        if let Some(t) = result {
-            let size = self.layout(t)?;
+        if task_return.is_some() {
+            // The task scope and all borrowed parameters must be released
+            // before either terminal canonical operation, exactly once.
+            let payload = result.map_or("null", |ty| self.ty(ty).text.as_str());
             writeln!(
                 body,
-                "    const _value = {call};\n{finish}    const _reply = _allocate({size});"
+                "    return {call};\n}}\n\nfn _finish{id}(_area: u32, _completion: _GuestOutcome<{payload}>): u32 {{\n{finish}    const _value = match _completion {{"
             )?;
+            body.push_str(
+                r#"        _GuestOutcome.Ready(value) => value,
+        _GuestOutcome.Cancelled => {
+            _guestCancelled();
+            _rewind(0);
+            return u32(0);
+        },
+        _GuestOutcome.Stalled => panic("WIT guest task cancelled or parked without a wake source")
+    };
+"#,
+            );
+        } else if result.is_some() {
+            write!(body, "    const _value = {call};\n{finish}")?;
+        } else {
+            writeln!(body, "    {call};\n{finish}")?;
+        }
+        if let Some(t) = result {
+            let size = self.layout(t)?;
+            writeln!(body, "    const _reply = _allocate({size});")?;
             writeln!(body, "    _put{}(_reply, _value);", self.ty(t).stem)?;
             if let Some(ret) = task_return {
                 body.push_str(ret);
@@ -259,11 +395,8 @@ impl Guest<'_> {
                 body.push_str(&self.result_transfer(t, false)?);
                 writeln!(body, "    return _load{}(_result);", lane(ty).1)?;
             }
-        } else {
-            writeln!(body, "    {call};\n{finish}")?;
-            if let Some(ret) = task_return {
-                body.push_str(ret);
-            }
+        } else if let Some(ret) = task_return {
+            body.push_str(ret);
         }
         self.block(&body)
     }
@@ -275,13 +408,51 @@ impl Guest<'_> {
             .replace("_slots", "_result"))
     }
 
+    // Schedule only the canonical call. The wrapper owns its parameter
+    // region even before the coroutine's first poll. Its early cancellation
+    // path visits only the active owned fields of the encoded arguments.
+    fn prepare_import(
+        &self,
+        body: &mut String,
+        layout: &Layout,
+        id: usize,
+        result: Option<Type>,
+        keeps: &str,
+    ) -> Result<()> {
+        let mut addresses = vec!["_area"];
+        if !layout.indirect {
+            addresses.push("_slots");
+        }
+        if result.is_some() {
+            addresses.push("_reply");
+        }
+        let arguments = addresses.join(", ");
+        let parameters = addresses.join(": u32, ");
+        let output = result.map_or("void", |ty| self.ty(ty).text.as_str());
+        writeln!(
+            body,
+            "    const _started = _guestShare(false);\n    const _pending = _scheduled{id}(_guestClone(_started), {arguments});\n    return _guestPrepare(_saved, _started, _pending, {keeps}, () => {{ _guestDiscardArgs{id}(_area); }});\n}}\n\nfn _guestDiscardArgs{id}(_area: u32) {{"
+        )?;
+        for (offset, ty) in &layout.fields {
+            if self.ty(*ty).own {
+                writeln!(body, "    _discard{}(_area + {offset});", self.ty(*ty).stem)?;
+            }
+        }
+        writeln!(
+            body,
+            "}}\n\nasync fn _scheduled{id}(_started: Shared<bool>, {parameters}: u32): {output} {{\n    _guestWrite(_started, started => {{ started = true; }});\n    const _scope = _guestLoop().require();"
+        )?;
+        Ok(())
+    }
+
     fn caller(
-        &mut self,
+        &self,
         id: usize,
         layout: &Layout,
         args: &[String],
         result: Option<Type>,
-    ) -> Result<()> {
+        result_guard: Option<&str>,
+    ) -> Result<String> {
         let mut body = String::from("    const _saved = _mark();\n");
         let mut values = vec![];
         if !layout.fields.is_empty() {
@@ -310,8 +481,26 @@ impl Guest<'_> {
                 values.push("_reply".into());
             }
         }
-        let call = format!("unsafe _call{id}({})", values.join(", "));
-        if let Some(ty) = layout.result {
+        let name = if result_guard.is_some() {
+            "_asyncCall"
+        } else {
+            "_call"
+        };
+        let call = format!("unsafe {name}{id}({})", values.join(", "));
+        if let Some(keeps) = result_guard {
+            let prepared = layout.owned_args(self);
+            if prepared {
+                self.prepare_import(&mut body, layout, id, result, keeps)?;
+            } else {
+                writeln!(body, "    const _scope = _guestAcquire(_saved, {keeps});")?;
+            }
+            body.push_str("    defer { _guestRelease(_scope); }\n");
+            writeln!(body, "    const _status = {call};")?;
+            let owned_result = result
+                .filter(|ty| self.ty(*ty).own)
+                .map(|ty| self.ty(ty).stem.as_str());
+            body.push_str(&tasks::await_subtask(id, prepared, owned_result));
+        } else if let Some(ty) = layout.result {
             writeln!(
                 body,
                 "    const _returned = {call};\n    const _result = _allocate(8);"
@@ -325,14 +514,14 @@ impl Guest<'_> {
             writeln!(body, "    {call};")?;
         }
         if let Some(t) = result {
-            writeln!(
-                body,
-                "    const _value = _get{}(_reply);\n    _rewind(_saved);\n    return _value;",
-                self.ty(t).stem
-            )?;
-        } else {
+            writeln!(body, "    const _value = _get{}(_reply);", self.ty(t).stem)?;
+        }
+        if result_guard.is_none() {
             writeln!(body, "    _rewind(_saved);")?;
         }
-        self.block(&body)
+        if result.is_some() {
+            writeln!(body, "    return _value;")?;
+        }
+        Ok(body)
     }
 }

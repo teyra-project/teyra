@@ -27,8 +27,193 @@ static uint64_t *leaf(VArr *root, unsigned depth) {
     return (uint64_t *)root->data;
 }
 
+/* Compare front slack, overlap, growth and ownership transfers against a
+   contiguous reference. Include allocations smaller than one native word. */
+static uint32_t sample(void) {
+    static uint32_t state = 0x763511;
+    state = state * 1664525u + 1013904223u;
+    return state;
+}
+
+static void vary_front(size_t width) {
+    unsigned char reference[192 * 144], row[144], removed[144];
+    size_t len = 0;
+    VArr *a = vr_arr_new(NULL, 0, width, NULL, NULL);
+    for (size_t step = 0; step < 18000; ++step) {
+        size_t cap = (size_t)vr_arr_capacity(a);
+        unsigned op = sample() % 15;
+        memset(row, (int)(step & 255), width);
+        if (len >= 160 || (op < 3 && len)) {
+            size_t at = op == 2 ? sample() % len : 0;
+            vr_arr_remove(removed, a, (int32_t)at);
+            assert(!memcmp(removed, reference + at * width, width));
+            --len;
+            memmove(reference + at * width, reference + (at + 1) * width, (len - at) * width);
+        } else if (op < 6) {
+            vr_arr_append(a, row);
+            memcpy(reference + len++ * width, row, width);
+        } else if (op < 11) {
+            size_t at = op == 8 ? sample() % (len + 1) : 0;
+            size_t count = sample() % 4;
+            if (count > len - at) count = len - at;
+            size_t add = sample() % 5;
+            VArr *input = vr_arr_new(NULL, add, width, NULL, NULL);
+            memset(input->data, (int)(step & 255), add * width);
+            VArr *out = vr_arr_splice(a, (int32_t)at, (int32_t)count, input);
+            assert(out->len == count && !memcmp(out->data, reference + at * width, count * width));
+            vr_arr_drop(out);
+            memmove(reference + (at + add) * width, reference + (at + count) * width, (len - at - count) * width);
+            memset(reference + at * width, (int)(step & 255), add * width);
+            len = len - count + add;
+        } else if (op == 11 && len) {
+            size_t from = sample() % len, to = sample() % len;
+            vr_arr_move(a, (int32_t)from, (int32_t)to);
+            memcpy(row, reference + from * width, width);
+            if (to > from) memmove(reference + from * width, reference + (from + 1) * width, (to - from) * width);
+            if (to < from) memmove(reference + (to + 1) * width, reference + to * width, (from - to) * width);
+            memcpy(reference + to * width, row, width);
+        } else if (op == 12) {
+            VArr *dst = vr_arr_new(NULL, 0, width, NULL, NULL);
+            vr_arr_append_all(dst, a);
+            a = dst;
+            cap = 0;
+        } else if (op == 13) {
+            VArr *part = vr_arr_slice(a, -3, INT32_MAX);
+            size_t count = len < 3 ? len : 3;
+            assert(part->len == count && !memcmp(part->data, reference + (len - count) * width, count * width));
+            vr_arr_extend(a, part);
+            vr_arr_drop(part);
+            memcpy(reference + len * width, reference + (len - count) * width, count * width);
+            len += count;
+        } else if (step % 37 == 0) {
+            vr_arr_clear(a);
+            len = 0;
+        } else {
+            vr_arr_reserve(a, (int32_t)(len + sample() % 15));
+        }
+        assert(a->len == len && a->cap >= len && (size_t)vr_arr_capacity(a) >= cap);
+        assert(!memcmp(a->data, reference, len * width));
+    }
+    vr_arr_drop(a);
+}
+
+static void shifted_trees(void) {
+    VArr *src = vr_arr_new(NULL, 40, sizeof(VArr *), clone_child, drop_child);
+    for (size_t i = 0; i < 40; ++i) ((VArr **)src->data)[i] = tree(3, i);
+    for (size_t i = 0; i < 9; ++i) {
+        VArr *taken;
+        vr_arr_remove(&taken, src, 0);
+        assert(*leaf(taken, 3) == i);
+        vr_arr_drop(taken);
+    }
+    VArr *copy = vr_arr_slice(src, 0, -1);
+    vr_arr_extend(copy, src);
+    *leaf(*(VArr **)src->data, 3) = 123;
+    vr_arr_drop(src);
+    assert(*leaf(*(VArr **)copy->data, 3) == 9);
+    assert(*leaf(((VArr **)copy->data)[30], 3) == 9);
+    vr_arr_move(copy, 0, 60);
+    assert(*leaf(((VArr **)copy->data)[60], 3) == 9);
+    vr_arr_drop(copy);
+}
+
+/* Keys are stable across collisions, local modes and nested execution.
+   Reuse precisely the same frame addresses after leaving each scope. */
+static void cell_copy(void *out, const void *in, void *work) {
+    (void)work;
+    memcpy(out,in,sizeof(uint64_t));
+}
+static void cell_drop(void *in, void *work) { (void)in;(void)work; }
+static void binding_copy(void *out, const void *in, void *work) {
+    const ExecutionBinding *binding=in;
+    (void)work;
+    *(ExecutionBinding *)out=(ExecutionBinding){binding->id,vr_shared_clone(binding->cell)};
+}
+static void binding_drop(void *in, void *work) {
+    (void)work;
+    vr_shared_drop(((ExecutionBinding *)in)->cell);
+}
+static void context_lifetimes(void) {
+    static VType types[513];
+    uint64_t keys[513];
+    for(size_t i=0;i<513;i++){
+        types[i]=(VType){sizeof(uint64_t),cell_copy,cell_drop};
+        keys[i]=vr_context_type_key(&types[i]);
+        for(size_t j=0;j<i;j++)assert(keys[i]!=keys[j]);
+    }
+    for(size_t i=0;i<513;i++){
+        assert(keys[i]==vr_context_type_key(&types[i]));
+        assert(keys[i]!=vr_context_type_local_key(&types[i]));
+        assert(vr_context_type_sync_key(&types[i])!=vr_context_type_local_key(&types[i]));
+    }
+    VShared *first=vr_shared_new(types),*second=vr_shared_new(types+64);
+    ContextFrame bottom, upper, inner;
+    vr_context_enter(&bottom,keys[0],first);
+    vr_context_enter(&upper,keys[64],second);
+    VArr *snapshot=vr_execution_capture(binding_copy,binding_drop);
+    for(uint64_t i=1;i<=128;i++){
+        assert(vr_context_lookup(keys[0],types)==bottom.cell);
+        assert(vr_context_lookup(keys[64],types+64)==second);
+        assert(!vr_context_lookup(keys[128],types+128));
+        vr_context_assign(keys[0],types,&i);
+        assert(*(uint64_t *)vr_shared_data(vr_context_lookup(keys[0],types))==i);
+        vr_context_enter(&inner,keys[0],NULL);
+        assert(!vr_context_lookup(keys[0],types));
+        ExecutionActivation active;
+        vr_execution_enter(&active,snapshot);
+        assert(vr_context_lookup(keys[0],types)==first);
+        assert(vr_context_lookup(keys[64],types+64)==second);
+        vr_execution_leave(&active);
+        assert(!vr_context_lookup(keys[0],types));
+        vr_context_leave(&inner);
+        assert(vr_context_lookup(keys[0],types)==bottom.cell);
+    }
+    vr_context_leave(&upper);
+    vr_context_leave(&bottom);
+    assert(!vr_context_lookup(keys[0],types));
+    assert(!vr_context_lookup(keys[64],types+64));
+    vr_arr_drop(snapshot);
+    assert(first->strong==1 && second->strong==1);
+    vr_shared_drop(first);vr_shared_drop(second);
+}
+
+/* In particular, passing a high bound does not grant permission to read
+   even one byte beyond an earlier terminator. Use exact heap sizes so
+   the sanitizer can detect either end of the buffer being crossed. */
+static void foreign_text(void) {
+    VResult result;
+    unsigned char *data = malloc(5);
+    assert(data != NULL);
+    memcpy(data, "\xf0\x9f\x99\x82", 5);
+    uint64_t address = (uint64_t)(uintptr_t)data;
+    vr_ffi_read_utf8(&result, address, INT32_MAX);
+    assert(result.tag == 1 && result.payload.text->len == 2);
+    assert(result.payload.text->data[0] == 0xd83d && result.payload.text->data[1] == 0xde42);
+    vr_str_drop(result.payload.text);
+    data[4] = 0x80;
+    vr_ffi_read_utf8(&result, address, 5);
+    assert(!result.tag);
+    vr_str_drop(result.payload.text);
+    data[3] = 0;
+    vr_ffi_read_utf8(&result, address, 4);
+    assert(!result.tag);
+    vr_str_drop(result.payload.text);
+    data[0] = 0;
+    vr_ffi_read_utf8(&result, address, 1);
+    assert(result.tag == 1 && result.payload.text->len == 0);
+    vr_str_drop(result.payload.text);
+    free(data);
+}
+
 int main(void) {
     vr_array_cache_enter();
+    foreign_text();
+    context_lifetimes();
+    vary_front(1);
+    vary_front(8);
+    vary_front(24);
+    vary_front(144);
+    shifted_trees();
     for (size_t round = 0; round < 10; round++) {
         for (size_t n = 0; n < 24; n++) {
             uint64_t input[24];

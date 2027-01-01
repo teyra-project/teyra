@@ -279,6 +279,8 @@ selects the checked UTF-16 adapter. Existing custom cores use UTF-8 by default.
 | `reader.poll()` | Return `Pending`, `Value(item)` or `Closed`. A stream can also yield `Last(item)` if the peer closed during transfer. Process that final item. |
 | `writer.tryWrite(item)` | `Sent` indicates one transfer. For a stream, `Last` also indicates a completed transfer and a closed peer. Retry `Pending` after the peer can make progress. Stop on `Closed`. |
 | `reader.read()` and `writer.write(item)` | Inside an `async func` export, wait for a peer. The result uses the same enum as `poll` or `tryWrite`. |
+| `await reader.readAsync()` | Move the endpoint into a task. On completion, `done.release()` closes the reader and returns the typed status. For another read, inspect `&done.status` and use `done.takeReader()`. |
+| `await writer.writeAsync(item)` | Move the endpoint into a task. Use `done.close()` to close and return the status, or `done.takeWriter()` to continue after inspecting it. |
 | `reader.release()` | Release the reader unless ownership has already moved to another component. |
 | `writer.close()` | Close a stream, or release a future writer after sending its result or observing a closed reader. |
 
@@ -303,26 +305,108 @@ Debug strings are for diagnostics. Hosts may redact details.
 
 ### Waiting for a producer
 
-Declare the WIT export as `async func` and implement it as an ordinary
-Teyra `export fn`. Use `reader.read()` or `writer.write(item)` to suspend
-the invocation when a peer is late. The adapter registers the pending
-transfer with a canonical waitable set, checks the event and detaches the
-handle before freeing the set. A cancelled wait settles the in-flight
-transfer before the buffer is reused. A synchronous WIT export may trap
-if asked to suspend. Use `poll` and `tryWrite` there.
+For an `async func` export, implement the generated signature with
+`export async fn`. LLVM saves local variables, owned values and cleanup
+actions in the suspended coroutine. A generated import such as
+`doubleAsync(input)` starts an async WIT subtask when scheduled. Save its
+future before awaiting another operation to overlap them. The generated
+header lists both the immediate and asynchronous forms of each export.
+Regenerate bindings when updating the compiler and provider.
+
+The adapter runs ready tasks cooperatively. When all are parked on WIT
+operations, it returns a waitable set to the host. A callback resumes the
+same coroutine on a transfer, an import result or cancellation. A yielding
+task periodically hands control back to the host. A pending root with no
+runnable task and no external wake source traps. Before returning a value
+or acknowledging host cancellation, the adapter cancels unfinished work,
+runs its cleanup and releases outstanding borrows. Cancellation detaches
+each pending operation and settles its copy before its buffer can be reused.
+Close completed endpoints explicitly or take them for the next operation.
+An unclaimed completion is released when the invocation ends. The canonical
+rule for future writers still applies even during cancellation.
+
+An ordinary `export fn` remains valid for an `async func` export. Its
+`reader.read()` and `writer.write(item)` suspend the entire invocation.
+Use the asynchronous forms above when a sibling task must run or the host
+must be able to cancel a waiting import. Use `poll` and `tryWrite` for a
+synchronous WIT export.
 
 On the application side, start the call with `startCall` (or the generated
 `start…` method). A pending `poll()` gives control back to the application.
 Let the producer act and poll again. Other callback exports on the same
 instance can queue behind a waiting one. Arrange for the producer to run
 in a different instance. The [integration test](../../tools/tests/wasm-wait.test.mjs)
-also covers an asynchronous import and a second queued string call.
+exercises overlapping reads, writes and imports, a queued string call and
+directly composed cancellation. A dynamic provider forwarded through a
+separate host call has its own lifetime.
 
 Results from the callback ABI flow through `canon task.return` before the
-adapter frees its temporary buffers. The adapter does not lower arbitrary
-Teyra `async fn` coroutines. The waiting path is tested with the embedded
-Wasmtime provider. Browser engines and transpilers vary in their support
-for suspending imports.
+adapter frees its temporary buffers. Explicit cancellation uses
+`canon task.cancel`. The checked 128 KiB arena is shared by overlapping
+operations. Size workloads for the live arguments, results and any
+host-allocated payloads that remain pinned until outstanding copies finish.
+Browser engines and transpilers vary in their support for suspending imports.
+
+### Collect several pages in one guest call
+
+The [feed reader](tests/guest-feed.te) spawns a task per page, starts
+each `fetchPageAsync` import and consumes the futures in request order.
+Each task parses the response with `std/json`, skips drafts and validates
+the title. `withTasksResult` cancels unfinished siblings when a task returns
+an error. The example limits a batch to four pages. A production provider
+should also bound the size of each page.
+
+The [source](tests/guest-feed-source.te) uses local data so the example
+runs offline. Replace it with any component implementing the same
+[WIT contract](tests/guest-feed.wit). In an empty directory with
+`TEYRA_REPO` set to this checkout, run
+
+```sh
+cp "$TEYRA_REPO/runtime/wasm-host/tests/guest-feed.wit" world.wit
+cp "$TEYRA_REPO/runtime/wasm-host/tests/guest-feed-source.te" source.te
+cp "$TEYRA_REPO/runtime/wasm-host/tests/guest-feed.te" reader.te
+teyra component bindings world.wit --world source --guest ./source -o provider.te
+teyra component build provider.te --wit world.wit --world source --guest --prod -o provider.wasm
+teyra component bindings world.wit --world reader --guest ./reader -o api.te
+teyra component build api.te --wit world.wit --world reader --guest --prod -o api.wasm
+teyra component plug api.wasm --plug provider.wasm -o feed.wasm
+teyra component run feed.wasm --invoke 'headlines([1, 0])'
+teyra component run feed.wasm --invoke 'headlines([2, 1])'
+```
+
+The first call returns `ok(["🪐", "Возвращение", "Intro"])`. The second
+returns `err("missing title")`. Try page 3 for a JSON error with a UTF-16
+offset, or page 99 for an error from the provider.
+
+Recursive values such as `Json` and a record containing an array of
+children use an iterative queue for copying and destruction in the LLVM
+guest. Inline recursion and strong reference cycles remain invalid.
+Recursive application code still uses stack space. Reserve enough for
+its maximum depth with `--wasm-stack` and account for the shared 1 MiB
+limit on linear memory.
+
+### Guest timers
+
+Freestanding Wasm acquires no clock by default. In `std/tasks`, `sleep(0)`
+yields once. For a positive duration, `trySleep(ms)` returns an error when
+there is no timer and `sleep(ms)` traps. Provide a function of type
+`fn(int): Future<null>` to `withSleepProvider(timer, body)`. Tasks spawned
+inside `body` inherit the timer. This also enables `std/channel.withTimeout`.
+
+The [WIT contract](tests/guest-clock.wit) and [guest](tests/guest-clock.te)
+use the WASI 0.3 monotonic clock. In an empty directory with `TEYRA_REPO`
+set to this checkout, run the example with a WASI 0.3 capable CLI.
+
+```sh
+cp "$TEYRA_REPO/runtime/wasm-host/tests/guest-clock.wit" world.wit
+cp "$TEYRA_REPO/runtime/wasm-host/tests/guest-clock.te" main.te
+teyra component bindings world.wit --guest ./main -o api.te
+teyra component build api.te --wit world.wit --guest --prod -o clock.wasm
+teyra component run clock.wasm --wasi p3 --invoke 'verify(10)'
+```
+
+The result is `10` after the guest checks elapsed time, timeout of a
+pending input and cancellation of an unused timer.
 
 ## Execution limits
 

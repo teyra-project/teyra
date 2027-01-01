@@ -335,6 +335,8 @@ typedef struct Finalizer {
 } Finalizer;
 typedef struct Task {
     struct Task *all_next, *next, *previous, *cancel_next;
+    struct Task *capture_owner;
+    unsigned captures;
 #ifdef TEYRA_WASI_TIMERS
     struct Task *timer_previous, *timer_next;
     uint64_t deadline;
@@ -343,11 +345,11 @@ typedef struct Task {
     Frame *bindings;
     Finalizer *first, *last;
     Callback callback;
-    enum { QUEUED, RUNNING, WAITING, FINISHING } state;
+    enum { QUEUED, RUNNING, WAITING, FINISHING, CAPTURE_WAIT } state;
     int stepping, cancelled, woken;
 } Task;
 
-static Task *tasks, *first, *last, *current, *cancel_head, *cancel_tail;
+static Task *tasks, *first, *last, *current, *cancel_head, *cancel_tail, *capture_owner;
 static unsigned constructing;
 static int draining, running;
 static Callback observer;
@@ -479,29 +481,67 @@ static void leave(Task *task, Activation previous) {
     current = previous.task;
     context = previous.context;
 }
+/* A capture loan retains only its actual owner. Unrelated cancellations
+ * and ordinary by-value Futures keep their original queue order. */
+void vr_task_borrow_capture(void) {
+    if (!constructing || capture_owner || !current || current->state != RUNNING) vr_fail(15);
+    capture_owner = current;
+}
+static void queue_cancel(Task *task) {
+    task->cancel_next = NULL;
+    if (cancel_tail) cancel_tail->cancel_next = task;
+    else cancel_head = task;
+    cancel_tail = task;
+}
+void vr_task_construct_enter(void);
+void vr_task_construct_leave(void);
+int32_t vr_task_cancel(uint64_t id);
+static void drain_cancellations(void);
 static void destroy(Task *task) {
-    disarm(task);
-    if (task->state == QUEUED) unqueue(task);
-    Task **link = &tasks;
-    while (*link && *link != task) link = &(*link)->all_next;
-    if (!*link) vr_fail(15);
-    *link = task->all_next;
-    task->state = FINISHING;
-    task->cancelled = 1;
+    int resume = task->state == CAPTURE_WAIT;
+    if (!resume) {
+        disarm(task);
+        if (task->state == QUEUED) unqueue(task);
+        Task **link = &tasks;
+        while (*link && *link != task) link = &(*link)->all_next;
+        if (!*link) vr_fail(15);
+        *link = task->all_next;
+        task->state = FINISHING;
+        task->cancelled = 1;
+    } else if (task->captures) vr_fail(15);
     Activation previous = enter(task);
-    while (task->first) {
-        Finalizer *hook = task->first;
-        task->first = hook->next;
-        hook->callback.value.code.finish(hook->callback.value.environment);
-        release_callback(&hook->callback);
-        free(hook);
+    if (!resume) {
+        while (task->first) {
+            Finalizer *hook = task->first;
+            task->first = hook->next;
+            hook->callback.value.code.finish(hook->callback.value.environment);
+            release_callback(&hook->callback);
+            free(hook);
+        }
+        if (task->captures) {
+            leave(task, previous);
+            task->state = CAPTURE_WAIT;
+            vr_task_construct_enter();
+            for (Task *child = tasks; child; child = child->all_next) {
+                if (child->capture_owner == task && !child->cancelled) vr_task_cancel(child->id);
+            }
+            vr_task_construct_leave();
+            return;
+        }
     }
-    /* The coroutine's environment drop calls llvm.coro.destroy, running the
-     * compiler's cleanup path for the actual suspension point. */
+    Task *owner = task->capture_owner;
+    /* The coroutine's environment drop runs cleanup for its suspension point. */
     release_callback(&task->callback);
     leave(task, previous);
     release_bindings(task->bindings);
     free(task);
+    if (owner) {
+        if (!owner->captures) vr_fail(15);
+        if (--owner->captures == 0 && owner->state == CAPTURE_WAIT) {
+            queue_cancel(owner);
+            drain_cancellations();
+        }
+    }
 }
 static void drain_cancellations(void) {
     if (constructing || draining) return;
@@ -519,7 +559,7 @@ void vr_task_construct_enter(void) {
     constructing++;
 }
 void vr_task_construct_leave(void) {
-    if (!constructing) vr_fail(15);
+    if (!constructing || capture_owner) vr_fail(15);
     constructing--;
     drain_cancellations();
 }
@@ -536,6 +576,12 @@ static uint64_t spawn(const Type *type, const void *source, int stepping) {
     Task *task = allocate(1, sizeof(Task));
     uint64_t id = task->id = vr_context_key();
     task->trigger = current ? current->id : 0;
+    if (capture_owner) {
+        if (!stepping || capture_owner != current || current->captures == UINT32_MAX) vr_fail(15);
+        task->capture_owner = capture_owner;
+        capture_owner = NULL;
+        current->captures++;
+    }
     task->callback = take_callback(type, source);
     task->stepping = stepping;
     task->bindings = capture();
@@ -573,9 +619,7 @@ int32_t vr_task_cancel(uint64_t id) {
     disarm(task);
     task->cancelled = 1;
     if (task->state == RUNNING) return 1;
-    if (cancel_tail) cancel_tail->cancel_next = task;
-    else cancel_head = task;
-    cancel_tail = task;
+    queue_cancel(task);
     drain_cancellations();
     return 1;
 }

@@ -43,6 +43,9 @@ if (backends.includes('llvm')) {
         if exercise(mode) != 1 { panic("nested async control failed"); }
     }
 }`)
+    project(t, 'guest_nested_captures', 'native', `fn main() {
+    if siblings(0) != 1 || siblings(1) != 1 { panic("borrowed siblings outlived their owner"); }
+}`)
     project(t, 'guest_channel_control', 'native', `fn main() {
     if choices() != 1 || rejected() != 1 || zero() != 1 { panic("channel observer failed"); }
 }`)
@@ -54,6 +57,20 @@ for (const backend of backends) {
     const guest = project(t, 'guest_async_control', backend)
     repeat(guest.memory, () => {
       for (const mode of [0, 1, 2]) assert.equal(guest.exercise(mode), 1)
+    })
+  })
+
+  test(backend + ' releases borrowed child captures on timeout, success and parent cancellation', t => {
+    const guest = project(t, 'guest_borrowed_channel', backend)
+    repeat(guest.memory, () => {
+      for (const mode of [0, 1, 2, 3]) assert.equal(guest.borrowed(mode), 1, 'mode ' + mode)
+    })
+  })
+
+  test(backend + ' retires all captured siblings before a parked or reentrantly cancelled parent', t => {
+    const guest = project(t, 'guest_nested_captures', backend)
+    repeat(guest.memory, () => {
+      for (const mode of [0, 1]) assert.equal(guest.siblings(mode), 1, 'mode ' + mode)
     })
   })
 

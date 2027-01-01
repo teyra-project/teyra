@@ -1446,9 +1446,11 @@ typedef struct { void (*code)(void *,uint64_t); void *environment; } TaskObserve
 _Static_assert(sizeof(TaskObserverCallback)==16 && offsetof(TaskObserverCallback,environment)==8,"task observer ABI");
 _Static_assert(sizeof(TaskCallback)==16 && sizeof(TaskStepCallback)==16 && sizeof(TaskFinishCallback)==16 && offsetof(TaskCallback,environment)==8,"task callback ABI");
 typedef struct TaskFinalizer {struct TaskFinalizer *next;void *callback;uint64_t id;} TaskFinalizer;
-enum {TASK_QUEUED,TASK_RUNNING,TASK_WAITING,TASK_FINISHING};
+enum {TASK_QUEUED,TASK_RUNNING,TASK_WAITING,TASK_FINISHING,TASK_CAPTURE_WAIT};
 typedef struct VTask {
     struct VTask *next,*all_next,*cancel_next;
+    struct VTask *capture_owner;
+    size_t captures;
     uint64_t id,trigger,deadline;
     size_t timer_index;
     void *callback;
@@ -1462,10 +1464,10 @@ static VR_THREAD_LOCAL int task_running;
 static VR_THREAD_LOCAL void *task_observer;
 static VR_THREAD_LOCAL size_t task_constructing;
 static VR_THREAD_LOCAL int task_cancelling;
-static VR_THREAD_LOCAL VTask *task_cancel_head,*task_cancel_tail;
+static VR_THREAD_LOCAL VTask *task_cancel_head,*task_cancel_tail,*task_capture_owner;
 static void task_cancel_drain(void);
 void vr_task_construct_enter(void){if(task_constructing==SIZE_MAX)vr_fail(15);task_constructing++;}
-void vr_task_construct_leave(void){if(!task_constructing)vr_fail(15);task_constructing--;if(!task_constructing)task_cancel_drain();}
+void vr_task_construct_leave(void){if(!task_constructing || task_capture_owner)vr_fail(15);task_constructing--;if(!task_constructing)task_cancel_drain();}
 
 /* Optional std task-group hook; unused programs own no observer or group code. */
 int32_t vr_task_observe(const VType *type,void *body){
@@ -1689,22 +1691,59 @@ static void task_after(VTask *task,TaskActivation previous) {
     if(task_current!=task || context_head!=(task->count?task->bindings:NULL))vr_fail(15);
     context_switch(previous.context);task_current=previous.task;
 }
+/* A checked immediate async closure can borrow its caller's locals. Bind
+   the next step while its constructor is protected, before spawn observers.
+   Several children can borrow the same parent in one select expression. */
+void vr_task_borrow_capture(void) {
+    if(!task_constructing || task_capture_owner || !task_current || task_current->state!=TASK_RUNNING)vr_fail(15);
+    task_capture_owner=task_current;
+}
+static void task_cancel_queue(VTask *task) {
+    task->cancel_next=NULL;
+    if(task_cancel_tail)task_cancel_tail->cancel_next=task;else task_cancel_head=task;
+    task_cancel_tail=task;
+}
+int32_t vr_task_cancel(uint64_t id);
 static void task_destroy(VTask *task) {
-    timer_remove(task);
-    if(task->state==TASK_QUEUED)task_unqueue(task);
-    VTask **at=&task_all;
-    while(*at && *at!=task)at=&(*at)->all_next;
-    if(!*at)vr_fail(15);
-    *at=task->all_next;task->state=TASK_FINISHING;task->cancelled=1;
+    int resume=task->state==TASK_CAPTURE_WAIT;
+    if(!resume){
+        timer_remove(task);
+        if(task->state==TASK_QUEUED)task_unqueue(task);
+        VTask **at=&task_all;
+        while(*at && *at!=task)at=&(*at)->all_next;
+        if(!*at)vr_fail(15);
+        *at=task->all_next;task->state=TASK_FINISHING;task->cancelled=1;
+    }else if(task->captures)vr_fail(15);
     TaskActivation previous=task_before(task);
-    while(task->finalizers){
-        TaskFinalizer *finalizer=task->finalizers;task->finalizers=finalizer->next;
-        TaskFinishCallback callback;memcpy(&callback,finalizer->callback,sizeof(callback));
-        callback.code(callback.environment);vr_box_drop(finalizer->callback);free(finalizer);
+    if(!resume){
+        while(task->finalizers){
+            TaskFinalizer *finalizer=task->finalizers;task->finalizers=finalizer->next;
+            TaskFinishCallback callback;memcpy(&callback,finalizer->callback,sizeof(callback));
+            callback.code(callback.environment);vr_box_drop(finalizer->callback);free(finalizer);
+        }
+        if(task->captures){
+            /* The operation may have been cancelled during construction,
+               before an outer channel could take ownership of its inputs. */
+            task_after(task,previous);
+            task->state=TASK_CAPTURE_WAIT;
+            vr_task_construct_enter();
+            for(VTask *child=task_all;child;child=child->all_next)
+                if(child->capture_owner==task && !child->cancelled)vr_task_cancel(child->id);
+            vr_task_construct_leave();
+            return;
+        }
     }
+    VTask *owner=task->capture_owner;
     vr_box_drop(task->callback);task_after(task,previous);
     for(size_t i=0;i<task->count;i++)vr_shared_drop(task->bindings[i].cell);
     free(task->bindings);free(task);
+    if(owner){
+        if(!owner->captures)vr_fail(15);
+        if(!--owner->captures && owner->state==TASK_CAPTURE_WAIT){
+            task_cancel_queue(owner);
+            task_cancel_drain();
+        }
+    }
 }
 static uint64_t task_spawn(const VType *type,const void *callback,int stepping) {
     if(!type || type->width!=sizeof(TaskCallback) || !callback)vr_fail(15);
@@ -1712,6 +1751,12 @@ static uint64_t task_spawn(const VType *type,const void *callback,int stepping) 
     if(!function.code)vr_fail(7);
     VTask *task=allocate(1,sizeof(VTask));
     *task=(VTask){0};task->timer_index=SIZE_MAX;task->id=vr_context_key();task->trigger=task_current?task_current->id:0;task->stepping=stepping;
+    if(task_capture_owner){
+        if(!stepping || task_capture_owner!=task_current || task_current->captures==SIZE_MAX)vr_fail(15);
+        task->capture_owner=task_capture_owner;
+        task_capture_owner=NULL;
+        task_current->captures++;
+    }
     task->callback=vr_box_new(type);memcpy(task->callback,callback,type->width);
     task_capture(task);task->all_next=task_all;task_all=task;task_enqueue(task);
     uint64_t id=task->id;
@@ -1746,9 +1791,7 @@ static void task_cancel_drain(void){
 int32_t vr_task_cancel(uint64_t id) {
     VTask *task=task_find(id);if(!task || task->cancelled)return 0;
     if(task->state==TASK_RUNNING){timer_remove(task);task->cancelled=1;return 1;}
-    task->cancelled=1;timer_remove(task);task->cancel_next=NULL;
-    if(task_cancel_tail)task_cancel_tail->cancel_next=task;else task_cancel_head=task;
-    task_cancel_tail=task;task_cancel_drain();return 1;
+    task->cancelled=1;timer_remove(task);task_cancel_queue(task);task_cancel_drain();return 1;
 }
 uint64_t vr_task_on_finish(uint64_t id,const VType *type,void *body) {
     if(!type || type->width!=sizeof(TaskFinishCallback) || !body)vr_fail(15);
@@ -1807,7 +1850,7 @@ static void task_finish(void) {
     if(task_current || task_running)vr_fail(15);
     while(task_all)task_destroy(task_all);
     vr_box_drop(task_observer);task_observer=NULL;
-    if(task_head || task_tail || task_timer_len || task_timers || task_cancel_head || task_cancel_tail || task_constructing || task_cancelling)vr_fail(15);
+    if(task_head || task_tail || task_timer_len || task_timers || task_cancel_head || task_cancel_tail || task_capture_owner || task_constructing || task_cancelling)vr_fail(15);
 }
 
 int32_t vr_arr_len(const VArr *a) {if(a->len>INT32_MAX) vr_fail(1);return (int32_t)a->len;}

@@ -410,6 +410,11 @@ test('direct rejects unsupported code at check and build and preserves the previ
   const good = readFileSync(path)
   for (const [input, diagnostic] of [
     [
+      'fn make(text: &string): fn(): int { const view: &string = text; return () => view.length; } ' +
+      'export native fn stale(): int { let owner = "old"; const get = make(owner); owner += "!"; return get(); }',
+      /cannot change or move an owner while a reference remains in use/
+    ],
+    [
       'fn make(): fn(): int { let n = 1; const v: &mut int = n; return (): int => { v += 1; return v; }; } ' +
       'export native fn probe(): int { const c = make(); return c(); }',
       /reference would outlive its local owner/
@@ -467,6 +472,19 @@ test('direct rejects unsupported code at check and build and preserves the previ
 
 const valueFixtures = new URL('../../compiler/tests/fixtures/wasm/', import.meta.url)
 for (const backend of backends) {
+  test(backend + ' mutates whole match bindings and detaches nested enum payloads', t => {
+    const source = readFileSync(new URL('direct_mutable_match.te', valueFixtures), 'utf8')
+    const e = localCalls(t, backend, source, ['--wasm-features', 'none'])
+    assert.equal(e.whole(36), 42)
+    assert.equal(e.nested(), 11)
+    const initial = e.memory.buffer.byteLength
+    for (let n = -500; n < 500; n++) {
+      assert.equal(e.whole(n), n + 6)
+      assert.equal(e.nested(), 11)
+    }
+    assert.equal(e.memory.buffer.byteLength, initial)
+  })
+
   test(backend + ' lowers generic variants, fixed arrays, nullable methods and typed iteration', t => {
     const source = readFileSync(new URL('direct_composites.te', valueFixtures), 'utf8')
     const e = localCalls(t, backend, source)

@@ -1618,3 +1618,83 @@ if (backends.includes('direct')) {
     assert.equal(e.memory.buffer.byteLength, size)
   })
 }
+
+for (const backend of backends) {
+  test(backend + ' preserves exact native descriptors and optional union elements across await', t => {
+    const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_descriptor_values.te', import.meta.url), 'utf8')
+    const e = project(t, backend, source, true).build(true).fresh()
+    const size = e.memory.buffer.byteLength
+    for (let i = 0; i < 200; ++i) {
+      assert.equal(e.probe(0), 3)
+      assert.equal(e.probe(1), 11)
+      assert.equal(e.probe(2), 17)
+      assert.equal(e.live(), 0n)
+    }
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct detaches mutable field and argument arrays from immutable entity metadata', t => {
+    const source = `
+    import { nativeType } from "std/types";
+    import { entitySchema } from "std/orm/checked_metadata";
+    import { beginNoAllocations, endNoAllocations, liveAllocationCount } from "std/testing";
+    entity Message<T> { key: T; private title: string; }
+
+    export native fn probe(n: int): int {
+        beginNoAllocations();
+        const schema = entitySchema<Message<int[]>>();
+        let fields = schema.fields();
+        let args = schema.genericArguments();
+        const keyType = nativeType<int[]>();
+        const titleType = nativeType<string>();
+        const valid = fields.length == 2 && args.length == 1 && args[0].sameType(keyType)
+            && fields[0].name == "key" && fields[0].nativeType.sameType(keyType)
+            && fields[1].name == "title" && fields[1].private && fields[1].nativeType.sameType(titleType);
+        endNoAllocations();
+        if !valid { return -1; }
+        fields[1].name = "local";
+        fields[0].nativeType = titleType;
+        args[0] = nativeType<bool>();
+        if fields[1].name != "local" || !fields[0].nativeType.sameType(nativeType<string>())
+            || !args[0].sameType(nativeType<bool>()) { return -2; }
+        const original = schema.fields();
+        if original[1].name != "title" || !original[0].nativeType.sameType(keyType)
+            || !schema.genericArguments()[0].sameType(keyType) { return -3; }
+        return n + 1;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'direct', source, true).build(true).fresh()
+    for (let i = 0; i < 500; ++i) {
+      assert.equal(e.probe(i), i + 1)
+      assert.equal(e.live(), 0n)
+    }
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct falls back to owned descriptors when a required literal fills static memory', t => {
+    // Leave room for the UTF-16 name of int, too little for its metadata record.
+    const size = (1048576 - 8 - 24 - 48) / 2
+    const source = `
+    import { nativeType } from "std/types";
+    import { allocationCount, liveAllocationCount } from "std/testing";
+    export native fn probe(): int {
+        const text = "${'x'.repeat(size)}";
+        const first = nativeType<int>();
+        return first.sameType(nativeType<int>()) ? text.length : -1;
+    }
+    export native fn total(): u64 => allocationCount();
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'direct', source, true, ['--wasm-primary-bytes', '2097152']).build(true).fresh()
+    for (let i = 0; i < 8; ++i) {
+      const before = e.total()
+      assert.equal(e.probe(), size)
+      assert.ok(e.total() > before)
+      assert.equal(e.live(), 0n)
+    }
+  })
+}

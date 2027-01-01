@@ -47,6 +47,43 @@ function repeat(memory, count, check) {
 }
 
 if (backends.includes('llvm')) {
+  test('llvm reaches the reactive depth diagnostic before exhausting the default guest stack', t => {
+    const mod = build(t, 'llvm', `import { createScope, scoped, store, computedResult } from "std/reactivity";
+
+export native fn probe(depth: int): int {
+    const scope = createScope();
+    const root = store(0);
+    let current = root.readonly();
+    for (let i = 0; i < depth; i += 1) {
+        const previous = current;
+        current = computedResult<int>(() => {
+            const value = previous.tryGet()?;
+            return Ok(value + 1);
+        });
+    }
+    const result = scoped(scope, () => {
+        const status = match current.tryGet() {
+            Ok(value) => value,
+            Err(message) => message == "computed dependency depth exceeds 128" ? -128 : -1
+        };
+        if root.get() != 0 { return -2; }
+        return status;
+    });
+    match scope.dispose() { Ok(_) => {}, Err(_) => { return -3; } }
+    return result;
+}`, { mvp: true })
+    assert.deepEqual(WebAssembly.Module.imports(mod), [
+      { module: random, name: 'get-random-u64', kind: 'function' }
+    ])
+    const { probe } = new WebAssembly.Instance(mod, {
+      [random]: { 'get-random-u64': () => 521n }
+    }).exports
+    for (let i = 0; i < 3; ++i) {
+      assert.equal(probe(32), 32)
+      assert.equal(probe(200), -128)
+    }
+  })
+
   test('native effects and temporary event subscriptions release their allocations', t => {
     build(t, 'native', readFileSync(effect, 'utf8') + `
 fn main() {

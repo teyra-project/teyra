@@ -421,3 +421,16 @@ if (backends.includes('direct')) {
     })
   }
 }
+
+for (const backend of backends) {
+  for (const mvp of [true, false]) {
+    test(backend + ' weakens predicate callbacks and keeps exact descriptors ' + (mvp ? 'MVP' : 'default'), t => {
+      const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_predicates.te', import.meta.url), 'utf8')
+      const { fresh } = project(t, backend, source, mvp).build(true)
+      const e = fresh()
+      const initial = e.memory.buffer.byteLength
+      for (let i = 0; i < 1000; ++i) assert.equal(e.runCase(i % 2), 1)
+      assert.equal(e.memory.buffer.byteLength, initial)
+    })
+  }
+}

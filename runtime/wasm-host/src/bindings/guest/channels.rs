@@ -7,14 +7,24 @@ use wit_parser::{FutureIntrinsic, StreamIntrinsic};
 // The reference mangler numbers *occurrences* (including repeats) in
 // depth-first order. Bound the expanded walk before it allocates a Vec.
 // Counting only distinct definitions misses repeated list/record aliases.
-fn check_walk(r: &Resolve, ty: Type, remaining: &mut usize, depth: usize) -> Result<()> {
+fn check_walk(
+    r: &Resolve,
+    ty: Type,
+    remaining: &mut usize,
+    depth: usize,
+    in_payload: bool,
+    payload_text: &mut bool,
+) -> Result<()> {
     ensure!(
         depth <= 48 && *remaining > 0,
         "WIT channel type expansion exceeds the binding limit"
     );
     *remaining -= 1;
+    *payload_text |= in_payload && ty == Type::String;
     let Type::Id(id) = ty else { return Ok(()) };
-    let mut visit = |nested: Type| check_walk(r, nested, remaining, depth + 1);
+    let in_payload = in_payload || matches!(r.types[id].kind, Kind::Future(_) | Kind::Stream(_));
+    let mut visit =
+        |nested: Type| check_walk(r, nested, remaining, depth + 1, in_payload, payload_text);
     match &r.types[id].kind {
         Kind::Record(d) => d.fields.iter().try_for_each(|f| visit(f.ty)),
         Kind::Tuple(d) => d.types.iter().copied().try_for_each(visit),
@@ -41,8 +51,16 @@ impl Guest<'_> {
             return Ok(());
         }
         let mut budget = 16384;
+        let mut payload_text = false;
         for ty in func.parameter_and_result_types() {
-            check_walk(self.r, ty, &mut budget, 0)?;
+            check_walk(self.r, ty, &mut budget, 0, false, &mut payload_text)?;
+        }
+        // wit-component 0.264 looks up a root stream/future intrinsic by
+        // its mangled name, so its string encoding falls back to UTF-8.
+        // Use one encoding for the whole world, including interfaces and
+        // ordinary calls sharing the same recursively encoded payload.
+        if interface.is_none() && payload_text {
+            self.encoding = StringEncoding::UTF8;
         }
         for id in func.find_futures_and_streams(self.r) {
             if !self.channels.insert(id) {

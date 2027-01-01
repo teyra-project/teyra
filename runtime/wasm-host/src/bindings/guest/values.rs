@@ -6,7 +6,11 @@ impl Guest<'_> {
     pub(super) fn values(&mut self, t: Type) -> Result<()> {
         let ty = self.ty(t).clone();
         if t == Type::String {
-            return self.block(support::STRING);
+            return self.block(if self.encoding == StringEncoding::UTF8 {
+                support::STRING_UTF8
+            } else {
+                support::STRING
+            });
         }
         if t == Type::Char {
             return self.block(support::CHAR);

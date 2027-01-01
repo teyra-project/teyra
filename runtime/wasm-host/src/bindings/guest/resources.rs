@@ -180,9 +180,15 @@ fn _end{borrowed}(p: u32) {{ unsafe _drop{name}(_load32(p)); }}
         let stem = &self.ty(t).stem;
         let mut code = format!("fn _keeps{stem}(p: u32, edge: u32): bool {{\n");
         if t == Type::String {
-            code.push_str(
-                "    return _guestCrosses(_load32(p), _load32(p + 4), u32(2), edge);\n}\n\n",
-            );
+            let width = if self.encoding == StringEncoding::UTF8 {
+                1
+            } else {
+                2
+            };
+            writeln!(
+                code,
+                "    return _guestCrosses(_load32(p), _load32(p + 4), u32({width}), edge);\n}}\n"
+            )?;
             return self.block(&code);
         }
         let Type::Id(id) = t else { unreachable!() };
@@ -347,16 +353,25 @@ fn _end{borrowed}(p: u32) {{ unsafe _drop{name}(_load32(p)); }}
 
 impl Guest<'_> {
     pub(super) fn error_context(&mut self) -> Result<()> {
+        let utf8 = self.encoding == StringEncoding::UTF8;
         for (name, raw, args, ret) in [
             (
                 "createContext",
-                "[error-context-new-utf16]",
+                if utf8 {
+                    "[error-context-new-utf8]"
+                } else {
+                    "[error-context-new-utf16]"
+                },
                 "p: u32, size: u32",
                 "u32",
             ),
             (
                 "debugContext",
-                "[error-context-debug-message-utf16]",
+                if utf8 {
+                    "[error-context-debug-message-utf8]"
+                } else {
+                    "[error-context-debug-message-utf16]"
+                },
                 "handle: u32, p: u32",
                 "void",
             ),

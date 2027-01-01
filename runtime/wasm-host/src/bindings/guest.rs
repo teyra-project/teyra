@@ -12,6 +12,7 @@ mod values;
 use super::*;
 use std::fmt::Write;
 use wasmtime::format_err;
+use wit_component::StringEncoding;
 use wit_parser::{
     Int, LiftLowerAbi, ManglingAndAbi, SizeAlign, WasmExport, WasmExportKind, WasmImport, WorldKey,
     abi::{AbiVariant, WasmType},
@@ -26,6 +27,7 @@ struct Guest<'a> {
     sizes: SizeAlign,
     g: Generator,
     manifest: String,
+    encoding: StringEncoding,
     foreign: String,
     handlers: Vec<String>,
     drives_tasks: bool,
@@ -91,7 +93,7 @@ impl Guest<'_> {
     }
 }
 
-pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
+pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<(String, StringEncoding)> {
     // The module is interpreted relative to the generated source. Only the
     // caller may provide it. WIT names cannot select a local module.
     ensure!(
@@ -123,7 +125,8 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
         world,
         sizes,
         g,
-        manifest: "// @teyra-wit-guest v1 utf16\n".into(),
+        manifest: String::new(),
+        encoding: StringEncoding::UTF16,
         foreign: String::new(),
         handlers: vec![],
         drives_tasks,
@@ -199,7 +202,8 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
             out.walk_handles(t, true)?;
         }
     }
-    let mut source = out.manifest;
+    let mut source = format!("// @teyra-wit-guest v1 {}\n", out.encoding);
+    source.push_str(&out.manifest);
     source.push_str("// end\n// Implement these functions in the selected module. Regenerate this file when the WIT changes.\n");
     source.push_str(&out.signatures);
     source.push('\n');
@@ -210,7 +214,15 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
             out.handlers.join(", ")
         )?;
     }
-    if out.g.seen.contains_key(&Type::String) || out.g.seen.contains_key(&Type::Char) {
+    let utf8 = out.encoding == StringEncoding::UTF8;
+    let code_units =
+        out.g.seen.contains_key(&Type::Char) || (!utf8 && out.g.seen.contains_key(&Type::String));
+    if utf8 {
+        source.push_str(
+            "import { utf8 as _encodeUtf8, fromUtf8 as _decodeUtf8 } from \"std/text\";\n",
+        );
+    }
+    if code_units {
         source.push_str("import { codeUnitAt, fromCodeUnits } from \"std/text\";\n");
     }
     if out.drives_tasks {
@@ -232,11 +244,11 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<String> {
             source.push_str(tasks::PREPARE);
         }
     }
-    if out.g.seen.contains_key(&Type::String) || out.g.seen.contains_key(&Type::Char) {
+    if code_units {
         source.push_str(support::TEXT);
     }
     source.push_str(&out.g.types);
     source.push_str(&out.adapters);
     ensure!(source.len() <= MAX_CODE, "generated bindings exceed 4 MiB");
-    Ok(source)
+    Ok((source, out.encoding))
 }

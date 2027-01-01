@@ -183,6 +183,37 @@ fn _putString(p: u32, value: &string) {
 }
 
 "#;
+pub(super) const STRING_UTF8: &str = r#"fn _getString(p: u32): string {
+    const addr = _load32(p);
+    const count = _load32(p + 4);
+    if count > 131072 { _invalid(); }
+    let bytes: u8[] = [];
+    for (let i = 0; i < int(count); i += 1) {
+        bytes.push(u8(_load8(addr + u32(i))));
+    }
+    return match _decodeUtf8(bytes) {
+        Ok(value) => value,
+        Err(_) => { _invalid(); return ""; }
+    };
+}
+
+fn _putString(p: u32, value: &string) {
+    if value.length > 131072 { _invalid(); }
+    const bytes = match _encodeUtf8(value) {
+        Ok(data) => data,
+        Err(_) => { _invalid(); return; }
+    };
+    if bytes.length > 131072 { _invalid(); }
+    const size = u32(bytes.length);
+    const addr = _allocate(size);
+    _store32(p, addr);
+    _store32(p + 4, size);
+    for (let i = 0; i < bytes.length; i += 1) {
+        _store8(addr + u32(i), u32(bytes[i]));
+    }
+}
+
+"#;
 pub(super) const CHAR: &str = r#"fn _getChar(p: u32): string {
     const scalar = _load32(p);
     if scalar > 1114111 || (scalar >= 55296 && scalar <= 57343) { _invalid(); }

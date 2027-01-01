@@ -107,6 +107,18 @@ for (const backend of backends) {
 }
 
 if (backends.includes('direct')) {
+  test('direct dispatches checked witnesses and retires dynamic payloads after cancellation', t => {
+    const e = build(t, 'direct', 'dynamic')
+    repeat(e, () => {
+      assert.equal(e.dispatch(false), 7)
+      assert.equal(e.dispatch(true), 20)
+      assert.equal(e.sizes(), 34)
+      assert.equal(e.handles(), 42)
+      assert.equal(e.retirement(true), 1)
+      assert.equal(e.retirement(false), 42)
+    })
+  })
+
   test('direct runs suspended closures, cancellation, groups and task-local context', t => {
     const e = build(t, 'direct', 'tasks', ['--wasm-features', 'multivalue'])
     repeat(e, () => {

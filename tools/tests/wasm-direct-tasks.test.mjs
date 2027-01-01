@@ -206,6 +206,11 @@ for (const backend of backends) {
 }
 
 if (backends.includes('direct')) {
+  test('direct preserves 128-bit arguments and results through suspension and cancellation', t => {
+    const e = build(t, 'direct', 'wide', ['--wasm-features', 'none'])
+    repeat(e, () => assert.deepEqual([0, 1, 2].map(e.exercise), [0, 1, 2]))
+  })
+
   test('direct runs suspended closures, cancellation, groups and task-local context', t => {
     const e = build(t, 'direct', 'tasks', ['--wasm-features', 'multivalue'])
     repeat(e, () => {

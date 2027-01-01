@@ -848,6 +848,86 @@ function canonical(t, features = 'none', file = 'direct_abi.te', imports) {
 }
 
 if (backends.includes('direct')) {
+  test('direct MVP keeps 128-bit arithmetic, decimal text and JSON exact', t => {
+    const { e, text, readText } = canonical(t, 'none', 'direct_wide.te')
+    const pair = n => [BigInt.asIntN(64, n >> 64n), BigInt.asIntN(64, n)]
+    function string(name, ...args) {
+      const address = e[name](...args)
+      const value = readText(address)
+      e['cabi_post_' + name](address)
+      return value
+    }
+    const top = 1n << 127n
+    const word = 1n << 64n
+    const mask = 2n * top - 1n
+    for (const signed of [true, false]) {
+      const name = signed ? 'signedOp' : 'unsignedOp'
+      const min = signed ? -top : 0n
+      const max = signed ? top - 1n : mask
+      const fit = n => signed ? BigInt.asIntN(128, n) : BigInt.asUintN(128, n)
+      const cases = [min, min + 1n, 0n, 1n, 3n, word - 1n, word, word + 1n, max - 1n, max]
+      if (signed) cases.push(-1n, -3n, -word - 1n)
+      for (const a of cases) {
+        const input = pair(a)
+        const check = (op, b, result) => {
+          const call = () => string(name, op, ...input, ...pair(b))
+          const message = name + '(' + op + ', ' + a + ', ' + b + ')'
+          if (result == null || result < min || result > max) assert.throws(call, WebAssembly.RuntimeError, message)
+          else assert.equal(call(), String(result), message)
+        }
+        for (const b of cases) {
+          const invalid = !b || (signed && a === min && b === -1n)
+          const results = [a + b, a - b, a * b, invalid ? null : a / b, invalid ? null : a % b, a & b, a | b, a ^ b]
+          results.forEach((n, op) => check(op, b, n))
+        }
+        for (const b of [0n, 1n, 63n, 64n, 65n, 127n, 128n, word, max]) {
+          check(8, b, b < 128n ? fit(a << b) : null)
+          check(9, b, b < 128n ? a >> b : null)
+          if (signed && b < 128n) assert.equal(string('logical', ...input, Number(b)), String((a & mask) >> b))
+        }
+        check(10, 0n, fit(~a))
+        if (signed) {
+          check(11, 0n, -a)
+          check(8, -1n, null)
+          assert.equal(e.toDouble(...input), Number(a))
+          assert.equal(e.range(...input), a === max ? 2 : a < 0n ? -1 : a ? 1 : 0)
+        } else {
+          assert.equal(e.toSingle(...input), Math.fround(Number(a)))
+          assert.equal(e.hashPair(...input), 1)
+        }
+      }
+    }
+
+    assert.equal(e.toInt(...pair(-word / 2n)), -word / 2n)
+    assert.equal(e.toWord(...pair(word - 1n)), -1n)
+    assert.equal(e.toByte(...pair(255n)), 255)
+    assert.equal(e.smallShift(...pair(63n)), -word / 2n)
+    for (const [name, n] of [['toInt', word / 2n], ['toInt', -word / 2n - 1n], ['toWord', -1n],
+      ['toByte', word], ['toByte', 256n], ['signedAsUnsigned', -1n], ['unsignedAsSigned', top],
+      ['smallShift', 64n], ['smallShift', word]]) {
+      assert.throws(() => e[name](...pair(n)), WebAssembly.RuntimeError)
+    }
+    assert.equal(string('signedAsUnsigned', ...pair(top - 1n)), String(top - 1n))
+    assert.equal(string('unsignedAsSigned', ...pair(top - 1n)), String(top - 1n))
+    for (const value of [0, -0.7, -2.5, 2 ** 63, 2 ** 76 + 2 ** 25, -(2 ** 127), 2 ** 127, 2 ** 128, NaN, Infinity]) {
+      for (const signed of [true, false]) {
+        const call = () => string(signed ? 'fromDouble' : 'fromPositive', value)
+        const n = Math.trunc(value)
+        if (n >= (signed ? -top : 0n) && n < (signed ? top : top * 2n)) assert.equal(call(), String(BigInt(n)))
+        else assert.throws(call, WebAssembly.RuntimeError)
+      }
+    }
+    const wire = (id, n) => '{"id":' + id + ',"numbers":[' + n + ']}'
+    const json = (id, n) => string('json', ...text(wire(id, n)))
+    assert.equal(json(mask, -top), wire(mask, -top))
+    assert.equal(json(1, top - 1n), wire(1, top - 1n))
+    for (const id of [-1, 0, mask + 1n]) assert.equal(json(id, 1), '/id')
+    for (const n of [top, -top - 1n, '1.0']) assert.equal(json(1, n), '/numbers/0')
+    const size = e.memory.buffer.byteLength
+    assert.equal(e.repeat(50000), 25000)
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+
   test('direct canonical records, options, results, lists and joined variant lanes round trip', t => {
     for (const features of ['none', 'bulk-memory']) {
       const { e, alloc, text, numbers, read, view, readText, readNumbers, row, readRow } = canonical(t, features)

@@ -117,6 +117,13 @@ function wasiProgram(t) {
   return { build, imports, run, component, fail, write, jco }
 }
 
+test('WASI drains nested dispatch in order, retains the first error and accepts a new root', wasi, t => {
+  const { build, imports, run } = wasiProgram(t)
+  const source = readFileSync(new URL('../../compiler/tests/fixtures/wasi/dispatch.te', import.meta.url), 'utf8')
+  assert.deepEqual(imports(build(source, true, true)), ['proc_exit'])
+  run(0)
+})
+
 test('WASI drives borrowed async frames, including early errors and cancellation', wasi, t => {
   const { build, imports, run, component, write, fail } = wasiProgram(t)
   const fixture = file => readFileSync(

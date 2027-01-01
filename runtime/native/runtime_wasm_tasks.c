@@ -792,6 +792,99 @@ void vr_box_drop_in(void *data, ValueContext *context) {
     if (data) walk_value((ValueJob){NULL, data, box_header(data)->type, 0}, context);
 }
 
+/* The outer callback runs inline. Nested submissions own their moved
+ * payload and capture inheritable cells at submission, not at delivery. */
+typedef void *(*DispatchCallback)(void *);
+typedef struct Dispatch {
+    struct Dispatch *next;
+    void *work;
+    DispatchCallback callback;
+    Frame *bindings;
+} Dispatch;
+
+static Dispatch *dispatch_head, *dispatch_tail;
+static Frame *dispatch_origin;
+static int dispatch_running;
+
+extern void *vr_str_new(const uint16_t *, uint64_t);
+extern void vr_str_drop(void *);
+
+static void *dispatch_error(const char *message) {
+    uint16_t units[96];
+    size_t count = 0;
+    while (message[count]) {
+        if (count == sizeof(units) / sizeof(units[0])) vr_fail(19);
+        units[count] = (unsigned char)message[count];
+        ++count;
+    }
+    return vr_str_new(units, count);
+}
+
+static void release_dispatch(Dispatch *job) {
+    vr_box_drop_in(job->work, NULL);
+    release_bindings(job->bindings);
+    free(job);
+}
+
+int32_t vr_dispatch_begin(void) {
+    if (dispatch_running) return 0;
+    if (dispatch_head || dispatch_tail) vr_fail(19);
+    dispatch_running = 1;
+    dispatch_origin = context;
+    return 1;
+}
+
+void *vr_dispatch_push(const Type *type, void *work, DispatchCallback callback) {
+    if (!dispatch_running || !callback || !type || !type->drop || !work) vr_fail(19);
+    if (!vr_execution_can_run()) {
+        type->drop(work, NULL);
+        return dispatch_error("cannot defer dispatch inside synchronous context");
+    }
+    Dispatch *job = allocate(1, sizeof(Dispatch));
+    job->callback = callback;
+    job->work = vr_box_new(type);
+    __builtin_memcpy(job->work, work, (size_t)type->width);
+    job->bindings = capture();
+    if (dispatch_tail) dispatch_tail->next = job;
+    else dispatch_head = job;
+    dispatch_tail = job;
+    return NULL;
+}
+
+void *vr_dispatch_finish(const Type *type, void *work, void *first) {
+    if (!dispatch_running || context != dispatch_origin || !type || !type->drop || !work) vr_fail(19);
+    type->drop(work, NULL);
+    size_t count = 1;
+    while (dispatch_head) {
+        if (count++ >= 10000) {
+            if (first) vr_str_drop(first);
+            first = dispatch_error("event feedback exceeds 10000 queued deliveries");
+            while (dispatch_head) {
+                Dispatch *job = dispatch_head;
+                dispatch_head = job->next;
+                release_dispatch(job);
+            }
+            dispatch_tail = NULL;
+            break;
+        }
+        Dispatch *job = dispatch_head;
+        dispatch_head = job->next;
+        if (!dispatch_head) dispatch_tail = NULL;
+        context = job->bindings;
+        void *error = job->callback(job->work);
+        if (context != job->bindings) vr_fail(19);
+        context = dispatch_origin;
+        if (error) {
+            if (!first) first = error;
+            else vr_str_drop(error);
+        }
+        release_dispatch(job);
+    }
+    dispatch_origin = NULL;
+    dispatch_running = 0;
+    return first;
+}
+
 Array *vr_arr_clone_in(const Array *source, ValueContext *context) {
     if (!source) return NULL;
     Array *copy = vr_arr_new(source->clone ? NULL : source->data, source->len,

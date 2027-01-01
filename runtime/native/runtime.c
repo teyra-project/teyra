@@ -61,7 +61,7 @@ typedef void (*VDrop)(void *, void *);
 /* Null clone and drop callbacks mark elements copied bitwise without cleanup. */
 typedef struct { size_t len; union { size_t cap; uintptr_t drop_next; }; size_t width; unsigned char *data; VClone clone; VDrop drop; } VArr;
 _Noreturn void vr_fail(int32_t code);
-enum { VR_INLINE_ARRAY_LIMIT = 128, VR_ARRAY_FLOOR = 32 };
+enum { VR_INLINE_ARRAY_LIMIT = 128, VR_ARRAY_FLOOR = 16, VR_SMALL_BUFFER = 32 };
 static size_t array_inline_offset(void) {
     size_t size=sizeof(VArr),alignment=_Alignof(max_align_t),remainder=size%alignment;
     if(remainder && alignment-remainder>SIZE_MAX-size)vr_fail(4);
@@ -86,46 +86,72 @@ static size_t array_front(const VArr *a) {
 static void array_set_front(VArr *a, size_t cells) {
     memcpy(array_inline_data(a), &cells, sizeof(cells));
 }
-static void array_release_data(VArr *a) {
-    if (a->data && !array_is_inline(a)) free(a->data - array_front(a) * a->width);
+/* Moving the beginning or queuing a drop can change both cap and len.
+   Keep the allocation size separately, in the unused inline tail. */
+static size_t array_block_size(const VArr *a) {
+    size_t bytes;
+    memcpy(&bytes, (const unsigned char *)a + array_inline_offset() + sizeof(size_t), sizeof(bytes));
+    return bytes;
 }
+static void array_set_block_size(VArr *a, size_t bytes) {
+    memcpy(array_inline_data(a) + sizeof(size_t), &bytes, sizeof(bytes));
+}
+_Static_assert(VR_ARRAY_FLOOR >= 2 * sizeof(size_t), "array window storage");
 
-/* Hosted entrypoints enable this cache on threads whose teardown drains it.
-   Dev modules use direct allocation so their images can unload. */
-#if !defined(TEYRA_DEV_MODULE)
-/* Every hosted header has room for four ordinary cells, even after its
-   buffer moves off the header. A single bin lets transient arrays with
-   zero to four live cells share a bounded cache. cap is not available
-   during drop, so never infer a larger tail from a queued header. */
-enum { ARRAY_CACHE_LIMIT = 128 };
+/* Keep a bounded cache on threads where teardown drains it. Instrumented
+   builds count malloc and free per test and must see every release. */
+#if !defined(TEYRA_DEV_MODULE) && !defined(TEYRA_TRACK_ALLOCATIONS)
+enum { ARRAY_CACHE_LIMIT = 64 };
 typedef struct {
-    VArr *slots[ARRAY_CACHE_LIMIT];
-    unsigned count, limit;
+    VArr *slots[2][ARRAY_CACHE_LIMIT];
+    unsigned char *buffers[ARRAY_CACHE_LIMIT];
+    unsigned count[2], reserved, limit;
 } ArrayCache;
 static _Thread_local ArrayCache arrays;
 void vr_array_cache_enter(void) {
     arrays.limit = ARRAY_CACHE_LIMIT;
 }
 static VArr *take_array(size_t bytes) {
-    if(bytes > VR_ARRAY_FLOOR || !arrays.count)return NULL;
-    return arrays.slots[--arrays.count];
+    const unsigned bin = bytes > VR_ARRAY_FLOOR;
+    if(bytes > VR_SMALL_BUFFER || !arrays.count[bin])return NULL;
+    return arrays.slots[bin][--arrays.count[bin]];
 }
 static int keep_array(VArr *a,size_t bytes) {
-    if(bytes > VR_ARRAY_FLOOR || arrays.count == arrays.limit)return 0;
-    arrays.slots[arrays.count++]=a;
+    const unsigned bin = bytes > VR_ARRAY_FLOOR;
+    if(bytes > VR_SMALL_BUFFER || arrays.count[bin] == arrays.limit)return 0;
+    arrays.slots[bin][arrays.count[bin]++]=a;
+    return 1;
+}
+static unsigned char *take_buffer(size_t bytes) {
+    if(bytes != VR_SMALL_BUFFER || !arrays.reserved)return NULL;
+    return arrays.buffers[--arrays.reserved];
+}
+static int keep_buffer(unsigned char *data, size_t bytes) {
+    if(bytes != VR_SMALL_BUFFER || arrays.reserved == arrays.limit)return 0;
+    arrays.buffers[arrays.reserved++]=data;
     return 1;
 }
 static void finish_array_cache(void) {
     arrays.limit=0;
-    while(arrays.count)free(arrays.slots[--arrays.count]);
+    for(unsigned bin = 0; bin < 2; ++bin)
+        while(arrays.count[bin])free(arrays.slots[bin][--arrays.count[bin]]);
+    while(arrays.reserved)free(arrays.buffers[--arrays.reserved]);
 }
 #else
 void vr_array_cache_enter(void) {}
 static VArr *take_array(size_t bytes) { (void)bytes; return NULL; }
 static int keep_array(VArr *a,size_t bytes) { (void)a; (void)bytes; return 0; }
+static unsigned char *take_buffer(size_t bytes) { (void)bytes; return NULL; }
+static int keep_buffer(unsigned char *data, size_t bytes) { (void)data; (void)bytes; return 0; }
 static void finish_array_cache(void) {}
 #endif
 
+static void array_release_data(VArr *a) {
+    if (a->data && !array_is_inline(a)) {
+        unsigned char *base = a->data - array_front(a) * a->width;
+        if (!keep_buffer(base, array_block_size(a))) free(base);
+    }
+}
 static void array_release(VArr *a) {
     if(!a)return;
     const size_t bytes=array_is_inline(a)?a->len*a->width:0;
@@ -1014,12 +1040,16 @@ VArr *vr_arr_new(const void *data, size_t len, size_t width, VClone clone, VDrop
     size_t bytes=len*width,offset=array_inline_offset();
     int inline_data=bytes<=VR_INLINE_ARRAY_LIMIT;
     size_t tail=inline_data && bytes>VR_ARRAY_FLOOR?bytes:VR_ARRAY_FLOOR;
+    if(tail > VR_ARRAY_FLOOR && tail < VR_SMALL_BUFFER)tail=VR_SMALL_BUFFER;
     if(offset>SIZE_MAX-tail)vr_fail(4);
     VArr *a=take_array(inline_data?bytes:0);
     if(!a)a=allocate(1,offset+tail);
     a->len=a->cap=len;a->width=width;a->clone=clone;a->drop=drop;
     a->data=inline_data?array_inline_data(a):allocate(len,width);
-    if(!inline_data)array_set_front(a,0);
+    if(!inline_data) {
+        array_set_front(a,0);
+        array_set_block_size(a,bytes);
+    }
     if(len && data)memcpy(a->data,data,bytes);
     return a;
 }
@@ -1801,7 +1831,8 @@ static void array_reserve(VArr *a,size_t capacity) {
             a->cap=next;
             return;
         }
-        data=allocate(next,a->width);
+        data=take_buffer(next * a->width);
+        if(!data)data=allocate(next,a->width);
         if(a->len)memcpy(data,a->data,a->len*a->width);
     } else {
         data = a->data - front * a->width;
@@ -1812,6 +1843,7 @@ static void array_reserve(VArr *a,size_t capacity) {
         if (front && a->len) memmove(data, data + front * a->width, a->len * a->width);
     }
     array_set_front(a, 0);
+    array_set_block_size(a, next * a->width);
     a->data=data;a->cap=next;
 }
 /* Array elements use ordinary eight-byte native cells. */
@@ -1826,6 +1858,7 @@ void vr_arr_append_all(VArr *a,VArr *insert) {
         a->len=insert->len;
         a->cap=insert->cap;
         array_set_front(a, array_front(insert));
+        array_set_block_size(a, array_block_size(insert));
         insert->data=NULL;
         array_release(insert);
         return;

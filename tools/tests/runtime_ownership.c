@@ -239,7 +239,7 @@ static void short_arrays(void) {
             memset(cell, n, width);
             vr_arr_append(a, cell);
             assert(vr_arr_capacity(a) >= n + 1);
-            if (width <= 8 && n < 4) {
+            if (width <= 4 && n < 4) {
                 assert(a->data == first);
                 assert(vr_arr_capacity(a) == 4);
             }
@@ -252,14 +252,31 @@ static void short_arrays(void) {
         vr_arr_clear(a);
         vr_arr_drop(a);
     }
+    // A shifted allocation whose cap is reused as drop_next must still
+    // return the original base. A transfer moves the buffer exactly once.
+    for (int i = 0; i < 512; ++i) {
+        VArr *a = vr_arr_new(NULL, 0, 8, NULL, NULL);
+        for (uint64_t n = 0; n < 4; ++n) vr_arr_append(a, &n);
+        uint64_t head;
+        vr_arr_remove(&head, a, 0);
+        assert(head == 0);
+        VArr *moved = vr_arr_new(NULL, 0, 8, NULL, NULL);
+        vr_arr_append_all(moved, a);
+        assert(vr_arr_capacity(moved) == 4);
+        assert(*(uint64_t *)vr_arr_at(moved, 2) == 3);
+        if (i % 2) vr_arr_reserve(moved, 9);
+        vr_arr_drop(moved);
+    }
     for (int len = 1; len <= 2; ++len) {
         uint64_t values[4] = { 11, 22, 33, 44 };
         VArr *a = vr_arr_new(values, len, 8, NULL, NULL);
         unsigned char *first = a->data;
+        vr_arr_reserve(a, 2);
+        assert(first == a->data && vr_arr_capacity(a) == 2);
         vr_arr_reserve(a, 4);
-        assert(first == a->data && vr_arr_capacity(a) == 4);
+        assert(vr_arr_capacity(a) == 4);
         while (a->len < 4) vr_arr_push(a, &values[a->len]);
-        assert(!memcmp(first, values, sizeof values));
+        assert(!memcmp(a->data, values, sizeof values));
         vr_arr_drop(a);
     }
 }

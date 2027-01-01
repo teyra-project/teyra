@@ -183,18 +183,44 @@ fn _putString(p: u32, value: &string) {
 }
 
 "#;
+// Read directly from the checked canonical arena. Copying to an owned
+// byte array before decoding would add a full pass over every list item.
 pub(super) const STRING_UTF8: &str = r#"fn _getString(p: u32): string {
     const addr = _load32(p);
     const count = _load32(p + 4);
     if count > 131072 { _invalid(); }
-    let bytes: u8[] = [];
-    for (let i = 0; i < int(count); i += 1) {
-        bytes.push(u8(_load8(addr + u32(i))));
+    let units: u16[] = [];
+    units.reserve(int(count));
+    let i = u32(0);
+    while i < count {
+        const first = _load8(addr + i);
+        i += 1;
+        if first < 128 {
+            units.push(u16(first));
+            continue;
+        }
+        if first < 194 || first > 244 { _invalid(); }
+        const tail = first < 224 ? u32(1) : (first < 240 ? u32(2) : u32(3));
+        if tail > count - i { _invalid(); }
+        const end = i + tail;
+        let scalar = first & (tail == 1 ? u32(31) : (tail == 2 ? u32(15) : u32(7)));
+        while i < end {
+            const next = _load8(addr + i);
+            if (next & 192) != 128 { _invalid(); }
+            scalar = (scalar << 6) | (next & 63);
+            i += 1;
+        }
+        if (tail == 2 && scalar < 2048) || (tail == 3 && scalar < 65536) ||
+            (scalar >= 55296 && scalar <= 57343) || scalar > 1114111 { _invalid(); }
+        if scalar <= 65535 {
+            units.push(u16(scalar));
+        } else {
+            const pair = scalar - 65536;
+            units.push(u16(pair / 1024 + 55296));
+            units.push(u16(pair % 1024 + 56320));
+        }
     }
-    return match _decodeUtf8(bytes) {
-        Ok(value) => value,
-        Err(_) => { _invalid(); return ""; }
-    };
+    return fromCodeUnits(units);
 }
 
 fn _putString(p: u32, value: &string) {

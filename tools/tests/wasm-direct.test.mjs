@@ -145,6 +145,34 @@ function localCalls(t, backend, code, options = [], imports) {
 }
 
 for (const backend of backends) {
+  test(backend + ' protects scoped lambda inputs, mutable writeback and live nested aliases on MVP', t => {
+    const e = localCalls(t, backend, `@wasm(backend: "direct")
+import { clone, share, write, read, readWith, writeWith, readWithMove } from "std/memory";
+struct Payload { labels: string[]; }
+export native fn probe(n: int): int {
+    const scalar = share(clone(n));
+    const first = write(scalar, value => { value += 2; return value * 3; });
+    const left = read(scalar, value => value + n);
+    const right = read(scalar, value => value);
+    const saved = share(new Payload { labels: ["first"] });
+    const before = read(saved, item => clone(item));
+    writeWith(saved, "second", (item, label) => { item.labels.push(clone(label)); });
+    const seen = readWithMove(saved, before, (now, old) => {
+        if now.labels[1] != "second" || old.labels.length != 1 { return -1; }
+        return now.labels.length + old.labels.length;
+    });
+    return first + left + right + seen;
+}
+export native fn conflict(): int {
+    const cell = share(12);
+    return readWith(cell, cell, (value, alias) => write(alias, other => { other += 2; return other; }));
+}`, ['--wasm-features', 'none'])
+    const initial = e.memory.buffer.byteLength
+    for (let n = -500; n <= 500; ++n) assert.equal(e.probe(n), n * 6 + 13)
+    assert.equal(e.memory.buffer.byteLength, initial)
+    assert.throws(() => e.conflict(), WebAssembly.RuntimeError)
+  })
+
   test(backend + ' keeps empty-prefix and empty-suffix text joins independent across indexed writes', t => {
     const e = localCalls(t, backend, `@wasm(backend: "direct")
 import { fromCodeUnits } from "std/text";

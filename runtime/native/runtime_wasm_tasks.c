@@ -39,10 +39,9 @@ void *vr_coro_alloc(uint64_t bytes) {
 }
 void vr_coro_free(void *frame) { free(frame); }
 
-/* std/hash handles ordinary Wasm scalars in the SDK. Only Shared and Weak
- * identity falls back to hashPrimitive. Its canonical input is a little-
- * endian eight-byte word even though a guest pointer occupies four bytes.
- * Read just the pointer slot. A weak key may outlive its payload. */
+/* std/hash forwards wide integers and explicit handles to hashPrimitive.
+ * Wasm integer storage is already little-endian. A handle contributes one
+ * zero-extended word, without touching the possibly expired payload. */
 static uint64_t rotate64(uint64_t x, unsigned n) { return (x << n) | (x >> (64 - n)); }
 static void sip_round(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d) {
     *a += *b; *c += *d;
@@ -51,13 +50,24 @@ static void sip_round(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d) {
     *b = rotate64(*b, 17) ^ *c; *d = rotate64(*d, 21) ^ *a; *c = rotate64(*c, 32);
 }
 uint64_t vr_hash_key(const void *slot, int32_t kind, int32_t width, uint64_t k0, uint64_t k1) {
-    if (!slot || kind != 6 || width != 8) vr_fail(5);
-    uintptr_t handle;
-    __builtin_memcpy(&handle, slot, sizeof(handle));
+    if (!slot) vr_fail(5);
+    uint64_t words[3];
+    unsigned count;
+    if (kind == 6 && width == 8) {
+        uintptr_t handle;
+        __builtin_memcpy(&handle, slot, sizeof(handle));
+        words[0] = handle;
+        count = 1;
+    } else if (kind == 0 && width == 16) {
+        __builtin_memcpy(words, slot, 16);
+        count = 2;
+    } else {
+        vr_fail(5);
+    }
+    words[count] = (uint64_t)width << 56;
     uint64_t a = UINT64_C(0x736f6d6570736575) ^ k0, b = UINT64_C(0x646f72616e646f6d) ^ k1;
     uint64_t c = UINT64_C(0x6c7967656e657261) ^ k0, d = UINT64_C(0x7465646279746573) ^ k1;
-    const uint64_t words[] = {handle, UINT64_C(8) << 56};
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i <= count; ++i) {
         d ^= words[i];
         for (unsigned j = 0; j < 2; ++j) sip_round(&a, &b, &c, &d);
         a ^= words[i];

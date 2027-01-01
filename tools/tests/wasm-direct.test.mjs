@@ -290,6 +290,18 @@ export native fn swapped(): f64 {
   }
 })
 
+test('direct plans a nullable dynamic field even when all reachable callers pass null', t => {
+  const module = mvpModule(t, `@wasm(backend: "direct")
+interface Marker { readonly value: int; }
+fn read(value: (dyn Marker) | null): int {
+    if value == null { return 7; }
+    return value.value;
+}
+export native fn probe(): int => read(null);`)
+  assert.deepEqual(WebAssembly.Module.imports(module), [])
+  assert.equal(new WebAssembly.Instance(module).exports.probe(), 7)
+})
+
 test('direct MVP preserves scalar writes through defers, callbacks, witnesses and recursive JSON', t => {
   const module = mvpModule(t, `@wasm(backend: "direct")
 import { share, read, write } from "std/memory";

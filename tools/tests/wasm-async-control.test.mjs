@@ -90,6 +90,21 @@ for (const backend of backends.includes('llvm') ? ['native', ...backends] : back
     }
   })
 
+  test(backend + ' matches whole results and types integer tokens in floating arrays', t => {
+    if (backend === 'native') {
+      project(t, 'guest_whole', backend, `fn main() {
+    if probe() != 9 || matrix() != 1.0 || signedZero() != 0 { panic("checked literals or result"); }
+}`)
+    } else {
+      const guest = project(t, 'guest_whole', backend, '', { mvp: true })
+      repeat(guest.memory, () => {
+        assert.equal(guest.probe(), 9)
+        assert.equal(guest.matrix(), 1)
+        assert.equal(guest.signedZero(), -0)
+      })
+    }
+  })
+
   test(backend + ' rejects a write to the owner of a live alias', t => {
     const bad = `export native fn illegal(): int {
     let value = new Page { title: "title", rows: ["before"] };

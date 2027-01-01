@@ -342,6 +342,58 @@ fn observed(): int {
         session.stop()
 
 
+def saved_view_fixture(compiler, root, log):
+    """A renderer captured before a native save must receive the next JSX patch."""
+    root.mkdir()
+    (root / "project.json").write_text('{"name":"saved-jsx","type":"app","entry":"main.te"}\n')
+    (root / "model.te").write_text(MODEL)
+    source = root / "main.te"
+    before = """fn base(): int => 2;
+
+fn number(): int => base();
+
+fn makeView(): fn(): Node => () => <Text value="Before"/>;
+
+fn observed(node: Node): int {
+    return match node {
+        Node.Text(item) => number() + (item.value == "After" ? 10 : 0),
+        _ => -1,
+    };
+}
+
+"""
+    app = APP.replace("fn view(): Node", before + "fn view(): Node")
+    app = app.replace("    while true {", "    const render = makeView();\n    while true {")
+    app = app.replace("        const id = unsafe processId();",
+                      "        const fresh = makeView();\n        const id = unsafe processId();")
+    app = app.replace('${status()}', '${observed(render()) * 100 + observed(fresh())}|37|retained')
+    source.write_text(app)
+    session = Session([str(compiler), "run", "--dev"], root, log)
+    try:
+        session.expect("native HMR and JSX · watching", timeout=240)
+        pid = session.state(202, timeout=30)
+        edit(source, "fn number(): int => base();",
+             "fn number(): int => step();\n\nfn step(): int => 3;")
+        session.until(lambda line: "native HMR · applied" in line or "restarted application" in line,
+                      timeout=60)
+        session.state(303, pid, timeout=20)
+        edit(source, 'value="Before"', 'value="After"')
+        session.state(1313, pid, timeout=6)
+        edit(source, 'value="After"', 'value="Before"')
+        session.state(303, pid, timeout=6)
+        # Also verify an edit carried across a later native save, when
+        # the JSX overlay is cleared. The original closure cannot adopt
+        # another compiled fallback value by replacing just its factory.
+        edit(source, 'value="Before"', 'value="After"')
+        session.state(1313, pid, timeout=6)
+        edit(source, "fn step(): int => 3;", "fn step(): int => 5;")
+        current = session.state(1515, timeout=70)
+        edit(source, 'value="After"', 'value="Before"')
+        session.state(505, current, timeout=10)
+    finally:
+        session.stop()
+
+
 def imported_view_fixture(compiler, root, log):
     """Changing one existing import may shift later bind sites and JSX keys."""
     root.mkdir()
@@ -748,6 +800,8 @@ def main():
                              args.log.resolve().with_stem(args.log.stem + "-rename"))
         relocated_view_fixture(args.compiler.resolve(), Path(directory) / "moved",
                                args.log.resolve().with_stem(args.log.stem + "-moved"))
+        saved_view_fixture(args.compiler.resolve(), Path(directory) / "saved",
+                           args.log.resolve().with_stem(args.log.stem + "-saved"))
         imported_view_fixture(args.compiler.resolve(), Path(directory) / "imports",
                               args.log.resolve().with_stem(args.log.stem + "-imports"))
         loader_fixture(args.compiler.resolve(), Path(directory) / "loader",

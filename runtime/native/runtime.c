@@ -2179,6 +2179,23 @@ __attribute__((visibility("hidden")))
 VArr *vr_arr_slice(const VArr *src, int32_t start, int32_t end) {
     size_t first = slice_index(start, src->len);
     size_t last = slice_index(end, src->len);
+    /* The capacity of a fresh slice follows reserve(0, count), even for a
+       partial final block. Keep small value slices in the array allocation
+       instead of allocating a second buffer and immediately extending it. */
+    if (first < last && !src->clone && !src->drop && last - first <= VR_INLINE_ARRAY_LIMIT) {
+        const size_t count = last - first;
+        const unsigned char *begin = src->data + first * src->width;
+        if (count >= 4 && !(count & (count - 1)) && count * src->width <= VR_INLINE_ARRAY_LIMIT)
+            return vr_arr_new(begin, count, src->width, NULL, NULL);
+        size_t capacity = 4;
+        while (capacity < count) capacity *= 2;
+        if (src->width <= VR_INLINE_ARRAY_LIMIT / capacity) {
+            VArr *part = vr_arr_new(NULL, capacity, src->width, NULL, NULL);
+            memcpy(part->data, begin, count * src->width);
+            part->len = count;
+            return part;
+        }
+    }
     VArr *out = vr_arr_new(NULL, 0, src->width, src->clone, src->drop);
     if (first < last) array_extend_range(out, src, first, last - first);
     return out;

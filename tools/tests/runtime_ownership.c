@@ -396,6 +396,38 @@ static void foreign_text(void) {
     free(data);
 }
 
+static void scalar_slices(void) {
+    const size_t widths[] = {1, 3, 4, 8, 16, 17, 24, 32, 33, 128, 144};
+    unsigned char cell[144];
+    for (size_t k = 0; k < sizeof widths / sizeof *widths; ++k) {
+        const size_t width = widths[k];
+        VArr *source = vr_arr_new(NULL, 0, width, NULL, NULL);
+        for (int i = 0; i < 140; ++i) {
+            memset(cell, i, width);
+            vr_arr_append(source, cell);
+        }
+        vr_arr_remove(cell, source, 0);
+        for (int n = 0; n <= 131; ++n) {
+            VArr *part = vr_arr_slice(source, 3, 3 + n);
+            size_t capacity = n ? 4 : 0;
+            while (capacity < (size_t)n) capacity *= 2;
+            assert(part->len == (size_t)n && part->cap == capacity);
+            if (capacity * width <= VR_INLINE_ARRAY_LIMIT) assert(array_is_inline(part));
+            for (int i = 0; i < n; ++i) {
+                unsigned char *value = vr_arr_at(part, i);
+                for (size_t j = 0; j < width; ++j) assert(value[j] == i + 4);
+                value[0] = 255;
+                assert(*(unsigned char *)vr_arr_at(source, i + 3) == i + 4);
+            }
+            memset(cell, 12, width);
+            for (size_t i = part->len; i <= capacity; ++i) vr_arr_append(part, cell);
+            assert(part->len == capacity + 1 && part->cap > capacity);
+            vr_arr_drop(part);
+        }
+        vr_arr_drop(source);
+    }
+}
+
 static void short_arrays(void) {
     // Take a cached header saved by a different shape, including emptied
     // external storage. Grow within its tail, then cross to an external buffer.
@@ -455,6 +487,7 @@ static void short_arrays(void) {
 int main(void) {
     vr_array_cache_enter();
     short_arrays();
+    scalar_slices();
     repeated_units();
     long_search_ranges();
 #ifndef _WIN32

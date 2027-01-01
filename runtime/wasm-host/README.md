@@ -270,8 +270,11 @@ The host callback interface is synchronous.
 `teyra component bindings world.wit --guest ./main -o api.te` writes both
 the expected implementation signatures and the typed functions the guest
 can import. Set `guestModule` on `WitContract` for the same ABI in
-`host.bindings` and `host.component`. For example, `guestModule: "./main"`
-selects the checked UTF-16 adapter. Existing custom cores use UTF-8 by default.
+`host.bindings` and `host.component`. With `guestModule: "./main"`, the
+generator and wrapper select UTF-16 by default. If a world-level function
+carries a stream or future with strings anywhere in its payload, both use
+UTF-8 throughout that world. The generated header records the selection.
+Existing custom cores use UTF-8 by default.
 
 | Operation | Lifetime |
 | --- | --- |
@@ -298,6 +301,12 @@ Avoid a loop that repeatedly tries a write while the reader has no
 opportunity to run. The
 [producer and consumer](../../WASM.md#transfer-a-message-and-a-single-result)
 show how to hand both readers to a peer that starts the reads first.
+
+Wasmtime 52.0.1 traps if one component reads and writes a non-numeric
+future or stream within that same component. Transfer an endpoint to
+a second component for strings, records and other compound payloads.
+The [guest tests](../../tools/tests/wasm-guest.test.mjs) cover both
+directions across a component boundary.
 
 A guest can create an error context with `WitErrorContext.make(message)`,
 inspect `context.debugMessage()` and call `context.release()` or transfer it.

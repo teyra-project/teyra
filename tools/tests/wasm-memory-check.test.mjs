@@ -50,6 +50,45 @@ function project(t, backend, source, mvp, flags = [], std) {
 const counts = e => [e.total(), e.live(), e.strings(), e.arrays()]
 
 for (const backend of backends) {
+  for (const checked of [false, true]) {
+    test(backend + ' reads aligned wall-clock results, checked=' + checked, t => {
+      const source = `
+import { unixMillis } from "std/time";
+export native fn time(): i64 => unixMillis();
+export native fn repeated(): i64 {
+    let total = i64(0);
+    for (let i = 0; i < 20000; i += 1) { total += unixMillis(); }
+    return total;
+}`
+      let guest, sec = 130n, ns = 999999999, calls = 0
+      const providers = { 'wasi:clocks/wall-clock@0.2.0': {
+        now (address) {
+          assert.equal(address & 7, 0)
+          const memory = new DataView(guest.memory.buffer)
+          memory.setBigUint64(address, sec, true)
+          memory.setUint32(address + 8, ns, true)
+          calls++
+        }
+      } }
+      const { fresh } = project(t, backend, source, true).build(checked, false, providers)
+      guest = fresh()
+      assert.equal(guest.repeated(), 20000n * 130999n)
+      assert.equal(calls, 20000)
+      sec = 0n
+      ns = 999999
+      assert.equal(guest.time(), 0n)
+      sec = 9223372036854775n
+      ns = 807999999
+      assert.equal(guest.time(), 9223372036854775807n)
+      for (const [seconds, nanos] of [[0n, 1000000000], [sec, 808000000], [sec + 1n, 0]]) {
+        guest = fresh()
+        sec = seconds
+        ns = nanos
+        assert.throws(() => guest.time(), WebAssembly.RuntimeError)
+      }
+    })
+  }
+
   test(backend + ' resolves explicit calendars without system locale or time zone data', t => {
     const source = `
 import { Intl } from "std/intl";

@@ -250,6 +250,50 @@ if (backends.includes('direct')) {
     })
   }
 
+  for (const mvp of [true, false]) {
+    test('direct uses checked tuple offsets for usize reads and writes across await ' + (mvp ? 'MVP' : 'default'), t => {
+      const source = `
+      import { get, set } from "std/tuples";
+      import { clone } from "std/memory";
+      import { beginNoAllocations, endNoAllocations, liveAllocationCount } from "std/testing";
+      import { Future, Poll, deferred, runReady } from "std/tasks";
+      export native fn live(): u64 => liveAllocationCount();
+      export native fn scalar(n: int): int {
+          beginNoAllocations();
+          const empty: [] = ();
+          const one: [int] = (7,);
+          let values = (n, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+          const saved = clone(values);
+          values[10] = 42;
+          const result = values[10] - saved[10] + empty.length + one[0] + saved[0];
+          endNoAllocations();
+          return result;
+      }
+      async fn resume(input: Future<int>): int {
+          let pair = (42, "sequence");
+          const old = get<auto, 0>(pair);
+          const n = await input;
+          set<auto, 0>(pair, n);
+          const text = get<auto, 0 + 1>(pair);
+          return old + pair[0] + text.length;
+      }
+      export native fn run(n: int): int {
+          const sender = deferred<int>();
+          const future = resume(sender.future());
+          const _ = runReady(32);
+          sender.resolve(n);
+          const _ = runReady(32);
+          return match future.poll() { Poll.Ready(value) => value, _ => -1 };
+      }`
+      const e = project(t, 'direct', source, mvp).build(true).fresh()
+      for (let n = 0; n < 100; n++) {
+        assert.equal(e.scalar(n), n + 39)
+        assert.equal(e.run(n), n + 50)
+        assert.equal(e.live(), 0n)
+      }
+    })
+  }
+
   test('direct gives required literal storage priority over cached tag words', t => {
     const size = (1048576 - 8 - 24) / 2
     const source = `

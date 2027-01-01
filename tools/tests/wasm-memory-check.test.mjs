@@ -59,7 +59,7 @@ for (const backend of backends) {
       assert.equal(e.live(), 0n)
       assert.equal(e.texts(12), 6)
       assert.equal(e.values(12), 1)
-      if (backend === 'llvm') assert.deepEqual([e.strings(), e.arrays()], [1n, 1n])
+      assert.deepEqual([e.strings(), e.arrays()], [1n, 1n])
       assert.equal(e.live(), 0n)
       const before = e.total()
       assert.equal(e.task(0), 42)
@@ -84,10 +84,8 @@ for (const backend of backends) {
         assert.equal(guarded.scalar(41), 42)
         assert.deepEqual(counts(guarded), [0n, 0n, 0n, 0n])
         assert.equal(independent.allocate(2), 5)
-        if (kind === 0 || backend === 'llvm') {
-          const action = [guarded.allocate, guarded.texts, guarded.values][kind]
-          assert.throws(() => action(12), WebAssembly.RuntimeError)
-        }
+        const action = [guarded.allocate, guarded.texts, guarded.values][kind]
+        assert.throws(() => action(12), WebAssembly.RuntimeError)
         const balanced = fresh()
         balanced.enter(kind)
         balanced.enter(kind)
@@ -105,6 +103,49 @@ for (const backend of backends) {
     const { build } = project(t, backend, source, true)
     build(false, true)
     assert.equal(build(true).fresh().count(), 0n)
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct counts physical detaches and distinguishes raw ABI buffers from managed values', t => {
+    const source = `
+    import { allocationCount, liveAllocationCount, arrayCloneCount, stringCloneCount } from "std/testing";
+    import { clone } from "std/memory";
+    export native fn total(): u64 => allocationCount();
+    export native fn live(): u64 => liveAllocationCount();
+    export native fn strings(): u64 => stringCloneCount();
+    export native fn arrays(): u64 => arrayCloneCount();
+    export native fn echo(value: string): string => value;
+    fn edit(n: int): int {
+        let original = [[n, n + 1]];
+        const shared = clone(original);
+        if original[0][0] != shared[0][0] { return -1; }
+        original[0][0] += 1;
+        return original[0][0] - shared[0][0];
+    }
+    export native fn repeat(n: int): int {
+        const base = liveAllocationCount();
+        for (let i = 0; i < n; i += 1) {
+            if edit(i) != 1 || liveAllocationCount() != base { return -1; }
+        }
+        return n;
+    }
+    `
+    const { fresh } = project(t, 'direct', source, true).build(true)
+    const e = fresh()
+    assert.equal(e.repeat(250), 250)
+    assert.equal(e.arrays(), 500n)
+    assert.equal(e.live(), 0n)
+    const before = e.total()
+    const ptr = e.cabi_realloc(0, 0, 1, 2)
+    new Uint8Array(e.memory.buffer).set([65, 66], ptr)
+    const result = e.echo(ptr, 2)
+    const [p, n] = new Uint32Array(e.memory.buffer, result, 2)
+    assert.equal(Buffer.from(e.memory.buffer, p, n).toString(), 'AB')
+    e.cabi_post_echo(result)
+    assert.equal(e.strings(), 0n)
+    assert.equal(e.total() - before, 1n)
+    assert.equal(e.live(), 0n)
   })
 }
 

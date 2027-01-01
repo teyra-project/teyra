@@ -65,6 +65,7 @@ produce diagnostics.
 | `@wasm(backend: "llvm")` | `--wasm-backend` | `llvm` or `direct` |
 | `@wasm(optimize: 2)` | `--wasm-opt` | `0` through `3`, `s`, `z` on LLVM |
 | `@wasm(stackBytes: 65536)` | `--wasm-stack` | 1024–524288, multiple of 16 on LLVM |
+| `@wasm(primaryBytes: 16777216)` | `--wasm-primary-bytes` | 1–128 MiB, in 65536-byte increments, on `wasm32-unknown-unknown` |
 | `@wasm(primary: "private")` | `--wasm-primary` | `private` or `export` |
 | `@wasm(features: "bulk-memory,simd128")` | `--wasm-features` | Comma-separated names or `none` |
 | `@wasmMemory(name: "input", initial: 1, maximum: 2)` | `--wasm-memory input:1:2:private` | Page counts and visibility |
@@ -93,7 +94,9 @@ for records, strings, lists, options, variants and results.
 A page holds 64 KiB. Up to 15 extra memories can reserve a combined maximum
 of 2048 pages. Adding a memory enables multi-memory and makes the primary
 memory private by default. Use `primary: "export"` when the host expects
-`memory`. The freestanding primary memory has a separate 1 MiB limit.
+`memory`. The primary memory defaults to a separate 1 MiB maximum.
+`primaryBytes` sets its growth limit, independently of named memories.
+The host may impose a smaller limit.
 
 | `wasm/memory.NAME` operation | Arguments | Result |
 | --- | --- | --- |
@@ -404,16 +407,48 @@ the Component Model and WASI are independent capabilities. Browser support
 for optional proposals varies. See the [Component Model book](https://component-model.bytecodealliance.org/)
 and [canonical ABI](https://github.com/WebAssembly/component-model/blob/main/design/mvp/CanonicalABI.md).
 
+## Checked allocations in a core guest
+
+```sh
+teyra build compiler/tests/fixtures/wasm/guest_memory_check.te --lib --prod \
+  --target wasm32-unknown-unknown --wasm-backend direct --memory-check -o checked.wasm
+```
+
+Both core backends support the allocation, string-copy and array-copy
+counters from `std/testing`. Reading a counter does not allocate. Each
+instance keeps its own counters and nested guards. Closing a guard twice or
+performing a forbidden operation traps. Keep the flag on the build command.
+A guest cannot enable instrumentation in a host through a source directive.
+
+Use `liveAllocationCount()` before and after a workload in the same invocation.
+A core guest can keep resources and pending work across calls and has no
+implicit process exit. A live count can include those resources. Compare
+deltas on the same backend. Direct modules count managed heap blocks and
+payload copies on detachment. Retaining a shared value does not copy it.
+Canonical wire buffers belong to a separate transfer arena. LLVM counts
+successful allocations and reallocations and the clone operations of its
+value runtime. See the [checked guest](compiler/tests/fixtures/wasm/guest_memory_check.te)
+for queries, cancellation and nested guards.
+
 ## Direct value exports
 
 Direct functions can work with records, generic structs, tuples, fixed and
 dynamic arrays, UTF-16 strings, nullable values, data-carrying enums and
 `Result`. Nested copies share storage until a write detaches the affected
 path. The module owns its allocator and releases temporary values at scope
-boundaries, including loop exits and early returns. Its primary memory grows
-up to 16 pages (1 MiB). Static literals, incoming buffers, live values and
-outgoing buffers must fit together. Out-of-bounds access and allocation
-failure trap. Named memories are independent of this allocator.
+boundaries, including loop exits and early returns. When a last reference
+dies, the allocator drops children iteratively. A 100,000-node tree needs
+space for its nodes but does not require 100,000 nested calls. Static data,
+incoming buffers, live values and outgoing buffers must fit together in
+primary memory. Increasing its maximum leaves the static data budget and
+individual canonical transfer limits unchanged. Out-of-bounds access and
+allocation failure trap.
+
+Inside a direct guest, [128-bit integers](compiler/tests/fixtures/wasm/direct_wide.te)
+support checked arithmetic, shifts, decimal formatting, typed JSON and
+[storage across suspension](compiler/tests/fixtures/wasm/guest_wide.te).
+For a core export, split the integer into two `u64` words or use decimal
+text. A 128-bit integer is not a core scalar lane.
 
 Internal functions can return named functions and synchronous closures.
 A closure keeps a snapshot of its captures. Checked callbacks support

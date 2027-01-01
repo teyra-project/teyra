@@ -9,7 +9,7 @@ const cli = process.env.TEYRA || 'teyra'
 const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
 const fixtures = new URL('../../compiler/tests/fixtures/wasm/', import.meta.url)
 
-function project(t, name, backend, main = '') {
+function project(t, name, backend, main = '', { mvp = false } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra-async-control-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const source = readFileSync(new URL(name + '.te', fixtures), 'utf8')
@@ -19,11 +19,14 @@ function project(t, name, backend, main = '') {
   const args = backend === 'native' ? ['run', 'main.te', '--memory-check'] :
     ['build', 'main.te', '--target', 'wasm32-unknown-unknown', '--lib', '--prod',
       '--wasm-backend', backend, '-o', 'guest.wasm']
+  if (mvp) args.push('--wasm-features', 'none')
   const result = spawnSync(cli, args, { cwd, env, encoding: 'utf8', timeout: 120000 })
   assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr)
   if (backend === 'native') return
   const file = join(cwd, 'guest.wasm')
-  if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', file])
+  if (process.env.WASM_TOOLS) {
+    execFileSync(process.env.WASM_TOOLS, mvp ? ['validate', '--features=mvp', file] : ['validate', file])
+  }
   const mod = new WebAssembly.Module(readFileSync(file))
   assert.deepEqual(WebAssembly.Module.imports(mod), [])
   return new WebAssembly.Instance(mod).exports
@@ -37,6 +40,27 @@ function repeat(memory, check) {
 }
 
 if (backends.includes('llvm')) {
+  test('native typed JSON releases nested payloads across errors and cancellation', t => {
+    project(t, 'guest_typed_json', 'native', `fn main() {
+    for (let i = 0; i < 30; i += 1) {
+        if codec() != 1 { panic("typed codec"); }
+        if errors() != 1 { panic("typed errors"); }
+        if projection() != 1 { panic("typed projection"); }
+        for (let mode = 0; mode < 3; mode += 1) {
+            if suspended(mode) != mode { panic("typed async"); }
+        }
+    }
+}`)
+  })
+
+  test('native generic plugin methods release captured interfaces and replies', t => {
+    project(t, 'guest_plugins', 'native', `fn main() {
+    for (let i = 0; i < 30; i += 1) {
+        if probe(0) != 42 || probe(1) != 1 || probe(2) != 2 || probe(3) != 3 { panic("plugin"); }
+    }
+}`)
+  })
+
   test('native joins and borrowed array loops unwind on errors and cancellation', t => {
     project(t, 'guest_join_iteration', 'native', `fn main() {
     for (let i = 0; i < 30; i += 1) {
@@ -79,6 +103,23 @@ if (backends.includes('llvm')) {
 }
 
 for (const backend of backends) {
+  test(backend + ' preserves typed JSON fields, projection, error paths and async ownership on MVP', t => {
+    const guest = project(t, 'guest_typed_json', backend, '', { mvp: true })
+    repeat(guest.memory, () => {
+      assert.equal(guest.codec(), 1)
+      assert.equal(guest.errors(), 1)
+      assert.equal(guest.projection(), 1)
+      for (const mode of [0, 1, 2]) assert.equal(guest.suspended(mode), mode)
+    })
+  })
+
+  test(backend + ' dispatches generic plugin methods from maps and closures across await on MVP', t => {
+    const guest = project(t, 'guest_plugins', backend, '', { mvp: true })
+    repeat(guest.memory, () => {
+      for (const mode of [0, 1, 2, 3]) assert.equal(guest.probe(mode), mode === 0 ? 42 : mode)
+    })
+  })
+
   test(backend + ' joins selection tasks and unwinds borrowed array loops across await', t => {
     const guest = project(t, 'guest_join_iteration', backend)
     repeat(guest.memory, () => {

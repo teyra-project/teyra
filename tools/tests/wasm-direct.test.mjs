@@ -1738,3 +1738,176 @@ for (const backend of backends) {
     }
   })
 }
+
+if (backends.includes('direct')) {
+  for (const features of ['none', 'bulk-memory']) {
+    test('direct searches and copies exact UTF-16 ranges on ' + features, t => {
+      const { e, bytes, read } = canonical(t, features, 'direct_text_ranges.te')
+      const pack = units => bytes(new Uint16Array(units), 2)
+      function check(input, pattern, pos) {
+        const text = String.fromCharCode(...input)
+        const needle = String.fromCharCode(...pattern)
+        const result = e.inspect(...pack(input), ...pack(pattern), pos,
+          text.indexOf(needle, pos), text.lastIndexOf(needle, pos),
+          +text.startsWith(needle, pos), +text.endsWith(needle, pos), text === needle ? 0 : text < needle ? -1 : 1)
+        assert.equal(result, 1, JSON.stringify([input, pattern, pos]))
+      }
+      const alphabet = [0, 1, 0x7fff, 0x8000, 0xd800, 0xdc00, 0xffff, 0, 0xd83d, 0xde00, 0x7f]
+      for (let n = 0; n <= alphabet.length; ++n) {
+        const input = alphabet.slice(0, n)
+        for (let first = 0; first <= n; ++first) {
+          for (let end = first; end <= n; ++end) {
+            const pattern = input.slice(first, end)
+            for (const pos of [-2147483648, first - 1, first, first + 1, end, n, 2147483647]) {
+              check(input, pattern, pos)
+            }
+            const out = e.replay(...pack(input), first, end)
+            const received = new Uint16Array(e.memory.buffer, read(out), read(out + 4))
+            assert.deepEqual([...received], [65, ...pattern, 65, ...pattern])
+            e.cabi_post_replay(out)
+          }
+        }
+      }
+      for (const [start, end] of [[-1, 0], [-3, -1], [4, 3], [0, 12], [12, 12]]) {
+        assert.throws(() => e.replay(...pack(alphabet), start, end), WebAssembly.RuntimeError)
+      }
+      for (const offset of [0, 1, 3, 4, 15, 16, 31, 32, 257, 510]) {
+        const input = Array(513).fill(65)
+        input[offset] = 66
+        const pattern = Array(65).fill(65)
+        pattern[60] = 66
+        for (const pos of [-1, 0, 1, offset, 513]) check(input, pattern, pos)
+      }
+      // Long matching prefixes repeatedly fail just before the tail.
+      // The late match is reached through the checked two-way fallback.
+      for (const size of [63, 128, 129, 513]) {
+        const input = Array(2048).fill(65)
+        const pattern = Array(size).fill(65)
+        pattern[size - 2] = 66
+        check(input, pattern, 0)
+        input[input.length - 2] = 66
+        check(input, pattern, 1)
+      }
+    })
+
+    test('direct counts UTF-16 range copies only for actual writes on ' + features, t => {
+      const e = localCalls(t, 'direct', `@wasm(backend: "direct")
+        import { TextBuilder } from "std/text";
+        import { beginNoArrayClones, endNoArrayClones, beginNoAllocations,
+            endNoAllocations, liveAllocationCount } from "std/testing";
+
+        fn repeated(n: int): string {
+            let result = "a";
+            for (let i = 0; i < n; i += 1) { result = result + result; }
+            return result;
+        }
+
+        export native fn check(n: int): int {
+            const text = repeated(n);
+            const pattern = repeated(5) + "ba";
+            let b = TextBuilder.make();
+            b.reserve(text.length);
+            beginNoAllocations();
+            b.appendRange(text, 1, text.length - 2);
+            const first = text.indexOf(pattern);
+            const last = text.lastIndexOf(pattern);
+            const prefix = text.startsWith(pattern);
+            const suffix = text.endsWith(pattern);
+            const prior = b.build();
+            b.appendRange(prior, 0, 0);
+            endNoAllocations();
+            if first != -1 || last != -1 || prefix || suffix || prior.length != text.length - 3 {
+                return -1;
+            }
+            return b.length();
+        }
+
+        export native fn changedBuilder(): int {
+            let b = TextBuilder.make();
+            b.reserve(64);
+            b.append("abcdef");
+            const prior = b.build();
+            beginNoArrayClones();
+            b.appendRange(prior, 0, 2);
+            endNoArrayClones();
+            return b.length() + prior.length;
+        }
+
+        export native fn longMiss(): int {
+            const text = repeated(12);
+            beginNoAllocations();
+            const first = text.indexOf("zzzzzz", 0);
+            const last = text.lastIndexOf("zzzzzz", text.length);
+            endNoAllocations();
+            return first + last;
+        }
+
+        export native fn live(): u64 => liveAllocationCount();
+      `, ['--memory-check', '--wasm-features', features])
+      for (let i = 6; i <= 10; ++i) {
+        assert.equal(e.check(i), (1 << i) - 3)
+        assert.equal(e.live(), 0n)
+      }
+      assert.equal(e.longMiss(), -2)
+      assert.equal(e.live(), 0n)
+      assert.throws(() => e.changedBuilder(), WebAssembly.RuntimeError)
+    })
+  }
+
+  for (const [relative, call, replacement] of [
+    ['text/index.te', 'match codeUnit(text,index){Ok(value)=>{return value;},Err(error)=>{panic(error);}}', 'return 23;'],
+    ['internal/text_access.te', '=>textCodeUnitPrimitive(text,index);', '=>Ok(23);'],
+    ['collections/index.te', 'arrayReserve(self, capacity);',
+      'if capacity == 4 || capacity == 256 { panic("custom reservation"); } arrayReserve(self, capacity);']
+  ]) {
+    test('direct honors an SDK text range override in ' + relative, t => {
+      const { source, path, command } = project(t)
+      writeFileSync(source, `@wasm(backend: "direct")
+        import { TextBuilder } from "std/text";
+        export native fn search(): int {
+            const text = "abcde";
+            const needle = "zz";
+            if text.indexOf(needle, 1) != 1 { return -1; }
+            if text.lastIndexOf(needle, 2) != 2 { return -2; }
+            if !text.startsWith(needle, 2) { return -3; }
+            if !text.endsWith(needle, 4) { return -4; }
+            return 1;
+        }
+        export native fn longSearch(): int {
+            let text = "a";
+            for (let i = 0; i < 12; i += 1) { text = text + text; }
+            return text.indexOf("zzzzzz", 0);
+        }
+        export native fn copy(): int {
+            let out = TextBuilder.make();
+            out.appendRange("abcdef", 1, 5);
+            return out.finish() == "bcde" ? 1 : 0;
+        }
+      `)
+      const root = join(dirname(source), 'std')
+      cpSync(fileURLToPath(new URL('../../std/', import.meta.url)), root, {
+        recursive: true, filter: p => !['.teyra', 'dist'].includes(basename(p))
+      })
+      const target = join(root, relative)
+      const original = readFileSync(target, 'utf8')
+      assert.equal(original.split(call).length, 2)
+      writeFileSync(target, original.replace(call, replacement))
+      const result = command('direct', ['build', ...args, '--prod', '-o', 'out.wasm'], {
+        TEYRA_STD_SOURCE_DIR: root, TEYRA_STD_BUNDLE: undefined, TEYRA_STD_MANIFEST: undefined
+      })
+      assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+      const module = new WebAssembly.Module(readFileSync(path))
+      const e = new WebAssembly.Instance(module).exports
+      if (relative === 'collections/index.te') {
+        assert.equal(e.search(), -1)
+        assert.throws(() => e.copy(), WebAssembly.RuntimeError)
+        const fresh = new WebAssembly.Instance(module).exports
+        assert.throws(() => fresh.longSearch(), WebAssembly.RuntimeError)
+      } else {
+        assert.equal(e.search(), 1)
+        assert.equal(e.longSearch(), 0)
+        assert.equal(e.copy(), 0)
+      }
+    })
+  }
+}

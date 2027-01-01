@@ -848,6 +848,19 @@ function canonical(t, features = 'none', file = 'direct_abi.te', imports) {
 }
 
 if (backends.includes('direct')) {
+  test('direct MVP computes exact floating remainders including subnormals and signed zero', t => {
+    const e = localCalls(t, 'direct', `@wasm(backend: "direct")
+export native fn doubleRem(x: f64, y: f64): f64 => x % y;
+export native fn singleRem(x: f32, y: f32): f32 { let r = x; r %= y; return r; }
+`, ['--wasm-features', 'none'])
+    const values = [0, -0, 1, -2, 5.5, -5.5, 0.1, 2 ** -149, 2 ** -126, 3.4028234663852886e38,
+      Number.MIN_VALUE, Number.MIN_VALUE * 3, 2 ** -1022, Number.MAX_VALUE, Infinity, -Infinity, NaN]
+    for (const x of values) for (const y of values) {
+      assert.equal(e.doubleRem(x, y), x % y)
+      assert.equal(e.singleRem(x, y), Math.fround(x) % Math.fround(y))
+    }
+  })
+
   test('direct MVP keeps 128-bit arithmetic, decimal text and JSON exact', t => {
     const { e, text, readText } = canonical(t, 'none', 'direct_wide.te')
     const pair = n => [BigInt.asIntN(64, n >> 64n), BigInt.asIntN(64, n)]

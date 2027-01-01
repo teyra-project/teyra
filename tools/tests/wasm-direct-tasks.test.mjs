@@ -84,22 +84,6 @@ const exclusiveCases = [
   ['wholeCapture', [], 42]
 ]
 
-if (backends.includes('direct')) {
-  test('direct dispatches inherited context in FIFO order and recovers after feedback limits', t => {
-    const e = build(t, 'direct', 'dispatch', ['--wasm-features', 'none'])
-    assert.equal(e.open(), 1)
-    repeat(e, () => {
-      for (let mode = 0; mode <= 2; mode++) {
-        assert.equal(e.sequence(mode), 1)
-        assert.equal(e.suspended(mode), 1)
-      }
-      assert.equal(e.synchronous(), 1)
-    })
-    assert.deepEqual([9999, 10000, 2].map(e.feedback), [0, 1, 0])
-    assert.equal(e.close(), 1)
-  })
-}
-
 if (backends.includes('llvm')) {
   test('native exclusive captures preserve caller storage and release every allocation', t => {
     const cwd = mkdtempSync(join(tmpdir(), 'teyra native captures '))
@@ -122,6 +106,20 @@ ${checks.join('\n')}
 }
 
 for (const backend of backends) {
+  test(backend + ' dispatches inherited context in FIFO order and recovers after feedback limits', t => {
+    const e = build(t, backend, 'dispatch', ['--wasm-features', 'none'])
+    assert.equal(e.open(), 1)
+    repeat(e, () => {
+      for (let mode = 0; mode <= 2; mode++) {
+        assert.equal(e.sequence(mode), 1)
+        assert.equal(e.suspended(mode), 1)
+      }
+      assert.equal(e.synchronous(), 1)
+    })
+    assert.deepEqual([9999, 10000, 2].map(e.feedback), [0, 1, 0])
+    assert.equal(e.close(), 1)
+  })
+
   test(backend + ' dispatches asynchronous map values and reduces returned closures across cancellation', t => {
     const e = build(t, backend, 'routes', ['--wasm-features', 'none'])
     repeat(e, () => {

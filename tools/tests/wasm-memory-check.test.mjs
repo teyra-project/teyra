@@ -48,6 +48,45 @@ function project(t, backend, source, mvp, flags = [], std) {
 const counts = e => [e.total(), e.live(), e.strings(), e.arrays()]
 
 for (const backend of backends) {
+  test(backend + ' constructs independent large literal arrays without stack-sized buffers on MVP', t => {
+    const list = (n, item) => JSON.stringify(Array.from({ length: n }, (_, i) => item(i)))
+    const source = `
+import { sleep, runReady, Poll } from "std/tasks";
+import { liveAllocationCount } from "std/testing";
+import native fn end(): void from "wasm/teyra.cabi" as "runtimeEnd";
+fn names(): string[] => ${list(2125, i => i === 2112 ? 'тепло 🌙' : i % 2 ? 'B' : 'A')};
+fn words(): u16[] => ${list(2051, i => i === 2049 ? 65535 : i % 3)};
+fn bytes(): u8[] => ${list(32, i => i)};
+fn flags(): bool[] => ${list(32, i => i % 2 === 0)};
+fn sizes(): f64[] => ${list(32, i => i + 0.5)};
+async fn testTables(index: int): bool {
+    let mutableNames = names();
+    let mutableWords = words();
+    mutableNames[index] = "new";
+    mutableWords[2049] = 2;
+    await sleep(0);
+    const a = names();
+    const b = words();
+    return a[index] == "тепло 🌙" && mutableNames[index] == "new" &&
+        b[2049] == 65535 && mutableWords[2049] == 2 && bytes()[14] == 14 &&
+        flags()[30] && !flags()[29] && sizes()[11] == 11.5;
+}
+export native fn run(index: int): int {
+    const job = testTables(index);
+    const _ = runReady(8);
+    return match job.poll() { Poll.Ready(ok) => ok ? 1 : 0, _ => -1 };
+}
+export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
+    const { fresh } = project(t, backend, source, true).build(true)
+    const a = fresh()
+    const b = fresh()
+    assert.equal(a.run(2112), 1)
+    assert.equal(a.run(2112), 1)
+    assert.equal(a.close(), 0n)
+    assert.equal(b.run(2112), 1)
+    assert.equal(b.close(), 0n)
+  })
+
   test(backend + ' preserves IEEE bits across suspension and handles whole-word counts on MVP', t => {
     const source = `
 import {

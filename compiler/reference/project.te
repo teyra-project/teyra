@@ -11,7 +11,7 @@ import { componentPacket, packetLimit, maximumComponentMembers, maximumComponent
 import { toString } from "std/text";
 import { Span } from "../source";
 import { ReferenceGraph, ReferenceOperation, ReferenceRoot, ReferenceOrigin, ReferenceWrite, ReferenceCall } from "./graph";
-import { sameReferenceLeafInputs, sameReferenceOrigins, sameReferenceWrites } from "./leaf_equivalence";
+import { sameReferenceLeafInputs, sameResolvedCallerShape, sameReferenceOrigins, sameReferenceWrites } from "./leaf_equivalence";
 import { ReferenceOrigins, ReferenceEffects, referenceWork } from "./state";
 import { ReferenceAnalysis, ReferenceAnalysisPlan, ReferenceCallSummary, prepareReferenceAnalysis } from "./analyze";
 import { ReferenceLeafResult, ReferenceLeafAnswer, ReferenceLeafAnswers, referenceLeafGraph, referenceLeafResult, restoreReferenceGraph } from "./leaf_data";
@@ -324,9 +324,15 @@ struct ReferenceSolver {
     work: int = 0;
     polls: int = 0;
     reused: int = 0;
+    // Index only unit IDs from this solve. Serial replay gets a fresh index
+    // and cannot observe provisional results from speculative scheduling.
+    callers: Map<u64, int>;
+    callerNodes: int = maxLeafComparisons;
+    callerOrigins: int = 65536;
+    reusedCallers: int = 0;
 }
 fn ReferenceSolver.make(count: int): Self {
-    let solver = new Self { cached: Map<int, int>.make(), remaining: planCapacity };
+    let solver = new Self { cached: Map<int, int>.make(), remaining: planCapacity, callers: Map<u64, int>.make() };
     solver.summaries.reserve(count);
     solver.published.reserve(count);
     solver.latest.reserve(count);
@@ -340,8 +346,84 @@ fn ReferenceSolver.make(count: int): Self {
     }
     return solver;
 }
+// A large published effect can be read by many small callers. Bound the
+// number of origin comparisons independently of the graph size. Exhaustion
+// only declines reuse; these counters never change analysis work charges.
+fn samePublishedEffects(a: &ReferenceCallSummary, b: &ReferenceCallSummary, remaining: &mut int): bool {
+    if a.returns.length != b.returns.length || a.writes.length != b.writes.length ||
+        a.escapes.length != b.escapes.length { return false; }
+    const count = a.returns.length + a.writes.length + a.escapes.length;
+    if count > remaining { return false; }
+    remaining -= count;
+    for (let i = 0; i < a.writes.length; i += 1) {
+        const values = a.writes[i].values.length;
+        if values != b.writes[i].values.length || values > remaining { return false; }
+        remaining -= values;
+    }
+    return sameReferenceOrigins(a.returns, b.returns) && sameReferenceOrigins(a.escapes, b.escapes) &&
+        sameReferenceWrites(a.writes, b.writes);
+}
+fn finishedTarget(solver: &ReferenceSolver, units: &ReferenceUnit[], groups: &Components, id: int): bool {
+    const unit = &units[id];
+    if groups.recursive[groups.component[id]] || unit.retained != null ||
+        unit.borrowParameter >= 0 || unit.borrowSpan != null { return false; }
+    match &solver.latest[id] {
+        result: ReferenceAnalysis => { return result.failures.length == 0; },
+        null => { return false; },
+    }
+}
+// Only index a caller after every target has published. A finished
+// non-recursive target can never be queued again in this solve. All-stub
+// dependencies belong exclusively to the existing leaf protocol.
+fn readyCaller(solver: &ReferenceSolver, units: &ReferenceUnit[], edges: &DependencyIndex,
+    groups: &Components, current: int): bool {
+    let needsSummary = false;
+    for (let i = edges.calleeOffsets[current]; i < edges.calleeOffsets[current + 1]; i += 1) {
+        const target = edges.callees[i];
+        if !finishedTarget(solver, units, groups, target) { return false; }
+        if !needsSummary && !emptyReferenceStub(units[target]) { needsSummary = true; }
+    }
+    return needsSummary;
+}
+// Open calls and closures use only the published summary selected by their
+// node number. dependencies() resolved all names before solving.
+fn samePublishedInputs(solver: &mut ReferenceSolver, edges: &DependencyIndex, first: int, current: int): bool {
+    const a = edges.calleeOffsets[first]; const b = edges.calleeOffsets[current];
+    const count = edges.calleeOffsets[first + 1] - a;
+    if count != edges.calleeOffsets[current + 1] - b { return false; }
+    for (let i = 0; i < count; i += 1) {
+        if edges.sites[a + i] != edges.sites[b + i] { return false; }
+        const left = edges.callees[a + i]; const right = edges.callees[b + i];
+        if left != right && !samePublishedEffects(solver.published[left], solver.published[right], solver.callerOrigins) {
+            return false;
+        }
+    }
+    return true;
+}
+fn repeatedCaller(solver: &mut ReferenceSolver, units: &ReferenceUnit[], edges: &DependencyIndex, groups: &Components,
+    current: int, execution: &ReferenceExecution): int {
+    const calls = edges.calleeOffsets[current + 1] - edges.calleeOffsets[current];
+    if calls == 0 || execution.cancel != null || groups.recursive[groups.component[current]] { return -1; }
+    const unit = &units[current];
+    const nodes = unit.graph.nodeView().length;
+    if nodes < minimumReuseNodes || nodes > solver.callerNodes || !unit.requiresAnalysis || unit.retained != null ||
+        (unit.sdk && execution.cache != null) || unit.borrowParameter >= 0 || unit.borrowSpan != null ||
+        !readyCaller(solver, units, edges, groups, current) { return -1; }
+    // Nodes, slots and call sites each fit in 17 bits. As for leaves, try
+    // at most one candidate and verify all graph and summary inputs.
+    const key = (u64(nodes) << 34) | (u64(unit.graph.slotCount()) << 17) | u64(calls);
+    const first = solver.callers.get(key) ?? -1;
+    if first >= 0 {
+        solver.callerNodes -= nodes;
+        if units[first].sdk == unit.sdk && finishedTarget(solver, units, groups, first) &&
+            sameResolvedCallerShape(units[first].graph, unit.graph) &&
+            samePublishedInputs(solver, edges, first, current) { return first; }
+    }
+    if first >= 0 || solver.callers.size() < maxLeafShapes { solver.callers.set(key, current); }
+    return -1;
+}
 fn solveBody(solver: &mut ReferenceSolver, units: &ReferenceUnit[], edges: &DependencyIndex, groups: &Components,
-    group: int, current: int): Result<ReferenceAnalysis, string> {
+    group: int, current: int, execution: &ReferenceExecution): Result<ReferenceAnalysis, string> {
     // A leaf has no changing inputs and runs once. Only its completed,
     // successful analysis can be replayed. Missing or failed representatives
     // take the regular path, including under a different component schedule.
@@ -357,6 +439,13 @@ fn solveBody(solver: &mut ReferenceSolver, units: &ReferenceUnit[], edges: &Depe
                 },
                 null => {},
             }
+        }
+    }
+    const caller = repeatedCaller(solver, units, edges, groups, current, execution);
+    if caller >= 0 {
+        match &solver.latest[caller] {
+            prior: ReferenceAnalysis => { solver.reusedCallers += 1; return Ok(clone(prior)); },
+            null => {},
         }
     }
     return summarize(units, solver.plans, solver.cached, solver.remaining, solver.considered,
@@ -381,7 +470,7 @@ fn solveComponent(solver: &mut ReferenceSolver, units: &ReferenceUnit[], depende
         const current = solver.queue[head]; head = (head + 1) % units.length; pending -= 1; solver.queued[current] = 0;
         const analysis: Result<ReferenceAnalysis, string> = match answers.get(current) {
             value: ReferenceLeafResult => Ok(referenceLeafResult(value)),
-            null => solveBody(solver, units, dependents, groups, group, current),
+            null => solveBody(solver, units, dependents, groups, group, current, execution),
         };
         const result = match analysis {
             Ok(value) => { value },
@@ -543,6 +632,10 @@ fn solveProject(units: &ReferenceUnit[], edges: &DependencyIndex, groups: &Compo
     if execution.report && solver.reused > 0 {
         const detail = solver.reused == 1 ? " identical leaf reused" : " identical leaves reused";
         eprint("references: " + toString(solver.reused) + detail);
+    }
+    if execution.report && solver.reusedCallers > 0 {
+        const detail = solver.reusedCallers == 1 ? " equivalent caller reused" : " equivalent callers reused";
+        eprint("references: " + toString(solver.reusedCallers) + detail);
     }
     return Ok(replace(solver.latest, []));
 }

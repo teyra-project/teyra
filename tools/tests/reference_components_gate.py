@@ -30,10 +30,13 @@ def run_suite(exe, root, env):
         retry = "references: retrying components serially" in result.stderr
         assert bool(ran) == (mode == "normal"), (mode, result.stderr)
         assert retry == (mode in fallback), (mode, result.stderr)
-        if mode in ("normal", "fail", "truncated", "errors"):
+        if mode in ("normal", "fail", "truncated", "errors", "serial", "interruptible"):
+            skipped = mode in ("errors", "interruptible")
             reused = re.findall(r"references: (\d+) identical lea(?:f|ves) reused", result.stderr)
-            assert reused == ([] if mode == "errors" else ["1"]), (mode, result.stderr)
-            workers = 2 if mode in ("normal", "errors") else 0
+            assert reused == ([] if skipped else ["1"]), (mode, result.stderr)
+            callers = re.findall(r"references: (\d+) equivalent callers? reused", result.stderr)
+            assert callers == ([] if skipped else ["2"]), (mode, result.stderr)
+            workers = {"normal": 2, "errors": 2, "interruptible": 3}.get(mode, 0)
             assert f"{workers} leaves checked by workers" in result.stderr, (mode, result.stderr)
         assert receipt.exists() == (mode != "cancel" and mode not in fallback), mode
         assert not list(packet_root.glob("teyra-reference-*")), mode

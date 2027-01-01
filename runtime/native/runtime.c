@@ -620,12 +620,32 @@ static void *allocate(size_t n, size_t width) {
 static VStrPayload *str_payload(const uint16_t *data) {
     return (VStrPayload *)((unsigned char *)data-sizeof(VStrPayload));
 }
+/* Large payloads reserve four aligned words after the last UTF-16 unit.
+   A word proves the absence of one unit in an interval. It never stores
+   a string, a pointer, or a positive search result. Readers can use any
+   complete snapshot, even if another reader has since evicted the entry.
+   Literal payloads have no writable extension. */
+enum { STR_RANGE_MIN = 8192, STR_RANGE_SLOTS = 4, STR_RANGE_STEP = 256 };
+typedef struct { _Atomic uint64_t slots[STR_RANGE_SLOTS]; } StrRanges;
+static StrRanges *str_ranges(uint16_t *data,size_t length) {
+    uintptr_t end=(uintptr_t)(data+length);
+    size_t padding=(size_t)(-end)&(_Alignof(StrRanges)-1);
+    return (StrRanges *)((unsigned char *)(data+length)+padding);
+}
+static void str_ranges_reset(uint16_t *data,size_t length) {
+    if(length<STR_RANGE_MIN)return;
+    StrRanges *ranges=str_ranges(data,length);
+    for(unsigned i=0;i<STR_RANGE_SLOTS;i++)atomic_init(&ranges->slots[i],0);
+}
 static uint16_t *str_payload_new(size_t length) {
     size_t units=length?length:1;
-    if(units>(SIZE_MAX-sizeof(VStrPayload))/sizeof(uint16_t))vr_fail(4);
-    VStrPayload *payload=allocate(1,sizeof(VStrPayload)+units*sizeof(uint16_t));
+    size_t extra=length<STR_RANGE_MIN?0:sizeof(StrRanges)+_Alignof(StrRanges)-1;
+    if(units>(SIZE_MAX-sizeof(VStrPayload)-extra)/sizeof(uint16_t))vr_fail(4);
+    VStrPayload *payload=allocate(1,sizeof(VStrPayload)+units*sizeof(uint16_t)+extra);
     atomic_init(&payload->references,1);
-    return (uint16_t *)(payload+1);
+    uint16_t *data=(uint16_t *)(payload+1);
+    str_ranges_reset(data,length);
+    return data;
 }
 static int str_payload_try_retain(const uint16_t *data) {
     VStrPayload *payload=str_payload(data);
@@ -647,11 +667,85 @@ static void str_payload_release(const uint16_t *data) {
 }
 static void str_ensure_unique(VStr *value) {
     VStrPayload *payload=str_payload(value->data);
-    if(atomic_load_explicit(&payload->references,memory_order_acquire)==1)return;
+    if(atomic_load_explicit(&payload->references,memory_order_acquire)==1) {
+        str_ranges_reset(value->data,value->len);
+        return;
+    }
     uint16_t *copy=str_payload_new(value->len);
     if(value->len)memcpy(copy,value->data,value->len*sizeof(uint16_t));
     str_payload_release(value->data);
     value->data=copy;
+}
+/* This prefilter can leave up to one vector block for the regular
+   ordered candidate scan, which checks both ends and the full pattern.
+   memcpy keeps every SIMD load valid for a two-byte aligned source. */
+static inline int str_probe_block(const uint16_t *src,uint16_t unit) {
+#if defined(__clang__) || defined(__GNUC__)
+    typedef uint16_t Units __attribute__((vector_size(16)));
+    Units found={0};
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for(unsigned i=0;i<STR_RANGE_STEP;i+=8) {
+        Units v;
+        memcpy(&v,src+i,sizeof(v));
+        found|=(Units)(v==unit);
+    }
+    uint64_t halves[2];
+    memcpy(halves,&found,sizeof(found));
+    return (halves[0]|halves[1])!=0;
+#else
+    for(unsigned i=0;i<STR_RANGE_STEP;i++)if(src[i]==unit)return 1;
+    return 0;
+#endif
+}
+static size_t str_probe_units(const VStr *s,StrRanges *ranges,size_t from,size_t count,
+                              uint16_t unit,int reverse) {
+    const size_t end=from+count;
+    const unsigned slot=(unit^(unit>>6))&(STR_RANGE_SLOTS-1);
+    size_t rest=count;
+    if(ranges) {
+        const uint64_t span=atomic_load_explicit(&ranges->slots[slot],memory_order_relaxed);
+        if((uint16_t)(span>>48)==unit) {
+            const size_t left=(uint32_t)span;
+            const size_t right=left+(size_t)(uint16_t)(span>>32)*STR_RANGE_STEP;
+            if(reverse && left<end && end<=right)rest=left>from?left-from:0;
+            if(!reverse && left<=from && from<right)rest=right<end?end-right:0;
+        }
+    }
+    const size_t initial=rest;
+    while(rest>=STR_RANGE_STEP) {
+        const uint16_t *base=s->data+(reverse?from+rest-STR_RANGE_STEP:end-rest);
+        if(str_probe_block(base,unit))break;
+        /* Overlap part of the first empty block to align later loads.
+           Never advance past the region we actually inspected. */
+        size_t offset=((uintptr_t)base/sizeof(*base))&31;
+        size_t overlap=reverse?((-offset)&31):offset;
+        rest-=STR_RANGE_STEP-overlap;
+    }
+    if(ranges && initial-rest>=STR_RANGE_MIN/2) {
+        size_t blocks=(count-rest)/STR_RANGE_STEP;
+        if(blocks>UINT16_MAX)blocks=UINT16_MAX;
+        const size_t left=reverse?end-blocks*STR_RANGE_STEP:from;
+        const uint64_t span=((uint64_t)unit<<48)|((uint64_t)blocks<<32)|left;
+        atomic_store_explicit(&ranges->slots[slot],span,memory_order_relaxed);
+    }
+    return rest;
+}
+uint64_t vr_text_skip_empty(const VStr *text,const VStr *pattern,uint64_t start,uint64_t count,int32_t reverse) {
+    if(!pattern->len || text->len>INT32_MAX || start>text->len || count>text->len-start ||
+       pattern->len-1>text->len-start-count)vr_fail(3);
+    if(count<STR_RANGE_MIN)return count;
+    const VStrPayload *payload=str_payload(text->data);
+    StrRanges *ranges=atomic_load_explicit(&payload->references,memory_order_relaxed)==VR_LITERAL_REFERENCES
+        ? NULL : str_ranges(text->data,text->len);
+    size_t rest=str_probe_units(text,ranges,start,count,pattern->data[0],reverse);
+    if(rest>=STR_RANGE_MIN && pattern->len>1) {
+        size_t tail=pattern->len-1;
+        size_t from=start+(reverse?0:count-rest);
+        rest=str_probe_units(text,ranges,from+tail,rest,pattern->data[tail],reverse);
+    }
+    return rest;
 }
 /* String copies reuse header blocks from a bounded per-thread list; the
    runtime end releases it. Dev modules stay synchronous and avoid native TLS,
@@ -2464,6 +2558,8 @@ static VStr *decode_utf8_mode(const unsigned char *src, size_t len, size_t strid
         vr_str_drop(text);
         return NULL;
     }
+    /* The published length can be smaller than the allocated bound. */
+    if(n!=len)str_ranges_reset(text->data,n);
     text->len = n;
     return text;
 }

@@ -262,6 +262,99 @@ static void context_lifetimes(void) {
 /* In particular, passing a high bound does not grant permission to read
    even one byte beyond an earlier terminator. Use exact heap sizes so
    the sanitizer can detect either end of the buffer being crossed. */
+static uint32_t next_range(uint32_t *state) {
+    *state=*state*UINT32_C(1664525)+UINT32_C(1013904223);
+    return *state;
+}
+
+static void long_search_ranges(void) {
+    uint32_t state=97321;
+    uint16_t rare=0xd800;
+    VStr *target=vr_str_new(&rare,1);
+    static const uint16_t values[]={0,0x00ff,0xd800,0xffff,0x0100,4,8,12};
+    for(unsigned pass=0;pass<9;pass++) {
+        size_t n=pass<5?8191+pass:45000+pass;
+        VStr *text=str_new_with_length(n);
+        for(size_t i=0;i<n;i++)text->data[i]=(uint16_t)(33+i%13);
+        assert(vr_text_skip_empty(text,target,0,n,0)<= (n<8192?n:256));
+        VStr *snapshot=vr_str_clone(text);
+        vr_str_set_code_unit(text,20,rare);
+        assert(vr_text_skip_empty(text,target,0,n,0)==n);
+        assert(vr_text_skip_empty(snapshot,target,0,n,0)<= (n<8192?n:256));
+        vr_str_drop(snapshot);
+        assert(vr_text_skip_empty(text,target,0,n,1)<=(n<8192?n:512));
+        vr_str_set(text,(int32_t)n-1,target);
+        assert(vr_text_skip_empty(text,target,0,n,1)==n);
+        for(size_t k=0;k<800;k++) {
+            size_t len=1+next_range(&state)%23;
+            if(k%7==0)vr_str_set_code_unit(text,(int32_t)(next_range(&state)%n),values[(k/7)%8]);
+            VStr *pattern=str_new_with_length(len);
+            for(size_t i=0;i<len;i++)pattern->data[i]=text->data[i];
+            pattern->data[0]=k%3==0?text->data[k%n]:values[k%8];
+            if(len>1)pattern->data[len-1]=values[(k/8)%8];
+            size_t start=next_range(&state)%(n/5);
+            size_t count=n-start-len+1-next_range(&state)%(n/7);
+            for(int r=0;r<2;r++) {
+                size_t rest=vr_text_skip_empty(text,pattern,start,count,r);
+                assert(rest<=count);
+                size_t left=r?start+rest:start, end=r?start+count:start+count-rest;
+                for(size_t i=left;i<end;i++) {
+                    assert(text->data[i]!=pattern->data[0] ||
+                           text->data[i+len-1]!=pattern->data[len-1]);
+                }
+            }
+            vr_str_drop(pattern);
+        }
+        vr_str_drop(text);
+    }
+    /* A literal has a read-only header and no room after its data. */
+    static const struct { VStrPayload refs;uint16_t data[8192]; } literal={{VR_LITERAL_REFERENCES},{0}};
+    VStr fixed={8192,(uint16_t *)literal.data};
+    assert(vr_text_skip_empty(&fixed,target,0,8192,1)<=256);
+    /* UTF-8 decoding can publish a much shorter length than the buffer. */
+    unsigned char multi[24579];
+    for(size_t i=0;i<sizeof(multi);i+=3)memcpy(multi+i,"\xe2\x82\xac",3);
+    VStr *decoded=decode_utf8(multi,sizeof(multi));
+    assert(decoded && decoded->len==8193);
+    assert(vr_text_skip_empty(decoded,target,0,decoded->len,0)<=256);
+    vr_str_set(decoded,0,target);
+    assert(vr_text_skip_empty(decoded,target,0,decoded->len,0)==decoded->len);
+    vr_str_drop(decoded);
+    vr_str_drop(target);
+}
+
+#ifndef _WIN32
+typedef struct { const VStr *source;unsigned seed; } RangeReader;
+static void *range_reader(void *opaque) {
+    const RangeReader *reader=opaque;
+    const VStr *source=reader->source;
+    for(unsigned i=0;i<200;i++) {
+        uint16_t unit=(uint16_t)(4*((i+reader->seed)&3));
+        VStr key={1,&unit};
+        size_t from=(i*37u)%4096;
+        size_t count=source->len-from;
+        size_t rest=vr_text_skip_empty(source,&key,from,count,i&1);
+        assert(rest<=count);
+        const size_t match=10000+unit;
+        assert((i&1)?match<from+rest:match>=source->len-rest);
+    }
+    return NULL;
+}
+static void concurrent_ranges(void) {
+    VStr *text=str_new_with_length(32771);
+    for(size_t i=0;i<text->len;i++)text->data[i]='a';
+    for(unsigned i=0;i<16;i+=4)text->data[10000+i]=(uint16_t)i;
+    pthread_t readers[4];
+    RangeReader args[4];
+    for(unsigned i=0;i<4;i++) {
+        args[i]=(RangeReader){text,i};
+        assert(!pthread_create(readers+i,NULL,range_reader,args+i));
+    }
+    for(unsigned i=0;i<4;i++)assert(!pthread_join(readers[i],NULL));
+    vr_str_drop(text);
+}
+#endif
+
 static void repeated_units(void) {
     const uint16_t units[]={0,0xdfff,'a',0xdbff,0x2026,42,0xffff};
     for(size_t width=1;width<=sizeof(units)/sizeof(*units);width++) {
@@ -363,6 +456,10 @@ int main(void) {
     vr_array_cache_enter();
     short_arrays();
     repeated_units();
+    long_search_ranges();
+#ifndef _WIN32
+    concurrent_ranges();
+#endif
     foreign_text();
     global_lifetimes();
     context_lifetimes();

@@ -416,13 +416,22 @@ def dev_partitions(cli, root):
         parts += [f"export fn block{i}(value: int): int {{", "    let n = value;"]
         parts += [f"    n = add{j}(n);" for j in range(width)]
         (root / f"m{i}.te").write_text("\n".join(parts + ["    return n;", "}", ""]))
-    main = imports + ["fn main(): int {", "    let n = 0;"] + calls
-    (root / "main.te").write_text("\n".join(main + [f"    return n - {count * width};", "}", ""]))
+    # Keep a value wider than one register live across a coroutine suspension.
+    main = imports + ['import { sleep } from "std/tasks";', 'async fn main(): int {',
+                      '    let n = 0;'] + calls
+    main += ['    const wide = (u128(n) << 70) | u128(31);',
+             '    await sleep(0);',
+             f'    if (wide >> 70) != u128({count * width}) || (wide & u128(63)) != u128(31) {{ return 1; }}',
+             f'    return n - {count * width};', '}', '']
+    (root / "main.te").write_text("\n".join(main))
     args = ("build", "main.te", "--dev", "--split-ir", "8", "-o", "probe")
     log = run(root, cli, *args)
     assert "lower dev LLVM" in log and "compile dev objects" in log and "check native stack" in log, log
+    assert "retrying with Clang" not in log, log
     run(root, root / "probe")
-    assert any(f.stat().st_size for f in root.rglob("*.su")), log
+    reports = list(root.rglob("*.su"))
+    assert reports and any(f.stat().st_size for f in reports), log
+    assert all(line.endswith("\tstatic") for f in reports for line in f.read_text().splitlines()), log
 
     # An installed pair may pass a version probe and still reject a pass.
     # The checked driver path must be able to finish the same build.
@@ -441,6 +450,19 @@ def dev_partitions(cli, root):
         (tools / tool).write_text(body + "exec " + shlex.quote(str(cli.parent / "llvm" / tool)) + ' "$@"\n')
         (tools / tool).chmod(0o755)
     log = run(root, other, *args)
+    assert "retrying with Clang" in log and "check native stack" in log, log
+    run(root, root / "probe")
+
+    # Also fail after successful lowering. A cached fallback executable or
+    # stale per-unit object must not hide a change of companion identity.
+    marker = fallback / "selector"
+    (tools / "opt").write_text('#!/bin/sh\nexec ' + shlex.quote(str(cli.parent / "llvm/opt")) + ' "$@"\n')
+    (tools / "clang").write_text(
+        '#!/bin/sh\ncase " $* " in *" -global-isel -mllvm -global-isel-abort=0 "*) touch '
+        + shlex.quote(str(marker)) + '; exit 2;; esac\nexec ' + shlex.quote(str(cli.parent / "llvm/clang"))
+        + ' "$@"\n')
+    log = run(root, other, *args)
+    assert marker.exists() and "compile dev objects" in log, log
     assert "retrying with Clang" in log and "check native stack" in log, log
     run(root, root / "probe")
 

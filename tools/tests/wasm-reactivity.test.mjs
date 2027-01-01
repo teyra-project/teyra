@@ -12,7 +12,7 @@ const effect = new URL('../../compiler/tests/fixtures/wasm/guest_effect.te', imp
 const random = 'wasi:random/random@0.2.0'
 const clock = 'wasi:clocks/monotonic-clock@0.2.0'
 
-function build(t, backend, source, { reject, mvp } = {}) {
+function build(t, backend, source, { reject, mvp, checks } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra-reactivity-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   writeFileSync(join(cwd, 'main.te'), source)
@@ -22,6 +22,7 @@ function build(t, backend, source, { reject, mvp } = {}) {
     ['build', 'main.te', '--lib', '--prod', '--target', 'wasm32-unknown-unknown',
       '--wasm-backend', backend, '-o', 'guest.wasm']
   if (mvp) args.push('--wasm-features', 'none')
+  if (checks) args.push('--memory-check')
   const result = spawnSync(cli, args, { cwd, env, encoding: 'utf8', timeout: 120000 })
   if (reject) {
     assert.notEqual(result.status, 0)
@@ -275,5 +276,49 @@ export native fn probe(): int {
     const item: dyn Label = new Cycle { name: "test", links: [] };
     return item.name.length;
 }`, { reject: /unsupported owned storage/ })
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct reuses cached signal results and delivers moved strings without allocating', t => {
+    const mod = build(t, 'direct', `import { computed, createScope, event, scoped, store } from "std/reactivity";
+import { read, share, writeWith } from "std/memory";
+import { beginNoAllocations, endNoAllocations, beginNoStringClones, endNoStringClones } from "std/testing";
+export native fn probe(): int {
+    const scope = createScope();
+    const values = store(["a", "b"]);
+    const size = computed(() => values.get().length);
+    const bus = event<string>();
+    const total = share(0);
+    scoped(scope, () => {
+        bus.subscribe((text, current) => {
+            writeWith(total, text, (sum, value) => { sum += value.length; });
+        });
+        const _ = values.inspect(v => {});
+        if size.get() != 2 { panic("warmup"); }
+        beginNoAllocations();
+        beginNoStringClones();
+        for (let i = 0; i < 256; i += 1) {
+            const _ = values.inspect(v => { if v.length != 2 { panic("inspect"); } });
+            if size.get() != 2 { panic("get"); }
+            const a = match values.read(v => v.length) { Ok(n) => n, Err(_) => -1 };
+            const b = match size.read(v => v) { Ok(n) => n, Err(_) => -1 };
+            if a != 2 || b != 2 { panic("read"); }
+            let value = i % 2 == 0 ? "first" : "next";
+            bus.emitMove(value);
+        }
+        endNoStringClones();
+        endNoAllocations();
+    });
+    const _ = scope.dispose();
+    return read(total, n => n);
+}`, { mvp: true, checks: true })
+    assert.deepEqual(WebAssembly.Module.imports(mod), [
+      { module: random, name: 'get-random-u64', kind: 'function' }
+    ])
+    const { probe, memory } = new WebAssembly.Instance(mod, {
+      [random]: { 'get-random-u64': () => 521n }
+    }).exports
+    repeat(memory, 20, () => assert.equal(probe(), 1152))
   })
 }

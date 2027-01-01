@@ -1911,3 +1911,35 @@ if (backends.includes('direct')) {
     })
   }
 }
+
+if (backends.includes('direct')) {
+  test('direct preserves managed slots through recursive host callbacks', t => {
+    const code = `@wasm(backend: "direct")
+      import native fn bounce(n: i32): i32 from "wasm/test" as "bounce";
+      import { allocationCount, liveAllocationCount } from "std/testing";
+
+      type Pair = { x: int, y: int };
+      fn hold(n: int): Result<Pair, string> => Ok({ x: n, y: n + 1 });
+
+      export native fn entered(depth: int): int {
+          const token = hold(depth);
+          const inner = unsafe bounce(depth);
+          return match token {
+              Ok(pair) => pair.x == depth && pair.y == depth + 1 ? inner + pair.x : -2000000,
+              Err(_) => -3000000
+          };
+      }
+
+      export native fn total(): u64 => allocationCount();
+      export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = localCalls(t, 'direct', code, ['--memory-check', '--wasm-features', 'none'], {
+      test: { bounce: n => n === 0 ? 123 : e.entered(n - 1) }
+    })
+    for (const depth of [0, 20, 70, 1, 20]) {
+      assert.equal(e.entered(depth), 123 + depth * (depth + 1) / 2)
+      assert.equal(e.live(), 0n)
+    }
+    assert.ok(e.total() > 0n)
+  })
+}

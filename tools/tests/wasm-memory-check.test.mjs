@@ -1231,3 +1231,34 @@ for (const backend of backends) {
     }
   })
 }
+
+if (backends.includes('direct')) {
+  for (const mvp of [true, false]) {
+    test('direct returns managed slots after recursive spills, early exits and cancellation ' + (mvp ? 'MVP' : 'default'), t => {
+      const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_managed_frames.te', import.meta.url), 'utf8')
+      const e = project(t, 'direct', source, mvp).build(true).fresh()
+      assert.equal(e.repeated(1000), 16000)
+      assert.equal(e.recursive(0), 1)
+      assert.equal(e.total(), 0n)
+      // 256 simultaneous results, each containing a two-word record.
+      assert.equal(e.recursive(255), 32896)
+      const spills = e.total()
+      assert.ok(spills > 0n)
+      assert.equal(e.live(), 0n)
+      assert.equal(e.recursive(255), 32896)
+      assert.equal(e.total(), 2n * spills)
+      const size = e.memory.buffer.byteLength
+      for (let i = 0; i < 8; ++i) {
+        assert.equal(e.install(), 1)
+        const live = e.live()
+        assert.ok(live > 0n)
+        assert.equal(e.taskLoop(100), 8900)
+        assert.equal(e.recursive(255), 32896)
+        assert.equal(e.live(), live)
+        assert.equal(e.clear(), 1)
+        assert.equal(e.live(), 0n)
+      }
+      assert.equal(e.memory.buffer.byteLength, size)
+    })
+  }
+}

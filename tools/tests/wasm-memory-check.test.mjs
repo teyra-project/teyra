@@ -48,6 +48,61 @@ function project(t, backend, source, mvp, flags = [], std) {
 const counts = e => [e.total(), e.live(), e.strings(), e.arrays()]
 
 for (const backend of backends) {
+  test(backend + ' preserves IEEE bits across suspension and handles whole-word counts on MVP', t => {
+    const source = `
+import {
+    float32Bits, float32FromBits, float64Bits, float64FromBits,
+    leadingZeros, trailingZeros, populationCount
+} from "std/raw";
+import { sleep, runReady, Poll } from "std/tasks";
+import { liveAllocationCount } from "std/testing";
+import native fn end(): void from "wasm/teyra.cabi" as "runtimeEnd";
+
+async fn check(lo: u32, hi: u64): bool {
+    const x = float32FromBits(lo);
+    const y = float64FromBits(hi);
+    await sleep(0);
+    return float32Bits(x) == lo && float64Bits(y) == hi;
+}
+
+export native fn verify(lo: u32, hi: u64): int {
+    const task = check(lo, hi);
+    const _ = runReady(16);
+    return match task.poll() {
+        Poll.Ready(ok) => ok ? 1 : 0, _ => -1
+    };
+}
+
+export native fn encode32(x: f32): u32 => float32Bits(x);
+export native fn decode64(x: u64): f64 => float64FromBits(x);
+
+export native fn counts(x: u64): int {
+    const l = unsafe leadingZeros(x);
+    const r = unsafe trailingZeros(x);
+    const n = unsafe populationCount(x);
+    return l * 10000 + r * 100 + n;
+}
+
+export native fn close(): u64 {
+    unsafe end();
+    return liveAllocationCount();
+}`
+    const { fresh } = project(t, backend, source, true).build(true)
+    const e = fresh()
+    assert.equal(e.encode32(-1.5) >>> 0, 0xbfc00000)
+    assert.equal(e.decode64(0x4008000000000000n), 3)
+    for (const [lo, hi] of [
+      [0, 0n], [1, 1n], [0x80000000, 0x8000000000000000n],
+      [0x7f800000, 0xfff0000000000000n], [0x7fc0abcd, 0x7ff8000000000123n],
+      [0xff801234, 0xfff0000000000123n]
+    ]) assert.equal(e.verify(lo, hi), 1)
+    assert.equal(e.counts(0n), 646400)
+    assert.equal(e.counts(0x8000000000000004n), 202)
+    assert.equal(e.counts(0x10n), 590401)
+    assert.equal(e.counts(-1n), 64)
+    assert.equal(e.close(), 0n)
+  })
+
   test(backend + ' runs SDK expectations inside guest tasks without a process report descriptor', t => {
     const source = `
 import { expect, checkCount, liveAllocationCount } from "std/testing";

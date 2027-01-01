@@ -48,6 +48,42 @@ function project(t, backend, source, mvp, flags = [], std) {
 const counts = e => [e.total(), e.live(), e.strings(), e.arrays()]
 
 for (const backend of backends) {
+  test(backend + ' runs SDK expectations inside guest tasks without a process report descriptor', t => {
+    const source = `
+import { expect, checkCount, liveAllocationCount } from "std/testing";
+import { sleep, runReady, Poll } from "std/tasks";
+import native fn end(): void from "wasm/teyra.cabi" as "runtimeEnd";
+
+async fn exercise(value: int): int {
+    await sleep(0);
+    expect([value, value + 1]).toBe([5, 6]);
+    expect("a\\u0000b".length).toBe(3);
+    return checkCount();
+}
+
+export native fn run(value: int): int {
+    const job = exercise(value);
+    const _ = runReady(16);
+    return match job.poll() {
+        Poll.Ready(total) => total, _ => -1
+    };
+}
+
+export native fn close(): u64 {
+    unsafe end();
+    return liveAllocationCount();
+}`
+    const { fresh } = project(t, backend, source, true).build(true)
+    const a = fresh()
+    const b = fresh()
+    assert.equal(a.run(5), 2)
+    assert.equal(a.run(5), 4)
+    assert.throws(() => fresh().run(4), WebAssembly.RuntimeError)
+    assert.equal(b.run(5), 2)
+    assert.equal(a.close(), 0n)
+    assert.equal(b.close(), 0n)
+  })
+
   for (const mvp of [true, false]) {
     test(backend + ' keeps memory checks per instance across exports, tasks and cancellation ' + (mvp ? 'MVP' : 'default'), t => {
       const { build, path } = project(t, backend, fixture, mvp)

@@ -9,6 +9,7 @@ extern void *calloc(size_t, size_t);
 extern void *realloc(void *, size_t);
 extern void free(void *);
 
+#define TEYRA_WASM_CHECK_ALLOCATIONS 1
 static uint64_t memory_total, memory_live;
 static uint64_t memory_string_clones, memory_array_clones;
 static uint64_t memory_forbidden, memory_strings_forbidden, memory_arrays_forbidden;
@@ -33,6 +34,11 @@ void vr_test_memory_strings_begin(void) { memory_increment(&memory_strings_forbi
 void vr_test_memory_strings_end(void) { memory_decrement(&memory_strings_forbidden); }
 void vr_test_memory_arrays_begin(void) { memory_increment(&memory_arrays_forbidden); }
 void vr_test_memory_arrays_end(void) { memory_decrement(&memory_arrays_forbidden); }
+
+void vr_test_memory_finish(void) {
+    if (memory_live || memory_forbidden || memory_strings_forbidden || memory_arrays_forbidden)
+        __builtin_trap();
+}
 
 void vr_test_string_clone(void) {
     if (memory_strings_forbidden) __builtin_trap();

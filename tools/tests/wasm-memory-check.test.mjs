@@ -362,8 +362,39 @@ if (backends.includes('direct')) {
   })
 }
 
-if (backends.includes('llvm')) {
-  test('llvm passes computed tuple lengths by value and preserves record field addresses', t => {
+for (const backend of backends) {
+  test(backend + ' checks open memory guards only at final guest shutdown', t => {
+    const source = `
+    import { beginNoAllocations, endNoAllocations, beginNoArrayClones, endNoArrayClones,
+        beginNoStringClones, endNoStringClones } from "std/testing";
+    import native fn shutdown(): void from "wasm/teyra.cabi" as "runtimeEnd";
+    export native fn start(kind: int) {
+        if kind == 1 { beginNoAllocations(); }
+        if kind == 2 { beginNoStringClones(); }
+        if kind == 3 { beginNoArrayClones(); }
+    }
+    export native fn finish(kind: int) {
+        if kind == 1 { endNoAllocations(); }
+        if kind == 2 { endNoStringClones(); }
+        if kind == 3 { endNoArrayClones(); }
+    }
+    export native fn close() { unsafe shutdown(); }
+    `
+    const { fresh } = project(t, backend, source, true).build(true)
+    for (const kind of [1, 2, 3]) {
+      const bad = fresh()
+      const good = fresh()
+      bad.start(kind)
+      good.start(kind)
+      bad.start(kind)
+      bad.finish(kind)
+      assert.throws(() => bad.close(), WebAssembly.RuntimeError)
+      good.finish(kind)
+      good.close()
+    }
+  })
+
+  test(backend + ' passes computed tuple lengths by value and preserves record field addresses', t => {
     const source = `
     import { liveAllocationCount } from "std/testing";
     struct Counts { length: int; count: int; }
@@ -399,15 +430,15 @@ if (backends.includes('llvm')) {
     }
     export native fn live(): u64 => liveAllocationCount();
     `
-    const e = project(t, 'llvm', source, true).build(true).fresh()
+    const e = project(t, backend, source, true).build(true).fresh()
     for (let i = 0; i < 1001; ++i) {
       assert.equal(e.dimensions(i), 1)
       assert.equal(e.live(), 0n)
     }
   })
 
-  test('llvm rejects references and writes to computed tuple lengths', t => {
-    const { build, main, path } = project(t, 'llvm',
+  test(backend + ' rejects references and writes to computed tuple lengths', t => {
+    const { build, main, path } = project(t, backend,
       'export native fn probe(): int { let p = (1, 2); const r = &p.length; return r; }', true)
     build(true, /a reference needs stored source data/)
     assert.ok(!existsSync(path))
@@ -415,7 +446,9 @@ if (backends.includes('llvm')) {
     build(true, /assignment requires a mutable variable, stored field or array element/)
     assert.ok(!existsSync(path))
   })
+}
 
+if (backends.includes('llvm')) {
   test('llvm drops deep Owned lists without allocations after clone, take and into', t => {
     const source = `
     import { owned, into, take, clone, ownedRefMut } from "std/memory";

@@ -8,7 +8,7 @@ import test from 'node:test'
 const cli = process.env.TEYRA || 'teyra'
 const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['direct', 'llvm']
 
-function build(t, backend, name, options = []) {
+function build(t, backend, name, options = [], trace = null) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra guest continuations '))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   if (name === 'pressure') {
@@ -60,8 +60,37 @@ export native fn run(): int {
     execFileSync(process.env.WASM_TOOLS, ['validate', ...mvp, 'guest.wasm'], { cwd })
   }
   const module = new WebAssembly.Module(readFileSync(join(cwd, 'guest.wasm')))
+  if (trace) {
+    assert.deepEqual(WebAssembly.Module.imports(module), [{ module: 'probe', name: 'record', kind: 'function' }])
+    return new WebAssembly.Instance(module, { probe: { record: n => trace.push(n) } }).exports
+  }
   assert.deepEqual(WebAssembly.Module.imports(module), [])
   return new WebAssembly.Instance(module).exports
+}
+
+for (const backend of backends) {
+  for (const mvp of [true, false]) {
+    test(backend + ' finalizes one core instance after its last call ' + (mvp ? 'MVP' : 'default'), t => {
+      const events = []
+      const options = mvp ? ['--wasm-features', 'none', '--memory-check'] : []
+      const e = build(t, backend, 'shutdown', options, events)
+      assert.equal(e.setup(), 42)
+      assert.equal(e.pending(), 1)
+      assert.deepEqual(events, [])
+      e.close()
+      assert.deepEqual(events, [1, 7, 11])
+      assert.throws(() => e.close(), WebAssembly.RuntimeError)
+      assert.deepEqual(events, [1, 7, 11])
+    })
+  }
+
+  test(backend + ' rejects finalization inside a live context', t => {
+    const events = []
+    const e = build(t, backend, 'shutdown', [], events)
+    assert.equal(e.setup(), 42)
+    assert.throws(() => e.inside(), WebAssembly.RuntimeError)
+    assert.deepEqual(events, [])
+  })
 }
 
 function repeat(e, check) {

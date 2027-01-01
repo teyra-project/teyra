@@ -577,7 +577,7 @@ void vr_task_construct_leave(void) {
 }
 int32_t vr_task_observe(const Type *type, void *source) {
     Callback callback = take_callback(type, source);
-    if (observer.type) {
+    if (defaults_closing || observer.type) {
         release_callback(&callback);
         return 0;
     }
@@ -585,6 +585,7 @@ int32_t vr_task_observe(const Type *type, void *source) {
     return 1;
 }
 static uint64_t spawn(const Type *type, const void *source, int stepping) {
+    if (defaults_closing) vr_fail(15);
     Task *task = allocate(1, sizeof(Task));
     uint64_t id = task->id = vr_context_key();
     task->trigger = current ? current->id : 0;
@@ -1074,15 +1075,17 @@ void vr_task_finish(uint64_t mark) {
     }
 }
 
-#ifdef __wasi__
-/* A command owns the instance. Drain outstanding frames and their defers
- * before closing the default contexts used by finish hooks and loan guards. */
-void vr_runtime_end(void) {
+/* A WASI command owns the instance. A freestanding host can request the same
+ * boundary explicitly, after its last call and before releasing the instance.
+ * Never tear down defaults on a per-call WIT task finish. */
+void vr_task_shutdown(void) {
+    if (defaults_closing || context || dispatch_running) vr_fail(14);
     vr_task_finish(1);
     if (observer.type) release_callback(&observer);
     if (context || defaults_closing) vr_fail(14);
     defaults_closing = 1;
     for (Default *entry = defaults; entry; entry = entry->next) {
+        if (entry->closing) vr_fail(14);
         entry->cleanup.value.code.finish(entry->cleanup.value.environment);
         if (context) vr_fail(14);
     }
@@ -1093,5 +1096,11 @@ void vr_runtime_end(void) {
         vr_shared_drop(entry->frame.cell);
         free(entry);
     }
+#ifdef TEYRA_WASM_CHECK_ALLOCATIONS
+    vr_test_memory_finish();
+#endif
 }
+
+#ifdef __wasi__
+void vr_runtime_end(void) { vr_task_shutdown(); }
 #endif

@@ -464,6 +464,9 @@ guestBackends('the guest arena never grants access outside live call storage', {
   write('wrong.te', 'import native fn bad(p:u32):f32 from "wasm/teyra.cabi" as "load32";\n' +
     'export native fn read(p:u32):f32 => unsafe bad(p);')
   fail(/load32 requires/, ...build('wrong'))
+  write('end.te', 'import native fn bad(p:u32):void from "wasm/teyra.cabi" as "runtimeEnd";\n' +
+    'export native fn close() { unsafe bad(0); }')
+  fail(/runtimeEnd requires/, ...build('end'))
   write('bad.te', 'import native fn bad(n:u32):u32 from "wasm/teyra.cabi" as "load99";\n' +
     'export native fn read(n:u32):u32 => unsafe bad(n);')
   fail(/unknown wasm\/teyra\.cabi operation/, ...build('bad'))

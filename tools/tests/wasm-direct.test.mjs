@@ -145,6 +145,38 @@ function localCalls(t, backend, code, options = [], imports) {
 }
 
 for (const backend of backends) {
+  test(backend + ' checks UTF-16 reads through match, propagation and stored Results on MVP', t => {
+    const e = localCalls(t, backend, `@wasm(backend: "direct")
+import { codeUnit } from "std/internal/text_access";
+import { fromCodeUnits } from "std/text";
+import { share, read, write } from "std/memory";
+fn at(trace: &Shared<int>): int { write(trace, n => { n = n * 10 + 1; }); return 0; }
+fn source(trace: &Shared<int>): string { write(trace, n => { n = n * 10 + 2; }); return "A"; }
+fn checked(text: &string, i: int): Result<int, string> => Ok(codeUnit(text, i)?);
+fn reading(text: &string, i: int): int => match codeUnit(text, i) {
+    Err(error) => error == "code unit index out of bounds" ? -1 : -2,
+    Ok(unit) => unit
+};
+export native fn probe(): int {
+    const text = fromCodeUnits([u16(0), u16(0xd888), u16(0xffff)]);
+    if reading(text, 0) != 0 || reading(text, 1) != 0xd888 || reading(text, 2) != 0xffff { return -1; }
+    if reading(text, -1) != -1 || reading(text, 3) != -1 { return -2; }
+    match checked(text, 2) { Ok(u) => { if u != 0xffff { return -3; } }, Err(_) => { return -4; } }
+    match checked(text, -1) {
+        Ok(_) => { return -5; },
+        Err(error) => { if error != "code unit index out of bounds" { return -6; } }
+    }
+    const trace = share(0);
+    match codeUnit(index: at(trace), text: source(trace)) {
+        Ok(u) => { if u != 65 { return -7; } },
+        Err(_) => { return -8; }
+    }
+    const stored = codeUnit(text, 1);
+    return match stored { Ok(u) => u == 0xd888 && read(trace, n => n) == 12 ? 1 : -9, Err(_) => -10 };
+}`, ['--wasm-features', 'none'])
+    for (let i = 0; i < 1001; ++i) assert.equal(e.probe(), 1)
+  })
+
   test(backend + ' honors a baseline override through array growth and overlapping moves', t => {
     const source = `@wasm(backend: "direct", features: "bulk-memory")
 import { shift, unshift } from "std/collections";

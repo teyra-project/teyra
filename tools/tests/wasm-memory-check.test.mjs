@@ -9,7 +9,7 @@ const compiler = process.env.TEYRA || 'teyra'
 const fixture = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_memory_check.te', import.meta.url), 'utf8')
 const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
 
-function project(t, backend, source, mvp) {
+function project(t, backend, source, mvp, flags = []) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra-wasm-checks-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
@@ -19,6 +19,7 @@ function project(t, backend, source, mvp) {
   function build(checked, reject = false) {
     const args = ['build', 'main.te', '--lib', '--prod', '--target', 'wasm32-unknown-unknown',
       '--wasm-backend', backend, '-o', 'guest.wasm']
+    args.push(...flags)
     if (mvp) args.push('--wasm-features', 'none')
     if (checked) args.push('--memory-check')
     const p = spawnSync(compiler, args, { cwd, env, encoding: 'utf8', timeout: 90000 })
@@ -107,6 +108,94 @@ for (const backend of backends) {
 }
 
 if (backends.includes('direct')) {
+  for (const mvp of [true, false]) {
+    test('direct uses stable tags, typed keys and empty callbacks without allocating ' + (mvp ? 'MVP' : 'default'), t => {
+      const source = `
+      import { allocationCount, liveAllocationCount, beginNoAllocations, endNoAllocations } from "std/testing";
+      import { Context } from "std/context";
+      import { Step, spawnStep, runReady } from "std/tasks";
+      enum Mode { Ready, Closed }
+      fn check(items: &string[]) {
+          if items.length != 2 || items[1] != "guest" { panic("stale context"); }
+      }
+      fn swap(old: &string[]) {
+          if !Context<string[]>.typed().set(["new"]) { panic("lost context"); }
+          check(old);
+      }
+      fn shadow(old: &string[]) {
+          const ctx = Context<string[]>.typed();
+          const size = ctx.with(["inner"], () => Context<string[]>.typed().require().length);
+          if size != 1 { panic("inner context"); }
+          check(old);
+      }
+      fn verify() {
+          if !Context<string[]>.typed().inspect(check) { panic("lost active cell"); }
+      }
+      fn testKeys(sync: int): int {
+          beginNoAllocations();
+          let tag = Mode.Ready;
+          for (let i = 0; i < 9; i += 1) {
+              tag = tag == Mode.Ready ? Mode.Closed : Mode.Ready;
+              if Context<int>.typed().has() != (sync == 0)
+                  || Context<int>.typedLocal().has() != (sync == 1)
+                  || Context<int>.typedSync().has() != (sync == 2) { panic("key alias"); }
+          }
+          endNoAllocations();
+          return tag == Mode.Closed ? 10 : -1;
+      }
+      fn exercise(): int {
+          const task = spawnStep(() => Step.Pending);
+          task.onFinish(verify);
+          const _ = runReady(1);
+          beginNoAllocations();
+          verify();
+          if !task.cancel() { panic("lost task"); }
+          endNoAllocations();
+          const ctx = Context<string[]>.typed();
+          if !ctx.inspect(shadow) || !ctx.set(["new"]) { return -2; }
+          return ctx.require().length;
+      }
+      export native fn total(): u64 => allocationCount();
+      export native fn live(): u64 => liveAllocationCount();
+      export native fn keys(): int {
+          const a = Context<int>.typed().with(1, () => testKeys(0));
+          const b = Context<int>.typedLocal().with(2, () => testKeys(1));
+          const c = Context<int>.typedSync().with(3, () => testKeys(2));
+          return a + b + c;
+      }
+      export native fn writeDuringRead(): int {
+          const ctx = Context<string[]>.typed();
+          return ctx.with(["hello", "guest"], () => ctx.inspect(swap) ? 1 : -1);
+      }
+      export native fn checkTasks(): int {
+          const ctx = Context<string[]>.typed();
+          if ctx.inspect(check) || ctx.has() { return -1; }
+          return ctx.with(["hello", "guest"], exercise);
+      }`
+      const e = project(t, 'direct', source, mvp).build(true).fresh()
+      for (let i = 0; i < 100; ++i) {
+        assert.equal(e.keys(), 30)
+        assert.equal(e.checkTasks(), 1)
+        assert.equal(e.live(), 0n)
+      }
+      assert.ok(e.total() > 0n)
+      assert.throws(() => e.writeDuringRead(), WebAssembly.RuntimeError)
+    })
+  }
+
+  test('direct gives required literal storage priority over cached tag words', t => {
+    const size = (1048576 - 8 - 24) / 2
+    const source = `
+    enum Mode { On, Off }
+    export native fn length(enabled: int): int {
+        const mode = enabled == 1 ? Mode.On : Mode.Off;
+        return mode == Mode.On ? "${'a'.repeat(size)}".length : 0;
+    }`
+    const instance = project(t, 'direct', source, true, ['--wasm-primary-bytes', '2097152']).build(true).fresh()
+    assert.equal(instance.length(0), 0)
+    assert.equal(instance.length(1), size)
+  })
+
   test('direct counts physical detaches and distinguishes raw ABI buffers from managed values', t => {
     const source = `
     import { allocationCount, liveAllocationCount, arrayCloneCount, stringCloneCount } from "std/testing";

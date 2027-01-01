@@ -39,7 +39,7 @@ pub(super) fn process(op: &str, request: &Value, bytes: &[u8]) -> Result<Reply> 
         .map_err(|e| format_err!("{e:#}"))?;
     if op == "bindings" {
         let source = if let Some(guest) = request["guest"].as_str().filter(|s| !s.is_empty()) {
-            crate::bindings::guest::generate(&package, world, guest)?
+            crate::bindings::guest::generate(&package, world, guest)?.0
         } else {
             crate::bindings::generate(&package, world)?
         };
@@ -56,8 +56,8 @@ pub(super) fn process(op: &str, request: &Value, bytes: &[u8]) -> Result<Reply> 
     );
     let (mut core, encoding) =
         if let Some(guest) = request["guest"].as_str().filter(|s| !s.is_empty()) {
-            let source = crate::bindings::guest::generate(&package, world, guest)?;
-            (guest_core(bytes, &source)?, StringEncoding::UTF16)
+            let (source, encoding) = crate::bindings::guest::generate(&package, world, guest)?;
+            (guest_core(bytes, &source)?, encoding)
         } else {
             (bytes.to_vec(), StringEncoding::UTF8)
         };

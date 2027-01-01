@@ -57,7 +57,7 @@ fn main() -> Result<()> {
         (r, w)
     };
     let source = if let Some(module) = guest {
-        bindings::guest::generate(&r, selected, &module)?
+        bindings::guest::generate(&r, selected, &module)?.0
     } else {
         bindings::generate(&r, selected)?
     };

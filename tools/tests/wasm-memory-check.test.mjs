@@ -1252,6 +1252,53 @@ if (backends.includes('llvm')) {
     }
   })
 
+  test('llvm drops a long acyclic chain of separately checked Shared payloads', t => {
+    const links = Array.from({ length: 24 }, (_, i) =>
+      `struct Link${i} { cell: Shared<${i ? 'Link' + (i - 1) : 'Leaf'}>; }`).join('\n')
+    const values = Array.from({ length: 24 }, (_, i) =>
+      `const layer${i} = share(new Link${i} { cell: ${i ? 'layer' + (i - 1) : 'leaf'} });`).join('\n')
+    const source = `
+    import { share, downgrade, upgrade } from "std/memory";
+    import { liveAllocationCount } from "std/testing";
+    struct Leaf { id: int; }
+    ${links}
+    fn chain(n: int): Weak<Leaf> {
+        const leaf = share(new Leaf { id: n });
+        const view = downgrade(leaf);
+        ${values}
+        if upgrade(view) == null { panic("chain dropped early"); }
+        return view;
+    }
+    export native fn probe(n: int): int {
+        const view = chain(n);
+        return upgrade(view) == null ? n : -1;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    const size = e.memory.buffer.byteLength
+    for (let i = 0; i < 250; ++i) {
+      assert.equal(e.probe(i), i)
+      assert.equal(e.live(), 0n)
+    }
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+
+  test('llvm rejects a strong back edge through an array of optional Shared records', t => {
+    const source = `
+    import { share } from "std/memory";
+    struct Row { boxes: Layout[]; }
+    struct Layout { deferred: Shared<Row> | null; }
+    export native fn probe(): int {
+        const row = share(new Row { boxes: [] });
+        return 1;
+    }
+    `
+    const { build, path } = project(t, 'llvm', source, true)
+    build(true, /unsupported owned storage in (?:Row|Layout)\. .*Shared.*Weak.*Owned/)
+    assert.ok(!existsSync(path))
+  })
+
   test('llvm keeps recursive strong storage rejected even with a weak parent field', t => {
     const source = `
     import { share } from "std/memory";

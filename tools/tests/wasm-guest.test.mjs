@@ -460,6 +460,52 @@ guestBackends('the guest arena never grants access outside live call storage', {
   fail(/unknown wasm\/teyra\.cabi operation/, ...build('bad'))
 })
 
+guestBackends('guest UTF-16 copies validate both ends before accessing the transfer arena', {}, (t, backend) => {
+  const { cwd, ok, write, build } = project(t, backend)
+  write('text.te', `
+import { readGuestUtf16, writeGuestUtf16 } from "std/interop/wasm/guest";
+import native fn alloc(n: u32): u32 from "wasm/teyra.cabi" as "allocate";
+import native fn rewind(n: u32): void from "wasm/teyra.cabi" as "rewind";
+export native fn allocate(n: u32): u32 => unsafe alloc(n);
+export native fn reset(): void => unsafe rewind(u32(0));
+export native fn copy(src: u32, count: u32, dest: u32): u32 {
+    const text = unsafe readGuestUtf16(src, count);
+    unsafe writeGuestUtf16(dest, &text);
+    return u32(text.length);
+}`)
+  for (const features of (backend === 'direct' ? ['none', 'bulk-memory'] : ['bulk-memory'])) {
+    ok(...build('text', '--wasm-features', features))
+    const module = new WebAssembly.Module(readFileSync(join(cwd, 'text.wasm')))
+    assert.deepEqual(WebAssembly.Module.imports(module), [])
+    const { memory, allocate, copy, reset } = new WebAssembly.Instance(module).exports
+    const trap = f => assert.throws(f, WebAssembly.RuntimeError)
+    const p = allocate(131072)
+    // Exercise the maximum count, an odd offset, embedded zeroes and lone
+    // surrogates. Partially overlapping destinations must see an owned copy.
+    const bytes = () => new Uint8Array(memory.buffer, p, 131072)
+    bytes().fill(0x53)
+    const raw = [0, 0xd8, 0, 0, 0, 0xdc, 0x3d, 0xd8, 0x80, 0xde]
+    bytes().set(raw, 1)
+    assert.equal(copy(p + 1, 5, p + 3), 5)
+    assert.deepEqual([...bytes().slice(3, 13)], raw)
+    const full = bytes().slice()
+    assert.equal(copy(p, 65536, p), 65536)
+    assert.deepEqual(bytes(), full)
+    assert.equal(copy(-1, 0, -1), 0)
+    const size = memory.buffer.byteLength
+    for (let i = 0; i < 256; i++) assert.equal(copy(p, 128, p), 128)
+    assert.equal(memory.buffer.byteLength, size)
+    for (const start of [0, -1, -3, p - 1, p + 131069]) {
+      trap(() => copy(start, 2, p))
+      trap(() => copy(p, 2, start))
+      assert.deepEqual(bytes(), full)
+    }
+    for (const count of [65537, -1, 0x80000001]) trap(() => copy(p, count, p))
+    reset()
+    trap(() => copy(p, 1, p))
+  }
+})
+
 test('direct guest allocation keeps live bytes separate from values and clears rewound storage', t => {
   const { cwd, ok, write, build } = project(t, 'direct')
   write('memory.te', `

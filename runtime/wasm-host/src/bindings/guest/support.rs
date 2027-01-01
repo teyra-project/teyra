@@ -163,12 +163,7 @@ pub(super) const TEXT: &str = r#"fn _code(text: &string, i: int): u32 {
 pub(super) const STRING: &str = r#"fn _getString(p: u32): string {
     const addr = _load32(p);
     const count = _load32(p + 4);
-    if count > 65536 { _invalid(); }
-    let units: u16[] = [];
-    for (let i = 0; i < int(count); i += 1) {
-        units.push(u16(_load16(addr + u32(i) * 2)));
-    }
-    return fromCodeUnits(units);
+    return unsafe _readGuestUtf16(addr, count);
 }
 
 fn _putString(p: u32, value: &string) {
@@ -177,9 +172,7 @@ fn _putString(p: u32, value: &string) {
     const addr = _allocate(size * 2);
     _store32(p, addr);
     _store32(p + 4, size);
-    for (let i = 0; i < value.length; i += 1) {
-        _store16(addr + u32(i) * 2, _code(value, i));
-    }
+    unsafe _writeGuestUtf16(addr, value);
 }
 
 "#;

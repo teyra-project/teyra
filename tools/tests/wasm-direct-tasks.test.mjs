@@ -11,7 +11,30 @@ const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND]
 function build(t, backend, name, options = []) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra guest continuations '))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
-  if (name === 'arguments') {
+  if (name === 'pressure') {
+    // The prefix creates far more local temporaries than the private heap
+    // can hold for 256 parked frames. Only the sum and Future cross await.
+    const prefix = '    value += 1;\n'.repeat(512)
+    writeFileSync(join(cwd, 'main.te'), `
+import { Future, Poll, deferred, runReady, hasPendingTasks } from "std/tasks";
+async fn park(gate: Future<int>, n: int): int {
+    let value = n;
+${prefix}
+    return value + (await gate);
+}
+fn run(): int => match runReady(1024) {Ok(n) => n, Err(_) => -1};
+export native fn pressure(): int {
+    const gate = deferred<int>();
+    let jobs: Future<int>[] = [];
+    for (let i = 0; i < 256; i += 1) { jobs.push(park(gate.future(), i)); }
+    if run() != 256 || run() != 0 || !gate.resolve(1) || run() != 256 || hasPendingTasks() {return -1;}
+    let total = 0;
+    for (let i = 0; i < jobs.length; i += 1) {
+        match jobs[i].poll() { Poll.Ready(n) => {total += n;}, _ => {return -2;} }
+    }
+    return total;
+}`)
+  } else if (name === 'arguments') {
     // Use the checked native regression with a synchronous core entrypoint.
     const source = new URL('../../tests/fixtures/asynchronous/scoped_async_owned_arguments.te', import.meta.url)
     const body = readFileSync(source, 'utf8').replace('    sleep', '    runReady, Poll, sleep')
@@ -60,6 +83,7 @@ for (const backend of backends) {
       assert.equal(e.nested(0), 0)
       assert.equal(e.nested(-1), 0)
       assert.equal(e.nested(10), 24)
+      assert.equal(e.widths(), 697)
     })
   })
 
@@ -96,6 +120,14 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('direct')) {
+  test('direct keeps only live values in 256 simultaneous continuations', t => {
+    const e = build(t, 'direct', 'pressure')
+    assert.equal(e.pressure(), 256 * 513 + (255 * 256) / 2)
+    const size = e.memory.buffer.byteLength
+    assert.equal(e.pressure(), 256 * 513 + (255 * 256) / 2)
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+
   test('direct isolates incoming and returned canonical buffers from parked tasks', t => {
     const e = build(t, 'direct', 'transfer')
     const alloc = (size, alignment = 1) => e.cabi_realloc(0, 0, alignment, size)

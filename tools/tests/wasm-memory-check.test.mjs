@@ -1580,6 +1580,37 @@ if (backends.includes('llvm')) {
     assert.ok(!existsSync(path))
   })
 
+  test('llvm reuses disjoint guest record assembly temporaries across fallible statements', t => {
+    const steps = Array.from({ length: 78 }, (_, i) =>
+      `total += weight(packet(${i}, bad)?);`
+    ).join('\n        ')
+    const source = `
+    import { liveAllocationCount } from "std/testing";
+    import { toString } from "std/text";
+    struct Packet { id: int; pad: int[12]; label: string; }
+    fn packet(n: int, bad: int): Result<Packet, string> {
+        if n == bad { return Err(toString(n)); }
+        return Ok(new Packet {
+            id: n, pad: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], label: toString(n)
+        });
+    }
+    fn weight(x: &Packet): int => x.label == toString(x.id) && x.pad[11] == 11 ? x.id : -50000;
+    fn batch(bad: int): Result<int, string> {
+        let total = 0;
+        ${steps}
+        return Ok(total);
+    }
+    export native fn probe(n: int): int => match batch(n) {
+        Ok(v) => v, Err(e) => e == toString(n) ? -1 : -2
+    };
+    export native fn live(): u64 => liveAllocationCount();`
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (const n of [-1, 0, 1, 38, 77, 78, 0, -1]) {
+      assert.equal(e.probe(n), n >= 0 && n < 78 ? -1 : 3003)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
   test('llvm reuses record assembly space for nested records larger than 1 KiB', t => {
     const steps = Array.from({ length: 10 }, (_, i) =>
       `total += read(new Wide { first: n + ${i}, row: clone(seed), end: new End { delta: ${i + 1} } });`

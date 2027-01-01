@@ -1981,7 +1981,17 @@ if (backends.includes('llvm')) {
 
   test('llvm checks cached core IR and keeps standalone closure objects separate', t => {
     const fixture = new URL('../../compiler/tests/fixtures/build01/mobile_library.te', import.meta.url)
-    const source = readFileSync(fixture, 'utf8')
+    // Include checked leaf functions of different lengths. Stripping the
+    // locations before selecting guards could turn a long body into a
+    // short one and change whether it gets an entry check.
+    const leaves = [12, 18, 24].map(n => `
+      export native fn add${n}(value: int): int {
+          let total = 0;
+          ${'total += value;\n'.repeat(n)}
+          return total;
+      }
+    `)
+    const source = readFileSync(fixture, 'utf8') + leaves.join('\n')
     const { main, path } = project(t, 'llvm', source, true)
     const cwd = dirname(main)
     const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
@@ -1996,7 +2006,9 @@ if (backends.includes('llvm')) {
       const log = run('build', 'guest.wasm', ...flags)
       const module = new WebAssembly.Module(readFileSync(path))
       assert.deepEqual(WebAssembly.Module.imports(module), [])
-      assert.equal(new WebAssembly.Instance(module).exports.mobile_increment(7), 8)
+      const e = new WebAssembly.Instance(module).exports
+      assert.equal(e.mobile_increment(7), 8)
+      for (const n of [12, 18, 24]) assert.equal(e['add' + n](3), n * 3)
       return log
     }
     const cache = join(cwd, '.teyra', 'build')
@@ -2008,10 +2020,24 @@ if (backends.includes('llvm')) {
     assert.ok(readFileSync(join(linked, 'native-object'), 'utf8').startsWith(receipt))
     const ir = readFileSync(program, 'utf8')
     assert.match(ir, /__teyra_closure_drop/)
+    assert.doesNotMatch(ir, /!dbg |!llvm\.dbg\.cu|call void @llvm\.dbg\./)
+    assert.equal(WebAssembly.Module.customSections(new WebAssembly.Module(readFileSync(path)), '.debug_info').length, 0)
     assert.match(build('--prod'), /cached /)
+    assert.match(build(), /built /)
+    const debug = readFileSync(join(entry(), 'native', 'program.ll'), 'utf8')
+    assert.match(debug, /!DILocation\(/)
+    const withoutDebug = debug
+      .replace(/^  call void @llvm\.dbg\.declare\([^\n]*\n/gm, '')
+      .replace(/, !dbg !\d+$/gm, '')
+      .replace(/ !dbg !\d+ \{$/gm, ' {')
+      .replace(/^!(?:llvm\.(?:dbg\.cu|module\.flags)|(?!4 )\d+) = [^\n]*\n/gm, '')
+    assert.equal(ir, withoutDebug)
+    assert.equal(WebAssembly.Module.customSections(new WebAssembly.Module(readFileSync(path)), '.debug_info').length, 1)
+    assert.match(build(), /cached /)
     run('emit-ir', 'standalone.ll')
     const separate = readFileSync(join(cwd, 'standalone.ll'), 'utf8')
     assert.doesNotMatch(separate, /__teyra_closure_drop/)
+    assert.match(separate, /!DILocation\(/)
     assert.match(separate, /vobj_drop_/)
     assert.match(build('--dev'), /built /)
     const published = entry()
@@ -2028,6 +2054,7 @@ if (backends.includes('llvm')) {
     const checked = join(entry(), 'native', 'program.ll')
     const instrumented = readFileSync(checked, 'utf8')
     assert.notEqual(instrumented, ir)
+    assert.doesNotMatch(instrumented, /!dbg |!llvm\.dbg\.cu|call void @llvm\.dbg\./)
     assert.match(build('--prod', '--memory-check'), /cached /)
     writeFileSync(checked, ir)
     assert.match(build('--prod', '--memory-check'), /built /)

@@ -123,6 +123,10 @@ const typed = [
     ['--result-output', 'select'], 'select(-1)', 'err(7)'],
   ['string', 'export native fn units(s:string):i32 => s.length;', ['--string-input', 'units'],
     'units("a🪐Ю")', '4'],
+  ['string-cow', 'import { clone } from "std/memory";\n' +
+    'export native fn edit(s:string):i32 { const before=clone(s); s[0]="Ю"; ' +
+    'return before=="a🪐" && s=="Ю🪐" ? s.length : -1; }',
+    ['--string-input', 'edit', '--wasm-backend', 'llvm'], 'edit("a🪐")', '3'],
   ['both', 'export native fn units(s:string):Result<i32,i32>{ if s.length==0 {return Err(7);} return Ok(s.length); }',
     ['--string-input', 'units', '--result-output', 'units'], 'units("🪐")', 'ok(2)'],
   ['wasi', 'fn main():int => 0;', ['--wasi-command'], '', '']

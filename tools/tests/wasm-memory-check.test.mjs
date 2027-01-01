@@ -363,6 +363,84 @@ if (backends.includes('direct')) {
 }
 
 for (const backend of backends) {
+  test(backend + ' rejects semantic clones but permits moves, views and fresh results in no-clone regions', t => {
+    const source = `
+    import { beginNoStringClones, endNoStringClones, beginNoArrayClones, endNoArrayClones,
+        liveAllocationCount, stringCloneCount, arrayCloneCount } from "std/testing";
+    import { clone } from "std/memory";
+
+    struct Label { value: string; parts: int[]; }
+    fn arrayValue(xs: int[]): int => xs.length;
+    fn stringValue(s: string): int => s.length;
+    fn arrayView(xs: &int[]): int => xs.length;
+    fn stringView(s: &string): int => s.length;
+    fn view(s: &string): int => stringValue(s);
+    fn ownedValue(): string => "hello";
+    fn moveText(x: &move string): string => x;
+    fn moveGeneric<T>(x: &move T): T => x;
+    fn moveBlock(x: &move string): string { return x; }
+    fn plain(x: string): string => x;
+    fn borrowed(x: &string): string => x;
+    fn localVal(): string { let x = "hello"; return x; }
+    export native fn run(n: int, block: bool): int {
+        const text = "hello";
+        let values = [1,2];
+        const item = new Label {value: "hello", parts: [1,2]};
+        if block { beginNoStringClones(); beginNoArrayClones(); }
+        defer { if block { endNoArrayClones(); endNoStringClones(); } }
+        if n == 0 { return stringValue(text); }
+        if n == 1 { return arrayValue(values); }
+        if n == 2 { return clone(text).length; }
+        if n == 3 { return clone(values).length; }
+        if n == 4 { return stringView(text) + arrayView(values); }
+        if n == 5 { return stringValue("hello") + arrayValue([1,2]); }
+        if n == 6 { return stringValue(item.value); }
+        if n == 7 { return view(text); }
+        if n == 8 { const copy = text; return copy.length; }
+        if n == 9 { return stringValue(ownedValue()); }
+        if n == 10 { return stringValue(values[0] == 1 ? text : ""); }
+        if n == 11 { return stringValue(text + ""); }
+        if n == 12 { return stringValue(values[0] == 2 ? text : "ok"); }
+        if n == 13 { return stringView(item.value); }
+        if n == 14 { const xs = [text]; return xs[0].length; }
+        if n == 15 { let copy = "new"; copy = text; return copy.length; }
+        if n == 16 { const ref = &text; return ref.length; }
+        if n == 17 { const word = new Label {value: text, parts: []}; return word.value.length; }
+        if n == 18 { const xs = ["hey"]; return stringValue(xs[0]); }
+        if n == 19 { const xs = ["hey"]; return stringView(xs[0]); }
+        if n == 20 { return moveText(text).length; }
+        if n == 21 { return moveGeneric(text).length; }
+        if n == 22 { return moveBlock(text).length; }
+        if n == 23 { return plain("hello").length; }
+        if n == 24 { return borrowed(text).length; }
+        if n == 25 { return localVal().length; }
+        return -1;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    export native fn strings(): u64 => stringCloneCount();
+    export native fn arrays(): u64 => arrayCloneCount();
+    `
+    const { fresh } = project(t, backend, source, true).build(true)
+    const copies = new Set([0, 2, 3, 6, 7, 8, 10, 14, 15, 17, 18, 24])
+    const expected = [5, 2, 5, 2, 7, 7, 5, 5, 5, 5, 5, 5, 2, 5, 5, 5, 5, 5, 3, 3, 5, 5, 5, 5, 5, 5]
+    for (const [i, value] of expected.entries()) {
+      const guest = fresh()
+      assert.equal(guest.run(i, 0), value, 'result for case ' + i)
+      assert.equal(guest.live(), 0n)
+      // The direct backend can still share the payload. Only a real
+      // detach increments the counters, covered separately below.
+      const physical = backend === 'llvm' && copies.has(i)
+      assert.equal(guest.strings(), physical && i !== 3 ? 1n : 0n)
+      assert.equal(guest.arrays(), physical && i === 3 ? 1n : 0n)
+      if (copies.has(i)) {
+        assert.throws(() => guest.run(i, 1), WebAssembly.RuntimeError, 'copy for case ' + i)
+      } else {
+        assert.equal(guest.run(i, 1), value, 'move or read for case ' + i)
+        assert.equal(guest.live(), 0n)
+      }
+    }
+  })
+
   test(backend + ' refuses local and synchronous defaults and releases rejected captures', t => {
     const source = `
     import { Context } from "std/context";

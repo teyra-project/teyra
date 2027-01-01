@@ -868,6 +868,98 @@ if (backends.includes('llvm')) {
     assert.ok(!existsSync(path))
   })
 
+  test('llvm shares tag assembly storage across mutually exclusive returns and recursive propagation', t => {
+    const branches = Array.from({ length: 48 }, (_, i) =>
+      `if n == ${i} { return Err("case-${i}"); }`).join('\n        ')
+    const source = `
+    import { clone, read, write, share } from "std/memory";
+    import { liveAllocationCount } from "std/testing";
+    import { toString } from "std/text";
+    struct Report { text: string; data: int[24]; }
+    fn select(n: int): Result<Report, string> {
+        ${branches}
+        return Ok(new Report { text: "ready", data: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] });
+    }
+    fn visit(n: int, depth: int, log: Shared<int>): Result<Report, string> {
+        defer {
+            const other = select(99);
+            match other {
+                Ok(report) => { write(log, value => { value += report.data[1]; }); },
+                Err(_) => { panic("deferred return"); }
+            }
+        }
+        if depth == 0 { return select(n); }
+        let item = visit(n, depth - 1, clone(log))?;
+        item.data[0] += depth;
+        return Ok(item);
+    }
+    export native fn probe(n: int): int {
+        const log = share(0);
+        const result = visit(n, 3, clone(log));
+        const after = select(47);
+        if read(log, value => value) != 4 { return -1; }
+        match after { Ok(_) => { return -2; }, Err(e) => { if e != "case-47" { return -3; } } }
+        return match result {
+            Ok(item) => (n >= 48 && item.text == "ready" && item.data[0] == 6 && item.data[23] == 23) ? 1 : -4,
+            Err(e) => e == "case-" + toString(n) ? 1 : -5
+        };
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (let i = 0; i < 1001; ++i) {
+      assert.equal(e.probe(i % 51), 1)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
+  test('llvm reuses the result reader across checked propagation of large errors', t => {
+    const calls = Array.from({ length: 24 }, (_, i) => `total += fetch(n, ${i})?;`).join('\n        ')
+    const source = `
+    import { liveAllocationCount } from "std/testing";
+    struct Failure { label: string; data: int[24]; }
+    fn fetch(n: int, step: int): Result<int, Failure> {
+        if n == step { return Err(new Failure { label: "bad", data: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] }); }
+        return Ok(step + 1);
+    }
+    fn run(n: int): Result<int, Failure> {
+        let total = 0;
+        ${calls}
+        return Ok(total);
+    }
+    export native fn probe(n: int): int {
+        return match run(n) { Ok(value) => value, Err(e) => e.label == "bad" ? -e.data[23] : -1 };
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (let n = 0; n < 1001; ++n) {
+      assert.equal(e.probe(n % 25), n % 25 === 24 ? 300 : -24)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
+  test('llvm rejects a genuinely oversized stack frame and preserves the last good guest', t => {
+    const { build, main, path } = project(t, 'llvm', 'export native fn probe(): int => 42;', true)
+    const { bytes } = build(true)
+    const stamp = statSync(path, { bigint: true }).mtimeNs
+    const values = Array.from({ length: 1152 }, (_, i) => i).join(', ')
+    writeFileSync(main, `
+    export native fn probe(index: int): i64 {
+        let values: i64[1152] = [${values}];
+        values[index] += 1;
+        return values[index];
+    }
+    `)
+    const tooLarge = /wasm stack frame needs \d+ bytes of local storage before LLVM, exceeding 8192 bytes/
+    build(true, tooLarge)
+    assert.deepEqual(readFileSync(path), bytes)
+    assert.equal(statSync(path, { bigint: true }).mtimeNs, stamp)
+    unlinkSync(path)
+    build(true, tooLarge)
+    assert.ok(!existsSync(path))
+  })
+
   test('llvm preserves zero-size fixed values across async, shared and erased storage', t => {
     const source = `
     import { liveAllocationCount } from "std/testing";

@@ -1554,6 +1554,47 @@ export native fn pick(n: int, i: int): int {
     for (let i = 0; i < names.length; i++) assert.equal(e.pick(-37, i), i - 37)
   })
 
+  for (const width of [32, 33]) {
+    test('direct record keys preserve literal tags and iteration order at width ' + width, t => {
+      const names = Array.from({ length: width }, (_, i) => (i % 2 ? 'a' : 'z') + (width - i))
+      const fields = names.map(key => key + ': int[];').join(' ')
+      const values = names.map((key, i) => key + ': [n + ' + i + ']').reverse().join(', ')
+      const e = localCalls(t, 'direct', `@wasm(backend: "direct")
+import { liveAllocationCount } from "std/testing";
+struct Row { ${fields} }
+export native fn pick(n: int, i: int): int {
+    const row = new Row { ${values} };
+    const keys = row.keys();
+    const expected: string[] = ${JSON.stringify(names)};
+    const key: string = keys[i];
+    if keys.length != expected.length || key != expected[i] { return -100000; }
+    return row[keys[i]][0];
+}
+export native fn weighted(n: int): int {
+    const row = new Row { ${values} };
+    let weight = 1;
+    let sum = 0;
+    for key in row {
+        sum += weight * row[key][0];
+        weight += 1;
+    }
+    return sum;
+}
+export native fn live(): u64 => liveAllocationCount();
+`, ['--memory-check', '--wasm-features', 'none'])
+      const live = e.live()
+      for (const seed of [-37, 9]) {
+        let sum = 0
+        for (let i = 0; i < width; i++) {
+          assert.equal(e.pick(seed, i), seed + i)
+          sum += (i + 1) * (seed + i)
+        }
+        assert.equal(e.weighted(seed), sum)
+      }
+      assert.equal(e.live(), live)
+    })
+  }
+
   for (const width of [8, 64]) {
     test('direct record spread remaps ' + width + ' fields and drops shadowed owners on MVP', t => {
       const names = Array.from({ length: width }, (_, i) => 'f' + i)
@@ -1640,8 +1681,11 @@ export native fn project(n: int): int {
     return total;
 }
 export native fn pick(n: int, i: int): int {
-    const fields = wide(n).values();
-    if fields.length != ${names.length} { return -100000; }
+    const record = wide(n);
+    const fields = record.values();
+    const keys = record.keys();
+    if fields.length != ${names.length} || keys.length != fields.length
+        || record[keys[i]] != fields[i] { return -100000; }
     return fields[i];
 }
 export native fn live(): u64 => liveAllocationCount();

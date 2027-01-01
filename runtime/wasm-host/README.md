@@ -398,6 +398,32 @@ Recursive application code still uses stack space. Reserve enough for
 its maximum depth with `--wasm-stack` and account for the shared 1 MiB
 limit on linear memory.
 
+### Paint a frame after an await
+
+In a core Wasm guest the host owns the window and schedules frames. Install
+a `Shared<UiRenderBackend>` for the synchronous paint call. The
+[rendering fixture](../../compiler/tests/fixtures/wasm/guest_render.te)
+supplies the callbacks in Teyra and checks their arguments. A host integration
+can forward those calls through explicit imports.
+
+```teyra
+import { sleep } from "std/tasks";
+import { UiRenderBackend, clear, text, withUiRenderBackend } from "std/ui";
+
+async fn paint(host: Shared<UiRenderBackend>): bool {
+    await sleep(0);
+    return withUiRenderBackend(host, () => {
+        if !clear(7) { return false; }
+        return text("雪🌿", 1.0, 2.0, 40.0, 16.0, 9);
+    });
+}
+```
+
+Use `withUiRenderDrawing` for operations such as `textWidth` that need a
+`UiRenderDrawing`. With no backend, primitive drawing returns `false`,
+text measurements return `-1.0`, and `window` returns an error. Ask the host
+for another frame explicitly. `requestRedraw()` has no native window in this guest.
+
 ### Guest timers
 
 Freestanding Wasm acquires no clock by default. In `std/tasks`, `sleep(0)`
@@ -407,6 +433,18 @@ there is no timer and `sleep(ms)` traps. Provide a function of type
 inside `body` inherit the timer. For a positive deadline without a provider,
 `std/channel.withTimeout` cancels its input and returns a ready `Err` with
 the same message as `trySleep`. A ready input wins a zero deadline.
+
+To measure elapsed time, `std/time.monotonicNanos()` imports
+`wasi:clocks/monotonic-clock@0.2.0.now` in a core guest. For a timestamp,
+`unixMillis()` imports `wasi:clocks/wall-clock@0.2.0.now`. The host receives
+an eight-byte-aligned result pointer and writes unsigned seconds at offset
+0 (64 bits) and nanoseconds at offset 8 (32 bits), both little endian.
+See the [host test](../../tools/tests/wasm-memory-check.test.mjs) for a
+JavaScript implementation. Neither read schedules a timer.
+
+Call `runReady` from the host-facing entry point. Calling it recursively
+inside a running task returns an error. Wait for the task's future with
+`await` inside a coroutine.
 
 The [WIT contract](tests/guest-clock.wit) and [guest](tests/guest-clock.te)
 use the WASI 0.3 monotonic clock. In an empty directory with `TEYRA_REPO`

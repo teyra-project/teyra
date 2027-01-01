@@ -107,6 +107,16 @@ for (const backend of backends) {
 }
 
 if (backends.includes('direct')) {
+  test('direct infers owned async results and keeps checked read captures live across suspension', t => {
+    const e = build(t, 'direct', 'captures', ['--wasm-features', 'none'])
+    repeat(e, () => {
+      assert.equal(e.observe(), 42)
+      assert.equal(e.implicit(), 42)
+      assert.equal(e.suspended(false), 42)
+      assert.equal(e.suspended(true), 0)
+    })
+  })
+
   test('direct dispatches checked witnesses and retires dynamic payloads after cancellation', t => {
     const e = build(t, 'direct', 'dynamic')
     repeat(e, () => {

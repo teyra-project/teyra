@@ -262,6 +262,22 @@ static void context_lifetimes(void) {
 /* In particular, passing a high bound does not grant permission to read
    even one byte beyond an earlier terminator. Use exact heap sizes so
    the sanitizer can detect either end of the buffer being crossed. */
+static void repeated_units(void) {
+    const uint16_t units[]={0,0xdfff,'a',0xdbff,0x2026,42,0xffff};
+    for(size_t width=1;width<=sizeof(units)/sizeof(*units);width++) {
+        VStr *input=vr_str_new(units,width);
+        for(int32_t n=0;n<=513;n++) {
+            VStr *out=vr_text_repeat_to(input,n);
+            assert(out->len==(size_t)n);
+            for(int32_t i=0;i<n;i++)assert(out->data[i]==units[i%width]);
+            if(n)vr_str_set_code_unit(out,0,'x');
+            assert(!input->data[0]);
+            vr_str_drop(out);
+        }
+        vr_str_drop(input);
+    }
+}
+
 static void foreign_text(void) {
     VResult result;
     unsigned char *data = malloc(5);
@@ -346,6 +362,7 @@ static void short_arrays(void) {
 int main(void) {
     vr_array_cache_enter();
     short_arrays();
+    repeated_units();
     foreign_text();
     global_lifetimes();
     context_lifetimes();

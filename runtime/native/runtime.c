@@ -926,6 +926,35 @@ VStr *vr_str_clone(const VStr *s) {
    new value rather than a copy of a program string. */
 VStr *vr_str_literal(const VStr *literal) { return str_share(literal); }
 void vr_str_drop(VStr *s) { if(s){str_payload_release(s->data);string_header_release(s);} }
+/* The SDK checks the count and computes the final number of UTF-16
+   units before entering this helper. Only copy complete, initialized
+   ranges, including a partial final repetition for padStart / padEnd. */
+VStr *vr_text_repeat_to(const VStr *fill,int32_t requested) {
+    if(fill->len>INT32_MAX || requested==INT32_MIN)vr_fail(1);
+    if(requested<0) {
+        requested+=(int32_t)fill->len;
+        if(requested<0)requested=0;
+    }
+    size_t length=(size_t)requested;
+    if(length==fill->len)return str_share(fill);
+    if(length<fill->len)return vr_str_new(fill->data,length);
+    if(!fill->len)vr_fail(1);
+    VStr *result=str_new_with_length(length);
+    if(fill->len==1) {
+        const uint16_t unit=fill->data[0];
+        for(size_t i=0;i<length;i++)result->data[i]=unit;
+        return result;
+    }
+    size_t written=fill->len;
+    memcpy(result->data,fill->data,written*sizeof(uint16_t));
+    while(written<length) {
+        size_t remaining=length-written;
+        size_t count=written<remaining?written:remaining;
+        memcpy(result->data+written,result->data,count*sizeof(uint16_t));
+        written+=count;
+    }
+    return result;
+}
 VStr *vr_str_concat(const VStr *a, const VStr *b) {
     if (a->len > SIZE_MAX - b->len) vr_fail(4);
     VStr *s=str_new_with_length(a->len+b->len);

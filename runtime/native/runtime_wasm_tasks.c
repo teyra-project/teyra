@@ -16,9 +16,11 @@ typedef struct {
     Drop drop;
 } Type;
 typedef struct {
-    uint32_t len, capacity, width;
+    uint32_t len;
+    union { uint32_t capacity; uintptr_t drop_next; };
+    uint32_t width;
     unsigned char *data;
-    Clone clone;
+    union { Clone clone; uint32_t drop_index; };
     Drop drop;
 } Array;
 _Static_assert(sizeof(Type) == 16 && offsetof(Type, drop) == 12, "wasm32 descriptor");
@@ -693,8 +695,10 @@ extern void vr_arr_reserve(Array *, int32_t);
  * use the descriptor supplied by the vtable, never probe before the data. */
 typedef struct {
     const Type *type;
+    uintptr_t drop_next;
     _Alignas(8) unsigned char data[];
 } Box;
+_Static_assert(offsetof(Box, data) == 8 && _Alignof(Array) >= 2, "wasm32 ownership links");
 
 static Box *box_header(void *data) {
     return (Box *)((unsigned char *)data - offsetof(Box, data));
@@ -713,7 +717,7 @@ void vr_box_forget(void *data) {
  * jobs together so nested values never recurse through the wasm stack.
  * Process one array element per turn to bound work space on wide lists. */
 typedef struct {
-    const void *source; /* NULL for a drop */
+    const void *source;
     void *target;
     const Type *boxed; /* NULL for an array */
     size_t offset;
@@ -725,8 +729,9 @@ typedef struct {
 } ValueQueue;
 
 /* Aggregate wrappers pass a zeroed context or NULL. Only the descriptor
- * callbacks inside walk_value pass a context with a live first slot. */
-typedef struct { ValueQueue *queue; } ValueContext;
+ * callbacks inside a walk pass a context with a live first slot. */
+typedef struct { ValueQueue *copies; uintptr_t drops; } ValueWalk;
+typedef struct { ValueWalk *active; } ValueContext;
 
 static void enqueue_value(ValueQueue *work, ValueJob job) {
     if (work->len == work->cap) {
@@ -745,51 +750,81 @@ static void release_array(Array *array) {
     free(array);
 }
 
-static void walk_value(ValueJob root, ValueContext *parent) {
-    if (parent && parent->queue) {
-        enqueue_value(parent->queue, root);
+static void walk_clone(ValueJob root, ValueContext *parent) {
+    if (parent && parent->active) {
+        if (!parent->active->copies) vr_fail(8);
+        enqueue_value(parent->active->copies, root);
         return;
     }
     ValueQueue work = {0};
     work.items = work.local;
     work.cap = sizeof(work.local) / sizeof(work.local[0]);
-    ValueContext context = {&work};
+    ValueWalk active = {&work, 0};
+    ValueContext context = {&active};
     enqueue_value(&work, root);
     while (work.len) {
         // A callback can reallocate the queue. Keep the active job by value.
         ValueJob job = work.items[--work.len];
         if (job.boxed) {
-            if (job.source) job.boxed->clone(job.target, job.source, &context);
-            else {
-                job.boxed->drop(job.target, &context);
-                vr_box_forget(job.target);
-            }
+            job.boxed->clone(job.target, job.source, &context);
             continue;
         }
         Array *array = job.target;
         const Array *source = job.source;
         const size_t offset = job.offset;
-        if (offset == array->width * array->len) {
-            if (!source) release_array(array);
-            continue;
-        }
         job.offset += array->width;
-        enqueue_value(&work, job);
+        if (job.offset < array->width * array->len) enqueue_value(&work, job);
         void *slot = array->data + offset;
-        if (source) array->clone(slot, source->data + offset, &context);
-        else array->drop(slot, &context);
+        array->clone(slot, source->data + offset, &context);
     }
     if (work.items != work.local) free(work.items);
+}
+
+/* A uniquely owned array no longer needs its capacity or clone callback
+ * while being destroyed. Reuse those words to resume after each child in
+ * the original order. The aligned box prefix holds its own next link. */
+static void walk_drop(uintptr_t value, ValueContext *parent) {
+    ValueWalk local = {0};
+    ValueWalk *work = parent && parent->active ? parent->active : &local;
+    if (work->copies) vr_fail(8);
+    if (value & 1) {
+        ((Box *)(value & ~(uintptr_t)1))->drop_next = work->drops;
+    } else {
+        Array *array = (Array *)value;
+        array->drop_next = work->drops;
+        array->drop_index = 0;
+    }
+    work->drops = value;
+    if (work != &local) return;
+    ValueContext context = {work};
+    while (work->drops) {
+        const uintptr_t head = work->drops;
+        if (head & 1) {
+            Box *box = (Box *)(head & ~(uintptr_t)1);
+            work->drops = box->drop_next;
+            box->type->drop(box->data, &context);
+            free(box);
+        } else {
+            Array *array = (Array *)head;
+            if (array->drop_index == array->len) {
+                work->drops = array->drop_next;
+                release_array(array);
+            } else {
+                const size_t offset = array->width * array->drop_index++;
+                array->drop(array->data + offset, &context);
+            }
+        }
+    }
 }
 
 void *vr_box_clone_in(const void *data, const Type *type, ValueContext *context) {
     if (!data) return NULL;
     void *copy = vr_box_new(type);
-    walk_value((ValueJob){data, copy, type, 0}, context);
+    walk_clone((ValueJob){data, copy, type, 0}, context);
     return copy;
 }
 void vr_box_drop_in(void *data, ValueContext *context) {
-    if (data) walk_value((ValueJob){NULL, data, box_header(data)->type, 0}, context);
+    if (data) walk_drop((uintptr_t)box_header(data) | 1, context);
 }
 
 /* The outer callback runs inline. Nested submissions own their moved
@@ -890,7 +925,7 @@ Array *vr_arr_clone_in(const Array *source, ValueContext *context) {
     Array *copy = vr_arr_new(source->clone ? NULL : source->data, source->len,
                              source->width, source->clone, source->drop);
     if (source->len && source->clone)
-        walk_value((ValueJob){source, copy, NULL, 0}, context);
+        walk_clone((ValueJob){source, copy, NULL, 0}, context);
     return copy;
 }
 Array *vr_arr_clone(const Array *source) { return vr_arr_clone_in(source, NULL); }
@@ -901,7 +936,7 @@ void vr_arr_drop_in(Array *array, ValueContext *context) {
         release_array(array);
         return;
     }
-    walk_value((ValueJob){NULL, array, NULL, 0}, context);
+    walk_drop((uintptr_t)array, context);
 }
 void vr_arr_drop(Array *array) { vr_arr_drop_in(array, NULL); }
 

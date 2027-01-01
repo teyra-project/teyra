@@ -10,6 +10,7 @@ const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND]
 const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_reactivity.te', import.meta.url)
 const effect = new URL('../../compiler/tests/fixtures/wasm/guest_effect.te', import.meta.url)
 const outlet = new URL('../../compiler/tests/fixtures/wasm/guest_route_outlet.te', import.meta.url)
+const textInput = new URL('../../compiler/tests/fixtures/wasm/guest_text_input.te', import.meta.url)
 const random = 'wasi:random/random@0.2.0'
 const clock = 'wasi:clocks/monotonic-clock@0.2.0'
 
@@ -98,6 +99,28 @@ fn main() {
 }
 
 for (const backend of backends) {
+  test(backend + ' scopes guest text input across edits, denial, suspension and cancellation', t => {
+    const mod = build(t, backend, readFileSync(textInput), { mvp: true, checks: true })
+    assert.deepEqual(WebAssembly.Module.imports(mod), [
+      { module: random, name: 'get-random-u64', kind: 'function' }
+    ])
+    const { probe, live, close } = new WebAssembly.Instance(mod, {
+      [random]: { 'get-random-u64': () => 521n }
+    }).exports
+    assert.equal(probe(0), 0)
+    const idle = live()
+    const cases = ['unavailable', 'clipboard', 'password', 'reentrant edit', 'resume', 'cancel']
+    for (let i = 0; i < 8; ++i) {
+      for (const [mode, label] of cases.entries()) {
+        assert.equal(probe(mode), mode, label)
+        assert.equal(live(), idle, label)
+      }
+    }
+    assert.equal(probe(6), 6)
+    assert.ok(live() > idle)
+    assert.equal(close(), 0n)
+  })
+
   test(backend + ' mounts the nearest outlet without copying hidden pages and releases suspended views', t => {
     const mod = build(t, backend, readFileSync(outlet), { mvp: true, checks: true })
     assert.deepEqual(WebAssembly.Module.imports(mod), [

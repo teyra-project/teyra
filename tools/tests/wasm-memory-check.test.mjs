@@ -1778,6 +1778,24 @@ if (backends.includes('llvm')) {
         }
         assert.equal(e.live(), 0n)
       }
+      // Include a surrogate pair straddling the edge of an ASCII group,
+      // short tails, zero bytes, and a set high bit in every lane.
+      for (let before = 0; before <= 8; ++before) {
+        for (const [a, b] of [[0, 127], [128, 255], [2048, 0], [55296, 56320], [55296, 65], [66, 56320]]) {
+          const after = 8 - before % 5
+          const text = 'abcdefgh'.slice(0, before) + String.fromCharCode(a, b) + 'PQRSTUVW'.slice(0, after)
+          const bytes = encoder.encode(text)
+          const valid = decoder.decode(bytes) === text
+          const probe = (mode, index) => e.lane(before, a, b, after, mode, index)
+          assert.equal(probe(0, 0), valid ? bytes.length : -1)
+          for (let i = -1; i <= bytes.length; ++i) {
+            const want = i < 0 ? bytes.length : bytes[i] ?? -2
+            assert.equal(probe(1, i), valid ? want : -1)
+            assert.equal(probe(2, i), want)
+          }
+          assert.equal(e.live(), 0n)
+        }
+      }
       assert.equal(e.independent(), 1)
       assert.equal(e.live(), 0n)
       if (mvp) {

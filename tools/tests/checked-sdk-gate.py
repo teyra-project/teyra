@@ -50,10 +50,11 @@ def test_package(compiler, root, environment):
 def test_workers(compiler, root, environment):
     entry = root / 'leaves.te'
     helpers = []
-    for name in ('first', 'second', 'third'):
+    # Two distinct worker jobs plus one equivalent body at another span.
+    for name, width in (('first', 440), ('second', 441), ('third', 440)):
         helpers.append(f'fn {name}(owner: &int): int {{\n'
                        '    const view = &owner;\n    let sum = 0;\n'
-                       + '    sum += view;\n' * 440 + '    return sum;\n}\n')
+                       + '    sum += view;\n' * width + '    return sum;\n}\n')
     entry.write_text(''.join(helpers) + 'fn main(): int => 0;\n', encoding='utf-8')
     temp = root / 'reference-packets'
     temp.mkdir()
@@ -70,6 +71,8 @@ def test_workers(compiler, root, environment):
     parallel = checked(compiler, entry, environment)
     assert '0 leaves checked by workers' in serial, serial
     assert re.search(r'[1-9]\d* leaves checked by workers', parallel), parallel
+    for report in (serial, parallel):
+        assert re.search(r'[1-9]\d* identical lea(?:f|ves) reused', report), report
     assert_clean()
     bad = helpers[0].replace('const view = &owner;', 'let local = 1;\n    const view = &local;\n    local = 2;')
     entry.write_text(bad + ''.join(helpers[1:]) + 'fn main(): int => 0;\n', encoding='utf-8')

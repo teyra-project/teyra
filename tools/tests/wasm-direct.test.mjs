@@ -145,6 +145,64 @@ function localCalls(t, backend, code, options = [], imports) {
 }
 
 for (const backend of backends) {
+  test(backend + ' keeps empty arrays independent when repeated mutable calls grow every element width', t => {
+    const e = localCalls(t, backend, `@wasm(backend: "direct")
+import { clone } from "std/memory";
+import { capacity } from "std/collections";
+struct Entry { data: string[]; }
+fn append<T>(target: &mut T[], item: T) { target.push(item); }
+fn filled<T>(item: T): T[] {
+    let result: T[] = [];
+    const snapshot = clone(result);
+    const other: T[] = [];
+    for (let i = 0; i < 9; i += 1) { append(result, clone(item)); }
+    if snapshot.length != 0 || other.length != 0 || other.capacity() != 0 { panic("shared write"); }
+    return result;
+}
+export native fn probe(): int {
+    if filled<u8>(255)[8] != 255 || filled<u16>(65535)[8] != 65535 { return -1; }
+    if filled<int>(-23)[8] != -23 || filled<u64>(18446744073709551615)[8] != 18446744073709551615 { return -2; }
+    let entries = filled(new Entry { data: ["ok"] });
+    const copy = clone(entries);
+    entries[0].data[0] = "other";
+    entries[8].data.push("next");
+    if copy[0].data[0] != "ok" || copy[8].data.length != 1 { return -3; }
+    return entries[0].data.length == 1 && entries[8].data[0] == "ok" && entries[8].data[1] == "next" ? 1 : -4;
+}`, ['--wasm-features', 'none'])
+    assert.equal(e.probe(), 1)
+    const bytes = e.memory.buffer.byteLength
+    for (let i = 0; i < 129; ++i) assert.equal(e.probe(), 1)
+    assert.equal(e.memory.buffer.byteLength, bytes)
+  })
+
+  test(backend + ' keeps distinct schema limits and recursive paths across shared JSON helpers', t => {
+    const e = localCalls(t, backend, `@wasm(backend: "direct")
+import { parse, SchemaErrorKind } from "std/schema";
+@derive(Schema) struct Small { @max(1) data: int[]; }
+@derive(Schema) struct Large { @max(2) data: int[]; }
+@derive(Schema) struct Tree { value: int; children: Tree[]; }
+export native fn probe(): int {
+    const value = "{\\"data\\":[1,2]}";
+    match parse<Small>(value) {
+        Err(error) => { if error.path != "/data" || error.kind != SchemaErrorKind.TypeMismatch { return -1; } },
+        _ => { return -2; }
+    }
+    match parse<Large>(value) { Ok(item) => { if item.data[1] != 2 { return -3; } }, Err(_) => { return -4; } }
+    let deep = "{\\"value\\":0,\\"children\\":[]}";
+    for (let depth = 0; depth < 40; depth += 1) {
+        deep = "{\\"value\\":0,\\"children\\":[" + deep + "]}";
+    }
+    return match parse<Tree>(deep) {
+        Ok(_) => -5,
+        Err(error) => error.kind == SchemaErrorKind.LimitExceeded && error.path.length > 0 ? 1 : -6
+    };
+}`, ['--wasm-features', 'none'])
+    assert.equal(e.probe(), 1)
+    const bytes = e.memory.buffer.byteLength
+    for (let i = 0; i < 12; ++i) assert.equal(e.probe(), 1)
+    assert.equal(e.memory.buffer.byteLength, bytes)
+  })
+
   test(backend + ' checks UTF-16 reads through match, propagation and stored Results on MVP', t => {
     const e = localCalls(t, backend, `@wasm(backend: "direct")
 import { codeUnit } from "std/internal/text_access";

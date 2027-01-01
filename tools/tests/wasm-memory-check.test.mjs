@@ -1754,6 +1754,40 @@ if (backends.includes('llvm')) {
     }
   })
 
+  test('llvm counts and encodes checked UTF-16 into independent eight-byte Wasm cells', t => {
+    const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_text_utf8.te', import.meta.url)
+    const source = readFileSync(fixture, 'utf8')
+    const encoder = new TextEncoder()
+    const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+    const units = [0, 127, 128, 2047, 2048, 55295, 55296, 56319, 56320, 57343, 57344, 65279, 65535]
+    const inputs = [[], ...units.map(n => [n]), ...units.flatMap(a => units.map(b => [a, b])),
+      [55296, 55296, 56320], [56320, 55296, 56320], [56319, 57343, 55296], [55296, 0, 56320]]
+    for (const mvp of [true, false]) {
+      const { fresh } = project(t, 'llvm', source, mvp, ['--wasm-primary-bytes', '134217728']).build(true)
+      const e = fresh()
+      for (const input of inputs) {
+        const text = String.fromCharCode(...input)
+        const bytes = encoder.encode(text)
+        const valid = decoder.decode(bytes) === text
+        const [a = -1, b = -1, c = -1] = input
+        assert.equal(e.probe(a, b, c, 0, 0), valid ? bytes.length : -1)
+        for (let i = -1; i <= bytes.length; ++i) {
+          const want = i < 0 ? bytes.length : bytes[i] ?? -2
+          assert.equal(e.probe(a, b, c, 1, i), valid ? want : -1)
+          assert.equal(e.probe(a, b, c, 2, i), want)
+        }
+        assert.equal(e.live(), 0n)
+      }
+      assert.equal(e.independent(), 1)
+      assert.equal(e.live(), 0n)
+      if (mvp) {
+        assert.equal(e.large(2796203, 0), 8388609)
+        assert.equal(e.live(), 0n)
+        assert.throws(() => e.large(2796203, 1), WebAssembly.RuntimeError)
+      }
+    }
+  })
+
   test('llvm respects replacements of the text and internal unit reader modules', t => {
     const root = mkdtempSync(join(tmpdir(), 'teyra-check-text-'))
     t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -1762,7 +1796,14 @@ if (backends.includes('llvm')) {
       recursive: true, filter: path => !['.teyra', 'dist'].includes(basename(path))
     })
     const source = `
-    import { TextBuilder, codeUnitAt, replaceAll, slice } from "std/text";
+    import { TextBuilder, codeUnitAt, replaceAll, slice, utf8, utf8Length } from "std/text";
+    export native fn encoded(): int {
+        const length = match utf8Length("A") { Ok(n) => n, Err(_) => -1 };
+        return match utf8("A") {
+            Ok(bytes) => bytes.length * 1000 + length * 100 + int(bytes[0]),
+            Err(_) => -1
+        };
+    }
     export native fn replaced(): int => replaceAll("a", "a", "b").length;
     export native fn append(): int {
         let result = TextBuilder.make();
@@ -1781,23 +1822,27 @@ if (backends.includes('llvm')) {
     const { build } = project(t, 'llvm', source, true, [], std)
     const run = () => {
       const e = build(true).fresh()
-      return [e.probe(), e.matches(), e.append(), e.replaced()]
+      return [e.probe(), e.matches(), e.append(), e.replaced(), e.encoded()]
     }
-    assert.deepEqual(run(), [1098, 2200, 97, 1])
+    assert.deepEqual(run(), [1098, 2200, 97, 1, 1165])
     const path = join(std, 'text', 'index.te')
     const text = readFileSync(path, 'utf8')
     writeFileSync(path, text
+      .replace('fn _utf8(text:&string,lossy:bool):Result<u8[],string>{',
+        '$& if text.length == 1 { return Ok([u8(1), u8(2)]); }')
+      .replace('fn utf8Length(text: &string): Result<int, string> {',
+        '$& if text.length == 1 { return Ok(4); }')
       .replace('fn _replaceUnits(text: &string, needle: &string, replacement: &string, first: int): string {',
         '$& if first == 0 { return "changed"; }')
       .replace('fn _unit(text:&string,index:int):int {', '$& if index==0{return 91;}')
       .replace('const first=_sliceIndex(start,text.length);', 'if start==1{return "xy";}const first=_sliceIndex(start,text.length);')
       .replace('=> codeUnit(text,index);', '{if index==0{return Ok(91);}return codeUnit(text,index);}'))
-    assert.deepEqual(run(), [2091, 1111, 91, 7])
+    assert.deepEqual(run(), [2091, 1111, 91, 7, 2401])
     writeFileSync(path, text)
     const reader = join(std, 'internal', 'text_access.te')
     writeFileSync(reader, readFileSync(reader, 'utf8').replace('=>textCodeUnitPrimitive(text,index);',
       '{if index==0{return Ok(92);}return textCodeUnitPrimitive(text,index);}'))
-    assert.deepEqual(run(), [1092, 1111, 92, 1])
+    assert.deepEqual(run(), [1092, 1111, 92, 1, 1192])
   })
 
   test('llvm drains nested property ownership walks on errors, cancellation and completion', t => {

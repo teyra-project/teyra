@@ -1855,3 +1855,25 @@ if (backends.includes('direct')) {
     }
   })
 }
+
+if (backends.includes('direct')) {
+  test('direct retires small closures and private records after suspension, cancellation and fallback', t => {
+    const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_capture_frames.te', import.meta.url), 'utf8')
+    const e = project(t, 'direct', source, true).build(true).fresh()
+    assert.equal(e.pressure(1), 0)
+    // All callbacks remain live at once. Each owns its own mixed record.
+    const spills = e.pressure(580)
+    assert.ok(spills > 0 && spills < 1160)
+    assert.equal(e.live(), 0n)
+    const size = e.memory.buffer.byteLength
+    for (let i = 0; i < 100; ++i) {
+      assert.equal(e.probe(i), 3 * i + 13 + String(i).length)
+      assert.equal(e.probe(-1), -1)
+      assert.equal(e.live(), 0n)
+      assert.equal(e.pressure(1), 0)
+      assert.equal(e.pressure(580), spills)
+      assert.equal(e.live(), 0n)
+    }
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+}

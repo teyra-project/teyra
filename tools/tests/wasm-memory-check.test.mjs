@@ -188,6 +188,7 @@ if (backends.includes('direct')) {
       const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_fixed_frames.te', import.meta.url), 'utf8')
       const e = project(t, 'direct', source, mvp).build(true).fresh()
       assert.equal(e.repeated(1000), 1021000)
+      assert.equal(e.points(1000), 7000)
       assert.equal(e.total(), 0n)
       assert.equal(e.copies(), 1000n)
       assert.equal(e.recursive(0), 11)

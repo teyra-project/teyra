@@ -46,6 +46,54 @@ function repeat(memory, check) {
 }
 
 for (const backend of backends.includes('llvm') ? ['native', ...backends] : backends) {
+  test(backend + ' projects checked enum constants without confusing aliases and nominal tags', t => {
+    if (backend === 'native') {
+      project(t, 'guest_enum_values', backend, `fn main() {
+    const numbers = [-2147483648, 2147483647, -2, -1, -2];
+    const values = [41, 42, 41, 4, 7, 5];
+    for (let i = 0; i < 5; i += 1) {
+        if numeric(i) != numbers[i] { panic("enum numbers"); }
+    }
+    for (let i = 0; i < 6; i += 1) {
+        if mixed(i) != values[i] { panic("enum union"); }
+    }
+    if owners() != 42 { panic("enum owners"); }
+}`)
+    } else {
+      const guest = project(t, 'guest_enum_values', backend, '', { mvp: true })
+      const numbers = [-2147483648, 2147483647, -2, -1, -2]
+      const values = [41, 42, 41, 4, 7, 5]
+      const initial = guest.memory.buffer.byteLength
+      for (let i = 0; i < 1001; ++i) {
+        assert.equal(guest.numeric(i % numbers.length), numbers[i % numbers.length])
+        assert.equal(guest.mixed(i % values.length), values[i % values.length])
+        assert.equal(guest.owners(), 42)
+      }
+      assert.equal(guest.memory.buffer.byteLength, initial)
+    }
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct indexes all 1024 enum constants by tag and preserves signed values', t => {
+    const scalar = i => (i * 73) % 257 - 128
+    const names = Array.from({ length: 1024 }, (_, i) => 'Item' + i)
+    const entries = names.map((name, i) => name + '=' + scalar(i))
+    const items = names.map(name => 'Large.' + name)
+    const guest = project(t, 'guest_enum_values', 'direct', `enum Large { ${entries.join(',')} }
+fn scalar(value: &Large): int => value;
+export native fn large(i: int): int {
+    const items: Large[] = [${items.join(',')}];
+    return scalar(items[i]);
+}`, { mvp: true })
+    assert.equal(guest.large(0), scalar(0))
+    const initial = guest.memory.buffer.byteLength
+    for (let i = 0; i < names.length; ++i) assert.equal(guest.large(i), scalar(i))
+    assert.equal(guest.memory.buffer.byteLength, initial)
+  })
+}
+
+for (const backend of backends.includes('llvm') ? ['native', ...backends] : backends) {
   test(backend + ' owns an earlier argument through suspension and releases it after call or cancellation', t => {
     if (backend === 'native') {
       project(t, 'guest_pending_arguments', backend, `fn main() {

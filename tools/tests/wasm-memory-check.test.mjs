@@ -305,6 +305,67 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('llvm')) {
+  test('llvm preserves both words of signed and unsigned 128-bit map keys', t => {
+    const source = `
+    import { HashSeed, hash, hashBytes } from "std/hash";
+    import { Map } from "std/maps";
+    import { clone } from "std/memory";
+    import { liveAllocationCount } from "std/testing";
+    export native fn probe(high: u64, low: u64): int {
+        const key = new HashSeed { k0: 1, k1: 2 };
+        const value = (u128(high) << 64) | u128(low);
+        let bytes: u8[] = [];
+        for (let i = 0; i < 16; i += 1) { bytes.push(u8((value >> (8 * i)) & u128(255))); }
+        if hash(value, key) != hashBytes(bytes, key) { return -1; }
+        if hash<i128>(-1, key) != hash<u128>(340282366920938463463374607431768211455, key) { return -2; }
+        let entries = Map<u128, i128>.makeSeeded(clone(key));
+        const other = value ^ (u128(1) << 127);
+        entries.set(value, -1);
+        entries.set(other, -2);
+        if (entries.get(value) ?? i128(0)) != i128(-1) || (entries.get(other) ?? i128(0)) != i128(-2) { return -3; }
+        if !entries.delete(value) || entries.has(value) || !entries.has(other) { return -4; }
+        return 1;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (const high of [0n, 1n, -1n, 0x8000000000000000n]) {
+      for (const low of [0n, 7n, 0x123456789abcdef0n, -1n]) {
+        assert.equal(e.probe(high, low), 1)
+        assert.equal(e.live(), 0n)
+      }
+    }
+  })
+
+  test('llvm owns literal enum projections and declares the intermediate union before widening', t => {
+    const source = `
+    import { clone } from "std/memory";
+    import { liveAllocationCount } from "std/testing";
+    enum Mixed { Number = 7, Word = "word", Yes = true }
+    enum Text { First = "first", Last = "last" }
+    fn take(value: int | bool | string | f64): int => match value {
+        n: int => n, b: bool => b ? 1 : 0, s: string => s.length, _: f64 => -1
+    };
+    fn show<T>(value: &T): int => take(clone(value));
+    fn read(value: &Mixed): int => show(value);
+    fn one(value: &(Text.First | Text.Last)): string => value;
+    export native fn probe(): int {
+        let first = one(Text.First);
+        const last = one(Text.Last);
+        if first != "first" || last != "last" { return -1; }
+        first[0] = "F";
+        if first != "First" || one(Text.First) != "first" { return -2; }
+        return read(Mixed.Number) + read(Mixed.Word) + read(Mixed.Yes);
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (let i = 0; i < 1001; ++i) {
+      assert.equal(e.probe(), 12)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
   test('llvm matches native clone accounting, detaches UTF-16 on mutation and recycles spilled headers', t => {
     const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_string_cow.te', import.meta.url), 'utf8')
     const cwd = mkdtempSync(join(tmpdir(), 'teyra-native-strings-'))

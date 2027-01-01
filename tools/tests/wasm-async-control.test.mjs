@@ -37,6 +37,17 @@ function repeat(memory, check) {
 }
 
 if (backends.includes('llvm')) {
+  test('native joins and borrowed array loops unwind on errors and cancellation', t => {
+    project(t, 'guest_join_iteration', 'native', `fn main() {
+    for (let i = 0; i < 30; i += 1) {
+        for (let mode = 0; mode < 3; mode += 1) {
+            const expected = mode == 0 ? 42 : mode;
+            if joined(mode) != expected || walked(mode) != expected { panic("join or iteration"); }
+        }
+    }
+}`)
+  })
+
   test('native context dispatch drains nested work and releases cancelled or rejected inputs', t => {
     project(t, 'guest_dispatch', 'native', `fn main() {
     if !open() { panic("open"); }
@@ -68,6 +79,17 @@ if (backends.includes('llvm')) {
 }
 
 for (const backend of backends) {
+  test(backend + ' joins selection tasks and unwinds borrowed array loops across await', t => {
+    const guest = project(t, 'guest_join_iteration', backend)
+    repeat(guest.memory, () => {
+      for (const mode of [0, 1, 2]) {
+        const expected = mode === 0 ? 42 : mode
+        assert.equal(guest.joined(mode), expected)
+        assert.equal(guest.walked(mode), expected)
+      }
+    })
+  })
+
   test(backend + ' keeps nested generic awaits, callbacks and loop defers across Err and cancellation', t => {
     const guest = project(t, 'guest_async_control', backend)
     repeat(guest.memory, () => {

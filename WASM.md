@@ -134,13 +134,21 @@ The second binding command produces a **host** client for an app using
 `std/interop/wasm/runtime`.
 
 Generated guest adapters target LLVM. They use a checked 128 KiB arena
-in memory zero for flattened arguments, return storage, UTF-16 code units
+in memory zero for flattened arguments, return storage, encoded strings
 and list payloads. Teyra copies owned fields out before a nested import
 reclaims its scratch space. Synchronous exports use a post-return hook.
 An `async func` export uses the callback ABI and calls `canon task.return`
 before reclaiming its result buffers. An oversized request traps. For an
 existing custom core ABI, omit `--guest` and map exported and imported
 functions explicitly.
+
+The generated header records the canonical string encoding. It defaults to
+UTF-16. When a world-level import or export uses a stream or future whose
+payload contains a string, the generator selects UTF-8 for the entire world.
+This includes nested strings, ordinary calls and interfaces sharing the same
+types. Worlds with such channels only inside interfaces keep the UTF-16 default.
+Regenerate the guest and rebuild the core together when the contract changes.
+Teyra string lengths and offsets still count UTF-16 code units.
 
 In an application, pass a `WitContract` with `guestModule: "./main"` to
 `host.bindings`. Compile the resulting source as a freestanding core library.

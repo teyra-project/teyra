@@ -8,26 +8,33 @@ import test from 'node:test'
 const cli = process.env.TEYRA || 'teyra'
 const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
 const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_reactivity.te', import.meta.url)
+const effect = new URL('../../compiler/tests/fixtures/wasm/guest_effect.te', import.meta.url)
 const random = 'wasi:random/random@0.2.0'
 const clock = 'wasi:clocks/monotonic-clock@0.2.0'
 
-function build(t, backend, source, reject) {
+function build(t, backend, source, { reject, mvp } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra-reactivity-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   writeFileSync(join(cwd, 'main.te'), source)
   const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
   if (backend === 'direct') env.TEYRA_CLANG = join(cwd, 'no-clang')
-  const result = spawnSync(cli, ['build', 'main.te', '--lib', '--prod', '--target',
-    'wasm32-unknown-unknown', '--wasm-backend', backend, '-o', 'guest.wasm'],
-    { cwd, env, encoding: 'utf8', timeout: 120000 })
+  const args = backend === 'native' ? ['run', 'main.te', '--memory-check'] :
+    ['build', 'main.te', '--lib', '--prod', '--target', 'wasm32-unknown-unknown',
+      '--wasm-backend', backend, '-o', 'guest.wasm']
+  if (mvp) args.push('--wasm-features', 'none')
+  const result = spawnSync(cli, args, { cwd, env, encoding: 'utf8', timeout: 120000 })
   if (reject) {
     assert.notEqual(result.status, 0)
     assert.match(result.stderr, reject)
     return
   }
   assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr)
+  if (backend === 'native') return
   const file = join(cwd, 'guest.wasm')
-  if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', file])
+  if (process.env.WASM_TOOLS) {
+    const args = mvp ? ['validate', '--features=mvp', file] : ['validate', file]
+    execFileSync(process.env.WASM_TOOLS, args)
+  }
   return new WebAssembly.Module(readFileSync(file))
 }
 
@@ -38,7 +45,37 @@ function repeat(memory, count, check) {
   assert.equal(memory.buffer.byteLength, bytes)
 }
 
+if (backends.includes('llvm')) {
+  test('native effects and temporary event subscriptions release their allocations', t => {
+    build(t, 'native', readFileSync(effect, 'utf8') + `
+fn main() {
+    for (let i = 0; i < 30; i += 1) {
+        if probe(0) != 42 || probe(1) != 1 || probe(2) != 2 { panic("effect"); }
+        if listeners() != 25 { panic("temporary subscription"); }
+        if !retired(0) || !retired(1) || !retired(2) { panic("effect lifetime"); }
+    }
+}`)
+  })
+}
+
 for (const backend of backends) {
+  test(backend + ' settles effects and prunes mapped events after the last listener on MVP', t => {
+    const mod = build(t, backend, readFileSync(effect), { mvp: true })
+    assert.deepEqual(WebAssembly.Module.imports(mod), [
+      { module: random, name: 'get-random-u64', kind: 'function' }
+    ])
+    const { probe, listeners, retired, memory } = new WebAssembly.Instance(mod, {
+      [random]: { 'get-random-u64': () => 521n }
+    }).exports
+    repeat(memory, 1000, () => {
+      assert.equal(probe(0), 42)
+      assert.equal(probe(1), 1)
+      assert.equal(probe(2), 2)
+      assert.equal(listeners(), 25)
+      for (const mode of [0, 1, 2]) assert.equal(retired(mode), 1, 'retire mode ' + mode)
+    })
+  })
+
   test(backend + ' updates and disposes an isolated reactive model on each guest call', t => {
     const mod = build(t, backend, readFileSync(fixture))
     assert.deepEqual(WebAssembly.Module.imports(mod), [
@@ -222,7 +259,7 @@ export native fn probe(): int {
     const item = new Model { name: "owned" };
     const illegal = alias(item);
     return illegal.name.length;
-}`, /cannot move 'value' because this parameter is borrowed/)
+}`, { reject: /cannot move 'value' because this parameter is borrowed/ })
   })
 }
 
@@ -237,6 +274,6 @@ struct Cycle {
 export native fn probe(): int {
     const item: dyn Label = new Cycle { name: "test", links: [] };
     return item.name.length;
-}`, /unsupported owned storage/)
+}`, { reject: /unsupported owned storage/ })
   })
 }

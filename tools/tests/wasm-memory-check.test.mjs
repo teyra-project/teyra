@@ -207,6 +207,48 @@ if (backends.includes('direct')) {
     })
   }
 
+  for (const mvp of [true, false]) {
+    test('direct checks UTF-16 and map hits and misses without allocating ' + (mvp ? 'MVP' : 'default'), t => {
+      const source = `
+      import { Map } from "std/maps";
+      import { HashSeed } from "std/hash";
+      import { beginNoAllocations, endNoAllocations, liveAllocationCount } from "std/testing";
+      import { codeUnitAt } from "std/text";
+      export native fn live(): u64 => liveAllocationCount();
+      fn read(text: &string, at: int): int => match codeUnitAt(text, at) {
+          Ok(n) => n,
+          Err(error) => error == "code unit index out of bounds" ? -1 : -2
+      };
+      fn value(x: int): int | null => x == 0 ? null : x;
+      fn checked(x: int): Result<int, int> {
+          if x < 0 { return Err(-x); }
+          return Ok(x);
+      }
+      export native fn run(n: int): int {
+          let values = Map<string, int>.makeSeeded(new HashSeed { k0: 3, k1: 8 });
+          values.setMove("key", 0);
+          const key = "key";
+          const text = "a🪐";
+          beginNoAllocations();
+          if read(text, -1) != -1 || read(text, 3) != -1
+              || read(text, 1) != 55358 || read(text, 2) != 56976 { return -1; }
+          for (let i = 0; i < n; i += 1) {
+              if !values.has(key) || !values.update(key, it => { it += 1; }) { return -2; }
+              if (values.get(key) ?? 0) != i + 1 || values.get("none") != null { return -3; }
+              if (value(i) ?? 0) != i { return -4; }
+              const k = match checked(-i) { Ok(ok) => ok, Err(err) => err };
+              if k != i { return -5; }
+          }
+          const result = values.get(key) ?? -1;
+          endNoAllocations();
+          return result;
+      }`
+      const e = project(t, 'direct', source, mvp).build(true).fresh()
+      assert.equal(e.run(2000), 2000)
+      assert.equal(e.live(), 0n)
+    })
+  }
+
   test('direct gives required literal storage priority over cached tag words', t => {
     const size = (1048576 - 8 - 24) / 2
     const source = `

@@ -1465,13 +1465,53 @@ for (const backend of backends) {
       const narrow = Number.isNaN(n) ? 0x7fc00000n : BigInt(bits.getUint32(0))
       assert.equal(e.singleHash(n, ...seed), e.byBytes(narrow, 4, ...seed))
     }
+    for (const seed of [[0n, 0n], [1n, 2n], [-1n, 1n << 63n]]) {
+      for (const n of [...Array(18).keys(), 31, 63, 64, 65, 127, 128, 129, 256, 513]) {
+        assert.equal(e.textKey(n, 0, ...seed), e.textKey(n, 1, ...seed))
+      }
+      for (const bits of [8, 16, 32, 64]) {
+        const min = -(1n << BigInt(bits - 1))
+        for (const n of [min, -1n, 0n, 1n, -min - 1n]) {
+          const expected = e.byBytes(n, bits / 8, ...seed)
+          assert.equal(e['signed' + bits](bits === 64 ? n : Number(n), ...seed), expected)
+          if (bits === 64) assert.equal(e.unsigned64(n, ...seed), expected)
+        }
+      }
+      for (const b of [0, 1]) assert.equal(e.boolKey(b, ...seed), e.byBytes(BigInt(b), 1, ...seed))
+      assert.equal(e.emptyKey(...seed), e.byBytes(0n, 0, ...seed))
+    }
     assert.equal(e.equalText(0), 1)
     assert.equal(e.equalText(1), 0)
   })
 }
 
 if (backends.includes('direct')) {
-  test('direct respects an SDK override of floating key hashing', t => {
+  for (const [relative, call] of [
+    ['text/index.te', '=> codeUnit(text,index);'],
+    ['internal/text_access.te', '=>textCodeUnitPrimitive(text,index);']
+  ]) {
+    test('direct respects an SDK override of scalar key text access in ' + relative, t => {
+      const { source, path, command } = project(t)
+      copyFileSync(new URL('direct_keys.te', valueFixtures), source)
+      const root = join(dirname(source), 'std')
+      cpSync(fileURLToPath(new URL('../../std/', import.meta.url)), root, {
+        recursive: true, filter: p => !['.teyra', 'dist'].includes(basename(p))
+      })
+      const target = join(root, relative)
+      const original = readFileSync(target, 'utf8')
+      assert.equal(original.split(call).length, 2)
+      writeFileSync(target, original.replace(call, '=> Ok(23);'))
+      const result = command('direct', ['build', ...args, '--prod', '-o', 'out.wasm'], {
+        TEYRA_STD_SOURCE_DIR: root, TEYRA_STD_BUNDLE: undefined, TEYRA_STD_MANIFEST: undefined
+      })
+      assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+      const e = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path))).exports
+      assert.equal(e.textKey(1, 0, 4n, 5n), e.byBytes(23n, 2, 4n, 5n))
+      assert.equal(e.signed32(-17, 4n, 5n), e.byBytes(-17n, 4, 4n, 5n))
+    })
+  }
+
+  test('direct respects an SDK override of scalar key hashing', t => {
     const { source, path, command } = project(t)
     copyFileSync(new URL('direct_keys.te', valueFixtures), source)
     const root = join(dirname(source), 'std')
@@ -1488,6 +1528,8 @@ if (backends.includes('direct')) {
     })
     assert.equal(result.status, 0, result.error?.message ?? result.stderr)
     const e = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path))).exports
+    assert.equal(e.textKey(17, 0, 4n, 5n), e.byBytes(23n, 1, 4n, 5n))
+    assert.equal(e.signed32(-17, 4n, 5n), e.byBytes(23n, 1, 4n, 5n))
     for (const n of [NaN, -0, 1.25]) {
       assert.equal(e.singleHash(n, 4n, 5n), e.byBytes(23n, 1, 4n, 5n))
       assert.equal(e.doubleHash(n, 4n, 5n), e.byBytes(23n, 1, 4n, 5n))

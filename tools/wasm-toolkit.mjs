@@ -223,6 +223,7 @@ export function suites(group, { env, clang }) {
   const names = child.TEST_WASM_BACKEND
     ? ['direct', 'memory', 'memory-check', 'arithmetic', 'collections', 'direct-tasks', 'async-control', 'globals', 'reactivity']
     : group === 'guest' ? ['guest', 'wait'] : [group]
+  if (group === 'llvm') names.push('llvm-wide')
   return { child, files: names.map(name => join(root, 'tools', 'tests', 'wasm-' + name + '.test.mjs')) }
 }
 

@@ -49,7 +49,7 @@ function project(t) {
   return { cwd, env, build }
 }
 
-test('LLVM links the target integer helpers for scalar-only guests without importing a host runtime', t => {
+test('llvm links the target integer helpers for scalar-only guests without importing a host runtime', t => {
   const { build } = project(t)
   for (const flags of [[], ['--wasm-features', 'none', '--memory-check']]) {
     const e = build(arithmetic, flags)
@@ -70,7 +70,7 @@ test('LLVM links the target integer helpers for scalar-only guests without impor
   }
 })
 
-test('LLVM keeps internal wide integers out of the core import and export ABI', t => {
+test('llvm keeps internal wide integers out of the core import and export ABI', t => {
   const { build } = project(t)
   build('export native fn echo(n:i128):i128=>n;', [], /WebAssembly scalar exports support only/)
   build('export native fn value():u128=>1;', [], /WebAssembly scalar exports support only/)
@@ -79,7 +79,7 @@ test('LLVM keeps internal wide integers out of the core import and export ABI', 
     'export native fn probe():i32=>unsafe take(i128(1));', [], /WebAssembly host imports/)
 })
 
-test('a scalar component resolves internal wide division through the selected WASI SDK',
+test('llvm scalar component resolves internal wide division through the selected WASI SDK',
   { skip: !process.env.WASI_SDK_PATH && 'needs WASI SDK' }, t => {
     const { cwd, env } = project(t)
     writeFileSync(join(cwd, 'main.te'), `
@@ -92,7 +92,7 @@ export native fn quotient(high: u64, d: u64): u64 => u64((u128(high) << 64) / u1
     assert.equal(component('run', 'wide.wasm', '--invoke', 'quotient(3, 7)'), String((3n << 64n) / 7n))
   })
 
-test('LLVM can compare wide values without compiler-rt and ignores archives for the host',
+test('llvm can compare wide values without compiler-rt and ignores archives for the host',
   { skip: process.platform === 'win32' && 'uses a POSIX Clang wrapper' }, t => {
     const { cwd, build, env } = project(t)
     const wrapper = join(cwd, 'target-clang')

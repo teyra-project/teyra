@@ -42,6 +42,7 @@ test('test children receive absolute overrides and cannot reuse a Wasm compiler 
     assert.ok(files.includes('wasm-async-control.test.mjs'))
     assert.ok(files.includes('wasm-globals.test.mjs'))
     assert.ok(files.includes('wasm-reactivity.test.mjs'))
+    assert.equal(files.includes('wasm-llvm-wide.test.mjs'), backend === 'llvm')
   }
   assert.deepEqual(suites('guest', config).files.map(file => basename(file)),
                    ['wasm-guest.test.mjs', 'wasm-wait.test.mjs'])

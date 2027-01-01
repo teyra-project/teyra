@@ -400,6 +400,19 @@ for (const backend of backends) {
     }
     assert.equal(e.repeated(0), digest(''))
     assert.equal(e.repeated(10000), digest('#9999'))
+    for (const [value, spelling] of [
+      [0, '0'], [-0, '-0'], [0.1, '0.10000000000000001'], [Number.MIN_VALUE, '4.9406564584124654e-324'],
+      [Number.MAX_VALUE, '1.7976931348623157e+308'], [NaN, 'nan'], [Infinity, 'inf'], [-Infinity, '-inf']
+    ]) assert.equal(e.wide(value), digest(spelling))
+    for (const [value, spelling] of [
+      [0, '0'], [-0, '-0'], [0.1, '0.1'], [2 ** -149, '1e-45'], [2 ** -126, '1.1754944e-38'],
+      [100000, '1e+05'], [3.4028234663852886e38, '3.4028235e+38'], [NaN, 'nan'],
+      [Infinity, 'inf'], [-Infinity, '-inf']
+    ]) assert.equal(e.narrow(value), digest(spelling))
+    assert.equal(e.interpolated(0.1, 0.1), digest('[0.1|0.10000000000000001|local]'))
+    for (const [tag, text] of ['label', '0.10000000000000001', '-9007199254740993', 'false'].entries()) {
+      assert.equal(e.selected(tag, 0.1), digest(text + '/' + text))
+    }
   })
 }
 

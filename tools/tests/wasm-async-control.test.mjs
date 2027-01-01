@@ -9,7 +9,7 @@ const cli = process.env.TEYRA || 'teyra'
 const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
 const fixtures = new URL('../../compiler/tests/fixtures/wasm/', import.meta.url)
 
-function project(t, name, backend, main = '', { mvp = false, modules = [] } = {}) {
+function project(t, name, backend, main = '', { mvp = false, modules = [], reject } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'teyra-async-control-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const source = readFileSync(new URL(name + '.te', fixtures), 'utf8')
@@ -22,6 +22,11 @@ function project(t, name, backend, main = '', { mvp = false, modules = [] } = {}
       '--wasm-backend', backend, '-o', 'guest.wasm']
   if (mvp) args.push('--wasm-features', 'none')
   const result = spawnSync(cli, args, { cwd, env, encoding: 'utf8', timeout: 120000 })
+  if (reject) {
+    assert.equal(result.status, 1, result.error?.message ?? result.stdout + result.stderr)
+    assert.match(result.stderr, reject)
+    return
+  }
   assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr)
   if (backend === 'native') return
   const file = join(cwd, 'guest.wasm')
@@ -38,6 +43,34 @@ function repeat(memory, check) {
   const initial = memory.buffer.byteLength
   for (let i = 0; i < 128; ++i) check()
   assert.equal(memory.buffer.byteLength, initial)
+}
+
+for (const backend of backends.includes('llvm') ? ['native', ...backends] : backends) {
+  test(backend + ' preserves aliases while returning an owned branch or propagating an error', t => {
+    if (backend === 'native') {
+      project(t, 'guest_aliases', backend, `fn main() {
+    for (let i = 0; i < 30; i += 1) {
+        if probe(0) != 42 || probe(1) != 1 || probe(2) != 2 { panic("aliased snapshot"); }
+    }
+}`)
+    } else {
+      const guest = project(t, 'guest_aliases', backend, '', { mvp: true })
+      repeat(guest.memory, () => {
+        for (const mode of [0, 1, 2]) assert.equal(guest.probe(mode), mode === 0 ? 42 : mode)
+      })
+    }
+  })
+
+  test(backend + ' rejects a write to the owner of a live alias', t => {
+    const bad = `export native fn illegal(): int {
+    let value = new Page { title: "title", rows: ["before"] };
+    const alias = &value;
+    value.rows[0] = "after";
+    return snapshot(alias).rows[0].length;
+}`
+    project(t, 'guest_aliases', backend, bad + (backend === 'native' ? '\nfn main() { const _ = illegal(); }' : ''),
+      { reject: /cannot change or move an owner while a reference remains in use/ })
+  })
 }
 
 if (backends.includes('llvm')) {

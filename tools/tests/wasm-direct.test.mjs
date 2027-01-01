@@ -387,6 +387,27 @@ test('direct rejects unsupported code at check and build and preserves the previ
   const good = readFileSync(path)
   for (const [input, diagnostic] of [
     [
+      'fn make(): fn(): int { let n = 1; const v: &mut int = n; return (): int => { v += 1; return v; }; } ' +
+      'export native fn probe(): int { const c = make(); return c(); }',
+      /reference would outlive its local owner/
+    ],
+    [
+      'fn make(v: &mut int): fn(): int { const h: &mut int = v; return (): int => { h += 1; return h; }; } ' +
+      'export native fn probe(): int { let n = 2; const c = make(n); n += 3; return c(); }',
+      /cannot read an owner while an exclusive reference remains in use/
+    ],
+    [
+      'export native fn probe(): int { let n = 2; const v: &mut int = n; ' +
+      'const c = (): int => { v += 1; return v; }; n = 1; return c(); }',
+      /cannot change or move an owner while a reference remains in use/
+    ],
+    [
+      'async fn make(): int { let n = 1; const v: &mut int = n; ' +
+      'const op = async (): int => { v += 1; return v; }; return await op(); } ' +
+      'export native fn probe(): int { const f = make(); return 0; }',
+      /scoped callback must be a synchronous checked lambda/
+    ],
+    [
       'fn pair(a: &mut i32, b: &mut i32) { a += 1; b += 1; } ' +
       'export native fn bad(n: i32): i32 { let x = n; pair(x, x); return x; }',
       /conflicting borrows|exclusive access/

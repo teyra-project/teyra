@@ -114,6 +114,20 @@ if (backends.includes('direct')) {
       assert.equal(e.implicit(), 42)
       assert.equal(e.suspended(false), 42)
       assert.equal(e.suspended(true), 0)
+      assert.equal(e.dual(0), 0)
+      assert.equal(e.dual(1), 42)
+      assert.equal(e.dual(2), 42)
+    })
+  })
+
+  test('direct returns and forwards checked exclusive captures through calls, suspension and break', t => {
+    const e = build(t, 'direct', 'exclusive', ['--wasm-features', 'none'])
+    repeat(e, () => {
+      assert.equal(e.stored(5), 10)
+      assert.equal(e.projected(), 8)
+      assert.equal(e.suspend(false), 42)
+      assert.equal(e.suspend(true), 0)
+      assert.equal(e.loop(), 29)
     })
   })
 
@@ -126,6 +140,8 @@ if (backends.includes('direct')) {
       assert.equal(e.handles(), 42)
       assert.equal(e.retirement(true), 1)
       assert.equal(e.retirement(false), 42)
+      assert.equal(e.mixed(false), 42)
+      assert.equal(e.mixed(true), 0)
     })
   })
 

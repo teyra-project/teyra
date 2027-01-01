@@ -9,6 +9,7 @@ const cli = process.env.TEYRA || 'teyra'
 const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
 const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_reactivity.te', import.meta.url)
 const effect = new URL('../../compiler/tests/fixtures/wasm/guest_effect.te', import.meta.url)
+const outlet = new URL('../../compiler/tests/fixtures/wasm/guest_route_outlet.te', import.meta.url)
 const random = 'wasi:random/random@0.2.0'
 const clock = 'wasi:clocks/monotonic-clock@0.2.0'
 
@@ -97,6 +98,32 @@ fn main() {
 }
 
 for (const backend of backends) {
+  test(backend + ' mounts the nearest outlet without copying hidden pages and releases suspended views', t => {
+    const mod = build(t, backend, readFileSync(outlet), { mvp: true, checks: true })
+    assert.deepEqual(WebAssembly.Module.imports(mod), [
+      { module: random, name: 'get-random-u64', kind: 'function' }
+    ])
+    const { probe, live, close } = new WebAssembly.Instance(mod, {
+      [random]: { 'get-random-u64': () => 521n }
+    }).exports
+    const narrow = probe(0)
+    assert.ok(narrow >= 0)
+    const idle = live()
+    for (let i = 0; i < 8; ++i) {
+      assert.equal(probe(1), narrow)
+      assert.equal(live(), idle)
+      assert.equal(probe(2), 2)
+      assert.equal(live(), idle)
+      assert.equal(probe(3), 3)
+      assert.equal(live(), idle)
+      assert.equal(probe(0), narrow)
+      assert.equal(live(), idle)
+    }
+    assert.equal(probe(4), 4)
+    assert.ok(live() > idle)
+    assert.equal(close(), 0n)
+  })
+
   test(backend + ' settles effects and prunes mapped events after the last listener on MVP', t => {
     const mod = build(t, backend, readFileSync(effect), { mvp: true })
     assert.deepEqual(WebAssembly.Module.imports(mod), [

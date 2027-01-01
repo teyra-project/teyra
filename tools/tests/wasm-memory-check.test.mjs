@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -14,7 +14,8 @@ function project(t, backend, source, mvp, flags = []) {
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
   if (backend === 'direct') env.TEYRA_CLANG = join(cwd, 'clang-is-absent')
-  writeFileSync(join(cwd, 'main.te'), source)
+  const main = join(cwd, 'main.te')
+  writeFileSync(main, source)
   const path = join(cwd, 'guest.wasm')
   function build(checked, reject = false) {
     const args = ['build', 'main.te', '--lib', '--prod', '--target', 'wasm32-unknown-unknown',
@@ -25,7 +26,7 @@ function project(t, backend, source, mvp, flags = []) {
     const p = spawnSync(compiler, args, { cwd, env, encoding: 'utf8', timeout: 90000 })
     assert.equal(p.status, reject ? 1 : 0, p.error?.message ?? p.stdout + p.stderr)
     if (reject) {
-      assert.match(p.stderr, /allocation-check APIs require --memory-check/)
+      assert.match(p.stderr, reject === true ? /allocation-check APIs require --memory-check/ : reject)
       return
     }
     if (process.env.WASM_TOOLS) {
@@ -36,7 +37,7 @@ function project(t, backend, source, mvp, flags = []) {
     assert.deepEqual(WebAssembly.Module.imports(module), [])
     return { bytes, fresh: () => new WebAssembly.Instance(module).exports }
   }
-  return { path, build }
+  return { main, path, build }
 }
 
 const counts = e => [e.total(), e.live(), e.strings(), e.arrays()]
@@ -305,6 +306,119 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('llvm')) {
+  test('llvm rejects invalid view lifetimes without publishing a stale guest', t => {
+    const valid = 'export native fn probe(): int => 42;'
+    const { main, path, build } = project(t, 'llvm', valid, true)
+    const { bytes, fresh } = build(true)
+    const published = statSync(path, { bigint: true }).mtimeNs
+    assert.equal(fresh().probe(), 42)
+    const cases = [
+      [`
+      export native fn probe(): int {
+          let text = "before";
+          const view = new View { text: text };
+          text = "after";
+          return view.text.length;
+      }
+      `, /reference remains in use/],
+      [`
+      async fn count(): int {
+          let text = "before";
+          const view = new View { text: text };
+          await sleep(0);
+          text = "after";
+          return view.text.length;
+      }
+      export native fn probe(): int { const job = count(); job.cancel(); return 0; }
+      `, /reference remains in use/],
+      [`
+      fn leak(): View { const local = "private"; return new View { text: local }; }
+      export native fn probe(): int => leak().text.length;
+      `, /outlive its local owner/],
+      [`
+      fn leak(): fn(): int {
+          const local = "private";
+          const view = new View { text: local };
+          return (): int => view.text.length;
+      }
+      export native fn probe(): int { const read = leak(); return read(); }
+      `, /cannot capture reference-bearing snapshot storage/],
+      [`
+      fn leak(): fn(): int {
+          let local = "private";
+          const captured: &string = local;
+          return (): int => captured.length;
+      }
+      export native fn probe(): int { const read = leak(); return read(); }
+      `, /outlive its local owner/],
+      [`
+      fn replace(v: &mut View) { let local = "private"; v.text = local; }
+      export native fn probe(): int { const text = "old"; let v = new View { text: text }; replace(v); return v.text.length; }
+      `, /writeback would outlive/],
+      [`
+      export native fn probe(): int {
+          let text = "before";
+          let items: (&string)[] = [text];
+          text = "after";
+          return items[0].length;
+      }
+      `, /reference remains in use/],
+    ]
+    const header = 'import { sleep } from "std/tasks";\nstruct View { text: &string; }\n'
+    for (const [source, reason] of cases) {
+      writeFileSync(main, header + source)
+      build(true, reason)
+      assert.deepEqual(readFileSync(path), bytes)
+      assert.equal(statSync(path, { bigint: true }).mtimeNs, published)
+    }
+    unlinkSync(path)
+    build(true, cases.at(-1)[1])
+    assert.equal(existsSync(path), false)
+  })
+
+  test('llvm keeps checked arrays and retargeted views live across await and cancellation', t => {
+    const source = `
+    import { Future, Poll, deferred, hasPendingTasks, runReady } from "std/tasks";
+    import { liveAllocationCount } from "std/testing";
+    import { toString } from "std/text";
+    struct View<T> { target: &T; }
+    struct Writer { handle: &mut View<string>; }
+    fn view(text: &string): View<string> => new View<string> { target: text };
+    fn retarget(writer: &mut Writer, value: &string) { writer.handle.target = value; }
+    async fn inspect(n: int, gate: Future<int>): int {
+        let older = "before" + toString(n);
+        let younger = "after" + toString(n);
+        let stored = view(older);
+        const initial = stored.target.length;
+        let writer = new Writer { handle: &mut stored };
+        retarget(writer, younger);
+        let items: (&string)[] = [stored.target];
+        items.push(stored.target);
+        const stop = await gate;
+        if items[1] != younger || stored.target != younger { return -1; }
+        const current = stored.target.length;
+        younger = "free";
+        return initial - current + stop + younger.length;
+    }
+    fn pump(): int => match runReady(64) { Ok(n) => n, Err(_) => -1 };
+    export native fn probe(n: int, cancel: int): int {
+        const gate = deferred<int>();
+        const job = inspect(n, gate.future());
+        if pump() < 1 || pump() != 0 { return -2; }
+        if cancel == 0 { gate.resolve(37); } else if !job.cancel() { return -3; }
+        const _ = pump();
+        if hasPendingTasks() { return -4; }
+        return match job.poll() { Poll.Ready(n) => n, Poll.Cancelled => 1, Poll.Pending => -5 };
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (let i = 0; i < 1001; i++) {
+      assert.equal(e.probe(i, i % 2), i % 2 ? 1 : 42)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
   test('llvm preserves both words of signed and unsigned 128-bit map keys', t => {
     const source = `
     import { HashSeed, hash, hashBytes } from "std/hash";

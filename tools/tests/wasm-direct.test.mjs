@@ -1568,6 +1568,9 @@ export native fn pick(n: int, i: int): int {
     const expected: string[] = ${JSON.stringify(names)};
     const key: string = keys[i];
     if keys.length != expected.length || key != expected[i] { return -100000; }
+    const entries = row.entries();
+    const entryKey: string = entries[i].key;
+    if entryKey != key || entries[i].value[0] != row[keys[i]][0] { return -200000; }
     return row[keys[i]][0];
 }
 export native fn weighted(n: int): int {

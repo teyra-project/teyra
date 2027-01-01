@@ -46,6 +46,22 @@ function repeat(memory, check) {
 }
 
 for (const backend of backends.includes('llvm') ? ['native', ...backends] : backends) {
+  test(backend + ' owns an earlier argument through suspension and releases it after call or cancellation', t => {
+    if (backend === 'native') {
+      project(t, 'guest_pending_arguments', backend, `fn main() {
+    for (let i = 0; i < 30; i += 1) {
+        if probe(0) != 42 || probe(1) != 1 { panic("pending argument"); }
+    }
+}`)
+    } else {
+      const guest = project(t, 'guest_pending_arguments', backend, '', { mvp: true })
+      repeat(guest.memory, () => {
+        assert.equal(guest.probe(0), 42)
+        assert.equal(guest.probe(1), 1)
+      })
+    }
+  })
+
   test(backend + ' preserves aliases while returning an owned branch or propagating an error', t => {
     if (backend === 'native') {
       project(t, 'guest_aliases', backend, `fn main() {

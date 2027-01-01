@@ -1186,6 +1186,45 @@ if (backends.includes('llvm')) {
     assert.throws(() => fresh().unit(0, -2147483648, 0), WebAssembly.RuntimeError)
   })
 
+  test('llvm scans four UTF-16 candidates per word and handles overlaps and tails on MVP', t => {
+    const fixture = new URL('../../compiler/tests/fixtures/wasm/guest_text_search.te', import.meta.url)
+    const source = 'import { liveAllocationCount } from "std/testing";\n' +
+      readFileSync(fixture, 'utf8') + '\nexport native fn live(): u64 => liveAllocationCount();'
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    const corpus = String.fromCharCode(0, 0xd800, 0xffff, 0x8000, 0x7fff, 0xdc00, 1, 0).repeat(6)
+    const methods = ['indexOf', 'lastIndexOf', 'startsWith', 'endsWith']
+    for (let i = 0; i <= 1000; ++i) {
+      const size = (i * 11) % 49
+      const at = i % 8
+      const length = i % 29
+      const start = [-2147483648, 2147483647, -1, 0, 1, i % 47, size - length][i % 7]
+      const text = corpus.slice(0, size)
+      const pattern = corpus.slice(at, at + length)
+      for (const [mode, method] of methods.entries()) {
+        assert.equal(e.units(size, at, length, start, mode), Number(text[method](pattern, start)),
+          JSON.stringify({ method, size, at, length, start }))
+      }
+      assert.equal(e.live(), 0n)
+    }
+    // After repeated matches on both ends, the two-way search must resume
+    // at the next candidate, even when it overlaps the last rejected one.
+    for (const size of [11, 127, 3072]) {
+      for (const prefix of [0, 1, 2, 4, 33, 128]) {
+        const left = 'a'.repeat(prefix)
+        const text = 'a'.repeat(size) + 'b' + left
+        const pattern = left + 'b' + left
+        for (const [mode, method] of methods.entries()) {
+          for (const start of [0, size - prefix, size - 4, text.length]) {
+            let expected = 0
+            for (let i = 0; i < 4; ++i) expected += Number(text[method](pattern, start + i))
+            assert.equal(e.repeated(size, prefix, start, mode, 4), expected)
+            assert.equal(e.live(), 0n)
+          }
+        }
+      }
+    }
+  })
+
   test('llvm respects replacements of the text and internal unit reader modules', t => {
     const root = mkdtempSync(join(tmpdir(), 'teyra-check-text-'))
     t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -1198,21 +1237,30 @@ if (backends.includes('llvm')) {
     export native fn probe(): int {
         const s = slice("abc", 1, 2);
         return match codeUnitAt(s, 0) { Ok(n) => n + 1000 * s.length, Err(_) => -1 };
+    }
+    export native fn matches(): int {
+        const s = "abc";
+        return (s.indexOf("b", 0) + 1) * 1000 + (s.lastIndexOf("b", 1) + 1) * 100
+            + (s.startsWith("b", 0) ? 10 : 0) + (s.endsWith("b", 1) ? 1 : 0);
     }`
     const { build } = project(t, 'llvm', source, true, [], std)
-    const run = () => build(true).fresh().probe()
-    assert.equal(run(), 1098)
+    const run = () => {
+      const e = build(true).fresh()
+      return [e.probe(), e.matches()]
+    }
+    assert.deepEqual(run(), [1098, 2200])
     const path = join(std, 'text', 'index.te')
     const text = readFileSync(path, 'utf8')
     writeFileSync(path, text
+      .replace('fn _unit(text:&string,index:int):int {', '$& if index==0{return 91;}')
       .replace('const first=_sliceIndex(start,text.length);', 'if start==1{return "xy";}const first=_sliceIndex(start,text.length);')
       .replace('=> codeUnit(text,index);', '{if index==0{return Ok(91);}return codeUnit(text,index);}'))
-    assert.equal(run(), 2091)
+    assert.deepEqual(run(), [2091, 1111])
     writeFileSync(path, text)
     const reader = join(std, 'internal', 'text_access.te')
     writeFileSync(reader, readFileSync(reader, 'utf8').replace('=>textCodeUnitPrimitive(text,index);',
       '{if index==0{return Ok(92);}return textCodeUnitPrimitive(text,index);}'))
-    assert.equal(run(), 1092)
+    assert.deepEqual(run(), [1092, 1111])
   })
 
   test('llvm drains nested property ownership walks on errors, cancellation and completion', t => {

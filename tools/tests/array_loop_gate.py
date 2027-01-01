@@ -65,24 +65,32 @@ def check(cli, root):
         total += values[pos]
     run(cli, root, expected=total)
 
-    add = "total += data[i];"
-    emit(cli, root, program("total += i64(data[i] + 1);", sample, "data.length"), True)
+    cursor = "index = (index + 3) % 8; "
+    add = "total += data[int(index)];"
+    calculate = cursor + "total += i64(data[int(index)] + 1);"
+    emit(cli, root, program(calculate, sample, "data.length"), True)
     run(cli, root, expected=sum(values) + len(values))
+    # Positions 3, 7, 15 must be visited in order. In case two the second
+    # add overflows before the third read could fail its bounds check.
+    trap_body = "index = index * 2 + 1; " + add
     cases = [
-        ("[i64(1), 2, 3], 4", "index out of bounds"),
-        ("[i64(9223372036854775807), 1, -1], 4", "integer overflow"),
+        ("[i64(0), 0, 0, 4, 0, 0, 0, 2], 4", "index out of bounds"),
+        ("[i64(0), 0, 0, 9223372036854775807, 0, 0, 0, 1], 4", "integer overflow"),
     ]
     for args, message in cases:
-        emit(cli, root, program(add, args), True)
+        emit(cli, root, program(trap_body, args), True)
         run(cli, root, trap=message)
 
     for excluded in [
-        "total += keep(data[i]);",
-        "if i > 1 { continue; } " + add,
-        "total += 1;",
-        add * 4,
-        "total += data[i]; total += keep(total);",
-        "total += data[i]; total += " + " + ".join(["data[i]"] * 12) + ";",
+        "total += data[i];",
+        "total += data[int(data[i])];",
+        "index = u64(i); " + add,
+        cursor + "total += data[i];",
+        cursor + "total += keep(data[int(index)]);",
+        cursor + "if i > 1 { continue; } " + add,
+        cursor + add * 3,
+        cursor + add + "total += keep(total);",
+        cursor + add + "total += " + " + ".join(["data[i]"] * 12) + ";",
     ]:
         emit(cli, root, program(excluded, "[i64(7)], 1"), False)
 

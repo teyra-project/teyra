@@ -1877,3 +1877,27 @@ if (backends.includes('direct')) {
     assert.equal(e.memory.buffer.byteLength, size)
   })
 }
+
+for (const backend of backends) {
+  test(backend + ' releases queued tasks and hooks on early cancellation and nested finish', t => {
+    const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_task_frames.te', import.meta.url), 'utf8')
+    const e = project(t, backend, source, true).build(true).fresh()
+    const single = e.pressure(1)
+    assert.ok(single > 0)
+    assert.equal(e.live(), 0n)
+    const full = e.pressure(580)
+    assert.ok(full > 0)
+    if (backend === 'direct') assert.ok(full > single * 580)
+    assert.equal(e.live(), 0n)
+    const size = e.memory.buffer.byteLength
+    for (let i = 0; i < 8; ++i) {
+      assert.equal(e.probe(0), 3)
+      assert.equal(e.probe(1), 3)
+      assert.equal(e.live(), 0n)
+      assert.equal(e.pressure(1), single)
+      assert.equal(e.pressure(580), full)
+      assert.equal(e.live(), 0n)
+    }
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+}

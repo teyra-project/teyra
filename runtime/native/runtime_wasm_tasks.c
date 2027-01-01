@@ -1,6 +1,6 @@
-/* Freestanding wasm32 task support. There is one cooperative executor per
- * instance. The only external dependencies are the guest's checked value
- * routines and the same libc allocator used by strings and arrays. */
+/* One cooperative executor per wasm32 instance. Freestanding guests use
+ * the checked value routines and the same libc allocator as strings and
+ * arrays. Only WASI commands with deadlines import poll_oneoff. */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -228,6 +228,7 @@ typedef struct Default {
 _Static_assert(sizeof(Frame) <= 24 && _Alignof(Frame) <= 8, "guest context scratch slot");
 static Frame *context;
 static Default *defaults;
+static int defaults_closing;
 
 void vr_context_enter(Frame *frame, uint64_t id, Shared *cell) {
     if (!frame || !id) vr_fail(14);
@@ -242,7 +243,7 @@ void vr_context_leave(Frame *frame) {
 int32_t vr_context_init_default(uint64_t id, Shared *cell, const Type *type, void *source) {
     if (!id || !cell || !cell->strong) vr_fail(14);
     Callback cleanup = take_callback(type, source);
-    int exists = (id & LOCAL) != 0;
+    int exists = defaults_closing || (id & LOCAL) != 0;
     for (Default *entry = defaults; entry && !exists; entry = entry->next) exists = entry->frame.id == id;
     if (exists) {
         release_callback(&cleanup);
@@ -257,6 +258,7 @@ int32_t vr_context_init_default(uint64_t id, Shared *cell, const Type *type, voi
 }
 int32_t vr_context_clear_default(uint64_t id) {
     if (!id) vr_fail(14);
+    if (defaults_closing) return 0;
     Default *entry = defaults;
     while (entry && entry->frame.id != id) entry = entry->next;
     if (!entry || entry->closing) return 0;
@@ -339,6 +341,10 @@ typedef struct Finalizer {
 } Finalizer;
 typedef struct Task {
     struct Task *all_next, *next, *previous, *cancel_next;
+#ifdef TEYRA_WASI_TIMERS
+    struct Task *timer_previous, *timer_next;
+    uint64_t deadline;
+#endif
     uint64_t id, trigger;
     Frame *bindings;
     Finalizer *first, *last;
@@ -371,6 +377,102 @@ static void unqueue(Task *task) {
     else last = task->previous;
     task->next = task->previous = NULL;
 }
+
+#ifdef TEYRA_WASI_TIMERS
+/* WASI Preview 1, wasm32. Keep this ABI independent of libc headers.
+ * Subscribe to one relative monotonic clock per wait. The runtime never
+ * passes a pointer to a task or user value through host-owned userdata. */
+typedef struct {
+    uint64_t userdata;
+    uint8_t kind, tag_padding[7];
+    uint32_t clock, clock_padding;
+    uint64_t timeout, precision;
+    uint16_t flags;
+    uint8_t padding[6];
+} ClockSubscription;
+typedef struct {
+    uint64_t userdata;
+    uint16_t error;
+    uint8_t kind, unused[21];
+} ClockEvent;
+_Static_assert(sizeof(ClockSubscription) == 48 && offsetof(ClockSubscription, kind) == 8 &&
+               offsetof(ClockSubscription, clock) == 16 && offsetof(ClockSubscription, timeout) == 24 &&
+               offsetof(ClockSubscription, precision) == 32 && offsetof(ClockSubscription, flags) == 40,
+               "WASI Preview 1 clock subscription");
+_Static_assert(sizeof(ClockEvent) == 32 && offsetof(ClockEvent, error) == 8 && offsetof(ClockEvent, kind) == 10,
+               "WASI Preview 1 clock event");
+__attribute__((import_module("wasi_snapshot_preview1"), import_name("poll_oneoff")))
+extern int32_t teyra_wasi_poll(const ClockSubscription *, ClockEvent *, uint32_t, uint32_t *);
+extern uint64_t vr_time_monotonic(void);
+
+/* Only parked jobs retain deadlines. Disarm in constant time on explicit
+ * wake, cancellation or destruction. Preserve FIFO order at equal times. */
+static Task *timers, *timers_last;
+static void disarm(Task *task) {
+    if (!task->deadline) return;
+    if (task->timer_previous) task->timer_previous->timer_next = task->timer_next;
+    else timers = task->timer_next;
+    if (task->timer_next) task->timer_next->timer_previous = task->timer_previous;
+    else timers_last = task->timer_previous;
+    task->deadline = 0;
+    task->timer_previous = task->timer_next = NULL;
+}
+int32_t vr_task_deadline(uint64_t deadline) {
+    if (!current || current->state != RUNNING || current->cancelled) return 1;
+    disarm(current);
+    if (vr_time_monotonic() >= deadline) return 1;
+    Task *before = timers_last;
+    while (before && before->deadline > deadline) before = before->timer_previous;
+    current->deadline = deadline;
+    current->timer_previous = before;
+    current->timer_next = before ? before->timer_next : timers;
+    if (current->timer_next) current->timer_next->timer_previous = current;
+    else timers_last = current;
+    if (before) before->timer_next = current;
+    else timers = current;
+    return 0;
+}
+static void ready_timers(void) {
+    if (!timers) return;
+    uint64_t now = vr_time_monotonic();
+    while (timers && timers->deadline <= now) {
+        Task *task = timers;
+        disarm(task);
+        if (task->state == WAITING) enqueue(task);
+        else if (task->state == RUNNING) task->woken = 1;
+        else vr_fail(15);
+    }
+}
+#else
+static void disarm(Task *task) { (void)task; }
+static void ready_timers(void) {}
+#endif
+
+#ifdef __wasi__
+int32_t vr_task_wait(void) {
+    if (running || current || constructing || draining || !vr_execution_can_run()) return -1;
+#ifdef TEYRA_WASI_TIMERS
+    while (!first && timers) {
+        uint64_t now = vr_time_monotonic();
+        if (now < timers->deadline) {
+            ClockSubscription subscription = {
+                .userdata = 1, .clock = 1, .timeout = timers->deadline - now, .precision = 1
+            };
+            ClockEvent event = {0};
+            uint32_t count = 0;
+            int32_t status = teyra_wasi_poll(&subscription, &event, 1, &count);
+            if (status == 27) continue; /* EINTR */
+            if (status || count != 1 || event.userdata != 1 || event.kind || event.error) vr_fail(16);
+        }
+        /* A host can round a relative timeout down. Always recheck the
+         * monotonic clock before scheduling a sleeping continuation. */
+        ready_timers();
+    }
+#endif
+    return first != NULL;
+}
+#endif
+
 typedef struct { Task *task; Frame *context; } Activation;
 static Activation enter(Task *task) {
     Activation previous = {current, context};
@@ -384,6 +486,7 @@ static void leave(Task *task, Activation previous) {
     context = previous.context;
 }
 static void destroy(Task *task) {
+    disarm(task);
     if (task->state == QUEUED) unqueue(task);
     Task **link = &tasks;
     while (*link && *link != task) link = &(*link)->all_next;
@@ -452,7 +555,10 @@ uint64_t vr_task_spawn(const Type *type, const void *source) { return spawn(type
 uint64_t vr_task_spawn_step(const Type *type, const void *source) { return spawn(type, source, 1); }
 uint64_t vr_task_current(void) { return current ? current->id : 0; }
 uint64_t vr_task_trigger(void) { return current ? current->trigger : 0; }
-int32_t vr_task_ready(void) { return first != NULL; }
+int32_t vr_task_ready(void) {
+    ready_timers();
+    return first != NULL;
+}
 int32_t vr_task_pending(uint64_t id) {
     for (Task *task = tasks; task; task = task->all_next) {
         if (!task->cancelled && (!id || id == task->id)) return 1;
@@ -462,6 +568,7 @@ int32_t vr_task_pending(uint64_t id) {
 int32_t vr_task_wake(uint64_t id) {
     Task *task = find_task(id);
     if (!task || task->cancelled) return 0;
+    disarm(task);
     if (task->state == WAITING) enqueue(task);
     else if (task->state == RUNNING) task->woken = 1;
     return 1;
@@ -469,6 +576,7 @@ int32_t vr_task_wake(uint64_t id) {
 int32_t vr_task_cancel(uint64_t id) {
     Task *task = find_task(id);
     if (!task || task->cancelled) return 0;
+    disarm(task);
     task->cancelled = 1;
     if (task->state == RUNNING) return 1;
     if (cancel_tail) cancel_tail->cancel_next = task;
@@ -511,6 +619,7 @@ int32_t vr_task_run(int32_t limit) {
     if (running || current || constructing || draining || limit < 0) return -1;
     if (!vr_execution_can_run()) return -2;
     running = 1;
+    ready_timers();
     int32_t count = 0;
     while (first && count < limit) {
         Task *task = first;
@@ -525,8 +634,12 @@ int32_t vr_task_run(int32_t limit) {
         leave(task, previous);
         count++;
         if (step == 1 || task->cancelled) destroy(task);
-        else if (step == 2 || task->woken) enqueue(task);
+        else if (step == 2 || task->woken) {
+            disarm(task);
+            enqueue(task);
+        }
         else task->state = WAITING;
+        ready_timers();
     }
     running = 0;
     return count;
@@ -731,3 +844,25 @@ void vr_task_finish(uint64_t mark) {
         if (!vr_task_cancel(tasks->id)) vr_fail(15);
     }
 }
+
+#ifdef __wasi__
+/* A command owns the instance. Drain outstanding frames and their defers
+ * before closing the default contexts used by finish hooks and loan guards. */
+void vr_runtime_end(void) {
+    vr_task_finish(1);
+    if (observer.type) release_callback(&observer);
+    if (context || defaults_closing) vr_fail(14);
+    defaults_closing = 1;
+    for (Default *entry = defaults; entry; entry = entry->next) {
+        entry->cleanup.value.code.finish(entry->cleanup.value.environment);
+        if (context) vr_fail(14);
+    }
+    while (defaults) {
+        Default *entry = defaults;
+        defaults = entry->next;
+        release_callback(&entry->cleanup);
+        vr_shared_drop(entry->frame.cell);
+        free(entry);
+    }
+}
+#endif

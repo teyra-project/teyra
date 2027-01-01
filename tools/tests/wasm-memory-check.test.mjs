@@ -350,6 +350,44 @@ if (backends.includes('direct')) {
 }
 
 if (backends.includes('llvm')) {
+  test('llvm preserves proven immutable dynamic payload loans through copies, await and cancellation', t => {
+    const source = `
+    import { clone } from "std/memory";
+    import { deferred, Future, hasPendingTasks, runReady, Poll } from "std/tasks";
+    import { liveAllocationCount } from "std/testing";
+    import { toString } from "std/text";
+    interface Reader { get(): int; }
+    struct ReadRef { value: &int; labels: string[]; }
+    fn ReadRef.get(self: &Self): int => self.value + self.labels[0].length;
+    fn reader(owner: &int): dyn Reader => new ReadRef { value: owner, labels: [toString(owner)] };
+    async fn inspect(n: int, gate: Future<int>): int {
+        let owner = n;
+        const value = reader(owner);
+        const saved: (dyn Reader)[] = [clone(value)];
+        const extra = await gate;
+        const result = saved[0].get() + value.get();
+        owner = 19;
+        return result + owner + extra;
+    }
+    fn pump(): int => match runReady(64) { Ok(n) => n, Err(_) => -1 };
+    export native fn probe(n: int, cancel: int): int {
+        const sender = deferred<int>();
+        const job = inspect(n, sender.future());
+        if pump() < 1 || pump() != 0 { return -1; }
+        if cancel == 0 { sender.resolve(4); } else if !job.cancel() { return -2; }
+        const _ = pump();
+        if hasPendingTasks() { return -3; }
+        return match job.poll() { Poll.Ready(result) => result, Poll.Cancelled => 1, Poll.Pending => -4 };
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (let i = 0; i < 1001; i++) {
+      assert.equal(e.probe(i, i % 2), i % 2 ? 1 : 2 * (i + String(i).length) + 23)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
   test('llvm rejects invalid view lifetimes without publishing a stale guest', t => {
     const valid = 'export native fn probe(): int => 42;'
     const { main, path, build } = project(t, 'llvm', valid, true)
@@ -357,6 +395,47 @@ if (backends.includes('llvm')) {
     const published = statSync(path, { bigint: true }).mtimeNs
     assert.equal(fresh().probe(), 42)
     const cases = [
+      [`
+      interface Marker {}
+      struct Exclusive { value: &mut int; }
+      export native fn probe(): int {
+          let owner = 12;
+          const value: dyn Marker = new Exclusive { value: owner };
+          return 0;
+      }
+      `, /exclusive reference/],
+      [`
+      import { read, share } from "std/memory";
+      interface Reader { get(): int; }
+      struct Ref { value: &int; }
+      fn Ref.get(self: &Self): int => self.value;
+      fn reader(owner: &int): dyn Reader => new Ref { value: owner };
+      export native fn probe(): int {
+          let owner = 12;
+          const value = reader(owner);
+          const saved = share([value]);
+          return read(saved, values => values[0].get());
+      }
+      `, /borrowed storage cannot escape into a retaining operation/],
+      [`
+      interface Reader { get(): int; }
+      struct Ref { value: &int; }
+      fn Ref.get(self: &Self): int => self.value;
+      fn reader(): dyn Reader { let owner = 12; return new Ref { value: owner }; }
+      export native fn probe(): int => reader().get();
+      `, /outlive its local owner/],
+      [`
+      interface Reader { get(): int; }
+      struct Ref { value: &int; }
+      fn Ref.get(self: &Self): int => self.value;
+      fn reader(owner: &int): dyn Reader => new Ref { value: owner };
+      export native fn probe(): int {
+          let owner = 12;
+          const value = reader(owner);
+          owner = 19;
+          return value.get();
+      }
+      `, /reference remains in use/],
       [`
       export native fn probe(): int {
           let text = "before";

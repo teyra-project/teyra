@@ -1,8 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
-import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, copyFileSync, cpSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -17,8 +17,8 @@ function project(t) {
   const source = join(cwd, 'main.te')
   copyFileSync(fixture, source)
   const path = join(cwd, 'out.wasm')
-  const command = (backend, flags) => {
-    const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
+  const command = (backend, flags, overrides = {}) => {
+    const env = { ...process.env, ...overrides, TEYRA_BUILD_WORKER: '0' }
     if (backend === 'direct') env.TEYRA_CLANG = join(cwd, 'clang-is-absent')
     else flags.push('--wasm-backend', backend)
     return spawnSync(compiler, flags, { env, cwd, encoding: 'utf8', timeout: 90000 })
@@ -1454,8 +1454,44 @@ for (const backend of backends) {
       assert.equal(e.equalDouble(a, b), equal(a, b))
       assert.equal(e.equalFloat(a, b), equal(Math.fround(a), Math.fround(b)))
     }
+    const bits = new DataView(new ArrayBuffer(8))
+    bits.setBigUint64(0, 0xfff800abc0000001n)
+    floats.push(bits.getFloat64(0), -0.125, 2 ** -149, Number.MAX_VALUE)
+    for (const n of floats) for (const seed of [[0n, 0n], [1n, 2n], [-1n, 1n << 63n]]) {
+      bits.setFloat64(0, n === 0 ? 0 : n)
+      const wide = Number.isNaN(n) ? 0x7ff8000000000000n : bits.getBigUint64(0)
+      assert.equal(e.doubleHash(n, ...seed), e.byBytes(wide, 8, ...seed))
+      bits.setFloat32(0, Math.fround(n) === 0 ? 0 : n)
+      const narrow = Number.isNaN(n) ? 0x7fc00000n : BigInt(bits.getUint32(0))
+      assert.equal(e.singleHash(n, ...seed), e.byBytes(narrow, 4, ...seed))
+    }
     assert.equal(e.equalText(0), 1)
     assert.equal(e.equalText(1), 0)
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct respects an SDK override of floating key hashing', t => {
+    const { source, path, command } = project(t)
+    copyFileSync(new URL('direct_keys.te', valueFixtures), source)
+    const root = join(dirname(source), 'std')
+    cpSync(fileURLToPath(new URL('../../std/', import.meta.url)), root, {
+      recursive: true, filter: p => !['.teyra', 'dist'].includes(basename(p))
+    })
+    const hash = join(root, 'hash', 'index.te')
+    const original = readFileSync(hash, 'utf8')
+    const overlay = original.replace('=> _hashScalar(value,key);', '=> hashBytes([u8(23)],key);')
+    assert.notEqual(overlay, original)
+    writeFileSync(hash, overlay)
+    const result = command('direct', ['build', ...args, '--prod', '-o', 'out.wasm'], {
+      TEYRA_STD_SOURCE_DIR: root, TEYRA_STD_BUNDLE: undefined, TEYRA_STD_MANIFEST: undefined
+    })
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+    const e = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path))).exports
+    for (const n of [NaN, -0, 1.25]) {
+      assert.equal(e.singleHash(n, 4n, 5n), e.byBytes(23n, 1, 4n, 5n))
+      assert.equal(e.doubleHash(n, 4n, 5n), e.byBytes(23n, 1, 4n, 5n))
+    }
   })
 }
 

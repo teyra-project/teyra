@@ -456,7 +456,12 @@ void vr_stack_check(void) {
 #if defined(__APPLE__)
     const uintptr_t stop = atomic_load_explicit(&vr_main_stack_stop, memory_order_relaxed);
     const uintptr_t high = atomic_load_explicit(&vr_main_stack_high, memory_order_relaxed);
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && defined(__OPTIMIZE__) && !defined(TEYRA_DEV_MODULE)
+    /* On macOS arm64 let the common main-stack case fall through to ret. */
+    if (__builtin_expect(sp >= stop && sp < high, 1)) return;
+#else
     if (sp >= stop && sp < high) return;
+#endif
 #endif
     vr_stack_check_thread(sp);
 }

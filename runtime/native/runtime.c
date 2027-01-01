@@ -61,7 +61,7 @@ typedef void (*VDrop)(void *, void *);
 /* Null clone and drop callbacks mark elements copied bitwise without cleanup. */
 typedef struct { size_t len; union { size_t cap; uintptr_t drop_next; }; size_t width; unsigned char *data; VClone clone; VDrop drop; } VArr;
 _Noreturn void vr_fail(int32_t code);
-enum { VR_INLINE_ARRAY_LIMIT = 128 };
+enum { VR_INLINE_ARRAY_LIMIT = 128, VR_ARRAY_FLOOR = 32 };
 static size_t array_inline_offset(void) {
     size_t size=sizeof(VArr),alignment=_Alignof(max_align_t),remainder=size%alignment;
     if(remainder && alignment-remainder>SIZE_MAX-size)vr_fail(4);
@@ -93,38 +93,31 @@ static void array_release_data(VArr *a) {
 /* Hosted entrypoints enable this cache on threads whose teardown drains it.
    Dev modules use direct allocation so their images can unload. */
 #if !defined(TEYRA_DEV_MODULE)
-/* Reuse exact cell sizes. drop_next shares storage with cap while a tree
-   is drained, so only the length of still-present inline data is a safe
-   lower bound on the allocation. Never retain an external element buffer. */
-enum { ARRAY_CACHE_LIMIT = 64, ARRAY_CACHE_BINS = 5 };
+/* Every hosted header has room for four ordinary cells, even after its
+   buffer moves off the header. A single bin lets transient arrays with
+   zero to four live cells share a bounded cache. cap is not available
+   during drop, so never infer a larger tail from a queued header. */
+enum { ARRAY_CACHE_LIMIT = 128 };
 typedef struct {
-    VArr *slots[ARRAY_CACHE_BINS][ARRAY_CACHE_LIMIT];
-    unsigned count[ARRAY_CACHE_BINS];
-    unsigned limit;
+    VArr *slots[ARRAY_CACHE_LIMIT];
+    unsigned count, limit;
 } ArrayCache;
 static _Thread_local ArrayCache arrays;
 void vr_array_cache_enter(void) {
     arrays.limit = ARRAY_CACHE_LIMIT;
 }
 static VArr *take_array(size_t bytes) {
-    if(bytes>32 || bytes%8)return NULL;
-    const size_t bin=bytes/8;
-    ArrayCache *cache=&arrays;
-    if(!cache->count[bin])return NULL;
-    return cache->slots[bin][--cache->count[bin]];
+    if(bytes > VR_ARRAY_FLOOR || !arrays.count)return NULL;
+    return arrays.slots[--arrays.count];
 }
 static int keep_array(VArr *a,size_t bytes) {
-    if(bytes>32 || bytes%8)return 0;
-    const size_t bin=bytes/8;
-    ArrayCache *cache=&arrays;
-    if(cache->count[bin]==cache->limit)return 0;
-    cache->slots[bin][cache->count[bin]++]=a;
+    if(bytes > VR_ARRAY_FLOOR || arrays.count == arrays.limit)return 0;
+    arrays.slots[arrays.count++]=a;
     return 1;
 }
 static void finish_array_cache(void) {
     arrays.limit=0;
-    for(size_t bin=0;bin<ARRAY_CACHE_BINS;bin++)
-        while(arrays.count[bin])free(arrays.slots[bin][--arrays.count[bin]]);
+    while(arrays.count)free(arrays.slots[--arrays.count]);
 }
 #else
 void vr_array_cache_enter(void) {}
@@ -1020,7 +1013,7 @@ VArr *vr_arr_new(const void *data, size_t len, size_t width, VClone clone, VDrop
     if(len && len>SIZE_MAX/width)vr_fail(4);
     size_t bytes=len*width,offset=array_inline_offset();
     int inline_data=bytes<=VR_INLINE_ARRAY_LIMIT;
-    size_t tail=inline_data && bytes>sizeof(size_t)?bytes:sizeof(size_t);
+    size_t tail=inline_data && bytes>VR_ARRAY_FLOOR?bytes:VR_ARRAY_FLOOR;
     if(offset>SIZE_MAX-tail)vr_fail(4);
     VArr *a=take_array(inline_data?bytes:0);
     if(!a)a=allocate(1,offset+tail);
@@ -1804,6 +1797,10 @@ static void array_reserve(VArr *a,size_t capacity) {
     if(next > SIZE_MAX/a->width) vr_fail(4);
     unsigned char *data;
     if(array_is_inline(a)) {
+        if (next * a->width <= VR_ARRAY_FLOOR) {
+            a->cap=next;
+            return;
+        }
         data=allocate(next,a->width);
         if(a->len)memcpy(data,a->data,a->len*a->width);
     } else {

@@ -225,8 +225,48 @@ static void foreign_text(void) {
     free(data);
 }
 
+static void short_arrays(void) {
+    // Take a cached header saved by a different shape, including emptied
+    // external storage. Grow within its tail, then cross to an external buffer.
+    const size_t widths[] = { 8, 1, 3, 4, 16, 24, 32, 33, 144 };
+    unsigned char cell[144];
+    for (unsigned k = 0; k < sizeof widths / sizeof *widths; ++k) {
+        const size_t width = widths[k];
+        VArr *a = vr_arr_new(NULL, 0, width, NULL, NULL);
+        assert(vr_arr_capacity(a) == 0);
+        unsigned char *first = a->data;
+        for (int n = 0; n < 65; n++) {
+            memset(cell, n, width);
+            vr_arr_append(a, cell);
+            assert(vr_arr_capacity(a) >= n + 1);
+            if (width <= 8 && n < 4) {
+                assert(a->data == first);
+                assert(vr_arr_capacity(a) == 4);
+            }
+        }
+        for (int n = 0; n < 65; n++) {
+            unsigned char *entry = vr_arr_at(a, n);
+            for (size_t j = 0; j < width; ++j) assert(entry[j] == n);
+        }
+        vr_arr_remove(cell, a, 0);
+        vr_arr_clear(a);
+        vr_arr_drop(a);
+    }
+    for (int len = 1; len <= 2; ++len) {
+        uint64_t values[4] = { 11, 22, 33, 44 };
+        VArr *a = vr_arr_new(values, len, 8, NULL, NULL);
+        unsigned char *first = a->data;
+        vr_arr_reserve(a, 4);
+        assert(first == a->data && vr_arr_capacity(a) == 4);
+        while (a->len < 4) vr_arr_push(a, &values[a->len]);
+        assert(!memcmp(first, values, sizeof values));
+        vr_arr_drop(a);
+    }
+}
+
 int main(void) {
     vr_array_cache_enter();
+    short_arrays();
     foreign_text();
     context_lifetimes();
     vary_front(1);

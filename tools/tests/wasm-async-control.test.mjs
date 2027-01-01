@@ -61,6 +61,19 @@ for (const backend of backends.includes('llvm') ? ['native', ...backends] : back
     }
   })
 
+  test(backend + ' resolves projected assignments after RHS side effects and suspension', t => {
+    if (backend === 'native') {
+      project(t, 'guest_assignment', backend, `fn main() {
+    for (let i = 0; i < 30; i += 1) {
+        if probe() != 1 { panic("assignment order"); }
+    }
+}`)
+    } else {
+      const guest = project(t, 'guest_assignment', backend, '', { mvp: true })
+      repeat(guest.memory, () => assert.equal(guest.probe(), 1))
+    }
+  })
+
   test(backend + ' rejects a write to the owner of a live alias', t => {
     const bad = `export native fn illegal(): int {
     let value = new Page { title: "title", rows: ["before"] };

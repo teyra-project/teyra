@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+const compiler = process.env.TEYRA || 'teyra'
+const fixture = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_memory_check.te', import.meta.url), 'utf8')
+const backends = process.env.TEST_WASM_BACKEND ? [process.env.TEST_WASM_BACKEND] : ['llvm', 'direct']
+
+function project(t, backend, source, mvp) {
+  const cwd = mkdtempSync(join(tmpdir(), 'teyra-wasm-checks-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
+  if (backend === 'direct') env.TEYRA_CLANG = join(cwd, 'clang-is-absent')
+  writeFileSync(join(cwd, 'main.te'), source)
+  const path = join(cwd, 'guest.wasm')
+  function build(checked, reject = false) {
+    const args = ['build', 'main.te', '--lib', '--prod', '--target', 'wasm32-unknown-unknown',
+      '--wasm-backend', backend, '-o', 'guest.wasm']
+    if (mvp) args.push('--wasm-features', 'none')
+    if (checked) args.push('--memory-check')
+    const p = spawnSync(compiler, args, { cwd, env, encoding: 'utf8', timeout: 90000 })
+    assert.equal(p.status, reject ? 1 : 0, p.error?.message ?? p.stdout + p.stderr)
+    if (reject) {
+      assert.match(p.stderr, /allocation-check APIs require --memory-check/)
+      return
+    }
+    if (process.env.WASM_TOOLS) {
+      execFileSync(process.env.WASM_TOOLS, mvp ? ['validate', '--features=mvp', path] : ['validate', path])
+    }
+    const bytes = readFileSync(path)
+    const module = new WebAssembly.Module(bytes)
+    assert.deepEqual(WebAssembly.Module.imports(module), [])
+    return { bytes, fresh: () => new WebAssembly.Instance(module).exports }
+  }
+  return { path, build }
+}
+
+const counts = e => [e.total(), e.live(), e.strings(), e.arrays()]
+
+for (const backend of backends) {
+  for (const mvp of [true, false]) {
+    test(backend + ' keeps memory checks per instance across exports, tasks and cancellation ' + (mvp ? 'MVP' : 'default'), t => {
+      const { build, path } = project(t, backend, fixture, mvp)
+      const { bytes, fresh } = build(true)
+      if (mvp) {
+        assert.deepEqual(build(true).bytes, bytes)
+        build(false, true)
+        assert.deepEqual(readFileSync(path), bytes)
+      }
+      const e = fresh()
+      const independent = fresh()
+      assert.deepEqual(counts(e), [0n, 0n, 0n, 0n])
+      assert.equal(e.scalar(41), 42)
+      assert.equal(e.allocate(4), 9)
+      assert.ok(e.total() > 0n)
+      assert.equal(e.live(), 0n)
+      assert.equal(e.texts(12), 6)
+      assert.equal(e.values(12), 1)
+      if (backend === 'llvm') assert.deepEqual([e.strings(), e.arrays()], [1n, 1n])
+      assert.equal(e.live(), 0n)
+      const before = e.total()
+      assert.equal(e.task(0), 42)
+      assert.equal(e.task(1), 1)
+      assert.ok(e.total() > before)
+      const initial = e.memory.buffer.byteLength
+      const live = e.live()
+      if (backend === 'llvm') assert.equal(live, 0n)
+      for (let i = 0; i < 1001; ++i) {
+        assert.equal(e.allocate(i), 2 * i + 1)
+        assert.equal(e.task(i % 2), i % 2 ? 1 : 42)
+        assert.equal(e.live(), live)
+      }
+      assert.equal(e.memory.buffer.byteLength, initial)
+      assert.deepEqual(counts(independent), [0n, 0n, 0n, 0n])
+
+      for (const kind of [0, 1, 2]) {
+        const guarded = fresh()
+        guarded.enter(kind)
+        guarded.enter(kind)
+        guarded.leave(kind)
+        assert.equal(guarded.scalar(41), 42)
+        assert.deepEqual(counts(guarded), [0n, 0n, 0n, 0n])
+        assert.equal(independent.allocate(2), 5)
+        if (kind === 0 || backend === 'llvm') {
+          const action = [guarded.allocate, guarded.texts, guarded.values][kind]
+          assert.throws(() => action(12), WebAssembly.RuntimeError)
+        }
+        const balanced = fresh()
+        balanced.enter(kind)
+        balanced.enter(kind)
+        balanced.leave(kind)
+        balanced.leave(kind)
+        assert.equal(balanced.allocate(4), 9)
+        assert.throws(() => balanced.leave(kind), WebAssembly.RuntimeError)
+      }
+    })
+  }
+
+  test(backend + ' supports allocation queries without a heap and rejects them without the flag', t => {
+    const source = 'import { allocationCount } from "std/testing";\n' +
+      'export native fn count(): u64 => allocationCount();\n'
+    const { build } = project(t, backend, source, true)
+    build(false, true)
+    assert.equal(build(true).fresh().count(), 0n)
+  })
+}
+
+if (backends.includes('llvm')) {
+  test('llvm checks recursive array copies in the guest work queue and excludes literal creation from clone counts', t => {
+    const source = `
+    import { allocationCount, liveAllocationCount, stringCloneCount, arrayCloneCount,
+        beginNoStringClones, endNoStringClones, beginNoArrayClones } from "std/testing";
+    import { clone } from "std/memory";
+    struct Tree { label: string; children: Tree[]; }
+    export native fn total(): u64 => allocationCount();
+    export native fn live(): u64 => liveAllocationCount();
+    export native fn strings(): u64 => stringCloneCount();
+    export native fn arrays(): u64 => arrayCloneCount();
+    export native fn copyTree(deny: int): int {
+        beginNoStringClones();
+        const tree = new Tree { label: "root", children: [new Tree { label: "leaf", children: [] }] };
+        endNoStringClones();
+        if deny == 1 { beginNoArrayClones(); }
+        let copy = clone(tree);
+        copy.children[0].label = "changed";
+        return copy.children[0].label.length - tree.children[0].label.length;
+    }
+    `
+    const { fresh } = project(t, 'llvm', source, true).build(true)
+    const e = fresh()
+    assert.equal(e.copyTree(0), 3)
+    assert.ok(e.total() > 0n)
+    assert.equal(e.live(), 0n)
+    assert.deepEqual([e.strings(), e.arrays()], [2n, 2n])
+    assert.throws(() => fresh().copyTree(1), WebAssembly.RuntimeError)
+  })
+}

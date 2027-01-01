@@ -294,6 +294,19 @@ if (backends.includes('direct')) {
     })
   }
 
+  for (const mvp of [true, false]) {
+    test('direct preserves earlier arguments until an awaited operand exits ' + (mvp ? 'MVP' : 'default'), t => {
+      const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_terminating_values.te', import.meta.url), 'utf8')
+      const e = project(t, 'direct', source, mvp).build(true).fresh()
+      for (const mode of [0, 1, 2]) assert.equal(e.scrutinee(mode), [17, 21, 22][mode])
+      for (let i = 0; i < 600; i++) {
+        const method = i % 2, action = i % 3
+        assert.equal(e.run(method, action), (method ? 12 : 32) * [1, -1, 0][action])
+        assert.equal(e.live(), 0n)
+      }
+    })
+  }
+
   test('direct gives required literal storage priority over cached tag words', t => {
     const size = (1048576 - 8 - 24) / 2
     const source = `
@@ -822,8 +835,8 @@ for (const backend of backends) {
   }
 }
 
-if (backends.includes('direct')) {
-  test('direct detaches an owned payload before writing through its mutable view', t => {
+for (const backend of backends) {
+  test(backend + ' detaches an owned payload before writing through its mutable view', t => {
     const source = `
     import { clone, owned, ownedRefMut } from "std/memory";
     import { liveAllocationCount } from "std/testing";
@@ -837,7 +850,7 @@ if (backends.includes('direct')) {
     }
     export native fn live(): u64 => liveAllocationCount();
     `
-    const e = project(t, 'direct', source, true).build(true).fresh()
+    const e = project(t, backend, source, true).build(true).fresh()
     for (let i = 0; i < 1000; ++i) {
       assert.equal(e.runCase(i), 1)
       assert.equal(e.live(), 0n)

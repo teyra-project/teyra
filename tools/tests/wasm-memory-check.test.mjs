@@ -50,6 +50,40 @@ function project(t, backend, source, mvp, flags = [], std) {
 const counts = e => [e.total(), e.live(), e.strings(), e.arrays()]
 
 for (const backend of backends) {
+  test(backend + ' resolves explicit calendars without system locale or time zone data', t => {
+    const source = `
+import { Intl } from "std/intl";
+import { PlainDate } from "std/time";
+import { currentLocale, currentTimeZone, refreshLocalTime } from "std/time/local";
+import { snapshot } from "std/system/localization";
+import { liveAllocationCount } from "std/testing";
+import native fn end(): void from "wasm/teyra.cabi" as "runtimeEnd";
+
+export native fn run(): int {
+    match snapshot() {
+        Ok(_) => { return -1; },
+        Err(_) => {}
+    }
+    refreshLocalTime();
+    if currentLocale() != "en-US" || currentTimeZone().id() != "UTC" { return -2; }
+    const clock = Intl.DateTimeFormat("ru", {
+        day: "numeric", month: "long", timeZone: "UTC"
+    }) else return -3;
+    const date = PlainDate.make(2024, 1, 5) else return -4;
+    if clock.format(date) != "5 января" { return -5; }
+    return clock.firstDayOfWeek;
+}
+
+export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
+    const providers = { 'wasi:random/random@0.2.0': { 'get-random-u64': () => 521n } }
+    const { fresh } = project(t, backend, source, true, ['--wasm-primary-bytes', '33554432'])
+      .build(true, false, providers)
+    const guest = fresh()
+    assert.equal(guest.run(), 1)
+    assert.equal(guest.run(), 1)
+    assert.equal(guest.close(), 0n)
+  })
+
   test(backend + ' retires wide guest temporaries across repeated results and suspension', t => {
     const steps = Array.from({ length: 72 }, (_, i) =>
       (i % 9 === 6 ? 'await sleep(0);\n    ' : '') + `sum += read(entry(${i}, fail)?);`).join('\n    ')

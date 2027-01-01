@@ -46,6 +46,21 @@ function repeat(memory, check) {
 }
 
 for (const backend of backends.includes('llvm') ? ['native', ...backends] : backends) {
+  test(backend + ' projects mixed enum unions and compares computed keys across suspension', t => {
+    if (backend === 'native') {
+      project(t, 'guest_enum_projection', backend, `fn main() {
+    for (let i = 0; i < 32; i += 1) {
+        if probe(i % 4) != 42 { panic("enum projection"); }
+    }
+}`)
+    } else {
+      const guest = project(t, 'guest_enum_projection', backend, '', { mvp: true })
+      repeat(guest.memory, () => {
+        for (let i = 0; i < 4; ++i) assert.equal(guest.probe(i), 42)
+      })
+    }
+  })
+
   test(backend + ' projects checked enum constants without confusing aliases and nominal tags', t => {
     if (backend === 'native') {
       project(t, 'guest_enum_values', backend, `fn main() {

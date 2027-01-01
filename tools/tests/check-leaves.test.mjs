@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
@@ -113,4 +113,29 @@ test('a modified interface digest cannot authorize a stale receipt', t => {
   writeFileSync(path, [header, digest, updated].join('\n'))
   write('offset.te', 'fn local(x: int): int => x + 1;\nexport fn scale(x: int): int => local(x) * 2;')
   reject()
+})
+
+test('a renamed file row with a fresh checksum cannot redirect a checked module', t => {
+  const { index, write, reject } = fixture(t)
+  const { path, header, doc } = index()
+  doc.modules.find(row => row.path === 'offset.te').path = 'other.te'
+  const updated = JSON.stringify(doc)
+  const digest = createHash('sha256').update(updated).digest('hex')
+  writeFileSync(path, [header, digest, updated].join('\n'))
+  write('other.te', 'export fn offset(x: int): int { return x - 5; }')
+  write('offset.te', 'export fn offset(x: int): int { return "broken"; }')
+  reject()
+})
+
+test('a new symlink cannot reuse the old canonical module identity', t => {
+  const { cwd, write, invoke } = fixture(t)
+  write('alias.te', 'export fn offset(x: int): int { return x - 5; }')
+  rmSync(join(cwd, 'offset.te'))
+  try {
+    symlinkSync('alias.te', join(cwd, 'offset.te'), 'file')
+  } catch (error) {
+    if (error.code === 'EPERM') return t.skip('creating symlinks is unavailable')
+    throw error
+  }
+  assert.match(invoke(), /parsed 0 hit/)
 })

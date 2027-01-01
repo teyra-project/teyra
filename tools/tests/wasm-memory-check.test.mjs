@@ -174,6 +174,15 @@ export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
     assert.equal(guest.close(), 0n)
   })
 
+  test(backend + ' confines guest drawing to the host backend without desktop imports', t => {
+    const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_render.te', import.meta.url), 'utf8')
+    const { fresh } = project(t, backend, source, true).build(true)
+    const guest = fresh()
+    assert.equal(guest.probe(), 42)
+    assert.equal(guest.probe(), 42)
+    assert.equal(guest.close(), 0n)
+  })
+
   test(backend + ' inherits file capabilities across suspension without ambient IO', t => {
     const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_files.te', import.meta.url), 'utf8')
     const { fresh } = project(t, backend, source, true).build(true)

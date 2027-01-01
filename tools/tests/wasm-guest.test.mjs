@@ -55,8 +55,8 @@ function project(t, backend) {
   }
   const build = (name, ...args) => ['build', name + '.te', '--lib', '--target', 'wasm32-unknown-unknown',
                                    '--prod', ...flags, '-o', name + '.wasm', ...args]
-  const core = name => {
-    ok(...build(name))
+  const core = (name, ...options) => {
+    ok(...build(name, ...options))
     const binary = checkRelease(name)
     const module = new WebAssembly.Module(binary)
     assert.deepEqual(WebAssembly.Module.imports(module), [])
@@ -285,8 +285,8 @@ async fn main(): int {
   for (const fault of ['clock', 'status', 'error', 'count', 'cookie', 'kind']) invoke(fault)
 })
 
-test('a freestanding task can opt into WASI 0.3 monotonic clock waits', guest, t => {
-  const { write, generate, component } = project(t)
+guestBackends('a freestanding task can opt into WASI 0.3 monotonic clock waits', guest, (t, backend) => {
+  const { write, generate, component } = project(t, backend)
   const fixture = suffix => readFileSync(
     new URL('../../runtime/wasm-host/tests/guest-clock.' + suffix, import.meta.url), 'utf8')
   write('world.wit', fixture('wit'))
@@ -295,8 +295,8 @@ test('a freestanding task can opt into WASI 0.3 monotonic clock waits', guest, t
   assert.equal(component('run', 'api.wasm', '--wasi', 'p3', '--invoke', 'verify(10)'), '10')
 })
 
-test('a feed guest fetches a batch, projects JSON in order and propagates errors', guest, async t => {
-  const { write, generate, component, invoke, web } = project(t)
+guestBackends('a feed guest fetches a batch, projects JSON in order and propagates errors', guest, async (t, backend) => {
+  const { write, generate, component, invoke, web } = project(t, backend)
   const fixture = suffix => readFileSync(
     new URL('../../runtime/wasm-host/tests/guest-feed' + suffix, import.meta.url), 'utf8')
   write('world.wit', fixture('.wit'))
@@ -324,8 +324,8 @@ test('a feed guest fetches a batch, projects JSON in order and propagates errors
   }
 })
 
-test('a freestanding guest formats integer extrema and booleans without host imports', t => {
-  const { write, core } = project(t)
+guestBackends('a freestanding guest formats integer extrema and booleans without host imports', {}, (t, backend) => {
+  const { write, core } = project(t, backend)
   write('format.te', `import { toString } from "std/text";
 export native fn verify(n: int, low: i64, high: u64): int {
     if toString(n) != "-2147483648" || toString(0) != "0" { return 1; }
@@ -340,8 +340,8 @@ export native fn verify(n: int, low: i64, high: u64): int {
   assert.equal(verify(-2147483648, -(1n << 63n), (1n << 64n) - 1n), 0)
 })
 
-test('recursive guest arrays clone and drop deeply without a growing call stack or heap', t => {
-  const { write, core } = project(t)
+guestBackends('recursive guest arrays clone and drop deeply without a growing call stack or heap', {}, (t, backend) => {
+  const { write, core } = project(t, backend)
   // Keep the default stack. Result payload spills at every checked UTF-16
   // read previously made the parser trap before its JSON depth limit.
   write('tree.te', `import { clone, replace } from "std/memory";
@@ -376,7 +376,9 @@ export native fn roundtrip(depth: int, object: int): int {
     const copy = clone(data);
     return match stringify(copy) { Ok(value) => value == text ? 1 : 0, Err(_) => -2 };
 }`)
-  const { walk, roundtrip, memory } = core('tree')
+  const { walk, roundtrip, memory } = backend === 'direct'
+    ? core('tree', '--wasm-features', 'multivalue')
+    : core('tree')
   assert.equal(walk(0), 0)
   const check = () => {
     assert.equal(walk(2048), 2048)
@@ -391,8 +393,8 @@ export native fn roundtrip(depth: int, object: int): int {
   assert.equal(memory.buffer.byteLength, bytes)
 })
 
-test('owned records and UTF-16 arrays round trip, including unpaired units and invalid indices', t => {
-  const { write, core } = project(t)
+guestBackends('owned records and UTF-16 arrays round trip, including unpaired units and invalid indices', {}, (t, backend) => {
+  const { write, core } = project(t, backend)
   write('types.te', 'import { Packet } from "./units";\n' +
     'export fn sample(item: Packet): u32 => item.steps[0] + u32(item.name.length);')
   write('units.te', [

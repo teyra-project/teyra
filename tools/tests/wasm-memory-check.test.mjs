@@ -22,7 +22,7 @@ function project(t, backend, source, mvp, flags = [], std) {
   const main = join(cwd, 'main.te')
   writeFileSync(main, source)
   const path = join(cwd, 'guest.wasm')
-  function build(checked, reject = false) {
+  function build(checked, reject = false, providers = {}) {
     const args = ['build', 'main.te', '--lib', '--prod', '--target', 'wasm32-unknown-unknown',
       '--wasm-backend', backend, '-o', 'guest.wasm']
     args.push(...flags)
@@ -39,8 +39,10 @@ function project(t, backend, source, mvp, flags = [], std) {
     }
     const bytes = readFileSync(path)
     const module = new WebAssembly.Module(bytes)
-    assert.deepEqual(WebAssembly.Module.imports(module), [])
-    return { bytes, fresh: () => new WebAssembly.Instance(module).exports }
+    const imports = Object.entries(providers).flatMap(([module, functions]) =>
+      Object.keys(functions).map(name => ({ module, name, kind: 'function' })))
+    assert.deepEqual(WebAssembly.Module.imports(module), imports)
+    return { bytes, fresh: () => new WebAssembly.Instance(module, providers).exports }
   }
   return { main, path, build }
 }
@@ -1211,6 +1213,81 @@ if (backends.includes('llvm')) {
     for (let n = 0; n < 1001; ++n) {
       assert.equal(e.probe(n % 25), n % 25 === 24 ? 300 : -24)
       assert.equal(e.live(), 0n)
+    }
+  })
+
+  test('llvm reaches the TOML depth limit with recursive aggregate results on the default stack', t => {
+    const file = new URL('../../compiler/tests/fixtures/wasm/guest_toml_depth.te', import.meta.url)
+    const source = readFileSync(file, 'utf8')
+    const providers = { 'wasi:random/random@0.2.0': { 'get-random-u64': () => 521n } }
+    for (const mvp of [true, false]) {
+      const { fresh } = project(t, 'llvm', source, mvp).build(true, false, providers)
+      const e = fresh()
+      for (const run of [e.parseNested, e.suspended]) {
+        for (const n of [32, 33, 200, -32, -33, -200, 0]) {
+          assert.equal(run(n), Math.abs(n) <= 32 ? 1 : -32)
+          assert.equal(e.live(), 0n)
+        }
+      }
+    }
+  })
+
+  test('llvm snapshots owned results before other arguments, reentry, propagation and defer', t => {
+    const source = `
+    import { liveAllocationCount } from "std/testing";
+    import { toString } from "std/text";
+    import native fn nested(n: i32): i32 from "wasm/test" as "nested";
+    struct Item { seq: int; text: string; values: int[]; id: u128; positions: int[5]; }
+
+    fn item(index: &mut int, fail: int, depth: int): Result<Item, string> {
+        index += 1;
+        if index == fail { return Err("failed " + toString(index)); }
+        if index == 4 && depth > 0 && int(unsafe nested(i32(depth - 1))) != 2 { return Err("reentry"); }
+        return Ok(new Item {
+            seq: index, text: "item " + toString(index), values: [index, index * 7],
+            id: (u128(1) << 127) | u128(index), positions: [1, 2, 3, 4, index]
+        });
+    }
+
+    fn collect(a: Item, b: Item, c: Item, d: Item): Result<Item, string> {
+        if a.values[1] != 7 || b.text != "item 2" || c.id != ((u128(1) << 127) | u128(3)) ||
+            c.positions[4] != 3 || d.seq != 4 { return Err("lost argument"); }
+        return Ok(b);
+    }
+
+    fn exercise(depth: int, fail: int): Result<Item, string> {
+        let seq = 0;
+        defer {
+            let cleanup = 6;
+            match item(cleanup, 0, 0) {
+                Ok(value) => { if value.values[0] != 7 { panic("bad cleanup"); } },
+                Err(_) => { panic("unexpected failure"); }
+            }
+        }
+        const result = collect(item(seq, fail, depth)?, item(seq, fail, depth)?,
+            item(seq, fail, depth)?, item(seq, fail, depth)?)?;
+        const later = item(seq, fail, depth)?;
+        if later.seq != 5 { return Err("order"); }
+        return Ok(result);
+    }
+
+    export native fn probe(depth: int, fail: int): int {
+        return match exercise(depth, fail) {
+            Ok(value) => value.text == "item 2" && value.values[1] == 14 ? value.seq : -1,
+            Err(error) => error == "failed " + toString(fail) ? 100 + fail : -2
+        };
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    let active
+    const imports = { test: { nested: n => active.probe(n, 0) } }
+    const { fresh } = project(t, 'llvm', source, true).build(true, false, imports)
+    const instances = [fresh(), fresh()]
+    for (let i = 0; i < 1001; ++i) {
+      active = instances[i % 2]
+      const fail = i % 6
+      assert.equal(active.probe(2, fail), fail === 0 ? 2 : 100 + fail)
+      for (const e of instances) assert.equal(e.live(), 0n)
     }
   })
 

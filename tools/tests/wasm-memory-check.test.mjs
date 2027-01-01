@@ -1571,6 +1571,28 @@ if (backends.includes('llvm')) {
     assert.ok(!existsSync(path))
   })
 
+  test('llvm reuses record assembly space for nested records larger than 1 KiB', t => {
+    const steps = Array.from({ length: 10 }, (_, i) =>
+      `total += read(new Wide { first: n + ${i}, row: clone(seed), end: new End { delta: ${i + 1} } });`
+    ).join('\n        ')
+    const source = `
+    import { clone } from "std/memory";
+    struct Row { values: int[130]; }
+    struct End { delta: int; }
+    struct Wide { first: int; row: Row; end: End; }
+    fn read(value: Wide): int {
+        return value.first + value.row.values[129] + value.end.delta;
+    }
+    export native fn probe(n: int): int {
+        const seed = new Row { values: [${Array.from({ length: 130 }, (_, i) => i).join(', ')}] };
+        let total = 0;
+        ${steps}
+        return total;
+    }`
+    const e = project(t, 'llvm', source, true).build(true).fresh()
+    for (const n of [-8, 0, 19]) assert.equal(e.probe(n), 1390 + 10 * n)
+  })
+
   test('llvm shares tag assembly storage across mutually exclusive returns and recursive propagation', t => {
     const branches = Array.from({ length: 48 }, (_, i) =>
       `if n == ${i} { return Err("case-${i}"); }`).join('\n        ')

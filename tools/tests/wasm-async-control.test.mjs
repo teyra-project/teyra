@@ -37,6 +37,21 @@ function repeat(memory, check) {
 }
 
 if (backends.includes('llvm')) {
+  test('native context dispatch drains nested work and releases cancelled or rejected inputs', t => {
+    project(t, 'guest_dispatch', 'native', `fn main() {
+    if !open() { panic("open"); }
+    for (let i = 0; i < 30; i += 1) {
+        for (let mode = 0; mode <= 2; mode += 1) {
+            if sequence(mode) != 1 { panic("sequence"); }
+            if suspended(mode) != 1 { panic("suspend"); }
+        }
+        if synchronous() != 1 { panic("sync"); }
+    }
+    if feedback(9999) != 0 || feedback(10000) != 1 || feedback(2) != 0 { panic("feedback"); }
+    if !close() { panic("close"); }
+}`)
+  })
+
   test('native async control paths release all allocations', t => {
     project(t, 'guest_async_control', 'native', `fn main() {
     for (let mode = 0; mode < 3; mode += 1) {

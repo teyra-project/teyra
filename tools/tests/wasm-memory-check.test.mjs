@@ -70,7 +70,7 @@ export native fn run(): int {
         day: "numeric", month: "long", timeZone: "UTC"
     }) else return -3;
     const date = PlainDate.make(2024, 1, 5) else return -4;
-    if clock.format(date) != "5 января" { return -5; }
+    if clock.format(date) != "5 января" || clock.format(&date) != "5 января" { return -5; }
     return clock.firstDayOfWeek;
 }
 
@@ -81,6 +81,57 @@ export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
     const guest = fresh()
     assert.equal(guest.run(), 1)
     assert.equal(guest.run(), 1)
+    assert.equal(guest.close(), 0n)
+  })
+
+  test(backend + ' widens explicit borrows for direct and indirect calls across suspension', t => {
+    const source = `
+import { sleep, runReady, Poll } from "std/tasks";
+import { liveAllocationCount } from "std/testing";
+import { share, read, write } from "std/memory";
+import native fn end(): void from "wasm/teyra.cabi" as "runtimeEnd";
+
+struct Item { name: string; visits: Shared<int>; }
+struct Other { title: string; }
+type Narrow = int | Item;
+type Choice = Other | Item | int | null;
+
+fn score(value: &Choice): int {
+    return match &value {
+        item: Item => {
+            if item.name != "kept" { return -42; }
+            write(item.visits, n => { n += 1; });
+            return 3;
+        },
+        n: int => n,
+        _ => -1
+    };
+}
+
+async fn compute(): int {
+    const visits = share(0);
+    const items = [new Item { name: "kept", visits: visits }];
+    const n = 17;
+    const small: Narrow = 17;
+    const reader = score;
+    const a = score(&items[0]);
+    const b = score(&n);
+    await sleep(0);
+    const c = reader(&items[0]);
+    const d = reader(&small);
+    const old = match &small { i: int => i, _ => -2 };
+    return a + b + c + d + old + read(items[0].visits, count => count);
+}
+
+export native fn run(): int {
+    const job = compute();
+    const _ = runReady(64);
+    return match job.poll() { Poll.Ready(n) => n, _ => -1 };
+}
+export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
+    const { fresh } = project(t, backend, source, true).build(true)
+    const guest = fresh()
+    for (let i = 0; i < 50; ++i) assert.equal(guest.run(), 59)
     assert.equal(guest.close(), 0n)
   })
 

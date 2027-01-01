@@ -32,7 +32,9 @@ profile_work=
 profile_published=0
 cleanup_profile_build() {
     if [[ -n $profile_work ]]; then
-        rm -rf -- "$profile_work"
+        # Finder can create .DS_Store while the temporary tree is being
+        # removed. Retry once, only for this invocation's private directory.
+        rm -rf -- "$profile_work" 2>/dev/null || rm -rf -- "$profile_work"
     fi
     if [[ $profile_published == 0 ]]; then
         rmdir "$profile_output" 2>/dev/null || true
@@ -72,6 +74,13 @@ build_profile_stage() {
 }
 printf '%s\n' 'Building the instrumented compiler'
 build_profile_stage clang-gen "$profile_training/teyra"
+# The use phase compares the IR digests, but does not consume any generated
+# objects or bitcode. Reclaim the temporary build before training on itself.
+profile_gen_parts=$profile_work/clang-gen.parts
+mv "$profile_gen_parts/ir.sha256" "$profile_work/gen.sha256"
+rm -rf -- "$profile_gen_parts" "$profile_source/compiler/.teyra"
+mkdir "$profile_gen_parts"
+mv "$profile_work/gen.sha256" "$profile_gen_parts/ir.sha256"
 for profile_companion in std llvm ld64.lld libteyra_ui_native.dylib teyra-llvm-release; do
     if [[ -e "$profile_companions/$profile_companion" ]]; then
         ln -s "$profile_companions/$profile_companion" "$profile_training/$profile_companion"
@@ -89,6 +98,7 @@ run_profile_case() {
 }
 TEYRA_SDK_PRECOMPUTE=1 run_profile_case declarations check compiler/main.te
 run_profile_case self build compiler/main.te --prod -o "$profile_work/trained-self"
+rm -rf -- "$profile_source/compiler/.teyra" "$profile_work/trained-self" "$profile_work/trained-self.dSYM"
 run_profile_case jsx emit-ir tests/fixtures/native_jsx/main.te -o "$profile_work/jsx.ll"
 run_profile_case ui emit-ir tests/fixtures/compiler_profile/platform-ui/main.te -o "$profile_work/ui.ll"
 run_profile_case dev build tests/fixtures/compiler_profile/modules/main.te --dev -o "$profile_work/modules"
@@ -119,6 +129,8 @@ run_profile_case predicate emit-ir \
     -o "$profile_work/predicate.ll"
 "$profile_llvm/llvm-profdata" merge "$profile_raw/"*.profraw -o "$profile_work/compiler.profdata"
 
+# The merged profile is the only training input required from now on.
+rm -rf -- "$profile_training" "$profile_raw" "$profile_sdk_cache"
 printf '%s\n' 'Building the profiled compiler'
 profile_release=$profile_work/release
 mkdir "$profile_release"
@@ -136,6 +148,14 @@ profile_data_digest=$(profile_sha256 "$profile_work/compiler.profdata")
 printf '{\n  "compiler_sha256": "%s",\n  "seed_sha256": "%s",\n  "llvm_sha256": "%s",\n  "profile_sha256": "%s"\n}\n' \
     "$profile_binary_digest" "$profile_seed_digest" "$profile_llvm_digest" "$profile_data_digest" \
     > "$profile_release/profile-receipt.json"
+# The driver marked the symbol bundle with the training directory. Validate
+# that marker and make it identify the executable at its final location.
+profile_marker="$profile_release/teyra.dSYM/.teyra-debug-bundle"
+if [[ -e $profile_marker ]]; then
+    [[ -f $profile_marker && ! -L $profile_marker ]]
+    printf 'TEYRA-DEBUG-BUNDLE-1\n%s\n' "$profile_release/teyra" | cmp - "$profile_marker"
+    printf 'TEYRA-DEBUG-BUNDLE-1\n%s\n' "$profile_output/teyra" > "$profile_marker"
+fi
 mv "$profile_release/teyra" "$profile_release/teyra.dSYM" "$profile_release/profile-receipt.json" "$profile_output/"
 cd "$profile_output"
 profile_published=1

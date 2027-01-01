@@ -1461,3 +1461,57 @@ for (const backend of backends) {
     assert.equal(e.memory.buffer.byteLength, size)
   })
 }
+
+for (const backend of backends) {
+  test(backend + ' keeps optional branches, enum payloads and destructured results through suspension', t => {
+    const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_checked_tags.te', import.meta.url), 'utf8')
+    const e = project(t, backend, source, true).build(true).fresh()
+    const size = e.memory.buffer.byteLength
+    for (let i = 0; i < 100; ++i) {
+      for (const [mode, result] of [29, 18, 35, 0, 0, 0].entries()) {
+        assert.equal(e.probe(mode), result)
+        assert.equal(e.live(), 0n)
+      }
+    }
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+}
+
+if (backends.includes('direct')) {
+  test('direct keeps independent UTF-16 indexed strings through slot reuse and copy-on-write', t => {
+    const source = String.raw`
+    import { clone } from "std/memory";
+    import { codeUnitAt } from "std/text";
+    import { beginNoAllocations, endNoAllocations, liveAllocationCount } from "std/testing";
+
+    fn at(text: &string, index: int): string | null => text[index];
+    fn code(text: &string): int => match codeUnitAt(text, 0) { Ok(n) => n, Err(_) => -2 };
+
+    export native fn probe(index: int): int {
+        const text = "a🪐\0\uD800";
+        beginNoAllocations();
+        let piece = at(text, index) ?? "";
+        const first = code(piece);
+        endNoAllocations();
+        const second = at(text, 3) ?? "x";
+        if code(second) != 0 || code(piece) != first { return -4; }
+        if piece.length > 0 {
+            const old = clone(piece);
+            piece[0] = "x";
+            if code(old) != first || code(piece) != 120 { return -5; }
+        }
+        return first;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'direct', source, true).build(true).fresh()
+    const size = e.memory.buffer.byteLength
+    for (let i = 0; i < 200; ++i) {
+      for (const [index, unit] of [-2, 97, 55358, 56976, 0, 55296, -2].entries()) {
+        assert.equal(e.probe(index - 1), unit)
+        assert.equal(e.live(), 0n)
+      }
+    }
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+}

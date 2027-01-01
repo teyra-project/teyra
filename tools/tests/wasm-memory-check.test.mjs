@@ -1398,3 +1398,30 @@ for (const backend of backends) {
     assert.equal(e.memory.buffer.byteLength, size)
   })
 }
+
+for (const backend of backends) {
+  test(backend + ' keeps managed addresses live across suspended loans and nested match bindings', t => {
+    const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_address_slots.te', import.meta.url), 'utf8')
+    const e = project(t, backend, source, true).build(true).fresh()
+    const live = e.live()
+    // Keep more cells live than can fit even in an otherwise empty static budget.
+    assert.equal(e.recursive(575), 4032)
+    if (backend === 'direct') {
+      const spills = e.total()
+      assert.ok(spills > 0n)
+      assert.equal(e.recursive(0), 7)
+      assert.equal(e.total(), spills)
+      assert.equal(e.recursive(575), 4032)
+      assert.equal(e.total(), 2n * spills)
+    }
+    assert.equal(e.live(), live)
+    const size = e.memory.buffer.byteLength
+    for (let i = 0; i < 200; ++i) {
+      assert.equal(e.probe(0), 1006)
+      assert.equal(e.probe(1), 647)
+      assert.equal(e.probe(2), 359)
+      assert.equal(e.live(), live)
+    }
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+}

@@ -207,15 +207,141 @@ for (const backend of backends) {
   })
 }
 
+function mvpModule(t, input, flags = ['--wasm-features', 'none']) {
+  const { source, command, path } = project(t)
+  writeFileSync(source, input)
+  const result = command('direct', ['build', ...args, '--prod', ...flags, '-o', 'out.wasm'])
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+  if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', '--features=mvp', path])
+  return new WebAssembly.Module(readFileSync(path))
+}
+
 test('direct honors CLI overrides for hidden multivalue results', t => {
   const input = multipleUpdates.replace(', features: "multivalue"', '')
   const e = localCalls(t, 'direct', input, ['--wasm-features', 'multivalue'])
   assert.equal(e.pair(0), 970102n)
-  const { source, command } = project(t)
-  writeFileSync(source, multipleUpdates)
-  const refused = command('direct', ['check', ...args, '--wasm-features', 'none'])
-  assert.equal(refused.status, 1)
-  assert.match(refused.stderr, /multivalue/)
+  for (const module of [mvpModule(t, multipleUpdates), mvpModule(t, input, [])]) {
+    assert.deepEqual(WebAssembly.Module.imports(module), [])
+    const guest = new WebAssembly.Instance(module).exports
+    assert.deepEqual(Object.keys(guest).sort(), ['mixed', 'nested', 'pair'])
+    assert.deepEqual([0, 3, -2].map(guest.nested), [101, 704, -301])
+    assert.deepEqual([-9, 0, 4].map(guest.pair), [1069192n, 970102n, 970510n])
+    assert.deepEqual([0, 5, 253].map(guest.mixed), [8.5, 13.5, 261.5])
+    assert.throws(() => guest.mixed(254), WebAssembly.RuntimeError)
+    assert.equal(guest.mixed(0), 8.5)
+  }
+})
+
+test('direct MVP isolates typed writes across recursion, host reentry and instances', t => {
+  const module = mvpModule(t, `@wasm(backend: "direct", primary: "private")
+import native fn nested(depth: i32): i32 from "wasm/test" as "nested";
+
+fn update(dst: &mut i32, other: &mut i64, depth: i32): i32 {
+    dst += depth;
+    other += i64(depth);
+    if depth == 0 { return dst; }
+    const received = unsafe nested(depth);
+    const inside = update(dst, other, depth - 1);
+    dst += received;
+    other += 1;
+    return inside + received;
+}
+
+export native fn run(seed: i32, depth: i32): i64 {
+    let x = seed;
+    let y: i64 = 100;
+    const z = update(x, y, depth);
+    return y * 1000000 + i64(x) * 1000 + i64(z);
+}
+
+fn shift(first: &mut f32, second: &mut f64): f64 {
+    first += f32(1.5);
+    second -= 0.25;
+    return f64(first) + second;
+}
+
+export native fn swapped(): f64 {
+    let first = f32(3.0);
+    let second = 8.0;
+    const both = shift(first, second);
+    return f64(first) * 1000.0 + second * 100.0 + both;
+}
+`)
+  assert.deepEqual(WebAssembly.Module.imports(module), [{ module: 'test', name: 'nested', kind: 'function' }])
+  function instance(delta) {
+    const guest = new WebAssembly.Instance(module, {
+      test: { nested(depth) {
+        assert.equal(guest.swapped(), 5287.25)
+        assert.equal(guest.run(9, 0), 100009009n)
+        return depth + delta
+      } }
+    }).exports
+    assert.deepEqual(Object.keys(guest).sort(), ['run', 'swapped'])
+    return guest
+  }
+  const a = instance(0)
+  const b = instance(2)
+  for (let depth = 0; depth < 16; ++depth) {
+    const sum = depth * (depth + 1) / 2
+    const expected = delta => BigInt((100 + sum + depth) * 1000000 + (5 + 2 * sum + delta * depth) * 1001)
+    assert.equal(a.run(5, depth), expected(0))
+    assert.equal(b.run(5, depth), expected(2))
+    assert.equal(a.run(5, depth), expected(0))
+  }
+})
+
+test('direct MVP preserves scalar writes through defers, callbacks, witnesses and recursive JSON', t => {
+  const module = mvpModule(t, `@wasm(backend: "direct")
+import { share, read, write } from "std/memory";
+import { parse, stringify } from "std/json";
+
+fn touch(value: &mut int): int {
+    const old = value;
+    value += 3;
+    return old;
+}
+
+fn nested(value: &mut int): int {
+    defer {
+        let scratch = 99;
+        const _ = touch(scratch);
+    }
+    return touch(value);
+}
+
+interface Step { apply(v: &mut int): int; }
+struct Shifter { delta: int; }
+fn Shifter.apply(self: &Self, v: &mut int): int {
+    v += self.delta;
+    return v + 1;
+}
+
+export native fn probe(n: int): int {
+    const step: dyn Step = new Shifter { delta: 4 };
+    const callback: fn(&mut int): int = nested;
+    let value = n;
+    const before = callback(value);
+    const after = step.apply(value);
+    const cell = share(value);
+    const previous = write(cell, item => nested(item));
+    return before * 1000 + after * 100 + previous * 10 + read(cell, item => item);
+}
+
+export native fn json(): int {
+    const input = "[0.125,[1,2,3],null]";
+    const value = match parse(input) { Ok(v) => v, Err(_) => { return -1; } };
+    return match stringify(value) { Ok(text) => text == input ? 1 : 0, Err(_) => -2 };
+}
+`)
+  assert.deepEqual(WebAssembly.Module.imports(module), [])
+  const guest = new WebAssembly.Instance(module).exports
+  assert.equal(guest.json(), 1)
+  const bytes = guest.memory.buffer.byteLength
+  for (let n = -100; n <= 100; ++n) {
+    assert.equal(guest.probe(n), n * 1111 + 880)
+    assert.equal(guest.json(), 1)
+  }
+  assert.equal(guest.memory.buffer.byteLength, bytes)
 })
 
 test('direct evaluates defaults after supplied arguments and preserves scalar borrows', t => {
@@ -268,11 +394,6 @@ test('direct rejects unsupported code at check and build and preserves the previ
       'import native fn bad(n: &mut i32): void from "wasm/test" as "bad"; ' +
       'export native fn demo(n: i32): i32 { unsafe bad(n); return n; }',
       /by-value parameters/
-    ],
-    [
-      'fn bump(n: &mut i32): i32 { n += 1; return n; } ' +
-      'export native fn bad(n: i32): i32 { let x = n; return bump(x); }',
-      /multivalue/
     ],
     ['export native fn demo(n: i32): i32 => n + true;', /type|operator|numeric|integer/],
     ['export native fn demo(n: i32): i32 => n;', /LLVM backend/]

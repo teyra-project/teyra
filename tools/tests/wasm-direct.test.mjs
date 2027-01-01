@@ -1540,6 +1540,60 @@ if (backends.includes('direct')) {
     })
   }
 
+  test('direct indexes wide record views in declaration order on MVP', t => {
+    const names = Array.from({ length: 256 }, (_, i) => 'f' + i)
+    const fields = names.map(key => key + ': int;').join(' ')
+    const values = names.map((key, i) => key + ': n + ' + i).reverse().join(', ')
+    const e = localCalls(t, 'direct', `@wasm(backend: "direct")
+struct Wide { ${fields} }
+export native fn pick(n: int, i: int): int {
+    const row = new Wide { ${values} };
+    const items = row.values();
+    return items[i];
+}`, ['--wasm-features', 'none'])
+    for (let i = 0; i < names.length; i++) assert.equal(e.pick(-37, i), i - 37)
+  })
+
+  test('direct skips private fields when retaining managed record views from another module', t => {
+    const { source, path, command } = project(t)
+    writeFileSync(join(dirname(source), 'model.te'), `
+export struct Row {
+    z: int[];
+    private hidden: int[];
+    a: int[];
+    private version: int;
+    end: int[];
+}
+export fn row(n: int): Row => new Row {
+    end: [n + 3], version: 1, a: [n + 2], hidden: [99], z: [n + 1]
+};
+`)
+    writeFileSync(source, `@wasm(backend: "direct")
+import { row } from "./model";
+import { liveAllocationCount } from "std/testing";
+
+export native fn project(n: int): int {
+    const values = row(n).values();
+    const entries = row(n + 1).entries();
+    if values.length != 3 || entries.length != 3 { return -1; }
+    let total = 0;
+    for (let i = 0; i < 3; i += 1) {
+        total = 10 * total + values[i][0] + entries[i].value[0];
+    }
+    return total;
+}
+export native fn live(): u64 => liveAllocationCount();
+`)
+    const built = command('direct', ['build', ...args, '--prod', '--memory-check',
+      '--wasm-features', 'none', '-o', 'out.wasm'])
+    assert.equal(built.status, 0, built.error?.message ?? built.stderr)
+    if (process.env.WASM_TOOLS) execFileSync(process.env.WASM_TOOLS, ['validate', '--features=mvp', path])
+    const e = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path))).exports
+    const live = e.live()
+    for (let i = -64; i <= 64; i++) assert.equal(e.project(i), i * 222 + 357)
+    assert.equal(e.live(), live)
+  })
+
   test('direct respects an SDK override of scalar key hashing', t => {
     const { source, path, command } = project(t)
     copyFileSync(new URL('direct_keys.te', valueFixtures), source)

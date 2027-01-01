@@ -121,6 +121,131 @@ def exercise(compiler, root):
     check_result(64)
 
 
+def append_functions(compiler, root):
+    """A new private helper must not renumber the other linked modules."""
+    (root / "project.json").write_text(json.dumps({
+        "name": "worker-private-helpers", "type": "app", "entry": "main.te"
+    }))
+    (root / "main.te").write_text(
+        'import { print } from "std/io";\n'
+        'import { add } from "./left";\n'
+        'import { sum } from "./right";\n'
+        'fn main(): int { print(sum()); return 0; }\n'
+    )
+    left = root / "left.te"
+    right = root / "right.te"
+    left.write_text('export fn add(n: int): int => n + 1;\n')
+    right.write_text(
+        'import { add } from "./left";\n'
+        'fn twice<T>(x: T): T => x;\n'
+        'export fn sum(): int => twice<int>(add(7)) + 2;\n'
+    )
+    env = {**os.environ, "NO_COLOR": "1", "TEYRA_BUILD_PROGRESS": "plain",
+           "TEYRA_DEV_TRACE": "1", "TEYRA_BUILD_WORKER": "on", "TEYRA_BUILD_WORKER_IDLE_MS": "5000"}
+    exe = root / "dist/main"
+
+    def build(expected, mode="edit", worker="on", diagnostic="left.te:"):
+        old = sha256(exe.read_bytes()).digest() if exe.exists() else None
+        result = subprocess.run([compiler, "build", "--dev"], cwd=root,
+                                env={**env, "TEYRA_BUILD_WORKER": worker},
+                                text=True, capture_output=True, timeout=120)
+        log = result.stderr
+        if mode == "bad":
+            assert result.returncode and diagnostic in log, log
+            assert sha256(exe.read_bytes()).digest() == old
+        else:
+            assert result.returncode == 0, log
+            if mode == "edit":
+                assert "compile and relink affected code" in log and "› check types" not in log, log
+            elif mode == "full":
+                assert "› check types" in log, log
+            else:
+                assert mode == "hit" and "ready from cache" in log, log
+        assert subprocess.check_output([exe], cwd=root, text=True, timeout=20).strip() == str(expected)
+
+    build(10, "full")
+    left.write_text('export fn add(n: int): int => n + step();\n\nfn step(): int => 4;\n')
+    build(13)
+    build(13, "hit")
+    left.write_text(left.read_text().replace('=> 4;', '=> 5;'))
+    build(14)
+    # Force the next call through the persisted wire index, not resident state.
+    right.write_text(right.read_text().replace(' + 2;', ' + 3;'))
+    build(15, worker="off")
+    left.write_text(left.read_text().replace('=> 5;', '=> 6;'))
+    build(16)
+    valid = left.read_text()
+    left.write_text(valid + 'fn extra(): int => "not an int";\n')
+    build(16, "bad")
+    left.write_text(valid.replace('=> 6;', '=> extra();') + 'fn extra(): int => 7;\n')
+    build(17)
+    # Restore a previous permutation from disk. Add two more private
+    # functions in a different module, then edit the generic caller.
+    right.write_text(right.read_text().replace(' + 3;', ' + totalBonus();')
+                     + 'fn totalBonus(): int => addBonus(1);\n'
+                     + 'fn addBonus(n: int): int => n + 3;\n')
+    build(18, worker="off")
+    right.write_text(right.read_text().replace('add(7)', 'add(9)'))
+    build(20)
+    # Adding a body on its own must not require touching its future caller.
+    valid = left.read_text() + 'fn standalone(): int => 9;\n'
+    left.write_text(valid)
+    build(20)
+    left.write_text(valid.replace('=> extra();', '=> standalone();'))
+    build(22, worker="off")
+    valid = left.read_text()
+    left.write_text(valid + 'fn standalone(): int => 4;\n')
+    build(22, "bad")
+    left.write_text(valid + 'fn brokenBorrow(): &string { const text = "local"; return &text; }\n')
+    build(22, "bad")
+    left.write_text(valid)
+    build(22, "hit")
+    # A new public name or a method can change lookup in unedited code.
+    left.write_text(left.read_text() + 'export fn publicHelper(): int => 0;\n')
+    build(22, "full")
+
+    # The entry wrapper is not a regular dependent. Rechecking only the
+    # added helper must not allow main's inferred ABI to change.
+    entry = root / "main.te"
+    original = entry.read_text().replace("main(): int", "main()")
+    entry.write_text(original)
+    build(22, "full")
+    entry.write_text(original.replace("return 0;", "return newResult();")
+                     + "fn newResult(): bool => true;\n")
+    build(22, "bad", worker="off", diagnostic="main must return int or void")
+    entry.write_text(original.replace("return 0;", "return false;"))
+    build(22, "bad", diagnostic="main must return int or void")
+    entry.write_text(original)
+    build(22, "hit")
+
+    # The previously verified result of relay must not hide an inference
+    # cycle closed by the newly declared helper. Do not run a recursive
+    # candidate. build() checks the failed status and prior digest first.
+    for i, relay in enumerate(("fn relay(n: auto) => base(n);", "fn relay(n: int): auto => base(n);")):
+        src = ('import { print } from "std/io";\n'
+               'fn base(n: int) => n;\n' + relay +
+               '\nfn main(): int { print(relay(4)); return 0; }\n')
+        entry.write_text(src)
+        build(4, "edit" if i else "full")
+        entry.write_text(src.replace("=> n;", "=> pathNext(n);")
+                         + "fn pathNext(n: int) => relay(n);\n")
+        build(4, "bad", diagnostic="recursive function needs an explicit return type")
+
+    # An unused declaration may have been checked but omitted from the
+    # original link. It needs a stack slot as soon as it becomes reachable.
+    entry.write_text('import { print } from "std/io";\n'
+                     'fn dormant(): int => 1;\n'
+                     'fn main(): int { print(5); return 0; }\n')
+    build(5, "full")
+    entry.write_text(entry.read_text().replace("=> 1;", "=> 6;").replace("print(5)", "print(fresh())")
+                     + "fn fresh(): int => dormant();\n")
+    build(6)
+    entry.write_text(entry.read_text().replace("=> 6;", "=> 7;"))
+    build(7, worker="off")
+    entry.write_text(entry.read_text().replace("=> dormant();", "=> dormant() + 1;"))
+    build(8)
+
+
 def jsx_and_borrows(compiler, root):
     (root / "project.json").write_text(json.dumps({
         "name": "revision-jsx", "type": "app", "entry": "main.te"
@@ -247,6 +372,8 @@ if __name__ == "__main__":
         project = Path(folder) / "active"
         project.mkdir()
         exercise(Path(sys.argv[1]).resolve(), project)
+    with TemporaryDirectory(prefix="teyra-worker-append-") as folder:
+        append_functions(Path(sys.argv[1]).resolve(), Path(folder))
     with TemporaryDirectory(prefix="teyra-worker-jsx-") as folder:
         jsx_and_borrows(Path(sys.argv[1]).resolve(), Path(folder))
     with TemporaryDirectory(prefix="teyra-worker-paths-") as folder:

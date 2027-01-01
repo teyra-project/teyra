@@ -2022,3 +2022,49 @@ for (const backend of backends) {
     assert.equal(e.memory.buffer.byteLength, size)
   })
 }
+
+if (backends.includes('direct')) {
+  test('direct clears previous packed children when a later initializer fails', t => {
+    const source = `
+    import { beginNoAllocations, endNoAllocations, liveAllocationCount } from "std/testing";
+    struct Full { private a: string; b: string; c: string; d: string; }
+    struct Packet { private a: string; b: string; n: int; }
+
+    fn full(a: string, b: string, c: string, d: string): int {
+        beginNoAllocations();
+        const p = new Full { a, b, c, d };
+        endNoAllocations();
+        return p.a.length + p.b.length + p.c.length + p.d.length;
+    }
+
+    fn text(s: string, ok: bool): Result<string, string> => ok ? Ok(s) : Err("missing");
+
+    fn build(a: string, b: string, n: int): Result<Packet, string> {
+        return Ok(new Packet { a, b: text(b, n >= 0)?, n });
+    }
+
+    export native fn probe(n: int): int {
+        const k = full(n.toString(), n.toString(), n.toString(), n.toString());
+        const a = n.toString();
+        const b = n.toString();
+        beginNoAllocations();
+        const result = build(a, b, n);
+        endNoAllocations();
+        return match result {
+            Ok(p) => p.n + p.a.length + p.b.length + k,
+            Err(reason) => k - reason.length
+        };
+    }
+
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'direct', source, true).build(true).fresh()
+    const size = e.memory.buffer.byteLength
+    for (let i = 0; i < 1000; ++i) {
+      assert.equal(e.probe(i), i + 6 * String(i).length)
+      assert.equal(e.probe(-1), 1)
+      assert.equal(e.live(), 0n)
+    }
+    assert.equal(e.memory.buffer.byteLength, size)
+  })
+}

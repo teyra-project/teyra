@@ -1554,8 +1554,58 @@ export native fn pick(n: int, i: int): int {
     for (let i = 0; i < names.length; i++) assert.equal(e.pick(-37, i), i - 37)
   })
 
+  for (const width of [8, 64]) {
+    test('direct record spread remaps ' + width + ' fields and drops shadowed owners on MVP', t => {
+      const names = Array.from({ length: width }, (_, i) => 'f' + i)
+      const tags = names.map((_, i) => 'M' + i).join(', ')
+      const fields = names.map(key => key + ': int;').join(' ')
+      const reversed = names.slice(1).reverse().map(key => key + ': int;').join(' ')
+      const values = names.map((key, i) => key + ': n + ' + i).reverse().join(', ')
+      const last = width - 1
+      const e = localCalls(t, 'direct', `@wasm(backend: "direct")
+import { clone } from "std/memory";
+import { liveAllocationCount } from "std/testing";
+
+enum Mode { ${tags} }
+struct Input {
+    first: int[]; tag: Mode; apply: fn(int): int;
+    ${fields}
+    tail: int[];
+}
+struct Output {
+    tail: int[]; extra: int[];
+    ${reversed}
+    f0: int | null; apply: fn(int): int; tag: Mode; first: int[];
+}
+fn row(n: int): Input {
+    const bias = [n + 10];
+    return new Input {
+        tail: [n + 20], ${values},
+        apply: x => x + bias[0], tag: Mode.M${last}, first: [n + 30]
+    };
+}
+export native fn project(n: int): int {
+    const original = row(n);
+    let item = new Output {
+        tail: [-1], ...row(n - 1), ...clone(original),
+        first: [n + 200], extra: [n + 300], f1: n + 600
+    };
+    item.tail[0] += 3;
+    if original.tail[0] != n + 20 || original.first[0] != n + 30
+        || (item.f0 ?? -10000) != n || item.tag != Mode.M${last} { return -100000; }
+    return item.apply(item.f1) + item.tail[0] + item.first[0] + item.extra[0] + item.f${last};
+}
+export native fn live(): u64 => liveAllocationCount();
+`, ['--memory-check', '--wasm-features', 'none'])
+      const live = e.live()
+      for (let i = -64; i <= 64; i++) assert.equal(e.project(i), 6 * i + 1132 + width)
+      assert.equal(e.live(), live)
+    })
+  }
+
   test('direct skips private fields when retaining managed record views from another module', t => {
     const { source, path, command } = project(t)
+    const names = Array.from({ length: 40 }, (_, i) => 'f' + i)
     writeFileSync(join(dirname(source), 'model.te'), `
 export struct Row {
     z: int[];
@@ -1567,9 +1617,16 @@ export struct Row {
 export fn row(n: int): Row => new Row {
     end: [n + 3], version: 1, a: [n + 2], hidden: [99], z: [n + 1]
 };
+export struct Wide {
+    private hidden: int[];
+    ${names.map(key => key + ': int;').join(' ')}
+}
+export fn wide(n: int): Wide => new Wide {
+    ${names.map((key, i) => key + ': n + ' + i).reverse().join(', ')}, hidden: [99]
+};
 `)
     writeFileSync(source, `@wasm(backend: "direct")
-import { row } from "./model";
+import { row, wide } from "./model";
 import { liveAllocationCount } from "std/testing";
 
 export native fn project(n: int): int {
@@ -1582,6 +1639,11 @@ export native fn project(n: int): int {
     }
     return total;
 }
+export native fn pick(n: int, i: int): int {
+    const fields = wide(n).values();
+    if fields.length != ${names.length} { return -100000; }
+    return fields[i];
+}
 export native fn live(): u64 => liveAllocationCount();
 `)
     const built = command('direct', ['build', ...args, '--prod', '--memory-check',
@@ -1591,6 +1653,7 @@ export native fn live(): u64 => liveAllocationCount();
     const e = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path))).exports
     const live = e.live()
     for (let i = -64; i <= 64; i++) assert.equal(e.project(i), i * 222 + 357)
+    for (let i = 0; i < names.length; i++) assert.equal(e.pick(-17, i), i - 17)
     assert.equal(e.live(), live)
   })
 

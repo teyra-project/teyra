@@ -149,6 +149,50 @@ export native fn probe(): int {
     repeat(memory, 2048, () => assert.equal(probe(), 13))
   })
 
+  test(backend + ' reads std/time monotonic nanoseconds from the host on MVP', t => {
+    const mod = build(t, backend, `import { monotonicNanos } from "std/time";
+export native fn sample(): u64 => monotonicNanos();`, { mvp: true })
+    assert.deepEqual(WebAssembly.Module.imports(mod), [
+      { module: clock, name: 'now', kind: 'function' }
+    ])
+    let now = 0n
+    const { sample } = new WebAssembly.Instance(mod, { [clock]: { now: () => now } }).exports
+    for (now of [0n, 2n ** 53n + 1n, 2n ** 63n + 5n, 2n ** 64n - 1n]) {
+      assert.equal(BigInt.asUintN(64, sample()), now)
+    }
+  })
+
+  test(backend + ' uses a single monotonic clock for std/time and the reactive inspector', t => {
+    const mod = build(t, backend, `import { monotonicNanos } from "std/time";
+import { createScope, inspectReactivity, scoped, store } from "std/reactivity";
+export native fn measure(): u64 {
+    const scope = createScope();
+    const start = monotonicNanos();
+    const inspector = scoped(scope, () => inspectReactivity(8));
+    scoped(scope, () => {
+        const count = store(1);
+        count.value += 1;
+    });
+    const records = inspector.records();
+    inspector.stop();
+    match scope.dispose() { Ok(_) => {}, Err(_) => { return 0; } }
+    if records.length != 1 || records[0].timeNanos != 7 { return 0; }
+    return monotonicNanos() - start;
+}`, { mvp: true })
+    const imports = WebAssembly.Module.imports(mod).sort((a, b) => a.module.localeCompare(b.module))
+    assert.deepEqual(imports, [
+      { module: clock, name: 'now', kind: 'function' },
+      { module: random, name: 'get-random-u64', kind: 'function' }
+    ])
+    let now = 2n ** 53n
+    const { measure } = new WebAssembly.Instance(mod, {
+      [random]: { 'get-random-u64': () => 521n },
+      [clock]: { now: () => (now += 7n) }
+    }).exports
+    assert.equal(measure(), 21n)
+    assert.equal(now, 2n ** 53n + 28n)
+  })
+
   test(backend + ' imports a monotonic clock only for an active reactive inspector', t => {
     const mod = build(t, backend, `import { createScope, inspectReactivity, scoped, store } from "std/reactivity";
 

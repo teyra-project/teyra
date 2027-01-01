@@ -48,6 +48,47 @@ function project(t, backend, source, mvp, flags = [], std) {
 const counts = e => [e.total(), e.live(), e.strings(), e.arrays()]
 
 for (const backend of backends) {
+  test(backend + ' owns each suspended array element until the final allocation or early error', t => {
+    const calls = Array.from({ length: 35 }, (_, i) => `(await item(${i}, fail))?`).join(',\n        ')
+    const source = `
+import { sleep, runReady, Poll } from "std/tasks";
+import { liveAllocationCount } from "std/testing";
+import { toString } from "std/text";
+import native fn end(): void from "wasm/teyra.cabi" as "runtimeEnd";
+
+async fn item(i: int, fail: int): Result<string, string> {
+    await sleep(0);
+    if i == fail { return Err(toString(i)); }
+    return Ok(toString(i));
+}
+async fn items(fail: int): Result<string[], string> {
+    const values: string[] = [
+        ${calls}
+    ];
+    return Ok(values);
+}
+export native fn run(fail: int): int {
+    const job = items(fail);
+    const _ = runReady(1024);
+    return match job.poll() {
+        Poll.Ready(data) => match data {
+            Ok(values) => values.length == 35 && values[0] == "0" && values[31] == "31" && values[34] == "34" ? 1 : -2,
+            Err(message) => message == toString(fail) ? 2 : -3
+        },
+        _ => -1
+    };
+}
+export native fn close(): u64 { unsafe end(); return liveAllocationCount(); }`
+    const { fresh } = project(t, backend, source, true).build(true)
+    const a = fresh()
+    assert.equal(a.run(3), 2)
+    assert.equal(a.run(34), 2)
+    assert.equal(a.run(-1), 1)
+    assert.equal(a.run(0), 2)
+    assert.equal(a.run(-1), 1)
+    assert.equal(a.close(), 0n)
+  })
+
   test(backend + ' constructs independent large literal arrays without stack-sized buffers on MVP', t => {
     const list = (n, item) => JSON.stringify(Array.from({ length: n }, (_, i) => item(i)))
     const source = `

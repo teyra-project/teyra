@@ -39,6 +39,7 @@ test('test children receive absolute overrides and cannot reuse a Wasm compiler 
   for (const backend of ['direct', 'llvm']) {
     const files = suites(backend, config).files.map(file => basename(file))
     assert.ok(files.includes('wasm-direct-tasks.test.mjs'))
+    assert.ok(files.includes('wasm-async-control.test.mjs'))
     assert.ok(files.includes('wasm-globals.test.mjs'))
     assert.ok(files.includes('wasm-reactivity.test.mjs'))
   }

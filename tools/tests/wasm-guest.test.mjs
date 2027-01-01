@@ -784,8 +784,8 @@ fn main(): int => match run() {
   ok('run', 'use.te', '--memory-check', '--', env.TEYRA_WASM_PROVIDER)
 })
 
-test('async exports use task.return, including strings in the browser bindings', guest, async t => {
-  const { cwd, write, component, generate, invoke, web } = project(t)
+guestBackends('async exports use task.return, including strings in the browser bindings', guest, async (t, backend) => {
+  const { cwd, write, component, generate, invoke, web } = project(t, backend)
   write('world.wit', `package test:task;
 world operations {
   export echo: async func(s: string) -> string;
@@ -807,8 +807,8 @@ export fn double(n: u32): u32 => n * 2;`)
   for (let i = 0; i < 128; i++) assert.equal(await api.echo('Ю🪐' + i), 'Ю🪐' + i)
 })
 
-test('a scoped await evaluates owned arguments before reserving its child', guest, async t => {
-  const { write, generate, invoke, web, fail, core } = project(t)
+guestBackends('a scoped await evaluates owned arguments before reserving its child', guest, async (t, backend) => {
+  const { write, generate, invoke, web, fail, core } = project(t, backend)
   const fixture = file => readFileSync(
     new URL('../../tests/fixtures/asynchronous/scoped_async_' + file + '.te', import.meta.url), 'utf8')
   write('world.wit', 'package tests:scoped; world app { export verify: async func() -> u32; }')
@@ -850,8 +850,8 @@ async fn main(): int {
   }
 })
 
-test('generic stream consumers preserve mutable loans and cancel one nested async chain', guest, async t => {
-  const { write, generate, invoke, component, web } = project(t)
+guestBackends('generic stream consumers preserve mutable loans and cancel one nested async chain', guest, async (t, backend) => {
+  const { write, generate, invoke, component, web } = project(t, backend)
   write('world.wit', `package tests:fanout;
 world source {
     export open: func() -> stream<string>;
@@ -957,8 +957,8 @@ export async fn collect(label: string): Result<string, string> {
   }
 })
 
-test('root futures and interface streams share one nested string ABI', guest, async t => {
-  const { cwd, write, generate, invoke, component, fail, web } = project(t)
+guestBackends('root futures and interface streams share one nested string ABI', guest, async (t, backend) => {
+  const { cwd, write, generate, invoke, component, fail, web } = project(t, backend)
   write('world.wit', `package tests:encoding;
 interface events {
     open: func() -> stream<result<list<string>, string>>;
@@ -1048,8 +1048,8 @@ export async fn verify(name: string): Result<string[], string> {
   assert.deepEqual(await app.verify('a\0🪐'), ['', 'a\0🪐', '界🪐', 'a\0🪐✓'])
 })
 
-test('the UTF-8 adapter validates the entire scalar before returning owned text', guest, t => {
-  const { write, component, core } = project(t)
+guestBackends('the UTF-8 adapter validates the entire scalar before returning owned text', guest, (t, backend) => {
+  const { write, component, core } = project(t, backend)
   // A root channel selects UTF-8. Dead-code elimination removes the unused
   // import so the core can be called directly with malformed wire data.
   write('world.wit', `package tests:strict;
@@ -1209,8 +1209,8 @@ export async fn verify(wait: bool): u32 {
   assert.equal(invoke('linked', 'verify(true)'), '72')
 })
 
-test('cancelling an unpolled import releases nested owned parameters', guest, t => {
-  const { write, generate, invoke, component } = project(t)
+guestBackends('cancelling an unpolled import releases nested owned parameters', guest, (t, backend) => {
+  const { write, generate, invoke, component } = project(t, backend)
   const signature = 'consume: async func(items: list<stream<u8>>, extra: option<stream<u8>>);'
   write('world.wit', 'package tests:callee; world endpoint { export ' + signature + ' }')
   write('service.te', `import { WitStream, WitOption } from "./provider";
@@ -1241,8 +1241,8 @@ export async fn probe(): u32 {
   assert.equal(invoke('linked', 'probe()'), '2')
 })
 
-test('a pure async guest yields to its caller and accepts cancellation between turns', guest, t => {
-  const { write, generate, component, invoke } = project(t)
+guestBackends('a pure async guest yields to its caller and accepts cancellation between turns', guest, (t, backend) => {
+  const { write, generate, component, invoke } = project(t, backend)
   write('world.wit', `package tests:turns;
 world service {
     export many: async func() -> u32;
@@ -1285,8 +1285,8 @@ export async fn probe(): u32 {
   assert.equal(invoke('linked', 'probe()'), '1')
 })
 
-test('late subtask cancellation releases a returned reader before the caller resumes', guest, t => {
-  const { write, generate, component, invoke } = project(t)
+guestBackends('late subtask cancellation releases a returned reader before the caller resumes', guest, (t, backend) => {
+  const { write, generate, component, invoke } = project(t, backend)
   write('world.wit', `package tests:late;
 world service {
     export fresh: async func() -> stream<u8>;
@@ -1344,8 +1344,8 @@ export async fn probe(turns: u32): u32 {
   assert.deepEqual(phases, new Set(['0', '1', '11']))
 })
 
-test('nested stream handles transfer once across cancellation races', guest, t => {
-  const { write, generate, invoke, component } = project(t)
+guestBackends('nested stream handles transfer once across cancellation races', guest, (t, backend) => {
+  const { write, generate, invoke, component } = project(t, backend)
   // Wasmtime transfers non-numeric payloads between separate components.
   // Keep the peer's copy live until we test the losing cancellation.
   const operations = [
@@ -1494,8 +1494,8 @@ export async fn probe(mode: u32): u32 {
   }
 })
 
-test('guests create, inspect and release error contexts through the canonical ABI', guest, t => {
-  const { write, generate, invoke } = project(t)
+guestBackends('guests create, inspect and release error contexts through the canonical ABI', guest, (t, backend) => {
+  const { write, generate, invoke } = project(t, backend)
   write('world.wit', `package bench:debug;
 world service {
     export inspect: func(message: string) -> string;
@@ -1517,8 +1517,8 @@ export fn release(reason: WitErrorContext) { reason.release(); }`)
   assert.equal(invoke('api', 'inspect("résumé 🪐")'), '"résumé 🪐"')
 })
 
-test('async guest handlers preserve records, errors and UTF-16 across await', guest, async t => {
-  const { write, generate, invoke, web, fail } = project(t)
+guestBackends('async guest handlers preserve records, errors and UTF-16 across await', guest, async (t, backend) => {
+  const { write, generate, invoke, web, fail } = project(t, backend)
   write('world.wit', `package test:continuations;
 interface model {
   record packet { text: string, steps: list<u32> }
@@ -1568,8 +1568,8 @@ export async fn blocked(): u32 => await deferred<u32>().future();`)
   for (let i = 0; i < 128; i++) assert.equal(await api.echo('Ю🪐' + i), 'Ю🪐' + i + '!')
 })
 
-test('bare Wasm evaluates scalar arguments and owned field defaults without leaking', t => {
-  const { write, core } = project(t)
+guestBackends('bare Wasm evaluates scalar arguments and owned field defaults without leaking', {}, (t, backend) => {
+  const { write, core } = project(t, backend)
   write('defaults.te', `fn amount(a:i32,b:i32=10,c:i32=3):i32=>a+b*c;
 export native fn total(a:i32):i32=>amount(a);
 fn read(n:&i32):i32=>n;
@@ -1594,8 +1594,8 @@ export native fn defaults(): i32 {
   assert.equal(memory.buffer.byteLength, before)
 })
 
-test('channel copies release scratch storage on cancellation and observe a dropped peer', guest, t => {
-  const { write, generate, invoke } = project(t)
+guestBackends('channel copies release scratch storage on cancellation and observe a dropped peer', guest, (t, backend) => {
+  const { write, generate, invoke } = project(t, backend)
   write('world.wit', `package test:signals;
 world actions {
     export packets: func(s: stream<u32>) -> stream<u32>;
@@ -1662,8 +1662,8 @@ export fn verify(): u32 {
   assert.equal(invoke('api', 'verify()'), '42')
 })
 
-test('a Teyra guest reads transferred records from a stream and a future and acknowledges both', guest, t => {
-  const { cwd, write, generate, invoke, component } = project(t)
+guestBackends('a Teyra guest reads transferred records from a stream and a future and acknowledges both', guest, (t, backend) => {
+  const { cwd, write, generate, invoke, component } = project(t, backend)
   compileFixture(cwd, 'packets.wat', 'sender.wasm')
   write('world.wit', `package bench:channels;
 world reader {
@@ -1711,8 +1711,8 @@ export fn verify(): string {
   assert.equal(invoke('composed', 'verify()'), '"hello 🪐hello 🪐"')
 })
 
-test('a Teyra producer hands both readers to another component and completes the waiting copies', guest, t => {
-  const { cwd, write, generate, invoke, component } = project(t)
+guestBackends('a Teyra producer hands both readers to another component and completes the waiting copies', guest, (t, backend) => {
+  const { cwd, write, generate, invoke, component } = project(t, backend)
   compileFixture(cwd, 'channel-reader.wat', 'reader.wasm')
   write('world.wit', `package bench:channels;
 world sender {
@@ -1746,8 +1746,8 @@ export fn verify(): u32 {
   assert.equal(invoke('composed', 'verify()'), '42')
 })
 
-test('task.return supports an empty result, a joined sum, multiple lanes and an indirect record', guest, t => {
-  const { write, generate, invoke } = project(t)
+guestBackends('task.return supports an empty result, a joined sum, multiple lanes and an indirect record', guest, (t, backend) => {
+  const { write, generate, invoke } = project(t, backend)
   write('world.wit', `package bench:indirect;
 interface records {
     record big { n0: u32, n1: u32, n2: u32, n3: u32, n4: u32, n5: u32, n6: u32, n7: u32, n8: u32, n9: u32, n10: u32, n11: u32, n12: u32, n13: u32, n14: u32, n15: u32, n16: u32, n17: u32 }

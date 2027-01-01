@@ -138,6 +138,68 @@ static void default_clone(void *out, const void *in, void *work) {
     (void)work;
     memcpy(out,in,sizeof(ContextDefaultCleanup));
 }
+/* A hot module lookup may only reuse the current context's cell. Even on
+   collision the index does not root the value, and each hit is an owner. */
+static void global_lifetimes(void) {
+    static VType type={sizeof(uint64_t),cell_copy,cell_drop};
+    static unsigned char keys[CONTEXT_SLOTS+1];
+    const uint64_t id=vr_context_type_key(&type);
+    const void *a=keys,*b=NULL;
+    for(size_t i=0;i<sizeof(keys) && !b;i++) {
+        for(size_t j=0;j<i;j++) {
+            if(global_index_for(keys+i)==global_index_for(keys+j)) {
+                a=keys+i;b=keys+j;break;
+            }
+        }
+    }
+    assert(a && b && a!=b);
+    VShared *first=vr_shared_new(&type),*second=vr_shared_new(&type);
+    assert(!vr_global_lookup(a));
+    vr_global_remember(a,first);
+    vr_global_remember(a,first);
+    assert(first->strong==1 && first->weak==2);
+    VShared *hit=vr_global_lookup(a);
+    assert(hit==first && first->strong==2 && !vr_global_lookup(b));
+    vr_global_remember(b,second);
+    assert(first->weak==1 && !vr_global_lookup(a));
+    vr_shared_drop(hit);
+    vr_shared_drop(second);
+    assert(!vr_global_lookup(b));
+    vr_global_remember(a,first);
+
+    ContextFrame frame;
+    vr_context_enter(&frame,id,first);
+    assert(!vr_global_lookup(a));
+    vr_global_remember(a,first);
+    uint64_t replacement=123;
+    vr_context_assign(id,&type,&replacement);
+    assert(!vr_global_lookup(a));
+    vr_global_remember(a,frame.cell);
+    context_switch(NULL);
+    assert(!vr_global_lookup(a));
+    vr_global_remember(a,first);
+    context_switch(&frame);
+    assert(!vr_global_lookup(a));
+    vr_global_remember(a,frame.cell);
+    vr_context_leave(&frame);
+    assert(!vr_global_lookup(a));
+
+    int closed=0;
+    const VType cleanup_type={sizeof(ContextDefaultCleanup),default_clone,cell_drop};
+    ContextDefaultCleanup cleanup={default_cleanup,&closed};
+    vr_global_remember(a,first);
+    assert(vr_context_init_default(id,first,&cleanup_type,&cleanup));
+    assert(!vr_global_lookup(a));
+    vr_global_remember(a,first);
+    assert(vr_context_clear_default(id));
+    assert(!vr_global_lookup(a) && closed==1 && first->strong==1);
+    vr_global_remember(a,first);
+    vr_managed_thread_exit();
+    assert(!vr_global_lookup(a) && first->weak==1);
+    vr_array_cache_enter();
+    vr_shared_drop(first);
+}
+
 static void context_lifetimes(void) {
     static VType types[513];
     uint64_t keys[513];
@@ -285,6 +347,7 @@ int main(void) {
     vr_array_cache_enter();
     short_arrays();
     foreign_text();
+    global_lifetimes();
     context_lifetimes();
     vary_front(1);
     vary_front(8);

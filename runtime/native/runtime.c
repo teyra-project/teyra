@@ -1255,7 +1255,11 @@ void vr_drop_finish(void *context) {
 }
 void vr_arr_drop(VArr *a) {ArrayWork work={0};vr_arr_drop_in(a,&work);vr_drop_finish(&work);}
 void vr_box_drop(void *data) {ArrayWork work={0};vr_box_drop_in(data,&work);vr_drop_finish(&work);}
-void vr_shared_drop(VShared *s) {ArrayWork work={0};vr_shared_drop_in(s,&work);vr_drop_finish(&work);}
+void vr_shared_drop(VShared *s) {
+    if(!s)return;
+    if(s->strong>1){s->strong--;return;}
+    ArrayWork work={0};vr_shared_drop_in(s,&work);vr_drop_finish(&work);
+}
 void *vr_shared_borrow(VShared *s,int32_t writing) {
     if(!s || !s->strong)vr_fail(12);
     if(writing ? s->borrowed!=0 : s->borrowed<0)vr_fail(11);
@@ -1294,9 +1298,11 @@ static VR_THREAD_LOCAL ContextIndex context_index;
 static ContextSlot *context_slot(uint64_t id){return &context_index.slots[id&(CONTEXT_SLOTS-1)];}
 _Static_assert(CONTEXT_SLOTS==64,"one bit per context index entry");
 static uint64_t context_bit(uint64_t id){return UINT64_C(1)<<(id&(CONTEXT_SLOTS-1));}
+static void globals_invalidate(void);
 static void context_switch(ContextFrame *head){
     if(context_head!=head){
         context_head=head;
+        globals_invalidate();
         context_index.present=0;
     }
 }
@@ -1304,6 +1310,46 @@ typedef struct {void (*code)(void *);void *environment;} ContextDefaultCleanup;
 typedef struct ContextDefault {ContextFrame frame;void *cleanup;struct ContextDefault *next;int closing;} ContextDefault;
 static VR_THREAD_LOCAL ContextDefault *context_defaults;
 static VR_THREAD_LOCAL int context_defaults_closing;
+/* The verified scalar helpers pass the address of their exact, specialized
+   cell accessor. This is an instance-local key, not an offset into an SDK
+   structure. Hold only a weak handle and return an owned reference on a hit.
+   Changing or switching any binding invalidates the thread's whole index.
+   Entries are bounded, and evicted or released when the thread shuts down. */
+typedef struct { const void *key; VShared *cell; } GlobalSlot;
+static VR_THREAD_LOCAL struct {
+    uint64_t present;
+    GlobalSlot slots[CONTEXT_SLOTS];
+} global_index;
+static void globals_invalidate(void){ global_index.present=0; }
+static size_t global_index_for(const void *key) {
+    uintptr_t bits=(uintptr_t)key;
+    return ((bits>>3)^(bits>>10)^(bits>>16))&(CONTEXT_SLOTS-1);
+}
+VShared *vr_global_lookup(const void *key) {
+    size_t index=global_index_for(key);
+    GlobalSlot *slot=&global_index.slots[index];
+    if(!(global_index.present&(UINT64_C(1)<<index)) || slot->key!=key)return NULL;
+    return vr_weak_upgrade(slot->cell);
+}
+void vr_global_remember(const void *key,VShared *value) {
+    if(!key || !value || !value->strong)vr_fail(14);
+    if(context_defaults_closing)return;
+    size_t index=global_index_for(key);
+    GlobalSlot *slot=&global_index.slots[index];
+    if(slot->cell!=value) {
+        vr_weak_drop(slot->cell);
+        slot->cell=vr_weak_clone(value);
+    }
+    slot->key=key;
+    global_index.present|=UINT64_C(1)<<index;
+}
+static void globals_finish(void) {
+    globals_invalidate();
+    for(size_t i=0;i<CONTEXT_SLOTS;i++){
+        vr_weak_drop(global_index.slots[i].cell);
+        global_index.slots[i]=(GlobalSlot){0};
+    }
+}
 _Static_assert(sizeof(ContextDefaultCleanup)==16 && offsetof(ContextDefaultCleanup,environment)==8,"default context cleanup ABI");
 #define CONTEXT_LOCAL (UINT64_C(1)<<63)
 #define CONTEXT_SYNC (UINT64_C(1)<<62)
@@ -1346,12 +1392,14 @@ uint64_t vr_context_type_local_key(const VType *type){return context_type_key(ty
 uint64_t vr_context_type_sync_key(const VType *type){return context_type_key(type,2);}
 void vr_context_enter(ContextFrame *frame,uint64_t id,VShared *cell) {
     if(!frame || !id || (cell && !cell->strong))vr_fail(14);
+    globals_invalidate();
     frame->previous=context_head;frame->id=id;frame->cell=vr_shared_clone(cell);context_head=frame;
     *context_slot(id)=(ContextSlot){id,frame};
     context_index.present|=context_bit(id);
 }
 void vr_context_leave(ContextFrame *frame) {
     if(!frame || context_head!=frame)vr_fail(14);
+    globals_invalidate();
     *context_slot(frame->id)=(ContextSlot){0};
     VShared *cell=frame->cell;context_head=frame->previous;frame->previous=NULL;frame->cell=NULL;frame->id=0;
     vr_shared_drop(cell);
@@ -1363,6 +1411,7 @@ int32_t vr_context_init_default(uint64_t id,VShared *cell,const VType *type,void
     for(ContextDefault *entry=context_defaults;entry && !exists;entry=entry->next)if(entry->frame.id==id)exists=1;
     if(exists){ArrayWork work={0};type->drop(body,&work);vr_drop_finish(&work);return 0;}
     ContextDefault *entry=allocate(1,sizeof(ContextDefault));
+    globals_invalidate();
     entry->next=context_defaults;entry->closing=0;
     entry->frame=(ContextFrame){context_defaults?&context_defaults->frame:NULL,id,vr_shared_clone(cell)};
     entry->cleanup=vr_box_new(type);memcpy(entry->cleanup,body,type->width);context_defaults=entry;
@@ -1377,6 +1426,7 @@ int32_t vr_context_clear_default(uint64_t id) {
     if(context_head!=previous)vr_fail(14);
     ContextDefault **link=&context_defaults;ContextDefault *parent=NULL;
     while(*link && *link!=entry){parent=*link;link=&(*link)->next;}
+    globals_invalidate();
     if(!*link)vr_fail(14);*link=entry->next;
     if(parent)parent->frame.previous=entry->next?&entry->next->frame:NULL;
     *context_slot(id)=(ContextSlot){0};
@@ -1410,6 +1460,7 @@ void vr_context_assign(uint64_t id,const VType *type,const void *value) {
     ContextFrame *frame=context_find(id);if(!frame)vr_fail(14);
     VShared *old=frame->cell;if(!old || !old->strong || old->type!=type)vr_fail(14);
     if(old->borrowed)vr_fail(11);
+    globals_invalidate();
     VShared *cell=vr_shared_new(type);memcpy(cell->data,value,type->width);frame->cell=cell;vr_shared_drop(old);
 }
 /* Worker-local defaults own the same cells and closures as main-thread
@@ -1417,6 +1468,7 @@ void vr_context_assign(uint64_t id,const VType *type,const void *value) {
 static void context_finish_thread(void) {
     if(context_head || context_defaults_closing)vr_fail(14);
     context_defaults_closing=1;
+    globals_finish();
     for(ContextDefault *entry=context_defaults;entry;entry=entry->next){
         ContextDefaultCleanup callback;memcpy(&callback,entry->cleanup,sizeof(callback));callback.code(callback.environment);
         if(context_head)vr_fail(14);

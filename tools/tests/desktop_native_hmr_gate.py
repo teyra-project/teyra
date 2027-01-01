@@ -150,6 +150,256 @@ def edit(path, old, new):
     return time.monotonic()
 
 
+def local_helpers_fixture(compiler, root, log):
+    """A newly authored private body belongs to the patch image, not the host."""
+    root.mkdir()
+    (root / "project.json").write_text('{"name":"private-hot","type":"app","entry":"main.te"}\n')
+    (root / "main.te").write_text(APP)
+    model = root / "model.te"
+    model.write_text(MODEL)
+    session = Session([str(compiler), "run", "--dev"], root, log)
+    try:
+        session.expect("native HMR and JSX · watching", timeout=240)
+        pid = session.state(3, timeout=240)
+        binary = root / "dist/main"
+        inode = binary.stat().st_ino
+
+        def save(old, new, result, slots=1):
+            before = len(session.history)
+            started = edit(model, old, new)
+            message = session.until(lambda line: any(marker in line for marker in (
+                "native HMR · applied", "kept previous version", "rebuilding application", "build failed"
+            )), timeout=60)
+            if slots:
+                assert f"native HMR · applied {slots} function" in message, message
+            else:
+                assert "kept previous version" in message, message
+            elapsed = time.monotonic() - started
+            session.state(result, pid, timeout=20)
+            assert binary.stat().st_ino == inode
+            assert not any("› check types" in line or "› emit LLVM" in line for line in session.history[before:])
+            print(f"private edit {slots} {result} {elapsed:.4f}", flush=True)
+
+        save("fn calculate(value: int): int => value + 1;",
+             "fn stepSize(): int => 4;\n\nfn calculate(value: int): int => value + stepSize();", 6)
+        save("=> 4;", "=> 6;", 8)
+        save("value + stepSize()", "value + stepSize() * 2", 14)
+        save("=> 6;", '=> "invalid";', 14, 0)
+        save('=> "invalid";', "=> 7;", 16)
+        save("calculate(threshold)", "calculate(threshold) + stepSize()", 23, 2)
+        save("=> 7;", "=> 8;", 26, 2)
+        save("fn stepSize(): int => 8;",
+             "fn baseSize(): int => 8;\nfn stepSize(): int => baseSize() + 1;", 29, 2)
+        save("=> 8;", "=> 9;", 32, 2)
+        assert sum("probe-started" in line for line in session.history) == 1
+
+        # Turning a local into an escaping function value requires a
+        # verified restart from the on-disk program, including prior saves.
+        first = len(session.history)
+        edit(model, "fn calculate(value: int): int => value + stepSize() * 2;",
+             "fn calculate(value: int): int { const read: fn(): int = stepSize; return value + read() * 3; }")
+        line = session.until(lambda s: any(marker in s for marker in (
+            "native HMR · applied", "kept previous version", "restarted application", "build failed"
+        )), timeout=120)
+        assert "restarted application" in line, line
+        fresh = session.state(42, timeout=30)
+        assert fresh != pid and not any("native HMR · applied" in s for s in session.history[first:])
+        def hot_after_restart(old, new, value, running):
+            edit(model, old, new)
+            line = session.until(lambda s: any(marker in s for marker in (
+                "native HMR · applied", "kept previous version", "rebuilding application", "build failed"
+            )), timeout=60)
+            assert "native HMR · applied" in line, line
+            session.state(value, running, timeout=20)
+
+        hot_after_restart("=> 9;", "=> 10;", 46, fresh)
+        hot_after_restart("baseSize() + 1", "baseSize() + 2", 50, fresh)
+        # Reload the relinked catalog from disk, then exercise both newly
+        # assigned slots as well as a slot from the first cold compilation.
+        session.stop()
+        session = Session([str(compiler), "run", "--dev"], root, log.with_suffix(".resumed.log"))
+        session.expect("native HMR and JSX · watching", timeout=240)
+        resumed = session.state(50, timeout=60)
+        hot_after_restart("=> 10;", "=> 11;", 54, resumed)
+        hot_after_restart("baseSize() + 2", "baseSize() + 3", 58, resumed)
+        hot_after_restart("value + read() * 3", "value + read() * 4", 72, resumed)
+    finally:
+        session.stop()
+
+
+def local_rename_fixture(compiler, root, log):
+    """A rename must move both direct callers to the same new private definition."""
+    root.mkdir()
+    (root / "project.json").write_text('{"name":"rename-hot","type":"app","entry":"main.te"}\n')
+    (root / "main.te").write_text(APP)
+    model = root / "model.te"
+    original = MODEL.replace("fn calculate", "// экран\nfn occupied(): int => 1;\nfn calculate").replace(
+        "value + 1", "value + occupied()")
+    model.write_text(original, encoding="utf-8")
+    session = Session([str(compiler), "run", "--dev"], root, log)
+    try:
+        session.expect("native HMR and JSX · watching", timeout=240)
+        pid = session.state(3, timeout=240)
+        binary = root / "dist/main"
+        inode = binary.stat().st_ino
+
+        def save(source, result, accepted=True):
+            start = len(session.history)
+            edit(model, model.read_text(encoding="utf-8"), source)
+            message = session.until(lambda line: any(marker in line for marker in (
+                "native HMR · applied", "kept previous version", "rebuilding application", "build failed"
+            )))
+            if accepted:
+                assert "native HMR · applied 2 functions" in message, message
+                phases = "".join(session.history[start:])
+                assert "check affected declarations" in phases, phases
+                assert "› check types" not in phases and "› emit LLVM" not in phases, phases
+            else:
+                assert "kept previous version" in message, message
+            session.state(result, pid, timeout=20)
+            assert binary.stat().st_ino == inode
+
+        added = original.replace("fn calculate", "fn stepSize(): int => 4;\nfn calculate").replace(
+            "value + occupied()", "value + occupied() + stepSize()").replace(
+            "calculate(threshold)", "calculate(threshold) + stepSize()")
+        save(added, 11)
+        save(added.replace("stepSize", "fixedOffset", 2), 11, False)  # stale call in status
+        renamed = added.replace("stepSize", "fixedOffset")
+        save(renamed, 11)
+        save(renamed.replace("fixedOffset", "occupied"), 11, False)
+        revised = renamed.replace("=> 4;", "=> 7;")
+        save(revised, 17)
+        restored = revised.replace("fixedOffset", "stepSize")
+        save(restored, 17)
+        assert sum("probe-started" in line for line in session.history) == 1
+
+        # An original host function is never a patch-local rename candidate.
+        edit(model, restored, restored.replace("calculate", "computeValue"))
+        message = session.until(lambda line: any(marker in line for marker in (
+            "native HMR · applied", "kept previous version", "restarted application", "build failed"
+        )))
+        assert "restarted application" in message, message
+        assert session.state(17, timeout=30) != pid
+    finally:
+        session.stop()
+
+
+def relocated_view_fixture(compiler, root, log):
+    """The next literal patch must address the already relocated native view."""
+    root.mkdir()
+    (root / "project.json").write_text('{"name":"moved-jsx","type":"app","entry":"main.te"}\n')
+    (root / "model.te").write_text(MODEL)
+    source = root / "main.te"
+    before = """fn base(): int => 2;
+
+fn number(): int => base();
+
+fn view(): Node => <Text value="Before"/>;
+
+fn observed(): int {
+    return match view() {
+        Node.Text(item) => number() + (item.value == "After" ? 10 : 0),
+        _ => -1,
+    };
+}"""
+    app = APP.replace('fn view(): Node => <Column gap={2.0}><Text value="Native HMR"/></Column>;', before)
+    app = app.replace('${status()}', '${observed()}|37|retained')
+    source.write_text(app)
+    session = Session([str(compiler), "run", "--dev"], root, log)
+    try:
+        session.expect("native HMR and JSX · watching", timeout=240)
+        pid = session.state(2, timeout=30)
+        # The old caller body has exactly the same size after this edit.
+        edit(source, "fn number(): int => base();",
+             "fn number(): int => step();\n\nfn step(): int => 3;")
+        line = session.until(lambda s: any(marker in s for marker in (
+            "native HMR · applied", "kept previous version", "rebuilding application", "build failed"
+        )), timeout=45)
+        assert "native HMR · applied" in line, line
+        session.state(3, pid, timeout=15)
+        edit(source, 'value="Before"', 'value="After"')
+        session.state(13, pid, timeout=8)
+        # A comment containing declaration-like text is still only trivia.
+        # A subsequent literal edit must use the freshly relocated JSX key.
+        edit(source, "fn view(): Node", "// fn never() => 1;\n\nfn view(): Node")
+        session.until(lambda line: "JSX reload · sent" in line or "native HMR · applied" in line,
+                      timeout=40)
+        session.state(13, pid, timeout=10)
+        edit(source, 'value="After"', 'value="Third"')
+        session.state(3, pid, timeout=10)
+        edit(source, 'value="Third"', 'value="After"')
+        session.state(13, pid, timeout=10)
+        # A simultaneous logic edit must use native HMR, preserving the
+        # text override and correctly rekeying the view below it.
+        now = source.read_text()
+        changed = now.replace("fn step(): int => 3;", "fn step(): int => 4;")
+        edit(source, now, changed.replace("// fn never() => 1;", "/* label */"))
+        session.expect("native HMR · applied", timeout=40)
+        session.state(14, pid, timeout=10)
+        edit(source, 'value="After"', 'value="Final"')
+        session.state(4, pid, timeout=10)
+    finally:
+        session.stop()
+
+
+def imported_view_fixture(compiler, root, log):
+    """Changing one existing import may shift later bind sites and JSX keys."""
+    root.mkdir()
+    (root / "project.json").write_text('{"name":"hot-names","type":"app","entry":"main.te"}\n')
+    (root / "values.te").write_text(
+        'export fn amount(): int => 1;\nexport fn bonus(): int => 8;\nfn hidden(): int => 90;\n')
+    # Both new targets are linked at startup through a different module.
+    app = ('import { bonus } from "./values";\n' + APP).replace(
+        '{ Column, Node, Text }', '{ Column, Node, Text, Row }').replace(
+        '<Column gap={2.0}><Text value="Native HMR"/></Column>',
+        '<Row gap={2.0}><Text value="Native HMR"/></Row>').replace(
+        '    begin();', '    if bonus() != 8 { panic("bad seed"); }\n    begin();')
+    (root / "main.te").write_text(app)
+    model = root / "model.te"
+    code = ('import { amount } from "./values";\nimport { Column, Node, Text } from "std/ui";\n' + MODEL)
+    code = code.replace("fn calculate", """fn content(): Node => <Column><Text value="Total"/></Column>;
+
+fn layout(): int {
+    return match content() {
+        Node.Column(_) => 0,
+        _ => 100,
+    };
+}
+
+fn calculate""").replace("value + 1;", "value + amount() + layout();")
+    model.write_text(code)
+    session = Session([str(compiler), "run", "--dev"], root, log)
+    try:
+        session.expect("native HMR and JSX · watching", timeout=240)
+        pid = session.state(3, timeout=30)
+        inode = (root / "dist/main").stat().st_ino
+
+        def save(source, expected, valid=True):
+            first = len(session.history)
+            edit(model, model.read_text(), source)
+            event = session.until(lambda line: any(marker in line for marker in (
+                "native HMR · applied", "kept previous version", "rebuilding application", "build failed"
+            )), timeout=60)
+            if valid:
+                assert "native HMR · applied" in event, event
+                assert not any("› check types" in s or "› emit LLVM" in s for s in session.history[first:])
+            else:
+                assert "kept previous version" in event, event
+            session.state(expected, pid, timeout=20)
+            assert (root / "dist/main").stat().st_ino == inode
+
+        named = code.replace("{ amount }", "{ amount, bonus }").replace(" + layout();", " + bonus() + layout();")
+        save(named, 11)
+        save(named.replace("bonus", "hidden"), 11, False)
+        row = named.replace("Node, Text }", "Node, Text, Row }").replace("<Column>", "<Row>").replace(
+            "</Column>", "</Row>")
+        save(row, 111)
+        save(row.replace("{ amount, bonus }", "{ amount }"), 111, False)
+        save(row.replace("{ amount, bonus }", "{ amount }").replace(" + bonus()", ""), 103)
+    finally:
+        session.stop()
+
+
 def fixture(compiler, root, log):
     (root / "project.json").write_text('{"name":"native-hot-gate","type":"app","entry":"main.te"}\n', encoding="utf-8")
     source = root / "main.te"
@@ -492,6 +742,14 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="teyra-native-hmr-test-") as directory:
         fixture(args.compiler.resolve(), Path(directory), args.log.resolve())
+        local_helpers_fixture(args.compiler.resolve(), Path(directory) / "locals",
+                              args.log.resolve().with_stem(args.log.stem + "-locals"))
+        local_rename_fixture(args.compiler.resolve(), Path(directory) / "rename",
+                             args.log.resolve().with_stem(args.log.stem + "-rename"))
+        relocated_view_fixture(args.compiler.resolve(), Path(directory) / "moved",
+                               args.log.resolve().with_stem(args.log.stem + "-moved"))
+        imported_view_fixture(args.compiler.resolve(), Path(directory) / "imports",
+                              args.log.resolve().with_stem(args.log.stem + "-imports"))
         loader_fixture(args.compiler.resolve(), Path(directory) / "loader",
                        args.log.resolve().with_stem(args.log.stem + "-loader"))
         oversized_fixture(args.compiler.resolve(), Path(directory) / "oversized",

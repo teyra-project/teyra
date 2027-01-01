@@ -245,6 +245,82 @@ def append_functions(compiler, root):
     entry.write_text(entry.read_text().replace("=> dormant();", "=> dormant() + 1;"))
     build(8)
 
+    # Insert between existing functions, then before the first function.
+    # Check edits to both the relocated declaration and the new caller.
+    entry.write_text(entry.read_text().replace('fn main()', 'fn middle(): int => 2;\n\nfn main()')
+                     .replace('dormant() + 1', 'dormant() + middle()'))
+    build(9)
+    entry.write_text(entry.read_text().replace('fn dormant()', 'fn front(): int => 10;\n\nfn dormant()')
+                     .replace('=> 7;', '=> front();'))
+    build(12, worker="off")
+    entry.write_text(entry.read_text().replace('=> 2;', '=> 4;'))
+    build(14)
+    entry.write_text(entry.read_text().replace('=> 10;', '=> 11;'))
+    build(15)
+    # Moving a default changes its synthetic symbol. Such an edit requires
+    # a new checked index and must not reuse the older initializer.
+    entry.write_text(entry.read_text().replace("fn middle(): int => 4;", "fn middle(x: int = 4): int => x;"))
+    build(15)
+    entry.write_text(entry.read_text().replace("fn middle(", "fn bonus(): int => 2;\nfn middle(")
+                     .replace("=> x;", "=> x + bonus();"))
+    build(17, "full")
+
+
+def import_names(compiler, root):
+    """One fresh local binding, with another edge following the edited list."""
+    (root / "project.json").write_text('{"name":"worker-imports","type":"app","entry":"main.te"}\n')
+    (root / "main.te").write_text(
+        'import { print } from "std/io";\n'
+        'import { price } from "./logic";\n'
+        'import { tax } from "./numbers";\n'
+        'fn main(): int { print(price() + tax()); return 0; }\n')
+    (root / "numbers.te").write_text('export fn base(): int => 5;\nexport fn tax(): int => 2;\n'
+                                     'fn hidden(): int => 99;\n')
+    (root / "other.te").write_text('export fn fee(): int => 1;\nexport fn base(): int => 33;\n')
+    logic = root / "logic.te"
+    plain = ('import { base } from "./numbers";\n'
+             'import { fee } from "./other";\n'
+             'export fn price(): int => base() + fee();\n')
+    named = plain.replace("{ base }", "{ base, tax }").replace(" + fee()", " + fee() + tax()")
+    binary = root / "dist/main"
+
+    def check(source, expected, mode="edit", worker="on"):
+        installed = sha256(binary.read_bytes()).digest() if binary.exists() else None
+        logic.write_text(source)
+        env = {**os.environ, "NO_COLOR": "1", "TEYRA_BUILD_PROGRESS": "plain",
+               "TEYRA_DEV_TRACE": "1", "TEYRA_BUILD_WORKER": worker, "TEYRA_BUILD_WORKER_IDLE_MS": "3000"}
+        result = subprocess.run([compiler, "build", "--dev"], cwd=root, env=env,
+                                capture_output=True, text=True, timeout=90)
+        log = result.stderr
+        if mode == "bad":
+            assert result.returncode and "error:" in log.lower(), log
+            assert sha256(binary.read_bytes()).digest() == installed
+        else:
+            assert not result.returncode, log
+            if mode == "edit":
+                assert "compile and relink affected code" in log and "› check types" not in log, log
+            else:
+                assert mode == "full" and "› check types" in log, log
+        assert subprocess.check_output([binary], cwd=root, text=True, timeout=20).strip() == str(expected)
+
+    check(plain, 8, "full")
+    check(named, 10)
+    check(named.replace("tax()", "tax() * 3"), 14)
+    check(named.replace("tax", "hidden"), 14, "bad")
+    check(named.replace("base, tax", "base"), 14, "bad")
+    check(named.replace("base, tax", "base, tax as fee"), 14, "bad")
+    check(plain, 8, worker="off")
+    check(named, 10, worker="off")
+    check(plain, 8)
+    spaced = plain.replace("export fn", "/* outer /* inner */ note */\r\nexport fn")
+    check(spaced, 8)
+    check(spaced + "// no trailing newline", 8, worker="off")
+    check(spaced + "/* broken", 8, "bad")
+    check(spaced.replace("export fn", "fn"), 8, "bad")
+    check(spaced.replace("export fn", "// export fn"), 8, "bad")
+    check(plain, 8)
+    check(plain.replace("./numbers", "./other"), 36, "full")
+
 
 def jsx_and_borrows(compiler, root):
     (root / "project.json").write_text(json.dumps({
@@ -374,6 +450,8 @@ if __name__ == "__main__":
         exercise(Path(sys.argv[1]).resolve(), project)
     with TemporaryDirectory(prefix="teyra-worker-append-") as folder:
         append_functions(Path(sys.argv[1]).resolve(), Path(folder))
+    with TemporaryDirectory(prefix="teyra-worker-import-") as folder:
+        import_names(Path(sys.argv[1]).resolve(), Path(folder))
     with TemporaryDirectory(prefix="teyra-worker-jsx-") as folder:
         jsx_and_borrows(Path(sys.argv[1]).resolve(), Path(folder))
     with TemporaryDirectory(prefix="teyra-worker-paths-") as folder:

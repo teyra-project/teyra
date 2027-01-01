@@ -374,3 +374,21 @@ if (backends.includes('llvm')) {
     }
   })
 }
+
+if (backends.includes('direct')) {
+  for (const mvp of [true, false]) {
+    test('direct keeps borrowed dyn views in registers until escape ' + (mvp ? 'MVP' : 'default'), t => {
+      const source = readFileSync(new URL('../../compiler/tests/fixtures/wasm/guest_dynamic_views.te', import.meta.url), 'utf8')
+      const { fresh } = project(t, 'direct', source, mvp).build(true)
+      const e = fresh()
+      const initial = e.memory.buffer.byteLength
+      for (let i = 0; i < 1000; ++i) {
+        assert.equal(e.runCase(i % 8), 1)
+        assert.equal(e.suspend(i % 2), i % 2 ? 0 : 42)
+      }
+      assert.equal(e.memory.buffer.byteLength, initial)
+      // An owned copy of the view escapes the call and must be counted.
+      assert.throws(() => fresh().mustAllocate(), WebAssembly.RuntimeError)
+    })
+  }
+}

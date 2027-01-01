@@ -827,6 +827,47 @@ if (backends.includes('llvm')) {
     for (const depth of [1, 7, 8, 9, 32, 512, 1024]) assert.equal(e.dropChain(depth), 1)
   })
 
+  test('llvm releases 100000 shared cells through dynamic arrays without allocating', t => {
+    const source = `
+    import { share, downgrade, upgrade } from "std/memory";
+    import { beginNoAllocations, endNoAllocations, liveAllocationCount } from "std/testing";
+    interface Value {}
+    struct Node { next: dyn Value[]; values: int[]; }
+    fn chain(count: int): Weak<Node> {
+        let head = share(new Node { next: [], values: [0] });
+        for (let i = 0; i < count; i += 1) { head = share(new Node { next: [head], values: [i] }); }
+        let weak = downgrade(head);
+        beginNoAllocations();
+        return weak;
+    }
+    export native fn probe(count: int): int {
+         const weak = chain(count);
+         endNoAllocations();
+         return upgrade(weak) == null ? 1 : -1;
+    }
+    export native fn live(): u64 => liveAllocationCount();
+    `
+    const e = project(t, 'llvm', source, true, ['--wasm-primary-bytes', '33554432']).build(true).fresh()
+    for (const count of [1, 100000, 100000]) {
+      assert.equal(e.probe(count), 1)
+      assert.equal(e.live(), 0n)
+    }
+  })
+
+  test('llvm keeps recursive strong storage rejected even with a weak parent field', t => {
+    const source = `
+    import { share } from "std/memory";
+    struct Family { parent: Weak<Family> | null; children: Shared<Family>[]; }
+    export native fn probe(): int {
+        const parent = share(new Family { parent: null, children: [] });
+        return 1;
+    }
+    `
+    const { build, path } = project(t, 'llvm', source, true)
+    build(true, /unsupported owned storage/)
+    assert.ok(!existsSync(path))
+  })
+
   test('llvm preserves zero-size fixed values across async, shared and erased storage', t => {
     const source = `
     import { liveAllocationCount } from "std/testing";

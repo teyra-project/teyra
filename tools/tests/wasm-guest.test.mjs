@@ -55,8 +55,8 @@ function project(t, backend) {
   }
   const build = (name, ...args) => ['build', name + '.te', '--lib', '--target', 'wasm32-unknown-unknown',
                                    '--prod', ...flags, '-o', name + '.wasm', ...args]
-  const core = (name, ...options) => {
-    ok(...build(name, ...options))
+  const core = name => {
+    ok(...build(name))
     const binary = checkRelease(name)
     const module = new WebAssembly.Module(binary)
     assert.deepEqual(WebAssembly.Module.imports(module), [])
@@ -376,9 +376,7 @@ export native fn roundtrip(depth: int, object: int): int {
     const copy = clone(data);
     return match stringify(copy) { Ok(value) => value == text ? 1 : 0, Err(_) => -2 };
 }`)
-  const { walk, roundtrip, memory } = backend === 'direct'
-    ? core('tree', '--wasm-features', 'multivalue')
-    : core('tree')
+  const { walk, roundtrip, memory } = core('tree')
   assert.equal(walk(0), 0)
   const check = () => {
     assert.equal(walk(2048), 2048)

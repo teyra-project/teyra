@@ -76,10 +76,11 @@ No arbitrary command strings flow from source to the toolchain.
 
 For internal calls, the direct backend passes a mutable scalar local or
 parameter to a function such as `fn bump(n: &mut i32)` and writes the
-updated value back as a hidden result. A single update with a `void`
-return works with the default features. Use `--wasm-features multivalue`
-or add `multivalue` to the entry file feature list if a function also
-returns a value or updates multiple arguments. External scalars always
+updated value back as a hidden result. A function can return a value
+and update multiple arguments with the default features. On baseline
+Wasm the compiler transfers extra results through private instance slots
+after cleanup and saves them in the caller before any other call. Select
+`--wasm-features multivalue` to use multiple stack results. External scalars always
 cross the boundary by value. See [direct value exports](#direct-value-exports)
 for records, strings, lists, options, variants and results.
 
@@ -410,7 +411,7 @@ failure trap. Named memories are independent of this allocator.
 
 Internal functions can return named functions and synchronous closures.
 A closure keeps a snapshot of its captures. Checked callbacks support
-mutable arguments under the same multivalue rules as ordinary calls.
+mutable arguments under the same write-back rules as ordinary calls.
 See the [callback examples](compiler/tests/fixtures/wasm/direct_callbacks.te)
 for `map`, `filter`, `reduce`, `find`, `sort` and `sortBy`. Function values
 stay inside the module.

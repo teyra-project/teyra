@@ -260,10 +260,58 @@ LLVM also supports internal `async fn`, closures, `std/tasks` and
 raw core boundary use a synchronous `export native fn` and drive the
 ready queue explicitly. A core can yield to its host by returning when
 `runReady(limit)` reports zero. Resume after providing a wake source.
-The direct backend and WASI Preview 1 executable path do not support
-these coroutines. See the [core example](compiler/tests/fixtures/wasm/guest_tasks.te),
+See the [core example](compiler/tests/fixtures/wasm/guest_tasks.te),
 [waiting and cancellation](runtime/wasm-host/README.md#waiting-for-a-producer)
 and [explicit timers](runtime/wasm-host/README.md#guest-timers).
+
+An immediately awaited private, safe `async fn` with a declared result
+can borrow a local or its stored fields. The owner stays alive until the
+child finishes cleanup. Borrowing a temporary, an indexed element or a
+dereference, storing the borrowed future, and conflicting mutable borrows
+are rejected. Owned arguments may contain nested awaits, moves and
+defaults. Their storage must be reference-free. The
+[scoped await example](tests/fixtures/asynchronous/scoped_async_owned_arguments.te)
+exercises evaluation order, early errors and cancellation during a call.
+
+## WASI Preview 1 commands
+
+The LLVM command target drives `async fn main()` until completion. The
+logical return type is `int` or `void`. A synchronous `main` can also call
+async helpers and drive them with `runReady`. Save this example as `wait.te`.
+
+```teyra
+import { writeStdout } from "std/io";
+import { sleep } from "std/tasks";
+
+async fn main(): int {
+    await sleep(2);
+    const _ = writeStdout("done\n");
+    return 0;
+}
+```
+
+```sh
+TEYRA_CLANG="$WASI_SDK_PATH/bin/clang" teyra build wait.te --target wasm32-wasip1 -o wait.wasm
+wasmtime run wait.wasm
+teyra component build wait.te --wasi-command --prod -o wait-command.wasm
+teyra component run wait-command.wasm
+```
+
+The executor runs one task at a time. Programs using `sleep` import
+`clock_time_get` and wait on the earliest live deadline with
+`poll_oneoff`. Async entry alone requires neither clock import. A stalled
+root with no wake source traps. Cancellation of the root reports status 1,
+within Wasmtime 52's accepted range of 0 through 125. Explicit integer
+returns pass through unchanged. Shutdown cancels outstanding tasks, runs
+their active defers and then closes default contexts before `proc_exit`.
+
+The command uses the checked Preview 1 imports, including
+`std/io.writeStdout` and `writeStderr`. User native imports and exports,
+native worker threads, the Teyra test harness and memory instrumentation
+are unavailable on this target. The task runtime is linked for reachable
+async bodies and task operations. Scalar-only commands retain their
+restrictions on closures and runtime descriptors. Use the freestanding guest ABI above
+for WIT exports, futures and streams.
 
 ## Linking and running
 

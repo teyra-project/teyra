@@ -81,6 +81,210 @@ function project(t, backend) {
   return { cwd, write, run, ok, fail, build, core, component, generate, invoke, web }
 }
 
+const wasi = { skip: !env.WASI_SDK_PATH && 'needs WASI SDK' }
+
+function wasiProgram(t) {
+  const { cwd, write, ok, component, fail } = project(t)
+  const build = (source, release = true) => {
+    write('main.te', source)
+    ok('build', 'main.te', '--target', 'wasm32-wasip1', ...(release ? ['--prod'] : []), '-o', 'main.wasm')
+    const valid = spawnSync(env.WASM_TOOLS || 'wasm-tools', ['validate', 'main.wasm'], { cwd, env, encoding: 'utf8' })
+    assert.equal(valid.status, 0, valid.error?.message ?? valid.stderr)
+    return new WebAssembly.Module(readFileSync(join(cwd, 'main.wasm')))
+  }
+  const imports = module => WebAssembly.Module.imports(module).map(item => {
+    assert.equal(item.module, 'wasi_snapshot_preview1')
+    assert.equal(item.kind, 'function')
+    return item.name
+  }).sort()
+  const run = (expected, output = '') => {
+    const p = spawnSync(env.TEYRA_WASMTIME || 'wasmtime', ['run', 'main.wasm'],
+                        { cwd, env, encoding: 'utf8', timeout: 30000 })
+    assert.equal(p.status, expected, p.error?.message ?? p.stderr)
+    assert.equal(p.stderr, '')
+    assert.equal(p.stdout, output)
+  }
+  const jco = (file, expected) => {
+    const direct = env.TEYRA_JCO || 'jco'
+    const command = /\.[cm]?js$/.test(direct) ? [env.TEYRA_NODE || process.execPath, direct] : [direct]
+    const result = spawnSync(command[0], [...command.slice(1), 'run', file],
+                             { cwd, env, encoding: 'utf8', timeout: 30000 })
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr)
+    assert.equal(result.stdout, expected)
+  }
+  return { build, imports, run, component, fail, write, jco }
+}
+
+test('WASI drives borrowed async frames, including early errors and cancellation', wasi, t => {
+  const { build, imports, run, component, write, fail } = wasiProgram(t)
+  const fixture = file => readFileSync(
+    new URL('../../tests/fixtures/asynchronous/scoped_async_' + file + '.te', import.meta.url), 'utf8')
+  const module = build(fixture('owned_arguments'))
+  assert.deepEqual(imports(module), ['clock_time_get', 'poll_oneoff', 'proc_exit'])
+  run(0)
+  component('build', 'main.te', '--wasi-command', '--prod', '-o', 'command.wasm')
+  component('validate', 'command.wasm')
+  assert.equal(component('run', 'command.wasm'), '')
+  write('invalid.te', fixture('rejects_nested_mutation'))
+  fail(/conflicting borrows/, 'check', 'invalid.te', '--target', 'wasm32-wasip1')
+})
+
+test('WASI needs no implicit clock for async entry, cancellation or a stalled root', wasi, t => {
+  const { build, imports, run } = wasiProgram(t)
+  const module = build(`import { deferred } from "std/tasks";
+async fn main(): int {
+    const gate = deferred<int>();
+    gate.cancel();
+    return await gate.future();
+}`, false)
+  assert.deepEqual(imports(module), ['proc_exit'])
+  run(1)
+  const stalled = build(`import { deferred } from "std/tasks";
+async fn main(): int => await deferred<int>().future();`)
+  assert.deepEqual(imports(stalled), ['proc_exit'])
+  const instance = new WebAssembly.Instance(stalled, { wasi_snapshot_preview1: {
+    proc_exit() { assert.fail('a stalled task returned an exit status') }
+  } })
+  assert.throws(() => instance.exports._start(), WebAssembly.RuntimeError)
+})
+
+test('WASI command shutdown runs active defers and context cleanup before proc_exit', wasi, t => {
+  const { build, imports, run, component, jco } = wasiProgram(t)
+  const module = build(`import { writeStdout } from "std/io";
+import { Context } from "std/context";
+import { clone } from "std/memory";
+import { Deferred, deferred, sleep } from "std/tasks";
+async fn parked(ready: Deferred<null>): void {
+    defer { const _ = writeStdout("drop🪐"); }
+    ready.resolve(null);
+    await sleep(60000);
+}
+async fn main(): void {
+    Context<int>.typed().initDefault(42, () => { const _ = writeStdout("close"); });
+    const ready = deferred<null>();
+    const child = parked(clone(ready));
+    await ready.future();
+    await sleep(2);
+    const _ = writeStdout("done");
+}`)
+  assert.deepEqual(imports(module), ['clock_time_get', 'fd_write', 'poll_oneoff', 'proc_exit'])
+  run(0, 'donedrop🪐close')
+  component('build', 'main.te', '--wasi-command', '--prod', '-o', 'command.wasm')
+  component('validate', 'command.wasm')
+  assert.equal(component('run', 'command.wasm'), 'donedrop🪐close')
+  jco('command.wasm', 'donedrop🪐close')
+})
+
+test('WASI preserves explicit exit codes and runs internal tasks from a synchronous main', wasi, t => {
+  const { build, run, imports } = wasiProgram(t)
+  build('import {sleep} from "std/tasks"; async fn main():int { await sleep(2); return 7; }', false)
+  run(7)
+  const module = build(`import { Poll, runReady } from "std/tasks";
+import { SleepDeadlineRegistry } from "std/tasks/sleep_registry";
+fn main(): int {
+    let registry = SleepDeadlineRegistry.make();
+    for (let i = 0; i < 64; i += 1) {
+        registry.insert(u64((i * 23) % 64), u64(64 - i));
+    }
+    for (let i = 63; i >= 0; i -= 1) {
+        if (registry.minimum() ?? u64(0)) != u64(64 - i) { return 31; }
+        registry.remove(u64((i * 23) % 64));
+    }
+    if registry.size() != 0 { return 32; }
+    const delta = 17;
+    const add = async (n: int): int => n + delta;
+    const task = add(5);
+    const _ = runReady(4);
+    return match task.poll() { Poll.Ready(value) => value, _ => 33 };
+}`)
+  assert.deepEqual(imports(module), ['proc_exit'])
+  run(22)
+})
+
+test('WASI cancels parked timers in arbitrary order and retires a timed out receiver', wasi, t => {
+  const { build, run, component, jco } = wasiProgram(t)
+  build(`import { Channel, TimeoutResult, withTimeout } from "std/channel";
+import { Future, sleep, nextSleepDeadline } from "std/tasks";
+async fn main(): int {
+    const inbox = match Channel<string>.make(1, 1) { Ok(c) => c, Err(e) => panic(e) };
+    for (let i = 0; i < 64; i += 1) {
+        let timers: Future<null>[] = [];
+        for (let j = 0; j < 24; j += 1) {
+            timers.pushMove(sleep(30000 + (j * 23) % 24));
+        }
+        await sleep(0);
+        if nextSleepDeadline() == null { return 1; }
+        for (let j = 0; j < 24; j += 1) {
+            if !timers[(j * 5) % 24].cancel() { return 2; }
+        }
+        if nextSleepDeadline() != null { return 3; }
+    }
+    match await withTimeout(inbox.receive(), 1) {
+        Ok(status) => { match status { TimeoutResult.TimedOut => {}, _ => {return 4;} } },
+        Err(_) => { return 5; }
+    }
+    if nextSleepDeadline() != null || inbox.waitingReceivers() != 0 { return 6; }
+    return 0;
+}`)
+  run(0)
+  component('build', 'main.te', '--wasi-command', '--prod', '-o', 'command.wasm')
+  component('validate', 'command.wasm')
+  assert.equal(component('run', 'command.wasm'), '')
+  jco('command.wasm', '')
+})
+
+test('WASI waits for the earliest live timer and checks Preview 1 events', wasi, t => {
+  const { build, imports } = wasiProgram(t)
+  const module = build(`import { sleep } from "std/tasks";
+async fn main(): int {
+    const late = sleep(9);
+    const cancelled = sleep(1);
+    const early = sleep(3);
+    await sleep(0);
+    if !cancelled.cancel() { return 41; }
+    await early;
+    await late;
+    return 7;
+}`)
+  assert.deepEqual(imports(module), ['clock_time_get', 'poll_oneoff', 'proc_exit'])
+  function invoke(fault) {
+    const waits = []
+    const exit = new Error('proc_exit')
+    let now = 10000000000n
+    const instance = new WebAssembly.Instance(module, { wasi_snapshot_preview1: {
+      proc_exit(code) { assert.equal(code, 7); throw exit },
+      clock_time_get(id, precision, output) {
+        assert.equal(id, 1)
+        assert.equal(precision, 1n)
+        new DataView(instance.exports.memory.buffer).setBigUint64(output, now, true)
+        return fault === 'clock' ? 1 : 0
+      },
+      poll_oneoff(input, output, count, written) {
+        const view = new DataView(instance.exports.memory.buffer)
+        assert.equal(count, 1)
+        assert.equal(view.getUint8(input + 8), 0)
+        assert.equal(view.getUint32(input + 16, true), 1)
+        assert.equal(view.getUint16(input + 40, true), 0)
+        const delay = view.getBigUint64(input + 24, true)
+        waits.push(delay)
+        assert.ok(waits.length <= 4)
+        if (!fault && waits.length === 1) return 27 // EINTR
+        now += waits.length === 2 ? delay - 1n : delay
+        const cookie = view.getBigUint64(input, true)
+        view.setBigUint64(output, fault === 'cookie' ? cookie + 1n : cookie, true)
+        view.setUint16(output + 8, fault === 'error' ? 1 : 0, true)
+        view.setUint8(output + 10, fault === 'kind' ? 1 : 0)
+        view.setUint32(written, fault === 'count' ? 0 : 1, true)
+        return fault === 'status' ? 1 : 0
+      }
+    } })
+    assert.throws(() => instance.exports._start(), fault ? WebAssembly.RuntimeError : error => error === exit)
+    if (!fault) assert.deepEqual(waits, [3000000n, 3000000n, 1n, 6000000n])
+  }
+  invoke()
+  for (const fault of ['clock', 'status', 'error', 'count', 'cookie', 'kind']) invoke(fault)
+})
+
 test('a freestanding task can opt into WASI 0.3 monotonic clock waits', guest, t => {
   const { write, generate, component } = project(t)
   const fixture = suffix => readFileSync(
@@ -604,7 +808,7 @@ export fn double(n: u32): u32 => n * 2;`)
 })
 
 test('a scoped await evaluates owned arguments before reserving its child', guest, async t => {
-  const { write, generate, invoke, web, fail } = project(t)
+  const { write, generate, invoke, web, fail, core } = project(t)
   const fixture = file => readFileSync(
     new URL('../../tests/fixtures/asynchronous/scoped_async_' + file + '.te', import.meta.url), 'utf8')
   write('world.wit', 'package tests:scoped; world app { export verify: async func() -> u32; }')
@@ -613,15 +817,36 @@ test('a scoped await evaluates owned arguments before reserving its child', gues
   assert.equal(invoke('api', 'verify()'), '0')
   const instance = await web('api')
   for (let i = 0; i < 32; i++) assert.equal(await instance.verify(), 0)
+  write('probe.te', fixture('owned_arguments').replace(/^async fn main.*$/m,
+    'export native fn test():bool => verify().cancel();'))
+  const probe = core('probe')
+  for (let i = 0; i < 32; i++) assert.equal(probe.test(), 1)
   for (const [file, reason] of [
     ['rejects_temporary_owner', /exact local storage for a borrow/],
     ['rejects_nested_mutation', /conflicting borrows/],
     ['rejects_hidden_loan', /reference-free storage/],
+    ['rejects_moved_loan', /reference-free storage/],
     ['mut_rejects_overlap', /conflicting borrows/],
     ['rejects_indexed_owner', /without indexing or dereference/]
   ]) {
     write('invalid.te', fixture(file))
     fail(reason, 'check', 'invalid.te', '--target', 'wasm32-unknown-unknown')
+  }
+  for (const [argumentsText, reason] of [
+    ['target: value, item: value', /cannot move a value while it is borrowed/],
+    ['item: value, target: value', /was moved and is no longer available/]
+  ]) {
+    write('alias.te', `async fn take(target: &mut string, item: &move string): int {
+    target = item;
+    return target.length;
+}
+async fn main(): int {
+    let value = "owned";
+    return await take(${argumentsText});
+}`)
+    for (const target of [[], ['--target', 'wasm32-unknown-unknown'], ['--target', 'wasm32-wasip1']]) {
+      fail(reason, 'check', 'alias.te', ...target)
+    }
   }
 })
 

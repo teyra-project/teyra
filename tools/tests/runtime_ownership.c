@@ -133,6 +133,11 @@ static void binding_drop(void *in, void *work) {
     (void)work;
     vr_shared_drop(((ExecutionBinding *)in)->cell);
 }
+static void default_cleanup(void *environment) { ++*(int *)environment; }
+static void default_clone(void *out, const void *in, void *work) {
+    (void)work;
+    memcpy(out,in,sizeof(ContextDefaultCleanup));
+}
 static void context_lifetimes(void) {
     static VType types[513];
     uint64_t keys[513];
@@ -174,6 +179,21 @@ static void context_lifetimes(void) {
     assert(!vr_context_lookup(keys[64],types+64));
     vr_arr_drop(snapshot);
     assert(first->strong==1 && second->strong==1);
+    /* Teardown must not invalidate keys used by a different thread. Reuse
+       this test thread to also detect a stale cached lookup after closing. */
+    const VType cleanup_type={sizeof(ContextDefaultCleanup),default_clone,cell_drop};
+    int closed=0;
+    for (int i=0;i<3;i++) {
+        ContextDefaultCleanup cleanup={default_cleanup,&closed};
+        assert(vr_context_init_default(keys[0],first,&cleanup_type,&cleanup));
+        assert(vr_context_lookup(keys[0],types)==first && first->strong==2);
+        vr_managed_thread_exit();
+        assert(!context_defaults && !context_defaults_closing);
+        assert(closed==i+1 && first->strong==1);
+        assert(!vr_context_lookup(keys[0],types));
+        for(size_t j=0;j<513;j++)assert(keys[j]==vr_context_type_key(&types[j]));
+    }
+    vr_array_cache_enter();
     vr_shared_drop(first);vr_shared_drop(second);
 }
 

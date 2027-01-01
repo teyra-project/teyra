@@ -1389,8 +1389,10 @@ void vr_context_assign(uint64_t id,const VType *type,const void *value) {
     if(old->borrowed)vr_fail(11);
     VShared *cell=vr_shared_new(type);memcpy(cell->data,value,type->width);frame->cell=cell;vr_shared_drop(old);
 }
-static void context_finish(void) {
-    if(context_head)vr_fail(14);
+/* Worker-local defaults own the same cells and closures as main-thread
+   defaults. The type ID registry, however, is shared by all live threads. */
+static void context_finish_thread(void) {
+    if(context_head || context_defaults_closing)vr_fail(14);
     context_defaults_closing=1;
     for(ContextDefault *entry=context_defaults;entry;entry=entry->next){
         ContextDefaultCleanup callback;memcpy(&callback,entry->cleanup,sizeof(callback));callback.code(callback.environment);
@@ -1403,6 +1405,9 @@ static void context_finish(void) {
         vr_box_drop(entry->cleanup);vr_shared_drop(entry->frame.cell);free(entry);
     }
     context_index.present=0;
+}
+static void context_finish(void) {
+    context_finish_thread();
     /* All workers have stopped before vr_runtime_end. */
     for(size_t i=0;i<CONTEXT_KEY_BUCKETS;i++){
         ContextTypeKey *key=atomic_exchange_explicit(&context_keys[i],NULL,memory_order_relaxed);
@@ -2042,6 +2047,9 @@ VArr *vr_string_array_restore(uint64_t word) {return (VArr *)(uintptr_t)word;}
    per-thread string header cache is released before the native thread exits. */
 void vr_managed_thread_exit(void) {
     if(context_head || task_current || task_running || dispatch_running || dispatch_head || task_all)vr_fail(15);
+    context_finish_thread();
+    if(task_current || task_running || dispatch_running || dispatch_head || task_all)vr_fail(15);
+    context_defaults_closing=0;
     string_header_finish();
     finish_array_cache();
 }

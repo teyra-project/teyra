@@ -16,6 +16,7 @@ const groups = {
   web: ['node', 'teyra', 'tools', 'jco', 'tsc'],
   component: ['node', 'teyra', 'tools', 'wasmtime', 'wac', 'jco', 'clang', 'sdk'],
   link: ['teyra', 'tools', 'wasmtime', 'sdk'],
+  wide: ['node', 'teyra', 'tools', 'wasmtime', 'wac', 'clang'],
   runtime: ['teyra', 'tools', 'provider'],
   bindings: ['teyra', 'tools', 'provider', 'generator'],
   guest: ['node', 'teyra', 'tools', 'wasmtime', 'wac', 'jco', 'clang', 'provider', 'generator'],

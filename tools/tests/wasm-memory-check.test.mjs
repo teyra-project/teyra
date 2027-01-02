@@ -1407,8 +1407,12 @@ if (backends.includes('llvm')) {
         if aliases(128) != 1 { panic("string aliases"); }
     }
     `)
+    // The suite may select a Wasm-only Clang from WASI SDK. Keep this
+    // reference run on the host's toolchain.
+    const env = { ...process.env, TEYRA_BUILD_WORKER: '0' }
+    delete env.TEYRA_CLANG
     const native = spawnSync(compiler, ['run', 'main.te', '--memory-check'], {
-      cwd, env: { ...process.env, TEYRA_BUILD_WORKER: '0' }, encoding: 'utf8', timeout: 90000
+      cwd, env, encoding: 'utf8', timeout: 90000
     })
     assert.equal(native.status, 0, native.error?.message ?? native.stdout + native.stderr)
     const { fresh } = project(t, 'llvm', source, true).build(true)

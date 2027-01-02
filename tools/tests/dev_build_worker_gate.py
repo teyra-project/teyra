@@ -271,10 +271,12 @@ def import_names(compiler, root):
     (root / "project.json").write_text('{"name":"worker-imports","type":"app","entry":"main.te"}\n')
     (root / "main.te").write_text(
         'import { print } from "std/io";\n'
+        'import { points } from "./award";\n'
         'import { price } from "./logic";\n'
         'import { tax, rebate, tip } from "./numbers";\n'
         'import { gift } from "./other";\n'
-        'fn main(): int { if rebate() + tip() + gift() != 22 { return 1; } print(price() + tax()); return 0; }\n')
+        'fn main(): int { if points() + rebate() + tip() + gift() != 29 { return 1; } print(price() + tax()); return 0; }\n')
+    (root / "award.te").write_text('export fn points(): int => 7;\nfn secret(): int => 5;\n')
     (root / "numbers.te").write_text('export fn base(): int => 5;\nexport fn tax(): int => 2;\n'
                                      'export fn rebate(): int => 4;\nexport fn tip(): int => 10;\n'
                                      'fn hidden(): int => 99;\n')
@@ -306,6 +308,22 @@ def import_names(compiler, root):
                 assert mode == "full" and "› check types" in log, log
         assert subprocess.check_output([binary], cwd=root, text=True, timeout=20).strip() == str(expected)
 
+    check(plain, 8, "full")
+    statement = 'import { points } from "./award";\n'
+    with_points = plain.replace('+ fee();', '+ fee() + points();')
+    check(statement + with_points, 15)
+    check(statement.replace("points", "secret") + with_points, 15, "bad")
+    check(plain, 8, worker="off")
+    check(with_points.replace("export fn", statement + "export fn"), 15, worker="off")
+    check(plain, 8)
+    # Shifting an authored nominal type is outside the relocation proof.
+    record = plain.replace('export fn price', 'struct Discount { value: int; }\nexport fn price')
+    check(record, 8, "full")
+    check(statement + record.replace("+ fee();", "+ fee() + points();"), 15, "full")
+    check(plain, 8, "full")
+    # A new edge to an unloaded file must use the normal full compiler.
+    (root / "more.te").write_text('export fn points(): int => 30;\n')
+    check(statement.replace("award", "more") + with_points, 38, "full")
     check(plain, 8, "full")
     group = named.replace("base, tax", "base, tax, rebate").replace("{ fee }", "{ gift, fee }")
     group = group.replace("+ tax();", "+ tax() + rebate() + gift();")

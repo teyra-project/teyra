@@ -409,14 +409,25 @@ def imported_view_fixture(compiler, root, log):
         'export fn amount(): int => 1;\nexport fn bonus(): int => 8;\n'
         'export fn extra(): int => 2;\nfn hidden(): int => 90;\n')
     # New targets are linked at startup through a different module.
-    app = ('import { bonus, extra } from "./values";\n' + APP).replace(
+    (root / "award.te").write_text('export fn points(): int => 7;\n')
+    app = ('import { points } from "./award";\nimport { bonus, extra } from "./values";\n' + APP).replace(
         '{ Column, Node, Text }', '{ Column, Node, Text, Row }').replace(
         '<Column gap={2.0}><Text value="Native HMR"/></Column>',
         '<Row gap={2.0}><Text value="Native HMR"/></Row>').replace(
-        '    begin();', '    if bonus() + extra() != 10 { panic("bad seed"); }\n    begin();')
+        '    begin();', '    if points() + bonus() + extra() != 17 { panic("bad seed"); }\n    begin();')
     (root / "main.te").write_text(app)
     model = root / "model.te"
-    code = ('import { amount } from "./values";\nimport { Column, Node, Text } from "std/ui";\n' + MODEL)
+    # Move a named import above a live store, whose generated identity
+    # and retained contents must survive both directions of the edit.
+    reward = root / "reward.te"
+    baseline = ('import { store } from "std/reactivity";\n'
+                'const saved = store(0);\n'
+                'export fn prime() { const _ = saved.set(7); }\n'
+                'export fn earned(): int => saved.get() - 7;\n')
+    reward.write_text(baseline)
+    code = ('import { prime, earned } from "./reward";\nimport { amount } from "./values";\n'
+            'import { Column, Node, Text } from "std/ui";\n' + MODEL).replace(
+        'live = 37;', 'live = 37; prime();')
     code = code.replace("fn calculate", """fn content(): Node => <Column><Text value="Total"/></Column>;
 
 fn layout(): int {
@@ -426,7 +437,7 @@ fn layout(): int {
     };
 }
 
-fn calculate""").replace("value + 1;", "value + amount() + layout();")
+fn calculate""").replace("value + 1;", "value + amount() + earned() + layout();")
     model.write_text(code)
     session = Session([str(compiler), "run", "--dev"], root, log)
     try:
@@ -461,6 +472,13 @@ fn calculate""").replace("value + 1;", "value + amount() + layout();")
         save(group.replace("bonus, extra", "bonus, bonus"), 13, False)
         save(group.replace("amount, bonus, extra", "amount, hidden, extra"), 13, False)
         save(code, 3)
+        statement = 'import { points } from "./award";\n'
+        model = reward
+        line = baseline.replace(" - 7;", " - 7 + points();")
+        save(statement + line, 10)
+        save(baseline, 3)
+        save(line.replace("const saved", statement + "const saved"), 10)
+        save(baseline, 3)
     finally:
         session.stop()
 

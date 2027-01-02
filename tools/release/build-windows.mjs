@@ -15,7 +15,7 @@ const compiler = path.resolve('build/teyra.exe');
 await mkdir(path.dirname(compiler), { recursive: true });
 execFileSync(path.resolve('.build/seed/bin/teyra.exe'),
   ['build', 'compiler/main.te', profile, '-o', compiler], {
-    env: { ...process.env, _LINK_: [process.env._LINK_, '/STACK:' + reserve].filter(Boolean).join(' ') },
+    env: { ...process.env, TEYRA_STD_SOURCE_DIR: path.resolve('std'), _LINK_: [process.env._LINK_, '/STACK:' + reserve].filter(Boolean).join(' ') },
     stdio: 'inherit',
   });
 await verifyWindowsStack(compiler, reserve);

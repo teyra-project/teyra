@@ -1,4 +1,5 @@
 import { checkBuildPaths } from './check-paths.mjs';
+import { stageWasm, smokeWasm, verifyWasmArchive } from './wasm.mjs';
 import { smokeSdk } from './sdk-smoke.mjs';
 import { smokeLanguageServer } from './lsp-smoke.mjs';
 import { archiveDistribution, stageNotices, stageStandard, verifyNotices, verifyWindowsStack } from './distribution.mjs';
@@ -50,7 +51,7 @@ function buildCompanions(compiler, bin, platform, targetArgs) {
   }
 }
 
-async function packageCompiler(platform, sourceInputs, standard, output) {
+async function packageCompiler(platform, sourceInputs, standard, output, kit) {
   if (!platforms.includes(platform)) throw new Error(`Unsupported release target ${platform}`);
   const windows = platform.startsWith('windows-');
   const targetArgs = appleTargets[platform] ? ['--target', appleTargets[platform]] : [];
@@ -84,6 +85,7 @@ async function packageCompiler(platform, sourceInputs, standard, output) {
     await copyFile(path.join(inputs, executable), compiler);
     await stageNotices(bin);
     await stageStandard(standard, path.join(bin, 'std'));
+    await stageWasm(platform, kit, bin);
     buildCompanions(compiler, bin, platform, targetArgs);
     if (windows) await verifyWindowsStack(path.join(bin, 'teyra-lsp.exe'));
     const installer = windows ? 'install.ps1' : 'install.sh';
@@ -94,6 +96,7 @@ async function packageCompiler(platform, sourceInputs, standard, output) {
     }
     run(compiler, ['--version'], staging);
     smokeSdk(compiler, staging);
+    await smokeWasm(platform, compiler, staging);
     await writeFile(path.join(staging, 'hello.te'), 'import { print } from "std/io";\nimport { toString } from "std/text";\n\nfn main() {\n    print("Teyra Release Preview: " + toString(42));\n}\n');
     run(compiler, ['check', 'hello.te', ...targetArgs], staging, { ...process.env, TEYRA_STD_BUNDLE: path.join(bin, 'std') });
     run(compiler, ['fmt', 'hello.te'], staging);
@@ -104,6 +107,7 @@ async function packageCompiler(platform, sourceInputs, standard, output) {
     const archive = path.resolve(output, nameOf(platform));
     archiveDistribution(staging, archive);
     await verifyNotices(archive);
+    await verifyWasmArchive(platform, archive, bin);
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
@@ -127,6 +131,6 @@ async function publishManifest(directory, version) {
 
 const [mode, ...args] = process.argv.slice(2);
 if (mode === 'tag' && args.length === 1) await verifyTag(...args);
-else if (mode === 'package' && args.length === 4) await packageCompiler(...args);
+else if (mode === 'package' && args.length === 5) await packageCompiler(...args);
 else if (mode === 'manifest' && args.length === 2) await publishManifest(...args);
-else throw new Error('Usage: package.mjs tag <tag> | package <platform> <inputs> <std> <output> | manifest <directory> <tag>');
+else throw new Error('Usage: package.mjs tag <tag> | package <platform> <inputs> <std> <output> <wasm-kit> | manifest <directory> <tag>');

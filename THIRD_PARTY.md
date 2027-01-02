@@ -14,8 +14,11 @@ Keep the following notices with the corresponding files when redistributing a bu
   [Wasmtime](https://github.com/bytecodealliance/wasmtime) and
   [wasm-tools](https://github.com/bytecodealliance/wasm-tools) crates.
   Its [lockfile](runtime/wasm-host/Cargo.lock) pins transitive dependencies.
-  When shipping the provider include the corresponding upstream license and notice files.
-  The provider and external CLI tools are built and installed separately.
+  Preview 9 packages also contain a reduced build of the wasm-tools CLI,
+  the WIT generator and the standalone component runner. Keep the bundled
+  `WASM-NOTICES.txt` with these files. It lists the selected crates, versions
+  and license texts for the target. The external WASI SDK, Wasmtime CLI, wac
+  and jco are separate installations.
 
 The source repository also includes independent conformance fixtures. Their
 notices stay alongside the fixtures, including the gRPC compression data and

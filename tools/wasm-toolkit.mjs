@@ -46,7 +46,11 @@ function execute(env, tool, args, live = false, input) {
 }
 function binaries(dir) {
   if (!library[process.platform]) fail('the optional provider needs macOS, Linux or Windows')
-  return { TEYRA_WIT_BINDGEN: join(dir, exe('teyra-wit-bindgen')), TEYRA_WASM_PROVIDER: join(dir, library[process.platform]) }
+  return {
+    TEYRA_WIT_BINDGEN: join(dir, exe('teyra-wit-bindgen')),
+    TEYRA_WASM_PROVIDER: join(dir, library[process.platform]),
+    TEYRA_WASM_RUNNER: join(dir, exe('teyra-wasm-run')),
+  }
 }
 
 export function environment(source, release) {
@@ -56,7 +60,7 @@ export function environment(source, release) {
     if (env[key]) env[key] = resolve(env[key])
   }
   for (const key of ['TEYRA', 'WASM_TOOLS', 'TEYRA_WASMTIME', 'TEYRA_WAC', 'TEYRA_JCO', 'TEYRA_TSC', 'TEYRA_NODE',
-                     'TEYRA_WIT_BINDGEN', 'TEYRA_CLANG', 'CARGO', 'RUSTC']) {
+                     'TEYRA_WIT_BINDGEN', 'TEYRA_WASM_RUNNER', 'TEYRA_CLANG', 'CARGO', 'RUSTC']) {
     if (/[\\/]/.test(env[key] || '')) env[key] = resolve(env[key])
   }
   for (const key of ['TEYRA_JCO', 'TEYRA_TSC']) {
@@ -80,6 +84,9 @@ export function environment(source, release) {
   if (library[process.platform]) {
     const defaults = binaries(dir)
     env.TEYRA_WIT_BINDGEN ||= defaults.TEYRA_WIT_BINDGEN
+    if (statSync(defaults.TEYRA_WASM_RUNNER, { throwIfNoEntry: false })?.isFile()) {
+      env.TEYRA_WASM_RUNNER ||= defaults.TEYRA_WASM_RUNNER
+    }
     if (env.TEYRA_WASM_TOOLKIT || statSync(defaults.TEYRA_WASM_PROVIDER, { throwIfNoEntry: false })) {
       env.TEYRA_WASM_PROVIDER ||= defaults.TEYRA_WASM_PROVIDER
     }
@@ -243,7 +250,7 @@ function main([command, ...args]) {
   const config = environment(process.env, release)
   const { env, output } = config
   const cargo = action => execute(env, env.CARGO || 'cargo', [action, '--locked', '--offline',
-    '--manifest-path', join(host, 'Cargo.toml'), '--lib', ...(action === 'build' ? ['--bin', 'teyra-wit-bindgen'] : []),
+    '--manifest-path', join(host, 'Cargo.toml'), '--lib', ...(action === 'build' ? ['--bin', 'teyra-wit-bindgen', '--bin', 'teyra-wasm-run'] : []),
     ...(release ? ['--release'] : [])], true)
   if (command === 'build') {
     check(['rust'], config)

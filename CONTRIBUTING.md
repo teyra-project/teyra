@@ -17,13 +17,17 @@ leaves your global installation alone. Run it once per checkout with a new
 destination. For an offline build, pass the matching archive as a second
 argument. The checksum is the same in both cases.
 
+Use the checked-out standard sources for this bootstrap. Preview 8 predates
+the worker constructor used to verify the current SDK. Set `TEYRA_STD_SOURCE_DIR`
+only on the seed command. The Windows helper sets it for its child process.
+
 ### macOS and Linux
 
 ```sh
 node tools/release/seed.mjs .build/seed
 if [ "$(uname -s)" = Linux ]; then ulimit -s 65536; fi
 mkdir -p build
-.build/seed/bin/teyra build compiler/main.te --dev -o build/teyra
+TEYRA_STD_SOURCE_DIR="$PWD/std" .build/seed/bin/teyra build compiler/main.te --dev -o build/teyra
 ./build/teyra --version
 ```
 

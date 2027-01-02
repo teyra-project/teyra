@@ -5,7 +5,12 @@ describes the boundary in WIT, including strings, records, variants,
 resources and interfaces. Both formats run in the optional
 [in-process provider](runtime/wasm-host/README.md).
 
-Build the compiler and SDK from the same checkout. Component commands write
+Preview 9 includes the WIT generator, validator, native provider and a
+runner for standalone exports. After `teyra self-update`, try the
+[typed guest](#typed-guest-and-client) with the direct backend. No separate
+Rust, Wasmtime or WASI SDK installation is needed for that example.
+
+When building from source, keep the compiler and SDK at the same revision. Component commands write
 to **new** files and directories. Use fresh output paths on subsequent runs.
 Check the local [toolkit](runtime/wasm-host/TOOLING.md) with
 `node tools/wasm-toolkit.mjs doctor` from the repository root.
@@ -133,8 +138,12 @@ teyra component build api.te --wit world.wit --guest --wasm-backend direct --pro
 teyra component targets service.wasm --wit world.wit
 teyra component run service.wasm --invoke 'greet("Ada")'
 teyra component bindings service.wasm -o client.te
-teyra component web service.wasm -o web
 ```
+
+The invocation prints `"Hello, Ada"` in WAVE notation. It creates a fresh
+store with a 128 MiB cumulative guest memory limit and a fuel allowance
+of 100 million units. For a browser build, install jco and run
+`teyra component web service.wasm -o web`. See [browser delivery](#linking-and-running).
 
 The first binding command generates a **guest** entry point. Its header
 lists the expected signatures. Import records and enums from `"./api"`
@@ -174,6 +183,72 @@ In an application, pass a `WitContract` with `guestModule: "./main"` to
 Pass its bytes and that contract to `host.component` to wrap the core in
 memory. An empty `guestModule` selects client generation and the ordinary
 UTF-8 wrapping convention.
+
+## Call a component from an application
+
+Keep `service.wasm` and `client.te` from the greeting example in the same
+directory. Create `host.te` and load the native provider once per store.
+The application's configuration chooses this trusted native library.
+The guest receives no filesystem, environment or WASI capabilities.
+
+```te
+import { Bindings } from "./client";
+import { openWasmHost } from "std/interop/wasm/runtime";
+import { readBytes } from "std/fs";
+import { args } from "std/process";
+import { eprint, print } from "std/io";
+
+fn greeting(): Result<string, string> {
+    const input = args()?;
+    if input.length != 1 {
+        return Err("Pass the absolute path to the Wasm provider");
+    }
+
+    const host = unsafe openWasmHost(input[0])?;
+    defer { host.close(); }
+    const instance = host.load("service", readBytes("service.wasm")?)?;
+    const client = new Bindings { instance: instance };
+    return client.greet("Ada");
+}
+
+fn main(): int {
+    return match greeting() {
+        Ok(text) => {
+            print(text);
+            0
+        },
+        Err(error) => {
+            eprint(error);
+            1
+        }
+    };
+}
+```
+
+Run the application from that directory. The output is `Hello, Ada`.
+
+```sh
+teyra run host.te --memory-check -- "$(teyra component provider-path)"
+```
+
+In PowerShell, use `teyra run host.te --memory-check -- (teyra component provider-path)`.
+The native application build needs the platform compiler toolchain. An
+application that ships its own provider should pass the absolute path to
+that trusted copy. Keep the store alive to reuse guest state between calls.
+
+### Choosing a scalar or a generated boundary
+
+For a synchronous `export native fn` matching an explicit WIT world, both
+backends pass up to 16 scalar arguments directly. With 17 through 64
+matching by-value parameters they pack a canonical parameter area.
+This works in both directions for booleans, 8–64 bit signed and unsigned
+integers and 32/64 bit floats, with a scalar or empty result. The compiler
+checks the selected world, interface aliases and the direction of the call.
+
+Use `--guest` for records, strings, variants, resources and async functions.
+The wrapper for an existing core module (`component new`), a hand-written
+parameter pointer and a 16-argument import with a separate result pointer
+retain their original core signatures.
 
 ## Transfer a message and a single result
 
@@ -387,15 +462,21 @@ runtime can directly load `service.wasm`.
 | --- | --- |
 | Direct core build | Teyra alone, including direct value exports |
 | LLVM with owned data | `WASI_SDK_PATH` pointing to the SDK root, or `TEYRA_CLANG` pointing to its Clang with matching libc and builtins |
-| WIT validation and wrapping | `wasm-tools` or `WASM_TOOLS` |
+| WIT validation and wrapping | Bundled `teyra-wasm-tools`, override with `WASM_TOOLS` |
 | Bindings | `teyra-wit-bindgen` beside Teyra, on PATH or `TEYRA_WIT_BINDGEN` |
 | Inferred ABI and shared libraries | `WASI_SDK_PATH` or `--sdk` |
-| Run and compose | `wasmtime` and `wac`, overridable by `TEYRA_WASMTIME` and `TEYRA_WAC` |
+| Standalone WAVE call | Bundled `teyra-wasm-run` or `TEYRA_WASM_RUNNER` |
+| WASI command or guest arguments | `wasmtime` or `TEYRA_WASMTIME` |
+| CLI composition and plug | `wac` or `TEYRA_WAC` |
 | Browser tooling | `jco` or `TEYRA_JCO` |
-| Native application host | [Build the optional provider](runtime/wasm-host/README.md) |
+| Native application host | Bundled [provider](runtime/wasm-host/README.md), located by `teyra component provider-path` |
 
 `teyra component --help` lists commands. Choose `--wasi none`, `p2` or `p3` when
-running from the CLI. The embedded API grants no implicit WASI imports.
+running from the CLI. With `--invoke` and no guest arguments, the packaged
+runner handles standalone calls and `--wasi none`. It accepts WAVE calls
+such as `numbers.id(42)`. An explicit `TEYRA_WASMTIME` selects the external
+CLI even for standalone calls. Use `--wasi p2` or `--wasi p3` when the
+guest needs WASI. The embedded API grants no implicit WASI imports.
 Resource ownership, stream polling, cooperative asynchronous calls, quotas
 and linking restrictions are described in the [runtime guide](runtime/wasm-host/README.md).
 

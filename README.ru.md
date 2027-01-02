@@ -173,7 +173,10 @@ teyra test tests/mem_arena_test.te --memory-check
 ## Инструменты разработчика
 
 [Руководство по WebAssembly](WASM.md) показывает сборку модулей с несколькими областями памяти, компонентов WIT и пакетов для браузера.
-[Дополнительный рантайм](runtime/wasm-host/README.md) позволяет вызывать эти модули из приложения на Teyra.
+В Preview 9 входят генератор WIT-биндингов, валидатор, средство запуска и
+[библиотека для приложений](runtime/wasm-host/README.md). Вызвать функцию
+автономного компонента можно командой `teyra component run service.wasm --invoke 'greet("Ada")'`.
+Путь к нативной библиотеке для приложения покажет `teyra component provider-path`.
 [Руководство по FFI](FFI.md) показывает, как подключить статический архив и загрузить динамическую библиотеку во время работы приложения.
 
 | Команда | Что делает |
@@ -224,7 +227,7 @@ teyra sdk examples 'std/ui/kit/virtual#VirtualList' --limit 1 --lang ru
 Для следующей страницы передай `--offset`. Для подключения по MCP укажи команду
 `teyra sdk mcp --stdio` с тем же компилятором. Сервер предоставляет три инструмента
 только для чтения. Настройка для агентов описана в [Teyra Skills](https://github.com/teyra-project/skills).
-Для Preview 8 доступен [SDK на сайте](https://movpushmov.dev/teyra-language/sdk/).
+Полное описание библиотек доступно в [документации SDK](https://movpushmov.dev/teyra-language/sdk/).
 
 ## Сборка компилятора
 
@@ -239,7 +242,7 @@ teyra sdk examples 'std/ui/kit/virtual#VirtualList' --limit 1 --lang ru
 node tools/release/seed.mjs .build/seed
 if [ "$(uname -s)" = Linux ]; then ulimit -s 65536; fi
 mkdir -p build
-.build/seed/bin/teyra build compiler/main.te --prod -o build/teyra
+TEYRA_STD_SOURCE_DIR="$PWD/std" .build/seed/bin/teyra build compiler/main.te --prod -o build/teyra
 ./build/teyra --version
 ```
 

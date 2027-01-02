@@ -2,6 +2,27 @@
 
 All notable changes to Teyra are recorded here. Release Preview versions may change source compatibility.
 
+## 0.106.0-preview.9 — 2027-01-02
+
+- Build [WebAssembly](WASM.md) with LLVM or the direct backend. Set memory
+  limits, features and independent memories in the entry module or the CLI.
+  Use WIT to generate typed host clients and guest adapters. Both backends
+  handle indirect scalar signatures, asynchronous calls and structured values.
+- Run standalone component exports with `teyra component run --invoke`.
+  The desktop packages include WIT tools, the runner and the
+  [in-process host](runtime/wasm-host/README.md). Keep live provider state
+  across calls, combine sync and async exports, pass resources across
+  interfaces, and poll futures and streams. Browser delivery uses `component web`.
+- Link guest shared libraries, compose components and grant individual imports.
+  Native projects can also link a [static archive or shared library](FFI.md).
+- Launch several development targets from one terminal, reload them together
+  and reuse checked code after compatible edits. A new bundled UI runtime
+  can replace the previous copy when its build receipt still matches.
+- Search the SDK offline with `teyra sdk search`, inspect signatures and examples,
+  or expose the same lookups over stdio with `teyra sdk mcp --stdio`.
+- Speed up UTF-16 searches, checked type lookups and native development builds.
+  Fix propagation of a borrowed `Result` directly into a function argument.
+
 ## 0.106.0-preview.8 — 2026-12-28
 
 - **Breaking change.** Submodules now live under their owning libraries.

@@ -5,9 +5,21 @@ WIT validation or a Component Model runtime. The compiler and ordinary SDK progr
 The provider uses the Wasmtime 52 component API, wit-parser, wit-component, wasm-compose, wat,
 wasmparser and wasm-encoder.
 
+## Use the installed provider
+
+From Preview 9 onward, `teyra component provider-path` prints the absolute
+path to the library for the installed compiler. Pass this path as application
+configuration and call `unsafe openWasmHost(path)`. A deployed application
+should bundle the library for its own CPU and OS together with
+`WASM-NOTICES.txt`. An update can change the path of the development copy.
+
+The CLI can invoke a standalone export using the same engine and a fresh
+store per command. To retain state or supply imports, use a `WasmHost`
+inside your application. See the [complete example](../../WASM.md#call-a-component-from-an-application).
+
 ## Build and verify
 
-From this directory with a current stable Rust toolchain, run
+For a source build, run the following from this directory with a current stable Rust toolchain.
 
 ```sh
 cargo build --release --locked
@@ -17,7 +29,8 @@ cargo test --locked
 The file under `target/release` is `libteyra_wasm_host.dylib` on macOS, `libteyra_wasm_host.so` on Linux
 and `teyra_wasm_host.dll` on Windows. Use the native architecture of the **host process**, even when the
 guest is `wasm32`. Keep the provider at a trusted location controlled by the application.
-Build against this checkout's SDK. An older installed compiler has no entry for the new module.
+Build against the SDK from the same checkout. Cargo also builds `teyra-wasm-run`
+and `teyra-wit-bindgen` for the host architecture.
 
 To test all the way from Teyra, run `node --test tools/tests/wasm-runtime.test.mjs` from the repository root.
 Set `TEYRA` to the compiler, `TEYRA_WASM_PROVIDER` to the absolute provider path and `WASM_TOOLS`

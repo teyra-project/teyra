@@ -171,7 +171,10 @@ Preview 7, update any affected imports and re-exports, then run `teyra check`.
 ## Developer tools
 
 [WebAssembly](WASM.md) covers core modules, multiple memories, WIT components and browser builds.
-The [optional runtime](runtime/wasm-host/README.md) runs those modules directly from a Teyra application.
+Preview 9 includes the WIT generator, validator, standalone runner and
+[in-process runtime](runtime/wasm-host/README.md). Run a standalone export
+with `teyra component run service.wasm --invoke 'greet("Ada")'`.
+Use `teyra component provider-path` to locate the native library for an application.
 The [native FFI guide](FFI.md) shows how to link a static archive and load a shared library at runtime.
 
 | Command | What it does |
@@ -221,7 +224,7 @@ teyra sdk examples 'std/ui/kit/virtual#VirtualList' --limit 1
 Use `--lang ru` for Russian and `--offset` to continue a page. For an MCP client,
 configure `teyra sdk mcp --stdio` with the same executable. The server exposes three
 read-only lookups. See [Teyra Skills](https://github.com/teyra-project/skills)
-for examples of agent setup. For Preview 8, use the [SDK site](https://movpushmov.dev/teyra-language/en/sdk/).
+for examples of agent setup. Browse the [SDK site](https://movpushmov.dev/teyra-language/en/sdk/).
 
 ## Build the compiler
 
@@ -236,7 +239,7 @@ On macOS or Linux, run these commands in the repository root.
 node tools/release/seed.mjs .build/seed
 if [ "$(uname -s)" = Linux ]; then ulimit -s 65536; fi
 mkdir -p build
-.build/seed/bin/teyra build compiler/main.te --prod -o build/teyra
+TEYRA_STD_SOURCE_DIR="$PWD/std" .build/seed/bin/teyra build compiler/main.te --prod -o build/teyra
 ./build/teyra --version
 ```
 

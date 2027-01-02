@@ -4,8 +4,9 @@ Run the commands below from the Teyra checkout that matches your compiler and SD
 The [WebAssembly guide](../../WASM.md) describes the language and CLI. The
 [host guide](README.md) covers the embedded API.
 
-The standard release archive supplies the compiler and SDK. The host library and
-WIT generator are optional native tools. A direct core build needs neither of them.
+Preview 9 archives include the host library, WIT generator, standalone runner
+and a private copy of wasm-tools. A direct core build needs only the compiler.
+Use `teyra component provider-path` to locate the host for an installed CLI.
 The [toolkit helper](../../tools/wasm-toolkit.mjs) uses Node's standard library.
 It does not run the Teyra installer, change your shell profile or fetch packages.
 Use trusted local executables. The helper does not sandbox them.
@@ -21,13 +22,13 @@ The first command checks what your compiler actually advertises and whether Node
 can validate two Wasm memories. If it reports a missing flag, point `TEYRA` at a
 matching compiler. Set `TEYRA_STD_BUNDLE` only when using a separate SDK bundle.
 
-## Build the optional pair
+## Build the native tools from source
 
 Install a native Rust toolchain meeting the `rust-version` in
 [Cargo.toml](Cargo.toml). The local Cargo cache or a configured vendor directory
 must already contain the packages in [Cargo.lock](Cargo.lock). Both build and
 test use `--locked --offline`. An incomplete cache is an error. If another
-developer supplies the two binaries, skip compilation and set
+developer supplies these binaries, skip compilation and set
 `TEYRA_WASM_TOOLKIT` to the trusted directory containing them.
 
 ```sh
@@ -36,9 +37,9 @@ node tools/wasm-toolkit.mjs build
 node tools/wasm-toolkit.mjs test rust
 ```
 
-By default the pair stays in `runtime/wasm-host/target/debug`. Use `--release`
-on build and subsequent commands for the optimized pair. To put only these two
-files in another local directory, pass `--install` to build. The parent must
+The default output is `runtime/wasm-host/target/debug`. Use `--release`
+on build and subsequent commands for optimized binaries. Pass `--install`
+to copy the library, generator and runner to another local directory. The parent must
 exist and the destination must be new. The native library must match the
 architecture and OS of the application process.
 
@@ -49,6 +50,7 @@ mkdir -p .build
 node tools/wasm-toolkit.mjs build --install .build/wasm-kit
 export TEYRA_WASM_TOOLKIT="$PWD/.build/wasm-kit"
 export TEYRA_WIT_BINDGEN="$TEYRA_WASM_TOOLKIT/teyra-wit-bindgen"
+export TEYRA_WASM_RUNNER="$TEYRA_WASM_TOOLKIT/teyra-wasm-run"
 case "$(uname -s)" in
   Darwin) export TEYRA_WASM_PROVIDER="$TEYRA_WASM_TOOLKIT/libteyra_wasm_host.dylib" ;;
   Linux)  export TEYRA_WASM_PROVIDER="$TEYRA_WASM_TOOLKIT/libteyra_wasm_host.so" ;;
@@ -63,12 +65,13 @@ New-Item -ItemType Directory -Force .build | Out-Null
 node tools/wasm-toolkit.mjs build --install .build/wasm-kit
 $env:TEYRA_WASM_TOOLKIT = (Resolve-Path .build/wasm-kit).Path
 $env:TEYRA_WIT_BINDGEN = Join-Path $env:TEYRA_WASM_TOOLKIT 'teyra-wit-bindgen.exe'
+$env:TEYRA_WASM_RUNNER = Join-Path $env:TEYRA_WASM_TOOLKIT 'teyra-wasm-run.exe'
 $env:TEYRA_WASM_PROVIDER = Join-Path $env:TEYRA_WASM_TOOLKIT 'teyra_wasm_host.dll'
 node tools/wasm-toolkit.mjs test runtime bindings
 ```
 
 Only the helper reads `TEYRA_WASM_TOOLKIT`. Individual overrides take priority.
-When switching compiler revisions, rebuild the pair and point all three settings
+When switching compiler revisions, rebuild the tools and point the settings
 at the new installation. Older copies can expose a different set of operations.
 The CLI reads `TEYRA_WIT_BINDGEN`. An application explicitly passes the trusted
 absolute provider path to `openWasmHost`. A minimal end-to-end check is to run
@@ -93,6 +96,7 @@ example runs on macOS and Linux.
 | --- | --- | --- |
 | `direct` | Scalar control flow, checked arithmetic and multi-memory without LLVM | Node with multi-memory and Teyra |
 | `llvm` | Checked 64-bit arithmetic at `--wasm-opt 0`, `1`, `2`, `3`, `s`, `z`, scalar execution and multi-memory | Clang with a wasm32 target and linker |
+| `wide` | Scalar WIT signatures across the 16-argument boundary on both backends | Clang, wasm-tools, wasmtime and wac |
 | `web` | Browser ESM bindings, delayed JavaScript imports and TypeScript declarations | Node with JSPI, wasm-tools, jco and tsc |
 | `component` | WIT checks, WAC, guest libraries, WASI profiles and browser ESM in Node | WASI SDK, wasm-tools, wasmtime, wac and jco. A configured provider also exercises embedded linking. |
 | `link` | PIC import checks, guest aliases, stack limits and `dlopen` | WASI SDK, wasm-tools and wasmtime. Set a provider for the in-process path. |
@@ -120,7 +124,8 @@ the Rust manifest and the actual integration tests determine compatibility.
 | --- | --- | --- |
 | `TEYRA` | Teyra with `component bindings --guest` | Check the command help as well as the version |
 | `WASM_TOOLS` | `wasm-tools` | 1.264.0 |
-| `TEYRA_WASMTIME` | `wasmtime` | 52.0.1 |
+| `TEYRA_WASM_RUNNER` | `teyra-wasm-run` for standalone WAVE calls | Same revision as Teyra |
+| `TEYRA_WASMTIME` | `wasmtime` for WASI commands and explicit overrides | 52.0.1 |
 | `TEYRA_WAC` | `wac` | 0.12.1 |
 | `TEYRA_JCO` | `jco` or its JS entry point | 1.44.0 |
 | `TEYRA_TSC` | TypeScript compiler or its JS entry point for `web` | 7.0.2 |

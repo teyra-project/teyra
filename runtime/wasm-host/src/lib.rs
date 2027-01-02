@@ -7,6 +7,7 @@ mod channel;
 mod component;
 mod compose;
 mod core;
+pub mod invocation;
 mod limits;
 mod live;
 mod resources;

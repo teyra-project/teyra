@@ -376,14 +376,16 @@ fn main(): int {
     env = {**os.environ, "NO_COLOR": "1", "TEYRA_BUILD_PROGRESS": "plain",
            "TEYRA_DEV_TRACE": "1", "TEYRA_BUILD_WORKER": "on"}
 
-    def edit(text, expected, full=False, valid=True):
+    def edit(text, expected, full=False, valid=True, inserted=False):
         main.write_text(text)
         proc = subprocess.run([compiler, "build", "--dev"], cwd=root, env=env,
                               text=True, capture_output=True, timeout=120)
         assert (proc.returncode == 0) == valid, proc.stderr
         if valid:
             assert ("› check types" in proc.stderr) == full, proc.stderr
-            if not full:
+            if inserted:
+                assert "compile and relink affected code" in proc.stderr, proc.stderr
+            elif not full:
                 assert "reused project graph and types" in proc.stderr, proc.stderr
         result = subprocess.run([root / "dist" / "main"], cwd=root, text=True,
                                 capture_output=True, timeout=20, check=True)
@@ -409,6 +411,13 @@ fn main(): int {
     # Keeping the same signature isn't enough to reuse that proof.
     changed = edit(source.replace("=> first;", "=> second;"), ["31", "b"], full=True)
     assert "reference contract changed" in changed, changed
+    origin = source.replace("=> first;", "=> second;")
+    extracted = origin.replace('fn view(): int => <Label value={31} />;',
+                               'fn Caption(): int => <Label value={41} />;\nfn view(): int => <Caption />;')
+    assert origin != extracted
+    edit(extracted.replace('value={41}', 'value={missingValue}'), ["31", "b"], valid=False)
+    edit(extracted, ["41", "b"], inserted=True)
+    edit(extracted.replace('value={41}', 'value={51}'), ["51", "b"])
 
 
 def repeated_paths(compiler, root):

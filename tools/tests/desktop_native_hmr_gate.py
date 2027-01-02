@@ -345,6 +345,28 @@ fn observed(): int {
         session.state(14, pid, timeout=10)
         edit(source, 'value="After"', 'value="Final"')
         session.state(4, pid, timeout=10)
+
+        # Extract the JSX into a fresh component, edit only its literal,
+        # then fold it back into the live caller. Invalid JSX must never
+        # reserve a name or displace the current renderer.
+        inline = 'fn view(): Node => <Text value="Final"/>;'
+        extracted = ('fn Subtitle(): Node => <Text value="After"/>;\n\n'
+                     'fn view(): Node => <Subtitle />;')
+        invalid = extracted.replace('"After"', '{missingLabel}')
+        inode = (root / "dist/main").stat().st_ino
+        edit(source, inline, invalid)
+        session.expect("kept previous version", timeout=45)
+        session.state(4, pid, timeout=10)
+        edit(source, invalid, extracted)
+        session.expect("native HMR · applied", timeout=40)
+        session.state(14, pid, timeout=10)
+        edit(source, 'value="After"', 'value="Short"')
+        session.expect("JSX reload · sent", timeout=10)
+        session.state(4, pid, timeout=10)
+        edit(source, extracted.replace('"After"', '"Short"'), inline.replace('"Final"', '"After"'))
+        session.expect("native HMR · applied", timeout=40)
+        session.state(14, pid, timeout=10)
+        assert (root / "dist/main").stat().st_ino == inode
     finally:
         session.stop()
 

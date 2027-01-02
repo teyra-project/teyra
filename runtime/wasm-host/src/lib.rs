@@ -39,8 +39,7 @@ struct Host {
     engine: Engine,
     core: HashMap<String, wasmtime::Instance>,
     components: HashMap<String, wasmtime::component::Instance>,
-    mode: live::Mode,
-    direct_clients: BTreeSet<String>,
+    sync_exports: HashMap<String, Imports>,
     relays: relays::Relays,
     private: HashMap<String, Vec<String>>,
     handles: values::Handles,
@@ -158,8 +157,7 @@ impl Host {
             fuel,
             core: HashMap::new(),
             components: HashMap::new(),
-            mode: live::Mode::Unlinked,
-            direct_clients: BTreeSet::new(),
+            sync_exports: HashMap::new(),
             relays: relays::Relays::default(),
             private: HashMap::new(),
             handles: values::Handles::default(),
@@ -269,14 +267,7 @@ impl Host {
                     .is_some_and(|names| names.iter().any(|s| s == export)),
             "missing component export {export}"
         );
-        self.call_component(
-            instance,
-            interface,
-            export,
-            args,
-            op,
-            self.direct_clients.contains(name),
-        )
+        self.call_component(instance, interface, export, args, op)
     }
 }
 

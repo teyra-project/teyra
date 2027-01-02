@@ -20,10 +20,61 @@ fn request(host: &mut Host, query: Value) -> Value {
 }
 
 #[test]
-fn mixed_imports_in_one_client_leave_the_store_uncommitted() {
+fn async_and_sync_exports_share_a_stateful_provider_and_a_suspending_import() {
+    let mut h = Host::new(&json!({})).unwrap();
+    let stateful = SYNC_PROVIDER.replace("(func (export \"double\")",
+        "(global $calls (mut i32) i32.const 0) (func (export \"double\")")
+        .replace("local.get 0 i32.const 2 i32.mul",
+          "global.get $calls i32.const 1 i32.add global.set $calls local.get 0 global.get $calls i32.add");
+    load(&mut h, "sync", &stateful, &[]).unwrap();
+    let counter = json!({"op":"call","name":"sync","export":"twice","arguments":[0]});
+    assert_eq!(request(&mut h, counter.clone()), json!([1]));
+    load(
+        &mut h,
+        "async",
+        &ASYNC_PROVIDER.replace("\"twice\"", "\"later\""),
+        &[],
+    )
+    .unwrap();
+    let client = include_str!("../../tests/mixed-client.wat");
+    load(&mut h, "mixed", client, &["sync", "async"]).unwrap();
+    assert_eq!(
+        request(
+            &mut h,
+            json!({"op":"call","name":"mixed","export":"both","arguments":[18]})
+        ),
+        json!([42])
+    );
+    assert_eq!(
+        request(
+            &mut h,
+            json!({"op":"call","name":"mixed","export":"one","arguments":[39]})
+        ),
+        json!([42])
+    );
+    assert_eq!(request(&mut h, counter), json!([4]));
+    // A callback-lifted export can also call a synchronous live import.
+    let cb = ASYNC_CLIENT
+        .replace("(import \"twice\"", "(import \"later\"")
+        .replace("(type $task (func", "(import \"twice\" (func $now (param \"n\" u32) (result u32))) (core func $now (canon lower (func $now))) (type $task (func")
+        .replace("(import \"env\" \"mem\"", "(import \"env\" \"now\" (func $now (param i32) (result i32))) (import \"env\" \"mem\"")
+        .replace("(export \"mem\" (memory $m))", "(export \"now\" (func $now)) (export \"mem\" (memory $m))")
+        .replace("i32.load i32.const 2 i32.add", "i32.load call $now");
+    load(&mut h, "callback", &cb, &["sync", "async"]).unwrap();
+    assert_eq!(
+        request(
+            &mut h,
+            json!({"op":"call","name":"callback","export":"answer","arguments":[20]})
+        ),
+        json!([45])
+    );
+}
+
+#[test]
+fn mixed_imports_check_original_signatures_before_publishing() {
     let sync = r#"(import "twice" (func (param "n" u32) (result u32)))"#;
     let later = r#"(import "later" (func async (param "n" u32) (result u32)))"#;
-    for (first, second, edge) in [(sync, later, "b#later"), (later, sync, "a#twice")] {
+    for (first, second) in [(sync, later), (later, sync)] {
         let mut host = Host::new(&json!({})).unwrap();
         load(&mut host, "a", SYNC_PROVIDER, &[]).unwrap();
         load(
@@ -35,19 +86,19 @@ fn mixed_imports_in_one_client_leave_the_store_uncommitted() {
         .unwrap();
         let source = format!("(component {first} {second})");
         let before = host.code_left;
-        let reason = load(&mut host, "app", &source, &["a", "b"])
+        let wrong = source.replace("func async", "func");
+        let reason = load(&mut host, "app", &wrong, &["a", "b"])
             .unwrap_err()
             .to_string();
         assert!(
-            reason.contains("one component") && reason.contains(edge),
+            reason.contains("incompatible component function later"),
             "{reason}"
         );
-        assert!(reason.contains("compose"));
-        assert!(host.mode == super::Mode::Unlinked);
         assert_eq!(host.code_left, before);
         assert!(!host.components.contains_key("app"));
         // A failed load must not implicitly grant a provider on the next attempt.
         assert!(load(&mut host, "app", SYNC_CLIENT, &[]).is_err());
+        load(&mut host, "mixed", &source, &["a", "b"]).unwrap();
         load(&mut host, "app", SYNC_CLIENT, &["a"]).unwrap();
         let answer = json!({"op":"call","name":"app","export":"answer","arguments":[20]});
         assert_eq!(request(&mut host, answer), json!([42]));
@@ -55,22 +106,10 @@ fn mixed_imports_in_one_client_leave_the_store_uncommitted() {
 }
 
 #[test]
-fn conflicting_client_does_not_interrupt_pending_work_or_existing_calls() {
-    for (first, other, first_client, other_client, kind) in [
-        (
-            "sync",
-            "async",
-            SYNC_CLIENT,
-            ASYNC_CLIENT,
-            "add asynchronous",
-        ),
-        (
-            "async",
-            "sync",
-            ASYNC_CLIENT,
-            SYNC_CLIENT,
-            "add synchronous",
-        ),
+fn linking_either_mode_keeps_pending_work_and_existing_calls() {
+    for (first, other, first_client, other_client) in [
+        ("sync", "async", SYNC_CLIENT, ASYNC_CLIENT),
+        ("async", "sync", ASYNC_CLIENT, SYNC_CLIENT),
     ] {
         let mut host = Host::new(&json!({})).unwrap();
         load(&mut host, "sync", SYNC_PROVIDER, &[]).unwrap();
@@ -100,14 +139,9 @@ fn conflicting_client_does_not_interrupt_pending_work_or_existing_calls() {
             json!({"done":false,"values":[]})
         );
 
-        let reason = load(&mut host, "second", other_client, &[other])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            reason.contains("current store") && reason.contains(kind),
-            "{reason}"
-        );
-        assert!(!host.components.contains_key("second"));
+        load(&mut host, "second", other_client, &[other]).unwrap();
+        let next = json!({"op":"call","name":"second","export":"answer","arguments":[20]});
+        assert_eq!(request(&mut host, next), json!([42]));
         assert_eq!(
             request(&mut host, poll.clone()),
             json!({"done":false,"values":[]})
@@ -127,7 +161,7 @@ fn conflicting_client_does_not_interrupt_pending_work_or_existing_calls() {
 }
 
 #[test]
-fn synchronous_chain_survives_a_denied_host_grant_and_a_conflicting_client() {
+fn synchronous_chain_survives_a_denied_host_grant_and_an_async_client() {
     let mut host = Host::new(&json!({})).unwrap();
     load(&mut host, "base", SYNC_PROVIDER, &[]).unwrap();
     load(&mut host, "middle", SYNC_CLIENT, &["base"]).unwrap();
@@ -150,13 +184,15 @@ fn synchronous_chain_survives_a_denied_host_grant_and_a_conflicting_client() {
     assert_eq!(request(&mut host, call.clone()), json!([42]));
 
     let request_with_async_grant = json!({"op":"load","name":"other","imports":[{"name":"twice"}]});
-    let error = host
-        .run(
-            &request_with_async_grant,
-            &wat::parse_str(ASYNC_CLIENT).unwrap(),
-        )
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("add asynchronous"));
+    host.run(
+        &request_with_async_grant,
+        &wat::parse_str(ASYNC_CLIENT).unwrap(),
+    )
+    .unwrap();
+    let wrong = source.replace(
+        "(import \"answer\" (func $double",
+        "(import \"answer\" (func $double async",
+    );
+    assert!(load(&mut host, "mismatch", &wrong, &["middle"]).is_err());
     assert_eq!(request(&mut host, call), json!([42]));
 }

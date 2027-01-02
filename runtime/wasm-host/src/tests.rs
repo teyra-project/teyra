@@ -785,7 +785,7 @@ fn live_async_call_runs_without_reentry() {
 }
 
 #[test]
-fn live_interface_selection_and_rejected_mode_changes_preserve_providers() {
+fn live_interface_selection_and_mode_changes_preserve_providers() {
     let math = include_str!("../tests/provider.wat");
     let interface = include_str!("../tests/consumer.wat").replace(
         "(import \"twice\" (func $double (param \"n\" u32) (result u32)))",
@@ -799,14 +799,17 @@ fn live_interface_selection_and_rejected_mode_changes_preserve_providers() {
         load(&mut h, "math", math);
         load(&mut h, "later", include_str!("../tests/async.wat"));
         let link = |provider: &str| json!({"op":"load","name":format!("client-{provider}"),"modules":[provider]});
-        let (first, good, second, bad) = if first_plain {
+        let (first, good, second, next) = if first_plain {
             ("math", &client, "later", &asynchronous)
         } else {
             ("later", &asynchronous, "math", &client)
         };
         h.run(&link(first), good).unwrap();
-        let e = h.run(&link(second), bad).err().unwrap();
-        assert!(e.to_string().contains("compose"), "{e:#}");
+        h.run(&link(second), next).unwrap();
+        assert_eq!(
+            call(&mut h, &format!("client-{second}"), "answer", json!([20])),
+            json!([42])
+        );
         let name = format!("client-{first}");
         assert_eq!(call(&mut h, &name, "answer", json!([20])), json!([42]));
         let task = get(

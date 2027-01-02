@@ -47,12 +47,12 @@ impl Host {
         modules: &[String],
     ) -> Result<()> {
         let extension = crate::relays::extend(bytes)?;
-        let component = Component::from_binary(
-            &self.engine,
-            extension.as_ref().map_or(bytes, |ext| &ext.bytes),
-        )?;
+        let bytes = extension.as_ref().map_or(bytes, |ext| &ext.bytes);
+        let contract = crate::live::Contract::prepare(bytes, modules, bindings)?;
+        let component =
+            Component::from_binary(&self.engine, contract.execution.as_deref().unwrap_or(bytes))?;
         let mut linker = Linker::new(&self.engine);
-        let mut mode = self.connect_live(&component, &mut linker, modules, bindings)?;
+        self.connect_live(&component, &mut linker, modules, bindings, &contract)?;
         // Group functions in the same instance. Register no ambient WASI
         // context, filesystem, inherited environment or network access.
         let mut bindings = bindings.iter().peekable();
@@ -85,9 +85,6 @@ impl Host {
                     "use compose for handle-bearing import {namespace}#{function}"
                 );
                 if ty.async_() {
-                    mode.check(Mode::Async)?;
-                    self.mode.check(Mode::Async)?;
-                    mode = Mode::Async;
                     scope.func_new_concurrent(function, move |store, ty, args, out| {
                         let result = store.with(|mut access| {
                             invoke(access.as_context_mut().data_mut(), &key, &ty, args, out)
@@ -101,27 +98,17 @@ impl Host {
                 }
             }
         }
-        use crate::live::Mode;
         let pre = linker.instantiate_pre(&component)?;
-        let instance = if mode == Mode::Sync {
-            let instance = pre.instantiate(&mut self.store)?;
-            self.mode = mode;
-            self.direct_clients.insert(name.to_owned());
-            instance
-        } else {
-            // Wasmtime keeps the asynchronous call requirement even if
-            // executing the optional start function fails.
-            if mode == Mode::Async {
-                self.mode = mode;
-            }
-            sync(&mut self.store, async |store| {
-                pre.instantiate_async(store).await
-            })?
-        };
+        let instance = sync(&mut self.store, async |store| {
+            pre.instantiate_async(store).await
+        })?;
         if let Some(ext) = extension {
             self.relays
                 .register(&mut self.store, instance, &ext.private)?;
             self.private.insert(name.into(), ext.private);
+        }
+        if contract.execution.is_some() {
+            self.sync_exports.insert(name.into(), contract.outputs);
         }
         self.components.insert(name.into(), instance);
         Ok(())
@@ -134,7 +121,6 @@ impl Host {
         name: &str,
         args: &[Json],
         op: &str,
-        direct: bool,
     ) -> Result<Reply> {
         let wave = op == "wave";
         let parent = if interface.is_empty() {
@@ -179,24 +165,16 @@ impl Host {
             };
             params.push(value.map_err(|e| format_err!("{name}({arg}): {e:#}"))?);
         }
-        ensure!(
-            !direct || !ty.async_(),
-            "use compose for an async export with live synchronous imports"
-        );
         if op == "start" {
-            return self.start_task(func, params, transfers, ty.results().collect(), direct);
+            return self.start_task(func, params, transfers, ty.results().collect());
         }
         self.handles.move_into_call(transfers);
         let mut results = vec![Val::Bool(false); ty.results().len()];
         // Wasmtime 52 runs canonical post-return as part of a successful
         // call. It also drives async exports until completion or idle.
-        if direct {
-            func.call(&mut self.store, &params, &mut results)?;
-        } else {
-            sync(&mut self.store, async |store| {
-                func.call_async(store, &params, &mut results).await
-            })?;
-        }
+        sync(&mut self.store, async |store| {
+            func.call_async(store, &params, &mut results).await
+        })?;
         Ok(Reply::Json(self.lift_results(
             results,
             ty.results(),

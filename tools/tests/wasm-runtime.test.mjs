@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
-import { mkdtempSync, copyFileSync, rmSync, realpathSync } from 'node:fs'
+import { mkdtempSync, copyFileSync, rmSync, realpathSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -35,8 +35,13 @@ test('Teyra embeds core and component instances and shares only explicitly grant
   run(cli, ['run', 'link.te', '--memory-check', '--', provider, 'consumer.wasm', 'provider.wasm'], cwd)
   execFileSync(wasmTools, ['parse', wat('async'), '-o', 'async.wasm'], { cwd })
   execFileSync(wasmTools, ['parse', wat('async-client'), '-o', 'async-client.wasm'], { cwd })
+  // Provide a second, unambiguous export name while using the same suspending guest.
+  writeFileSync(join(cwd, 'later.wat'), readFileSync(wat('async'), 'utf8').replace('"twice"', '"later"'))
+  execFileSync(wasmTools, ['parse', 'later.wat', '-o', 'later.wasm'], { cwd })
+  execFileSync(wasmTools, ['parse', wat('mixed-client'), '-o', 'mixed.wasm'], { cwd })
   copyFileSync(source('embedded_async'), join(cwd, 'async.te'))
-  run(cli, ['run', 'async.te', '--memory-check', '--', provider, 'async.wasm', 'async-client.wasm'], cwd)
+  run(cli, ['run', 'async.te', '--memory-check', '--', provider, 'async.wasm', 'async-client.wasm',
+            'provider.wasm', 'later.wasm', 'mixed.wasm'], cwd)
   if (process.platform === 'win32') return // std/interop/mods additionally requires POSIX source/process adapters.
   execFileSync(wasmTools, ['parse', wat('counter'), '-o', 'counter.wasm'], { cwd })
   copyFileSync(source('embedded_mods'), join(cwd, 'mods.te'))

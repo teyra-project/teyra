@@ -11,62 +11,24 @@ use wasmtime::{
     ensure, format_err,
 };
 
-// A concurrent host import switches the whole Wasmtime store to async-only
-// invocation. A synchronous live import needs a genuine nested sync call.
-// Reject a conflicting link before instantiation changes the existing store.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Mode {
-    #[default]
-    Unlinked,
-    Sync,
-    Async,
-}
-impl Mode {
-    fn add(&mut self, ty: &ComponentFunc, provider: &str, name: &str) -> Result<()> {
-        let mode = if ty.async_() { Self::Async } else { Self::Sync };
-        self.check(mode)
-            .map_err(|e| format_err!("mixed imports in one component at {provider}#{name}. {e}"))?;
-        *self = mode;
-        Ok(())
-    }
-    pub fn check(self, mode: Self) -> Result<()> {
-        let (existing, requested) = match (self, mode) {
-            (Self::Sync, Self::Async) => ("synchronous", "asynchronous"),
-            (Self::Async, Self::Sync) => ("asynchronous", "synchronous"),
-            _ => return Ok(()),
-        };
-        bail!(
-            "Wasmtime 52 cannot add {requested} imports to {existing} live links. \
-             Use compose before loading a mixed graph or separate hosts for independent clients"
-        )
-    }
-}
-
-fn signature(wanted: &ComponentFunc, provided: &ComponentFunc) -> bool {
-    wanted.async_() == provided.async_()
-        && wanted.params().eq(provided.params())
-        && wanted.results().eq(provided.results())
-}
+pub(super) use schedule::Contract;
 
 fn forward(
     scope: &mut LinkerInstance<'_, Budget>,
     name: &str,
     required: &ComponentFunc,
     actual: &ComponentFunc,
+    declared_sync: bool,
+    provided_sync: bool,
     f: Func,
 ) -> Result<()> {
     ensure!(
-        signature(required, actual),
+        (required.async_() && !declared_sync) == (actual.async_() && !provided_sync)
+            && required.params().eq(actual.params())
+            && required.results().eq(actual.results()),
         "incompatible component function {name}"
     );
-    // Wasmtime checks the WIT async flag against the host function kind.
-    // func_new_async keeps an exclusive store while waiting, so it cannot
-    // drive a nested call_concurrent. A sync task cannot suspend for it either.
-    if !required.async_() {
-        return scope.func_new(name, move |store, _, params, results| {
-            f.call(store, params, results)
-        });
-    }
+    ensure!(required.async_(), "missing live adapter for {name}");
     scope.func_new_concurrent(name, move |store, _, params, results| {
         Box::pin(async move { f.call_concurrent(store, params, results).await })
     })
@@ -98,10 +60,10 @@ impl Host {
         linker: &mut Linker<Budget>,
         modules: &[String],
         grants: &Imports,
-    ) -> Result<Mode> {
-        let mut mode = Mode::Unlinked;
+        contract: &Contract,
+    ) -> Result<()> {
         if modules.is_empty() {
-            return Ok(mode);
+            return Ok(());
         }
         let mut providers = Vec::new();
         let mut unique = HashSet::new();
@@ -131,8 +93,18 @@ impl Host {
                             !grants.contains(&(String::new(), name.to_owned())),
                             "duplicate host and component import {name}"
                         );
-                        mode.add(&ty, provider, name)?;
-                        forward(&mut linker.root(), name, &ty, &f.ty(&self.store), f)?;
+                        let key = (String::new(), name.to_owned());
+                        forward(
+                            &mut linker.root(),
+                            name,
+                            &ty,
+                            &f.ty(&self.store),
+                            contract.inputs.contains(&key),
+                            self.sync_exports
+                                .get(provider)
+                                .is_some_and(|set| set.contains(&key)),
+                            f,
+                        )?;
                         used.insert(provider);
                     }
                 }
@@ -164,8 +136,20 @@ impl Host {
                                         .ok_or_else(|| {
                                             format_err!("missing {name}#{member} in {provider}")
                                         })?;
-                                    mode.add(&ty, provider, member)?;
-                                    forward(&mut scope, member, &ty, &f.ty(&self.store), f)?;
+                                    let key = (name.to_owned(), member.to_owned());
+                                    let namespace = if parent.is_some() { name } else { "" };
+                                    let source = (namespace.to_owned(), member.to_owned());
+                                    forward(
+                                        &mut scope,
+                                        member,
+                                        &ty,
+                                        &f.ty(&self.store),
+                                        contract.inputs.contains(&key),
+                                        self.sync_exports
+                                            .get(provider)
+                                            .is_some_and(|set| set.contains(&source)),
+                                        f,
+                                    )?;
                                 }
                                 Item::Type(_) => {}
                                 _ => bail!(
@@ -185,12 +169,11 @@ impl Host {
                 "unused component dependency {provider}"
             );
         }
-        self.mode
-            .check(mode)
-            .map_err(|e| format_err!("incompatible client for the current store. {e}"))?;
-        Ok(mode)
+        Ok(())
     }
 }
+
+mod schedule;
 
 #[cfg(test)]
 mod tests;

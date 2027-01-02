@@ -179,23 +179,17 @@ interface or the root of a provider loaded under that interface name. Parameter 
 and the WIT async flag must agree. Missing, duplicate, ambiguous and unused providers fail during
 loading. Granting a provider does not grant any of the process's files or environment.
 
-Choose how the components share state before loading the clients.
+A client can call synchronous and asynchronous providers in the same function. Both use the
+store's event loop. Synchronous canonical calls wait for their result. An asynchronous export
+can suspend while another client is loaded. For example,
+[mixed-client.wat](tests/mixed-client.wat) passes the result of `twice` to `later`.
+Use `startCall` and `poll` if the caller must drive other work before the result becomes ready.
 
-- For a chain of live imports, use one calling mode per store. A synchronous client uses nested
-  calls and still runs synchronously through `startCall`. An asynchronous link requires Wasmtime
-  52's event loop for the whole store. A grant for an async WIT import handled by
-  `onImport` has the same requirement.
-- For independent clients using different modes, open separate hosts. Keep each handle in the
-  host that created it. Ordinary async exports, streams, futures and core modules can still run
-  alongside synchronous live links.
-- For one graph with both kinds of imports, an async export that calls a synchronous provider,
-  renamed edges or imported resource types, use `compose` before loading. Instantiating the
-  assembled binary creates fresh state. It cannot adopt the state of an existing provider.
-
-Loading a client that mixes the two live modes fails before instantiation. The error names the
-conflicting edge within one component or reports a conflict with the current store. Previously
-loaded clients and pending calls remain usable. Keep the original WIT types. Changing a synchronous
-import to `async` can trap when the caller cannot suspend.
+The host validates the original WIT signatures, then prepares a private, schedulable copy when a
+synchronous import needs a live provider. It leaves the supplied files and core module code
+unchanged. A failed link does not invalidate previous clients or pending calls. Handles stay
+local to their host. Use `compose` to rename edges or build a standalone component with fresh
+provider state.
 
 A component may depend on other components, including ones generated in other languages. To satisfy
 same-name imports from in-memory binaries, pass the entry and named dependencies to `compose`.

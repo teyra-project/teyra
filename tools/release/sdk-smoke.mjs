@@ -45,6 +45,11 @@ export function smokeSdk(compiler, cwd) {
   assert.match(list.signature, /rowHeight: float/);
   assert.ok(list.targets.includes('ios-aarch64'));
   assert.ok(query(['inspect', 'std/ui/styles#style']).results[0].syntax.groups.Button);
+  const wasm = 'std/interop/wasm/runtime#WasmModule.startCall';
+  const tasks = query(['examples', wasm, '--lang', 'en']);
+  const hasTask = tasks.results.some(({ kind, code }) =>
+    kind === 'snippet' && code.includes('.startCall(') && code.includes('.poll()'));
+  assert.ok(hasTask, 'Missing the checked asynchronous Wasm application example');
   const samples = query(['examples', ref + '.build']).results;
   assert.equal(samples[0].kind, 'scenario');
   assert.match(samples[0].code, /new VirtualList/);

@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
-import { archiveDistribution, stageNotices, stageStandard, verifyNotices, verifyWindowsStack } from './distribution.mjs';
+import { archiveDistribution, stageNotices, stageStandard, verifyNotices, verifySdkCatalog, verifyWindowsStack } from './distribution.mjs';
 import { checkBuildPaths } from './check-paths.mjs';
 import { frames } from './lsp-smoke.mjs';
 import { seedAsset, unpackSeed, version } from './seed.mjs';
@@ -93,6 +93,27 @@ test('damaged seed archives are rejected before extraction, including offline bu
   await writeFile(archive, 'incomplete');
   await assert.rejects(unpackSeed(out, archive), /Checksum mismatch/);
   assert.equal(existsSync(out), false);
+});
+
+test('SDK help is pinned to exactly one matching manifest, even between previews of the same version', async t => {
+  const dir = await workspace(t);
+  const manifest = path.join(dir, '.teyra-standard-bundle.json');
+  const catalog = path.join(dir, 'catalog_data.te');
+  const source = '{"compilerVersion":"1.0.0","sourcesDigest":"a"}\n';
+  const sha = createHash('sha256').update(source).digest('hex');
+  const pin = 'export const SDK_MANIFEST = "' + sha + '";\n';
+  await writeFile(manifest, source);
+  await writeFile(catalog, '// SDK\n' + pin);
+  await verifySdkCatalog(dir, catalog);
+  await writeFile(manifest, source.replace('"a"', '"b"'));
+  await assert.rejects(verifySdkCatalog(dir, catalog), /regenerate compiler\/sdk\/catalog_data/);
+  await writeFile(manifest, source.trimEnd());
+  await assert.rejects(verifySdkCatalog(dir, catalog), /standard bundle differ/);
+  await writeFile(manifest, source);
+  for (const bad of ['// ' + pin, pin + pin]) {
+    await writeFile(catalog, bad);
+    await assert.rejects(verifySdkCatalog(dir, catalog), /standard bundle differ/);
+  }
 });
 
 test('only the exact source files listed in the standard bundle are packaged', async t => {

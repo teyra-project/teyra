@@ -2,7 +2,7 @@ import { checkBuildPaths } from './check-paths.mjs';
 import { stageWasm, smokeWasm, verifyWasmArchive } from './wasm.mjs';
 import { smokeSdk } from './sdk-smoke.mjs';
 import { smokeLanguageServer } from './lsp-smoke.mjs';
-import { archiveDistribution, stageNotices, stageStandard, verifyNotices, verifyWindowsStack } from './distribution.mjs';
+import { archiveDistribution, stageNotices, stageStandard, verifyNotices, verifySdkCatalog, verifyWindowsStack } from './distribution.mjs';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -55,6 +55,7 @@ async function packageCompiler(platform, sourceInputs, standard, output, kit) {
   if (!platforms.includes(platform)) throw new Error(`Unsupported release target ${platform}`);
   const windows = platform.startsWith('windows-');
   const targetArgs = appleTargets[platform] ? ['--target', appleTargets[platform]] : [];
+  await verifySdkCatalog(standard);
   const staging = await mkdtemp(path.join(tmpdir(), 'teyra-package-'));
   try {
     // Linkers can retain the absolute path of each object, even with -g0.
@@ -131,6 +132,7 @@ async function publishManifest(directory, version) {
 
 const [mode, ...args] = process.argv.slice(2);
 if (mode === 'tag' && args.length === 1) await verifyTag(...args);
+else if (mode === 'verify-sdk' && args.length === 1) await verifySdkCatalog(...args);
 else if (mode === 'package' && args.length === 5) await packageCompiler(...args);
 else if (mode === 'manifest' && args.length === 2) await publishManifest(...args);
-else throw new Error('Usage: package.mjs tag <tag> | package <platform> <inputs> <std> <output> <wasm-kit> | manifest <directory> <tag>');
+else throw new Error('Usage: package.mjs tag <tag> | verify-sdk <std> | package <platform> <inputs> <std> <output> <wasm-kit> | manifest <directory> <tag>');

@@ -67,6 +67,19 @@ export async function verifyNotices(archive) {
   }
 }
 
+// This is the same byte-for-byte check used by the installed CLI. Run it
+// before exporting compiler IR, even when the compiler version is unchanged.
+export async function verifySdkCatalog(standard, catalog = path.join(root, 'compiler/sdk/catalog_data.te')) {
+  const manifest = await readFile(path.join(standard, '.teyra-standard-bundle.json'));
+  const actual = createHash('sha256').update(manifest).digest('hex');
+  const text = await readFile(catalog, 'utf8');
+  const pins = [...text.matchAll(/^export const SDK_MANIFEST = "([a-f0-9]{64})";\r?$/gm)];
+  if (pins.length !== 1 || pins[0][1] !== actual) {
+    throw new Error('SDK catalog and standard bundle differ. Refresh the SDK snapshot and regenerate ' +
+      'compiler/sdk/catalog_data.te as described in CONTRIBUTING.md.');
+  }
+}
+
 export async function stageStandard(source, destination) {
   const manifestName = '.teyra-standard-bundle.json';
   const data = await readFile(path.join(source, manifestName));

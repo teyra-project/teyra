@@ -126,6 +126,7 @@ refresh the standard manifest and export the index.
 ```sh
 "$TEYRA" run tools/generate_std_bundle.te -- --project .
 (cd ../teyra-docs && node scripts/sdk/export-cli.mjs --compiler "$OLDPWD")
+node tools/release/package.mjs verify-sdk std
 ```
 
 Rebuild the compiler, then check the installed help and transport. For full coverage,
@@ -133,7 +134,7 @@ use an absolute path for `TEYRA` and run the last command in the docs checkout.
 
 ```sh
 "$TEYRA" test compiler/tests/sdk_lookup_test.te compiler/tests/sdk_mcp_test.te --memory-check --jobs 1
-node tools/release/sdk-smoke.mjs "$TEYRA"
+TEYRA_STD_BUNDLE="$PWD/std" node tools/release/sdk-smoke.mjs "$TEYRA"
 (cd ../teyra-docs && node scripts/sdk/check-cli.mjs --teyra "$TEYRA")
 ```
 

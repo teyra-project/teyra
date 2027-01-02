@@ -4,8 +4,8 @@
 use crate::tasks::sync;
 use crate::{
     Host, Reply,
-    limits::{Budget, MAX_DEPTH, MAX_HANDLES, MAX_REQUEST},
-    values::{Handles, dispose},
+    limits::{Budget, MAX_DEPTH},
+    values::dispose,
 };
 use serde_json::json;
 use wasmtime::{
@@ -225,7 +225,7 @@ impl Adapter {
         store: &mut Store<Budget>,
         payload: Type,
         stream: bool,
-        relays: &crate::relays::Relays,
+        owners: &crate::live::owners::Owners,
     ) -> Result<Self> {
         let mut schema = Schema::default();
         let text = schema.source(&payload, stream)?;
@@ -233,13 +233,9 @@ impl Adapter {
         let component = Component::from_binary(engine, &bytes)?;
         let mut linker = Linker::new(engine);
         for (i, r) in schema.resources.into_iter().enumerate() {
-            // Check before consuming the reader token.
-            relays.get(&r)?;
-            // Lift every received resource back into the owning store. Only
-            // the owner may dispose of it, including completion during cancel.
-            linker.root().resource(&format!("r{i}"), r, |_, _| {
-                bail!("unexpected adapter resource drop")
-            })?;
+            // Preserve the issuing instance's destructor even when the
+            // reader is cancelled before the application observes the item.
+            owners.bind(&mut linker.root(), store.data(), &format!("r{i}"), r)?;
         }
         let instance = sync(store, async |store| {
             linker.instantiate_async(store, &component).await
@@ -319,7 +315,7 @@ impl Pool {
         engine: &Engine,
         store: &mut Store<Budget>,
         ty: &Type,
-        relays: &crate::relays::Relays,
+        owners: &crate::live::owners::Owners,
     ) -> Result<Adapter> {
         let (stream, payload) = match ty {
             Type::Stream(t) => (true, t.ty()),
@@ -340,7 +336,7 @@ impl Pool {
         );
         // Even a failed instantiation may allocate resident VM state.
         self.created += 1;
-        Adapter::new(engine, store, payload, stream, relays)
+        Adapter::new(engine, store, payload, stream, owners)
     }
 }
 
@@ -354,7 +350,7 @@ impl Host {
             .1
             .clone();
         let mut pool = std::mem::take(&mut self.handles_mut().structured);
-        let adapter = pool.obtain(&self.engine, &mut self.store, &ty, &self.relays);
+        let adapter = pool.obtain(&self.engine, &mut self.store, &ty, &self.owners);
         self.handles_mut().structured = pool;
         let adapter = adapter?;
         let (value, _) = self.handles_mut().live.remove(&id).unwrap();
@@ -370,10 +366,7 @@ impl Host {
             .active
             .remove(&id)
             .ok_or_else(|| format_err!("expired channel"))?;
-        let (mut value, done) = adapter.step(&mut self.store, cancel)?;
-        if let Some(v) = &mut value {
-            self.relays.restore(&mut self.store, v)?;
-        }
+        let (value, done) = adapter.step(&mut self.store, cancel)?;
         let payload = adapter.payload.clone();
         if done {
             if let Err(err) = run(&mut self.store, adapter.stop, &[], &mut []) {
@@ -386,35 +379,14 @@ impl Host {
         } else {
             self.handles_mut().structured.active.insert(id, adapter);
         }
-        let mut staged = Handles::default();
-        let reply = (|| -> Result<Reply> {
-            let mut values = Vec::new();
-            if !cancel && let Some(v) = &value {
-                let json = staged.lift(v, &mut 0, 0, Some(payload))?;
-                ensure!(
-                    self.handles().count() + staged.live.len() <= MAX_HANDLES,
-                    "too many live handles"
-                );
-                if !staged.live.is_empty() {
-                    ensure!(
-                        serde_json::to_vec(&json)
-                            .map_err(|e| format_err!("{e}"))?
-                            .len()
-                            <= MAX_REQUEST - 128,
-                        "async item exceeds transfer budget"
-                    );
-                }
-                values.push(json);
-            }
-            Ok(Reply::Json(json!({"done":done,"values":values})))
-        })();
-        if cancel || reply.is_err() {
-            if let Some(v) = value {
+        let values = match value {
+            Some(v) if !cancel => self.lift_results(vec![v], std::iter::once(payload), false)?,
+            Some(v) => {
                 dispose(&mut self.store, v);
+                json!([])
             }
-        } else {
-            self.handles_mut().live.extend(staged.live);
-        }
-        reply
+            None => json!([]),
+        };
+        Ok(Reply::Json(json!({"done":done,"values":values})))
     }
 }

@@ -71,6 +71,92 @@ fn async_and_sync_exports_share_a_stateful_provider_and_a_suspending_import() {
 }
 
 #[test]
+fn live_resource_import_uses_the_original_owner_and_destructor() {
+    let source = include_str!("../../tests/tickets.wat").replace(
+        "(type $ticket (resource (rep i32)))",
+        r#"(core module $audit
+            (global $total (mut i32) i32.const 0)
+            (func (export "drop") (param i32) global.get $total local.get 0 i32.add global.set $total)
+            (func (export "total") (result i32) global.get $total))
+           (core instance $audit (instantiate $audit))
+           (func (export "total") (result u32) (canon lift (core func $audit "total")))
+           (type $ticket (resource (rep i32) (dtor (core func $audit "drop"))))"#);
+    let wrapped = format!(
+        r#"(component
+        (component $child {body})
+        (instance $instance (instantiate $child))
+        (alias export $instance "total" (func $total))
+        (alias export $instance "api" (instance $api))
+        (export "api" (instance $api))
+        (export "total" (func $total)))"#,
+        body = &source.trim()[10..source.trim().len() - 1]
+    );
+    for provider in [source, wrapped] {
+        let mut h = Host::new(&json!({})).unwrap();
+        load(&mut h, "owner", &provider, &[]).unwrap();
+        load(
+            &mut h,
+            "app",
+            include_str!("../../tests/ticket-client.wat"),
+            &["owner"],
+        )
+        .unwrap();
+        let count = json!({"op":"call","name":"owner","export":"total","arguments":[]});
+        assert_eq!(request(&mut h, count.clone()), json!([0]));
+        let call = |h: &mut Host, f: &str, args: Value| {
+            request(
+                h,
+                json!({"op":"call","name":"app","export":f,"arguments":args}),
+            )
+        };
+        assert_eq!(call(&mut h, "run", json!([42])), json!([42]));
+        assert_eq!(request(&mut h, count.clone()), json!([42]));
+        let key = call(&mut h, "make", json!([7]));
+        assert_eq!(call(&mut h, "inspect", key.clone()), json!([7]));
+        request(&mut h, json!({"op":"drop","handle":key[0]}));
+        assert_eq!(request(&mut h, count.clone()), json!([49]));
+        call(&mut h, "save", json!([3]));
+        assert_eq!(request(&mut h, count.clone()), json!([52]));
+        assert_eq!(h.handles().count(), 0);
+        assert!(
+            h.run(
+                &json!({"op":"call","name":"owner","export":"teyra-private-drop0","arguments":[1]}),
+                &[]
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn live_constructors_keep_their_wit_names_and_ownership() {
+    let original = include_str!("../../tests/tickets.wat")
+        .split("(instance $api")
+        .next()
+        .unwrap();
+    let source = format!(
+        r#"{}
+        (export "[constructor]ticket" (func $issue))
+        (export "read" (func $read))
+        (export "take" (func $take)))"#,
+        original
+            .replace(
+                "(func $issue (param",
+                "(export $public \"ticket\" (type $ticket)) (func $issue (param"
+            )
+            .replace("(own $ticket)", "(own $public)")
+            .replace("(borrow $ticket)", "(borrow $public)")
+    );
+    let client = include_str!("../../tests/ticket-client.wat")
+        .replace("\"issue\"", "\"[constructor]ticket\"");
+    let mut h = Host::new(&json!({})).unwrap();
+    load(&mut h, "api", &source, &[]).unwrap();
+    load(&mut h, "client", &client, &["api"]).unwrap();
+    let answer = json!({"op":"call","name":"client","export":"run","arguments":[42]});
+    assert_eq!(request(&mut h, answer), json!([42]));
+}
+
+#[test]
 fn mixed_imports_check_original_signatures_before_publishing() {
     let sync = r#"(import "twice" (func (param "n" u32) (result u32)))"#;
     let later = r#"(import "later" (func async (param "n" u32) (result u32)))"#;

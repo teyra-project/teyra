@@ -197,6 +197,13 @@ can suspend while another client is loaded. For example,
 [mixed-client.wat](tests/mixed-client.wat) passes the result of `twice` to `later`.
 Use `startCall` and `poll` if the caller must drive other work before the result becomes ready.
 
+Live links also share nominal resource types and constructors. The
+[ticket client](tests/ticket-client.wat) imports a resource from the [issuing component](tests/tickets.wat).
+A handle can move through another client and back into its owner. The defining instance runs the
+destructor when the client releases it. The host drains deferred drops before the next live provider
+call and before the application regains control. A resource of the same name from a different
+instance cannot be substituted.
+
 The host validates the original WIT signatures, then prepares a private, schedulable copy when a
 synchronous import needs a live provider. It leaves the supplied files and core module code
 unchanged. A failed link does not invalidate previous clients or pending calls. Handles stay
@@ -257,10 +264,9 @@ handle for reading. Each poll returns at most 256 items by default (range 1..65,
 Unit, scalar, string and byte-list queues share a 4 MiB budget. Structured readers transfer one item
 per poll, including records, variants, lists and owned resources. Each uses a bounded canonical ABI
 buffer charged to the store's linear-memory quota. Up to 16 adapters per store are reused by payload
-type and channel kind. A resource in a channel must have its owning type exported at the root or by
-an exported interface. These checks happen before the first read moves the handle.
-The host privately adds typed transfer functions to such components in memory to preserve the
-owner's destructor. It never rewrites the input file or passes a native pointer to the guest.
+type and channel kind. A channel can carry resources defined in a nested component or a live provider.
+The reader checks each resource's owner before taking the channel. It uses the same drop
+path as a direct live call, including when cancelled. No native pointer is passed to the guest.
 Release an owned item exactly once. Cancelling a pending read also releases items that arrived
 before the cancellation was processed.
 

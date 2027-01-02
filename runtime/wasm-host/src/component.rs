@@ -34,7 +34,7 @@ fn invoke(
         Err(e) => {
             // Lift never moves the original. Walk past the failing field too.
             for arg in args {
-                finish_input(&mut store, arg)?;
+                finish_input(&mut store, arg, true)?;
             }
             return Err(e);
         }
@@ -81,7 +81,7 @@ fn invoke(
         }
     }
     for (v, _) in staged.live.into_values() {
-        finish_input(&mut store, &v)?;
+        finish_input(&mut store, &v, true)?;
     }
     if result.is_err() {
         store
@@ -92,33 +92,37 @@ fn invoke(
     result
 }
 
-fn finish_input(store: &mut wasmtime::StoreContextMut<'_, Budget>, value: &Val) -> Result<()> {
+pub(crate) fn finish_input(
+    store: &mut wasmtime::StoreContextMut<'_, Budget>,
+    value: &Val,
+    failed: bool,
+) -> Result<()> {
     match value {
         Val::Resource(r) if !r.owned() => r.drop_borrow(store.as_context_mut())?,
-        Val::Resource(_) | Val::Future(_) | Val::Stream(_) => {
+        Val::Resource(_) | Val::Future(_) | Val::Stream(_) if failed => {
             // Do not re-enter a guest's destructor from inside its callback.
             store.data_mut().discard.push(value.clone());
         }
         Val::Tuple(items) | Val::List(items) | Val::FixedLengthList(items) => {
             for v in items {
-                finish_input(store, v)?;
+                finish_input(store, v, failed)?;
             }
         }
         Val::Record(fields) => {
             for (_, v) in fields {
-                finish_input(store, v)?;
+                finish_input(store, v, failed)?;
             }
         }
         Val::Map(entries) => {
             for (k, v) in entries {
-                finish_input(store, k)?;
-                finish_input(store, v)?;
+                finish_input(store, k, failed)?;
+                finish_input(store, v, failed)?;
             }
         }
         Val::Option(Some(v))
         | Val::Variant(_, Some(v))
         | Val::Result(Ok(Some(v)))
-        | Val::Result(Err(Some(v))) => finish_input(store, v)?,
+        | Val::Result(Err(Some(v))) => finish_input(store, v, failed)?,
         _ => {}
     }
     Ok(())
@@ -132,13 +136,13 @@ impl Host {
         bindings: &Imports,
         modules: &[String],
     ) -> Result<()> {
-        let extension = crate::relays::extend(bytes)?;
-        let bytes = extension.as_ref().map_or(bytes, |ext| &ext.bytes);
+        let owners = crate::live::owners::extend(bytes)?;
+        let bytes = owners.as_ref().map_or(bytes, |o| &o.bytes);
         let contract = crate::live::Contract::prepare(bytes, modules, bindings)?;
         let component =
             Component::from_binary(&self.engine, contract.execution.as_deref().unwrap_or(bytes))?;
         let mut linker = Linker::new(&self.engine);
-        self.connect_live(&component, &mut linker, modules, bindings, &contract)?;
+        let links = self.connect_live(&component, &mut linker, modules, bindings, &contract)?;
         // Group functions in the same instance. Register no ambient WASI
         // context, filesystem, inherited environment or network access.
         let mut bindings = bindings.iter().peekable();
@@ -151,7 +155,11 @@ impl Host {
             while let Some((interface, function)) = bindings.next_if(|(i, _)| i == namespace) {
                 let key = (interface.clone(), function.clone());
                 let resource = function.strip_prefix(crate::bindings::RESOURCE_DROP);
-                let member = resource.unwrap_or(function);
+                let internal = contract
+                    .names
+                    .internal(function)
+                    .ok_or_else(|| format_err!("unknown host grant"))?;
+                let member = resource.unwrap_or(&internal);
                 let signature = component.component_type();
                 let ty = if namespace.is_empty() {
                     signature.get_import(&self.engine, member).map(|v| v.ty)
@@ -181,29 +189,30 @@ impl Host {
                     ));
                 };
                 if ty.async_() {
-                    scope.func_new_concurrent(function, move |store, ty, args, out| {
+                    scope.func_new_concurrent(&internal, move |store, ty, args, out| {
                         let result = store.with(|mut access| {
                             invoke(access.as_context_mut(), &key, &ty, args, out)
                         });
                         Box::pin(std::future::ready(result))
                     })?;
                 } else {
-                    scope.func_new(function, move |store, ty, args, out| {
+                    scope.func_new(&internal, move |store, ty, args, out| {
                         invoke(store, &key, &ty, args, out)
                     })?;
                 }
             }
         }
+        links.validate(&linker, &component, &self.engine)?;
         let pre = linker.instantiate_pre(&component)?;
         let instance = sync(&mut self.store, async |store| {
             pre.instantiate_async(store).await
         })?;
-        if let Some(ext) = extension {
-            self.relays
-                .register(&mut self.store, instance, &ext.private)?;
-            self.private.insert(name.into(), ext.private);
+        if let Some(symbols) = owners {
+            self.owners
+                .register(&mut self.store, instance, name, symbols)?;
         }
         if contract.execution.is_some() {
+            self.names.insert(name.into(), contract.names);
             self.sync_exports.insert(name.into(), contract.outputs);
         }
         self.components.insert(name.into(), instance);
@@ -315,7 +324,7 @@ impl Host {
                     || serde_json::to_vec(&reply)
                         .map_err(|e| format_err!("{e}"))?
                         .len()
-                        <= crate::limits::MAX_REQUEST - 64,
+                        <= crate::limits::MAX_REQUEST - 128,
                 "Wasm result exceeds the transfer limit"
             );
             Ok(reply)

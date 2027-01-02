@@ -54,6 +54,7 @@ fn scheduled(bytes: &[u8]) -> Result<Vec<u8>> {
 /// clients with the same parameter/result shape.
 #[derive(Default)]
 pub(crate) struct Contract {
+    pub names: super::names::Names,
     pub inputs: Imports,
     pub outputs: Imports,
     pub execution: Option<Vec<u8>>,
@@ -112,7 +113,9 @@ impl Contract {
             }
         }
         if result.inputs.iter().any(|k| !grants.contains(k)) {
-            result.execution = Some(scheduled(bytes)?);
+            let mut copy = scheduled(bytes)?;
+            result.names = super::names::Names::adapt(&mut copy)?;
+            result.execution = Some(copy);
         }
         Ok(result)
     }

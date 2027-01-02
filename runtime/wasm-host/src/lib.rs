@@ -9,7 +9,6 @@ mod compose;
 mod core;
 mod limits;
 mod live;
-mod relays;
 mod resources;
 mod structured;
 mod tasks;
@@ -40,9 +39,9 @@ struct Host {
     engine: Engine,
     core: HashMap<String, wasmtime::Instance>,
     components: HashMap<String, wasmtime::component::Instance>,
+    names: HashMap<String, live::names::Names>,
     sync_exports: HashMap<String, Imports>,
-    relays: relays::Relays,
-    private: HashMap<String, Vec<String>>,
+    owners: live::owners::Owners,
     fuel: u64,
     code_left: usize,
 }
@@ -165,9 +164,9 @@ impl Host {
             fuel,
             core: HashMap::new(),
             components: HashMap::new(),
+            names: HashMap::new(),
             sync_exports: HashMap::new(),
-            relays: relays::Relays::default(),
-            private: HashMap::new(),
+            owners: Default::default(),
             code_left: 64 << 20,
         })
     }
@@ -182,6 +181,7 @@ impl Host {
             for value in std::mem::take(&mut self.store.data_mut().discard) {
                 values::dispose(&mut self.store, value);
             }
+            self.flush_drops()?;
         }
         result
     }
@@ -277,14 +277,16 @@ impl Host {
             .copied()
             .ok_or_else(|| format_err!("unknown module {name}"))?;
         ensure!(
-            !interface.is_empty()
-                || !self
-                    .private
-                    .get(name)
-                    .is_some_and(|names| names.iter().any(|s| s == export)),
+            !self.owners.private(name, export),
             "missing component export {export}"
         );
-        self.call_component(instance, interface, export, args, op)
+        let export = match self.names.get(name) {
+            Some(names) => names
+                .internal(export)
+                .ok_or_else(|| format_err!("missing component export {export}"))?,
+            None => std::borrow::Cow::Borrowed(export),
+        };
+        self.call_component(instance, interface, &export, args, op)
     }
 }
 

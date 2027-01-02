@@ -69,6 +69,7 @@ pub(super) fn handle_id(v: &Json) -> Result<u64> {
 
 #[derive(Default)]
 pub struct Handles {
+    pub(super) in_call: HashSet<u64>,
     pub(super) tasks: HashMap<u64, crate::tasks::Task>,
     pub(super) live: HashMap<u64, (Val, Type)>,
     pub(super) readers: HashMap<u64, crate::channel::Reader>,
@@ -78,11 +79,22 @@ pub struct Handles {
 
 // Consumption is deferred until every argument has passed type checking.
 // An owned resource may not simultaneously be borrowed elsewhere in a call.
+type CreateResource<'a> = dyn FnMut(wasmtime::component::ResourceType, u32) -> Result<Val> + 'a;
 #[derive(Default)]
-pub struct Transfers {
+pub struct Transfers<'a> {
+    create: Option<&'a mut CreateResource<'a>>,
     pub moved: HashSet<u64>,
     borrowed: HashSet<u64>,
     count: usize,
+}
+
+impl<'a> Transfers<'a> {
+    pub fn creating(create: &'a mut CreateResource<'a>) -> Self {
+        Self {
+            create: Some(create),
+            ..Default::default()
+        }
+    }
 }
 
 impl Handles {
@@ -91,17 +103,22 @@ impl Handles {
     }
 
     fn pinned(&self, id: u64) -> bool {
-        self.tasks.values().any(|t| t.borrowed.contains(&id))
+        self.in_call.contains(&id) || self.tasks.values().any(|t| t.borrowed.contains(&id))
     }
 
-    pub fn drop_value(&mut self, store: &mut Store<Budget>, handle: &Json) -> Result<()> {
+    pub fn drop_value(store: &mut Store<Budget>, handle: &Json) -> Result<()> {
         let id = handle_id(handle)?;
-        ensure!(!self.pinned(id), "resource borrowed by a component task");
-        let (v, _) = self
+        let registry = &mut store.data_mut().handles;
+        ensure!(
+            !registry.pinned(id),
+            "resource borrowed by a component task"
+        );
+        let (v, _) = registry
             .live
             .remove(&id)
             .ok_or_else(|| format_err!("invalid or expired handle"))?;
         match v {
+            Val::Resource(r) if crate::resources::release_host(store, r)? => Ok(()),
             Val::Resource(r) => sync(store, async |store| r.resource_drop_async(store).await),
             Val::Future(mut f) => f.close(store),
             Val::Stream(mut s) => s.close(store),
@@ -118,6 +135,22 @@ impl Handles {
     }
 
     fn parameter(&self, t: &Type, v: &Json, transfers: &mut Transfers) -> Result<Val> {
+        if let Type::Own(ty) = t
+            && let Some(new) = v.get("$new")
+        {
+            ensure!(
+                v.as_object().is_some_and(|o| o.len() == 1),
+                "ambiguous resource creation"
+            );
+            let rep = new
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| format_err!("invalid host resource id"))?;
+            let create = transfers.create.as_mut().ok_or_else(|| {
+                format_err!("resources can only be created by their host callback")
+            })?;
+            return create(*ty, rep);
+        }
         let id = handle_id(v)?;
         let (value, actual) = self
             .live
@@ -440,8 +473,7 @@ impl Handles {
             }
             Val::Flags(flags) => json!(flags),
             value => {
-                let ty =
-                    ty.ok_or_else(|| format_err!("cannot pass handles through a host callback"))?;
+                let ty = ty.ok_or_else(|| format_err!("missing canonical type for handle"))?;
                 ensure!(
                     self.live.len() < MAX_HANDLES,
                     "too many live component handles"
@@ -487,6 +519,9 @@ pub fn needs_store(ty: &Type) -> bool {
 pub fn dispose(store: &mut Store<Budget>, value: Val) {
     match value {
         Val::Resource(r) => {
+            if crate::resources::release_host(store, r).unwrap_or(true) {
+                return;
+            }
             let _ = sync(store, async |store| r.resource_drop_async(store).await);
         }
         Val::Future(mut f) => {

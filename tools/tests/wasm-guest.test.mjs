@@ -1383,7 +1383,7 @@ export async fn probe(): u32 {
 })
 
 guestBackends('late subtask cancellation releases a returned reader before the caller resumes', guest, (t, backend) => {
-  const { write, generate, component, invoke } = project(t, backend)
+  const { write, generate, component, invoke, fail } = project(t, backend)
   write('world.wit', `package tests:late;
 world service {
     export fresh: async func() -> stream<u8>;
@@ -1415,9 +1415,59 @@ world app {
     import fresh: async func() -> stream<u8>;
     import state: func() -> u32;
     export probe: async func(turns: u32) -> u32;
+    export abandon: async func() -> bool;
+    export forward: async func() -> stream<u8>;
+    export duplicate: async func();
+    export keep: async func();
+    export finish: func() -> u32;
+    export observe: func() -> u32;
+    export close-batch: func(batch: stream<stream<u8>>);
+    export retry: async func() -> u32;
 }`)
-  write('main.te', `import { freshAsync, state } from "./api";
+  write('main.te', `import { WitStream, WitStream2, WitStream2Write, freshAsync, state } from "./api";
+import { clone } from "std/memory";
+import { Context } from "std/context";
 async fn step(n: u32): u32 => n + 1;
+export fn observe(): u32 => state();
+export fn closeBatch(batch: WitStream2) { batch.release(); }
+export async fn retry(): u32 {
+    const reader = await freshAsync();
+    let pair = WitStream2.pipe();
+    const writer = pair.takeWriter();
+    closeBatch(pair.takeReader());
+    const reply = writer.tryWrite(reader);
+    writer.close();
+    match reply {
+        WitStream2Write.Closed(item) => { item.release(); },
+        _ => { return u32(0); }
+    }
+    return state();
+}
+export async fn forward(): WitStream => await freshAsync();
+export async fn duplicate(): void {
+    const task = freshAsync();
+    const first = await clone(task);
+    first.release();
+    const stale = await task;
+    stale.release();
+}
+export async fn keep(): void {
+    const reader = await freshAsync();
+    Context<WitStream>.typed().initDefault(reader, () => {});
+}
+export fn finish(): u32 {
+    const key = Context<WitStream>.typed();
+    const reader = key.require();
+    key.clearDefault();
+    reader.release();
+    return state();
+}
+export async fn abandon(): bool {
+    const task = freshAsync();
+    let turns = u32(0);
+    while turns < 80 { turns = await step(turns); }
+    return !task.cancel();
+}
 export async fn probe(turns: u32): u32 {
     const task = freshAsync();
     let n = u32(0);
@@ -1439,6 +1489,95 @@ export async fn probe(turns: u32): u32 {
   }
   // No reader created, returned reader discarded, reader explicitly consumed.
   assert.deepEqual(phases, new Set(['0', '1', '11']))
+  assert.equal(invoke('linked', 'retry()'), '1')
+  fail(/unreachable|trap/i, 'component', 'run', 'linked.wasm', '--invoke', 'duplicate()')
+
+  // Inspect the same writer after the invocation ends. The import has
+  // completed, but the guest never took the reader from the future.
+  write('world.wit', `package tests:observer;
+world observer {
+    import abandon: async func() -> bool;
+    import forward: async func() -> stream<u8>;
+    import keep: async func();
+    import finish: func() -> u32;
+    import observe: func() -> u32;
+    export check: async func() -> u32;
+}`)
+  write('observer.te', `import { abandonAsync, forwardAsync, keepAsync, finish, observe } from "./checker";
+export async fn check(): u32 {
+    if !(await abandonAsync()) { return u32(0); }
+    const unused = observe();
+    const reader = await forwardAsync();
+    reader.release();
+    const forwarded = observe();
+    await keepAsync();
+    return unused * 100 + forwarded * 10 + finish();
+}`)
+  generate('checker', './observer')
+  component('plug', 'checker.wasm', '--plug', 'linked.wasm', '-o', 'observed.wasm')
+  assert.equal(invoke('observed', 'check()'), '111')
+})
+
+guestBackends('async imports drop only unclaimed nested resource results', guest, (t, backend) => {
+  const { write, generate, component, invoke } = project(t, backend)
+  write('world.wit', `package tests:owners;
+interface tickets {
+    resource ticket;
+    record batch { values: list<ticket> }
+    issue: async func() -> result<batch, u32>;
+    read: func(item: borrow<ticket>) -> u32;
+    spent: func() -> u32;
+}
+world service { export tickets; }
+world driver {
+    import tickets;
+    export use-one: async func() -> u32;
+    export spent: func() -> u32;
+}
+world observer {
+    import use-one: async func() -> u32;
+    import spent: func() -> u32;
+    export check: async func() -> u32;
+}`)
+  write('service.te', `import { Batch, Ticket, BorrowedTicket } from "./provider";
+import { Context } from "std/context";
+import { read, share, write } from "std/memory";
+export async fn ticketsIssue(): Result<Batch, u32> {
+    Context<Shared<u32>>.typed().initDefault(share(u32(0)), () => {});
+    return Ok(new Batch { values: [
+        Ticket.fromRepresentation(1), Ticket.fromRepresentation(2), Ticket.fromRepresentation(4)
+    ] });
+}
+export fn ticketsRead(item: BorrowedTicket): u32 => item.representation();
+export fn ticketsSpent(): u32 => read(Context<Shared<u32>>.typed().require(), n => n);
+export fn destroyTicket(representation: u32) {
+    write(Context<Shared<u32>>.typed().require(), n => { n += representation; });
+}`)
+  write('main.te', `import { ticketsIssueAsync, ticketsRead, ticketsSpent } from "./api";
+import { clone } from "std/memory";
+export async fn useOne(): u32 {
+    const batch = match await ticketsIssueAsync() { Ok(value) => value, Err(_) => { return u32(0); } };
+    const left = clone(batch.values[0]);
+    const right = clone(batch.values[2]);
+    left.release();
+    const value = ticketsRead(right.borrow());
+    right.release();
+    return value * 10 + ticketsSpent();
+}
+export fn spent(): u32 => ticketsSpent();`)
+  write('observer.te', `import { useOneAsync, spent } from "./checker";
+export async fn check(): u32 {
+    const before = await useOneAsync();
+    return before * 10 + spent();
+}`)
+  generate('provider', './service', '--world', 'service')
+  generate('api', './main', '--world', 'driver')
+  generate('checker', './observer', '--world', 'observer')
+  component('plug', 'api.wasm', '--plug', 'provider.wasm', '-o', 'linked.wasm')
+  component('plug', 'checker.wasm', '--plug', 'linked.wasm', '-o', 'observed.wasm')
+  // The last owner moved into slot zero after the first was released.
+  // Only the middle resource remains for automatic cleanup.
+  assert.equal(invoke('observed', 'check()'), '457')
 })
 
 guestBackends('nested stream handles transfer once across cancellation races', guest, (t, backend) => {

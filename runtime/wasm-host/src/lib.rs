@@ -10,6 +10,7 @@ mod core;
 mod limits;
 mod live;
 mod relays;
+mod resources;
 mod structured;
 mod tasks;
 mod values;
@@ -42,7 +43,6 @@ struct Host {
     sync_exports: HashMap<String, Imports>,
     relays: relays::Relays,
     private: HashMap<String, Vec<String>>,
-    handles: values::Handles,
     fuel: u64,
     code_left: usize,
 }
@@ -127,6 +127,14 @@ fn callback(data: &mut Budget, interface: &str, name: &str, args: Vec<Json>) -> 
 }
 
 impl Host {
+    fn handles(&self) -> &values::Handles {
+        &self.store.data().handles
+    }
+
+    fn handles_mut(&mut self) -> &mut values::Handles {
+        &mut self.store.data_mut().handles
+    }
+
     fn new(request: &Json) -> Result<Self> {
         let fuel = number(request, "fuel", 10_000_000, 1_000_000_000)?;
         ensure!(fuel > 0, "fuel must be positive");
@@ -160,7 +168,6 @@ impl Host {
             sync_exports: HashMap::new(),
             relays: relays::Relays::default(),
             private: HashMap::new(),
-            handles: values::Handles::default(),
             code_left: 64 << 20,
         })
     }
@@ -170,6 +177,16 @@ impl Host {
             !self.store.data().stalled,
             "Wasm store was interrupted; close this host"
         );
+        let result = self.dispatch(query, bytes);
+        if !self.store.data().stalled {
+            for value in std::mem::take(&mut self.store.data_mut().discard) {
+                values::dispose(&mut self.store, value);
+            }
+        }
+        result
+    }
+
+    fn dispatch(&mut self, query: &Json, bytes: &[u8]) -> Result<Reply> {
         self.store.set_fuel(self.fuel)?;
         self.store.data_mut().calls_left = 4096;
         let op = field(query, "op")?;

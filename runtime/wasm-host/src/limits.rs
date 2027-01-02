@@ -16,6 +16,9 @@ pub struct Budget {
     memory_requested: usize,
     table_requested: usize,
     pub callback: Option<Callback>,
+    pub resources: crate::resources::Resources,
+    pub discard: Vec<wasmtime::component::Val>,
+    pub handles: crate::values::Handles,
     pub calls_left: usize,
     pub stalled: bool,
 }
@@ -39,6 +42,9 @@ impl Budget {
             memory_requested: 0,
             table_requested: 0,
             callback: None,
+            resources: Default::default(),
+            discard: Vec::new(),
+            handles: Default::default(),
             calls_left: 0,
             stalled: false,
         })

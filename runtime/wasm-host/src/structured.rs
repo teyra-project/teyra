@@ -346,24 +346,26 @@ impl Pool {
 
 impl Host {
     pub(super) fn open_structured(&mut self, id: u64) -> Result<()> {
-        let (_, ty) = self
-            .handles
+        let ty = self
+            .handles()
             .live
             .get(&id)
-            .ok_or_else(|| format_err!("unknown channel"))?;
-        let adapter =
-            self.handles
-                .structured
-                .obtain(&self.engine, &mut self.store, ty, &self.relays)?;
-        let (value, _) = self.handles.live.remove(&id).unwrap();
+            .ok_or_else(|| format_err!("unknown channel"))?
+            .1
+            .clone();
+        let mut pool = std::mem::take(&mut self.handles_mut().structured);
+        let adapter = pool.obtain(&self.engine, &mut self.store, &ty, &self.relays);
+        self.handles_mut().structured = pool;
+        let adapter = adapter?;
+        let (value, _) = self.handles_mut().live.remove(&id).unwrap();
         run(&mut self.store, adapter.start, &[value], &mut [])?;
-        self.handles.structured.active.insert(id, adapter);
+        self.handles_mut().structured.active.insert(id, adapter);
         Ok(())
     }
 
     pub(super) fn read_structured(&mut self, id: u64, cancel: bool) -> Result<Reply> {
         let adapter = self
-            .handles
+            .handles_mut()
             .structured
             .active
             .remove(&id)
@@ -380,9 +382,9 @@ impl Host {
                 }
                 return Err(err);
             }
-            self.handles.structured.idle.push(adapter);
+            self.handles_mut().structured.idle.push(adapter);
         } else {
-            self.handles.structured.active.insert(id, adapter);
+            self.handles_mut().structured.active.insert(id, adapter);
         }
         let mut staged = Handles::default();
         let reply = (|| -> Result<Reply> {
@@ -390,7 +392,7 @@ impl Host {
             if !cancel && let Some(v) = &value {
                 let json = staged.lift(v, &mut 0, 0, Some(payload))?;
                 ensure!(
-                    self.handles.count() + staged.live.len() <= MAX_HANDLES,
+                    self.handles().count() + staged.live.len() <= MAX_HANDLES,
                     "too many live handles"
                 );
                 if !staged.live.is_empty() {
@@ -411,7 +413,7 @@ impl Host {
                 dispose(&mut self.store, v);
             }
         } else {
-            self.handles.live.extend(staged.live);
+            self.handles_mut().live.extend(staged.live);
         }
         reply
     }

@@ -250,7 +250,13 @@ impl Guest<'_> {
     return {write}.Pending{retained};"#
             )
         };
-        let write_status = write_result("");
+        // Lowering moves a tracked owner out of the async import's cached
+        // result. A failed send returns fresh ownership of the wire value.
+        let restore = payload
+            .filter(|t| self.ty(*t).own)
+            .map(|t| format!("    const value = _get{}(p);\n", self.ty(t).stem))
+            .unwrap_or_default();
+        let write_status = write_result(&restore);
         self.block(&format!(
             r#"export struct {writer} {{
     private handle: u32;
@@ -273,6 +279,10 @@ export enum {write} {{
     Pending{retry},
     Sent{final_send},
     Closed{retry}
+}}
+
+fn _{raw}WriteStatus(code: u32, p: u32): {write} {{
+{write_status}
 }}
 
 export fn {reader}.pipe(): {pair} {{
@@ -308,7 +318,7 @@ export fn {pair}.takeWriter(self: &mut Self): {writer} {{
             let suspend = |ordinal| {
                 if wait {
                     format!(
-                        "    if code == 4294967295 {{ code = _waitForChannel(self.handle, u32({ordinal})); }}\n"
+                        "    if code == 4294967295 {{ code = _waitForChannel(handle, u32({ordinal})); }}\n"
                     )
                 } else {
                     String::new()
@@ -320,25 +330,28 @@ export fn {pair}.takeWriter(self: &mut Self): {writer} {{
                 r#"export fn {reader}.{read_method}(self: &Self): {read} {{
     const saved = _mark();
     const p = _allocate({size});
-    let code = unsafe _{raw}Read(self.handle, p{count});
-{wait_read}    if code == 4294967295 {{ code = unsafe _{raw}CancelRead(self.handle); }}
+    const handle = _peek{reader}(self);
+    let code = unsafe _{raw}Read(handle, p{count});
+{wait_read}    if code == 4294967295 {{ code = unsafe _{raw}CancelRead(handle); }}
 {sync_read}
 }}
 
 export fn {writer}.{write_method}(self: &Self{parameter}): {write} {{
     const saved = _mark();
     const p = _allocate({size});
-{store}    let code = unsafe _{raw}Write(self.handle, p{count});
-{wait_write}    if code == 4294967295 {{ code = unsafe _{raw}CancelWrite(self.handle); }}
+{store}    const handle = self.handle;
+    let code = unsafe _{raw}Write(handle, p{count});
+{wait_write}    if code == 4294967295 {{ code = unsafe _{raw}CancelWrite(handle); }}
+    const reply = _{raw}WriteStatus(code, p);
     _rewind(saved);
-{write_status}
+    return reply;
 }}
 
 "#
             ))?;
         }
         self.block(&format!(
-            r#"export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(self.handle);
+            r#"export fn {reader}.release(self: &move Self): void => unsafe _{raw}DropReadable(_take{reader}(self));
 export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(self.handle);
 
 "#
@@ -350,13 +363,6 @@ export fn {writer}.close(self: &move Self): void => unsafe _{raw}DropWritable(se
         let keeps = self.keep_payload(payload, "p");
         let write_done = self.g.names.take(format!("{write}Done"));
         let async_read = read_status("", "");
-        // A sent item's handles have already moved. Lift its value only
-        // on a retryable or closed write that still owns the item.
-        let async_write = if let Some(t) = payload.filter(|t| self.ty(*t).own) {
-            write_result(&format!("    const value = _get{}(p);\n", self.ty(t).stem))
-        } else {
-            write_status
-        };
         let read_kind = if stream { 2 } else { 4 };
         let write_kind = if stream { 3 } else { 5 };
         let mut async_arg = String::new();
@@ -370,10 +376,6 @@ export struct {write_done} {{ private ticket: u64; status: {write}; }}
 
 fn _{raw}ReadStatus(code: u32, p: u32): {read} {{
 {async_read}
-}}
-
-fn _{raw}WriteStatus(code: u32, p: u32): {write} {{
-{async_write}
 }}
 
 "#
@@ -402,7 +404,8 @@ export fn {reader}.readAsync(self: &move Self): _GuestFuture<{read_done}> {{
     const base = _mark();
     const p = _allocate({size});
     const drop = (h: u32, status: u32) => {{ _{raw}AbandonRead(h, p, status); }};
-    return _guestWatch(self.handle, drop, _{raw}ReadAsync(self.handle, p), true, base, {keeps});
+    const handle = _take{reader}(self);
+    return _guestWatch(handle, drop, _{raw}ReadAsync(handle, p), true, base, {keeps});
 }}
 
 async fn _{raw}ReadAsync(handle: u32, p: u32): {read_done} {{
@@ -443,7 +446,8 @@ fn _{raw}AbandonWrite(handle: u32, status: u32) {{
 }}
 
 export fn {reader}.readAsync(self: &move Self): _GuestFuture<{read_done}> {{
-    return _guestWatch(self.handle, _{raw}AbandonRead, _{raw}ReadAsync(self.handle), false, u32(0), _guestNoRefs);
+    const handle = _take{reader}(self);
+    return _guestWatch(handle, _{raw}AbandonRead, _{raw}ReadAsync(handle), false, u32(0), _guestNoRefs);
 }}
 
 async fn _{raw}ReadAsync(handle: u32): {read_done} {{

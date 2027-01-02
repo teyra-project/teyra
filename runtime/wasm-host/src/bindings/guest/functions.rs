@@ -154,6 +154,9 @@ impl Guest<'_> {
             self.block(&self.caller(i, &layout, &args, f.result, None)?)?;
             self.block("}\n\n")?;
             if f.kind.is_async() && self.drives_tasks {
+                if let Some(t) = f.result {
+                    self.track_reply(t);
+                }
                 self.wait_helpers()?;
                 if self.async_imports.is_empty() {
                     self.imported("subtaskCancel", "$root", "[subtask-cancel]")?;
@@ -514,7 +517,16 @@ fn _invoke{id}(area: u32, handler: fn({fields}): _GuestFuture<{payload}>{params}
             writeln!(body, "    {call};")?;
         }
         if let Some(t) = result {
-            writeln!(body, "    const _value = _get{}(_reply);", self.ty(t).stem)?;
+            let watch = if result_guard.is_some() && self.ty(t).own {
+                ", true"
+            } else {
+                ""
+            };
+            writeln!(
+                body,
+                "    const _value = _get{}(_reply{watch});",
+                self.ty(t).stem
+            )?;
         }
         if result_guard.is_none() {
             writeln!(body, "    _rewind(_saved);")?;

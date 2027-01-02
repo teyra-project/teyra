@@ -41,6 +41,7 @@ struct Guest<'a> {
     channels: HashSet<TypeId>,
     borrowed: HashMap<Type, bool>,
     dynamic: HashMap<Type, bool>,
+    replies: HashSet<Type>,
 }
 
 impl Guest<'_> {
@@ -140,6 +141,7 @@ pub fn generate(r: &Resolve, world: WorldId, module: &str) -> Result<(String, St
         channels: HashSet::new(),
         borrowed: HashMap::new(),
         dynamic: HashMap::new(),
+        replies: HashSet::new(),
     };
     if out.drives_tasks {
         out.imported("taskCancel", "[export]$root", "[task-cancel]")?;

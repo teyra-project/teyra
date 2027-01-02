@@ -3,6 +3,57 @@
 use super::*;
 
 impl Guest<'_> {
+    // All owning containers pass the flag down the active path. A normal
+    // lift, including a cancelled operation's discard, never registers it.
+    fn read_field(&self, t: Type, at: &str) -> String {
+        let ty = self.ty(t);
+        let watch = if ty.own && !self.replies.is_empty() {
+            ", _watch"
+        } else {
+            ""
+        };
+        format!("_get{}({at}{watch})", ty.stem)
+    }
+
+    fn handle(&mut self, t: Type, name: &str) -> Result<(String, String)> {
+        let track = self.replies.contains(&t);
+        let lease = if track {
+            "    private lease: Shared<int> | null = null;\n"
+        } else {
+            ""
+        };
+        self.g.add_type(&format!(
+            "export struct {name} {{\n    private handle: u32;\n{lease}}}\n\n"
+        ))?;
+        if track {
+            self.block(&format!(
+                r#"fn _dropReply{name}(handle: u32) {{
+    const owner = new {name} {{ handle: handle }};
+    owner.release();
+}}
+fn _take{name}(value: &{name}): u32 => _guestReplyHandle(value.handle, value.lease, true);
+fn _peek{name}(value: &{name}): u32 => _guestReplyHandle(value.handle, value.lease, false);
+
+"#
+            ))?;
+        } else {
+            self.block(&format!(
+                "fn _take{name}(value: &{name}): u32 => value.handle;\nfn _peek{name}(value: &{name}): u32 => value.handle;\n\n"
+            ))?;
+        }
+        let register = if track {
+            format!(
+                "    if _watch {{ return new {name} {{ handle: h, lease: _guestRemember(h, _dropReply{name}) }}; }}\n"
+            )
+        } else {
+            String::new()
+        };
+        Ok((
+            format!("    const h = _load32(p);\n{register}    return new {name} {{ handle: h }};"),
+            format!("    _store32(p, _take{name}(value));"),
+        ))
+    }
+
     pub(super) fn values(&mut self, t: Type) -> Result<()> {
         let ty = self.ty(t).clone();
         if t == Type::String {
@@ -84,13 +135,13 @@ impl Guest<'_> {
                 Kind::List(item) => self.list(&ty, *item, None)?,
                 Kind::FixedLengthList(item, n) => self.list(&ty, *item, Some(*n))?,
                 Kind::Map(key, value) => self.map(&ty, *key, *value)?,
-                Kind::Resource | Kind::Stream(_) | Kind::Future(_) => handle(text),
+                Kind::Resource | Kind::Stream(_) | Kind::Future(_) => self.handle(t, text)?,
                 _ => bail!(
                     "unsupported canonical guest value {}",
                     self.r.types[id].kind.as_str()
                 ),
             },
-            Type::ErrorContext => handle(text),
+            Type::ErrorContext => self.handle(t, text)?,
             _ => {
                 let (suffix, wide) = match t {
                     Type::U8 => ("8", "u32"),
@@ -119,8 +170,13 @@ impl Guest<'_> {
             }
         };
         let name = &ty.stem;
+        let watch = if ty.own && !self.replies.is_empty() {
+            ", _watch: bool = false"
+        } else {
+            ""
+        };
         self.block(&format!(
-            "fn _get{name}(p: u32): {text} {{\n{get}\n}}\n\nfn _put{name}(p: u32, value: &{text}) {{\n{put}\n}}\n\n"
+            "fn _get{name}(p: u32{watch}): {text} {{\n{get}\n}}\n\nfn _put{name}(p: u32, value: &{text}) {{\n{put}\n}}\n\n"
         ))
     }
 
@@ -133,7 +189,8 @@ impl Guest<'_> {
             let key = names.take(ident(field, false));
             let name = &self.ty(*ty).stem;
             let at = offset.size_wasm32();
-            get.push(format!("        {key}: _get{name}(p + {at})"));
+            let field = self.read_field(*ty, &format!("p + {at}"));
+            get.push(format!("        {key}: {field}"));
             writeln!(put, "    _put{name}(p + {at}, value.{key});")?;
         }
         Ok((
@@ -167,7 +224,7 @@ impl Guest<'_> {
             let (value, pattern, write) = if let Some(t) = ty {
                 let stem = &self.ty(*t).stem;
                 (
-                    format!("{case}(_get{stem}(p + {offset}))"),
+                    format!("{case}({})", self.read_field(*t, &format!("p + {offset}"))),
                     format!("{case}(item)"),
                     format!(" _put{stem}(p + {offset}, item);"),
                 )
@@ -201,7 +258,7 @@ impl Guest<'_> {
             &ty.text,
             size,
             fixed,
-            &format!("_get{stem}(at)"),
+            &self.read_field(item, "at"),
             &format!("_put{stem}(at, value[i]);"),
         )
     }
@@ -217,17 +274,14 @@ impl Guest<'_> {
             &ty.text,
             size,
             None,
-            &format!("new {pair} {{ key: _get{k}(at), value: _get{v}(at + {pos}) }}"),
+            &format!(
+                "new {pair} {{ key: {}, value: {} }}",
+                self.read_field(key, "at"),
+                self.read_field(value, &format!("at + {pos}"))
+            ),
             &format!("_put{k}(at, value[i].key);\n        _put{v}(at + {pos}, value[i].value);"),
         )
     }
-}
-
-fn handle(text: &str) -> (String, String) {
-    (
-        format!("    return new {text} {{ handle: _load32(p) }};"),
-        "    _store32(p, value.handle);".into(),
-    )
 }
 
 fn list(

@@ -86,11 +86,11 @@ impl Host {
         types: Vec<Type>,
     ) -> Result<Reply> {
         ensure!(
-            self.handles.tasks.len() < 32,
+            self.handles().tasks.len() < 32,
             "too many unfinished component calls"
         );
         ensure!(
-            self.handles.count() - transfers.moved.len() < MAX_HANDLES,
+            self.handles().count() - transfers.moved.len() < MAX_HANDLES,
             "too many live component handles"
         );
         let id = next_handle()?;
@@ -103,8 +103,8 @@ impl Host {
             let _ = tx.send(outcome.map(|()| results));
             Ok(())
         })?;
-        let borrowed = self.handles.move_into_call(transfers);
-        self.handles.tasks.insert(
+        let borrowed = self.handles_mut().move_into_call(transfers);
+        self.handles_mut().tasks.insert(
             id,
             Task {
                 borrowed,
@@ -118,7 +118,7 @@ impl Host {
     pub(super) fn poll_task(&mut self, id: u64, discard: bool) -> Result<Reply> {
         self.drive()?;
         let mut task = self
-            .handles
+            .handles_mut()
             .tasks
             .remove(&id)
             .ok_or_else(|| format_err!("expired task"))?;
@@ -129,7 +129,7 @@ impl Host {
         let Some(result) = next else {
             // Wasmtime cannot cancel a single in-flight component call.
             // Keep its borrows pinned even if discard was requested.
-            self.handles.tasks.insert(id, task);
+            self.handles_mut().tasks.insert(id, task);
             ensure!(
                 !discard,
                 "component call is pending; poll it or close its store"

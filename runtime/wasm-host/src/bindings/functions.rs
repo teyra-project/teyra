@@ -83,6 +83,44 @@ export fn {task}.discard(self: &Self): Result<null, string> => self.task.discard
         Ok(())
     }
 
+    pub(super) fn host_resource(
+        &mut self,
+        r: &Resolve,
+        interface: &str,
+        prefix: &str,
+        name: &str,
+        ty: &Ty,
+    ) -> Result<()> {
+        let id = self.ty(r, Type::U32, 0)?;
+        let method = self.methods[0].take(ident(&format!("{prefix}-drop-{name}"), false));
+        self.import(
+            &method,
+            &format!("{}{name}", RESOURCE_DROP),
+            interface,
+            &[("id".into(), id.clone())],
+            None,
+        )?;
+        self.uses.insert(("json", "JsonEntry"));
+        let ticket = &ty.text;
+        self.add_type(&format!(
+            r#"// Only an import callback can mint an application-owned resource.
+export fn {ticket}.fromId(id: u32): Result<{ticket}, string> {{
+    const token = Json.Object([new JsonEntry {{ key: "$new", value: {} }}]);
+    return Ok(new {ticket} {{ token: token }});
+}}
+
+export fn {ticket}.hostId(self: &Self): Result<u32, string> {{
+    const key = self.token.has("$new") ? "$new" : "id";
+    return _get{}(self.token.fieldOrNull(key));
+}}
+
+"#,
+            id.encode("id"),
+            id.stem
+        ))?;
+        Ok(())
+    }
+
     pub(super) fn import(
         &mut self,
         method: &str,
@@ -91,15 +129,6 @@ export fn {task}.discard(self: &Self): Result<null, string> => self.task.discard
         args: &[(String, Ty)],
         ret: Option<&Ty>,
     ) -> Result<()> {
-        // A callback cannot own a guest handle or retain a guest borrow. These
-        // imports have to be satisfied by another component in the same store.
-        if args.iter().any(|(_, t)| t.handle) || ret.is_some_and(|t| t.handle) {
-            let note =
-                format!("// Link the handle-bearing import {interface}#{name} inside the store.\n");
-            self.reserve(note.len())?;
-            self.types.push_str(&note);
-            return Ok(());
-        }
         for sym in ["WasmImport", "WasmImportCall", "WasmImports"] {
             self.uses.insert(("interop/wasm/runtime", sym));
         }

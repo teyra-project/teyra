@@ -257,15 +257,17 @@ fn nested_canonical_values_roundtrip_and_require_valid_shapes() {
     let invalid = json!([["ab",9],{"wrong":false,"key":0},[65536],{"other":null},["read","read"],"green",{"some":42},{"unknown":2}]);
     for (i, (_, ty)) in ty.params().enumerate() {
         let v = h
-            .handles
+            .handles()
             .lower(&ty, &values[i], &mut Default::default(), 0)
             .unwrap();
         assert_eq!(
-            h.handles.lift(&v, &mut 0, 0, Some(ty.clone())).unwrap(),
+            h.handles_mut()
+                .lift(&v, &mut 0, 0, Some(ty.clone()))
+                .unwrap(),
             values[i]
         );
         assert!(
-            h.handles
+            h.handles()
                 .lower(&ty, &invalid[i], &mut Default::default(), 0)
                 .is_err()
         );
@@ -376,10 +378,12 @@ fn async_callback_future_and_stream_are_driven_by_the_owner() {
     );
     assert!(h.run(&sp, &[]).is_err());
     assert_eq!(
-        h.handles.queued.load(std::sync::atomic::Ordering::Relaxed),
+        h.handles()
+            .queued
+            .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
-    assert!(h.handles.readers.is_empty() && h.handles.live.is_empty());
+    assert!(h.handles().readers.is_empty() && h.handles().live.is_empty());
 }
 
 #[test]
@@ -412,9 +416,11 @@ fn polling_validates_before_consuming_and_bounds_pending_state() {
     assert!(h.run(&close, &[]).is_err());
     assert!(h.run(&poll, &[]).is_err());
     call(&mut h, "clock", "end", json!([]));
-    assert!(h.handles.readers.is_empty());
+    assert!(h.handles().readers.is_empty());
     assert_eq!(
-        h.handles.queued.load(std::sync::atomic::Ordering::Relaxed),
+        h.handles()
+            .queued
+            .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
 }
@@ -583,7 +589,7 @@ fn structured_readers_poll_without_waiting_and_reuse_adapters() {
         }
         assert!(h.run(&poll, &[]).is_err());
         assert!(h.run(&drop, &[]).is_err());
-        assert_eq!(h.handles.count(), 0);
+        assert_eq!(h.handles().count(), 0);
     }
 }
 
@@ -641,7 +647,7 @@ fn nested_future_releases_owned_payload_after_completion_or_cancel() {
         assert!(h.run(&poll, &[]).is_err());
         assert!(h.run(&cancel, &[]).is_err());
         assert_eq!(get(&mut h, operation("count")), json!([i]));
-        assert_eq!(h.handles.count(), 0);
+        assert_eq!(h.handles().count(), 0);
     }
 }
 
@@ -676,7 +682,7 @@ fn tasks_wait_for_a_later_call_without_blocking_the_application() {
         call(&mut h, "sender", "finish", json!([]));
         assert!(h.run(&poll, &[]).is_err());
         assert!(h.run(&drop, &[]).is_err());
-        assert_eq!(h.handles.count(), 0);
+        assert_eq!(h.handles().count(), 0);
     }
 }
 
@@ -711,7 +717,7 @@ fn tasks_pin_borrowed_handles_and_bound_the_number_of_jobs() {
     }
     assert_eq!(get(&mut h, take), json!([]));
     assert!(h.run(&release, &[]).is_err());
-    assert_eq!(h.handles.count(), 0);
+    assert_eq!(h.handles().count(), 0);
 }
 
 #[test]
@@ -952,8 +958,8 @@ fn guest_channels_have_distinct_read_write_types_and_return_unconsumed_payloads(
         assert_eq!(code.matches(&format!("=[{operation}]\n")).count(), 1);
     }
     for kind in 2..=5 {
-        assert!(code.contains(&format!("_waitForChannel(self.handle, u32({kind}))")));
+        assert!(code.contains(&format!("_waitForChannel(handle, u32({kind}))")));
     }
-    assert!(code.contains("CancelWrite(self.handle)"));
-    assert!(code.contains("CancelRead(self.handle)"));
+    assert!(code.contains("CancelWrite(handle)"));
+    assert!(code.contains("CancelRead(handle)"));
 }

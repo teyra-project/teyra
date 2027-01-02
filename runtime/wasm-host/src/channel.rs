@@ -311,53 +311,54 @@ impl Host {
 
     pub(super) fn cancel(&mut self, handle: &Json) -> Result<()> {
         let id = handle_id(handle)?;
-        if self.handles.tasks.contains_key(&id) {
+        if self.handles().tasks.contains_key(&id) {
             self.poll_task(id, true)?;
             return Ok(());
         }
-        if self.handles.structured.active(id) {
+        if self.handles().structured.active(id) {
             self.read_structured(id, true)?;
             return Ok(());
         }
-        if let Some(reader) = self.handles.readers.remove(&id) {
+        if let Some(reader) = self.handles_mut().readers.remove(&id) {
             reader.cancel();
             return self.drive();
         }
-        self.handles.drop_value(&mut self.store, handle)
+        crate::values::Handles::drop_value(&mut self.store, handle)
     }
 
     pub(super) fn poll(&mut self, query: &Json) -> Result<Reply> {
         let id = handle_id(&query["handle"])?;
         let limit = number(query, "limit", 256, MAX_VALUES as u64)? as usize;
         ensure!(limit > 0, "poll limit must be positive");
-        if self.handles.tasks.contains_key(&id) {
+        if self.handles().tasks.contains_key(&id) {
             return self.poll_task(id, false);
         }
-        if self.handles.structured.active(id) {
+        if self.handles().structured.active(id) {
             return self.read_structured(id, false);
         }
-        let reader = if let Some(reader) = self.handles.readers.get(&id) {
+        let reader = if let Some(reader) = self.handles().readers.get(&id) {
             reader.clone()
         } else {
             let (value, ty) = self
-                .handles
+                .handles()
                 .live
                 .get(&id)
+                .cloned()
                 .ok_or_else(|| format_err!("invalid or expired handle"))?;
             let reader = Reader(Arc::new(Mutex::new(Queue {
-                pending: self.handles.queued.clone(),
+                pending: self.handles().queued.clone(),
                 demand: limit,
                 values: VecDeque::new(),
                 closed: false,
                 waiting: None,
                 bytes: 0,
             })));
-            if !subscribe(&mut self.store, value, ty, reader.clone())? {
+            if !subscribe(&mut self.store, &value, &ty, reader.clone())? {
                 self.open_structured(id)?;
                 return self.read_structured(id, false);
             }
-            self.handles.live.remove(&id);
-            self.handles.readers.insert(id, reader.clone());
+            self.handles_mut().live.remove(&id);
+            self.handles_mut().readers.insert(id, reader.clone());
             reader
         };
         reader.wake(limit);
@@ -366,7 +367,7 @@ impl Host {
         let values = q.take(limit);
         let done = q.closed && q.values.is_empty();
         if done {
-            self.handles.readers.remove(&id);
+            self.handles_mut().readers.remove(&id);
         }
         Ok(Reply::Json(json!({"values": values, "done":done})))
     }

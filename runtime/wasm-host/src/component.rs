@@ -14,26 +14,112 @@ use wasmtime::{
 };
 
 fn invoke(
-    data: &mut Budget,
+    mut store: wasmtime::StoreContextMut<'_, Budget>,
     key: &(String, String),
     ty: &ComponentFunc,
     args: &[Val],
     out: &mut [Val],
 ) -> Result<()> {
-    let mut plain = Handles::default();
+    // Stage the entire argument tree before publishing any tokens. A malformed
+    // reply cannot consume a prefix of the requested transfers.
+    let mut staged = Handles::default();
     let mut count = 0;
     let input = args
         .iter()
-        .map(|arg| plain.lift(arg, &mut count, 0, None))
-        .collect::<Result<_>>()?;
-    let values = callback(data, &key.0, &key.1, input)?;
-    ensure!(
-        values.len() == out.len(),
-        "wrong host component result count"
-    );
-    let mut transfers = Transfers::default();
-    for ((slot, value), ty) in out.iter_mut().zip(values).zip(ty.results()) {
-        *slot = plain.lower(&ty, &value, &mut transfers, 0)?;
+        .zip(ty.params())
+        .map(|(arg, (_, t))| staged.lift(arg, &mut count, 0, Some(t)))
+        .collect::<Result<Vec<_>>>();
+    let mut input = match input {
+        Ok(input) => input,
+        Err(e) => {
+            // Lift never moves the original. Walk past the failing field too.
+            for arg in args {
+                finish_input(&mut store, arg)?;
+            }
+            return Err(e);
+        }
+    };
+    let mut published = Vec::new();
+    let mut created = Vec::new();
+    let result = (|| -> Result<()> {
+        ensure!(
+            store.data().handles.count() + staged.live.len() <= crate::limits::MAX_HANDLES,
+            "too many live component handles"
+        );
+        crate::resources::identify(&mut store, &mut staged.live, &mut input)?;
+        let data = store.data_mut();
+        published.extend(staged.live.keys().copied());
+        data.handles.live.extend(staged.live.drain());
+        let values = callback(data, &key.0, &key.1, input)?;
+        ensure!(
+            values.len() == out.len(),
+            "wrong host component result count"
+        );
+        let mut registry = std::mem::take(&mut data.handles);
+        let decoded = (|| -> Result<()> {
+            let mut create = |ty, rep| {
+                let r = crate::resources::create(&mut store, ty, rep)?;
+                created.push(r);
+                Ok(Val::Resource(r))
+            };
+            let mut transfers = Transfers::creating(&mut create);
+            for ((slot, value), t) in out.iter_mut().zip(values).zip(ty.results()) {
+                *slot = registry.lower(&t, &value, &mut transfers, 0)?;
+            }
+            registry.move_into_call(transfers);
+            Ok(())
+        })();
+        store.data_mut().handles = registry;
+        decoded
+    })();
+    for id in published {
+        let live = &mut store.data_mut().handles.live;
+        if result.is_err() || matches!(live.get(&id), Some((_, Type::Borrow(_)))) {
+            if let Some(v) = live.remove(&id) {
+                staged.live.insert(id, v);
+            }
+        }
+    }
+    for (v, _) in staged.live.into_values() {
+        finish_input(&mut store, &v)?;
+    }
+    if result.is_err() {
+        store
+            .data_mut()
+            .discard
+            .extend(created.into_iter().map(Val::Resource));
+    }
+    result
+}
+
+fn finish_input(store: &mut wasmtime::StoreContextMut<'_, Budget>, value: &Val) -> Result<()> {
+    match value {
+        Val::Resource(r) if !r.owned() => r.drop_borrow(store.as_context_mut())?,
+        Val::Resource(_) | Val::Future(_) | Val::Stream(_) => {
+            // Do not re-enter a guest's destructor from inside its callback.
+            store.data_mut().discard.push(value.clone());
+        }
+        Val::Tuple(items) | Val::List(items) | Val::FixedLengthList(items) => {
+            for v in items {
+                finish_input(store, v)?;
+            }
+        }
+        Val::Record(fields) => {
+            for (_, v) in fields {
+                finish_input(store, v)?;
+            }
+        }
+        Val::Map(entries) => {
+            for (k, v) in entries {
+                finish_input(store, k)?;
+                finish_input(store, v)?;
+            }
+        }
+        Val::Option(Some(v))
+        | Val::Variant(_, Some(v))
+        | Val::Result(Ok(Some(v)))
+        | Val::Result(Err(Some(v))) => finish_input(store, v)?,
+        _ => {}
     }
     Ok(())
 }
@@ -64,36 +150,46 @@ impl Host {
             };
             while let Some((interface, function)) = bindings.next_if(|(i, _)| i == namespace) {
                 let key = (interface.clone(), function.clone());
+                let resource = function.strip_prefix(crate::bindings::RESOURCE_DROP);
+                let member = resource.unwrap_or(function);
                 let signature = component.component_type();
                 let ty = if namespace.is_empty() {
-                    signature.get_import(&self.engine, function).map(|v| v.ty)
+                    signature.get_import(&self.engine, member).map(|v| v.ty)
                 } else if let Some(ComponentItem::ComponentInstance(i)) =
                     signature.get_import(&self.engine, namespace).map(|v| v.ty)
                 {
-                    i.get_export(&self.engine, function).map(|v| v.ty)
+                    i.get_export(&self.engine, member).map(|v| v.ty)
                 } else {
                     None
                 };
+                if let Some(name) = resource {
+                    ensure!(
+                        matches!(ty, Some(ComponentItem::Resource(_))),
+                        "no resource {namespace}#{name} for host grant"
+                    );
+                    let tag = self.store.data_mut().resources.declare(&key)?;
+                    scope.resource(
+                        name,
+                        wasmtime::component::ResourceType::host_dynamic(tag),
+                        move |mut store, rep| crate::resources::release(store.data_mut(), tag, rep),
+                    )?;
+                    continue;
+                }
                 let Some(ComponentItem::ComponentFunc(ty)) = ty else {
                     return Err(format_err!(
                         "no component import {namespace}#{function} for host grant"
                     ));
                 };
-                ensure!(
-                    !ty.params().any(|(_, t)| crate::values::needs_store(&t))
-                        && !ty.results().any(|t| crate::values::needs_store(&t)),
-                    "use compose for handle-bearing import {namespace}#{function}"
-                );
                 if ty.async_() {
                     scope.func_new_concurrent(function, move |store, ty, args, out| {
                         let result = store.with(|mut access| {
-                            invoke(access.as_context_mut().data_mut(), &key, &ty, args, out)
+                            invoke(access.as_context_mut(), &key, &ty, args, out)
                         });
                         Box::pin(std::future::ready(result))
                     })?;
                 } else {
-                    scope.func_new(function, move |mut store, ty, args, out| {
-                        invoke(store.data_mut(), &key, &ty, args, out)
+                    scope.func_new(function, move |store, ty, args, out| {
+                        invoke(store, &key, &ty, args, out)
                     })?;
                 }
             }
@@ -161,20 +257,23 @@ impl Host {
                         .ok_or_else(|| format_err!("WAVE requires text arguments"))?,
                 )
             } else {
-                self.handles.lower(&ty, input, &mut transfers, 0)
+                self.handles().lower(&ty, input, &mut transfers, 0)
             };
             params.push(value.map_err(|e| format_err!("{name}({arg}): {e:#}"))?);
         }
         if op == "start" {
             return self.start_task(func, params, transfers, ty.results().collect());
         }
-        self.handles.move_into_call(transfers);
+        let handles = self.handles_mut();
+        handles.in_call = handles.move_into_call(transfers);
         let mut results = vec![Val::Bool(false); ty.results().len()];
         // Wasmtime 52 runs canonical post-return as part of a successful
         // call. It also drives async exports until completion or idle.
-        sync(&mut self.store, async |store| {
+        let result = sync(&mut self.store, async |store| {
             func.call_async(store, &params, &mut results).await
-        })?;
+        });
+        self.handles_mut().in_call.clear();
+        result?;
         Ok(Reply::Json(self.lift_results(
             results,
             ty.results(),
@@ -189,6 +288,7 @@ impl Host {
         wave: bool,
     ) -> Result<Json> {
         let mut staged = Handles::default();
+        let mut complete = false;
         let lifted = (|| -> Result<_> {
             let mut count = 0;
             let mut json = Vec::new();
@@ -200,9 +300,15 @@ impl Host {
                 });
             }
             ensure!(
-                self.handles.count() + staged.live.len() <= crate::limits::MAX_HANDLES,
+                self.handles().count() + staged.live.len() <= crate::limits::MAX_HANDLES,
                 "too many live component handles"
             );
+            complete = true;
+            crate::resources::identify(
+                &mut self.store.as_context_mut(),
+                &mut staged.live,
+                &mut json,
+            )?;
             let reply = Json::Array(json);
             ensure!(
                 staged.live.is_empty()
@@ -216,12 +322,18 @@ impl Host {
         })();
         match lifted {
             Ok(reply) => {
-                self.handles.live.extend(staged.live);
+                self.handles_mut().live.extend(staged.live);
                 Ok(reply)
             }
             Err(e) => {
-                for value in results {
-                    crate::values::dispose(&mut self.store, value);
+                if complete {
+                    for (value, _) in staged.live.into_values() {
+                        crate::values::dispose(&mut self.store, value);
+                    }
+                } else {
+                    for value in results {
+                        crate::values::dispose(&mut self.store, value);
+                    }
                 }
                 Err(e)
             }

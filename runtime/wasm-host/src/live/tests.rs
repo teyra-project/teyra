@@ -156,7 +156,7 @@ fn linking_either_mode_keeps_pending_work_and_existing_calls() {
         );
         assert_eq!(request(&mut host, poll), json!({"done":true,"values":[42]}));
         assert_eq!(request(&mut host, answer), json!([42]));
-        assert_eq!(host.handles.count(), 0);
+        assert_eq!(host.handles().count(), 0);
     }
 }
 

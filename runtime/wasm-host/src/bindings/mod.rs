@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use wasmtime::{Result, bail, ensure};
 use wit_parser::{Function, Handle, Resolve, Type, TypeDefKind as Kind, WorldId, WorldItem};
 
+pub(crate) const RESOURCE_DROP: &str = "[resource-drop]";
 const MAX_CODE: usize = 4 * 1024 * 1024;
 const MAX_FIELDS: usize = 512;
 
@@ -370,12 +371,18 @@ pub fn generate(r: &Resolve, id: WorldId) -> Result<String> {
                     for f in iface.functions.values() {
                         g.function(r, f, &path, prefix, export)?;
                     }
-                    for ty in iface.types.values() {
-                        g.ty(r, Type::Id(*ty), 0)?;
+                    for (name, ty) in &iface.types {
+                        let value = g.ty(r, Type::Id(*ty), 0)?;
+                        if !export && matches!(r.types[*ty].kind, Kind::Resource) {
+                            g.host_resource(r, &path, prefix, checked(name)?, &value)?;
+                        }
                     }
                 }
                 WorldItem::Type { id, .. } => {
-                    g.ty(r, Type::Id(*id), 0)?;
+                    let value = g.ty(r, Type::Id(*id), 0)?;
+                    if !export && matches!(r.types[*id].kind, Kind::Resource) {
+                        g.host_resource(r, "", "", checked(&r.name_world_key(key))?, &value)?;
+                    }
                 }
             }
         }

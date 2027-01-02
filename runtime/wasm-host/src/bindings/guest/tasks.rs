@@ -117,7 +117,10 @@ import {
     Deferred as _GuestDeferred, deferred as _guestDeferred,
     Task as _GuestTask, ownFuture as _guestOwn, currentTaskId as _guestCurrentTaskId
 } from "std/tasks";
-import { share as _guestShare, read as _guestRead, write as _guestWrite } from "std/memory";
+import {
+    share as _guestShare, read as _guestRead, write as _guestWrite,
+    downgrade as _guestWeak, upgrade as _guestUpgrade
+} from "std/memory";
 "#;
 
 pub(super) const WAITS: &str = r#"struct _GuestWaiter {
@@ -133,6 +136,12 @@ struct _GuestLoop {
     regions: _GuestRegion[];
     waiting: _GuestWaiter[];
     owned: _GuestTransfer[];
+    replies: _GuestReply[];
+}
+struct _GuestReply {
+    handle: u32;
+    owner: Weak<int>;
+    drop: fn(u32): void;
 }
 struct _GuestRegion {
     ticket: u64;
@@ -154,7 +163,8 @@ fn _guestEnter(): u64 {
     const event = _allocate(8);
     const origin = event + 8 - _mark();
     const state = _guestShare(new _GuestLoop {
-        setId: u32(0), event: event, hostEnd: u32(0), origin: origin, regions: [], waiting: [], owned: []
+        setId: u32(0), event: event, hostEnd: u32(0), origin: origin,
+        regions: [], waiting: [], owned: [], replies: []
     });
     if !_guestLoop().initDefault(state, () => {}) { _invalid(); }
     return mark;
@@ -174,11 +184,67 @@ fn _guestExit(mark: u64) {
             null => { break; }
         }
     }
+    // The result being exported, or an owner deliberately kept in a
+    // context, is still alive. An abandoned future has no such owner.
+    while true {
+        const tail = _guestWrite(loopState, state => state.replies.pop());
+        match tail {
+            item: _GuestReply => {
+                match _guestUpgrade(item.owner) {
+                    owner: Shared<int> => { _guestWrite(owner, index => { index = -2; }); },
+                    null => { item.drop(item.handle); }
+                }
+            },
+            null => { break; }
+        }
+    }
     _guestRead(loopState, state => {
         if state.regions.length != 0 || state.waiting.length != 0 { _invalid(); }
         if state.setId != 0 { unsafe _channelDropSet(state.setId); }
     });
     if !_guestLoop().clearDefault() { _invalid(); }
+}
+
+// Future.poll clones its payload. Each returned handle shares its own
+// single-use slot across every copy, independently of the wire arena.
+// A nonnegative slot belongs to this invocation, -1 is consumed and
+// -2 outlived its invocation. Remove consumed slots in constant time.
+fn _guestRemember(handle: u32, drop: fn(u32): void): Shared<int> {
+    return _guestWrite(_guestLoop().require(), state => {
+        const owner = _guestShare(state.replies.length);
+        state.replies.push(new _GuestReply {
+            handle: handle, owner: _guestWeak(owner), drop: _guestClone(drop)
+        });
+        return owner;
+    });
+}
+fn _guestReplyHandle(handle: u32, lease: &(Shared<int> | null), consume: bool): u32 {
+    match &lease {
+        owner: Shared<int> => {
+            const slot = _guestWrite(owner, index => {
+                const previous = index;
+                if consume { index = -1; }
+                return previous;
+            });
+            if slot == -1 { _invalid(); }
+            if consume && slot >= 0 {
+                _guestWrite(_guestLoop().require(), state => {
+                    const last = state.replies.length - 1;
+                    if slot > last || state.replies[slot].handle != handle { _invalid(); }
+                    if slot != last {
+                        state.replies[slot] = _guestClone(state.replies[last]);
+                        match _guestUpgrade(state.replies[slot].owner) {
+                            moved: Shared<int> => { _guestWrite(moved, index => { index = slot; }); },
+                            null => {}
+                        }
+                    }
+                    state.replies.pop();
+                });
+            }
+        },
+        null => {}
+    }
+    return handle;
 }
 
 // A unique task ID prevents stale completions from closing a reused handle,

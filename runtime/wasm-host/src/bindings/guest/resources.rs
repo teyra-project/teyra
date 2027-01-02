@@ -52,7 +52,7 @@ impl Guest<'_> {
             r#"fn _get{borrowed}(p: u32): {borrowed} => new {borrowed} {{ handle: _load32(p) }};
 fn _put{borrowed}(p: u32, value: &{borrowed}) {{ _store32(p, value.handle); }}
 
-export fn {name}.release(self: &move Self): void => unsafe _drop{name}(self.handle);
+export fn {name}.release(self: &move Self): void => unsafe _drop{name}(_take{name}(self));
 
 "#
         ))?;
@@ -93,7 +93,7 @@ export fn {name}.release(self: &move Self): void => unsafe _drop{name}(self.hand
             self.block(&format!(r#"export fn {name}.fromRepresentation(value: u32): {name} =>
     new {name} {{ handle: unsafe _new{name}(value) }};
 
-export fn {name}.representation(self: &Self): u32 => unsafe _rep{name}(self.handle);
+export fn {name}.representation(self: &Self): u32 => unsafe _rep{name}(_peek{name}(self));
 export fn {borrowed}.representation(self: &Self): u32 => self.handle;
 
 export fn {name}.borrow(self: &Self): {borrowed} => new {borrowed} {{ handle: self.representation() }};
@@ -102,7 +102,7 @@ export native fn teyraDtor{serial}(value: u32): void => _destroy{serial}(value);
 
 "#))?;
         } else {
-            self.block(&format!(r#"export fn {name}.borrow(self: &Self): {borrowed} => new {borrowed} {{ handle: self.handle }};
+            self.block(&format!(r#"export fn {name}.borrow(self: &Self): {borrowed} => new {borrowed} {{ handle: _peek{name}(self) }};
 
 fn _end{borrowed}(p: u32) {{ unsafe _drop{name}(_load32(p)); }}
 
@@ -128,6 +128,21 @@ fn _end{borrowed}(p: u32) {{ unsafe _drop{name}(_load32(p)); }}
             Kind::Record(d) => d.fields.iter().map(|f| f.ty).collect(),
             Kind::Tuple(d) => d.types.clone(),
             _ => vec![],
+        }
+    }
+    // Follow only the owned data being lifted now. A stream's payload
+    // belongs to a later transfer, not the import that returned the reader.
+    pub(super) fn track_reply(&mut self, t: Type) {
+        if !self.ty(t).own || !self.replies.insert(t) {
+            return;
+        }
+        if let Type::Id(id) = t
+            && let Kind::Handle(Handle::Own(owner)) = self.r.types[id].kind
+        {
+            self.track_reply(Type::Id(owner));
+        }
+        for child in self.children(t) {
+            self.track_reply(child);
         }
     }
     pub(super) fn borrows(&mut self, t: Type) -> bool {
@@ -396,13 +411,13 @@ impl Guest<'_> {
 export fn WitErrorContext.debugMessage(self: &Self): string {
     const saved = _mark();
     const p = _allocate(8);
-    unsafe _debugContext(self.handle, p);
+    unsafe _debugContext(_peekWitErrorContext(self), p);
     const text = _getString(p);
     _rewind(saved);
     return text;
 }
 
-export fn WitErrorContext.release(self: &move Self): void => unsafe _dropContext(self.handle);
+export fn WitErrorContext.release(self: &move Self): void => unsafe _dropContext(_takeWitErrorContext(self));
 
 "#,
         )

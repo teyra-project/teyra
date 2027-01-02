@@ -131,9 +131,8 @@ impl Generator {
     fn handle(&mut self, name: &str, kind: &str, payload: Option<Option<Ty>>) -> Result<Ty> {
         let mut t = Ty::new(name);
         if self.guest {
-            self.add_type(&format!(
-                "export struct {name} {{\n    private handle: u32;\n}}\n\n"
-            ))?;
+            // Guest value generation adds the owner after it knows which
+            // handles can be returned in the result of an async import.
             t.handle = true;
             t.own = true;
             if kind == "resource" {

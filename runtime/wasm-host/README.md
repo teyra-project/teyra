@@ -67,7 +67,19 @@ The outer `Result` reports a failed host call. A WIT `result` becomes a second, 
 Options use distinct `None` and `Some` cases at every level. Maps use arrays of key/value records.
 Flags are named booleans. Borrowed resources use a reference, owned arguments transfer the token.
 The runtime rejects stale tokens, including copies of a token that has already moved.
-A handle-bearing import must be provided by composition. It is omitted from the JSON callback table.
+Generated imports accept the same nested handles as exports. A callback may retain an owner,
+return it once, or release it through the host after the callback returns. A borrow expires as
+soon as the callback returns. Keep the host alive while its handles are in use.
+
+For an imported WIT resource, implement the constructor, methods and drop callback in the
+application. In the [ticket example](../../compiler/tests/fixtures/wasm/host_resources.te),
+`Ticket.fromId(n)` creates a new owner in a callback result. `key.hostId()?` reads the
+application's ID. `apiDropTicket` frees the application entry exactly once on release. The
+generated `grants()` includes the resource and its destructor. The low-level equivalent is a
+`[resource-drop]ticket` function grant on the same interface and a result of `{"$new":42}`.
+IDs are unsigned 32-bit numbers and must be unique among live resources of the same type.
+They never expose a guest pointer. Release or explicitly clean up remaining application
+entries before closing a host, which discards the store without invoking more callbacks.
 When importing several generated modules, alias each `Bindings` type as in the
 [multi-component test](../../compiler/tests/fixtures/wasm/typed_components.te).
 
@@ -236,8 +248,7 @@ with `TEYRA_WASM_PROVIDER` and `WASI_SDK_PATH` to exercise guest dynamic lookup 
 | Resource, future, stream, error context | Opaque handle scoped to the store |
 
 An owned handle moves at the call boundary. A borrow can be reused. Call `host.release(handle)` for unused
-handles. A handle cannot be borrowed and consumed in the same call. Do not pass handles through the JSON
-callback boundary or persist them. Before the first read you can forward a future or stream to another
+handles. A handle cannot be borrowed and consumed in the same call. Never persist tokens or pass them to another host. Before the first read you can forward a future or stream to another
 component in the same store. To subscribe from the application, call
 `host.poll(handle)` or `host.poll(handle, limit)` to receive a `WasmRead`. An empty `values` array with
 `done == false` means pending. Process the final batch even when `done` is true. Completion retires

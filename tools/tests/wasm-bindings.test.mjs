@@ -74,6 +74,15 @@ test('independent bindings exercise the canonical ABI, borrowed and owned resour
     realpathSync(env.TEYRA_WASM_PROVIDER), 'tickets.wasm', 'shapes.wasm', 'messages.wasm', 'packets.wasm', 'consumer.wasm')
 })
 
+test('generated host resources cross the callback ABI and release exactly once',
+  { skip: requiresHost }, t => {
+  const { path, run, bindings } = project(t)
+  run(tools, 'parse', fixture('ticket-client.wat'), '-o', 'tickets.wasm')
+  bindings('tickets.wasm', '-o', 'tickets.te')
+  copyFileSync(example('host_resources'), path('app.te'))
+  run(cli, 'run', 'app.te', '--memory-check', '--', realpathSync(env.TEYRA_WASM_PROVIDER), 'tickets.wasm')
+})
+
 test('generated codecs preserve nested cases, wide integers and non-finite floats',
   { skip: requiresTool }, t => {
   const { write, run, bindings } = project(t)

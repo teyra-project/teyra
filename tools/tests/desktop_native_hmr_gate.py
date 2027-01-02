@@ -271,6 +271,13 @@ def local_rename_fixture(compiler, root, log):
         save(revised, 17)
         restored = revised.replace("fixedOffset", "stepSize")
         save(restored, 17)
+        # Undo both calls and the helper in one save. Reusing the same
+        # spelling later must not resurrect its previous machine code.
+        save(original, 3)
+        save(added, 11)
+        save(added.replace("fn stepSize(): int => 4;\n", ""), 11, False)
+        save(original, 3)
+        save(restored, 17)
         assert sum("probe-started" in line for line in session.history) == 1
 
         # An original host function is never a patch-local rename candidate.
@@ -399,13 +406,14 @@ def imported_view_fixture(compiler, root, log):
     root.mkdir()
     (root / "project.json").write_text('{"name":"hot-names","type":"app","entry":"main.te"}\n')
     (root / "values.te").write_text(
-        'export fn amount(): int => 1;\nexport fn bonus(): int => 8;\nfn hidden(): int => 90;\n')
-    # Both new targets are linked at startup through a different module.
-    app = ('import { bonus } from "./values";\n' + APP).replace(
+        'export fn amount(): int => 1;\nexport fn bonus(): int => 8;\n'
+        'export fn extra(): int => 2;\nfn hidden(): int => 90;\n')
+    # New targets are linked at startup through a different module.
+    app = ('import { bonus, extra } from "./values";\n' + APP).replace(
         '{ Column, Node, Text }', '{ Column, Node, Text, Row }').replace(
         '<Column gap={2.0}><Text value="Native HMR"/></Column>',
         '<Row gap={2.0}><Text value="Native HMR"/></Row>').replace(
-        '    begin();', '    if bonus() != 8 { panic("bad seed"); }\n    begin();')
+        '    begin();', '    if bonus() + extra() != 10 { panic("bad seed"); }\n    begin();')
     (root / "main.te").write_text(app)
     model = root / "model.te"
     code = ('import { amount } from "./values";\nimport { Column, Node, Text } from "std/ui";\n' + MODEL)
@@ -448,6 +456,11 @@ fn calculate""").replace("value + 1;", "value + amount() + layout();")
         save(row, 111)
         save(row.replace("{ amount, bonus }", "{ amount }"), 111, False)
         save(row.replace("{ amount, bonus }", "{ amount }").replace(" + bonus()", ""), 103)
+        group = named.replace("amount, bonus", "amount, bonus, extra").replace("+ bonus()", "+ bonus() + extra()")
+        save(group, 13)
+        save(group.replace("bonus, extra", "bonus, bonus"), 13, False)
+        save(group.replace("amount, bonus, extra", "amount, hidden, extra"), 13, False)
+        save(code, 3)
     finally:
         session.stop()
 

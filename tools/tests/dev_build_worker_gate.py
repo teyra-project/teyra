@@ -267,16 +267,19 @@ def append_functions(compiler, root):
 
 
 def import_names(compiler, root):
-    """One fresh local binding, with another edge following the edited list."""
+    """Check individual and grouped edits to named imports, including following edges."""
     (root / "project.json").write_text('{"name":"worker-imports","type":"app","entry":"main.te"}\n')
     (root / "main.te").write_text(
         'import { print } from "std/io";\n'
         'import { price } from "./logic";\n'
-        'import { tax } from "./numbers";\n'
-        'fn main(): int { print(price() + tax()); return 0; }\n')
+        'import { tax, rebate, tip } from "./numbers";\n'
+        'import { gift } from "./other";\n'
+        'fn main(): int { if rebate() + tip() + gift() != 22 { return 1; } print(price() + tax()); return 0; }\n')
     (root / "numbers.te").write_text('export fn base(): int => 5;\nexport fn tax(): int => 2;\n'
+                                     'export fn rebate(): int => 4;\nexport fn tip(): int => 10;\n'
                                      'fn hidden(): int => 99;\n')
-    (root / "other.te").write_text('export fn fee(): int => 1;\nexport fn base(): int => 33;\n')
+    (root / "other.te").write_text('export fn fee(): int => 1;\nexport fn base(): int => 33;\n'
+                                   'export fn gift(): int => 8;\n')
     logic = root / "logic.te"
     plain = ('import { base } from "./numbers";\n'
              'import { fee } from "./other";\n'
@@ -303,6 +306,17 @@ def import_names(compiler, root):
                 assert mode == "full" and "› check types" in log, log
         assert subprocess.check_output([binary], cwd=root, text=True, timeout=20).strip() == str(expected)
 
+    check(plain, 8, "full")
+    group = named.replace("base, tax", "base, tax, rebate").replace("{ fee }", "{ gift, fee }")
+    group = group.replace("+ tax();", "+ tax() + rebate() + gift();")
+    check(group, 22)
+    check(group.replace("rebate", "hidden"), 22, "bad")
+    check(group.replace("tax, rebate", "tax, tax"), 22, "bad")
+    check(group.replace("tax", "tip"), 30, worker="off")
+    check(plain, 8)
+    # A new comment between changed lists must never be skipped as if it
+    # were part of a proved binding edit.
+    check(group.replace(';\nimport { gift', '; /* extra */\nimport { gift'), 22, "full")
     check(plain, 8, "full")
     check(named, 10)
     check(named.replace("tax()", "tax() * 3"), 14)

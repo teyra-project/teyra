@@ -6,7 +6,7 @@ pub const MAX_COMPONENT_BYTES: usize = 64 << 20;
 
 /// Invoke a standalone component without granting WASI or any host imports.
 /// Parsing WAVE before instantiation also rejects trailing input before code runs.
-pub fn invoke(bytes: &[u8], expression: &str) -> Result<Vec<String>> {
+pub fn invoke(bytes: &[u8], expression: &str) -> Result<String> {
     ensure!(
         bytes.len() <= MAX_COMPONENT_BYTES && bytes.starts_with(b"\0asm\x0d\0\x01\0"),
         "expected a WebAssembly component of at most 64 MiB"
@@ -27,16 +27,14 @@ pub fn invoke(bytes: &[u8], expression: &str) -> Result<Vec<String>> {
         "interface":item.instance_name().unwrap_or_default(),
         "export":item.name, "arguments":arguments
     });
-    let Reply::Json(Json::Array(values)) = host.run(&command, &[])? else {
+    let Reply::Json(Json::Array(mut values)) = host.run(&command, &[])? else {
         bail!("expected WAVE values")
     };
-    values
-        .into_iter()
-        .map(|value| match value {
-            Json::String(text) => Ok(text),
-            _ => bail!("expected a WAVE result"),
-        })
-        .collect()
+    match values.pop() {
+        None => Ok("()".into()),
+        Some(Json::String(value)) if values.is_empty() => Ok(value),
+        _ => bail!("expected one WAVE result"),
+    }
 }
 
 #[cfg(test)]
@@ -47,10 +45,10 @@ mod tests {
     fn wave_keeps_escaped_delimiters_and_resolves_interfaces() {
         let echo = wat::parse_str(include_str!("../tests/echo.wat")).unwrap();
         let arg = r#""a, (\"b\") 🔭""#;
-        assert_eq!(invoke(&echo, &format!("echo({arg})")).unwrap(), [arg]);
+        assert_eq!(invoke(&echo, &format!("echo({arg})")).unwrap(), arg);
         assert_eq!(
             invoke(&echo, "numbers.id(18446744073709551615)").unwrap(),
-            ["18446744073709551615"]
+            "18446744073709551615"
         );
         assert!(invoke(&echo, "numbers.id(-1)").is_err());
         assert!(invoke(&echo, "numbers.id(2) trailing").is_err());
@@ -58,9 +56,21 @@ mod tests {
     }
 
     #[test]
+    fn wave_prints_unit_for_a_function_with_no_result() {
+        let bytes = wat::parse_str(
+            r#"(component
+            (core module $m (func (export "done")))
+            (core instance $i (instantiate $m))
+            (func (export "done") (canon lift (core func $i "done"))))"#,
+        )
+        .unwrap();
+        assert_eq!(invoke(&bytes, "done()").unwrap(), "()");
+    }
+
+    #[test]
     fn wave_drives_asynchronous_exports_and_grants_no_imports() {
         let binary = wat::parse_str(include_str!("../tests/async.wat")).unwrap();
-        assert_eq!(invoke(&binary, "twice(21)").unwrap(), ["42"]);
+        assert_eq!(invoke(&binary, "twice(21)").unwrap(), "42");
         let imported = wat::parse_str(
             r#"(component (import "read" (func $read)) (export "run" (func $read)))"#,
         )

@@ -16,9 +16,8 @@ fn run() -> Result<(), String> {
                 .read_to_end(&mut bytes)
         })
         .map_err(|e| format!("reading component: {e}"))?;
-    for value in invoke(&bytes, expr).map_err(|e| format!("{e:#}"))? {
-        println!("{value}");
-    }
+    let result = invoke(&bytes, expr).map_err(|e| format!("{e:#}"))?;
+    println!("{result}");
     Ok(())
 }
 

@@ -57,12 +57,15 @@ export async function smokeWasm(platform, compiler, cwd) {
   const host = run('component', 'provider-path');
   const expected = path.join(path.dirname(await realpath(compiler)), wasmKit(platform).host);
   if (await realpath(host) !== await realpath(expected)) throw new Error('Incorrect packaged provider path');
-  await writeFile(path.join(cwd, 'math.wit'), 'package release:math;\nworld demo { export twice: func(x: s32) -> s32; }\n');
-  await writeFile(path.join(cwd, 'math.te'), 'export native fn twice(x: i32): i32 => x * 2;\n');
+  await writeFile(path.join(cwd, 'math.wit'), 'package release:math;\nworld demo { export twice: func(x: s32) -> s32; export done: func(); }\n');
+  await writeFile(path.join(cwd, 'math.te'), 'export native fn twice(x: i32): i32 => x * 2;\nexport native fn done(): void {}\n');
   run('component', 'build', 'math.te', '--wit', 'math.wit', '--wasm-backend', 'direct', '-o', 'math.wasm');
   run('component', 'validate', 'math.wasm', '--wit', 'math.wit');
   if (run('component', 'run', 'math.wasm', '--invoke', 'twice(21)') !== '42') {
     throw new Error('Incorrect embedded component invocation');
+  }
+  if (run('component', 'run', 'math.wasm', '--invoke', 'done()') !== '()') {
+    throw new Error('Incorrect WAVE output for an empty result');
   }
   run('component', 'bindings', 'math.wasm', '-o', 'generated.te');
   await writeFile(path.join(cwd, 'host.te'), [

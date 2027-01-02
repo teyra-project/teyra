@@ -35,8 +35,17 @@ function capture(command, args, options = {}) {
     stdio: ['ignore', 'pipe', 'inherit'], ...options }).trim();
 }
 
+// A clean runner may have rustup without a Cargo registry. Create the
+// directory before resolving physical paths for source remapping.
+export async function cargoDirectory(scratch, configured) {
+  const directory = configured ? path.resolve(configured) : path.join(scratch, 'cargo');
+  await mkdir(directory, { recursive: true });
+  return directory;
+}
+
 export async function buildEnvironment(scratch, target) {
   const env = { ...process.env, CARGO_INCREMENTAL: '0', CARGO_TARGET_DIR: target,
+    CARGO_HOME: await cargoDirectory(scratch, process.env.CARGO_HOME),
     CARGO_PROFILE_RELEASE_STRIP: 'symbols', CARGO_PROFILE_RELEASE_DEBUG: '0' };
   const paths = new Map();
   const add = (value, replacement) => {
@@ -45,7 +54,7 @@ export async function buildEnvironment(scratch, target) {
   };
   // rustc applies the last matching remap first. Prefer specific directories.
   for (const [directory, replacement] of [
-    [homedir(), '/build'], [process.env.CARGO_HOME || path.join(homedir(), '.cargo'), '/cargo'],
+    [homedir(), '/build'], [env.CARGO_HOME, '/cargo'],
     [capture('rustc', ['--print', 'sysroot']), '/rust'], [path.resolve(root), '/teyra/wasm-host'],
     [path.dirname(scratch), '/tmp'], [target, '/target'],
   ]) {

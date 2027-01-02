@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { noticeText, source } from './build-wasm.mjs';
+import { cargoDirectory, noticeText, source } from './build-wasm.mjs';
 import { archiveDistribution } from './distribution.mjs';
 import { noticeFile, stageWasm, wasmKit, verifyWasmArchive } from './wasm.mjs';
 
@@ -50,6 +50,18 @@ test('each native release contains only the matching Wasm companions and notices
     await writeFile(path.join(bin, names.runner), 'different');
     await assert.rejects(verifyWasmArchive(platform, archive, bin), /Changed Wasm companion/);
   }
+});
+
+test('the first cargo invocation can start without a registry or a home cache', async t => {
+  const { root } = await workspace(t);
+  const isolated = await cargoDirectory(root, undefined);
+  assert.equal(isolated, path.join(root, 'cargo'));
+  assert.ok((await stat(isolated)).isDirectory());
+  const custom = path.join(root, 'nested', 'custom cargo');
+  assert.equal(await cargoDirectory(root, custom), custom);
+  await writeFile(path.join(custom, 'keep'), 'existing');
+  await cargoDirectory(root, custom);
+  assert.equal(await readFile(path.join(custom, 'keep'), 'utf8'), 'existing');
 });
 
 test('stop before unpacking an unexpected wasm-tools archive', async t => {
